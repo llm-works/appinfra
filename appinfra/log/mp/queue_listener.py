@@ -17,7 +17,6 @@ import queue
 import sys
 import threading
 import traceback
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -55,9 +54,17 @@ class LogQueueListener:
 
     The queue handed to the listener is the listener's to close: close()
     handles every record in the queue when it is called, then closes it.
-    A record still in a producer's feeder thread can reach the queue after
-    that: stop the producers first, joining the worker processes (a process
-    flushes its queues as it exits), as the example above does.
+    That holds for:
+
+    - an unbounded queue, ``Queue()``: a full bounded one can refuse the
+      sentinel;
+    - producers that start after the listener and are stopped before
+      close() by joining the worker processes (a process flushes its
+      queues as it exits), as the example above does.
+
+    A record still in a producer's feeder thread when close() runs, or put
+    once the listener has stopped, is not handled, and can keep that
+    producer's feeder, and so its exit, from finishing.
 
     Thread Safety:
         The listener runs in its own daemon thread. start(), stop() and
@@ -122,30 +129,17 @@ class LogQueueListener:
             timeout: Maximum seconds to wait for thread to finish; None
                 waits until it has handled every record before the sentinel
         """
-        self._stop(timeout, block=False)
-
-    def _stop(self, timeout: float | None, block: bool) -> None:
-        """Post the sentinel, then the stop, and wait up to *timeout* for the
-        thread. With *block*, a full queue is waited on until the sentinel
-        fits: the closer does, on a thread of its own and outside the lock,
-        so no caller waits past its own bound."""
         with self._lock:
             thread = self._thread
-            if not block:
-                self._post_stop(self._queue.put_nowait)
-        if block:
-            self._post_stop(self._queue.put)
+            # The queue might be full or closed. Whether the sentinel went
+            # in is set before the stop: a listener that sees the stop also
+            # sees whether to wait for the sentinel
+            with contextlib.suppress(Exception):
+                self._queue.put_nowait(None)
+                self._sentinel_queued = True
+            self._stop_event.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
-
-    def _post_stop(self, put: Callable[[None], None]) -> None:
-        """Post the sentinel with *put*, then the stop. The queue might be
-        full or closed: whether the sentinel went in is set before the stop,
-        so a listener that sees the stop also sees whether to wait for it."""
-        with contextlib.suppress(Exception):
-            put(None)
-            self._sentinel_queued = True
-        self._stop_event.set()
 
     def close(self, wait: float | None = 5.0) -> bool:
         """
@@ -175,39 +169,10 @@ class LogQueueListener:
 
     def _close(self) -> None:
         """Drain the listener, then close the queue without waiting on its
-        feeder: it holds only sentinels, of no use once nothing reads. With
-        no listener ever started, what this process queued is read and
-        dropped first, so a feeder blocked on the full pipe can end. A
-        running listener is sent its sentinel however full the queue is, as
-        it frees room: it reads on to it, through records still in flight."""
-        with self._lock:
-            thread = self._thread
-        started = thread is not None
-        self._stop(timeout=None, block=thread is not None and thread.is_alive())
-        if not started:
-            self._discard()
+        feeder: it holds only sentinels, of no use once nothing reads."""
+        self.stop(timeout=None)
         self._queue.cancel_join_thread()
         self._queue.close()
-
-    def _discard(self) -> None:
-        """Read and drop records up to the sentinel stop() posted: it is the
-        last item this process queued, which its feeder writes in order. With
-        no sentinel queued, only what is in the queue now."""
-        while True:
-            try:
-                record = (
-                    self._queue.get()
-                    if self._sentinel_queued
-                    else self._queue.get_nowait()
-                )
-            except queue.Empty:
-                return
-            except Exception:  # undecodable, or the queue closed under it
-                if getattr(self._queue, "_closed", False):
-                    return
-                continue
-            if record is None:
-                return
 
     def _listen(self) -> None:
         """

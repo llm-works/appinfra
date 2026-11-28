@@ -76,7 +76,9 @@ def test_an_expiry_swallowed_by_a_finalizer_is_raised_at_the_end() -> None:
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_an_expiry_swallowed_by_a_gc_callback_is_raised_at_the_end() -> None:
     """The expiry lands in a gc callback, as it can on a collection the block
-    triggers: lost there, raised at the block's end."""
+    triggers: lost there, raised at the block's end. The callback is added
+    inside the block, so no collection before the handler is installed can
+    use it up."""
     armed = [True]
 
     def in_gc(phase: str, info: dict[str, Any]) -> None:
@@ -84,12 +86,12 @@ def test_an_expiry_swallowed_by_a_gc_callback_is_raised_at_the_end() -> None:
             armed[0] = False
             _fire_installed_handler()
 
-    gc.callbacks.append(in_gc)
-    try:
-        with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+    with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+        gc.callbacks.append(in_gc)
+        try:
             gc.collect()
-    finally:
-        gc.callbacks.remove(in_gc)
+        finally:
+            gc.callbacks.remove(in_gc)
 
 
 def test_disarms_the_timer_after_the_block() -> None:
