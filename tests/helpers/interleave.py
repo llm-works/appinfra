@@ -86,7 +86,7 @@ def rounds(
         try:
             scenario(Round(number, base + number))
             _left_behind(before)
-        except BaseException as e:
+        except Exception as e:  # an interruption (Ctrl-C) passes through
             raise AssertionError(
                 f"interleaving round {number} failed; rounds(..., seed={base}) "
                 "replays its choices"

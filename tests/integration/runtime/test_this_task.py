@@ -109,8 +109,12 @@ def spawn_in_child() -> str:
     return "no error"
 
 
-def stops_with_its_spawner() -> bool:
-    """True once this task's token is stopped; False if DUE passes first."""
+def stops_with_its_spawner(started: threading.Event) -> bool:
+    """Sets *started* once running, then: True once this task's token is
+    stopped; False if DUE passes first. A task whose token is stopped before
+    its thread runs skips its call: the tests stop the spawner only once
+    *started* is set."""
+    started.set()
     return this_task().token.wait(DUE)
 
 
@@ -198,14 +202,16 @@ class TestSpawner:
     def test_a_spawned_task_stops_with_its_spawner(self, rt: Runtime) -> None:
         """No orphans: cancelling the spawner stops what it spawned."""
         spawned: Chan[Task] = Chan(1)
+        started = threading.Event()
 
         def spawner() -> None:
             me = this_task()
-            spawned.send(me.spawn(stops_with_its_spawner))
+            spawned.send(me.spawn(stops_with_its_spawner, started))
             me.token.wait()
 
         outer = rt.spawn(spawner)
         inner = spawned.recv(timeout=DUE)
+        assert started.wait(DUE)
         outer.cancel()
         assert inner.wait(timeout=DUE) is True
 
@@ -214,8 +220,14 @@ class TestSpawner:
     ) -> None:
         """A spawner that ends by itself stops the token of what it spawned;
         it does not wait for it."""
-        outer = rt.spawn(lambda: this_task().spawn(stops_with_its_spawner))
-        inner = outer.wait(timeout=DUE)
+        started = threading.Event()
+
+        def spawner() -> Task:
+            inner = this_task().spawn(stops_with_its_spawner, started)
+            assert started.wait(DUE)
+            return inner
+
+        inner = rt.spawn(spawner).wait(timeout=DUE)
         assert inner.wait(timeout=DUE) is True
 
     def test_a_context_used_elsewhere_spawns_under_its_own_task(
@@ -233,11 +245,15 @@ class TestSpawner:
         outer = rt.spawn(holder)
         context = contexts.recv(timeout=DUE)
         spawned: list[Task] = []
+        started = threading.Event()
         caller = threading.Thread(
-            target=lambda: spawned.append(context.spawn(stops_with_its_spawner))
+            target=lambda: spawned.append(
+                context.spawn(stops_with_its_spawner, started)
+            )
         )
         caller.start()
         caller.join(DUE)
+        assert started.wait(DUE)
         outer.cancel()
         assert spawned[0].wait(timeout=DUE) is True
 
