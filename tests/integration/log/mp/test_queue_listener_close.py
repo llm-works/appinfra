@@ -119,6 +119,29 @@ class TestClose:
             listener.start()
 
 
+class TestStartsOnce:
+    def test_a_stop_before_start_leaves_no_sentinel_behind(self, queue, mock_logger):
+        """A stop with no listener running posts nothing a later listener
+        would read as its own stop, ending it before the record."""
+        handled: list[str] = []
+        listener = LogQueueListener(queue, mock_logger)
+        listener._handle_record = lambda r: handled.append(r.getMessage())
+        listener.stop()
+        listener.start()
+        queue.put(_record(0))
+        assert listener.close(wait=_TIMEOUT)
+        assert handled == ["r0"]
+
+    def test_a_stopped_listener_cannot_start_again(self, queue, mock_logger):
+        """Two stops queue two sentinels: a second listener would read the
+        one left over as its own stop."""
+        listener = _listening(queue, mock_logger, lambda r: None)
+        listener.stop(timeout=_TIMEOUT)
+        with pytest.raises(RuntimeError, match="once"):
+            listener.start()
+        assert listener.close(wait=_TIMEOUT)
+
+
 def _calling(*calls: Callable[[], Any]) -> list[BaseException]:
     """Run *calls* on threads of their own, released together; the errors
     they raised."""

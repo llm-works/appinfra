@@ -75,6 +75,8 @@ For API stability guarantees and deprecation policy, see
   rest. Takes the place of the removed `BufferedChannel`; a failed reply raises `ChanResponseError`.
 
 ### Changed
+- `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
+  before `start()` does nothing.
 - Process tasks start through `forkserver` instead of `spawn`: children share appinfra's modules,
   imported once by the fork server, instead of each importing its own copy. The runtime sets the
   server's process-wide preload. `Runtime.stop()` defaults to the config's `stop_timeout`.
@@ -159,6 +161,8 @@ For API stability guarantees and deprecation policy, see
   from a process of their own.
 - An ended `appinfra.runtime` task, a failed `ready()` and a stopped service no longer keep their
   arguments in a reference cycle: they are freed once dropped, not at the next garbage collection.
+- Timeouts from `safe_compile`/`safe_match`, shutdown phases and the database handler's critical
+  flush are no longer lost when they fire inside a finalizer or gc callback: the block raises.
 
 ## [0.15.0] - 2026-11-11
 

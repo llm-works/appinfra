@@ -64,7 +64,9 @@ class LogQueueListener:
 
     A record still in a producer's feeder thread when close() runs, or put
     once the listener has stopped, is not handled, and can keep that
-    producer's feeder, and so its exit, from finishing.
+    producer's feeder, and so its exit, from finishing. A listener starts
+    once. A handler that never returns holds the close: close(wait) keeps
+    returning False, and the queue stays open.
 
     Thread Safety:
         The listener runs in its own daemon thread. start(), stop() and
@@ -101,18 +103,19 @@ class LogQueueListener:
         Start the listener thread.
 
         The thread runs as a daemon, so it won't prevent process exit.
-        Call close() for graceful shutdown.
+        Call close() for graceful shutdown. A listener starts once: a second
+        one would read a sentinel left by a concurrent stop() as its own.
 
         Raises:
-            RuntimeError: If the listener was closed.
+            RuntimeError: If the listener was closed, or stopped.
         """
         with self._lock:
             if self._closer is not None:
                 raise RuntimeError("LogQueueListener is closed")
-            if self._thread is not None and self._thread.is_alive():
-                return  # Already running
-            self._stop_event.clear()
-            self._sentinel_queued = False
+            if self._thread is not None:
+                if self._thread.is_alive():
+                    return  # Already running
+                raise RuntimeError("LogQueueListener starts once")
             self._thread = threading.Thread(target=self._listen, daemon=True)
             self._thread.start()
 
@@ -123,7 +126,8 @@ class LogQueueListener:
         Sends a sentinel value to unblock the queue.get() and waits for
         the thread to finish. The queue stays open: close() closes it.
         Called from the listener thread (a handler), it does not wait: the
-        thread ends once the handler returns.
+        thread ends once the handler returns. With no listener running, it
+        does nothing.
 
         Args:
             timeout: Maximum seconds to wait for thread to finish; None
@@ -131,13 +135,14 @@ class LogQueueListener:
         """
         with self._lock:
             thread = self._thread
-            # The queue might be full or closed. Whether the sentinel went
-            # in is set before the stop: a listener that sees the stop also
-            # sees whether to wait for the sentinel
-            with contextlib.suppress(Exception):
-                self._queue.put_nowait(None)
-                self._sentinel_queued = True
-            self._stop_event.set()
+            if thread is not None and thread.is_alive():
+                # The queue might be full or closed. Whether the sentinel went
+                # in is set before the stop: a listener that sees the stop
+                # also sees whether to wait for the sentinel
+                with contextlib.suppress(Exception):
+                    self._queue.put_nowait(None)
+                    self._sentinel_queued = True
+                self._stop_event.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
 
