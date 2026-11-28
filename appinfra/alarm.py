@@ -36,6 +36,11 @@ def alarm_timeout(
     installed from Python (``getsignal`` returns None): it could not be put back.
 
     The previous SIGALRM handler is restored on exit.
+
+    An expiry is never lost: one whose exception never left the block (it
+    landed in a finalizer, a gc callback or ``__del__``, where Python reports
+    it as unraisable and goes on, or the block caught it) is raised again as
+    the block ends.
     """
     if (
         seconds <= 0
@@ -46,7 +51,11 @@ def alarm_timeout(
         yield
         return
 
+    fired = False
+
     def expired(signum: int, frame: FrameType | None) -> None:
+        nonlocal fired
+        fired = True
         raise make_exc()
 
     previous = signal.signal(signal.SIGALRM, expired)
@@ -56,3 +65,5 @@ def alarm_timeout(
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+    if fired:  # the block ended normally: its expiry was swallowed
+        raise make_exc()

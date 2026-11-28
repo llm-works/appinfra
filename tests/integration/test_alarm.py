@@ -7,6 +7,7 @@ Expiry is mostly exercised by calling the installed handler directly;
 test_expiry_interrupts_a_blocked_wait lets the kernel deliver SIGALRM.
 """
 
+import gc
 import signal
 import threading
 from collections.abc import Iterator
@@ -53,6 +54,42 @@ def test_expiry_interrupts_a_blocked_wait() -> None:
 def test_expiry_raises_the_given_exception() -> None:
     with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
         _fire_installed_handler()
+
+
+class _ExpiresOnDel:
+    """Fires the installed handler from __del__, where Python reports the
+    exception it raises as unraisable and goes on."""
+
+    def __del__(self) -> None:
+        _fire_installed_handler()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_an_expiry_swallowed_by_a_finalizer_is_raised_at_the_end() -> None:
+    """The expiry lands in a __del__: its exception is lost there, and the
+    block runs on to its end, which raises it."""
+    with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+        obj = _ExpiresOnDel()
+        del obj
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_an_expiry_swallowed_by_a_gc_callback_is_raised_at_the_end() -> None:
+    """The expiry lands in a gc callback, as it can on a collection the block
+    triggers: lost there, raised at the block's end."""
+    armed = [True]
+
+    def in_gc(phase: str, info: dict[str, Any]) -> None:
+        if phase == "start" and armed[0]:
+            armed[0] = False
+            _fire_installed_handler()
+
+    gc.callbacks.append(in_gc)
+    try:
+        with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+            gc.collect()
+    finally:
+        gc.callbacks.remove(in_gc)
 
 
 def test_disarms_the_timer_after_the_block() -> None:
