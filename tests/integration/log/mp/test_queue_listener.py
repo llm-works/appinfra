@@ -225,6 +225,12 @@ class LaggingQueue:
             raise queue_module.Empty
         return self._items.get(timeout=timeout)
 
+    def cancel_join_thread(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
 
 class TestLogQueueListenerStopDrains:
     def test_a_record_the_feeder_has_yet_to_write_is_handled(self, mock_logger):
@@ -261,10 +267,10 @@ class TestLogQueueListenerStopDrains:
 
     """stop() lets the listener handle every record queued before its sentinel."""
 
-    def test_records_queued_behind_a_slow_one_are_handled(self, mock_logger):
+    def test_records_queued_behind_a_slow_one_are_handled(self, queue, mock_logger):
         """The handler is still on the first record when stop() is called: the
         two queued behind it are handled before the listener ends."""
-        records = queue_module.Queue()
+        records = queue
         listener = LogQueueListener(records, mock_logger)
         handled: list[str] = []
         entered, release = threading.Event(), threading.Event()
@@ -282,11 +288,11 @@ class TestLogQueueListenerStopDrains:
                 logging.LogRecord("t", logging.INFO, "t.py", i, f"r{i}", (), None)
             )
         assert entered.wait(_TIMEOUT)
-        stopping = threading.Thread(target=listener.stop)
-        stopping.start()
-        assert listener._stop_event.wait(_TIMEOUT)  # stop() is under way
+        thread = listener._thread
+        listener.stop(timeout=0)  # posts the sentinel, waits for nothing
         release.set()
-        stopping.join(_TIMEOUT)
+        thread.join(_TIMEOUT)
+        assert not thread.is_alive()
         assert handled == ["r0", "r1", "r2"]
 
 

@@ -76,7 +76,7 @@ For API stability guarantees and deprecation policy, see
 
 ### Changed
 - `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
-  before `start()` does nothing.
+  before `start()` does nothing. `stop()` closes the queue once its records are handled.
 - Process tasks start through `forkserver` instead of `spawn`: children share appinfra's modules,
   imported once by the fork server, instead of each importing its own copy. The runtime sets the
   server's process-wide preload. `Runtime.stop()` defaults to the config's `stop_timeout`.

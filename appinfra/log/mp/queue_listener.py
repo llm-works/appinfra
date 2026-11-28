@@ -52,21 +52,21 @@ class LogQueueListener:
 
         listener.close()
 
-    The queue handed to the listener is the listener's to close: close()
-    handles every record in the queue when it is called, then closes it.
+    The queue handed to the listener is the listener's: its thread is the
+    only reader, and it closes the queue when it reads the sentinel stop()
+    or close() posts, after every record queued before it. close() on a
+    listener never started starts it, so the records are read all the same.
     That holds for:
 
     - an unbounded queue, ``Queue()``: a full bounded one can refuse the
       sentinel;
-    - producers that start after the listener and are stopped before
-      close() by joining the worker processes (a process flushes its
-      queues as it exits), as the example above does.
+    - producers stopped before the sentinel is posted, by joining the
+      worker processes (a process flushes its queues as it exits), as the
+      example above does. A record still in a producer's feeder thread
+      then can reach the queue after it, and is not handled.
 
-    A record still in a producer's feeder thread when close() runs, or put
-    once the listener has stopped, is not handled, and can keep that
-    producer's feeder, and so its exit, from finishing. A listener starts
-    once. A handler that never returns holds the close: close(wait) keeps
-    returning False, and the queue stays open.
+    A listener starts once. A handler that never returns holds the
+    listener: close(wait) keeps returning False, and the queue stays open.
 
     Thread Safety:
         The listener runs in its own daemon thread. start(), stop() and
@@ -92,67 +92,57 @@ class LogQueueListener:
         self._logger = logger
         self._respect_handler_level = respect_handler_level
         self._thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-        # stop() queued its sentinel: the listener reads on until it arrives
-        self._sentinel_queued = False
-        self._lock = threading.Lock()  # guards _thread and _closer
-        self._closer: threading.Thread | None = None  # set by the first close()
+        self._lock = threading.Lock()  # guards _thread, _closed and _stopping
+        self._closed = False  # close() was called: no start() after it
+        self._stopping = False  # the sentinel is posted, once
 
     def start(self) -> None:
         """
         Start the listener thread.
 
         The thread runs as a daemon, so it won't prevent process exit.
-        Call close() for graceful shutdown. A listener starts once: a second
-        one would read a sentinel left by a concurrent stop() as its own.
+        Call close() for graceful shutdown. A listener starts once: its
+        thread closes the queue as it ends.
 
         Raises:
             RuntimeError: If the listener was closed, or stopped.
         """
         with self._lock:
-            if self._closer is not None:
+            if self._closed:
                 raise RuntimeError("LogQueueListener is closed")
-            if self._thread is not None:
-                if self._thread.is_alive():
-                    return  # Already running
-                raise RuntimeError("LogQueueListener starts once")
-            self._thread = threading.Thread(target=self._listen, daemon=True)
-            self._thread.start()
+            self._start()
+
+    def _start(self) -> None:
+        """Start the thread, with the lock held; a running one is left as is."""
+        if self._thread is not None:
+            if self._thread.is_alive():
+                return  # Already running
+            raise RuntimeError("LogQueueListener starts once")
+        self._thread = threading.Thread(target=self._listen, daemon=True)
+        self._thread.start()
 
     def stop(self, timeout: float | None = 5.0) -> None:
         """
-        Stop the listener thread gracefully.
-
-        Sends a sentinel value to unblock the queue.get() and waits for
-        the thread to finish. The queue stays open: close() closes it.
-        Called from the listener thread (a handler), it does not wait: the
-        thread ends once the handler returns. With no listener running, it
-        does nothing.
+        Stop the listener once it has handled every record queued before
+        the call; its thread then closes the queue. With no listener ever
+        started, it does nothing.
 
         Args:
-            timeout: Maximum seconds to wait for thread to finish; None
+            timeout: Maximum seconds to wait for the thread to finish; None
                 waits until it has handled every record before the sentinel
         """
         with self._lock:
             thread = self._thread
-            if thread is not None and thread.is_alive():
-                # The queue might be full or closed. Whether the sentinel went
-                # in is set before the stop: a listener that sees the stop
-                # also sees whether to wait for the sentinel
-                with contextlib.suppress(Exception):
-                    self._queue.put_nowait(None)
-                    self._sentinel_queued = True
-                self._stop_event.set()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
+            if thread is not None:
+                self._post_sentinel()
+        if thread is not None:
+            self._join(thread, timeout)
 
     def close(self, wait: float | None = 5.0) -> bool:
         """
-        Stop the listener once it has handled every record a stopped
-        producer queued (see the class docstring), then close the queue;
-        terminal. The first call starts the close on a thread of its own;
-        every call waits for it up to *wait* seconds, except one from the
-        listener thread (a handler), as the close waits for that thread.
+        Stop the listener as stop() does, starting it first if it never
+        was, so every record queued before the call is handled and the queue
+        closed; terminal. Every call waits up to *wait* seconds.
 
         Args:
             wait: Maximum seconds to wait for the close; None waits until
@@ -162,52 +152,63 @@ class LogQueueListener:
             Whether the close is done.
         """
         with self._lock:
-            if self._closer is None:
-                self._closer = threading.Thread(
-                    target=self._close, name="log-queue-close", daemon=True
-                )
-                self._closer.start()
-            closer, thread = self._closer, self._thread
-        if thread is not threading.current_thread():  # a handler cannot wait on it
-            closer.join(wait)
-        return not closer.is_alive()
+            self._closed = True
+            if self._thread is None:
+                self._start()
+            thread = self._thread
+            self._post_sentinel()
+        assert thread is not None  # _start() set it
+        return self._join(thread, wait)
 
-    def _close(self) -> None:
-        """Drain the listener, then close the queue without waiting on its
-        feeder: it holds only sentinels, of no use once nothing reads."""
-        self.stop(timeout=None)
-        self._queue.cancel_join_thread()
-        self._queue.close()
+    def _post_sentinel(self) -> None:
+        """Post the sentinel, once, with the lock held. An unbounded queue
+        takes it; a queue already closed has no reader left to stop."""
+        if not self._stopping:
+            self._stopping = True
+            with contextlib.suppress(ValueError, OSError):
+                self._queue.put_nowait(None)
+
+    def _join(self, thread: threading.Thread, wait: float | None) -> bool:
+        """Wait up to *wait* for *thread*, unless this is it (a handler
+        stopping its own listener); whether it ended."""
+        if thread is not threading.current_thread():
+            thread.join(wait)
+        return not thread.is_alive()
 
     def _listen(self) -> None:
         """
         Main listener loop - runs in background thread.
 
-        Continuously reads from the queue and dispatches records to handlers.
-        Exits on the sentinel stop() posts, once every record queued before it
-        is handled, reading on through empty reads until it arrives (a
-        multiprocessing.Queue's feeder writes it some time after put()); or,
-        stopped with no sentinel queued (the queue was full or closed), once
-        the queue is empty; or once the queue is closed under it. A record
-        get() cannot decode is reported and skipped.
+        Reads records and dispatches them to handlers until the sentinel,
+        reading on through empty reads (a multiprocessing.Queue's feeder
+        writes it some time after put()), or until the queue is closed under
+        it. A record get() cannot decode is reported and skipped. However
+        the loop ends, the thread closes the queue: this process queued
+        nothing after the sentinel, so its feeder has nothing left to write.
         """
+        try:
+            self._read()
+        finally:
+            self._queue.cancel_join_thread()
+            self._queue.close()
+
+    def _read(self) -> None:
+        """Handle records up to the sentinel, or until the queue is closed."""
         while True:
             try:
                 record = self._queue.get(timeout=0.5)
             except queue.Empty:
-                if self._stop_event.is_set() and not self._sentinel_queued:
-                    break
                 continue
             except Exception:
                 # multiprocessing.Queue unpickles in get(), so a bad record
                 # raises here too; a closed queue is told by the flag close()
                 # sets (private, but what get() itself checks), not the error
                 if getattr(self._queue, "_closed", False):
-                    break
+                    return
                 _report("decoding")
                 continue
             if record is None:  # the sentinel: shutdown
-                break
+                return
             try:
                 self._handle_record(record)
             except Exception:  # the listener thread outlives a bad record

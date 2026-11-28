@@ -112,6 +112,33 @@ class TestClose:
         assert listener.close(wait=_TIMEOUT)
         assert queue._closed
 
+    def test_a_listener_never_started_lets_the_feeder_end(self, queue, mock_logger):
+        """close() starts the listener, which reads what this process queued,
+        so the feeder blocked on the full pipe ends."""
+        for i in range(4):
+            queue.put(_record(i, "x" * 50_000))
+        listener = LogQueueListener(queue, mock_logger)
+        assert listener.close(wait=_TIMEOUT)
+        feeder = queue._thread
+        assert feeder is not None
+        feeder.join(_TIMEOUT)
+        assert not feeder.is_alive()
+
+    def test_a_stop_closes_the_queue_once_the_records_are_handled(
+        self, queue, mock_logger
+    ):
+        """The listener owns the queue: it closes it as it reads the
+        sentinel, after the last record, however it was stopped."""
+        handled: list[str] = []
+        listener = _listening(
+            queue, mock_logger, lambda r: handled.append(r.getMessage())
+        )
+        for i in range(3):
+            queue.put(_record(i))
+        listener.stop(timeout=_TIMEOUT)
+        assert handled == ["r0", "r1", "r2"]
+        assert queue._closed
+
     def test_a_closed_listener_cannot_start(self, queue, mock_logger):
         listener = LogQueueListener(queue, mock_logger)
         assert listener.close(wait=_TIMEOUT)
