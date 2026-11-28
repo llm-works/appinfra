@@ -226,6 +226,79 @@ class TestLogQueueListenerCloseQueue:
         thread.join(_TIMEOUT)
         assert queue._closed
 
+    def test_a_listener_never_started_does_not_wait_on_a_full_pipe(
+        self, queue, mock_logger
+    ):
+        """More is queued than the pipe holds, with no reader: the feeder
+        blocks on the pipe, and the close returns without waiting on it."""
+        for i in range(4):
+            queue.put(
+                logging.LogRecord("t", logging.INFO, "t.py", i, "x" * 50_000, (), None)
+            )
+        listener = LogQueueListener(queue, mock_logger)
+        stopping = threading.Thread(
+            target=listener.stop, kwargs={"close_queue": True}, daemon=True
+        )
+        stopping.start()
+        stopping.join(_TIMEOUT)
+        assert not stopping.is_alive()
+        assert queue._closed
+
+    def test_a_later_stop_does_not_withdraw_the_close(self, queue, mock_logger):
+        """The first stop() gives up on the join with the handler still on a
+        record; a second stop() that asks for no close leaves the first's
+        request standing."""
+        listener = LogQueueListener(queue, mock_logger)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(record: logging.LogRecord) -> None:
+            entered.set()
+            release.wait(_TIMEOUT)
+
+        listener._handle_record = slow
+        listener.start()
+        thread = listener._thread
+        queue.put(logging.LogRecord("t", logging.INFO, "t.py", 1, "r", (), None))
+        assert entered.wait(_TIMEOUT)
+        listener.stop(timeout=0, close_queue=True)
+        listener.stop(timeout=0)
+        release.set()
+        thread.join(_TIMEOUT)
+        assert not thread.is_alive()
+        assert queue._closed
+
+    def test_a_second_stop_leaves_the_close_to_the_running_listener(
+        self, queue, mock_logger
+    ):
+        """The first stop() gives up on the join with the handler still on a
+        record: a second stop() that asks for the close does not take the
+        listener for one never started and close the queue under it."""
+        listener = LogQueueListener(queue, mock_logger)
+        handled: list[str] = []
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_first(record: logging.LogRecord) -> None:
+            if not handled:
+                entered.set()
+                release.wait(_TIMEOUT)
+            handled.append(record.getMessage())
+
+        listener._handle_record = slow_first
+        listener.start()
+        thread = listener._thread
+        for i in range(3):
+            queue.put(
+                logging.LogRecord("t", logging.INFO, "t.py", i, f"r{i}", (), None)
+            )
+        assert entered.wait(_TIMEOUT)
+        listener.stop(timeout=0, close_queue=True)
+        listener.stop(timeout=0, close_queue=True)
+        assert not queue._closed
+        release.set()
+        thread.join(_TIMEOUT)
+        assert handled == ["r0", "r1", "r2"]
+        assert queue._closed
+
 
 class TestLogQueueListenerStopDrains:
     """stop() lets the listener handle every record queued before its sentinel."""

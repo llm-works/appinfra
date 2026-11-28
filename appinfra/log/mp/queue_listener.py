@@ -106,20 +106,32 @@ class LogQueueListener:
                 feeder, once the thread has handled every record before the
                 sentinel. The thread does it as it ends, so a drain that
                 outlasts *timeout* still loses no record, and the caller is
-                not held past *timeout*.
+                not held past *timeout*. With no listener thread running,
+                the queue is closed at once, without waiting on its feeder:
+                records queued then have no reader and are discarded.
         """
-        self._close_queue = close_queue
+        # A close once asked for stands: a later stop() does not withdraw it
+        self._close_queue = self._close_queue or close_queue
         self._stop_event.set()
+
+        if self._thread is None:  # nothing reads the queue: no sentinel
+            if close_queue:
+                self._discard()
+            return
 
         # Send sentinel to unblock queue.get(); the queue might be full or closed
         with contextlib.suppress(Exception):
             self._queue.put_nowait(None)
 
-        if self._thread is not None:
-            self._thread.join(timeout)
+        self._thread.join(timeout)
+        if not self._thread.is_alive():  # else it still drains: kept
             self._thread = None
-        elif close_queue:  # never started: nothing to drain
-            self._close()
+
+    def _discard(self) -> None:
+        """Close the queue without waiting on its feeder, which a full pipe
+        with no reader would block forever; what it holds is dropped."""
+        self._queue.cancel_join_thread()
+        self._queue.close()
 
     def _close(self) -> None:
         """Close the queue and join its feeder thread."""
