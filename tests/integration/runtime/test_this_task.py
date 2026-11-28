@@ -15,7 +15,16 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger, LoggerExistsError
-from appinfra.runtime import Chan, Runtime, Spawner, Task, TaskContext, this_task
+from appinfra.runtime import (
+    Chan,
+    Runtime,
+    Spawner,
+    StopToken,
+    Task,
+    TaskContext,
+    TaskDone,
+    this_task,
+)
 from tests.helpers.lg import quiet_lg
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -143,6 +152,16 @@ class TestThisTask:
             t.wait(timeout=DUE)
         assert all(s is lg for s in seen)
 
+    def test_it_is_built_from_its_four_fields(self, lg: Logger) -> None:
+        """A context made by hand, a test's fake say, takes the fields it
+        shows; two alike compare equal; it has no runtime to spawn on."""
+        token = StopToken()
+        made = TaskContext(1, "fake", lg, token)
+        assert made == TaskContext(1, "fake", lg, token)
+        assert TaskContext.__match_args__ == ("id", "name", "lg", "token")
+        with pytest.raises(RuntimeError, match="no runtime to spawn on"):
+            made.spawn(echoes)
+
     def test_it_is_a_frozen_context(self, rt: Runtime) -> None:
         me = rt.spawn(this_task).wait(timeout=DUE)
         assert isinstance(me, TaskContext)
@@ -164,6 +183,17 @@ class TestSpawner:
 
     def test_a_runtime_is_a_spawner(self, rt: Runtime) -> None:
         assert spawn_through(rt).wait(timeout=DUE) == ("spawned",)
+
+    def test_done_goes_through_a_spawner(self, rt: Runtime) -> None:
+        """done is typed through the protocol: mypy checks it is a Chan of
+        TaskDone."""
+        ends: Chan[TaskDone] = Chan(1)
+
+        def spawns_detached(spawner: Spawner) -> None:
+            spawner.spawn(echoes, "detached", done=ends)
+
+        rt.spawn(lambda: spawns_detached(this_task())).wait(timeout=DUE)
+        assert ends.recv(timeout=DUE).result == ("detached",)
 
     def test_a_spawned_task_stops_with_its_spawner(self, rt: Runtime) -> None:
         """No orphans: cancelling the spawner stops what it spawned."""

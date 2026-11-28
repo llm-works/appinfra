@@ -14,11 +14,13 @@ import functools
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
 from typing import Any, Protocol, final
 
 from ..log import Logger
+from .chan import Chan
+from .current import _token
 from .errors import StoppedError
 from .stop import StopToken
 
@@ -34,7 +36,7 @@ class Spawner(Protocol):
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        done: Any = None,  # Chan[TaskDone] | None: chan imports this module
+        done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
     ) -> Task:
@@ -52,7 +54,7 @@ class _TokenSpawner(Spawner, Protocol):
         *args: Any,
         name: str | None = None,
         token: StopToken | None = None,
-        done: Any = None,
+        done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
     ) -> Task:
@@ -80,14 +82,19 @@ class TaskContext:
     name: str | None
     lg: Logger
     token: StopToken
-    _spawner: _TokenSpawner | None = field(repr=False)
+    # The runtime it spawns on: not one of the fields, set once by
+    # _Task.bind() before the launch; None in a process task's child, or
+    # in a context made by hand
+    _spawner: _TokenSpawner | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def spawn(
         self,
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        done: Any = None,
+        done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
     ) -> Task:
@@ -98,12 +105,13 @@ class TaskContext:
 
         Raises:
             RuntimeError: In a process task's child, whose runtime is in the
-                parent; and as Runtime.spawn() raises.
+                parent, or in a context made by hand; and as Runtime.spawn()
+                raises.
         """
         if self._spawner is None:
             raise RuntimeError(
-                "a process task's child has no runtime of its own; its "
-                "runtime is in the parent"
+                "no runtime to spawn on: a process task's child has no "
+                "runtime of its own"
             )
         return self._spawner.spawn(
             fn,
@@ -146,12 +154,6 @@ def this_task() -> TaskContext:
         return _current.get().context
     except LookupError:
         raise RuntimeError("this_task() called outside a task") from None
-
-
-def _current_token() -> StopToken | None:
-    """The token of the task the caller runs in, or None outside a task."""
-    running = _current.get(None)
-    return None if running is None else running.context.token
 
 
 def _in_task(t: _Task) -> bool:
@@ -481,8 +483,8 @@ class _Task(ABC):
         self._args = args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
-        # Its runtime once bind() names it: a process task's child has none
-        context = TaskContext(task_id, name, lg, token, None)
+        self._context.run(_token.set, token)
+        context = TaskContext(task_id, name, lg, token)
         self._context.run(_current.set, _Running(context, weakref.ref(self)))
         # The outcome
         self.result: Any = None
@@ -496,9 +498,8 @@ class _Task(ABC):
         # Wakes the awaits waiting for the end; created by the first, as
         # most tasks are not awaited
         self.wakes: list[Callable[[], None]] | None = None
-        # spawn()'s done Chan: typed in Runtime.spawn(), as chan imports this
-        # module
-        self.done_chan: Any = None
+        # spawn()'s done Chan
+        self.done_chan: Chan[TaskDone] | None = None
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here: the call's
@@ -510,10 +511,11 @@ class _Task(ABC):
 
     def bind(self, runtime: _TokenSpawner) -> None:
         """Make *runtime* the one this_task().spawn() spawns on in the call;
-        by the runtime that made the task, before its launch."""
-        running = self._context.run(_current.get)
-        context = replace(running.context, _spawner=runtime)
-        self._context.run(_current.set, _Running(context, running.task))
+        by the runtime that made the task, before its launch. Set in place,
+        frozen as the context is: nothing has seen it yet, and _spawner is
+        not one of its fields."""
+        context = self._context.run(_current.get).context
+        object.__setattr__(context, "_spawner", runtime)
 
     @abstractmethod
     def launch(self) -> None:
