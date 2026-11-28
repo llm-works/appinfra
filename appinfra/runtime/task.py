@@ -100,8 +100,8 @@ class TaskContext:
     ) -> Task:
         """Call *fn*(*args*) as a task on the runtime this one runs on, as
         Runtime.spawn() does. Its token derives from this task's, whichever
-        thread makes the call: cancelling this task stops it, and no task
-        spawned here outlives it.
+        thread makes the call: when this task ends or is cancelled, the
+        spawned task is told to stop. This task does not wait for it to end.
 
         Raises:
             RuntimeError: In a process task's child, whose runtime is in the

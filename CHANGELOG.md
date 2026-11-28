@@ -47,8 +47,8 @@ For API stability guarantees and deprecation policy, see
   a shared event loop, any other on a thread of its own) and returns its `Task`: `wait()`, or
   `await task` on any event loop, as often as wanted; `cancel()`, `alive()`, `detach()`. Inside a
   task, `this_task()` returns its `TaskContext`: id, name, logger and token, and `spawn()` for
-  tasks stopped with it (a `Spawner`, as `Runtime` is); a task its stop ended without a result
-  raises `StoppedError`. A task on a thread or the loop runs in a copy of the spawner's
+  tasks told to stop when it ends (a `Spawner`, as `Runtime` is); a task its stop ended without a
+  result raises `StoppedError`. A task on a thread or the loop runs in a copy of the spawner's
   `contextvars`.
 - `Runtime.spawn(..., derive_lg="worker")`: the task logs through `<runtime lg>/worker`, its own
   logger; without it, through the runtime's. A process task's child logs too, its records emitted

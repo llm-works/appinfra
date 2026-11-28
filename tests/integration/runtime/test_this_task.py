@@ -209,6 +209,15 @@ class TestSpawner:
         outer.cancel()
         assert inner.wait(timeout=DUE) is True
 
+    def test_a_spawned_task_is_told_to_stop_when_its_spawner_returns(
+        self, rt: Runtime
+    ) -> None:
+        """A spawner that ends by itself stops the token of what it spawned;
+        it does not wait for it."""
+        outer = rt.spawn(lambda: this_task().spawn(stops_with_its_spawner))
+        inner = outer.wait(timeout=DUE)
+        assert inner.wait(timeout=DUE) is True
+
     def test_a_context_used_elsewhere_spawns_under_its_own_task(
         self, rt: Runtime
     ) -> None:
