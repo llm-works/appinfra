@@ -76,6 +76,8 @@ class LogQueueListener:
         self._respect_handler_level = respect_handler_level
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        # stop() queued its sentinel: the listener reads on until it arrives
+        self._sentinel_queued = False
 
     def start(self) -> None:
         """
@@ -88,6 +90,7 @@ class LogQueueListener:
             return  # Already running
 
         self._stop_event.clear()
+        self._sentinel_queued = False
         self._thread = threading.Thread(target=self._listen, daemon=True)
         self._thread.start()
 
@@ -102,11 +105,13 @@ class LogQueueListener:
             timeout: Maximum seconds to wait for thread to finish; None
                 waits until it has handled every record before the sentinel
         """
-        self._stop_event.set()
-
-        # Send sentinel to unblock queue.get(); the queue might be full or closed
+        # Send sentinel to unblock queue.get(); the queue might be full or
+        # closed. Whether it went in is known before the stop is: a listener
+        # that sees the stop also sees whether to wait for the sentinel
         with contextlib.suppress(Exception):
             self._queue.put_nowait(None)
+            self._sentinel_queued = True
+        self._stop_event.set()
 
         if self._thread is not None:
             self._thread.join(timeout)
@@ -118,15 +123,17 @@ class LogQueueListener:
 
         Continuously reads from the queue and dispatches records to handlers.
         Exits on the sentinel stop() posts, once every record queued before it
-        is handled; or, stopped with no sentinel queued (the queue was full or
-        closed), once the queue is empty; or once the queue is closed under
-        it. A record get() cannot decode is reported and skipped.
+        is handled, reading on through empty reads until it arrives (a
+        multiprocessing.Queue's feeder writes it some time after put()); or,
+        stopped with no sentinel queued (the queue was full or closed), once
+        the queue is empty; or once the queue is closed under it. A record
+        get() cannot decode is reported and skipped.
         """
         while True:
             try:
                 record = self._queue.get(timeout=0.5)
             except queue.Empty:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() and not self._sentinel_queued:
                     break
                 continue
             except Exception:

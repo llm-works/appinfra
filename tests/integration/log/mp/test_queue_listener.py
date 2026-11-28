@@ -209,7 +209,57 @@ class TestLogQueueListenerDecodeErrors:
         assert not thread.is_alive()
 
 
+class LaggingQueue:
+    """A queue whose next read comes up empty once told to lag, as a
+    multiprocessing.Queue does while its feeder has yet to write."""
+
+    def __init__(self) -> None:
+        self._items: queue_module.Queue[logging.LogRecord | None] = queue_module.Queue()
+        self.lagging = False
+
+    def put_nowait(self, item: logging.LogRecord | None) -> None:
+        self._items.put_nowait(item)
+
+    def get(self, timeout: float) -> logging.LogRecord | None:
+        if self.lagging:
+            self.lagging = False
+            raise queue_module.Empty
+        return self._items.get(timeout=timeout)
+
+
 class TestLogQueueListenerStopDrains:
+    def test_a_record_the_feeder_has_yet_to_write_is_handled(self, mock_logger):
+        """stop() queued its sentinel, and the next read comes up empty: the
+        listener reads on, as the sentinel and the record ahead of it are
+        still to arrive."""
+        records = LaggingQueue()
+        listener = LogQueueListener(records, mock_logger)
+        handled: list[str] = []
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_first(record: logging.LogRecord) -> None:
+            if not handled:
+                entered.set()
+                release.wait(_TIMEOUT)
+            handled.append(record.getMessage())
+
+        listener._handle_record = slow_first
+        listener.start()
+        thread = listener._thread
+        records.put_nowait(
+            logging.LogRecord("t", logging.INFO, "t.py", 0, "r0", (), None)
+        )
+        assert entered.wait(_TIMEOUT)
+        records.put_nowait(
+            logging.LogRecord("t", logging.INFO, "t.py", 1, "r1", (), None)
+        )
+        records.lagging = True
+        listener.stop(timeout=0)
+        release.set()
+        thread.join(_TIMEOUT)
+        assert not thread.is_alive()
+        assert handled == ["r0", "r1"]
+
     """stop() lets the listener handle every record queued before its sentinel."""
 
     def test_records_queued_behind_a_slow_one_are_handled(self, mock_logger):
