@@ -451,7 +451,10 @@ class Logger(logging.Logger):
             listener.start()
 
             worker_config = parent_lg.queue_config(queue)
-            Process(target=worker_main, args=(worker_config,)).start()
+            worker = Process(target=worker_main, args=(worker_config,))
+            worker.start()
+            worker.join()
+            listener.close()  # handles the worker's last records, closes the queue
 
             # Worker process
             def worker_main(config):
