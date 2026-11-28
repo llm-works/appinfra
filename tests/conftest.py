@@ -17,6 +17,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from hypothesis import settings
 
 from tests.helpers.pg.probe import (
     PG_SKIP_REASON,
@@ -25,6 +26,11 @@ from tests.helpers.pg.probe import (
     probe,
     resolve_pgserver_endpoint,
 )
+
+# Property tests check behaviour, not speed: Hypothesis's default deadline per
+# example is a wall-clock bound, which a stalled worker on a shared runner breaks
+settings.register_profile("appinfra", deadline=None)
+settings.load_profile("appinfra")
 
 # =============================================================================
 # Plugin Registration

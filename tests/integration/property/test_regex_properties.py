@@ -48,9 +48,11 @@ class TestRegexProperties:
     @settings(max_examples=50)
     def test_valid_patterns_work(self, pattern: str, text: str) -> None:
         """Valid simple patterns should compile and match without issues."""
-        compiled = safe_compile(pattern, timeout=0.1)
+        # The timeout only guards against a hang: a tight one fails on a stalled
+        # worker, not on the regex (its own behaviour is tested in performance)
+        compiled = safe_compile(pattern, timeout=5.0)
         # Should not raise - just test it completes
-        safe_match(compiled, text, timeout=0.1)
+        safe_match(compiled, text, timeout=5.0)
 
     @given(length=st.integers(min_value=1001, max_value=2000))
     def test_long_patterns_rejected(self, length: int) -> None:

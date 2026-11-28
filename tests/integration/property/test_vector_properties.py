@@ -48,7 +48,7 @@ def _apply(
     )
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=60)
 @given(
     seed=st.integers(0, 2**16),
     size=st.sampled_from([0, 5, 300, 6000]),
@@ -67,7 +67,7 @@ def test_edits_match_a_fresh_build(seed: int, size: int, edits: list) -> None:  
     assert vector.assign(model) is vector
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=60)
 @given(
     seed=st.integers(0, 2**16),
     size=st.sampled_from([0, 5, 300, 6000]),
