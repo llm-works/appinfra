@@ -162,7 +162,8 @@ For API stability guarantees and deprecation policy, see
 - An ended `appinfra.runtime` task, a failed `ready()` and a stopped service no longer keep their
   arguments in a reference cycle: they are freed once dropped, not at the next garbage collection.
 - Timeouts from `safe_compile`/`safe_match`, shutdown phases and the database handler's critical
-  flush are no longer lost when they fire inside a finalizer or gc callback: the block raises.
+  flush are no longer lost when they fire inside a finalizer or gc callback, or are caught inside
+  the block: the block raises.
 
 ## [0.15.0] - 2026-11-11
 

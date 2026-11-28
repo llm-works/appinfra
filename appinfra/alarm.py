@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import FrameType
+from typing import Any
 
 
 def _can_arm() -> bool:
@@ -21,6 +22,19 @@ def _can_arm() -> bool:
         hasattr(signal, "SIGALRM")
         and threading.current_thread() is threading.main_thread()
     )
+
+
+def _disarm(
+    previous: Callable[[int, FrameType | None], Any] | int | signal.Handlers | None,
+) -> None:
+    """Disarm the timer, then restore *previous*, however the disarm ends: an
+    expiry landing here raises from it, and the previous handler still goes
+    back. Restoring first would let a late expiry reach that handler, by
+    default one that terminates the process."""
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
 
 
 @contextmanager
@@ -63,7 +77,6 @@ def alarm_timeout(
         signal.setitimer(signal.ITIMER_REAL, seconds)
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        _disarm(previous)
     if fired:  # the block ended normally: its expiry was swallowed
         raise make_exc()
