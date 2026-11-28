@@ -7,6 +7,7 @@ and close() called from several threads at once."""
 from __future__ import annotations
 
 import logging
+import queue as queue_module
 import threading
 from collections.abc import Callable
 from multiprocessing import Queue
@@ -138,6 +139,34 @@ class TestClose:
         listener.stop(timeout=_TIMEOUT)
         assert handled == ["r0", "r1", "r2"]
         assert queue._closed
+
+    def test_a_sentinel_a_full_queue_refused_is_posted_by_a_later_call(
+        self, mock_logger
+    ):
+        """A bounded queue, full when stop() runs, refuses the sentinel: stop()
+        raises Full, and a later close() posts it once there is room."""
+        records: Any = Queue(1)
+        handled: list[str] = []
+        entered, release, second = (threading.Event() for _ in range(3))
+
+        def handle(record: logging.LogRecord) -> None:
+            if not handled:
+                entered.set()
+                release.wait(_TIMEOUT)
+            handled.append(record.getMessage())
+            if len(handled) == 2:
+                second.set()
+
+        listener = _listening(records, mock_logger, handle)
+        records.put(_record(0))
+        assert entered.wait(_TIMEOUT)
+        records.put(_record(1))  # the queue is full
+        with pytest.raises(queue_module.Full):
+            listener.stop(timeout=0)
+        release.set()
+        assert second.wait(_TIMEOUT)
+        assert listener.close(wait=_TIMEOUT)
+        assert handled == ["r0", "r1"]
 
     def test_a_closed_listener_cannot_start(self, queue, mock_logger):
         listener = LogQueueListener(queue, mock_logger)

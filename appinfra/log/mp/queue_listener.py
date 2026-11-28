@@ -162,11 +162,13 @@ class LogQueueListener:
 
     def _post_sentinel(self) -> None:
         """Post the sentinel, once, with the lock held. An unbounded queue
-        takes it; a queue already closed has no reader left to stop."""
+        takes it; a queue already closed has no reader left to stop. It is
+        recorded only once in, so a later call retries one a full queue
+        refused."""
         if not self._stopping:
-            self._stopping = True
             with contextlib.suppress(ValueError, OSError):
                 self._queue.put_nowait(None)
+                self._stopping = True
 
     def _join(self, thread: threading.Thread, wait: float | None) -> bool:
         """Wait up to *wait* for *thread*, unless this is it (a handler
