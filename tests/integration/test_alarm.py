@@ -7,6 +7,8 @@ Expiry is mostly exercised by calling the installed handler directly;
 test_expiry_interrupts_a_blocked_wait lets the kernel deliver SIGALRM.
 """
 
+import contextlib
+import gc
 import signal
 import threading
 from collections.abc import Iterator
@@ -53,6 +55,76 @@ def test_expiry_interrupts_a_blocked_wait() -> None:
 def test_expiry_raises_the_given_exception() -> None:
     with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
         _fire_installed_handler()
+
+
+class _ExpiresOnDel:
+    """Fires the installed handler from __del__, where Python reports the
+    exception it raises as unraisable and goes on."""
+
+    def __del__(self) -> None:
+        _fire_installed_handler()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_an_expiry_swallowed_by_a_finalizer_is_raised_at_the_end() -> None:
+    """The expiry lands in a __del__: its exception is lost there, and the
+    block runs on to its end, which raises it."""
+    with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+        obj = _ExpiresOnDel()
+        del obj
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_an_expiry_swallowed_by_a_gc_callback_is_raised_at_the_end() -> None:
+    """The expiry lands in a gc callback, as it can on a collection the block
+    triggers: lost there, raised at the block's end. The callback is added
+    inside the block, so no collection before the handler is installed can
+    use it up."""
+    armed = [True]
+
+    def in_gc(phase: str, info: dict[str, Any]) -> None:
+        if phase == "start" and armed[0]:
+            armed[0] = False
+            _fire_installed_handler()
+
+    with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+        gc.callbacks.append(in_gc)
+        try:
+            gc.collect()
+        finally:
+            gc.callbacks.remove(in_gc)
+
+
+def test_an_expiry_the_block_catches_is_raised_at_the_end() -> None:
+    """The block catches the timeout and carries on: its deadline has still
+    passed, so the block ends with it."""
+    with (
+        pytest.raises(_ExpiredError),
+        alarm_timeout(5.0, _ExpiredError),
+        contextlib.suppress(_ExpiredError),  # the block catches it
+    ):
+        _fire_installed_handler()
+
+
+def test_an_expiry_as_the_timer_is_disarmed_still_restores_the_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timer fires as the block ends: the handler raises inside the
+    finally, right after the disarm, and the previous handler is put back
+    all the same."""
+    signal.signal(signal.SIGALRM, _sentinel_handler)
+    real_setitimer = signal.setitimer
+
+    def setitimer(which: int, seconds: float, *args: float) -> tuple[float, float]:
+        result = real_setitimer(which, seconds, *args)
+        if seconds == 0:
+            _fire_installed_handler()
+        return result
+
+    monkeypatch.setattr(signal, "setitimer", setitimer)
+    with pytest.raises(_ExpiredError), alarm_timeout(5.0, _ExpiredError):
+        pass
+    assert signal.getsignal(signal.SIGALRM) is _sentinel_handler
 
 
 def test_disarms_the_timer_after_the_block() -> None:

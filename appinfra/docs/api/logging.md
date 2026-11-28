@@ -398,8 +398,8 @@ for p in processes:
 for p in processes:
     p.join()
 
-# Stop listener when done
-listener.stop()
+# Handle the workers' last records, then close the queue
+listener.close()
 ```
 
 **Key points:**
@@ -411,6 +411,10 @@ listener.stop()
 - `MPQueueHandler` automatically formats exceptions before pickling (traceback preserved)
 - `LogQueueListener` runs in a background daemon thread
 - Records are dispatched to the parent logger's handlers
+- `listener.close(wait=5.0)` handles every record queued before it, then closes the queue; it
+  waits at most `wait` seconds while the rest finishes in the background, and returns whether it
+  is done. A later `close()` waits for the same close; `start()`, `stop()` and `close()` may be
+  called from several threads at once
 
 **With pattern-based level rules:**
 
