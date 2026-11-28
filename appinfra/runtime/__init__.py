@@ -21,6 +21,7 @@ from .runtime import Runtime, process_context
 from .stop import StopToken
 from .task import (
     ProcessDetail,
+    Spawner,
     Task,
     TaskContext,
     TaskDone,
@@ -43,6 +44,7 @@ __all__ = [
     "Runtime",
     "StopToken",
     "ProcessExitError",
+    "Spawner",
     "StoppedError",
     "Task",
     "TaskContext",

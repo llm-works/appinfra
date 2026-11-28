@@ -14,7 +14,7 @@ import functools
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from types import CodeType, FunctionType, TracebackType
 from typing import Any, Protocol, final
 
@@ -23,9 +23,47 @@ from .errors import StoppedError
 from .stop import StopToken
 
 
+class Spawner(Protocol):
+    """What can spawn tasks, and nothing else: a Runtime, or this_task(),
+    whose tasks derive from the calling task's token. Code that only spawns
+    takes a Spawner, and gets no way to stop or restart the runtime under
+    the tasks it runs on."""
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Any = None,  # Chan[TaskDone] | None: chan imports this module
+        process: bool = False,
+        derive_lg: str | None = None,
+    ) -> Task:
+        """Call *fn*(*args*) as a task; as Runtime.spawn()."""
+        ...
+
+
+class _TokenSpawner(Spawner, Protocol):
+    """A Runtime as a task's context holds it: its spawn() also takes the
+    token the new task derives from."""
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        token: StopToken | None = None,
+        done: Any = None,
+        process: bool = False,
+        derive_lg: str | None = None,
+    ) -> Task:
+        """Call *fn*(*args*) as a task, derived from *token*."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class TaskContext:
-    """Who the task the code runs in is, as this_task() returns it.
+    """Who the task the code runs in is, as this_task() returns it; a
+    Spawner too, for the tasks it starts.
 
     Attributes:
         id: The id the runtime assigned it.
@@ -42,6 +80,40 @@ class TaskContext:
     name: str | None
     lg: Logger
     token: StopToken
+    _spawner: _TokenSpawner | None = field(repr=False)
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Any = None,
+        process: bool = False,
+        derive_lg: str | None = None,
+    ) -> Task:
+        """Call *fn*(*args*) as a task on the runtime this one runs on, as
+        Runtime.spawn() does. Its token derives from this task's, whichever
+        thread makes the call: cancelling this task stops it, and no task
+        spawned here outlives it.
+
+        Raises:
+            RuntimeError: In a process task's child, whose runtime is in the
+                parent; and as Runtime.spawn() raises.
+        """
+        if self._spawner is None:
+            raise RuntimeError(
+                "a process task's child has no runtime of its own; its "
+                "runtime is in the parent"
+            )
+        return self._spawner.spawn(
+            fn,
+            *args,
+            name=name,
+            token=self.token,
+            done=done,
+            process=process,
+            derive_lg=derive_lg,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,7 +481,8 @@ class _Task(ABC):
         self._args = args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
-        context = TaskContext(task_id, name, lg, token)
+        # Its runtime once bind() names it: a process task's child has none
+        context = TaskContext(task_id, name, lg, token, None)
         self._context.run(_current.set, _Running(context, weakref.ref(self)))
         # The outcome
         self.result: Any = None
@@ -434,6 +507,13 @@ class _Task(ABC):
         assert fn is not None, "a task's function is called once"
         self._fn, self._args = None, ()
         return fn, args
+
+    def bind(self, runtime: _TokenSpawner) -> None:
+        """Make *runtime* the one this_task().spawn() spawns on in the call;
+        by the runtime that made the task, before its launch."""
+        running = self._context.run(_current.get)
+        context = replace(running.context, _spawner=runtime)
+        self._context.run(_current.set, _Running(context, running.task))
 
     @abstractmethod
     def launch(self) -> None:

@@ -206,6 +206,7 @@ class Runtime:
             except BaseException:  # e.g. derive_lg's name held by a library's logger
                 token.detach()
                 raise
+            t.bind(self)
             t.done_chan = done
             t.detached = done is not None
             self._tasks[task_id] = t

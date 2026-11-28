@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger, LoggerExistsError
-from appinfra.runtime import Chan, Runtime, TaskContext, this_task
+from appinfra.runtime import Chan, Runtime, Spawner, Task, TaskContext, this_task
 from tests.helpers.lg import quiet_lg
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -88,6 +88,29 @@ def echoes(*args: Any) -> tuple[Any, ...]:
     return args
 
 
+def spawn_in_child() -> str:
+    """In a child: why this_task().spawn() is refused; the rest of the
+    context still answers."""
+    me = this_task()
+    assert me.id and me.lg and not me.token.is_set()
+    try:
+        me.spawn(echoes)
+    except RuntimeError as e:
+        return str(e)
+    return "no error"
+
+
+def stops_with_its_spawner() -> bool:
+    """True once this task's token is stopped; False if DUE passes first."""
+    return this_task().token.wait(DUE)
+
+
+def spawn_through(spawner: Spawner) -> Task:
+    """Spawn through anything that spawns: typed, so mypy checks that both a
+    Runtime and this_task() are a Spawner."""
+    return spawner.spawn(echoes, "spawned")
+
+
 def spawns_a_logging_child(message: str) -> str:
     """In a child: a runtime of its own on this task's logger, and a process
     task on it that logs *message* under a derived name; returns that name."""
@@ -125,6 +148,70 @@ class TestThisTask:
         assert isinstance(me, TaskContext)
         with pytest.raises(AttributeError):
             me.id = 0  # type: ignore[misc]
+
+
+class TestSpawner:
+    def test_a_thread_task_spawns_through_its_context(self, rt: Runtime) -> None:
+        inner = rt.spawn(lambda: spawn_through(this_task())).wait(timeout=DUE)
+        assert inner.wait(timeout=DUE) == ("spawned",)
+
+    def test_a_loop_task_spawns_through_its_context(self, rt: Runtime) -> None:
+        async def spawns() -> Task:
+            return spawn_through(this_task())
+
+        inner = rt.spawn(spawns).wait(timeout=DUE)
+        assert inner.wait(timeout=DUE) == ("spawned",)
+
+    def test_a_runtime_is_a_spawner(self, rt: Runtime) -> None:
+        assert spawn_through(rt).wait(timeout=DUE) == ("spawned",)
+
+    def test_a_spawned_task_stops_with_its_spawner(self, rt: Runtime) -> None:
+        """No orphans: cancelling the spawner stops what it spawned."""
+        spawned: Chan[Task] = Chan(1)
+
+        def spawner() -> None:
+            me = this_task()
+            spawned.send(me.spawn(stops_with_its_spawner))
+            me.token.wait()
+
+        outer = rt.spawn(spawner)
+        inner = spawned.recv(timeout=DUE)
+        outer.cancel()
+        assert inner.wait(timeout=DUE) is True
+
+    def test_a_context_used_elsewhere_spawns_under_its_own_task(
+        self, rt: Runtime
+    ) -> None:
+        """The token comes from the context, not from the calling thread: a
+        context handed to a plain thread still spawns under its task."""
+        contexts: Chan[TaskContext] = Chan(1)
+
+        def holder() -> None:
+            me = this_task()
+            contexts.send(me)
+            me.token.wait()
+
+        outer = rt.spawn(holder)
+        context = contexts.recv(timeout=DUE)
+        spawned: list[Task] = []
+        caller = threading.Thread(
+            target=lambda: spawned.append(context.spawn(stops_with_its_spawner))
+        )
+        caller.start()
+        caller.join(DUE)
+        outer.cancel()
+        assert spawned[0].wait(timeout=DUE) is True
+
+    def test_a_process_tasks_child_cannot_spawn(self, rt: Runtime) -> None:
+        message = rt.spawn(spawn_in_child, process=True).wait(timeout=DUE)
+        assert "no runtime of its own" in message
+
+    def test_the_context_exposes_no_runtime(self, rt: Runtime) -> None:
+        """Only spawn(): nothing that could stop or restart the runtime the
+        task runs on."""
+        me = rt.spawn(this_task).wait(timeout=DUE)
+        for name in ("runtime", "stop", "start"):
+            assert not hasattr(me, name)
 
 
 class TestDeriveLg:
