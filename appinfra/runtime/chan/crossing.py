@@ -21,6 +21,7 @@ Internal: the process task uses it."""
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Iterator
 from multiprocessing.context import BaseContext
 from typing import Any
@@ -36,6 +37,10 @@ _RELAYED = (
     "a proxy crosses to a process task only from its Chan's home, not on to "
     "a third process"
 )
+
+# Seconds a run's end waits for the child's records to be handled; past it,
+# their handling goes on, and the queue is closed after, on a thread of its own
+_DRAIN_WAIT = 5.0
 
 # The config of the logger carried over to a child, and that logger's name
 Carried = tuple[dict[str, Any], str]
@@ -95,24 +100,34 @@ class Crossing:
         """End the run's link and the forwarding of the child's records,
         once the child has ended: every frame it sent (a close or a Release
         it posted last) is handled first. The queue is let go here, and
-        closed explicitly: by the listener once it has handled the child's
-        last record, so none is dropped however long their handling takes.
-        The crossing can outlive the run (a task's error keeps the frame that
-        holds it), and a queue left to the cyclic collector frees its
-        semaphores wherever that runs, inside the resource tracker too, which
-        refuses the reentrant call."""
+        closed explicitly, once every record the child sent is handled: none
+        is dropped however long their handling takes, and the run's end
+        waits on it for _DRAIN_WAIT at most. The crossing can outlive the run
+        (a task's error keeps the frame that holds it), and a queue left to
+        the cyclic collector frees its semaphores wherever that runs, inside
+        the resource tracker too, which refuses the reentrant call."""
         try:
             self.handed()  # a child that never started: its end goes too
             if self._opened is not None:
                 self._opened[0].finish()
         finally:
-            if self._listener is not None:
-                # The listener closes the queue once it has handled every
-                # record the child sent, though that outlast stop()'s join
-                self._listener.stop(close_queue=True)
-            elif self._queue is not None:  # its listener never made: nothing fed it
-                self._queue.close()
+            self._close_records()
             self._opened = self._listener = self._queue = self._carried = None
+
+    def _close_records(self) -> None:
+        """Stop forwarding the child's records and close their queue, on a
+        thread of its own once their handling outlasts _DRAIN_WAIT."""
+        if self._listener is not None:
+            closer = threading.Thread(
+                target=_drain_and_close,
+                args=(self._listener, self._queue),
+                name="crossing-close",
+                daemon=True,
+            )
+            closer.start()
+            closer.join(_DRAIN_WAIT)
+        elif self._queue is not None:  # its listener never made: nothing fed it
+            self._queue.close()
 
     def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
         """The reduction of *chan*: its id at the run's home, with the
@@ -142,6 +157,15 @@ class _Child:
 
     lg: Logger | None = None
     endpoint: Endpoint | None = None
+
+
+def _drain_and_close(listener: LogQueueListener, records: Any) -> None:
+    """Stop *listener* once it has handled every record queued before its
+    sentinel, however long that takes; then close *records* and join its
+    feeder. Nothing closes the queue under the listener."""
+    listener.stop(timeout=None)
+    records.close()
+    records.join_thread()
 
 
 def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:

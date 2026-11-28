@@ -76,8 +76,6 @@ class LogQueueListener:
         self._respect_handler_level = respect_handler_level
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
-        # Set by stop(close_queue=True): the thread closes the queue as it ends
-        self._close_queue = False
 
     def start(self) -> None:
         """
@@ -93,7 +91,7 @@ class LogQueueListener:
         self._thread = threading.Thread(target=self._listen, daemon=True)
         self._thread.start()
 
-    def stop(self, timeout: float = 5.0, close_queue: bool = False) -> None:
+    def stop(self, timeout: float | None = 5.0) -> None:
         """
         Stop the listener thread gracefully.
 
@@ -101,52 +99,20 @@ class LogQueueListener:
         the thread to finish.
 
         Args:
-            timeout: Maximum seconds to wait for thread to finish
-            close_queue: Close the multiprocessing queue, and join its
-                feeder, once the thread has handled every record before the
-                sentinel. The thread does it as it ends, so a drain that
-                outlasts *timeout* still loses no record, and the caller is
-                not held past *timeout*. With no listener thread running,
-                the queue is closed at once, without waiting on its feeder:
-                records queued then have no reader and are discarded.
+            timeout: Maximum seconds to wait for thread to finish; None
+                waits until it has handled every record before the sentinel
         """
-        # A close once asked for stands: a later stop() does not withdraw it
-        self._close_queue = self._close_queue or close_queue
         self._stop_event.set()
-
-        if self._thread is None:  # nothing reads the queue: no sentinel
-            if close_queue:
-                self._discard()
-            return
 
         # Send sentinel to unblock queue.get(); the queue might be full or closed
         with contextlib.suppress(Exception):
             self._queue.put_nowait(None)
 
-        self._thread.join(timeout)
-        if not self._thread.is_alive():  # else it still drains: kept
+        if self._thread is not None:
+            self._thread.join(timeout)
             self._thread = None
 
-    def _discard(self) -> None:
-        """Close the queue without waiting on its feeder, which a full pipe
-        with no reader would block forever; what it holds is dropped."""
-        self._queue.cancel_join_thread()
-        self._queue.close()
-
-    def _close(self) -> None:
-        """Close the queue and join its feeder thread."""
-        self._queue.close()
-        self._queue.join_thread()
-
     def _listen(self) -> None:
-        """Run the listener loop, then close the queue if stop() asked to."""
-        try:
-            self._drain()
-        finally:
-            if self._close_queue:
-                self._close()
-
-    def _drain(self) -> None:
         """
         Main listener loop - runs in background thread.
 
