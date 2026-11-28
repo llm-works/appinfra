@@ -77,7 +77,6 @@ class TestLogQueueListenerStartStop:
         listener.stop()
 
         assert not listener.is_alive
-        assert listener._thread is None
 
     def test_stop_without_start(self, listener):
         """Test stop is safe when not started."""

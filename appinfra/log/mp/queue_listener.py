@@ -81,8 +81,7 @@ class LogQueueListener:
         self._stop_event = threading.Event()
         # stop() queued its sentinel: the listener reads on until it arrives
         self._sentinel_queued = False
-        # Guards _thread and _closer: each call reads them once, under it
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # guards _thread and _closer
         self._closer: threading.Thread | None = None  # set by the first close()
 
     def start(self) -> None:
@@ -118,23 +117,22 @@ class LogQueueListener:
         """
         with self._lock:
             thread = self._thread
-            self._post_stop()
+            # The queue might be full or closed. Whether the sentinel went
+            # in is set before the stop: a listener that sees the stop also
+            # sees whether to wait for the sentinel
+            with contextlib.suppress(Exception):
+                self._queue.put_nowait(None)
+                self._sentinel_queued = True
+            self._stop_event.set()
         if thread is not None:
             thread.join(timeout)
-            with self._lock:  # one still draining past the join is kept
-                if self._thread is thread and not thread.is_alive():
-                    self._thread = None
 
     def close(self, wait: float | None = 5.0) -> bool:
         """
         Stop the listener once it has handled every record queued before
-        the call, then close the queue; terminal.
-
-        The close runs on a thread of its own, started by the first call;
-        each call, the first or a later one, waits for it up to *wait*
-        seconds, so a handler that blocks holds no caller past that. With
-        no listener thread running, nothing reads the queue: what it holds
-        is discarded, and the close does not wait on its feeder.
+        the call, then close the queue; terminal. The first call starts the
+        close on a thread of its own; every call waits for it up to *wait*
+        seconds.
 
         Args:
             wait: Maximum seconds to wait for the close; None waits until
@@ -153,30 +151,10 @@ class LogQueueListener:
         closer.join(wait)
         return not closer.is_alive()
 
-    def _post_stop(self) -> None:
-        """Under the lock: post the sentinel, then the stop. Whether the
-        sentinel went in (the queue might be full or closed) is known before
-        the stop is: a listener that sees the stop also sees whether to wait
-        for the sentinel."""
-        with contextlib.suppress(Exception):
-            self._queue.put_nowait(None)
-            self._sentinel_queued = True
-        self._stop_event.set()
-
     def _close(self) -> None:
-        """The close: drain a running listener to its sentinel, then close
-        the queue without waiting on its feeder. This process feeds the
-        queue only sentinels, read or of no use once the listener ends, and
-        a feeder blocked on a pipe nothing reads would never return."""
-        with self._lock:
-            thread = self._thread
-            reading = thread is not None and thread.is_alive()
-            if reading:
-                self._post_stop()
-        if thread is not None and reading:
-            thread.join()  # every record before the sentinel is handled
-        with self._lock:
-            self._thread = None
+        """Drain the listener, then close the queue without waiting on its
+        feeder: it holds only sentinels, of no use once nothing reads."""
+        self.stop(timeout=None)
         self._queue.cancel_join_thread()
         self._queue.close()
 
