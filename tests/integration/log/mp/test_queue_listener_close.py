@@ -7,6 +7,7 @@ and close() called from several threads at once."""
 from __future__ import annotations
 
 import logging
+import queue as queue_module
 import threading
 from collections.abc import Callable
 from multiprocessing import Queue
@@ -58,6 +59,33 @@ class Held:
         self.handled.append(record.getMessage())
 
 
+class FullThenLagging:
+    """A bounded queue that is full to put_nowait(), and whose next read once
+    told to lag comes up empty, as a record still in a feeder leaves it."""
+
+    def __init__(self) -> None:
+        self.items: queue_module.Queue[Any] = queue_module.Queue()
+        self.lagging = False
+
+    def put_nowait(self, item: Any) -> None:
+        raise queue_module.Full
+
+    def put(self, item: Any) -> None:
+        self.items.put(item)
+
+    def get(self, timeout: float | None = None) -> Any:
+        if self.lagging:
+            self.lagging = False
+            raise queue_module.Empty
+        return self.items.get(timeout=timeout)
+
+    def cancel_join_thread(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
 def _listening(queue: Any, logger: Any, handle: Callable[[Any], None]) -> Any:
     listener = LogQueueListener(queue, logger)
     listener._handle_record = handle
@@ -92,6 +120,22 @@ class TestClose:
         assert held.handled == ["r0", "r1", "r2"]
         assert queue._closed
 
+    def test_a_full_queue_still_gets_the_sentinel(self, mock_logger):
+        """The queue is full when close() runs, and a record is still to
+        arrive: the close waits for room for its sentinel, so the listener
+        reads on through the empty read to the record."""
+        records = FullThenLagging()
+        held = Held()
+        listener = _listening(records, mock_logger, held)
+        records.items.put(_record(0))
+        assert held.entered.wait(_TIMEOUT)
+        records.items.put(_record(1))
+        records.lagging = True
+        assert not listener.close(wait=0)
+        held.release.set()
+        assert listener.close(wait=_TIMEOUT)
+        assert held.handled == ["r0", "r1"]
+
     def test_a_second_close_starts_no_second_one(self, queue, mock_logger):
         listener = _listening(queue, mock_logger, lambda r: None)
         closes = []
@@ -111,6 +155,18 @@ class TestClose:
         listener = LogQueueListener(queue, mock_logger)
         assert listener.close(wait=_TIMEOUT)
         assert queue._closed
+
+    def test_a_listener_never_started_lets_the_feeder_end(self, queue, mock_logger):
+        """The feeder blocked on the full pipe ends: the close reads and drops
+        what this process queued, so nothing it holds is left behind."""
+        for i in range(4):
+            queue.put(_record(i, "x" * 50_000))
+        listener = LogQueueListener(queue, mock_logger)
+        assert listener.close(wait=_TIMEOUT)
+        feeder = queue._thread
+        assert feeder is not None
+        feeder.join(_TIMEOUT)
+        assert not feeder.is_alive()
 
     def test_a_closed_listener_cannot_start(self, queue, mock_logger):
         listener = LogQueueListener(queue, mock_logger)
@@ -138,6 +194,48 @@ def _calling(*calls: Callable[[], Any]) -> list[BaseException]:
     for t in threads:
         t.join(_TIMEOUT)
     return errors
+
+
+class TestCallsFromTheListenerThread:
+    def test_a_handler_closing_its_listener_does_not_wait_on_itself(
+        self, queue, mock_logger
+    ):
+        """close(wait=None) from a handler starts the close and returns; the
+        close ends once the handler does."""
+        listener = LogQueueListener(queue, mock_logger)
+        returned: list[bool] = []
+        called = threading.Event()
+
+        def handle(record: logging.LogRecord) -> None:
+            returned.append(listener.close(wait=None))
+            called.set()
+
+        listener._handle_record = handle
+        listener.start()
+        queue.put(_record(0))
+        assert called.wait(_TIMEOUT)
+        assert returned == [False]
+        assert listener.close(wait=_TIMEOUT)
+        assert queue._closed
+
+    def test_a_handler_stopping_its_listener_does_not_raise(self, queue, mock_logger):
+        listener = LogQueueListener(queue, mock_logger)
+        errors: list[BaseException] = []
+        called = threading.Event()
+
+        def handle(record: logging.LogRecord) -> None:
+            try:
+                listener.stop()
+            except BaseException as e:  # noqa: BLE001 - reported by the assert
+                errors.append(e)
+            called.set()
+
+        listener._handle_record = handle
+        listener.start()
+        queue.put(_record(0))
+        assert called.wait(_TIMEOUT)
+        assert errors == []
+        assert listener.close(wait=_TIMEOUT)
 
 
 class TestConcurrentCalls:
