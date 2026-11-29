@@ -34,6 +34,11 @@ from .stop import StopToken
 from .task import Task, TaskDone, _in_task, _Task
 from .thread import _ThreadTask
 
+# Seconds stop() waits for rt-io at least, once its budget is spent: an idle
+# rt-io ends well within it, so it is joined; a busy one (a payload slow to
+# encode or decode) adds at most this past the budget
+IO_STOP_FLOOR = 0.1
+
 
 @final
 class Runtime:
@@ -423,7 +428,9 @@ class Runtime:
         be killed. Process tasks still running then are ended by force, on top
         of *timeout*: every child is sent SIGTERM and given the config's grace,
         then every survivor SIGKILL and the grace again; one still running
-        after that is logged. The tasks keep their outcomes, to be waited for.
+        after that is logged. rt-io stops last, in what is left of the
+        budget, or IO_STOP_FLOOR seconds once it is spent. The tasks keep
+        their outcomes, to be waited for.
 
         Raises:
             RuntimeError: If called on the runtime's loop thread.
@@ -455,15 +462,19 @@ class Runtime:
         """Stop the loop, wait for the *running* tasks until *deadline*, log
         those still running, and stop rt-io last: a process task's run ends
         its link there, its child gone; one still running has its link
-        closed under it."""
-        self._host.stop(max(0.0, deadline - time.monotonic()))
-        for t in self._still_running(running, deadline):
-            self._lg.warning(
-                "task did not end in time",
-                extra={"task_id": t.id, "task_name": t.name, "timeout": timeout},
-            )
-        if self._io is not None:
-            self._io.stop()
+        closed under it. rt-io is stopped however the waits end: a second
+        stop() returns at once, so nothing else would. It gets what is left
+        of the budget, at least IO_STOP_FLOOR."""
+        try:
+            self._host.stop(max(0.0, deadline - time.monotonic()))
+            for t in self._still_running(running, deadline):
+                self._lg.warning(
+                    "task did not end in time",
+                    extra={"task_id": t.id, "task_name": t.name, "timeout": timeout},
+                )
+        finally:
+            if self._io is not None:
+                self._io.stop(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
     def _still_running(self, tasks: list[_Task], deadline: float) -> list[_Task]:
         """The *tasks* still running once the loop has stopped and the killable

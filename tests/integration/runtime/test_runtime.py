@@ -26,6 +26,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.loop import LoopHost, _LoopTask
+from appinfra.runtime.runtime import IO_STOP_FLOOR
 from appinfra.runtime.thread import _ThreadTask
 from appinfra.testing import FakeClock
 
@@ -1412,6 +1413,46 @@ class TestAwait:
 
 
 class TestStop:
+    def test_an_interrupted_stop_still_stops_rt_io(self, monkeypatch):
+        """Ctrl-C in the loop's stop reaches the caller, and rt-io is stopped
+        all the same: a second stop() returns at once, so nothing else
+        would."""
+        rt = Runtime(MagicMock())
+        rt.start()
+        io_thread = rt._io._thread  # Private: rt-io's thread
+        host_stop = rt._host.stop
+
+        def interrupted(timeout: float) -> None:
+            host_stop(timeout)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(rt._host, "stop", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            rt.stop(timeout=5.0)
+        io_thread.join(5.0)
+        assert not io_thread.is_alive()
+
+    @pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["spent", "left"])
+    def test_rt_io_gets_what_is_left_of_the_budget(self, monkeypatch, timeout):
+        """rt-io's stop waits for what is left of stop()'s budget, at least
+        IO_STOP_FLOOR: a busy rt-io adds at most that past the budget, not
+        IO.stop()'s own default; an idle one is still joined."""
+        rt = Runtime(MagicMock())
+        rt.start()
+        given: list[float] = []
+        io_stop = rt._io.stop  # Private: rt-io's stop, wrapped to see its wait
+
+        def recorded(wait: float = 5.0) -> None:
+            given.append(wait)
+            io_stop(wait)
+
+        monkeypatch.setattr(rt._io, "stop", recorded)
+        rt.stop(timeout=timeout)
+        if timeout == 0.0:
+            assert given == [IO_STOP_FLOOR]
+        else:
+            assert given[0] > IO_STOP_FLOOR  # what is left: most of the 5 s
+
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()
         with Runtime(MagicMock()) as rt:
