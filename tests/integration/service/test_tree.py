@@ -7,6 +7,7 @@ and the lifetime of a child within its parent's run."""
 from __future__ import annotations
 
 import asyncio
+import signal
 import threading
 from unittest.mock import MagicMock
 
@@ -256,6 +257,31 @@ class UnhealthyParent(Parent):
         raise RuntimeError("unhealthy")
 
 
+class IgnoresItsStop(Service):
+    """Runs in its process until a signal ends it: never looks at stopping.
+    Module level, so the start method can pickle it."""
+
+    def __init__(self) -> None:
+        self._lg = Logger(name="test")
+
+    @property
+    def name(self) -> str:
+        return "ignores-its-stop"
+
+    def run(self) -> None:
+        threading.Event().wait()
+
+
+class IsolatesItsKids(Parent):
+    """Spawns each of *kids* in a process of its own, then blocks until
+    stopped."""
+
+    def run(self) -> None:
+        self.runners.extend(self.spawn(kid, isolate=True) for kid in self._kids)
+        self.spawned.set()
+        self.stopping.wait()
+
+
 def stopping_in_background(rt: Runtime, runner: Runner) -> threading.Thread:
     """stop_service(*runner*) on a thread of its own, which the test joins."""
     thread = threading.Thread(target=rt.stop_service, args=(runner, DUE))
@@ -485,6 +511,31 @@ class TestLifetime:
             stop.join(DUE)
             assert not stop.is_alive()
         assert log == ["last", "first", "parent"]
+        assert runner.state == State.STOPPED
+
+    def test_a_second_shorter_stop_forces_the_child_stopping_within_it(
+        self, rt: Runtime
+    ) -> None:
+        """A stop of the parent under a long timeout waits on its isolated
+        child, which ignores its stop: a second stop with a short timeout
+        forces the child within that, as it would a childless service."""
+        parent = IsolatesItsKids("parent", [], kids=(IgnoresItsStop(),))
+        runner = started(rt, parent)
+        kid = parent.runners[0]
+        task = kid.task
+        assert task is not None and task.process is not None
+        stopping = threading.Event()
+        kid.on_state_change(
+            lambda _name, _old, new: new == State.STOPPING and stopping.set()
+        )
+        first = threading.Thread(target=rt.stop_service, args=(runner, 60.0))
+        first.start()
+        assert stopping.wait(DUE)
+
+        rt.stop_service(runner, timeout=0.2)
+        first.join(DUE)
+        assert not first.is_alive()
+        assert task.process.detail().exitcode == -signal.SIGTERM
         assert runner.state == State.STOPPED
 
     def test_a_child_stopped_alone_leaves_its_parent(self, rt: Runtime) -> None:

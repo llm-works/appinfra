@@ -687,13 +687,16 @@ class Owner:
     def _halts_children(self, runner: Runner, timeout: float) -> bool:
         """A stop of *runner* with children waits for them: stop them first,
         one at a time (_halt() again once they have left). A stop while they
-        leave already changes nothing but its restart: it has none.
+        leave already ends its restart, and stops them within its own timeout
+        too (_stop_again()).
 
         Returns:
             True if the stop waits for children.
         """
-        if runner in self._draining:
+        drain = self._draining.get(runner)
+        if drain is not None:
             self._stop_asked.add(runner)
+            self._stop_again(runner, drain, timeout)
             return True
         if not runner._children:
             return False
@@ -702,6 +705,22 @@ class Owner:
             runner, functools.partial(self._halt, runner, timeout), timeout
         )
         return True
+
+    def _stop_again(self, runner: Runner, drain: _Drain, timeout: float) -> None:
+        """Another stop of *runner* while its children leave: as a stop of a
+        service already stopping, it forces within its own *timeout*. One at
+        a time, the rest, and *runner* after them, get the shorter of the two
+        timeouts, and the child stopping is stopped again with it; all at
+        once, each child is stopped again with it."""
+        if drain.timeout is None:
+            for child in list(runner._children or ()):
+                self._halt(child, timeout)
+            return
+        if timeout < drain.timeout:
+            drain.timeout = timeout
+            drain.then = functools.partial(self._halt, runner, timeout)
+        if drain.current is not None:
+            self._halt(drain.current, drain.timeout)
 
     def _end_run(self, runner: Runner, timeout: float) -> None:
         """Stop *runner*'s run: its token, and its task, which a process task
