@@ -52,17 +52,21 @@ class InlineRelay:
     def __init__(self, lg: Logger) -> None:
         """A relay to *lg*'s handlers."""
         self._lg = lg
+        self._closed = False
 
     def deliver(self, payload: bytes) -> None:
-        """Handle the record now."""
-        _handle(self._lg, payload)
+        """Handle the record now; dropped once the relay is closed."""
+        if not self._closed:
+            _handle(self._lg, payload)
 
     def drained(self, timeout: float) -> bool:
         """True: each record was handled as it came."""
         return True
 
     def close(self, timeout: float) -> None:
-        """Nothing to wait for."""
+        """Drop what comes after; a record being handled, on rt-io, ends
+        as it would."""
+        self._closed = True
 
 
 class ThreadRelay:

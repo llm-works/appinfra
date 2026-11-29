@@ -106,6 +106,28 @@ def test_drained_after_a_close_that_gave_up_waits_for_the_thread() -> None:
     assert relay.drained(DUE)
 
 
+class Keeps(logging.Handler):
+    """Keeps the messages it handles."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.handled: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.handled.append(record.getMessage())
+
+
+def test_an_inline_relay_drops_what_comes_after_its_close() -> None:
+    lg = quiet_lg()
+    handler = Keeps()
+    lg.addHandler(handler)
+    relay = InlineRelay(lg)
+    relay.deliver(payload("r0"))
+    relay.close(DUE)
+    relay.deliver(payload("r1"))
+    assert handler.handled == ["r0"]
+
+
 @pytest.mark.parametrize("kind", [ThreadRelay, InlineRelay], ids=["thread", "rt-io"])
 def test_a_record_whose_handler_fails_does_not_stop_the_next(
     kind: type[ThreadRelay] | type[InlineRelay], capsys: pytest.CaptureFixture[str]
