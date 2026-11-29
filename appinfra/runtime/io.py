@@ -152,11 +152,15 @@ class IO:
     def call_soon(self, fn: Callable[[], None]) -> None:
         """Run *fn* on the thread, after the callbacks handed it before; from
         any thread, without waiting. Once the thread has ended, *fn* is
-        dropped: nothing would run it. (The flag is read without a lock: a
-        call racing the end can still leave one entry behind.)"""
+        dropped: nothing would run it."""
         if self._ended:
             return
         self._calls.put(fn)
+        # The thread may have ended, and drained, between the check and the
+        # put: then this call releases what it left, as _shut() would have
+        if self._ended:
+            self._drain_calls()
+            return
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
             self._wake_w.send(b"\0")
@@ -286,6 +290,15 @@ class IO:
         except Exception as e:
             self._lg.warning("rt-io callback failed", extra={"exception": e})
 
+    def _drain_calls(self) -> None:
+        """Release the calls queued that will not run; from any thread, once
+        the thread has ended."""
+        while True:
+            try:
+                self._calls.get_nowait()
+            except queue.Empty:
+                return
+
     def _shut(self) -> None:
         """Thread, at its end, however it came: refuse new connections, then
         close every connection, and the selector."""
@@ -299,11 +312,7 @@ class IO:
         self._timers.clear()
         # After every on_close: what they handed in is released with the rest
         self._ended = True
-        while True:
-            try:
-                self._calls.get_nowait()
-            except queue.Empty:
-                break
+        self._drain_calls()
         self._selector.close()
         for end in (self._wake_r, self._wake_w):
             end.close()
