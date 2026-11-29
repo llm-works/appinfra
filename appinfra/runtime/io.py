@@ -134,7 +134,8 @@ class IO:
 
     def stop(self, timeout: float = 5.0) -> None:
         """End the thread: every connection closes at once, its unwritten
-        frames dropped, and pending timers do not run. Off the thread, waits
+        frames dropped, and timers not yet claimed to run do not run (one the
+        thread claimed before this call may). Off the thread, waits
         up to *timeout* seconds for it to end; on it (from a callback), the
         thread ends once the callback returns. open() after it raises
         ClosedError."""
@@ -261,12 +262,21 @@ class IO:
             self._guarded(self._calls.get_nowait())
 
     def _run_timers(self) -> None:
-        """Thread: the timers due, in order; none once stop() was called, by
-        a timer of this pass or another thread."""
+        """Thread: the timers due, in order; none claimed once stop() was
+        called, by a timer of this pass or another thread. The stop check and
+        the claim are one step under _lock, which stop() takes to set
+        _stopped: one claimed before it may still run, none after."""
         now = time.monotonic()
-        while self._timers and self._timers[0].when <= now and not self._stopped:
+        while self._timers and self._timers[0].when <= now:
             timer = heapq.heappop(self._timers)
-            if timer._claim():
+            with self._lock:
+                if self._stopped:
+                    heapq.heappush(
+                        self._timers, timer
+                    )  # pending; _shut() clears the heap
+                    return
+                claimed = timer._claim()
+            if claimed:
                 self._guarded(timer.fn)
 
     def _guarded(self, fn: Callable[[], None]) -> None:
