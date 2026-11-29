@@ -5,10 +5,50 @@
 
 from __future__ import annotations
 
+import contextvars
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Protocol
 
 from ..log import Logger
 from ..runtime import StopToken
+from .state import RestartPolicy
+
+if TYPE_CHECKING:  # runtime/runner.py imports this module: a plain import cycles
+    from .runtime.runner import Runner
+
+
+class _ChildSpawner(Protocol):
+    """What the runtime gives each service it admitted, for its run to spawn
+    children through: one for all of them, told which service spawns."""
+
+    def spawn(
+        self,
+        parent: Service,
+        child: Service,
+        policy: RestartPolicy | None,
+        isolate: bool,
+    ) -> Runner:
+        """Spawn *child* as a child of *parent*'s run."""
+        ...
+
+    async def aspawn(
+        self,
+        parent: Service,
+        child: Service,
+        policy: RestartPolicy | None,
+        isolate: bool,
+    ) -> Runner:
+        """spawn(), awaited on the event loop."""
+        ...
+
+
+# The runtime's spawn handle: set once, in the context of the runtime's own
+# task (Owner.serve()), which every task it spawns for a service's step copies.
+# A run reads it at no cost per service or per task; a plain thread the run
+# starts, or a process of its own, has none
+_SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
+    "appinfra_service_spawner"
+)
 
 
 class Service(ABC):
@@ -74,6 +114,63 @@ class Service(ABC):
     is set. An AsyncService's run() never calls ``wait()``, which would block
     the loop it shares: stopping it cancels its task, and it uses the token to
     derive tokens for what it starts."""
+
+    def spawn(
+        self,
+        child: Service,
+        policy: RestartPolicy | None = None,
+        *,
+        isolate: bool = False,
+    ) -> Runner:
+        """Spawn *child* as a child of this service's current run, as
+        Runtime.spawn() spawns a service: returns its runner. The child's
+        ``stopping`` derives from this run's, and it never outlives the run:
+        a stop of this service stops its children first, last started first,
+        and a run that ends by itself stops them before its teardown. A
+        restart starts with no children: its run spawns them again.
+
+        Raises:
+            StoppedError: Once this service's run is told to stop, as its
+                other waits raise then.
+            RuntimeError: Outside the runtime's tasks: never spawned, in a
+                process of its own, or on a plain thread the run started
+                (its tasks, this_task().spawn()'s included, can spawn);
+                on the event loop (await aspawn() there); in setup(),
+                before the run; or if the tree would be deeper than
+                runtime.owner.MAX_DEPTH (32) levels.
+            And as Runtime.spawn() raises.
+        """
+        return self._children_spawner().spawn(self, child, policy, isolate)
+
+    async def aspawn(
+        self,
+        child: Service,
+        policy: RestartPolicy | None = None,
+        *,
+        isolate: bool = False,
+    ) -> Runner:
+        """spawn(), for an AsyncService's run: awaits the runtime instead of
+        blocking the event loop it shares.
+
+        Raises:
+            As spawn().
+        """
+        return await self._children_spawner().aspawn(self, child, policy, isolate)
+
+    def _children_spawner(self) -> _ChildSpawner:
+        """The handle spawn() goes through: the runtime's whose task calls.
+
+        Raises:
+            RuntimeError: If there is none: the call is not in a runtime here.
+        """
+        spawner = _SPAWNER.get(None)
+        if spawner is None:
+            raise RuntimeError(
+                f"service '{self.name}' is not in a runtime here (never "
+                "spawned, isolated in a process of its own, or on a plain "
+                "thread its run started): it cannot spawn children"
+            )
+        return spawner
 
     @property
     def lg(self) -> Logger:

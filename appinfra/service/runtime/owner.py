@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ from ...runtime import (
     this_task,
 )
 from ...runtime import Runtime as Tasks
-from ..base import AsyncService, ScheduledService, Service
+from ..base import _SPAWNER, AsyncService, ScheduledService, Service, _ChildSpawner
 from ..errors import (
     CycleError,
     DependencyFailedError,
@@ -47,6 +48,12 @@ UP = (State.RUNNING, State.IDLE, State.DONE)
 # Seconds between two health checks of a service starting
 _HEALTH_INTERVAL = 0.1
 
+# Levels a tree of services may have, the one the runtime was given counted:
+# a spawn deeper is refused. A stop descends the tree on the owner's call
+# stack, some 6 to 8 frames a level: 32 keeps it far inside Python's
+# recursion limit. Not configurable, as a higher bound would not hold
+MAX_DEPTH = 32
+
 
 # -- the requests the Runtime sends ---------------------------------------------------
 
@@ -55,6 +62,10 @@ _HEALTH_INTERVAL = 0.1
 class Spawn:
     runner: Runner
     isolate: bool
+    parent: Service | None  # whose run spawns it (Service.spawn()); None: the runtime
+    # The token of the task the parent's spawn() runs in: stopped once that
+    # run, or the task it started, has ended. None with no parent
+    caller: StopToken | None
     reply: Chan[Any]
 
 
@@ -76,7 +87,7 @@ class GiveUp:
 @dataclass(frozen=True, slots=True)
 class StopService:
     runner: Runner
-    reply: Chan[Any]
+    reply: Chan[Any]  # room for two: the stop's span, then its end
     timeout: float  # how long its run gets before it is forced
 
 
@@ -103,6 +114,20 @@ class _Child:
 
 
 @dataclass(slots=True)
+class _Drain:
+    """A parent's children being stopped before it goes on (then): one at a
+    time, last started first, given *timeout* seconds each, when the runtime
+    stops it; all at once (timeout None) when its run ends otherwise."""
+
+    then: Callable[[], None]
+    timeout: float | None
+    current: Runner | None = None  # the child stopping, one at a time
+    deadline: Task | None = None  # given up on current when it ends
+    due: float = 0.0  # when deadline ends (time.monotonic())
+    walking: bool = False  # in _drain_next()'s loop: a nested call returns
+
+
+@dataclass(slots=True)
 class _Shutdown:
     """stop() under way: the services left, last started first."""
 
@@ -120,15 +145,26 @@ class Owner:
     each end of a service's step."""
 
     def __init__(
-        self, lg: Logger, name: str, tasks: Tasks, root: StopToken, inbox: Chan[Any]
+        self,
+        lg: Logger,
+        name: str,
+        tasks: Tasks,
+        root: StopToken,
+        inbox: Chan[Any],
+        spawner: _ChildSpawner,
     ) -> None:
         """The owner of runtime *name*'s services: their steps run on *tasks*,
-        under *root*, and end in *inbox*, which serve() reads."""
+        under *root*, and end in *inbox*, which serve() reads; every service
+        admitted spawns its children through *spawner*, one for all."""
         self._lg = lg
         self._name = name
         self._tasks = tasks
         self._root = root
         self._inbox = inbox
+        self._spawner = spawner
+        self._draining: dict[Runner, _Drain] = {}  # parents waiting on children
+        self._overdue: set[Runner] = set()  # not stopped in time (_give_up())
+        self._held: set[Runner] = set()  # parents settling after them
         self._closing = False  # stop() reached: nothing new starts
         # Every service, by name: the waiting in spawn order, then the started
         # in start order (_begin() moves each to the end as it first starts)
@@ -167,7 +203,9 @@ class Owner:
     def serve(self) -> None:
         """The runtime's own task: handle each message in turn until stop()
         closes the inbox. A failing handler is logged and its request gets the
-        error; the next message is handled regardless."""
+        error; the next message is handled regardless. The spawn handle is
+        set here, in this task's context, which each step's task copies."""
+        _SPAWNER.set(self._spawner)
         with contextlib.suppress(StoppedError):
             for message in self._inbox:
                 try:
@@ -189,14 +227,20 @@ class Owner:
 
     def _on_spawn(self, m: Spawn) -> None:
         runner = m.runner
-        refusal = self._refusal(runner.service)
+        refusal = self._refusal(m)
         if refusal is not None:
             _reply(m.reply, refusal)
             return
         runner._owner = self
+        if m.parent is not None:
+            parent = self._runners[m.parent.name]  # _refusal(): it is this one
+            runner._parent = parent
+            if parent._children is None:
+                parent._children = []
+            parent._children.append(runner)
         # Only once accepted: a refused spawn of a running instance leaves the
         # token its run waits on in place
-        runner.service.stopping = self._root.child()
+        runner.service.stopping = self._token_for(runner)
         self._runners[runner.name] = runner
         if m.isolate:
             self._isolated.add(runner)
@@ -263,9 +307,13 @@ class Owner:
         return True
 
     def _on_stop_service(self, m: StopService) -> None:
+        """stop_service(): answered twice, first with how long the stop can
+        take, counted here, where children are admitted; then once the runner
+        has settled. Once gone, only the second."""
         if self._runners.get(m.runner.name) is not m.runner:
             _reply(m.reply, None)
             return
+        _reply(m.reply, m.runner._tree_span(m.timeout))
         self._stops.setdefault(m.runner, []).append(m.reply)
         self._halt(m.runner, m.timeout)
 
@@ -279,7 +327,10 @@ class Owner:
                 self._refuse(self._runners[name])
         for task in self._backoffs.values():
             task.cancel()
-        queue = list(reversed(self._runners.values()))  # only the started are left
+        # Only the started are left, last started first (_begin() keeps the
+        # order): a child starts after its parent, a dependent after what it
+        # depends on, so each stops first, whatever tree it is in
+        queue = list(reversed(self._runners.values()))
         self._shutdown = _Shutdown(queue, m.timeout, m.reply)
         self._walk_shutdown()
 
@@ -319,6 +370,10 @@ class Owner:
         here (none of its own, or isolated: it sets up in its child)."""
         if runner.name not in self._restarting:  # a restart keeps its place
             self._runners[runner.name] = self._runners.pop(runner.name)
+            siblings = None if runner._parent is None else runner._parent._children
+            if siblings is not None:  # its parent's list too: in start order
+                siblings.remove(runner)
+                siblings.append(runner)
         if runner in self._isolated or not _overrides(runner.service, "setup"):
             self._launch(runner)
         else:
@@ -375,9 +430,10 @@ class Owner:
     def _let_go(self, runner: Runner) -> None:
         """*runner* will not run again: answer its stops, take it out of the
         runtime, and let stop() go on if it was stopping it."""
-        for reply in self._stops.pop(runner, ()):
-            _reply(reply, None)
+        stops = self._stops.pop(runner, ())
         self._forget(runner)
+        for reply in stops:  # once gone, as in _ended()
+            _reply(reply, None)
         self._shutdown_settled(runner)
 
     def _launch(self, runner: Runner) -> None:
@@ -457,6 +513,14 @@ class Owner:
         # A check blocked in is_healthy() outlives the run: what it reports
         # later is the ended run's, and the next start gets a check of its own
         self._health.pop(runner.name, None)
+        # Its children are told to stop by its token; they leave before its
+        # teardown, all at once, and it settles after them
+        if not self._children_first(runner, functools.partial(self._run_ended, runner)):
+            self._run_ended(runner)
+
+    def _run_ended(self, runner: Runner) -> None:
+        """The run has ended and its children have left: tear it down if owed,
+        then settle."""
         if runner._teardown == OWED:
             self._tear(runner)
         elif runner._teardown == TORN:
@@ -492,7 +556,11 @@ class Owner:
     def _settle(self, runner: Runner) -> None:
         """Once the run has ended and been torn down: STOPPED after a stop, DONE
         after a clean end of a RUNNING service, FAILED after an error or any
-        end of a start."""
+        end of a start. A parent with overdue children still in the runtime
+        waits for them (_child_left()): no child outlives its parent's stay."""
+        if runner._children:
+            self._held.add(runner)
+            return
         old = runner.state
         to = {State.STOPPING: State.STOPPED, State.STARTING: State.FAILED}.get(old)
         if old in (State.RUNNING, State.IDLE):
@@ -508,8 +576,9 @@ class Owner:
         policy allows, else take it out of the runtime."""
         if old in (State.STARTING, State.CREATED):
             self._fail(runner, _startup_error(runner))
-        for reply in self._stops.pop(runner, ()):
-            _reply(reply, None)
+        # Answered once out of the runtime and its parent's children: what a
+        # caller reads then shows it gone
+        stops = self._stops.pop(runner, ())
         stopped = runner in self._stop_asked
         self._stop_asked.discard(runner)
         restart = (
@@ -521,6 +590,8 @@ class Owner:
             self._retry(runner)
         else:
             self._forget(runner)
+        for reply in stops:
+            _reply(reply, None)
         self._shutdown_settled(runner)
 
     def _retry(self, runner: Runner) -> None:
@@ -538,15 +609,17 @@ class Owner:
         """The backoff ended: make the restart attempt, unless a stop ended it.
         A stop_service() handled after the backoff finished, its end still
         queued, cancelled nothing: its recorded stop ends the restart too. A
-        service stopped while it waited, by stop_service() or stop(), ends
-        STOPPED, its hooks told, and leaves the runtime: no run is left to end."""
+        service stopped while it waited, by stop_service(), stop() or its
+        parent's stop, ends STOPPED, its hooks told, and leaves the runtime:
+        no run is left to end."""
         task = self._backoffs.get(runner.name)
         if task is None or task.id != m.task_id:
             return
         del self._backoffs[runner.name]
-        if m.error is not None or self._closing or runner in self._stops:
+        stopped = self._closing or runner in self._stops or runner in self._stop_asked
+        if m.error is not None or stopped:
             self._restarting.discard(runner.name)
-            if runner in self._stops or self._closing:
+            if stopped:
                 runner._move(State.STOPPED)
                 self._let_go(runner)
             return
@@ -558,7 +631,7 @@ class Owner:
             runner._error = DependencyFailedError(runner.name, down)
             self._retry(runner)
             return
-        runner.service.stopping = self._root.child()
+        runner.service.stopping = self._token_for(runner)
         self._begin(runner)
 
     def _watch(self, runner: Runner) -> None:
@@ -604,18 +677,44 @@ class Owner:
         if sd is None or sd.deadline is None or sd.deadline.id != m.task_id:
             return
         if sd.current is runner:
-            self._lg.warning(
-                "service did not stop in time",
-                extra={"service": runner.name, "timeout": sd.timeout},
-            )
             sd.current = None
+            self._give_up(runner, sd.timeout)
             self._walk_shutdown()
+
+    def _on_overdue(self, runner: Runner, m: TaskDone) -> None:
+        """A child its parent's drain waited on did not end in time: the
+        drain goes on without it."""
+        parent = runner._parent
+        drain = None if parent is None else self._draining.get(parent)
+        if drain is None or drain.deadline is None or drain.deadline.id != m.task_id:
+            return
+        drain.deadline = None
+        self._give_up(runner, drain.timeout)
+
+    def _give_up(self, runner: Runner, timeout: float | None) -> None:
+        """*runner* did not stop within *timeout*: logged, and no stop waits on
+        it any longer; it leaves when its run or teardown ends, if ever. A
+        parent's drain waiting on it goes on with the next child."""
+        self._lg.warning(
+            "service did not stop in time",
+            extra={"service": runner.name, "timeout": timeout},
+        )
+        self._overdue.add(runner)
+        parent = runner._parent
+        drain = None if parent is None else self._draining.get(parent)
+        if parent is not None and drain is not None and drain.current in (None, runner):
+            drain.current = None
+            self._drain_next(parent, drain)
 
     # -- stopping --------------------------------------------------------------------
 
     def _halt(self, runner: Runner, timeout: float) -> None:
         """Begin to stop *runner*, its run given *timeout* seconds before it is
-        forced; its stops are answered once it has settled."""
+        forced; its stops are answered once it has settled. Its children are
+        stopped first, one at a time, last started first, each given
+        *timeout*: it stops once they have left, and is not restarted."""
+        if self._halts_children(runner, timeout):
+            return
         if self._deps.is_waiting(runner.name):
             self._refuse(runner)
         elif _in_setup(runner):
@@ -624,6 +723,9 @@ class Owner:
             runner._move(State.STOPPING)
             self._end_run(runner, timeout)
         elif runner.name in self._backoffs:
+            # Its end, cancelled or already queued, finds the stop asked
+            # (_on_backoff()): stopped by its parent, it has no _stops entry
+            self._stop_asked.add(runner)
             self._backoffs[runner.name].cancel()
         elif runner._teardown == TEARING:
             # A setup that ended expired or with a dependency down, being torn
@@ -640,6 +742,44 @@ class Owner:
         else:
             self._let_go(runner)
 
+    def _halts_children(self, runner: Runner, timeout: float) -> bool:
+        """A stop of *runner* with children waits for them: stop them first,
+        one at a time (_halt() again once they have left). A stop while they
+        leave already ends its restart, and stops them within its own timeout
+        too (_stop_again()).
+
+        Returns:
+            True if the stop waits for children.
+        """
+        drain = self._draining.get(runner)
+        if drain is not None:
+            self._stop_asked.add(runner)
+            self._stop_again(runner, drain, timeout)
+            return True
+        if not self._live_children(runner):
+            return False
+        self._stop_asked.add(runner)
+        self._children_first(
+            runner, functools.partial(self._halt, runner, timeout), timeout
+        )
+        return True
+
+    def _stop_again(self, runner: Runner, drain: _Drain, timeout: float) -> None:
+        """Another stop of *runner* while its children leave: as a stop of a
+        service already stopping, it forces within its own *timeout*. One at
+        a time, the rest, and *runner* after them, get the shorter of the two
+        timeouts, and the child stopping is stopped again with it; all at
+        once, each child is stopped again with it."""
+        if drain.timeout is None:
+            for child in list(runner._children or ()):
+                self._halt(child, timeout)
+            return
+        if timeout < drain.timeout:
+            drain.timeout = timeout
+            drain.then = functools.partial(self._halt, runner, timeout)
+        if drain.current is not None:
+            self._drain_halt(runner, drain, drain.current)
+
     def _end_run(self, runner: Runner, timeout: float) -> None:
         """Stop *runner*'s run: its token, and its task, which a process task
         must end within *timeout* seconds before the runtime forces it; on a
@@ -648,7 +788,12 @@ class Owner:
         A plain service's run() on a thread may block elsewhere than on its
         token, and its teardown can release it: that teardown runs now. An
         async run is cancelled, a scheduled one ticks on its token, and an
-        isolated one ends with its process: theirs follows the run."""
+        isolated one ends with its process: theirs follows the run. Its
+        children leave first, all at once: a stop of the runtime's has stopped
+        them already (_halt()), and a failed start ends them here."""
+        then = functools.partial(self._end_run, runner, timeout)
+        if self._children_first(runner, then):
+            return
         runner.service.stopping.stop()
         if runner._task is not None:
             runner._task.stop(timeout)
@@ -673,7 +818,7 @@ class Owner:
             self._stops.setdefault(runner, [])
             self._halt(runner, sd.timeout)
             if sd.current is runner:
-                span = runner._stop_span(sd.timeout)
+                span = runner._tree_span(sd.timeout)
                 sd.deadline = self._step(runner, "deadline", _back_off, span)
         sd.walking = False
         if sd.current is None and not sd.queue:
@@ -694,14 +839,162 @@ class Owner:
 
     # -- bookkeeping -----------------------------------------------------------------
 
-    def _refusal(self, service: Service) -> BaseException | None:
-        """Why the runtime cannot take *service*, or None."""
+    def _refusal(self, m: Spawn) -> BaseException | None:
+        """Why the runtime cannot take *m*'s service, spawned by its parent's
+        run if given, or None."""
         if self._closing:
             return RuntimeError(f"runtime '{self._name}' is not running")
+        if m.parent is not None:
+            refusal = self._parent_refusal(m.parent, m.caller)
+            if refusal is not None:
+                return refusal
+        return self._entry_refusal(m.runner.service)
+
+    def _parent_refusal(
+        self, parent: Service, caller: StopToken | None
+    ) -> BaseException | None:
+        """Why *parent*'s run cannot spawn a child from the task *caller* is
+        the token of, or None. A task its run left behind (this_task().spawn(),
+        an async run's asyncio task) has its token stopped once that run has
+        ended, before its end reaches the inbox: a spawn of it is refused, and
+        not taken as one of a later run of *parent*."""
+        if caller is not None and caller.is_set():
+            return StoppedError()
+        runner = self._runners.get(parent.name)
+        if runner is None or runner.service is not parent:
+            return RuntimeError(
+                f"service '{parent.name}' is not in runtime '{self._name}'"
+            )
+        # A run told to stop gets what its other waits raise then; its wait
+        # for this reply raises it too, unless the reply came first
+        if parent.stopping.is_set() or runner in self._draining:
+            return StoppedError()
+        if not self._spawns(runner):
+            return RuntimeError(
+                f"service '{parent.name}' spawns children only while its run "
+                "is under way, not in setup()"
+            )
+        if _level(runner) >= MAX_DEPTH:
+            return RuntimeError(
+                f"service '{parent.name}' cannot spawn: the tree would be "
+                f"deeper than {MAX_DEPTH} levels"
+            )
+        return None
+
+    def _entry_refusal(self, service: Service) -> BaseException | None:
+        """Why *service* cannot enter the runtime, or None."""
         if service.name in self._runners:
             return ValueError(f"service '{service.name}' is in the runtime already")
         cycle = self._deps.cycle(service)
         return CycleError(cycle) if cycle is not None else None
+
+    def _spawns(self, parent: Runner) -> bool:
+        """True if *parent*'s run has started and may spawn children
+        (_parent_refusal() checks that it was not told to stop)."""
+        return (
+            parent.state in (State.STARTING, State.RUNNING, State.IDLE)
+            and parent._task is not None
+        )
+
+    def _token_for(self, runner: Runner) -> StopToken:
+        """A new token for *runner*'s next start: derived from its parent's
+        run's, or from the root."""
+        parent = runner._parent
+        return (self._root if parent is None else parent.service.stopping).child()
+
+    def _children_first(
+        self, runner: Runner, then: Callable[[], None], timeout: float | None = None
+    ) -> bool:
+        """Stop *runner*'s children before *then*: one at a time, last started
+        first, each given *timeout* seconds, if given; else all at once, each
+        given its policy's stop_timeout, replacing a drain one at a time under
+        way. *then* runs once the last of them has left the runtime.
+
+        Returns:
+            True if *then* waits for children; False if it has none.
+        """
+        live = self._live_children(runner)
+        if not live:
+            return False
+        drain = _Drain(then, timeout)
+        self._draining[runner] = drain
+        if timeout is None:
+            for child in live:
+                self._halt(child, child.policy.stop_timeout)
+        else:
+            self._drain_next(runner, drain)
+        return True
+
+    def _live_children(self, runner: Runner) -> list[Runner]:
+        """*runner*'s children that a stop of it still waits on: all but the
+        overdue."""
+        return [c for c in runner._children or () if c not in self._overdue]
+
+    def _drain_halt(self, parent: Runner, drain: _Drain, child: Runner) -> None:
+        """Stop *child*, the one *parent*'s drain stops now, within the drain's
+        timeout; given up on if it has not left by the end of its span. A
+        stop of the child already stopping keeps its deadline unless its own
+        would end sooner: a later one would hold back the rest."""
+        assert drain.timeout is not None, "one at a time"
+        again = drain.current is child
+        if not again and drain.deadline is not None:  # another child's
+            drain.deadline.cancel()
+            drain.deadline = None
+        drain.current = child
+        self._halt(child, drain.timeout)
+        # Unless it left already, and the drain went on (_child_left())
+        if drain.current is not child or self._draining.get(parent) is not drain:
+            return
+        span = child._tree_span(drain.timeout)
+        due = time.monotonic() + span
+        if drain.deadline is not None:
+            if due >= drain.due:
+                return
+            drain.deadline.cancel()
+        drain.deadline = self._step(child, "overdue", _back_off, span)
+        drain.due = due
+
+    def _drain_next(self, parent: Runner, drain: _Drain) -> None:
+        """Go on with *parent*'s drain: one at a time, stop the next child
+        once none is stopping; once none is left to wait on, run its then.
+
+        A loop, not recursion: a child refused as it is halted (it waits for
+        a dependency) leaves within that halt, and calls back here; the call
+        returns, and the loop stops the next."""
+        if drain.walking:
+            return
+        drain.walking = True
+        try:
+            while True:
+                live = self._live_children(parent)
+                if not live:
+                    del self._draining[parent]
+                    break
+                if drain.timeout is None or drain.current is not None:
+                    return
+                self._drain_halt(parent, drain, live[-1])
+        finally:
+            drain.walking = False
+        drain.then()
+
+    def _child_left(self, parent: Runner, child: Runner) -> None:
+        """*child* of *parent* left the runtime: a drain stopping them one at
+        a time stops the next; one with none left goes on. A parent held for
+        its overdue children settles once the last has left."""
+        if parent in self._held:
+            if not parent._children:
+                self._held.discard(parent)
+                self._settle(parent)
+            return
+        drain = self._draining.get(parent)
+        if drain is None:
+            return
+        if child is drain.current:
+            drain.current = None
+            if drain.deadline is not None:
+                drain.deadline.cancel()
+                drain.deadline = None
+        self._drain_next(parent, drain)
 
     def _start_waiters(self, name: str) -> None:
         """Start the services waiting on *name* whose dependencies all run."""
@@ -730,9 +1023,10 @@ class Owner:
         """A waiting service will not start, as it is stopped first."""
         self._fail(runner, RunError(runner.name, "the runtime stopped first"))
         runner._move(State.FAILED)  # CREATED -> FAILED
-        for reply in self._stops.pop(runner, ()):
-            _reply(reply, None)
+        stops = self._stops.pop(runner, ())
         self._forget(runner)
+        for reply in stops:  # once gone, as in _ended()
+            _reply(reply, None)
 
     def _forget(self, runner: Runner) -> None:
         """Take *runner* out of the runtime; the services still waiting on it
@@ -764,10 +1058,19 @@ class Owner:
         self._restarting.discard(name)
         self._expired.discard(runner)
         self._isolated.discard(runner)
+        self._stop_asked.discard(runner)
+        self._overdue.discard(runner)
+        self._held.discard(runner)
         if runner in self._ready:
             outcome = None if runner.state in UP else _startup_error(runner)
             for reply in self._ready.pop(runner):
                 _reply(reply, outcome)
+        parent = runner._parent
+        if parent is not None:
+            # Last: a drain the parent waits on may go on from here
+            assert parent._children is not None, "admitted into it (_on_spawn())"
+            parent._children.remove(runner)
+            self._child_left(parent, runner)
         return waiting
 
 
@@ -788,7 +1091,18 @@ _STEPS: dict[str, Callable[[Owner, Runner, TaskDone], None]] = {
     "health": Owner._on_health,
     "backoff": Owner._on_backoff,
     "deadline": Owner._on_deadline,
+    "overdue": Owner._on_overdue,
 }
+
+
+def _level(runner: Runner) -> int:
+    """*runner*'s level in its tree: 1 for one the runtime was given. At most
+    MAX_DEPTH steps, as no tree is deeper."""
+    level = 1
+    while runner._parent is not None:
+        runner = runner._parent
+        level += 1
+    return level
 
 
 def _current(runner: Runner, m: TaskDone) -> bool:
