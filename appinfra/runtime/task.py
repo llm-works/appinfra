@@ -16,11 +16,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
-from typing import Any, Protocol, final
+from typing import Any, Protocol, cast, final
 
 from ..log import Logger
 from .chan import Chan
-from .current import _token
+from .current import _current
 from .errors import StoppedError
 from .stop import StopToken
 
@@ -135,10 +135,10 @@ class _Running:
     task: weakref.ReferenceType[_Task]
 
 
-# The task the code runs in: set in the task's own context (_Task.__init__)
-_current: contextvars.ContextVar[_Running] = contextvars.ContextVar(
-    "appinfra_runtime_task"
-)
+def _running() -> _Running | None:
+    """The task the caller runs in, as _Task.__init__ set it in its context;
+    None outside a task. current.py types the variable by what chan reads."""
+    return cast("_Running | None", _current.get(None))
 
 
 def this_task() -> TaskContext:
@@ -150,16 +150,16 @@ def this_task() -> TaskContext:
     Raises:
         RuntimeError: If called outside a task.
     """
-    try:
-        return _current.get().context
-    except LookupError:
-        raise RuntimeError("this_task() called outside a task") from None
+    running = _running()
+    if running is None:
+        raise RuntimeError("this_task() called outside a task")
+    return running.context
 
 
 def _in_task(t: _Task) -> bool:
     """True if the caller runs in *t*: on its thread, or in work handed its
     context."""
-    running = _current.get(None)
+    running = _running()
     return running is not None and running.task() is t
 
 
@@ -483,7 +483,6 @@ class _Task(ABC):
         self._args = args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
-        self._context.run(_token.set, token)
         context = TaskContext(task_id, name, lg, token)
         self._context.run(_current.set, _Running(context, weakref.ref(self)))
         # The outcome
@@ -514,8 +513,9 @@ class _Task(ABC):
         by the runtime that made the task, before its launch. Set in place,
         frozen as the context is: nothing has seen it yet, and _spawner is
         not one of its fields."""
-        context = self._context.run(_current.get).context
-        object.__setattr__(context, "_spawner", runtime)
+        running = self._context.run(_running)
+        assert running is not None, "set in __init__"
+        object.__setattr__(running.context, "_spawner", runtime)
 
     @abstractmethod
     def launch(self) -> None:
