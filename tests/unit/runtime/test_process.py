@@ -111,6 +111,7 @@ def process_task() -> Any:
     """A process task not launched."""
     return _ProcessTask(
         MagicMock(),
+        MagicMock(),  # its rt-io: no link is made
         ProcessConfig(),
         lambda _: None,
         1,

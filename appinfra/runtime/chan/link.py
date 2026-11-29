@@ -27,24 +27,20 @@ it answers, still arrives. Every other field is a plain int, str, float or
 bool, which any side can rebuild: a frame's own pickling never fails at the
 receiver, where the link would have to drop it, leaving its caller waiting.
 
+The link itself is an AF_UNIX socketpair, one end per process, each served
+by its process's rt-io as a framed connection (runtime/io.py): a frame is
+one pickled dataclass above.
+
 Internal: callers use the objects, never the link."""
 
 from __future__ import annotations
 
 import pickle
-from collections.abc import AsyncIterator, Iterator
+import socket
 from dataclasses import dataclass
 from typing import Any, Self
 
-from .pipe import PipeRecvEnd, PipeSendEnd, Receiver, Sender, pipe
-
-# Frames in transit in either direction, per side: past this, a writer thread
-# waits for the other side to read. A transport size, not a semantic one: the
-# readers on both sides never wait (a call parks at its home, a result goes to
-# its waiter), so this bounds no Chan's values; its own capacity does, as a
-# send that has to wait parks at the home. 64 lets a burst of calls from one
-# process be in flight without their writer waiting on room
-CAPACITY = 64
+from ..io import IO, Conn, OnClose, OnFrame
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,24 +151,16 @@ def link() -> tuple[LinkEnd, LinkEnd]:
     """A link between two processes: ``near, far = link()``. Each end goes to
     the process that uses it, which open()s it there; a process that hands
     an end to another release()s its own copy once the other has it."""
-    near_out, far_in = pipe(CAPACITY)
-    try:
-        far_out, near_in = pipe(CAPACITY)
-    except BaseException:
-        # Released now, not left to the garbage collector: the second pipe
-        # failing is most likely the process running out of descriptors
-        near_out.release()
-        far_in.release()
-        raise
-    return LinkEnd._of(near_out, near_in), LinkEnd._of(far_out, far_in)
+    near, far = socket.socketpair()
+    return LinkEnd._of(near), LinkEnd._of(far)
 
 
 class LinkEnd:
-    """One end of a link, not opened yet: picklable, to be handed to the
-    process that uses it. Made by link()."""
+    """One end of a link, not opened yet: picklable while a child process
+    starts, as multiprocessing hands its socket over then. Opened or
+    released once in each process that holds it. Made by link()."""
 
-    _out: PipeSendEnd[Frame]
-    _in: PipeRecvEnd[Frame]
+    _sock: socket.socket | None
 
     def __init__(self) -> None:
         """Refused: a link end comes from link().
@@ -183,25 +171,27 @@ class LinkEnd:
         raise TypeError("a link end comes from link()")
 
     @classmethod
-    def _of(cls, out: PipeSendEnd[Frame], in_: PipeRecvEnd[Frame]) -> Self:
-        """The end sending on *out* and receiving on *in_*; for link()."""
+    def _of(cls, sock: socket.socket) -> Self:
+        """The end over *sock*; for link()."""
         end = object.__new__(cls)
-        end._out, end._in = out, in_
+        end._sock = sock
         return end
 
-    def open(self) -> Link:
-        """Start using the link from this process.
+    def open(self, io: IO, on_frame: OnFrame, on_close: OnClose) -> Conn:
+        """Start using the link from this process, served by *io*: each
+        frame from the other side goes to *on_frame*, the link's end to
+        *on_close*, on *io*'s thread (IO.open()).
 
         Raises:
             RuntimeError: If the end was opened or released here already.
+            ClosedError: If *io* is stopped; the end is closed then.
         """
-        sender = self._out.open()
+        sock = self._claim()
         try:
-            receiver = self._in.open()
+            return io.open(sock, on_frame, on_close)
         except BaseException:
-            sender.close()
+            sock.close()  # the other side sees the link end
             raise
-        return Link._of(sender, receiver)
 
     def release(self) -> None:
         """Close this process's copy of the end, leaving the link to the
@@ -210,78 +200,15 @@ class LinkEnd:
         Raises:
             RuntimeError: If the end was opened or released here already.
         """
-        try:
-            self._out.release()
-        finally:
-            self._in.release()
+        self._claim().close()
 
-
-class Link:
-    """A link, open in its process: frames sent to the other side and
-    received from it, sync or async, as a pipe's. The other process ending,
-    or closing its end, closes the receiving side here once its frames are
-    taken: an iteration over the link ends then. Made by LinkEnd.open()."""
-
-    _sender: Sender[Frame]
-    _receiver: Receiver[Frame]
-
-    def __init__(self) -> None:
-        """Refused: a Link comes from LinkEnd.open().
+    def _claim(self) -> socket.socket:
+        """The end's socket, taken: once.
 
         Raises:
-            TypeError: Always.
+            RuntimeError: If it was taken already.
         """
-        raise TypeError("a Link comes from LinkEnd.open()")
-
-    @classmethod
-    def _of(cls, sender: Sender[Frame], receiver: Receiver[Frame]) -> Self:
-        """The link sending with *sender* and receiving with *receiver*."""
-        opened = object.__new__(cls)
-        opened._sender, opened._receiver = sender, receiver
-        return opened
-
-    def send(self, frame: Frame, timeout: float | None = None) -> None:
-        """Send *frame* to the other side; as a pipe's Sender.send()."""
-        self._sender.send(frame, timeout)
-
-    async def asend(self, frame: Frame, timeout: float | None = None) -> None:
-        """Send *frame* to the other side; as a pipe's Sender.asend()."""
-        await self._sender.asend(frame, timeout)
-
-    def recv(self, timeout: float | None = None) -> Frame:
-        """The next frame from the other side; as a pipe's Receiver.recv()."""
-        return self._receiver.recv(timeout)
-
-    async def arecv(self, timeout: float | None = None) -> Frame:
-        """The next frame from the other side; as Receiver.arecv()."""
-        return await self._receiver.arecv(timeout)
-
-    def __iter__(self) -> Iterator[Frame]:
-        """The frames from the other side until the link closes."""
-        return iter(self._receiver)
-
-    def __aiter__(self) -> AsyncIterator[Frame]:
-        """The frames from the other side until the link closes, awaited."""
-        return aiter(self._receiver)
-
-    def close(self) -> None:
-        """Close both directions: the frames sent so far still reach the
-        other side while it reads, then it sees the link closed; frames on
-        their way here are dropped.
-
-        The receiving side closes first: the wait for the frames sent to be
-        on the pipe needs the other side to read, and a side closing its own
-        receiving end ends that wait for the other. Both closing at once with
-        frames unread, neither waits for the other."""
-        try:
-            self._receiver.close()
-        finally:
-            self._sender.close()
-
-    async def aclose(self) -> None:
-        """Close both directions, awaiting the frames sent so far onto the
-        pipe; as close(), on the loop."""
-        try:
-            self._receiver.close()
-        finally:
-            await self._sender.aclose()
+        sock, self._sock = self._sock, None
+        if sock is None:
+            raise RuntimeError("link end already opened or released")
+        return sock

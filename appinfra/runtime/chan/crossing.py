@@ -11,10 +11,11 @@ records the runtime's logger emits here; a start that meets no Chan makes no
 link.
 
 Multiprocessing rebuilds the arguments before the child's main runs: the
-first reference rebuilt there opens the child's end of the link, which it
-carries with the logger's config (pickled once, the others refer to it). The
-child makes one logger from the config, whichever needs it first: its link
-or its task.
+first reference rebuilt there starts the child's rt-io and opens the child's
+end of the link on it, which it carries with the logger's config (pickled
+once, the others refer to it). The child makes one logger from the config,
+whichever needs it first: its link or its task. Here, the link is served by
+the runtime's rt-io.
 
 Internal: the process task uses it."""
 
@@ -28,6 +29,7 @@ from typing import Any
 
 from ...log import Logger
 from ...log.mp import LogQueueListener
+from ..io import IO
 from .chan import Chan, _starting
 from .endpoint import Endpoint
 from .link import LinkEnd, link
@@ -55,9 +57,11 @@ class Crossing:
     endpoint, made once the start meets a process Chan. Closed when the run
     ends."""
 
-    def __init__(self, lg: Logger, ctx: BaseContext) -> None:
-        """A crossing for the runtime's *lg*, into a child of *ctx*."""
+    def __init__(self, lg: Logger, io: IO, ctx: BaseContext) -> None:
+        """A crossing for the runtime's *lg*, into a child of *ctx*; its
+        link, once made, served by the runtime's *io*."""
         self._lg = lg
+        self._io = io
         self._ctx = ctx
         # The link once opened: its endpoint here, and what a reference
         # carries to the child
@@ -146,16 +150,17 @@ class Crossing:
         log_config, lg_name = self.carry()
         near, self._far = link()
         linked = (self._far, log_config, lg_name)
-        self._opened = (Endpoint(self._lg, near), linked)
+        self._opened = (Endpoint(self._lg, self._io, near), linked)
         return self._opened
 
 
 class _Child:
     """The child's side: the logger carried to it, once made, and its end of
-    the run's link, once its first Chan arrives. One of each per child, as a
-    child runs one call."""
+    the run's link with the rt-io serving it, once its first Chan arrives.
+    One of each per child, as a child runs one call."""
 
     lg: Logger | None = None
+    io: IO | None = None
     endpoint: Endpoint | None = None
 
 
@@ -178,16 +183,34 @@ def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
 
 def _arrived(object_id: int, linked: _Linked) -> _ChanProxy[Any]:
     """In the child: the proxy of the Chan *object_id* homed at the parent,
-    the link opened on the first, its logger carried over."""
+    the link opened on the first, on an rt-io started for it, its logger
+    carried over."""
     if _Child.endpoint is None:
         end, log_config, lg_name = linked
-        _Child.endpoint = Endpoint(child_lg(log_config, lg_name), end)
+        _Child.endpoint = _open_child(child_lg(log_config, lg_name), end)
     proxy: _ChanProxy[Any] = _Child.endpoint.proxy(object_id)
     return proxy
 
 
+def _open_child(lg: Logger, end: LinkEnd) -> Endpoint:
+    """In the child: its rt-io started, and *end* opened on it; the rt-io
+    stopped again if the end cannot be opened."""
+    io = IO(lg)
+    io.start()
+    try:
+        endpoint = Endpoint(lg, io, end)
+    except BaseException:
+        io.stop()
+        raise
+    _Child.io = io
+    return endpoint
+
+
 def close_child() -> None:
-    """In the child: close its end of the link, if a Chan opened one; the
-    frames its proxies posted reach the parent first."""
+    """In the child: close its end of the link, if a Chan opened one, then
+    stop the rt-io serving it; the frames its proxies posted reach the
+    parent first."""
     if _Child.endpoint is not None:
         _Child.endpoint.close()
+    if _Child.io is not None:
+        _Child.io.stop()

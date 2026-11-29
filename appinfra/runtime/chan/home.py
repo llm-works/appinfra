@@ -6,17 +6,17 @@ the calls on them that wait.
 
 A call that cannot complete at once is parked in the object as one more
 waiter, a _CallWaiter, beside the threads and coroutines of this process: no
-thread waits for it. Settled under the object's lock, exactly once, it puts
-its Result in an outbox that never blocks; a pump thread encodes each and
-posts it to the endpoint's outbox, in order with every other frame this side
-sends. Its deadline, made as the call arrived, is kept by one timer thread
-for all of them. A Cancel ends a pending call as cancelled and changes
-nothing for one already settled, whose Result is on its way: a call gets one
-Result, so no value is lost or delivered twice."""
+thread waits for it. Settled under the object's lock, exactly once, it posts
+its Result as it is, to the endpoint's outbox, which never blocks, in order
+with every other frame this side sends; ready() encodes it as it goes out,
+outside every lock (the endpoint calls it on rt-io). Its deadline, made as
+the call arrived, is kept by one timer thread for all of them. A Cancel ends
+a pending call as cancelled and changes nothing for one already settled,
+whose Result is on its way: a call gets one Result, so no value is lost or
+delivered twice."""
 
 from __future__ import annotations
 
-import contextlib
 import heapq
 import itertools
 import pickle
@@ -31,7 +31,7 @@ from typing import Any
 from ...log import Logger
 from .chan import Chan, _check_valid
 from .errors import ClosedError
-from .link import Call, Cancel, Codec, Frame, Release, Result, Return, describe
+from .link import Call, Cancel, Codec, Release, Result, Return, describe
 from .waiter import Outcome, Waiter
 
 
@@ -82,9 +82,13 @@ class Home:
     calls of that side parked in them. Made per link and process; handle()
     takes the frames meant for the home, in the order they arrive."""
 
-    def __init__(self, lg: Logger, post: Callable[[Frame], None], codec: Codec) -> None:
-        """The home side of a link: its Results go out through *post*, the
-        payloads of its frames encoded and decoded with *codec*."""
+    def __init__(
+        self, lg: Logger, post: Callable[[Result], None], codec: Codec
+    ) -> None:
+        """The home side of a link: its Results go out through *post*, which
+        never waits nor raises, and is called under a Chan's lock; each is
+        made ready() before it is sent. The payloads of its frames are
+        encoded and decoded with *codec*."""
         self._lg = lg
         self._post_frame = post
         self._codec = codec
@@ -97,10 +101,7 @@ class Home:
         # holding this one drops it before taking a Chan's (_cancel, close)
         self._lock = threading.Lock()
         self._closed = False
-        self._outbox: Chan[Result] = Chan(None)  # never blocks a waker
         self._deadlines = _Deadlines()
-        self._pump = threading.Thread(target=self._send, name="link-home", daemon=True)
-        self._pump.start()
 
     def register(self, obj: Chan[Any]) -> int:
         """Hand *obj* across the link: its id, the same each time, by which
@@ -130,7 +131,7 @@ class Home:
     def close(self) -> None:
         """The link is ending: drop the objects, and end the parked calls
         without an answer, as no one is left to read it. The Results decided
-        before are posted first: returns once the pump is done."""
+        before were posted already: they go out ahead of the link's end."""
         with self._lock:
             self._closed = True
             self._objects.clear()
@@ -139,8 +140,6 @@ class Home:
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
         self._deadlines.close()
-        self._outbox.close()  # the pump drains what it holds, then ends
-        self._pump.join()
 
     def _call(self, call: Call) -> None:
         """Run *call* on its object: answered at once if it completes, else
@@ -275,42 +274,26 @@ class Home:
         self._post(_result(waiter))
 
     def _post(self, result: Result) -> None:
-        """Queue *result* for the pump; never waits and never raises. Closed,
-        the link has ended: the answer has no one to go to. A waker calls this
-        under its Chan's lock, where an error would fail an unrelated call."""
-        with contextlib.suppress(ClosedError):
-            self._outbox.send(result)
+        """Post *result* as it is; never waits and never raises: a waker
+        calls this under its Chan's lock, where an error would fail an
+        unrelated call."""
+        self._post_frame(result)
 
-    def _send(self) -> None:
-        """Pump thread: each Result from the outbox, encoded and posted, until
-        the outbox closes or the link does."""
+    def ready(self, result: Result) -> Result:
+        """*result*, posted by this home, with its payload encoded: as it goes
+        out, outside every lock (encoding runs the payload's own code).
+        Whatever fails in making it ready fails its call alone: the Results
+        after it go on.
+
+        The caller holds *result*, with its value, until the encoded one is
+        sent: a proxy in it lives on at least until then, so its Release is
+        posted after it, and the other side decodes the reference before it
+        releases the Chan."""
         try:
-            for result in self._outbox:
-                self._deliver(result)
-                # Not kept until the next one: a proxy in its value would live
-                # on, and its Chan with it, at the other side
-                del result
-        except ClosedError:
-            pass  # the link closed: the other side is gone
-
-    def _deliver(self, result: Result) -> None:
-        """Post *result*, its payload encoded here, outside every lock
-        (encoding runs the payload's own code). Whatever fails in making it
-        ready fails its call alone: the pump goes on with the rest.
-
-        *result* holds its value until it is posted: a proxy in it lives on
-        at least until then, so its Release is posted after it, and the other
-        side decodes the reference before it releases the Chan.
-
-        Raises:
-            ClosedError: If the link is closed.
-        """
-        try:
-            ready = self._encoded(result)
+            return self._encoded(result)
         except Exception as e:
             error = RuntimeError(f"result could not be sent: {describe(e)}")
-            ready = Result(result.call_id, error=self._codec.encode(error))
-        self._post_frame(ready)
+            return Result(result.call_id, error=self._codec.encode(error))
 
     def _encoded(self, result: Result) -> Result:
         """*result* with its value or its error encoded. A value that cannot

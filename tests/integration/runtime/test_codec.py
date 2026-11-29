@@ -23,6 +23,8 @@ from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import Return, link
 from appinfra.runtime.chan.proxy import _ChanProxy
+from appinfra.runtime.io import IO
+from tests.helpers.rt_io import running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -39,9 +41,15 @@ class Linked:
 
 
 @pytest.fixture
-def linked() -> Iterator[Linked]:
+def io() -> Iterator[IO]:
+    with running_io() as rt_io:
+        yield rt_io
+
+
+@pytest.fixture
+def linked(io: IO) -> Iterator[Linked]:
     near, far = link()
-    a, b = Endpoint(MagicMock(), near), Endpoint(MagicMock(), far)
+    a, b = Endpoint(MagicMock(), io, near), Endpoint(MagicMock(), io, far)
     requests: Chan[Any] = Chan(2, process=True)
     proxy: _ChanProxy[Any] = _ChanProxy(b, a.home.register(requests))
     yield Linked(a, b, requests, proxy)
@@ -57,7 +65,7 @@ def _exported(endpoint: Endpoint, chan: Chan[Any]) -> bool:
 def _released(endpoint: Endpoint, chan: Chan[Any]) -> bool:
     """Whether *endpoint*'s home drops *chan* before DUE, its proxies across
     the link collected: the Release is posted by a finalizer, and read by
-    the home's reader thread, so nothing signals it here. The deadline is
+    the home on rt-io, so nothing signals it here. The deadline is
     the failure path."""
     deadline = time.monotonic() + DUE
     while _exported(endpoint, chan):
@@ -180,9 +188,11 @@ class TestRefused:
             linked.proxy.send({"c": Chan(1)}, timeout=DUE)
         assert len(linked.requests) == 0
 
-    def test_a_proxy_of_another_link_is_not_relayed(self, linked: Linked) -> None:
+    def test_a_proxy_of_another_link_is_not_relayed(
+        self, linked: Linked, io: IO
+    ) -> None:
         near, far = link()
-        c, d = Endpoint(MagicMock(), near), Endpoint(MagicMock(), far)
+        c, d = Endpoint(MagicMock(), io, near), Endpoint(MagicMock(), io, far)
         try:
             other: _ChanProxy[Any] = _ChanProxy(
                 d, c.home.register(Chan(1, process=True))

@@ -319,6 +319,7 @@ def process_task() -> Any:
     """A process task not launched: _outcome() is called on it directly."""
     return process_module._ProcessTask(
         MagicMock(),
+        MagicMock(),  # its rt-io: no link is made
         ProcessConfig(),
         lambda _: None,
         1,

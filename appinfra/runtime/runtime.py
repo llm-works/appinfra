@@ -27,6 +27,7 @@ from .chan.proxy import _ChanProxy
 from .config import DEFAULT_CONFIG, Config
 from .current import _current_token
 from .errors import StoppedError
+from .io import IO
 from .loop import LoopHost, _LoopTask
 from .process import _ProcessTask
 from .stop import StopToken
@@ -78,6 +79,9 @@ class Runtime:
         self._lg = lg
         self._config = config
         self._host = LoopHost()
+        # The process's rt-io for this runtime's links: made and started by
+        # start(), stopped last by stop()
+        self._io: IO | None = None
         self._root = StopToken()
         self._lock = threading.Lock()  # guards everything below
         # The tasks still running, for stop(); a task keeps its own outcome
@@ -99,7 +103,14 @@ class Runtime:
         """
         if self._started_runtime:
             raise RuntimeError("runtime was started already")
-        self._host.start()
+        io = IO(self._lg)
+        io.start()
+        try:
+            self._host.start()
+        except BaseException:
+            io.stop()
+            raise
+        self._io = io
         self._started_runtime = True
         # Its threads are daemons, ended unwound at exit: a runtime left running
         # is stopped first, so its tasks see their tokens stop
@@ -230,8 +241,10 @@ class Runtime:
         logger, or one derived with *derive_lg*: here, or in a process task's
         child."""
         if process:
+            assert self._io is not None  # started: spawn() checked it
             return _ProcessTask(
                 self._lg,
+                self._io,
                 self._config.process,
                 self._end_hook,
                 task_id,
@@ -436,12 +449,21 @@ class Runtime:
         finally:
             # Ctrl-C during the stops reaches the caller once the shutdown is
             # done: a second stop() returns at once
-            self._host.stop(max(0.0, deadline - time.monotonic()))
-            for t in self._still_running(running, deadline):
-                self._lg.warning(
-                    "task did not end in time",
-                    extra={"task_id": t.id, "task_name": t.name, "timeout": timeout},
-                )
+            self._shut_down(running, deadline, timeout)
+
+    def _shut_down(self, running: list[_Task], deadline: float, timeout: float) -> None:
+        """Stop the loop, wait for the *running* tasks until *deadline*, log
+        those still running, and stop rt-io last: a process task's run ends
+        its link there, its child gone; one still running has its link
+        closed under it."""
+        self._host.stop(max(0.0, deadline - time.monotonic()))
+        for t in self._still_running(running, deadline):
+            self._lg.warning(
+                "task did not end in time",
+                extra={"task_id": t.id, "task_name": t.name, "timeout": timeout},
+            )
+        if self._io is not None:
+            self._io.stop()
 
     def _still_running(self, tasks: list[_Task], deadline: float) -> list[_Task]:
         """The *tasks* still running once the loop has stopped and the killable
