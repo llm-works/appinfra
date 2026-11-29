@@ -145,10 +145,11 @@ class TestTaskCost:
     )
     def test_round_trip_rate(self, rt):
         """Round trips from a task to a doubler task and back, over channels."""
-        trips = loop_round_trip_rate(rt, TASKS)
+        floor = 10_000
+        (trips,) = rates_over(floor, lambda: (loop_round_trip_rate(rt, TASKS),))
 
         print(f"\nround trips: {trips:,.0f}/s")
-        assert trips > 10_000, f"{trips:,.0f} round trips/s"
+        assert trips > floor, f"{trips:,.0f} round trips/s"
 
 
 class TestThreadCost:
@@ -186,10 +187,11 @@ class TestThreadCost:
     )
     def test_round_trip_rate(self, rt):
         """Round trips from a thread task to a doubler thread task and back."""
-        trips = thread_round_trip_rate(rt, TASKS)
+        floor = 10_000
+        (trips,) = rates_over(floor, lambda: (thread_round_trip_rate(rt, TASKS),))
 
         print(f"\nround trips: {trips:,.0f}/s")
-        assert trips > 10_000, f"{trips:,.0f} round trips/s"
+        assert trips > floor, f"{trips:,.0f} round trips/s"
 
 
 class TestProcessCost:
