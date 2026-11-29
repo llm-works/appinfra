@@ -92,12 +92,14 @@ class ThreadRelay:
         self._records.put(payload)
 
     def drained(self, timeout: float) -> bool:
-        """Wait for the records queued so far, behind which a marker goes."""
+        """Wait for the records queued so far, behind which a marker goes,
+        under the lock: a close() then queues its end after the marker, or
+        this sees the relay closed."""
         with self._lock:
             if self._thread is None or self._closed:
                 return True  # none delivered, or close() waited for them
-        done = threading.Event()
-        self._records.put(done)
+            done = threading.Event()
+            self._records.put(done)
         return done.wait(timeout)
 
     def close(self, timeout: float) -> None:

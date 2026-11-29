@@ -70,8 +70,10 @@ _END = object()
 
 class Controls(Protocol):
     """The side of a process task's run that the link's control frames (Stop,
-    Report) are for: the task in the parent, or in the child. Both calls run
-    on rt-io and must not wait."""
+    Report, Log) are for: the task in the parent, or in the child. Both calls
+    run on rt-io: what waits in them holds every link of the process, as a
+    record's handlers do with ProcessConfig.logs "rt-io", or a stop callback
+    in the child."""
 
     def control(self, frame: Control) -> None:
         """A control frame from the other side."""
