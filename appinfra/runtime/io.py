@@ -463,6 +463,7 @@ class Conn:
             except BlockingIOError:
                 break
             except OSError:
+                self._read_rest()
                 self._lost()
                 return
             self._sent += n
@@ -488,6 +489,21 @@ class Conn:
                 self._finish()
             else:
                 self._io._interest(self, writing=False)
+
+    def _read_rest(self) -> None:
+        """Thread: a write failed, the peer most likely gone: deliver the
+        frames it sent before it went, which the socket still holds unread.
+        The selector can see the socket writable before those bytes come,
+        so the write can come first."""
+        while self._state is not _CLOSED:
+            try:
+                data = self._sock.recv(_CHUNK)
+            except OSError:  # BlockingIOError too: nothing more held
+                return
+            if not data:
+                return
+            self._in += data
+            self._deliver_frames()
 
     def _lost(self) -> None:
         """Thread: the peer is gone or the socket failed: close now, dropping

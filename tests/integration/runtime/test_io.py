@@ -244,6 +244,34 @@ class TestEnds:
         assert inbox.ended.wait(DUE)
         assert conn.closed.is_set()
 
+    def test_a_write_to_a_peer_gone_still_delivers_what_it_sent(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """The peer sends a frame and closes; the connection writes before
+        it reads, as when the selector saw the socket writable before the
+        frame came: the write fails, and the peer's frame is delivered all
+        the same, then the end. The thread is held while the peer goes, and
+        the write is made in that same call, ahead of any read."""
+        conn, inbox = opened(io, pair[0])
+        registered = threading.Event()
+        io.call_soon(registered.set)  # after the connection's registration
+        assert registered.wait(DUE)
+        held, gate = threading.Event(), threading.Event()
+
+        def write_first() -> None:
+            held.set()
+            gate.wait(DUE)
+            conn._on_writable()  # Private: the write ahead of the read
+
+        io.call_soon(write_first)
+        assert held.wait(DUE)
+        pair[1].sendall(framed(b"last"))
+        pair[1].close()
+        conn.send(b"unread")
+        gate.set()
+        assert inbox.take(1) == [b"last"]
+        assert inbox.ended.wait(DUE)
+
     def test_a_partial_frame_is_released_on_close(self, io: IO, pair: Pair) -> None:
         """The peer ends partway through a frame: the closed connection keeps
         none of its bytes."""
