@@ -87,7 +87,12 @@ class IO:
         self._timers: list[Timer] = []  # a heap; the thread's only
         self._seq = itertools.count()
         self._conns: set[Conn] = set()  # the thread's only
-        self._stopping = False
+        self._stopping = False  # the thread's: leave the loop this round
+        # Set by stop() under _lock, which open() takes too: a connection
+        # opened before it queues its registration ahead of _stop, so the
+        # thread serves it and _shut() closes it; one after it is refused
+        self._stopped = False
+        self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
 
     def start(self) -> None:
@@ -97,8 +102,10 @@ class IO:
     def stop(self, timeout: float = 5.0) -> None:
         """End the thread: every connection closes at once, its unwritten
         frames dropped, and pending timers do not run. Waits up to *timeout*
-        seconds for the thread to end."""
-        self.call_soon(self._stop)
+        seconds for the thread to end. open() after it raises ClosedError."""
+        with self._lock:
+            self._stopped = True
+            self.call_soon(self._stop)
         self._thread.join(timeout)
 
     def on_thread(self) -> bool:
@@ -130,9 +137,16 @@ class IO:
         on_close: Callable[[], None],
     ) -> Conn:
         """Serve *sock*, a stream socket: each frame read goes to *on_frame*,
-        and its end, once, to *on_close*, both on the thread."""
-        conn = Conn(self, self._lg, sock, on_frame, on_close)
-        self.call_soon(lambda: self._register(conn))
+        and its end, once, to *on_close*, both on the thread.
+
+        Raises:
+            ClosedError: If stop() was called; *sock* stays the caller's.
+        """
+        with self._lock:
+            if self._stopped:
+                raise ClosedError("rt-io stopped")
+            conn = Conn(self, self._lg, sock, on_frame, on_close)
+            self.call_soon(lambda: self._register(conn))
         return conn
 
     def _register(self, conn: Conn) -> None:
@@ -275,8 +289,8 @@ class Conn:
             if not self._writing:
                 self._writing = True
                 self._io.call_soon(self._want_write)
-            if not self._io.on_thread():
-                while self._buffered > HIGH_WATER and self._state is _OPEN:
+            if not self._io.on_thread() and self._buffered > HIGH_WATER:
+                while self._buffered > LOW_WATER and self._state is _OPEN:
                     self._cond.wait()
 
     def close(self) -> None:

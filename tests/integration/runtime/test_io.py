@@ -21,23 +21,19 @@ import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.io import IO, LOW_WATER, Conn
+from appinfra.runtime.io import IO, LOW_WATER, Conn, Timer
+from appinfra.testing import FakeClock
 from tests.helpers.service.runner import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
+# Seconds until a timer is due: the clock moves on by it at once, or under
+# --real-clock really passes, long enough that the check before it holds
+LATER = 0.5
 
 _HEADER = struct.Struct("!I")
 
 Pair = tuple[socket.socket, socket.socket]
-
-
-@pytest.fixture
-def io() -> Iterator[IO]:
-    rt_io = IO(MagicMock())
-    rt_io.start()
-    yield rt_io
-    rt_io.stop()
 
 
 @pytest.fixture
@@ -48,6 +44,16 @@ def pair() -> Iterator[Pair]:
     yield a, b
     a.close()
     b.close()
+
+
+@pytest.fixture
+def io(pair: Pair) -> Iterator[IO]:
+    """A started IO, stopped after the test. It takes *pair* so the pair is
+    closed after it stops: not under connections it still serves."""
+    rt_io = IO(MagicMock())
+    rt_io.start()
+    yield rt_io
+    rt_io.stop()
 
 
 class Inbox:
@@ -109,6 +115,14 @@ class TestFrames:
         conn.send(payload)
         assert inbox.take(1) == [payload]
 
+    def test_socket_buffers_are_raised(self, io: IO, pair: Pair) -> None:
+        """Both buffers are asked for at open(): past macOS's 8 KiB default
+        for an AF_UNIX stream, under any kernel cap. Linux's default passes
+        on its own; macOS fails if the request is lost."""
+        conn, _ = opened(io, pair[0])
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            assert conn._sock.getsockopt(socket.SOL_SOCKET, option) >= 64 << 10
+
     def test_bytes_that_come_one_at_a_time_are_reassembled(
         self, io: IO, pair: Pair
     ) -> None:
@@ -151,7 +165,9 @@ class TestBackpressure:
             target=lambda: [conn.send(payload) for _ in range(count)]
         )
         sender.start()
-        # The sender waiting on the condition: the one signal there is
+        # The sender waiting on the condition, the one signal there is: read
+        # from CPython's threading.Condition internals (_waiters). The queue
+        # alone does not show it, as the thread drains it into the socket
         assert wait_until(lambda: len(conn._cond._waiters) == 1, DUE)  # type: ignore[attr-defined]
         assert sender.is_alive()
         assert conn._buffered > LOW_WATER
@@ -194,6 +210,15 @@ class TestEnds:
         assert inbox.ended.wait(DUE)
         assert conn.closed.is_set()
 
+    def test_open_after_stop_raises(self, pair: Pair) -> None:
+        """A stopped IO serves nothing more: the socket stays the caller's."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop()
+        with pytest.raises(ClosedError):
+            rt_io.open(pair[0], lambda p: None, lambda: None)
+        assert pair[0].fileno() >= 0
+
     def test_a_callback_that_raises_is_logged_and_frames_go_on(
         self, pair: Pair
     ) -> None:
@@ -219,16 +244,62 @@ class TestEnds:
 
 
 class TestTimers:
-    def test_timers_due_run_in_order_and_a_cancelled_one_does_not(self, io: IO) -> None:
+    def test_timers_due_run_in_order_and_a_cancelled_one_does_not(
+        self, io: IO, fake_clock: FakeClock
+    ) -> None:
+        """Set on the thread in one callback, so all are on the heap in the
+        same round; the callback then waits while another thread cancels
+        one. Due already, set one by one from off the thread, they could
+        run a round apart, in the order set."""
+        fake_clock.patch("appinfra.runtime.io", __name__)
         ran: list[str] = []
-        done = threading.Event()
-        now = time.monotonic()
-        io.call_at(now - 1, lambda: ran.append("second"))
-        io.call_at(now - 2, lambda: ran.append("first"))
-        io.call_at(now - 1.5, lambda: ran.append("cancelled")).cancel()
-        io.call_at(now, done.set)
+        done, set_up, gate = threading.Event(), threading.Event(), threading.Event()
+        timers: list[Timer] = []
+
+        def set_timers() -> None:
+            now = time.monotonic()
+            io.call_at(now - 1, lambda: ran.append("second"))
+            io.call_at(now - 2, lambda: ran.append("first"))
+            timers.append(io.call_at(now - 1.5, lambda: ran.append("cancelled")))
+            io.call_at(now, done.set)
+            set_up.set()
+            gate.wait(DUE)
+
+        io.call_soon(set_timers)
+        assert set_up.wait(DUE)
+        timers[0].cancel()  # from off the thread, before it runs
+        gate.set()
         assert done.wait(DUE)
         assert ran == ["first", "second"]
+
+    def test_a_timer_runs_once_due_not_before(
+        self, io: IO, fake_clock: FakeClock
+    ) -> None:
+        """A timer not yet due waits: set in the same round as one due
+        already, it has not run once that round's timers are done (a call
+        handed in after the due one ran comes in a later round); once the
+        clock reaches it, the thread wakes and runs it."""
+        fake_clock.patch("appinfra.runtime.io", __name__)
+        later_ran, due_ran, probed = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        seen: list[bool] = []
+
+        def set_timers() -> None:
+            now = time.monotonic()
+            io.call_at(now + LATER, later_ran.set)
+            io.call_at(now - 1, due_ran.set)
+
+        io.call_soon(set_timers)
+        assert due_ran.wait(DUE)
+        io.call_soon(lambda: (seen.append(later_ran.is_set()), probed.set()))
+        assert probed.wait(DUE)
+        assert seen == [False]
+        fake_clock.sleep(LATER)
+        io.call_soon(lambda: None)  # wake the select, timed on the real clock
+        assert later_ran.wait(DUE)
 
 
 # The children run these by name: module level, as the start method needs
