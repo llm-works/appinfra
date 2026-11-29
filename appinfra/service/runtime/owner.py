@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -122,6 +123,7 @@ class _Drain:
     timeout: float | None
     current: Runner | None = None  # the child stopping, one at a time
     deadline: Task | None = None  # given up on current when it ends
+    due: float = 0.0  # when deadline ends (time.monotonic())
     walking: bool = False  # in _drain_next()'s loop: a nested call returns
 
 
@@ -925,17 +927,27 @@ class Owner:
 
     def _drain_halt(self, parent: Runner, drain: _Drain, child: Runner) -> None:
         """Stop *child*, the one *parent*'s drain stops now, within the drain's
-        timeout; given up on if it has not left by the end of its span."""
+        timeout; given up on if it has not left by the end of its span. A
+        stop of the child already stopping keeps its deadline unless its own
+        would end sooner: a later one would hold back the rest."""
         assert drain.timeout is not None, "one at a time"
-        if drain.deadline is not None:
+        again = drain.current is child
+        if not again and drain.deadline is not None:  # another child's
             drain.deadline.cancel()
             drain.deadline = None
         drain.current = child
         self._halt(child, drain.timeout)
         # Unless it left already, and the drain went on (_child_left())
-        if drain.current is child and self._draining.get(parent) is drain:
-            span = child._tree_span(drain.timeout)
-            drain.deadline = self._step(child, "overdue", _back_off, span)
+        if drain.current is not child or self._draining.get(parent) is not drain:
+            return
+        span = child._tree_span(drain.timeout)
+        due = time.monotonic() + span
+        if drain.deadline is not None:
+            if due >= drain.due:
+                return
+            drain.deadline.cancel()
+        drain.deadline = self._step(child, "overdue", _back_off, span)
+        drain.due = due
 
     def _drain_next(self, parent: Runner, drain: _Drain) -> None:
         """Go on with *parent*'s drain: one at a time, stop the next child

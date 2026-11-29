@@ -12,7 +12,14 @@ import pytest
 
 from appinfra.runtime import Chan, StopToken, TaskDone
 from appinfra.service import RunError, Runner, Runtime, Service, State
-from appinfra.service.runtime.owner import GiveUp, Owner, Ready, Spawn, StopService
+from appinfra.service.runtime.owner import (
+    GiveUp,
+    Owner,
+    Ready,
+    Spawn,
+    StopService,
+    _Drain,
+)
 from appinfra.service.runtime.runner import TEARING
 from tests.helpers.service.runner import SimpleService
 
@@ -177,6 +184,67 @@ def test_a_stopped_child_is_unlinked_before_its_stop_is_answered(left: str) -> N
 
     assert seen == [False]
     assert parent._children == []
+
+
+def test_a_later_stop_keeps_the_childs_deadline_an_earlier_one_replaces_it(
+    fake_clock: Any,
+) -> None:
+    """The child the drain stops keeps the deadline it has: a second stop
+    whose own would end later leaves it, as restarting it would hold the
+    siblings and the parent back; one whose would end sooner replaces it.
+    Either halts the child again, with the shorter timeout."""
+    fake_clock.patch("appinfra.service.runtime.owner")
+    owner = Runtime(MagicMock())._owner
+    parent, kid = _linked_kid(owner, State.RUNNING)
+    drain = _Drain(MagicMock(), timeout=10.0)
+    owner._draining[parent] = drain
+    first, second = MagicMock(), MagicMock()
+
+    with (
+        patch.object(owner, "_halt") as halt,
+        patch.object(owner, "_step", side_effect=[first, second]),
+    ):
+        owner._drain_halt(parent, drain, kid)  # due in 10 s
+        fake_clock.sleep(1.0)
+        owner._stop_again(parent, drain, 10.0)  # its own ends in 11 s: later
+        assert drain.deadline is first
+        first.cancel.assert_not_called()
+        owner._stop_again(parent, drain, 0.5)  # in 1.5 s: sooner
+
+    assert drain.deadline is second
+    first.cancel.assert_called_once()
+    assert [c.args for c in halt.call_args_list] == [
+        (kid, 10.0),
+        (kid, 10.0),
+        (kid, 0.5),
+    ]
+
+
+def test_a_child_given_up_on_by_stop_takes_its_deadline_along() -> None:
+    """stop()'s own deadline gives up on the child the drain waits for: the
+    next child gets a deadline of its own, the first one's is cancelled."""
+    owner = Runtime(MagicMock())._owner
+    parent = _admit(owner, SimpleService("parent"), State.RUNNING)
+    first, last = (
+        _admit(owner, SimpleService(n), State.RUNNING) for n in ("first", "last")
+    )
+    for kid in (first, last):
+        kid._parent = parent
+    parent._children = [first, last]
+    drain = _Drain(MagicMock(), timeout=5.0)
+    owner._draining[parent] = drain
+    old, new = MagicMock(), MagicMock()
+
+    with (
+        patch.object(owner, "_halt"),
+        patch.object(owner, "_step", side_effect=[old, new]),
+    ):
+        owner._drain_next(parent, drain)  # last started first: "last"
+        owner._give_up(last, 5.0)
+
+    old.cancel.assert_called_once()
+    assert drain.current is first
+    assert drain.deadline is new
 
 
 def test_more_waiting_children_than_the_recursion_limit_all_leave_first() -> None:

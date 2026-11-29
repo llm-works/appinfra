@@ -265,6 +265,7 @@ class LeavesAHelper(Service):
         self._lg = MagicMock()
         self.runs = 0
         self.fail = threading.Event()
+        self.entered = threading.Event()
         self.second = threading.Event()
         self.go = threading.Event()
         self.tried = threading.Event()
@@ -284,6 +285,9 @@ class LeavesAHelper(Service):
         self.stopping.wait()
 
     def _helper(self) -> None:
+        # A task started once its token is stopped is not called: the test
+        # ends the first run only once this one runs
+        self.entered.set()
         assert self.go.wait(DUE)  # deaf to its token, as a leftover can be
         try:
             self.spawn(Leaf("late", []))
@@ -483,6 +487,7 @@ class TestSpawn:
         svc = LeavesAHelper()
         runner = rt.spawn(svc, RestartPolicy(backoff=0.0))
         rt.ready(runner)
+        assert svc.entered.wait(DUE)
         svc.fail.set()
         assert svc.second.wait(DUE)
         rt.ready(runner)
