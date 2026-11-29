@@ -9,12 +9,13 @@ from __future__ import annotations
 import asyncio
 import signal
 import threading
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError
+from appinfra.runtime import Chan, StoppedError, this_task
 from appinfra.service import (
     AsyncService,
     RestartPolicy,
@@ -24,6 +25,7 @@ from appinfra.service import (
     Service,
     State,
 )
+from appinfra.service.runtime.owner import MAX_DEPTH, StopService
 from tests.helpers.service.runner import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -47,6 +49,18 @@ class Leaf(Service):
 
     def teardown(self) -> None:
         self._log.append(self._name)
+
+
+class Dependent(Leaf):
+    """A Leaf that depends on the services named in *deps*."""
+
+    def __init__(self, name: str, log: list[str], deps: list[str]) -> None:
+        super().__init__(name, log)
+        self._deps = deps
+
+    @property
+    def depends_on(self) -> list[str]:
+        return self._deps
 
 
 class AsyncLeaf(AsyncService):
@@ -243,6 +257,75 @@ class FailsOnce(Service):
         self.stopping.wait()
 
 
+class LeavesAHelper(Service):
+    """Its first run starts a task (this_task().spawn()) and fails once *fail*
+    is set; the task outlives it, and spawns a child once *go* is set."""
+
+    def __init__(self) -> None:
+        self._lg = MagicMock()
+        self.runs = 0
+        self.fail = threading.Event()
+        self.second = threading.Event()
+        self.go = threading.Event()
+        self.tried = threading.Event()
+        self.error: BaseException | None = None
+
+    @property
+    def name(self) -> str:
+        return "leaves-a-helper"
+
+    def run(self) -> None:
+        self.runs += 1
+        if self.runs == 1:
+            this_task().spawn(self._helper, name="helper")
+            assert self.fail.wait(DUE)
+            raise RuntimeError("first run fails")
+        self.second.set()
+        self.stopping.wait()
+
+    def _helper(self) -> None:
+        assert self.go.wait(DUE)  # deaf to its token, as a leftover can be
+        try:
+            self.spawn(Leaf("late", []))
+        except StoppedError as e:
+            self.error = e
+        self.tried.set()
+
+
+class Chain(Service):
+    """Level *level* of a chain: its run spawns the next level, until that
+    spawn is refused, which it notes in *refused* and signals on *done*."""
+
+    def __init__(
+        self,
+        level: int,
+        log: list[str],
+        refused: dict[int, Exception],
+        done: threading.Event,
+    ) -> None:
+        self._lg = MagicMock()
+        self._level = level
+        self._log = log
+        self._refused = refused
+        self._done = done
+
+    @property
+    def name(self) -> str:
+        return f"level-{self._level}"
+
+    def run(self) -> None:
+        nxt = Chain(self._level + 1, self._log, self._refused, self._done)
+        try:
+            self.spawn(nxt)
+        except RuntimeError as e:
+            self._refused[self._level] = e
+            self._done.set()
+        self.stopping.wait()
+
+    def teardown(self) -> None:
+        self._log.append(self.name)
+
+
 class GatedLeaf(Leaf):
     """Its teardown holds its stop until *release* is set: it stays STOPPING."""
 
@@ -255,6 +338,16 @@ class GatedLeaf(Leaf):
         self.tearing.set()
         assert self.release.wait(DUE)
         super().teardown()
+
+
+class HeldLeaf(GatedLeaf):
+    """A GatedLeaf with no deadline of its own: it stays STOPPING until the
+    test, in its finally, sets *release*."""
+
+    def teardown(self) -> None:
+        self.tearing.set()
+        self.release.wait()
+        self._log.append(self._name)
 
 
 class EndsLeaf(Leaf):
@@ -382,6 +475,40 @@ class TestSpawn:
         assert "not in a runtime" in str(svc.error)
         assert "kid" not in rt.services
 
+    def test_work_left_by_an_ended_run_cannot_spawn_into_the_next(
+        self, rt: Runtime
+    ) -> None:
+        """A task the first run left behind spawns once the restart runs: it
+        is refused as from a run told to stop, not taken as the new run's."""
+        svc = LeavesAHelper()
+        runner = rt.spawn(svc, RestartPolicy(backoff=0.0))
+        rt.ready(runner)
+        svc.fail.set()
+        assert svc.second.wait(DUE)
+        rt.ready(runner)
+        svc.go.set()
+        assert svc.tried.wait(DUE)
+        assert isinstance(svc.error, StoppedError)
+        assert "late" not in rt.services
+        assert runner.children == ()
+
+    def test_a_tree_grows_to_its_depth_limit_and_stops_from_there(
+        self, rt: Runtime
+    ) -> None:
+        """Each level spawns the next: the one past MAX_DEPTH is refused at
+        its spawn, and the full-depth tree stops cleanly, deepest first."""
+        log: list[str] = []
+        refused: dict[int, Exception] = {}
+        done = threading.Event()
+        root = rt.spawn(Chain(1, log, refused, done))
+        assert done.wait(DUE)
+        assert list(refused) == [MAX_DEPTH]
+        assert "deeper than" in str(refused[MAX_DEPTH])
+        assert len(rt.services) == MAX_DEPTH
+        rt.stop_service(root)
+        assert log == [f"level-{n}" for n in range(MAX_DEPTH, 0, -1)]
+        assert rt.services == {}
+
     def test_a_service_told_to_stop_cannot_spawn(self, rt: Runtime) -> None:
         svc = SpawnsOnceStopped([])
         runner = rt.spawn(svc)
@@ -413,6 +540,36 @@ class TestLifetime:
             started(rt, first)
             started(rt, second)
         assert log == ["c", "second", "b", "a", "first"]
+
+    def test_children_are_in_start_order_and_stop_in_its_reverse(
+        self, rt: Runtime
+    ) -> None:
+        """A child waiting for a dependency starts after a sibling spawned
+        later: it is listed, and stopped, by when it started."""
+        log: list[str] = []
+        kids = (Dependent("waits", log, ["provider"]), Leaf("starts", log))
+        parent = Parent("parent", log, kids=kids)
+        runner = rt.spawn(parent)
+        rt.ready(runner)
+        assert parent.spawned.wait(DUE)
+        waits, starts = parent.runners
+        rt.ready(starts)
+        rt.ready(rt.spawn(Leaf("provider", log)), waits)
+        assert runner.children == (starts, waits)
+        rt.stop_service(runner)
+        assert log == ["waits", "starts", "parent"]
+
+    def test_the_runtime_stops_a_child_before_a_root_it_depends_on(self) -> None:
+        """The child starts after the root it waits for, so it stops before
+        it, though its parent started first."""
+        log: list[str] = []
+        parent = Parent("parent", log, kids=(Dependent("kid", log, ["provider"]),))
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(parent)
+            rt.ready(runner)
+            assert parent.spawned.wait(DUE)
+            rt.ready(rt.spawn(Leaf("provider", log)), *parent.runners)
+        assert log == ["kid", "provider", "parent"]
 
     def test_a_parent_whose_run_ends_stops_its_children_first(
         self, rt: Runtime
@@ -515,8 +672,9 @@ class TestLifetime:
         stop = stopping_in_background(rt, runner)
         assert last.tearing.wait(DUE)
         first.end.set()
-        assert wait_until(lambda: parent.runners[0].state == State.DONE, DUE)
-        assert runner.children == (parent.runners[1],)
+        # Unlinked after its DONE: once gone from the children, it is DONE
+        assert wait_until(lambda: runner.children == (parent.runners[1],), DUE)
+        assert parent.runners[0].state == State.DONE
         assert runner.state == State.RUNNING
         last.release.set()
         stop.join(DUE)
@@ -533,13 +691,17 @@ class TestLifetime:
         last = GatedLeaf("last", log)
         parent = Parent("parent", log, kids=(Leaf("first", log), last))
         runner = started(rt, parent)
-        stops = [stopping_in_background(rt, runner)]
+        first = stopping_in_background(rt, runner)
         assert last.tearing.wait(DUE)
-        stops.append(stopping_in_background(rt, runner))
+        # The second stop as stop_service() sends it: its first answer, the
+        # stop's span, shows the owner took it while the child still leaves
+        second: Chan[Any] = Chan(2)
+        rt._inbox.send(StopService(runner, second, timeout=DUE))
+        assert isinstance(second.recv(timeout=DUE), float)
         last.release.set()
-        for stop in stops:
-            stop.join(DUE)
-            assert not stop.is_alive()
+        assert second.recv(timeout=DUE) is None
+        first.join(DUE)
+        assert not first.is_alive()
         assert log == ["last", "first", "parent"]
         assert runner.state == State.STOPPED
 
@@ -567,6 +729,44 @@ class TestLifetime:
         assert not first.is_alive()
         assert task.process.detail().exitcode == -signal.SIGTERM
         assert runner.state == State.STOPPED
+
+    def test_a_child_not_stopping_in_time_does_not_hold_the_others(
+        self, rt: Runtime
+    ) -> None:
+        """A stop of the parent gives up on a child that does not leave within
+        its timeout, as stop() gives up on a service: the earlier child and
+        the parent are stopped regardless. The parent leaves only after it."""
+        log: list[str] = []
+        last = HeldLeaf("last", log)
+        parent = Parent("parent", log, kids=(Leaf("first", log), last))
+        runner = started(rt, parent)
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+            assert wait_until(lambda: log == ["first", "parent"], DUE)
+            assert runner.state == State.STOPPING
+            assert runner.children == (parent.runners[1],)
+        finally:
+            last.release.set()
+        assert wait_until(lambda: rt.services == {}, DUE)
+        assert log == ["first", "parent", "last"]
+        assert runner.state == State.STOPPED
+
+    def test_the_runtime_stop_stops_the_parent_of_a_child_not_stopping_in_time(
+        self,
+    ) -> None:
+        """stop() gives up on the child as on any service, then stops its
+        parent: its teardown runs, though the child is still there."""
+        log: list[str] = []
+        last = HeldLeaf("last", log)
+        parent = Parent("parent", log, kids=(Leaf("first", log), last))
+        with Runtime(MagicMock()) as rt:
+            started(rt, parent)
+            try:
+                rt.stop(timeout=0.0)
+                assert wait_until(lambda: log == ["first", "parent"], DUE)
+            finally:
+                last.release.set()
 
     def test_a_child_stopped_alone_leaves_its_parent(self, rt: Runtime) -> None:
         parent = Parent("parent", [], kids=(Leaf("kid", []),))

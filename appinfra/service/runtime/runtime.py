@@ -57,8 +57,9 @@ class Runtime:
     belong to its current run: a child's token derives from the run's, and no
     child outlives the run. A stop of the parent stops its children first, one
     at a time, last started first; a run that ends otherwise stops them all at
-    once, before its teardown. stop() stops each top-level service in reverse
-    start order, its children before it. Names are unique across the tree.
+    once, before its teardown. stop() stops every service in reverse start
+    order, so a child before its parent and a dependent before what it
+    depends on, whatever tree each is in. Names are unique across the tree.
 
     State hooks run on the runtime's own task: a hook observes, and cannot
     call spawn(), ready() or stop().
@@ -149,8 +150,9 @@ class Runtime:
     ) -> Runner:
         """spawn(), as a child of *parent*'s run if given (Service.spawn())."""
         runner = self._runner_for(service, policy, isolate)
+        caller = None if parent is None else this_task().token
         try:
-            self._ask(functools.partial(Spawn, runner, isolate, parent))
+            self._ask(functools.partial(Spawn, runner, isolate, parent, caller))
         except ChanClosedError:
             raise RuntimeError(f"runtime '{self.name}' is not running") from None
         return runner
@@ -167,7 +169,7 @@ class Runtime:
         runner = self._runner_for(service, policy, isolate)
         reply: Chan[Any] = Chan(1)
         try:
-            self._inbox.send(Spawn(runner, isolate, parent, reply))
+            self._inbox.send(Spawn(runner, isolate, parent, this_task().token, reply))
             outcome = await reply.arecv()
         except ChanClosedError:
             raise RuntimeError(f"runtime '{self.name}' is not running") from None
@@ -225,11 +227,13 @@ class Runtime:
             TimeoutError: If it has not ended in time: STOPPING until it does.
         """
         _check_timeout(timeout)
+        reply: Chan[Any] = Chan(2)
         with contextlib.suppress(ChanClosedError):
-            self._ask(
-                functools.partial(StopService, runner, timeout=timeout),
-                timeout=runner._tree_span(timeout),
-            )
+            # The owner counts the stop's span as it takes the stop: the
+            # children it waits for are the ones admitted until then
+            span = self._ask_on(reply, StopService(runner, reply, timeout=timeout))
+            if span is not None:  # None: gone already
+                reply.recv(timeout=span)
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop every service, last started first, each given up to *timeout*

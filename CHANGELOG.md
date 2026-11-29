@@ -41,7 +41,8 @@ For API stability guarantees and deprecation policy, see
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
   `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order. A
   service that fails while running is restarted per its policy. A running service spawns
-  children (`Service.spawn()`, `aspawn()`) that never outlive its run, stopped before it.
+  children (`Service.spawn()`, `aspawn()`), up to 32 levels deep, that never outlive its run,
+  stopped before it.
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`: `Runtime.spawn(fn, *args)` calls a function once as a task (an async one on

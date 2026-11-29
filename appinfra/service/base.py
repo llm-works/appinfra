@@ -135,8 +135,9 @@ class Service(ABC):
             RuntimeError: Outside the runtime's tasks: never spawned, in a
                 process of its own, or on a plain thread the run started
                 (its tasks, this_task().spawn()'s included, can spawn);
-                on the event loop (await aspawn() there); or in setup(),
-                before the run.
+                on the event loop (await aspawn() there); in setup(),
+                before the run; or if the tree would be deeper than
+                runtime.owner.MAX_DEPTH (32) levels.
             And as Runtime.spawn() raises.
         """
         return self._children_spawner().spawn(self, child, policy, isolate)

@@ -321,7 +321,8 @@ A running service spawns children from its run: `self.spawn(child)`, or `await
 self.aspawn(child)` from an `AsyncService`, whose loop the blocking `spawn()` would stall. They
 take `Runtime.spawn()`'s arguments, return the child's `Runner`, and the child runs as any
 service: its kind, `isolate=True`, `depends_on`, `ready()` and `stop_service()` as for one the
-runtime was given. Names are unique across the tree.
+runtime was given. Names are unique across the tree, and a tree has at most 32 levels, the
+service the runtime was given counted: a spawn deeper raises `RuntimeError`.
 
 ```python
 class Crawler(Service):
@@ -334,9 +335,11 @@ class Crawler(Service):
 - **Its lifetime is the run's.** The child's `stopping` derives from its parent run's, and no
   child outlives that run: `stop_service()` on the parent, or `stop()` reaching it, stops its
   children first, one at a time, last started first, each given the stop's timeout, and the wait
-  covers them all. A run that ends otherwise (it returned, failed, or failed its health check)
-  stops them all at once, each within its policy's `stop_timeout`, before the parent's teardown.
-  The parent settles once the last of them has left.
+  covers them all. A child that has not left by then is logged and the stop goes on with the
+  next, then the parent, as `stop()` does with any service. A run that ends otherwise (it
+  returned, failed, or failed its health check) stops them all at once, each within its policy's
+  `stop_timeout`, before the parent's teardown. The parent settles once the last of them has
+  left, so a child that never stops keeps its parent `STOPPING`.
 - **A restart starts empty.** A restarted parent has no children: its run spawns them again. A
   child that fails restarts per its own policy.
 - **Who may spawn.** Only a run under way: `spawn()` in `setup()` raises `RuntimeError`, and a run
@@ -344,8 +347,9 @@ class Crawler(Service):
   run's task context, so the run itself, its asyncio tasks and tasks from `this_task().spawn()`
   spawn; a plain thread the run starts, a service outside a runtime, or one isolated in a process
   of its own, has no runtime there to spawn on: `RuntimeError`.
-- `Runner.parent` is the service whose run spawned it (`None` for one the runtime was given), and
-  `Runner.children` the children still in the runtime, in start order.
+- `Runner.parent` is the runner of the service whose run spawned it (`None` for one the runtime
+  was given; its service is `parent.service`), and `Runner.children` the children still in the
+  runtime, in start order.
 
 ## Scheduled Services
 

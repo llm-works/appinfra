@@ -136,8 +136,9 @@ class Runner:
 
     @property
     def parent(self) -> Runner | None:
-        """The service whose run spawned this one (Service.spawn()); None for
-        one the runtime itself was given (Runtime.spawn())."""
+        """The runner of the service whose run spawned this one
+        (Service.spawn()), its service ``parent.service``; None for one the
+        runtime itself was given (Runtime.spawn())."""
         return self._parent
 
     @property
