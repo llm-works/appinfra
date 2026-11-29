@@ -14,8 +14,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar, cast
 
+from ..current import _current_token
 from ..errors import StoppedError
-from ..task import _current_token
 from .errors import ClosedError
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 

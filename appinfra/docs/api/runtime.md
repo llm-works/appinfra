@@ -209,6 +209,23 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `token` | the task's `StopToken` |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it raises `RuntimeError` |
+
+`TaskContext` exposes only `spawn()` of its runtime, never `stop()` or `start()`: a task cannot
+stop the runtime it runs on. `Spawner` is the protocol both `Runtime` and `TaskContext` satisfy;
+code that only starts tasks takes a `Spawner`:
+
+```python
+from appinfra.runtime import Spawner
+
+
+def start_workers(spawner: Spawner, jobs: Chan[int]) -> list[Task]:
+    return [spawner.spawn(worker, jobs, name=f"worker-{i}") for i in range(4)]
+
+
+start_workers(rt, jobs)  # top level: tasks under the runtime's root
+start_workers(this_task(), jobs)  # in a task: told to stop when that task ends
+```
 
 `spawn(..., derive_lg="worker")` derives a logger named `<runtime lg>/worker` for the task. The
 logger factory keeps every derived logger: a suffix tasks share is one logger however many use it,
@@ -479,7 +496,8 @@ c.send(answer_to(request))
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `TaskDone` | `(task_id, name, result, error)`, sent on `done` |
-| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token` |
+| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
+| `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `Chan`, `ChanClosedError` | a channel, local or `process=True`, and the error a closed one raises |

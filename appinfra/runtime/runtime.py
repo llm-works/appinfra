@@ -25,11 +25,12 @@ from .chan import Chan, ClosedError
 from .chan.chan import _copied
 from .chan.proxy import _ChanProxy
 from .config import DEFAULT_CONFIG, Config
+from .current import _current_token
 from .errors import StoppedError
 from .loop import LoopHost, _LoopTask
 from .process import _ProcessTask
 from .stop import StopToken
-from .task import Task, TaskDone, _current_token, _in_task, _Task
+from .task import Task, TaskDone, _in_task, _Task
 from .thread import _ThreadTask
 
 
@@ -206,6 +207,7 @@ class Runtime:
             except BaseException:  # e.g. derive_lg's name held by a library's logger
                 token.detach()
                 raise
+            t.bind(self)
             t.done_chan = done
             t.detached = done is not None
             self._tasks[task_id] = t
