@@ -10,6 +10,7 @@ import multiprocessing as mp
 import os
 import pickle
 import queue
+import select
 import signal
 import sys
 import threading
@@ -603,6 +604,9 @@ class TestStop:
             )
             if before == "stop":
                 parent.send(pickle.dumps(Stop()))  # as the task's token stopping does
+                # Queued: rt-io writes it in its own time, which a busy machine
+                # delays. In the child's socket before the child starts
+                assert select.select([far._sock], [], [], DUE)[0]
             else:
                 parent.close()
                 assert parent.closed.wait(DUE)
