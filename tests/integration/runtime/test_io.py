@@ -7,6 +7,7 @@ process."""
 
 from __future__ import annotations
 
+import errno
 import multiprocessing as mp
 import os
 import queue
@@ -14,7 +15,8 @@ import socket
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
@@ -82,16 +84,37 @@ def framed(*payloads: bytes) -> bytes:
     return b"".join(_HEADER.pack(len(p)) + p for p in payloads)
 
 
+def read_count(sock: socket.socket, count: int) -> None:
+    """Read *count* bytes from *sock*; EOF before them, or a read waiting DUE
+    seconds, fails."""
+    sock.settimeout(DUE)
+    received = 0
+    while received < count:
+        chunk = sock.recv(1 << 20)
+        if not chunk:
+            raise AssertionError(f"EOF after {received} of {count} bytes")
+        received += len(chunk)
+
+
 def read_frames(sock: socket.socket) -> list[bytes]:
-    """Every frame on blocking *sock* until EOF."""
+    """Every frame on *sock* until EOF; a read waiting DUE seconds fails."""
+    sock.settimeout(DUE)
     data = bytearray()
     while chunk := sock.recv(1 << 16):
         data += chunk
     frames, at = [], 0
     while at < len(data):
+        if len(data) - at < _HEADER.size:
+            raise AssertionError(f"truncated header at byte {at}")
         (size,) = _HEADER.unpack_from(data, at)
-        frames.append(bytes(data[at + 4 : at + 4 + size]))
-        at += 4 + size
+        end = at + _HEADER.size + size
+        if end > len(data):
+            read = len(data) - at - _HEADER.size
+            raise AssertionError(
+                f"truncated frame at byte {at}: {size} declared, {read} read"
+            )
+        frames.append(bytes(data[at + _HEADER.size : end]))
+        at = end
     return frames
 
 
@@ -190,10 +213,7 @@ class TestBackpressure:
         assert wait_until(lambda: len(conn._cond._waiters) == 1, DUE)  # type: ignore[attr-defined]
         assert sender.is_alive()
         assert conn._buffered > LOW_WATER
-        expected = count * (4 + len(payload))
-        received = 0
-        while received < expected:
-            received += len(pair[1].recv(1 << 20))
+        read_count(pair[1], count * (4 + len(payload)))
         sender.join(DUE)
         assert not sender.is_alive()
 
@@ -204,6 +224,15 @@ class TestEnds:
         pair[1].close()
         assert inbox.ended.wait(DUE)
         assert conn.closed.is_set()
+
+    def test_a_partial_frame_is_released_on_close(self, io: IO, pair: Pair) -> None:
+        """The peer ends partway through a frame: the closed connection keeps
+        none of its bytes."""
+        conn, inbox = opened(io, pair[0])
+        pair[1].sendall(_HEADER.pack(1 << 20) + bytes(1 << 10))
+        pair[1].close()
+        assert inbox.ended.wait(DUE)
+        assert len(conn._in) == 0
 
     def test_close_writes_the_frames_sent_before_it(self, io: IO, pair: Pair) -> None:
         conn, inbox = opened(io, pair[0])
@@ -228,6 +257,22 @@ class TestEnds:
         rt_io.stop()
         assert inbox.ended.wait(DUE)
         assert conn.closed.is_set()
+
+    def test_a_conn_whose_registration_fails_is_closed(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """The selector refuses the socket (epoll's watch limit, say): the
+        connection closes and says so, rather than waiting unserved."""
+
+        def refuse(*args: object) -> None:
+            raise OSError(errno.ENOSPC, "no space for another watch")
+
+        io._selector.register = refuse  # type: ignore[method-assign]
+        conn, inbox = opened(io, pair[0])
+        assert inbox.ended.wait(DUE)
+        assert conn.closed.is_set()
+        with pytest.raises(ClosedError):
+            conn.send(b"unserved")
 
     def test_open_after_stop_raises(self, pair: Pair) -> None:
         """A stopped IO serves nothing more: the socket stays the caller's."""
@@ -291,6 +336,107 @@ class TestTimers:
         assert done.wait(DUE)
         assert ran == ["first", "second"]
 
+    def test_cancel_says_whether_it_stopped_the_callback(
+        self, io: IO, fake_clock: FakeClock
+    ) -> None:
+        """Cancelled before it is due: True, and it never runs, the clock past
+        it. Cancelled after it ran: False."""
+        fake_clock.patch("appinfra.runtime.io", __name__)
+        later_ran, due_ran, probed = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        later = io.call_at(time.monotonic() + LATER, later_ran.set)
+        assert later.cancel() is True
+        due = io.call_at(time.monotonic() - 1, due_ran.set)
+        assert due_ran.wait(DUE)
+        assert due.cancel() is False
+        fake_clock.sleep(LATER)
+        io.call_soon(probed.set)  # a round with the clock past the cancelled one
+        assert probed.wait(DUE)
+        io.call_soon(probed.clear)  # and its timer pass done
+        assert wait_until(lambda: not probed.is_set(), DUE)
+        assert not later_ran.is_set()
+
+    def test_timers_due_together_run_in_the_order_set(self, io: IO) -> None:
+        """A, set from another thread while the thread is held, before B,
+        set on the thread for the same time: A runs first."""
+        ran: list[str] = []
+        held, gate, done = threading.Event(), threading.Event(), threading.Event()
+        when = time.monotonic() - 1
+
+        def on_thread() -> None:
+            held.set()
+            gate.wait(DUE)
+            io.call_at(when, lambda: ran.append("B"))
+            io.call_at(when, done.set)
+
+        io.call_soon(on_thread)
+        assert held.wait(DUE)
+        io.call_at(when, lambda: ran.append("A"))
+        gate.set()
+        assert done.wait(DUE)
+        assert ran == ["A", "B"]
+
+    def test_a_timer_far_ahead_does_not_end_the_thread(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """30 days is past what epoll can wait at once: the thread waits in
+        steps and goes on serving."""
+        io.call_at(time.monotonic() + 30 * 86400, lambda: None)
+        conn, _ = opened(io, pair[0])
+        _, inbox = opened(io, pair[1])
+        conn.send(b"still served")
+        assert inbox.take(1) == [b"still served"]
+
+    def test_calls_after_the_thread_ends_are_dropped(self) -> None:
+        """Nothing runs a call handed in once the thread has ended: it is not
+        kept, nor what it holds."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop()
+        for _ in range(10):
+            rt_io.call_soon(lambda: None)
+        assert rt_io._calls.qsize() == 0
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_open_after_the_thread_ends_raises(self, pair: Pair) -> None:
+        """The thread ended on an error, not stop(): open() refuses, rather
+        than return a connection nothing serves."""
+        rt_io = IO(MagicMock())
+
+        def fail() -> None:
+            raise RuntimeError("loop bug")
+
+        rt_io._run_timers = fail  # type: ignore[method-assign]
+        rt_io.start()
+        rt_io.call_soon(lambda: None)  # a round, so the loop reaches fail()
+        rt_io._thread.join(DUE)
+        assert not rt_io._thread.is_alive()
+        with pytest.raises(ClosedError):
+            rt_io.open(pair[0], lambda c, p: None, lambda c: None)
+
+    def test_stop_drops_timers_due_in_its_round(self, pair: Pair) -> None:
+        """A timer due in the round that handles stop() does not run: the
+        thread is held inside a call while the timer and the stop are
+        queued, so both are taken in the next round."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        ran, held, gate = threading.Event(), threading.Event(), threading.Event()
+        rt_io.call_soon(lambda: (held.set(), gate.wait(DUE)))
+        assert held.wait(DUE)  # past this round's count of calls
+        rt_io.call_at(time.monotonic() - 1, ran.set)
+        stopper = threading.Thread(target=rt_io.stop)
+        stopper.start()
+        assert wait_until(lambda: rt_io._stopped, DUE)
+        with rt_io._lock:  # stop() holds it until _stop is queued
+            pass
+        gate.set()
+        stopper.join(DUE)
+        assert not stopper.is_alive()
+        assert not ran.is_set()
+
     def test_a_timer_runs_once_due_not_before(
         self, io: IO, fake_clock: FakeClock
     ) -> None:
@@ -304,18 +450,26 @@ class TestTimers:
             threading.Event(),
             threading.Event(),
         )
-        seen: list[bool] = []
+        seen: list[tuple[bool, float]] = []
+        whens: list[float] = []
 
         def set_timers() -> None:
             now = time.monotonic()
+            whens.append(now + LATER)
             io.call_at(now + LATER, later_ran.set)
             io.call_at(now - 1, due_ran.set)
 
         io.call_soon(set_timers)
         assert due_ran.wait(DUE)
-        io.call_soon(lambda: (seen.append(later_ran.is_set()), probed.set()))
+        io.call_soon(
+            lambda: (seen.append((later_ran.is_set(), time.monotonic())), probed.set())
+        )
         assert probed.wait(DUE)
-        assert seen == [False]
+        ran, probed_at = seen[0]
+        # Only a probe before the later timer was due shows it waited: on the
+        # real clock, a stalled test thread can queue the probe after it
+        if probed_at < whens[0]:
+            assert not ran
         fake_clock.sleep(LATER)
         io.call_soon(lambda: None)  # wake the select, timed on the real clock
         assert later_ran.wait(DUE)
@@ -339,27 +493,40 @@ def hold(sock: socket.socket) -> None:
     sock.recv(1)
 
 
+@contextmanager
+def spawned(
+    target: Callable[[socket.socket], None], sock: socket.socket
+) -> Iterator[mp.Process]:
+    """A forkserver child running *target* on its copy of *sock*; whatever the
+    test does, the child is joined, and killed if still alive after DUE."""
+    child = mp.get_context("forkserver").Process(target=target, args=(sock,))
+    child.start()
+    sock.close()  # the child has its copy
+    try:
+        yield child
+    finally:
+        child.join(DUE)
+        if child.is_alive():
+            child.kill()
+            child.join(DUE)
+
+
 class TestAcrossAProcess:
     def test_a_child_answers_over_its_end(self, io: IO, pair: Pair) -> None:
-        child = mp.get_context("forkserver").Process(target=echo, args=(pair[1],))
-        child.start()
-        pair[1].close()  # the child has its copy
-        conn, inbox = opened(io, pair[0])
-        payloads = [f"{i}".encode() * (i + 1) for i in range(100)]
-        for p in payloads:
-            conn.send(p)
-        assert inbox.take(len(payloads)) == [b"echo:" + p for p in payloads]
-        conn.close()
-        child.join(DUE)
+        with spawned(echo, pair[1]) as child:
+            conn, inbox = opened(io, pair[0])
+            payloads = [f"{i}".encode() * (i + 1) for i in range(100)]
+            for p in payloads:
+                conn.send(p)
+            assert inbox.take(len(payloads)) == [b"echo:" + p for p in payloads]
+            conn.close()
         assert child.exitcode == 0
 
     def test_the_peer_process_killed_ends_the_connection(
         self, io: IO, pair: Pair
     ) -> None:
-        child = mp.get_context("forkserver").Process(target=hold, args=(pair[1],))
-        child.start()
-        pair[1].close()
-        _, inbox = opened(io, pair[0])
-        child.kill()
-        child.join(DUE)
-        assert inbox.ended.wait(DUE)
+        with spawned(hold, pair[1]) as child:
+            _, inbox = opened(io, pair[0])
+            child.kill()
+            child.join(DUE)
+            assert inbox.ended.wait(DUE)

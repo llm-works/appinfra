@@ -54,6 +54,9 @@ LOW_WATER = HIGH_WATER // 2
 _BUFFER = 1 << 20
 # Bytes read from a socket at a time
 _CHUNK = 1 << 18
+# The longest a select waits: an early wake finds nothing due and waits again;
+# epoll takes its timeout as int milliseconds (about 24.8 days at most)
+_MAX_WAIT = 3600.0
 
 _OPEN, _CLOSING, _CLOSED = "open", "closing", "closed"
 
@@ -65,16 +68,36 @@ OnClose = Callable[["Conn"], None]
 @dataclass(order=True)
 class Timer:
     """A callback due at *when* (time.monotonic()), run on the thread unless
-    cancelled first; from IO.call_at()."""
+    cancelled before the thread claims it; from IO.call_at()."""
 
     when: float
     seq: int
     fn: Callable[[], None] = field(compare=False)
     cancelled: bool = field(default=False, compare=False)
+    _claimed: bool = field(default=False, compare=False, repr=False)
+    # Guards cancelled and _claimed: a cancel() and the thread's claim of the
+    # timer to run cannot both win
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, compare=False, repr=False
+    )
 
-    def cancel(self) -> None:
-        """Do not run the callback, if it has not run; from any thread."""
-        self.cancelled = True
+    def cancel(self) -> bool:
+        """Stop the callback from running; from any thread. True if it will
+        not run; False if the thread had already claimed it to run (or it
+        ran)."""
+        with self._lock:
+            if self._claimed:
+                return False
+            self.cancelled = True
+            return True
+
+    def _claim(self) -> bool:
+        """Thread: take the timer to run, unless cancelled first."""
+        with self._lock:
+            if self.cancelled:
+                return False
+            self._claimed = True
+            return True
 
 
 class IO:
@@ -94,6 +117,7 @@ class IO:
         self._seq = itertools.count()
         self._conns: set[Conn] = set()  # the thread's only
         self._stopping = False  # the thread's: leave the loop this round
+        self._ended = False  # the thread has ended: call_soon() drops
         # Set by stop() under _lock, which open() takes too: a connection
         # opened before it queues its registration ahead of _stop, so the
         # thread serves it and _shut() closes it; one after it is refused
@@ -120,7 +144,11 @@ class IO:
 
     def call_soon(self, fn: Callable[[], None]) -> None:
         """Run *fn* on the thread, after the callbacks handed it before; from
-        any thread, without waiting."""
+        any thread, without waiting. Once the thread has ended, *fn* is
+        dropped: nothing would run it. (The flag is read without a lock: a
+        call racing the end can still leave one entry behind.)"""
+        if self._ended:
+            return
         self._calls.put(fn)
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
@@ -128,12 +156,11 @@ class IO:
 
     def call_at(self, when: float, fn: Callable[[], None]) -> Timer:
         """Run *fn* on the thread once time.monotonic() reaches *when*; from
-        any thread. Timers due together run in the order they were set."""
+        any thread. Timers due together run in the order they were set: every
+        timer reaches the heap through the call queue, set on the thread or
+        not."""
         timer = Timer(when, next(self._seq), fn)
-        if self.on_thread():
-            heapq.heappush(self._timers, timer)
-        else:
-            self.call_soon(lambda: heapq.heappush(self._timers, timer))
+        self.call_soon(lambda: heapq.heappush(self._timers, timer))
         return timer
 
     def open(self, sock: socket.socket, on_frame: OnFrame, on_close: OnClose) -> Conn:
@@ -152,11 +179,18 @@ class IO:
         return conn
 
     def _register(self, conn: Conn) -> None:
-        """Thread: start reading *conn*, unless it closed meanwhile."""
+        """Thread: start reading *conn*, unless it closed meanwhile. One the
+        selector refuses (epoll's watch limit, say) closes at once: it is
+        never in _conns, so nothing unregisters it."""
         if conn._state is _CLOSED:
             return
+        try:
+            self._selector.register(conn._sock, selectors.EVENT_READ, conn)
+        except OSError as e:
+            self._lg.warning("rt-io register failed", extra={"exception": e})
+            conn._lost()
+            return
         self._conns.add(conn)
-        self._selector.register(conn._sock, selectors.EVENT_READ, conn)
 
     def _interest(self, conn: Conn, writing: bool) -> None:
         """Thread: wait for *conn* to be readable, and writable if *writing*."""
@@ -180,17 +214,19 @@ class IO:
                 for key, events in self._selector.select(self._timeout()):
                     self._dispatch(key, events)
                 self._run_calls()
-                self._run_timers()
+                if not self._stopping:  # stop() drops the timers still pending
+                    self._run_timers()
         finally:
             self._shut()
 
     def _timeout(self) -> float | None:
-        """Seconds until the next timer is due; None with none."""
+        """Seconds to wait: until the next timer is due, at most _MAX_WAIT;
+        None with none."""
         while self._timers and self._timers[0].cancelled:
             heapq.heappop(self._timers)
         if not self._timers:
             return None
-        return max(0.0, self._timers[0].when - time.monotonic())
+        return min(_MAX_WAIT, max(0.0, self._timers[0].when - time.monotonic()))
 
     def _dispatch(self, key: selectors.SelectorKey, events: int) -> None:
         """Thread: serve one ready socket."""
@@ -220,7 +256,7 @@ class IO:
         now = time.monotonic()
         while self._timers and self._timers[0].when <= now:
             timer = heapq.heappop(self._timers)
-            if not timer.cancelled:
+            if timer._claim():
                 self._guarded(timer.fn)
 
     def _guarded(self, fn: Callable[[], None]) -> None:
@@ -231,10 +267,20 @@ class IO:
             self._lg.warning("rt-io callback failed", extra={"exception": e})
 
     def _shut(self) -> None:
-        """Thread, at its end: close every connection, and the selector."""
+        """Thread, at its end, however it came: refuse new connections, then
+        close every connection, and the selector."""
+        with self._lock:
+            self._stopped = True
         for conn in list(self._conns):
             conn._lost()
         self._timers.clear()
+        # After every on_close: what they handed in is released with the rest
+        self._ended = True
+        while True:
+            try:
+                self._calls.get_nowait()
+            except queue.Empty:
+                break
         self._selector.close()
         for end in (self._wake_r, self._wake_w):
             end.close()
@@ -402,6 +448,7 @@ class Conn:
             self._cond.notify_all()
         if self in self._io._conns:
             self._io._forget(self)
+        self._in.clear()  # a partial frame no one can read now
         self._sock.close()
         self.closed.set()
         self._io._guarded(lambda: self._on_close(self))
