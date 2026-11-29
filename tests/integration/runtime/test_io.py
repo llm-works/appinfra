@@ -8,6 +8,7 @@ process."""
 from __future__ import annotations
 
 import errno
+import gc
 import multiprocessing as mp
 import os
 import queue
@@ -15,6 +16,7 @@ import socket
 import struct
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock
@@ -23,7 +25,7 @@ import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.io import IO, LOW_WATER, Conn, Timer
+from appinfra.runtime.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
 from appinfra.testing import FakeClock
 from tests.helpers.service.runner import wait_until
 
@@ -537,6 +539,37 @@ class TestTimers:
         io.call_soon(lambda: None)  # wake the select, timed on the real clock
         assert later_ran.wait(DUE)
         assert ran_at[0] >= whens[0]  # never before it was due
+
+    def test_cancelled_timers_do_not_pile_up(self, io: IO) -> None:
+        """Timers far ahead, each cancelled once set, as calls that settle
+        long before their deadline, behind a live one due sooner: the heap
+        keeps about as many as are live, not every one set. Cancelled ones
+        at the top of the heap are dropped as the thread waits; these are
+        never at its top."""
+        live = io.call_at(time.monotonic() + 1800, lambda: None)
+        for _ in range(1000):
+            io.call_at(time.monotonic() + 3600, lambda: None).cancel()
+        sizes: list[int] = []
+        measured = threading.Event()
+        io.call_soon(lambda: (sizes.append(len(io._timers)), measured.set()))
+        assert measured.wait(DUE)
+        assert sizes[0] <= 2 * _COMPACT_MIN
+        assert not live.cancelled
+
+    def test_a_cancelled_timer_lets_go_of_its_callback(self, io: IO) -> None:
+        """What the callback holds is freed at the cancel, not when the
+        timer would have been due."""
+
+        class Held:
+            pass
+
+        held = [Held()]
+        gone = weakref.ref(held[0])
+        timer = io.call_at(time.monotonic() + 3600, held.clear)
+        del held
+        timer.cancel()
+        gc.collect()
+        assert gone() is None
 
 
 # The children run these by name: module level, as the start method needs
