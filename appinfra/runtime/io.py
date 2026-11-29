@@ -123,6 +123,9 @@ class IO:
         # thread serves it and _shut() closes it; one after it is refused
         self._stopped = False
         self._lock = threading.Lock()
+        # Opened, not yet registered (under _lock): a thread that ends before
+        # their registration runs closes them in _shut()
+        self._pending: set[Conn] = set()
         self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
 
     def start(self) -> None:
@@ -131,12 +134,15 @@ class IO:
 
     def stop(self, timeout: float = 5.0) -> None:
         """End the thread: every connection closes at once, its unwritten
-        frames dropped, and pending timers do not run. Waits up to *timeout*
-        seconds for the thread to end. open() after it raises ClosedError."""
+        frames dropped, and pending timers do not run. Off the thread, waits
+        up to *timeout* seconds for it to end; on it (from a callback), the
+        thread ends once the callback returns. open() after it raises
+        ClosedError."""
         with self._lock:
             self._stopped = True
             self.call_soon(self._stop)
-        self._thread.join(timeout)
+        if not self.on_thread():
+            self._thread.join(timeout)
 
     def on_thread(self) -> bool:
         """True if the caller runs on the thread."""
@@ -175,6 +181,7 @@ class IO:
             if self._stopped:
                 raise ClosedError("rt-io stopped")
             conn = Conn(self, self._lg, sock, on_frame, on_close)
+            self._pending.add(conn)
             self.call_soon(lambda: self._register(conn))
         return conn
 
@@ -182,6 +189,8 @@ class IO:
         """Thread: start reading *conn*, unless it closed meanwhile. One the
         selector refuses (epoll's watch limit, say) closes at once: it is
         never in _conns, so nothing unregisters it."""
+        with self._lock:
+            self._pending.discard(conn)
         if conn._state is _CLOSED:
             return
         try:
@@ -252,9 +261,10 @@ class IO:
             self._guarded(self._calls.get_nowait())
 
     def _run_timers(self) -> None:
-        """Thread: the timers due, in order."""
+        """Thread: the timers due, in order; none once stop() was called, by
+        a timer of this pass or another thread."""
         now = time.monotonic()
-        while self._timers and self._timers[0].when <= now:
+        while self._timers and self._timers[0].when <= now and not self._stopped:
             timer = heapq.heappop(self._timers)
             if timer._claim():
                 self._guarded(timer.fn)
@@ -271,7 +281,10 @@ class IO:
         close every connection, and the selector."""
         with self._lock:
             self._stopped = True
-        for conn in list(self._conns):
+            pending, self._pending = self._pending, set()
+        # Outside the lock: on_close runs here. A pending one is not in _conns,
+        # so _finish() does not unregister it
+        for conn in [*self._conns, *pending]:
             conn._lost()
         self._timers.clear()
         # After every on_close: what they handed in is released with the rest

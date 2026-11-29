@@ -96,6 +96,25 @@ def read_count(sock: socket.socket, count: int) -> None:
         received += len(chunk)
 
 
+def read_frame(sock: socket.socket) -> bytes:
+    """One whole frame's payload from *sock*; EOF before it, or a read
+    waiting DUE seconds, fails."""
+    sock.settimeout(DUE)
+    (size,) = _HEADER.unpack(_read_exactly(sock, _HEADER.size))
+    return _read_exactly(sock, size)
+
+
+def _read_exactly(sock: socket.socket, count: int) -> bytes:
+    """*count* bytes from *sock*; EOF before them fails."""
+    data = bytearray()
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise AssertionError(f"EOF after {len(data)} of {count} bytes")
+        data += chunk
+    return bytes(data)
+
+
 def read_frames(sock: socket.socket) -> list[bytes]:
     """Every frame on *sock* until EOF; a read waiting DUE seconds fails."""
     sock.settimeout(DUE)
@@ -160,9 +179,7 @@ class TestFrames:
             conn.send(b"echo:" + payload)
 
         conn = io.open(pair[0], on_frame, lambda c: None)
-        pair[1].settimeout(DUE)
-        reply = pair[1].recv(64)
-        assert reply == framed(b"echo:ping")
+        assert read_frame(pair[1]) == b"echo:ping"
         assert given == [conn]
 
     def test_bytes_that_come_one_at_a_time_are_reassembled(
@@ -390,6 +407,47 @@ class TestTimers:
         conn.send(b"still served")
         assert inbox.take(1) == [b"still served"]
 
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_a_conn_still_pending_when_the_thread_ends_is_closed(
+        self, pair: Pair
+    ) -> None:
+        """A call opens a connection, then ends the thread before its
+        registration runs: the connection is closed all the same."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        opened_: list[Conn] = []
+        ended = threading.Event()
+
+        def open_then_exit() -> None:
+            opened_.append(
+                rt_io.open(pair[0], lambda c, p: None, lambda c: ended.set())
+            )
+            raise SystemExit  # past _guarded: ends the thread
+
+        rt_io.call_soon(open_then_exit)
+        rt_io._thread.join(DUE)
+        assert not rt_io._thread.is_alive()
+        assert opened_[0].closed.is_set()
+        assert ended.is_set()
+        assert pair[0].fileno() == -1
+
+    def test_stop_from_a_callback_returns(self, pair: Pair) -> None:
+        """A callback that stops its IO goes on past stop(), and the thread
+        ends once it returns."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        after = threading.Event()
+
+        def on_frame(conn: Conn, payload: bytes) -> None:
+            rt_io.stop()
+            after.set()
+
+        rt_io.open(pair[0], on_frame, lambda c: None)
+        pair[1].sendall(framed(b"stop"))
+        assert after.wait(DUE)
+        rt_io._thread.join(DUE)
+        assert not rt_io._thread.is_alive()
+
     def test_calls_after_the_thread_ends_are_dropped(self) -> None:
         """Nothing runs a call handed in once the thread has ended: it is not
         kept, nor what it holds."""
@@ -417,6 +475,22 @@ class TestTimers:
         with pytest.raises(ClosedError):
             rt_io.open(pair[0], lambda c, p: None, lambda c: None)
 
+    def test_stop_during_a_timer_drops_the_next_due_one(self) -> None:
+        """A, due, stops the IO; B, due in the same pass, does not run."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        b_ran = threading.Event()
+
+        def set_timers() -> None:
+            when = time.monotonic() - 1
+            rt_io.call_at(when, rt_io.stop)
+            rt_io.call_at(when, b_ran.set)
+
+        rt_io.call_soon(set_timers)
+        rt_io._thread.join(DUE)
+        assert not rt_io._thread.is_alive()
+        assert not b_ran.is_set()
+
     def test_stop_drops_timers_due_in_its_round(self, pair: Pair) -> None:
         """A timer due in the round that handles stop() does not run: the
         thread is held inside a call while the timer and the stop are
@@ -440,39 +514,29 @@ class TestTimers:
     def test_a_timer_runs_once_due_not_before(
         self, io: IO, fake_clock: FakeClock
     ) -> None:
-        """A timer not yet due waits: set in the same round as one due
-        already, it has not run once that round's timers are done (a call
-        handed in after the due one ran comes in a later round); once the
-        clock reaches it, the thread wakes and runs it."""
+        """A timer runs once the clock reaches it, and not before: its
+        callback records the time it ran, on either clock, however late the
+        test thread is."""
         fake_clock.patch("appinfra.runtime.io", __name__)
-        later_ran, due_ran, probed = (
-            threading.Event(),
-            threading.Event(),
-            threading.Event(),
-        )
-        seen: list[tuple[bool, float]] = []
+        set_up, later_ran = threading.Event(), threading.Event()
+        ran_at: list[float] = []
         whens: list[float] = []
 
-        def set_timers() -> None:
-            now = time.monotonic()
-            whens.append(now + LATER)
-            io.call_at(now + LATER, later_ran.set)
-            io.call_at(now - 1, due_ran.set)
+        def later() -> None:
+            ran_at.append(time.monotonic())
+            later_ran.set()
 
-        io.call_soon(set_timers)
-        assert due_ran.wait(DUE)
-        io.call_soon(
-            lambda: (seen.append((later_ran.is_set(), time.monotonic())), probed.set())
-        )
-        assert probed.wait(DUE)
-        ran, probed_at = seen[0]
-        # Only a probe before the later timer was due shows it waited: on the
-        # real clock, a stalled test thread can queue the probe after it
-        if probed_at < whens[0]:
-            assert not ran
+        def set_timer() -> None:
+            whens.append(time.monotonic() + LATER)
+            io.call_at(whens[0], later)
+            set_up.set()
+
+        io.call_soon(set_timer)
+        assert set_up.wait(DUE)  # the clock moves on only once the timer is set
         fake_clock.sleep(LATER)
         io.call_soon(lambda: None)  # wake the select, timed on the real clock
         assert later_ran.wait(DUE)
+        assert ran_at[0] >= whens[0]  # never before it was due
 
 
 # The children run these by name: module level, as the start method needs
