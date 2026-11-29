@@ -28,7 +28,7 @@ from ...runtime import (
     this_task,
 )
 from ...runtime import Runtime as Tasks
-from ..base import AsyncService, ScheduledService, Service, _ChildSpawner
+from ..base import _SPAWNER, AsyncService, ScheduledService, Service, _ChildSpawner
 from ..errors import (
     CycleError,
     DependencyFailedError,
@@ -189,7 +189,9 @@ class Owner:
     def serve(self) -> None:
         """The runtime's own task: handle each message in turn until stop()
         closes the inbox. A failing handler is logged and its request gets the
-        error; the next message is handled regardless."""
+        error; the next message is handled regardless. The spawn handle is
+        set here, in this task's context, which each step's task copies."""
+        _SPAWNER.set(self._spawner)
         with contextlib.suppress(StoppedError):
             for message in self._inbox:
                 try:
@@ -223,9 +225,8 @@ class Owner:
                 parent._children = []
             parent._children.append(runner)
         # Only once accepted: a refused spawn of a running instance leaves the
-        # token its run waits on, and its spawn handle, in place
+        # token its run waits on in place
         runner.service.stopping = self._token_for(runner)
-        runner.service._spawner = self._spawner
         self._runners[runner.name] = runner
         if m.isolate:
             self._isolated.add(runner)
@@ -465,7 +466,6 @@ class Owner:
         clone = copy.copy(service)  # a logger does not pickle; the child makes its own
         if hasattr(clone, "_lg"):
             clone._lg = None  # type: ignore[assignment]
-        clone._spawner = None  # the runtime is here: in its process it spawns nothing
         config = service.lg.queue_config(queue)
         return self._step(
             runner,
@@ -927,7 +927,6 @@ class Owner:
         name = runner.name
         waiting = [self._runners[w] for w in self._deps.drop(name)]
         _end_token(runner)
-        runner.service._spawner = None  # out of the runtime, it spawns nothing
         del self._runners[name]
         self._restarting.discard(name)
         self._expired.discard(runner)

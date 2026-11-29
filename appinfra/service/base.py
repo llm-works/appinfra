@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Protocol
 
@@ -39,6 +40,15 @@ class _ChildSpawner(Protocol):
     ) -> Runner:
         """spawn(), awaited on the event loop."""
         ...
+
+
+# The runtime's spawn handle: set once, in the context of the runtime's own
+# task (Owner.serve()), which every task it spawns for a service's step copies.
+# A run reads it at no cost per service or per task; a plain thread the run
+# starts, or a process of its own, has none
+_SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
+    "appinfra_service_spawner"
+)
 
 
 class Service(ABC):
@@ -105,10 +115,6 @@ class Service(ABC):
     the loop it shares: stopping it cancels its task, and it uses the token to
     derive tokens for what it starts."""
 
-    _spawner: _ChildSpawner | None = None
-    """How the run spawns children (spawn()): set by the runtime that admitted
-    the service, None outside one and in a process of its own."""
-
     def spawn(
         self,
         child: Service,
@@ -126,9 +132,11 @@ class Service(ABC):
         Raises:
             StoppedError: Once this service's run is told to stop, as its
                 other waits raise then.
-            RuntimeError: Outside a runtime, in a process of its own, on the
-                event loop (await aspawn() there), or in setup(), before the
-                run.
+            RuntimeError: Outside the runtime's tasks: never spawned, in a
+                process of its own, or on a plain thread the run started
+                (its tasks, this_task().spawn()'s included, can spawn);
+                on the event loop (await aspawn() there); or in setup(),
+                before the run.
             And as Runtime.spawn() raises.
         """
         return self._children_spawner().spawn(self, child, policy, isolate)
@@ -149,17 +157,19 @@ class Service(ABC):
         return await self._children_spawner().aspawn(self, child, policy, isolate)
 
     def _children_spawner(self) -> _ChildSpawner:
-        """The handle spawn() goes through.
+        """The handle spawn() goes through: the runtime's whose task calls.
 
         Raises:
-            RuntimeError: If the service has none: it is not in a runtime here.
+            RuntimeError: If there is none: the call is not in a runtime here.
         """
-        if self._spawner is None:
+        spawner = _SPAWNER.get(None)
+        if spawner is None:
             raise RuntimeError(
-                f"service '{self.name}' is not in a runtime here (never spawned, "
-                "or isolated in a process of its own): it cannot spawn children"
+                f"service '{self.name}' is not in a runtime here (never "
+                "spawned, isolated in a process of its own, or on a plain "
+                "thread its run started): it cannot spawn children"
             )
-        return self._spawner
+        return spawner
 
     @property
     def lg(self) -> Logger:

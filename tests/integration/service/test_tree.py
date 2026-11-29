@@ -176,6 +176,26 @@ class SpawnsOnceStopped(Leaf):
             self.error = e
 
 
+class SpawnsFromAThread(Leaf):
+    """Its run starts a plain thread, which tries to spawn a child."""
+
+    def __init__(self, log: list[str]) -> None:
+        super().__init__("spawns-from-a-thread", log)
+        self.error: BaseException | None = None
+        self.tried = threading.Event()
+
+    def run(self) -> None:
+        threading.Thread(target=self._spawn_from_here).start()
+        self.stopping.wait()
+
+    def _spawn_from_here(self) -> None:
+        try:
+            self.spawn(Leaf("kid", self._log))
+        except RuntimeError as e:
+            self.error = e
+        self.tried.set()
+
+
 class SpawnsIsolated(Service):
     """In a process of its own: its spawn() raises, failing the run. Module
     level, so the start method can pickle it."""
@@ -351,6 +371,16 @@ class TestSpawn:
         assert wait_until(lambda: runner.state == State.FAILED, DUE)
         assert "it cannot spawn children" in str(runner.exception)
         assert "unnamed" not in rt.services
+
+    def test_a_plain_thread_the_run_started_cannot_spawn(self, rt: Runtime) -> None:
+        """The spawn handle comes with the run's task context, which a plain
+        thread does not inherit."""
+        svc = SpawnsFromAThread([])
+        rt.ready(rt.spawn(svc))
+        assert svc.tried.wait(DUE)
+        assert isinstance(svc.error, RuntimeError)
+        assert "not in a runtime" in str(svc.error)
+        assert "kid" not in rt.services
 
     def test_a_service_told_to_stop_cannot_spawn(self, rt: Runtime) -> None:
         svc = SpawnsOnceStopped([])

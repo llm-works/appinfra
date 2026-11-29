@@ -340,8 +340,10 @@ class Crawler(Service):
 - **A restart starts empty.** A restarted parent has no children: its run spawns them again. A
   child that fails restarts per its own policy.
 - **Who may spawn.** Only a run under way: `spawn()` in `setup()` raises `RuntimeError`, and a run
-  told to stop gets `StoppedError`, as from its other waits. A service outside a runtime, or
-  isolated in a process of its own, has no runtime there to spawn on: `RuntimeError`.
+  told to stop gets `StoppedError`, as from its other waits. The runtime is found through the
+  run's task context, so the run itself, its asyncio tasks and tasks from `this_task().spawn()`
+  spawn; a plain thread the run starts, a service outside a runtime, or one isolated in a process
+  of its own, has no runtime there to spawn on: `RuntimeError`.
 - `Runner.parent` is the service whose run spawned it (`None` for one the runtime was given), and
   `Runner.children` the children still in the runtime, in start order.
 
