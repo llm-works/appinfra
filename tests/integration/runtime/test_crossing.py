@@ -23,18 +23,19 @@ DUE = 10.0
 
 
 class SlowFirst(logging.Handler):
-    """Keeps the messages it handles; holds the first until *release*."""
+    """Keeps the messages it handles; holds the first until *go* (not
+    *release*: a Handler's release() frees its lock)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.handled: list[str] = []
         self.entered = threading.Event()
-        self.release = threading.Event()
+        self.go = threading.Event()
 
     def emit(self, record: logging.LogRecord) -> None:
         if not self.handled:
             self.entered.set()
-            self.release.wait(DUE)
+            self.go.wait(DUE)
         self.handled.append(record.getMessage())
 
 
@@ -59,7 +60,7 @@ def test_records_handled_after_the_wait_are_not_dropped(
         assert slow.entered.wait(DUE)
         crossing.close()  # the child's end released: the link ends at once
     assert slow.handled == []  # close() did not wait for them
-    slow.release.set()
+    slow.go.set()
     assert relay.drained(DUE)
     assert slow.handled == ["r0", "r1", "r2"]
     relay.close(DUE)

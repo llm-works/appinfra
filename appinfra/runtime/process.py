@@ -344,22 +344,26 @@ def _payload(task: _Task) -> bytes:
         payload = pickle.dumps((task.result, error, task.stopped))
         pickle.loads(payload)
     except Exception as e:
-        failure = RuntimeError(f"task {task.id} ended unpicklable: {e!r}")
+        why = _bounded(repr(e), MAX_PAYLOAD // 8)  # half a payload at most
+        failure = RuntimeError(f"task {task.id} ended unpicklable: {why}")
     else:
         if len(payload) <= MAX_PAYLOAD:
             return payload
         failure = RuntimeError(
             f"task {task.id}'s outcome of {len(payload)} bytes exceeds {MAX_PAYLOAD}"
         )
-    if note is not None:
-        failure.add_note(_bounded(note))
+    if note is not None:  # the room the error leaves, in characters of 4 bytes
+        room = MAX_PAYLOAD - len(pickle.dumps((None, failure, False))) - _NOTE_COST
+        failure.add_note(_bounded(note, room // 4))
     return pickle.dumps((None, failure, False))
 
 
-def _bounded(note: str) -> str:
-    """*note*, cut to MAX_PAYLOAD // 8 characters if longer: at most 4 bytes
-    a character pickled, half a payload, the rest left to the error."""
-    limit = MAX_PAYLOAD // 8
-    if len(note) <= limit:
-        return note
-    return f"{note[:limit]}\n[... {len(note) - limit} more characters]"
+# Bytes a note adds to a pickled error beyond its text, with room to spare
+_NOTE_COST = 256
+
+
+def _bounded(text: str, limit: int) -> str:
+    """*text*, cut to *limit* characters if longer, saying how many went."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n[... {len(text) - limit} more characters]"

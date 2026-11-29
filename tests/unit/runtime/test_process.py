@@ -171,6 +171,16 @@ def test_a_process_exit_error_survives_a_pickle_round_trip() -> None:
     assert str(error) == "task 7's process exited with code -9"
 
 
+class FailsToPickle:
+    """A result whose pickling raises an error carrying *text*."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __reduce__(self) -> Any:
+        raise ValueError(self.text)
+
+
 class TestPayload:
     """_payload(): a child's outcome, pickled to fit a frame; a RuntimeError in
     its place when it does not. Payloads made small here (4 KiB)."""
@@ -192,6 +202,24 @@ class TestPayload:
         _, failure, _ = pickle.loads(payload)
         assert isinstance(failure, RuntimeError)
         assert "exceeds" in str(failure)
+        assert failure.__notes__[-1].endswith("more characters]")
+
+    def test_a_result_failing_to_pickle_with_long_text_is_cut(self) -> None:
+        """The pickling error's text is past the limit: the RuntimeError naming
+        it carries it cut short."""
+        payload = _payload(self.ended(FailsToPickle("x" * 10_000), None))
+        assert len(payload) <= 4096
+        _, failure, _ = pickle.loads(payload)
+        assert "unpicklable" in str(failure)
+        assert str(failure).endswith("more characters]")
+
+    def test_the_note_gets_the_room_the_error_leaves(self) -> None:
+        """Both the pickling error and the error's own text are long, in
+        characters of 4 bytes: the note is cut to what still fits."""
+        error = ValueError("😀" * 10_000)
+        payload = _payload(self.ended(FailsToPickle("😀" * 10_000), error))
+        assert len(payload) <= 4096
+        _, failure, _ = pickle.loads(payload)
         assert failure.__notes__[-1].endswith("more characters]")
 
     def test_a_note_within_bounds_is_kept_whole(self) -> None:

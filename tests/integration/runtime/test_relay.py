@@ -75,6 +75,37 @@ def test_a_close_from_a_handler_does_not_wait_for_its_own_thread() -> None:
     assert handler.raised == []
 
 
+class HoldsFirst(logging.Handler):
+    """Holds the first record it handles until *go* (not *release*: a
+    Handler's release() frees its lock)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.go = threading.Event(), threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self.entered.is_set():
+            self.entered.set()
+            self.go.wait(DUE)
+
+
+def test_drained_after_a_close_that_gave_up_waits_for_the_thread() -> None:
+    """close() stopped waiting while a record is still being handled:
+    drained() is not done until the thread has handled it."""
+    lg = quiet_lg()
+    handler = HoldsFirst()
+    lg.addHandler(handler)
+    relay = ThreadRelay(lg)
+    relay.deliver(payload("r0"))
+    assert handler.entered.wait(DUE)
+    try:
+        relay.close(0)  # gives up at once: the record is held
+        assert not relay.drained(0)
+    finally:
+        handler.go.set()
+    assert relay.drained(DUE)
+
+
 @pytest.mark.parametrize("kind", [ThreadRelay, InlineRelay], ids=["thread", "rt-io"])
 def test_a_record_whose_handler_fails_does_not_stop_the_next(
     kind: type[ThreadRelay] | type[InlineRelay], capsys: pytest.CaptureFixture[str]
