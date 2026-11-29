@@ -12,7 +12,7 @@ import pytest
 
 from appinfra.runtime import Chan, TaskDone
 from appinfra.service import RunError, Runner, Runtime, Service, State
-from appinfra.service.runtime.owner import GiveUp, Owner, Ready, StopService
+from appinfra.service.runtime.owner import GiveUp, Owner, Ready, Spawn, StopService
 from appinfra.service.runtime.runner import TEARING
 from tests.helpers.service.runner import SimpleService
 
@@ -48,6 +48,20 @@ def _admit(owner: Owner, service: Service, state: State) -> Runner:
     if state != State.RUNNING:
         owner._deps.wait(service)
     return runner
+
+
+def test_a_spawn_whose_parent_left_meanwhile_is_refused() -> None:
+    """A run's spawn() in flight as its service leaves the runtime, or with
+    another service of its name in it now: the child is not admitted."""
+    owner = Runtime(MagicMock())._owner
+    _admit(owner, SimpleService("parent"), State.RUNNING)
+    for parent in (SimpleService("gone"), SimpleService("parent")):
+        reply: Chan[Any] = Chan(1)
+        owner._on_spawn(Spawn(Runner(SimpleService("kid")), False, parent, reply))
+        refusal = reply.recv(timeout=0)
+        assert isinstance(refusal, RuntimeError)
+        assert "is not in runtime" in str(refusal)
+    assert "kid" not in owner._runners
 
 
 def test_a_health_check_outliving_its_run_does_not_pass_the_next_one() -> None:

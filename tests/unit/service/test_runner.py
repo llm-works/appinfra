@@ -145,3 +145,21 @@ class TestRunner:
         assert runner.is_alive()
         runner._teardown = TORN
         assert not runner.is_alive()
+
+
+class TestTree:
+    def test_a_runner_of_the_runtime_has_no_parent_and_no_children(self):
+        runner = Runner(SimpleService())
+        assert runner.parent is None
+        assert runner.children == ()
+
+    def test_a_tree_stop_spans_each_of_its_services_in_turn(self):
+        """They stop one at a time: the span adds up over the subtree."""
+        top, middle, leaf, other = (
+            Runner(SimpleService(name)) for name in ("top", "middle", "leaf", "other")
+        )
+        top._children = [middle, other]  # Private: the Runtime keeps them
+        middle._children = [leaf]
+        assert top._tree_span(5.0) == 20.0
+        assert middle._tree_span(5.0) == 10.0
+        assert leaf._tree_span(5.0) == 5.0

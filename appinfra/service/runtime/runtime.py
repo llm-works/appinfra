@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextlib
 import functools
@@ -52,6 +53,13 @@ class Runtime:
     its policy, after its backoff. stop() stops services in reverse start
     order: dependents before what they depend on.
 
+    A running service spawns children (Service.spawn(), aspawn()), which
+    belong to its current run: a child's token derives from the run's, and no
+    child outlives the run. A stop of the parent stops its children first, one
+    at a time, last started first; a run that ends otherwise stops them all at
+    once, before its teardown. stop() stops each top-level service in reverse
+    start order, its children before it. Names are unique across the tree.
+
     State hooks run on the runtime's own task: a hook observes, and cannot
     call spawn(), ready() or stop().
 
@@ -75,7 +83,8 @@ class Runtime:
         self._root = StopToken()
         # Unbounded: a task's end is sent from any thread, the loop's included
         self._inbox: Chan[Any] = Chan(None)
-        self._owner = Owner(lg, name, self._tasks, self._root, self._inbox)
+        spawner = _Children(self)
+        self._owner = Owner(lg, name, self._tasks, self._root, self._inbox, spawner)
         self._own: Task | None = None
         self._started_runtime = False
         self._closing = False  # set by stop()'s caller: spawn() refuses at once
@@ -129,15 +138,59 @@ class Runtime:
                 *isolate* is asked for an AsyncService.
             CycleError: If its dependencies lead back to it.
         """
+        return self._spawn(service, policy, isolate, None)
+
+    def _spawn(
+        self,
+        service: Service,
+        policy: RestartPolicy | None,
+        isolate: bool,
+        parent: Service | None,
+    ) -> Runner:
+        """spawn(), as a child of *parent*'s run if given (Service.spawn())."""
+        runner = self._runner_for(service, policy, isolate)
+        try:
+            self._ask(functools.partial(Spawn, runner, isolate, parent))
+        except ChanClosedError:
+            raise RuntimeError(f"runtime '{self.name}' is not running") from None
+        return runner
+
+    async def _aspawn(
+        self,
+        service: Service,
+        policy: RestartPolicy | None,
+        isolate: bool,
+        parent: Service,
+    ) -> Runner:
+        """_spawn() from the event loop: the reply is awaited. The inbox is
+        unbounded, so its send never waits there."""
+        runner = self._runner_for(service, policy, isolate)
+        reply: Chan[Any] = Chan(1)
+        try:
+            self._inbox.send(Spawn(runner, isolate, parent, reply))
+            outcome = await reply.arecv()
+        except ChanClosedError:
+            raise RuntimeError(f"runtime '{self.name}' is not running") from None
+        if isinstance(outcome, BaseException):
+            try:
+                raise outcome
+            finally:
+                del outcome  # as in _ask_on(): no cycle through this frame
+        return runner
+
+    def _runner_for(
+        self, service: Service, policy: RestartPolicy | None, isolate: bool
+    ) -> Runner:
+        """A runner for *service* to spawn.
+
+        Raises:
+            As spawn(), before the runtime's task is asked.
+        """
         if not self._started_runtime or self._closing:
             raise RuntimeError(f"runtime '{self.name}' is not running")
         runner = Runner(service, policy)
         if isolate:
             _check_isolable(runner.service)
-        try:
-            self._ask(functools.partial(Spawn, runner, isolate))
-        except ChanClosedError:
-            raise RuntimeError(f"runtime '{self.name}' is not running") from None
         return runner
 
     def ready(self, *runners: Runner, timeout: float = 30.0) -> None:
@@ -163,7 +216,9 @@ class Runtime:
         """Stop one service and wait up to *timeout* seconds until it has ended
         and been torn down; then it leaves the runtime. An isolated service's
         process still running then is terminated, and killed if it outlives
-        that: the wait goes on through both (task.process.grace).
+        that: the wait goes on through both (task.process.grace). Its children
+        stop first, one at a time, last started first, each given *timeout*:
+        the wait covers them all.
 
         Raises:
             ValueError: If *timeout* is negative.
@@ -173,7 +228,7 @@ class Runtime:
         with contextlib.suppress(ChanClosedError):
             self._ask(
                 functools.partial(StopService, runner, timeout=timeout),
-                timeout=runner._stop_span(timeout),
+                timeout=runner._tree_span(timeout),
             )
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -300,6 +355,55 @@ class Runtime:
                 f"runtime '{self.name}' called from a state hook: hooks run on the "
                 "runtime's own task and cannot call spawn(), ready() or stop()"
             )
+
+
+class _Children:
+    """The handle every service in the runtime spawns its children through
+    (Service.spawn()): one per runtime, so a service costs it nothing; the
+    runtime's task finds the parent's runner by the service."""
+
+    __slots__ = ("_runtime",)
+
+    def __init__(self, runtime: Runtime) -> None:
+        self._runtime = runtime
+
+    def spawn(
+        self,
+        parent: Service,
+        child: Service,
+        policy: RestartPolicy | None,
+        isolate: bool,
+    ) -> Runner:
+        """Spawn *child* under *parent*'s run, waiting for the runtime.
+
+        Raises:
+            RuntimeError: On the event loop, which the wait would block.
+        """
+        if _on_a_loop():
+            raise RuntimeError(
+                f"service '{parent.name}' called spawn() on the event loop, "
+                "which its wait would block: await aspawn() there"
+            )
+        return self._runtime._spawn(child, policy, isolate, parent)
+
+    async def aspawn(
+        self,
+        parent: Service,
+        child: Service,
+        policy: RestartPolicy | None,
+        isolate: bool,
+    ) -> Runner:
+        """spawn(), the runtime's reply awaited."""
+        return await self._runtime._aspawn(child, policy, isolate, parent)
+
+
+def _on_a_loop() -> bool:
+    """True if the caller runs on an event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _check_timeout(timeout: float) -> None:

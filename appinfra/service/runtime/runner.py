@@ -66,6 +66,8 @@ class Runner:
         "_error",
         "_teardown",
         "_owner",
+        "_parent",
+        "_children",
         "__weakref__",
     )
 
@@ -88,6 +90,11 @@ class Runner:
         self._teardown = TORN
         # The runtime task that admitted it, which alone moves it; set there
         self._owner: object = None
+        # The service whose run spawned it, and those its own run spawned and
+        # that are still in the runtime, in start order; set by that task.
+        # Created by the first child: most services have none
+        self._parent: Runner | None = None
+        self._children: list[Runner] | None = None
 
     @property
     def state(self) -> State:
@@ -127,12 +134,30 @@ class Runner:
         an isolated one's task.process gives its child."""
         return self._task
 
+    @property
+    def parent(self) -> Runner | None:
+        """The service whose run spawned this one (Service.spawn()); None for
+        one the runtime itself was given (Runtime.spawn())."""
+        return self._parent
+
+    @property
+    def children(self) -> tuple[Runner, ...]:
+        """The services this one's current run spawned that are still in the
+        runtime, in start order."""
+        return tuple(self._children or ())
+
     def _stop_span(self, timeout: float) -> float:
         """How long a stop that gives the run *timeout* seconds can take: an
         isolated run's includes the forcing of its process."""
         task = self._task
         process = None if task is None else task.process
         return timeout if process is None else timeout + process.grace
+
+    def _tree_span(self, timeout: float) -> float:
+        """How long a stop of this service and its children can take: they
+        stop one at a time, each given *timeout* seconds."""
+        children = list(self._children or ())
+        return self._stop_span(timeout) + sum(c._tree_span(timeout) for c in children)
 
     def is_alive(self) -> bool:
         """True while a step of the service runs: its setup, run or teardown.

@@ -315,6 +315,36 @@ class Api(Service):
   of a service already stopping forces it within its own, shorter timeout.
 - A negative timeout is refused with `ValueError`, before anything is stopped.
 
+### Children
+
+A running service spawns children from its run: `self.spawn(child)`, or `await
+self.aspawn(child)` from an `AsyncService`, whose loop the blocking `spawn()` would stall. They
+take `Runtime.spawn()`'s arguments, return the child's `Runner`, and the child runs as any
+service: its kind, `isolate=True`, `depends_on`, `ready()` and `stop_service()` as for one the
+runtime was given. Names are unique across the tree.
+
+```python
+class Crawler(Service):
+    def run(self) -> None:
+        for site in self._sites:
+            self.spawn(Fetcher(self.lg, site))  # each a child of this run
+        self.stopping.wait()
+```
+
+- **Its lifetime is the run's.** The child's `stopping` derives from its parent run's, and no
+  child outlives that run: `stop_service()` on the parent, or `stop()` reaching it, stops its
+  children first, one at a time, last started first, each given the stop's timeout, and the wait
+  covers them all. A run that ends otherwise (it returned, failed, or failed its health check)
+  stops them all at once, each within its policy's `stop_timeout`, before the parent's teardown.
+  The parent settles once the last of them has left.
+- **A restart starts empty.** A restarted parent has no children: its run spawns them again. A
+  child that fails restarts per its own policy.
+- **Who may spawn.** Only a run under way: `spawn()` in `setup()` raises `RuntimeError`, and a run
+  told to stop gets `StoppedError`, as from its other waits. A service outside a runtime, or
+  isolated in a process of its own, has no runtime there to spawn on: `RuntimeError`.
+- `Runner.parent` is the service whose run spawned it (`None` for one the runtime was given), and
+  `Runner.children` the children still in the runtime, in start order.
+
 ## Scheduled Services
 
 For periodic execution, extend `ScheduledService`. Its `run()` calls `tick()`, then waits
@@ -407,7 +437,7 @@ the service, and a restarted process reaches the same Chan.
 - `ScheduledService` - Service whose run() calls tick() every interval seconds
 - `AsyncService` - Service whose run() is a coroutine, run as a task on the runtime's event loop
 - `Runtime` - The entry point: spawns services in dependency order, restarts and stops them
-- `Runner` - A service's record in the runtime: state, restart policy, hooks
+- `Runner` - A service's record in the runtime: state, restart policy, hooks, parent and children
 - `StopToken` - Hierarchical, one-way stop signal; every service's `self.stopping`
 - `RestartPolicy` - Restart configuration
 - `State` - State enum
