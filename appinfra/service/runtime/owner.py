@@ -609,15 +609,17 @@ class Owner:
         """The backoff ended: make the restart attempt, unless a stop ended it.
         A stop_service() handled after the backoff finished, its end still
         queued, cancelled nothing: its recorded stop ends the restart too. A
-        service stopped while it waited, by stop_service() or stop(), ends
-        STOPPED, its hooks told, and leaves the runtime: no run is left to end."""
+        service stopped while it waited, by stop_service(), stop() or its
+        parent's stop, ends STOPPED, its hooks told, and leaves the runtime:
+        no run is left to end."""
         task = self._backoffs.get(runner.name)
         if task is None or task.id != m.task_id:
             return
         del self._backoffs[runner.name]
-        if m.error is not None or self._closing or runner in self._stops:
+        stopped = self._closing or runner in self._stops or runner in self._stop_asked
+        if m.error is not None or stopped:
             self._restarting.discard(runner.name)
-            if runner in self._stops or self._closing:
+            if stopped:
                 runner._move(State.STOPPED)
                 self._let_go(runner)
             return
@@ -721,6 +723,9 @@ class Owner:
             runner._move(State.STOPPING)
             self._end_run(runner, timeout)
         elif runner.name in self._backoffs:
+            # Its end, cancelled or already queued, finds the stop asked
+            # (_on_backoff()): stopped by its parent, it has no _stops entry
+            self._stop_asked.add(runner)
             self._backoffs[runner.name].cancel()
         elif runner._teardown == TEARING:
             # A setup that ended expired or with a dependency down, being torn

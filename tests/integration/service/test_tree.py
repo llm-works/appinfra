@@ -296,6 +296,29 @@ class LeavesAHelper(Service):
         self.tried.set()
 
 
+class FailsWhenTold(Leaf):
+    """Its run fails once *fail* is set."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        super().__init__(name, log)
+        self.fail = threading.Event()
+
+    def run(self) -> None:
+        assert self.fail.wait(DUE)
+        raise RuntimeError("told to fail")
+
+
+class RestartsItsKids(Parent):
+    """Spawns each of *kids* with a restart a minute after it fails, then
+    blocks until stopped."""
+
+    def run(self) -> None:
+        policy = RestartPolicy(backoff=60.0)
+        self.runners.extend(self.spawn(kid, policy) for kid in self._kids)
+        self.spawned.set()
+        self.stopping.wait()
+
+
 class Chain(Service):
     """Level *level* of a chain: its run spawns the next level, until that
     spawn is refused, which it notes in *refused* and signals on *done*."""
@@ -772,6 +795,27 @@ class TestLifetime:
                 assert wait_until(lambda: log == ["first", "parent"], DUE)
             finally:
                 last.release.set()
+
+    def test_a_child_waiting_to_restart_leaves_with_its_parents_stop(
+        self, rt: Runtime
+    ) -> None:
+        """The child failed and waits out its backoff when its parent is
+        stopped: its restart is called off, it ends STOPPED and leaves, and
+        the parent stops after it."""
+        kid = FailsWhenTold("kid", [])
+        parent = RestartsItsKids("parent", [], kids=(kid,))
+        runner = started(rt, parent)
+        child = parent.runners[0]
+        failed = threading.Event()
+        child.on_state_change(
+            lambda _name, _old, new: new == State.FAILED and failed.set()
+        )
+        kid.fail.set()
+        assert failed.wait(DUE)  # its backoff is armed in the same step
+        rt.stop_service(runner)
+        assert child.state == State.STOPPED
+        assert runner.state == State.STOPPED
+        assert rt.services == {}
 
     def test_a_child_stopped_alone_leaves_its_parent(self, rt: Runtime) -> None:
         parent = Parent("parent", [], kids=(Leaf("kid", []),))

@@ -341,6 +341,26 @@ def test_a_stop_during_the_teardown_of_an_expired_setup_waits_for_it(
     retry.assert_not_called()
 
 
+def test_a_halt_racing_a_finished_backoff_ends_the_restart() -> None:
+    """A parent's drain halts a child whose backoff had finished, its end
+    still queued: the cancel did nothing, and that end must not restart the
+    child. It ends STOPPED and leaves, as with stop_service()."""
+    owner = Runtime(MagicMock())._owner
+    runner = _admit(owner, SimpleService("kid"), State.RUNNING)
+    runner._state = State.FAILED  # Private: the owner moves it
+    owner._restarting.add(runner.name)
+    backoff = owner._backoffs[runner.name] = MagicMock(id=7)
+
+    with patch.object(owner, "_begin") as begin:
+        owner._halt(runner, 5.0)
+        owner._on_backoff(runner, TaskDone(7, "kid/backoff", None, None))
+
+    backoff.cancel.assert_called_once()
+    begin.assert_not_called()
+    assert runner.state == State.STOPPED
+    assert runner.name not in owner._runners
+
+
 def test_a_stop_queued_before_a_finished_backoff_ends_the_restart() -> None:
     """The backoff had finished, its end still queued, when the owner handled
     a stop_service(): cancelling it did nothing, and its success must not
