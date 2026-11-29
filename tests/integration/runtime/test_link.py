@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The link between two processes, and its home side: calls on a Chan homed
-on one side, sent by hand here as a proxy will send them."""
+on one side, handed to the home here as a proxy's frames are."""
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import gc
 import os
 import pickle
+import queue
 import threading
 import time
 import weakref
@@ -22,22 +22,21 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from appinfra.runtime import Chan, Runtime
-from appinfra.runtime.chan import ClosedError, pipe
+from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan.home import Home
 from appinfra.runtime.chan.link import (
-    CAPACITY,
     Call,
     Cancel,
     Codec,
-    Link,
     LinkEnd,
-    Push,
     Release,
     Result,
     Return,
     link,
 )
+from appinfra.runtime.io import IO, Conn
 from tests.helpers.lg import quiet_lg
+from tests.helpers.rt_io import running_io
 
 # Seconds a frame expected now may take: the failure path, not a wait
 DUE = 5.0
@@ -106,39 +105,47 @@ def _freed(kind: type) -> bool:
 
 
 def sends_then_closes(end: LinkEnd) -> None:
-    """Open the link, send one frame, close it."""
-    opened = end.open()
-    opened.send(Release(1, 1))
-    opened.close()
+    """Open the link, send one frame, close it once written."""
+    with running_io() as io:
+        conn = end.open(io, lambda c, p: None, lambda c: None)
+        conn.send(pickle.dumps(Release(1, 1)))
+        conn.close()
+        conn.closed.wait(DUE)
 
 
 def sends_then_exits(end: LinkEnd) -> None:
     """Open the link, send one frame, and end the process without a close,
     once the parent acked the frame: a process that exits before its frames
-    are on the pipe may lose them, as pipe() says."""
-    opened = end.open()
-    opened.send(Release(1, 1))
-    opened.recv(timeout=DUE)  # the ack
-    os._exit(0)
+    are written may lose them."""
+    acked = threading.Event()
+    with running_io() as io:
+        conn = end.open(io, lambda c, p: acked.set(), lambda c: acked.set())
+        conn.send(pickle.dumps(Release(1, 1)))
+        acked.wait(DUE)
+        os._exit(0)
 
 
 @dataclass
 class Homed:
-    """A home on one end of a link, its frames handled by a reader thread,
-    and the other end, from which the test sends calls by hand."""
+    """A home, handed frames by the test as rt-io hands them a link's; its
+    Results collected as posted, made ready as rt-io makes them."""
 
     home: Home
-    proxy: Link
+    results: queue.SimpleQueue[Result]
     chan: Chan[Any]
     object_id: int
 
     def call(self, call_id: int, op: str, *args: Any, timeout: float | None) -> None:
         """Send a call on the homed Chan, its arguments encoded."""
-        self.proxy.send(Call(call_id, self.object_id, op, CODEC.encode(args), timeout))
+        self.send(Call(call_id, self.object_id, op, CODEC.encode(args), timeout))
+
+    def send(self, frame: Call | Cancel | Release | Return) -> None:
+        """Hand *frame* to the home, as rt-io does on its arrival."""
+        self.home.handle(frame)
 
     def result(self) -> Result:
-        """The next Result from the home, its value decoded."""
-        return _decoded(self.proxy.recv(timeout=DUE))
+        """The next Result from the home, made ready, its value decoded."""
+        return _decoded(self.home.ready(self.results.get(timeout=DUE)))
 
 
 # Encodes and decodes the payloads, as an endpoint's codec does without
@@ -156,125 +163,65 @@ def _decoded(frame: Any) -> Result:
     return replace(frame, value=CODEC.decode(frame.value))
 
 
-def _serve(home: Home, home_link: Link) -> None:
-    """Reader thread: each frame for the home handled, in order."""
-    for frame in home_link:
-        assert isinstance(frame, Call | Cancel | Release | Return)
-        home.handle(frame)
+def _homed(io: IO, capacity: int) -> Homed:
+    """A home with a Chan of *capacity* registered, its Results collected,
+    its deadlines kept by *io*."""
+    results: queue.SimpleQueue[Result] = queue.SimpleQueue()
+    home = Home(MagicMock(), io, results.put, CODEC)
+    chan: Chan[Any] = Chan(capacity)
+    return Homed(home, results, chan, home.register(chan))
 
 
 @pytest.fixture
 def homed() -> Iterator[Homed]:
-    near, far = link()
-    home_link, proxy = near.open(), far.open()
-    home = Home(MagicMock(), home_link.send, CODEC)
-    threading.Thread(target=_serve, args=(home, home_link), daemon=True).start()
-    chan: Chan[Any] = Chan(1)
-    yield Homed(home, proxy, chan, home.register(chan))
-    home.close()
-    proxy.close()
-    home_link.close()
+    with running_io() as io:
+        made = _homed(io, 1)
+        yield made
+        made.home.close()
 
 
 class TestLink:
-    def test_frames_cross_both_ways_intact(self) -> None:
+    def test_an_end_is_opened_or_released_once(self) -> None:
         near, far = link()
-        a, b = near.open(), far.open()
-        frames = [
-            Call(1, 2, "send", CODEC.encode(({"x": [1, 2]},)), 3.0),
-            Result(1, value=CODEC.encode((4, 5))),
-            Result(2, error=CODEC.encode(ValueError("no"))),
-            Cancel(3),
-            Push(2, 7, CODEC.encode("latest")),
-            Release(2, 1),
-        ]
-        try:
-            for frame in frames:
-                a.send(frame)
-            got = [b.recv(timeout=DUE) for _ in frames]
-            b.send(Result(9, cancelled=True))
-            back = a.recv(timeout=DUE)
-        finally:
-            a.close()
-            b.close()
-        assert got == frames  # payloads as bytes: every frame compares whole
-        assert back == Result(9, cancelled=True)
-
-    def test_a_link_that_cannot_be_made_leaves_no_pipe_open(self) -> None:
-        """The second pipe failing: the first one's ends are released, not
-        left to the garbage collector."""
-        made: list[Any] = []
-
-        def second_fails(capacity: int) -> Any:
-            if made:
-                raise OSError("too many open files")
-            made.extend(pipe(capacity))
-            return tuple(made)
-
-        with (
-            patch("appinfra.runtime.chan.link.pipe", side_effect=second_fails),
-            pytest.raises(OSError, match="too many open files"),
-        ):
-            link()
-        for end in made:
+        near.release()
+        with pytest.raises(RuntimeError, match="already opened or released"):
+            near.release()
+        with running_io() as io:
+            far.open(io, lambda c, p: None, lambda c: None)
             with pytest.raises(RuntimeError, match="already opened or released"):
-                end.release()
+                far.release()
 
     @pytest.mark.parametrize("child", [sends_then_closes, sends_then_exits])
-    def test_the_other_process_ending_ends_the_iteration(self, child: Any) -> None:
-        """Its frames are taken first; then the link reads as closed, whether
-        the child closed its end or its process just ended."""
+    def test_the_other_process_ending_ends_the_link(self, child: Any) -> None:
+        """Its frames are delivered first; then the link ends, whether the
+        child closed its end or its process just ended."""
+        frames: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        ended = threading.Event()
         near, far = link()
-        opened = near.open()
-        rt = Runtime(quiet_lg())
-        rt.start()
-        try:
-            rt.spawn(child, far, process=True)
-            assert opened.recv(timeout=30.0) == Release(1, 1)  # the child has its end
-            far.release()  # EOF needs every copy of the child's end closed
-            # The ack sends_then_exits waits for; sends_then_closes may have
-            # closed its end already, which refuses it
-            with contextlib.suppress(ClosedError):
-                opened.send(Result(0))
-            assert list(opened) == []
-        finally:
-            opened.close()
-            rt.stop()
-
-    def test_both_sides_closing_with_frames_unread_do_not_wait_on_each_other(
-        self,
-    ) -> None:
-        """Each side sent past the link's capacity and read nothing: a close
-        drops what is on its way in, so neither waits for the other to read."""
-        a, b = _unread_both_ways()
-        closers = [threading.Thread(target=end.close, daemon=True) for end in (a, b)]
-        for closer in closers:
-            closer.start()
-        for closer in closers:
-            closer.join(DUE)
-        assert not any(closer.is_alive() for closer in closers)
-
-    def test_both_sides_aclosing_with_frames_unread_do_not_wait_on_each_other(
-        self,
-    ) -> None:
-        """As close(), awaited on the loop."""
-        a, b = _unread_both_ways()
-
-        async def both() -> None:
-            await asyncio.wait_for(asyncio.gather(a.aclose(), b.aclose()), DUE)
-
-        asyncio.run(both())
+        with running_io() as io:
+            conn = near.open(
+                io, lambda c, p: frames.put(pickle.loads(p)), lambda c: ended.set()
+            )
+            rt = Runtime(quiet_lg())
+            rt.start()
+            try:
+                rt.spawn(child, far, process=True)
+                assert frames.get(timeout=30.0) == Release(1, 1)  # the child has it
+                far.release()  # EOF needs every copy of the child's end closed
+                # The ack sends_then_exits waits for; sends_then_closes may
+                # have closed its end already, which ends the link here
+                _ack(conn)
+                assert ended.wait(DUE)
+                assert frames.empty()
+            finally:
+                conn.close()
+                rt.stop()
 
 
-def _unread_both_ways() -> tuple[Link, Link]:
-    """Both ends of a link, each having sent one frame more than the link
-    carries before the other side reads: their writers wait for room."""
-    near, far = link()
-    a, b = near.open(), far.open()
-    for end in (a, b):
-        for i in range(CAPACITY + 1):
-            end.send(Release(i, 1), timeout=DUE)
-    return a, b
+def _ack(conn: Conn) -> None:
+    """Send the child a frame, unless the link has ended already."""
+    with contextlib.suppress(ClosedError):
+        conn.send(pickle.dumps(Result(0)))
 
 
 class TestHome:
@@ -328,9 +275,8 @@ class TestHome:
         result = homed.result()
         assert result.call_id == 1
         assert isinstance(result.error, TimeoutError)
-        # A frame after it: the fixture's reader holds the last frame it read,
-        # which here would be the call, its value in args. No deadline: the
-        # timer goes on waiting, with whatever it still holds
+        # A call after it, with no deadline: the timer goes on waiting, with
+        # whatever it still holds
         homed.call(2, "recv", timeout=0)
         assert homed.result().call_id == 2
         assert _freed(_Held)
@@ -366,7 +312,7 @@ class TestHome:
 
     def test_a_cancelled_call_takes_nothing(self, homed: Homed) -> None:
         homed.call(1, "recv", timeout=None)
-        homed.proxy.send(Cancel(1))
+        homed.send(Cancel(1))
         assert homed.result() == Result(1, cancelled=True)
         homed.chan.send(7)
         assert homed.chan.recv(timeout=0) == 7
@@ -378,14 +324,14 @@ class TestHome:
         homed.call(1, "recv", timeout=None)
         homed.chan.send(7)
         assert homed.result() == Result(1, value=7, seq=1)
-        homed.proxy.send(Cancel(1))
+        homed.send(Cancel(1))
         homed.call(2, "recv", timeout=0)  # the sentinel
         assert homed.result().call_id == 2
         assert len(homed.chan) == 0  # the value was not given back either
 
     def test_a_cancel_before_the_hand_over_leaves_the_value(self, homed: Homed) -> None:
         homed.call(1, "recv", timeout=None)
-        homed.proxy.send(Cancel(1))
+        homed.send(Cancel(1))
         assert homed.result() == Result(1, cancelled=True)
         homed.chan.send(7)
         homed.call(2, "recv", timeout=0)
@@ -408,32 +354,27 @@ class TestHome:
     def test_values_given_back_are_received_in_their_send_order(self) -> None:
         """Taken by calls whose callers left, and given back out of order:
         received again as sent, before the rest of the buffer."""
-        near, far = link()
-        home_link, proxy = near.open(), far.open()
-        home = Home(MagicMock(), home_link.send, CODEC)
-        threading.Thread(target=_serve, args=(home, home_link), daemon=True).start()
-        chan: Chan[Any] = Chan(3)
-        object_id = home.register(chan)
-        no_args = CODEC.encode(())
+        with running_io() as io:
+            self._given_back_in_order(_homed(io, 3))
+
+    def _given_back_in_order(self, homed: Homed) -> None:
+        """The steps of the test above, on a home with room for three."""
         try:
             for value in (1, 2, 3):
-                chan.send(value)
+                homed.chan.send(value)
             taken = []
             for call_id in (1, 2):
-                proxy.send(Call(call_id, object_id, "recv", no_args, DUE))
-                result = proxy.recv(timeout=DUE)
-                assert isinstance(result, Result)
-                taken.append(result)  # its value as encoded, as a Return sends it
+                homed.call(call_id, "recv", timeout=DUE)
+                # Its value as encoded, as a Return sends it
+                taken.append(homed.home.ready(homed.results.get(timeout=DUE)))
             assert [(_decoded(r).value, r.seq) for r in taken] == [(1, 1), (2, 2)]
             for result in reversed(taken):
-                proxy.send(Return(object_id, result.value, result.seq))
-            proxy.send(Call(3, object_id, "recv", no_args, 0))  # after both Returns
-            assert _decoded(proxy.recv(timeout=DUE)) == Result(3, value=1, seq=1)
-            assert [chan.recv(timeout=0) for _ in range(2)] == [2, 3]
+                homed.send(Return(homed.object_id, result.value, result.seq))
+            homed.call(3, "recv", timeout=0)  # after both Returns
+            assert homed.result() == Result(3, value=1, seq=1)
+            assert [homed.chan.recv(timeout=0) for _ in range(2)] == [2, 3]
         finally:
-            home.close()
-            proxy.close()
-            home_link.close()
+            homed.home.close()
 
     def test_a_chan_handed_over_twice_has_one_id(self, homed: Homed) -> None:
         assert homed.home.register(homed.chan) == homed.object_id
@@ -444,10 +385,10 @@ class TestHome:
         """Handed over twice, released once: a release can cross a second
         handing over still on its way, so the Chan stays until both are."""
         homed.home.register(homed.chan)
-        homed.proxy.send(Release(homed.object_id, 1))
+        homed.send(Release(homed.object_id, 1))
         homed.call(1, "recv", timeout=0)
         assert isinstance(homed.result().error, TimeoutError)  # still there
-        homed.proxy.send(Release(homed.object_id, 1))
+        homed.send(Release(homed.object_id, 1))
         homed.call(2, "recv", timeout=0)
         assert isinstance(homed.result().error, ClosedError)
 
@@ -456,7 +397,7 @@ class TestHome:
     ) -> None:
         """The frame arrives, so the call is answered: with the error, and
         the calls after it go on."""
-        homed.proxy.send(Call(1, homed.object_id, "send", b"not a pickle", DUE))
+        homed.send(Call(1, homed.object_id, "send", b"not a pickle", DUE))
         assert homed.result().error is not None
         homed.call(2, "len", timeout=DUE)
         assert homed.result() == Result(2, value=0)
@@ -473,7 +414,7 @@ class TestHome:
         homed.call(2, "len", timeout=DUE)
         assert homed.result() == Result(2, value=0)
 
-    def test_a_failure_that_cannot_be_printed_leaves_the_pump_running(
+    def test_a_failure_that_cannot_be_printed_fails_its_call_alone(
         self, homed: Homed
     ) -> None:
         """The error cannot be pickled, and the failure to pickle it cannot be
@@ -490,7 +431,7 @@ class TestHome:
         self, homed: Homed
     ) -> None:
         """Whatever fails as a Result is made ready for the link: that call
-        gets an error, and the pump goes on with the rest."""
+        gets an error, and the Results after it go on."""
         encoded = homed.home._encoded
 
         def fails_first(result: Result) -> Result:
@@ -507,7 +448,7 @@ class TestHome:
         assert str(error) == "result could not be sent: OSError: no room"
 
     def test_a_released_chan_is_closed_to_calls(self, homed: Homed) -> None:
-        homed.proxy.send(Release(homed.object_id, 1))
+        homed.send(Release(homed.object_id, 1))
         homed.call(1, "recv", timeout=DUE)
         assert isinstance(homed.result().error, ClosedError)
 
@@ -542,14 +483,3 @@ class TestHome:
             homed.home._park(call, homed.chan, ())  # Private: the park in that window
         homed.chan.send(7)
         assert homed.chan.recv(timeout=0) == 7
-
-    def test_a_wake_after_the_outbox_closed_raises_nothing(self, homed: Homed) -> None:
-        """The window between the home's closed check and its outbox closing:
-        the waker settling a parked call there is an unrelated send, which
-        must not fail on the closed outbox."""
-        homed.call(1, "recv", timeout=None)
-        homed.call(2, "recv", timeout=0)
-        assert homed.result().call_id == 2
-        homed.home._outbox.close()  # Private: closed, the home not yet marked
-        homed.chan.send(7)  # wakes call 1; its Result has nowhere to go
-        assert len(homed.chan) == 0  # handed to the parked call, not buffered

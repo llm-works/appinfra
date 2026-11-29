@@ -6,32 +6,32 @@ the calls on them that wait.
 
 A call that cannot complete at once is parked in the object as one more
 waiter, a _CallWaiter, beside the threads and coroutines of this process: no
-thread waits for it. Settled under the object's lock, exactly once, it puts
-its Result in an outbox that never blocks; a pump thread encodes each and
-posts it to the endpoint's outbox, in order with every other frame this side
-sends. Its deadline, made as the call arrived, is kept by one timer thread
-for all of them. A Cancel ends a pending call as cancelled and changes
-nothing for one already settled, whose Result is on its way: a call gets one
-Result, so no value is lost or delivered twice."""
+thread waits for it. Settled under the object's lock, exactly once, it posts
+its Result as it is, to the endpoint's outbox, which never blocks, in order
+with every other frame this side sends; ready() encodes it as it goes out,
+outside every lock (the endpoint calls it on rt-io). Its deadline, made as
+the call parks, is an rt-io timer, cancelled as the call settles. A Cancel ends
+a pending call as cancelled and changes nothing for one already settled,
+whose Result is on its way: a call gets one Result, so no value is lost or
+delivered twice."""
 
 from __future__ import annotations
 
-import contextlib
-import heapq
+import functools
 import itertools
 import pickle
 import threading
 import time
-import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 from ...log import Logger
+from ..io import IO, Timer
 from .chan import Chan, _check_valid
 from .errors import ClosedError
-from .link import Call, Cancel, Codec, Frame, Release, Result, Return, describe
+from .link import Call, Cancel, Codec, Release, Result, Return, describe
 from .waiter import Outcome, Waiter
 
 
@@ -51,9 +51,7 @@ class _CallWaiter(Waiter):
     """A call parked in a Chan, waiting there as a thread's waiter would. Its
     wake() answers the call: under the Chan's lock, so it only queues."""
 
-    # __weakref__: the deadline timer refers to it weakly, so a settled call
-    # is freed at once, not when its deadline would have passed
-    __slots__ = ("call_id", "chan", "queue", "receiving", "_home", "__weakref__")
+    __slots__ = ("call_id", "chan", "queue", "receiving", "timer", "_home")
 
     def __init__(
         self,
@@ -70,6 +68,10 @@ class _CallWaiter(Waiter):
         self.chan = chan
         self.queue = queue
         self.receiving = call.op == "recv"
+        # Its deadline, if it has one; set and cancelled under the Chan's lock.
+        # The timer holds the waiter, with a send's value, until cancelled
+        # (which lets go of it at once) or run
+        self.timer: Timer | None = None
         self._home = home
 
     def wake(self) -> None:
@@ -82,10 +84,16 @@ class Home:
     calls of that side parked in them. Made per link and process; handle()
     takes the frames meant for the home, in the order they arrive."""
 
-    def __init__(self, lg: Logger, post: Callable[[Frame], None], codec: Codec) -> None:
-        """The home side of a link: its Results go out through *post*, the
-        payloads of its frames encoded and decoded with *codec*."""
+    def __init__(
+        self, lg: Logger, io: IO, post: Callable[[Result], None], codec: Codec
+    ) -> None:
+        """The home side of a link: its Results go out through *post*, which
+        never waits nor raises, and is called under a Chan's lock; each is
+        made ready() before it is sent. The deadlines of its parked calls
+        are timers on *io*. The payloads of its frames are encoded and
+        decoded with *codec*."""
         self._lg = lg
+        self._io = io
         self._post_frame = post
         self._codec = codec
         self._ids = itertools.count(1)
@@ -97,10 +105,6 @@ class Home:
         # holding this one drops it before taking a Chan's (_cancel, close)
         self._lock = threading.Lock()
         self._closed = False
-        self._outbox: Chan[Result] = Chan(None)  # never blocks a waker
-        self._deadlines = _Deadlines()
-        self._pump = threading.Thread(target=self._send, name="link-home", daemon=True)
-        self._pump.start()
 
     def register(self, obj: Chan[Any]) -> int:
         """Hand *obj* across the link: its id, the same each time, by which
@@ -129,8 +133,9 @@ class Home:
 
     def close(self) -> None:
         """The link is ending: drop the objects, and end the parked calls
-        without an answer, as no one is left to read it. The Results decided
-        before are posted first: returns once the pump is done."""
+        without an answer, as no one is left to read it, their deadlines
+        cancelled. The Results decided before were posted already: they go
+        out ahead of the link's end."""
         with self._lock:
             self._closed = True
             self._objects.clear()
@@ -138,9 +143,6 @@ class Home:
             parked = list(self._parked.values())
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
-        self._deadlines.close()
-        self._outbox.close()  # the pump drains what it holds, then ends
-        self._pump.join()
 
     def _call(self, call: Call) -> None:
         """Run *call* on its object: answered at once if it completes, else
@@ -163,21 +165,17 @@ class Home:
             self._post(Result(call.call_id, value=len(chan)))
             return
         try:
-            waiter = self._park(call, chan, args)
+            self._park(call, chan, args)
         except ClosedError as e:
             self._post(_error(call, e))
-            return
-        if waiter is not None and call.timeout is not None:
-            self._deadlines.add(time.monotonic() + call.timeout, waiter)
 
-    def _park(
-        self, call: Call, chan: Chan[Any], args: tuple[Any, ...]
-    ) -> _CallWaiter | None:
+    def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call*, with its decoded *args*, on *chan* at once,
-        answering it, or leave a waiter for it there: returned, to be given
-        its deadline. Both under one hold
-        of *chan*'s lock, as Chan's own send() and recv(): a hand-over cannot
-        slip between the call finding it not ready and its waiter queueing.
+        answering it, or leave a waiter for it there, with its deadline.
+        Both under one hold of *chan*'s lock, as Chan's own send() and
+        recv(): a hand-over cannot slip between the call finding it not
+        ready and its waiter queueing, and the waiter has its timer before
+        anything can settle it.
 
         Raises:
             ClosedError: If *chan* is closed (and, receiving, drained), or the
@@ -192,10 +190,10 @@ class Home:
                 done, value, seq = chan._take()
             if done:
                 self._post(Result(call.call_id, value=value, seq=seq))
-                return None
+                return
             if call.timeout == 0:
                 self._post(_error(call, TimeoutError("channel not ready")))
-                return None
+                return
             waiter = _CallWaiter(self, call, chan, queue, args[0] if sending else None)
             with self._lock:
                 # A close since _call() found the Chan: parked, the call would
@@ -203,8 +201,12 @@ class Home:
                 if self._closed:
                     raise ClosedError("home closed")
                 self._parked[call.call_id] = waiter
+            if call.timeout is not None:
+                # Still parked then, it leaves with TIMEOUT; settled before,
+                # its timer is cancelled, or _leave() finds it settled
+                expire = functools.partial(chan._leave, waiter, queue, Outcome.TIMEOUT)
+                waiter.timer = self._io.call_at(time.monotonic() + call.timeout, expire)
             queue.append(waiter)
-        return waiter
 
     def exported(self, object_id: int) -> Chan[Any] | None:
         """The object *object_id*, or None once released or the link ended."""
@@ -266,51 +268,38 @@ class Home:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
 
     def _answer(self, waiter: _CallWaiter) -> None:
-        """Queue the Result of a settled waiter; under its Chan's lock."""
+        """Queue the Result of a settled waiter, its deadline cancelled; under
+        its Chan's lock. A cancelled timer lets go of the waiter at once, and
+        rt-io drops it from its heap (IO._push())."""
+        if waiter.timer is not None:
+            waiter.timer.cancel()
         with self._lock:
             self._parked.pop(waiter.call_id, None)
             if self._closed:
                 return
-        self._deadlines.settled()
         self._post(_result(waiter))
 
     def _post(self, result: Result) -> None:
-        """Queue *result* for the pump; never waits and never raises. Closed,
-        the link has ended: the answer has no one to go to. A waker calls this
-        under its Chan's lock, where an error would fail an unrelated call."""
-        with contextlib.suppress(ClosedError):
-            self._outbox.send(result)
+        """Post *result* as it is; never waits and never raises: a waker
+        calls this under its Chan's lock, where an error would fail an
+        unrelated call."""
+        self._post_frame(result)
 
-    def _send(self) -> None:
-        """Pump thread: each Result from the outbox, encoded and posted, until
-        the outbox closes or the link does."""
+    def ready(self, result: Result) -> Result:
+        """*result*, posted by this home, with its payload encoded: as it goes
+        out, outside every lock (encoding runs the payload's own code).
+        Whatever fails in making it ready fails its call alone: the Results
+        after it go on.
+
+        The caller holds *result*, with its value, until the encoded one is
+        sent: a proxy in it lives on at least until then, so its Release is
+        posted after it, and the other side decodes the reference before it
+        releases the Chan."""
         try:
-            for result in self._outbox:
-                self._deliver(result)
-                # Not kept until the next one: a proxy in its value would live
-                # on, and its Chan with it, at the other side
-                del result
-        except ClosedError:
-            pass  # the link closed: the other side is gone
-
-    def _deliver(self, result: Result) -> None:
-        """Post *result*, its payload encoded here, outside every lock
-        (encoding runs the payload's own code). Whatever fails in making it
-        ready fails its call alone: the pump goes on with the rest.
-
-        *result* holds its value until it is posted: a proxy in it lives on
-        at least until then, so its Release is posted after it, and the other
-        side decodes the reference before it releases the Chan.
-
-        Raises:
-            ClosedError: If the link is closed.
-        """
-        try:
-            ready = self._encoded(result)
+            return self._encoded(result)
         except Exception as e:
             error = RuntimeError(f"result could not be sent: {describe(e)}")
-            ready = Result(result.call_id, error=self._codec.encode(error))
-        self._post_frame(ready)
+            return Result(result.call_id, error=self._codec.encode(error))
 
     def _encoded(self, result: Result) -> Result:
         """*result* with its value or its error encoded. A value that cannot
@@ -334,88 +323,6 @@ class Home:
             except Exception as e:
                 error = pickle.PicklingError(f"result not picklable: {describe(e)}")
         return Result(result.call_id, error=self._codec.encode(error))
-
-
-class _Deadlines:
-    """One timer thread for the deadlines of all parked calls of a home: a
-    call still parked at its deadline leaves with TIMEOUT.
-
-    The heap refers to its waiters weakly: a settled one is freed at once,
-    with its Chan and value, and its entry is dropped lazily. Once settled
-    calls are half the heap, it is rebuilt without their entries, so it
-    holds at most about twice the calls still parked."""
-
-    def __init__(self) -> None:
-        self._heap: list[tuple[float, int, weakref.ref[_CallWaiter]]] = []
-        self._order = itertools.count()  # ties: waiters do not compare
-        self._settled = 0  # calls settled since the heap was last rebuilt
-        self._cond = threading.Condition()
-        self._closed = False
-        threading.Thread(target=self._run, name="link-deadlines", daemon=True).start()
-
-    def add(self, deadline: float, waiter: _CallWaiter) -> None:
-        """Time *waiter* out at *deadline*, a monotonic time."""
-        with self._cond:
-            entry = (deadline, next(self._order), weakref.ref(waiter))
-            heapq.heappush(self._heap, entry)
-            self._cond.notify()
-
-    def settled(self) -> None:
-        """A parked call settled, with a deadline or without: rebuild the
-        heap once such calls are half of it. Under the Chan's lock, which the
-        timer thread never takes while holding the condition."""
-        with self._cond:
-            self._settled += 1
-            if self._settled * 2 >= len(self._heap):
-                self._heap = [e for e in self._heap if _pending(e[2]) is not None]
-                heapq.heapify(self._heap)
-                self._settled = 0
-
-    def close(self) -> None:
-        """Stop the timer thread, and drop every entry."""
-        with self._cond:
-            self._closed = True
-            self._heap.clear()
-            self._cond.notify()
-
-    def _run(self) -> None:
-        """Timer thread: leave each waiter whose deadline passed."""
-        with self._cond:
-            while not self._closed:
-                if not self._heap:
-                    self._cond.wait()
-                    continue
-                deadline, _, ref = self._heap[0]
-                left = deadline - time.monotonic()
-                if left > 0:
-                    # In slices of at most TIMEOUT_MAX, which a longer wait
-                    # (an unbounded timeout) overflows; left is recomputed
-                    self._cond.wait(min(left, threading.TIMEOUT_MAX))
-                    continue
-                heapq.heappop(self._heap)
-                waiter = _pending(ref)
-                if waiter is None:
-                    continue  # settled before its deadline
-                # Outside the condition: _leave takes the Chan's lock, and a
-                # waker holding it may be adding a deadline
-                self._cond.release()
-                try:
-                    waiter.chan._leave(waiter, waiter.queue, Outcome.TIMEOUT)
-                finally:
-                    # Not kept while the timer waits for the next deadline: a
-                    # send's waiter holds its value
-                    del waiter
-                    self._cond.acquire()
-
-
-def _pending(ref: weakref.ref[_CallWaiter]) -> _CallWaiter | None:
-    """The waiter *ref* refers to, if it is still pending. Read without the
-    Chan's lock: one seen settled stays settled, and one that settles after
-    this is left alone by _leave()."""
-    waiter = ref()
-    if waiter is None or waiter.outcome is not Outcome.PENDING:
-        return None
-    return waiter
 
 
 def _result(waiter: _CallWaiter) -> Result:

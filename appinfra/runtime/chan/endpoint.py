@@ -4,16 +4,23 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-One reader thread takes every frame from the other side: a Result goes to
-the caller waiting for it, the rest to the home. This side's frames (calls,
-and the cancels, returns and releases of its proxies) go through one outbox
-that never blocks, in the order posted, and one pump thread puts them on the
-link: a caller is never held by the link, on a thread or on the loop, and a
-frame posted after another by one thread never overtakes it. The home's
-Results go through the same outbox. Each caller encodes its own payload, so
-a value that cannot cross fails there; a process Chan in it crosses as a
-reference to its home (codec.py). Every frame from the other side is decoded
-on the reader, in the order frames come.
+The link is a connection served by the process's rt-io (runtime/io.py); the
+endpoint has no thread of its own. Each frame from the other side is handled
+on rt-io as it comes: a Result goes to the caller waiting for it, the rest to
+the home. This side's frames (calls, and the cancels, returns and releases of
+its proxies) go through one outbox that never blocks, in the order posted,
+and rt-io puts them on the link: a caller is never held by the link, on a
+thread or on the loop, and a frame posted after another by one thread never
+overtakes it. The home's Results go through the same outbox, encoded by rt-io
+as they go out. Each caller encodes its own payload, so a value that cannot
+cross fails there; a process Chan in it crosses as a reference to its home
+(codec.py). Every frame from the other side is decoded on rt-io, in the
+order frames come: a Chan a Result refers to is resolved before a Release
+behind it is handled.
+
+Payload code (a value's pickling and unpickling) runs on rt-io, which every
+link and timer of the process shares: a payload slow to encode or decode
+holds them all until it is done.
 
 A stop of the caller's task ends only a wait, as on a local Chan: the call
 posts a Cancel and waits on for the home's answer, the value of a call the
@@ -27,13 +34,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import pickle
 import queue
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from ...log import Logger
 from ..errors import StoppedError
+from ..io import IO, Conn
 from .chan import _on_stop
 from .codec import LinkCodec
 from .errors import ClosedError
@@ -50,6 +59,9 @@ from .link import (
     describe,
 )
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
+
+# Queued behind the last frame by close(): the link closes once it is sent
+_END = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,26 +101,24 @@ class Endpoint:
     across, and the calls on objects homed on the other side. Made per link
     and process, from the end of the link this process uses."""
 
-    def __init__(self, lg: Logger, end: LinkEnd) -> None:
-        """Open *end* and start the reader and the pump; the link is closed
-        again if they cannot start."""
-        self._lg = lg
-        self._link = end.open()
-        try:
-            self._open()
-        except BaseException:
-            self._link.close()
-            raise
+    def __init__(self, lg: Logger, io: IO, end: LinkEnd) -> None:
+        """Open *end* on *io*, which then serves this side of the link.
 
-    def _open(self) -> None:
-        """Make the home and start the threads, on the open link; the home is
-        closed again if they cannot start."""
+        Raises:
+            ClosedError: If *io* is stopped; *end* is closed then.
+            RuntimeError: If *end* was opened or released here already.
+        """
+        self._lg = lg
+        self._io = io
         # Every frame this side sends, the home's Results too, in the order
-        # posted; None ends the pump. Never blocks, and put() is safe from a
-        # finalizer at any point (a proxy's Release)
-        self._outbox: queue.SimpleQueue[Frame | None] = queue.SimpleQueue()
+        # posted, then _END. Never blocks, and put() is safe from a finalizer
+        # at any point (a proxy's Release)
+        self._outbox: queue.SimpleQueue[Frame | object] = queue.SimpleQueue()
+        # A drain of the outbox is queued on rt-io; read and set without a
+        # lock (_post() takes none): see _post()
+        self._draining = False
         self._codec = LinkCodec(self)  # process Chans in payloads as references
-        self.home = Home(self._lg, self._post, self._codec)
+        self.home = Home(self._lg, io, self._post, self._codec)
         # Guards _pending and _closed; held only for table changes
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
@@ -117,28 +127,13 @@ class Endpoint:
         # Set once the outbox is ended, after the home's last Results: a
         # frame posted later goes nowhere
         self._ended = False
-        self._pumping = threading.Thread(
-            target=self._pump, name="link-pump", daemon=True
-        )
-        self._reading = threading.Thread(
-            target=self._read, name="link-read", daemon=True
-        )
+        # The link ended: the other side's end read, its frames handled, or
+        # this side's own close done
+        self._link_ended = threading.Event()
         try:
-            self._start_threads()
+            self._conn = end.open(io, self._on_frame, self._on_close)
         except BaseException:
-            self.home.close()  # its pump runs: ended, not left behind
-            raise
-
-    def _start_threads(self) -> None:
-        """Start the pump, then the reader: a reader that sees the link end
-        at once closes this side, which joins the pump. A reader that cannot
-        start ends the pump again."""
-        self._pumping.start()
-        try:
-            self._reading.start()
-        except BaseException:
-            self._outbox.put(None)  # the pump ends, not left behind
-            self._pumping.join()
+            self.home.close()
             raise
 
     def proxy(self, object_id: int) -> Any:
@@ -219,17 +214,27 @@ class Endpoint:
 
     def finish(self) -> None:
         """End this side once the other side has ended: wait until its end
-        of the link closes, every frame it sent before handled (the reader
-        then closes this side), and close. For a side whose peer is gone or
+        of the link is read, every frame it sent before handled (rt-io then
+        closes this side), and close. For a side whose peer is gone or
         ending, as a process task's child once reaped: nothing else is
         waited for."""
-        self._reading.join()
+        self._link_ended.wait()
         self.close()
 
     def close(self) -> None:
         """End this side of the link: the waiting calls raise ClosedError,
         the home drops its objects, and the frames posted so far (a proxy's
-        close(), a Release) are put on the link before it closes; idempotent."""
+        close(), a Release) are put on the link before it closes; idempotent.
+        Off rt-io, returns once the link is closed: those frames are written,
+        or the other side is gone. On rt-io (the link's end, read), returns
+        at once."""
+        self._end()
+        if not self._io.on_thread():
+            self._conn.closed.wait()
+
+    def _end(self) -> None:
+        """Fail the waiting calls, close the home, and queue the link's
+        close behind the frames posted so far; once."""
         with self._lock:
             if self._closed:
                 return
@@ -241,11 +246,8 @@ class Endpoint:
                 call.waiter.settle(Outcome.DONE)
         self.home.close()  # its decided Results posted
         self._ended = True
-        self._outbox.put(None)
-        # The pump ends at the None, or at the link closed under it; never
-        # this thread: the pump does not close the endpoint
-        self._pumping.join()
-        self._link.close()
+        self._outbox.put(_END)
+        self._io.call_soon(self._drain)
 
     def _start(
         self,
@@ -356,33 +358,67 @@ class Endpoint:
         self._post(Return(pending.object_id, data, answer.seq))
 
     def _post(self, frame: Frame) -> None:
-        """Queue *frame* for the pump; never waits, never raises, and takes
-        no lock. Once the outbox is ended the frame goes nowhere (a plain
-        read of the flag: one posted as it ends lands behind the pump's end,
-        and is dropped with the queue)."""
-        if not self._ended:
-            self._outbox.put(frame)
+        """Queue *frame* for rt-io; never waits, never raises, and takes no
+        lock. Once the outbox is ended the frame goes nowhere (a plain read
+        of the flag: one posted as it ends lands behind _END, and is dropped
+        with the queue).
 
-    def _read(self) -> None:
-        """Reader thread: each frame from the other side to its caller or the
-        home, until the link closes; then this side closes."""
-        try:
-            for frame in self._link:
-                if isinstance(frame, Result):
-                    self._settle(frame)
-                elif not isinstance(frame, Push):
-                    self.home.handle(frame)
-                del frame  # not kept, with its payload, until the next one
-        finally:
-            self.close()
+        One drain is queued for any number of frames posted before it runs:
+        a drain clears _draining before it takes a frame, so a frame put
+        after it took the last one finds _draining clear, or set by a post
+        that queued another drain, which runs after it."""
+        if self._ended:
+            return
+        self._outbox.put(frame)
+        if not self._draining:
+            self._draining = True
+            self._io.call_soon(self._drain)
 
-    def _pump(self) -> None:
-        """Pump thread: each frame from the outbox onto the link, until the
-        endpoint closes or the link does."""
+    def _drain(self) -> None:
+        """rt-io: the frames in the outbox as it starts onto the link, or up
+        to _END, which closes the link. A frame posted meanwhile goes in a
+        later drain, which its posting queued (_post()): a stream of posts
+        never holds rt-io from its other links and timers."""
+        self._draining = False
+        for _ in range(self._outbox.qsize()):
+            frame = self._outbox.get_nowait()
+            if frame is _END:
+                self._conn.close()  # once the frames before it are written
+                return
+            self._send(cast(Frame, frame))
+            del frame  # not kept, with its payload, until the next one
+
+    def _send(self, frame: Frame) -> None:
+        """rt-io: put *frame* on the link, a Result made ready by the home;
+        with the link gone (the other side, or this one closing), the frame
+        goes with it. No frame is longer than the link carries: its payload
+        is at most the codec's MAX_PAYLOAD, which fails its encoding past
+        that."""
+        if isinstance(frame, Result):
+            frame = self.home.ready(frame)
         with contextlib.suppress(ClosedError):
-            while (frame := self._outbox.get()) is not None:
-                self._link.send(frame)
-                del frame  # not kept, with its payload, until the next one
+            self._conn.send(pickle.dumps(frame, pickle.HIGHEST_PROTOCOL))
+
+    def _on_frame(self, conn: Conn, payload: bytes) -> None:
+        """rt-io: a frame from the other side to its caller or the home. It
+        can come before the endpoint is made: the connection is kept from
+        it, for the frames this side answers with."""
+        self._conn = conn
+        frame = pickle.loads(payload)
+        if isinstance(frame, Result):
+            self._settle(frame)
+        elif not isinstance(frame, Push):
+            self.home.handle(frame)
+
+    def _on_close(self, conn: Conn) -> None:
+        """rt-io: the link ended, the other side's frames all handled, or
+        this side's close is done: this side closes, if it has not, without
+        waiting for rt-io, which runs it. It can come before the endpoint is
+        made (an end the other side closed at once): the connection is kept
+        from it, as in _on_frame()."""
+        self._conn = conn
+        self._link_ended.set()
+        self._end()
 
 
 def _outcome(answer: _Answer) -> Any:

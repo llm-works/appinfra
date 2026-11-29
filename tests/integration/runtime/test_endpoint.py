@@ -17,9 +17,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import Chan
+from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
+from appinfra.runtime.chan import codec as codec_module
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
+from appinfra.runtime.io import IO
+from tests.helpers.rt_io import running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -38,13 +42,16 @@ class Pair:
 
 @pytest.fixture
 def pair() -> Iterator[Pair]:
-    near, far = link()
-    caller_lg = MagicMock()
-    home, caller = Endpoint(MagicMock(), near), Endpoint(caller_lg, far)
-    chan: Chan[Any] = Chan(1)
-    yield Pair(home, caller, chan, home.home.register(chan), caller_lg)
-    caller.close()
-    home.close()
+    """Both endpoints on one rt-io, as two processes' would each be on
+    theirs: a test that holds rt-io in a payload holds both sides."""
+    with running_io() as io:
+        near, far = link()
+        caller_lg = MagicMock()
+        home, caller = Endpoint(MagicMock(), io, near), Endpoint(caller_lg, io, far)
+        chan: Chan[Any] = Chan(1)
+        yield Pair(home, caller, chan, home.home.register(chan), caller_lg)
+        caller.close()
+        home.close()
 
 
 class TestCall:
@@ -246,82 +253,123 @@ class TestEnd:
     def test_what_the_other_side_posted_last_is_handled_before_the_end(
         self, pair: Pair
     ) -> None:
-        """The caller posts a close and ends; the home's reader is still on
-        an earlier frame as the home finishes its side of the run: the
-        close reaches the Chan all the same."""
+        """The caller posts a close and ends; the home is still on an
+        earlier frame as it finishes its side of the run: the close reaches
+        the Chan all the same. The caller's close waits for rt-io, which the
+        home's decoding holds here, as it holds both sides: on a thread."""
         _decoding.clear()
         _go_on.clear()
         pair.caller.post(pair.object_id, "send", (_SlowToDecode(),))
-        assert _decoding.wait(DUE)  # the reader holds the send
+        assert _decoding.wait(DUE)  # rt-io holds the send
         pair.caller.post(pair.object_id, "close", ())
-        pair.caller.close()  # its frames on the link, then its end closed
+        closer = threading.Thread(target=pair.caller.close)  # frames, then end
         ender = threading.Thread(target=pair.home.finish)
+        closer.start()
         ender.start()
         _go_on.set()  # before or after finish() began: it waits either way
-        ender.join(DUE)
-        assert not ender.is_alive()
+        for thread in (closer, ender):
+            thread.join(DUE)
+            assert not thread.is_alive()
         assert pair.chan.recv(timeout=0) is None  # the send, then the close
         with pytest.raises(ClosedError):
             pair.chan.recv(timeout=0)
 
 
+class TestDrain:
+    def test_a_stream_of_posts_does_not_hold_rt_io(self, pair: Pair) -> None:
+        """Each frame sent posts one more, as callers on other threads that
+        keep the outbox from emptying: a callback queued on rt-io behind the
+        first drain still runs before the stream ends. Release frames, for an
+        object the home does not hold: it drops them."""
+        io = pair.caller._io  # Private: the rt-io both endpoints run on
+        stream = 1_000
+        sent: list[int] = []
+        streamed, marked = threading.Event(), threading.Event()
+        marked_at: list[int] = []
+        send = pair.caller._send
+
+        def send_and_post(frame: Any) -> None:
+            send(frame)
+            sent.append(1)
+            if len(sent) < stream:
+                pair.caller.release(999, 1)
+            else:
+                streamed.set()
+
+        def start() -> None:  # on rt-io: the drain is queued ahead of the marker
+            pair.caller.release(999, 1)
+            io.call_soon(lambda: (marked_at.append(len(sent)), marked.set()))
+
+        pair.caller._send = send_and_post  # type: ignore[method-assign]
+        io.call_soon(start)
+        assert marked.wait(DUE)
+        assert streamed.wait(DUE)
+        assert marked_at[0] < stream
+
+
+class TestTooLong:
+    """A payload longer than a frame can carry fails what it is for alone,
+    not the link, and hands nothing over: a process Chan in it is not left
+    registered at its home, where no Release would ever come for it. Frames
+    made small here (1 KiB, payloads half that), as real ones are 1 GiB."""
+
+    @pytest.fixture(autouse=True)
+    def small_frames(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(io_module, "MAX_FRAME", 1024)
+        monkeypatch.setattr(codec_module, "MAX_PAYLOAD", 512)
+
+    def test_a_call_too_long_fails_its_caller(self, pair: Pair) -> None:
+        mine: Chan[Any] = Chan(1, process=True)
+        with pytest.raises(ValueError, match="exceeds"):
+            pair.caller.call(
+                pair.object_id, "send", ({"c": mine, "b": bytes(4096)},), DUE
+            )
+        assert id(mine) not in pair.caller.home._by_object  # Private
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
+
+    def test_a_result_too_long_fails_its_call(self, pair: Pair) -> None:
+        homed: Chan[Any] = Chan(1, process=True)
+        pair.chan.send({"c": homed, "b": bytes(4096)})
+        with pytest.raises(Exception, match="exceeds"):
+            pair.caller.call(pair.object_id, "recv", (), DUE)
+        assert id(homed) not in pair.home.home._by_object  # Private
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
+
+
 class TestOpen:
-    def test_an_endpoint_that_fails_to_start_closes_its_link(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The endpoint's own threads cannot start: it raises, its link
-        already open, and closes it. The error is kept, with the half-made
-        endpoint, so no collection closes the link in its place."""
+    def test_an_endpoint_on_a_stopped_io_closes_its_end(self) -> None:
+        """Nothing would serve the link: the endpoint raises, and its end is
+        closed, so the other side sees the link end rather than wait."""
         near, far = link()
-        other = far.open()
-        start = threading.Thread.start
-
-        def refused(self: threading.Thread) -> None:
-            if self.name.startswith("link-"):  # the link's own pipes start theirs
-                raise RuntimeError("can't start new thread")
-            start(self)
-
-        with monkeypatch.context() as patched:
-            patched.setattr(threading.Thread, "start", refused)
-            with pytest.raises(RuntimeError) as raised:
-                Endpoint(MagicMock(), near)
+        stopped = IO(MagicMock())
+        stopped.start()
+        stopped.stop()
         with pytest.raises(ClosedError):
-            other.recv(timeout=DUE)  # the near side's close, seen here
-        assert raised.value is not None
-        other.close()
-
-    @pytest.mark.parametrize("refused", ["link-read", "link-pump"])
-    def test_one_thread_that_cannot_start_leaves_none_behind(
-        self, monkeypatch: pytest.MonkeyPatch, refused: str
-    ) -> None:
-        """The home's pump and one of the endpoint's threads start, the
-        other cannot: the endpoint raises, its link closed, no thread of it
-        left running, and none failing as it ends."""
-        near, far = link()
-        other = far.open()
-        start = threading.Thread.start
-        failed: list[BaseException] = []
-
-        def refused_start(self: threading.Thread) -> None:
-            if self.name == refused:
-                raise RuntimeError("can't start new thread")
-            start(self)
-
-        monkeypatch.setattr(
-            threading, "excepthook", lambda args: failed.append(args.exc_value)
-        )
-        with monkeypatch.context() as patched:
-            patched.setattr(threading.Thread, "start", refused_start)
-            with pytest.raises(RuntimeError):
-                Endpoint(MagicMock(), near)
+            Endpoint(MagicMock(), stopped, near)
+        with running_io() as io:
+            other = Endpoint(MagicMock(), io, far)
+            other.finish()  # returns: the near end's close is read
         with pytest.raises(ClosedError):
-            other.recv(timeout=DUE)
-        for thread in threading.enumerate():
-            if thread.name in ("link-read", "link-pump", "link-home"):
-                thread.join(DUE)
-                assert not thread.is_alive(), thread.name
-        assert failed == []
-        other.close()
+            other.call(1, "len", (), DUE)
+
+    def test_an_endpoint_starts_no_thread_of_its_own(self) -> None:
+        """Two endpoints made, a call timed out at a home, and both closed:
+        no thread is started; rt-io serves the links and keeps the
+        deadline."""
+        with running_io() as io:
+            before = set(threading.enumerate())
+            near, far = link()
+            home, caller = (
+                Endpoint(MagicMock(), io, near),
+                Endpoint(MagicMock(), io, far),
+            )
+            object_id = home.home.register(Chan(1))
+            with pytest.raises(TimeoutError):
+                caller.call(object_id, "recv", (), 0.01)
+            during = set(threading.enumerate())
+            caller.close()
+            home.close()
+        assert during == before
 
 
 class TestClose:

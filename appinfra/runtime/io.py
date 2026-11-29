@@ -58,11 +58,18 @@ _CHUNK = 1 << 18
 # epoll takes its timeout as int milliseconds (about 24.8 days at most)
 _MAX_WAIT = 3600.0
 
+# Timers on the heap before cancelled ones are first dropped from it
+_COMPACT_MIN = 64
+
 _OPEN, _CLOSING, _CLOSED = "open", "closing", "closed"
 
 # A connection's callbacks, run on the thread: a frame's payload, and its end
 OnFrame = Callable[["Conn", bytes], None]
 OnClose = Callable[["Conn"], None]
+
+
+def _nothing() -> None:
+    """A cancelled timer's callback, in place of the one it let go."""
 
 
 @dataclass(order=True)
@@ -83,12 +90,13 @@ class Timer:
 
     def cancel(self) -> bool:
         """Stop the callback from running; from any thread. True if it will
-        not run; False if the thread had already claimed it to run (or it
-        ran)."""
+        not run, and the callback is let go at once, with what it holds;
+        False if the thread had already claimed it to run (or it ran)."""
         with self._lock:
             if self._claimed:
                 return False
             self.cancelled = True
+            self.fn = _nothing
             return True
 
     def _claim(self) -> bool:
@@ -114,6 +122,7 @@ class IO:
         self._selector.register(self._wake_r, selectors.EVENT_READ, None)
         self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._timers: list[Timer] = []  # a heap; the thread's only
+        self._compact_at = _COMPACT_MIN  # the heap's size to rebuild it at
         self._seq = itertools.count()
         self._conns: set[Conn] = set()  # the thread's only
         self._stopping = False  # the thread's: leave the loop this round
@@ -171,8 +180,23 @@ class IO:
         timer reaches the heap through the call queue, set on the thread or
         not."""
         timer = Timer(when, next(self._seq), fn)
-        self.call_soon(lambda: heapq.heappush(self._timers, timer))
+        self.call_soon(lambda: self._push(timer))
         return timer
+
+    def _push(self, timer: Timer) -> None:
+        """Thread: put *timer* on the heap. Once the heap has doubled since
+        it was last rebuilt, it is rebuilt without the cancelled timers: a
+        cancelled one behind a live one due sooner is otherwise kept until
+        its own time, and timers cancelled long before they are due (calls
+        that settle) would pile up. Amortized: at most twice the timers
+        live, or _COMPACT_MIN."""
+        heapq.heappush(self._timers, timer)
+        if len(self._timers) >= self._compact_at:
+            # A cancel racing this read is seen at the next rebuild, or as
+            # the timer reaches the top
+            self._timers = [t for t in self._timers if not t.cancelled]
+            heapq.heapify(self._timers)
+            self._compact_at = max(_COMPACT_MIN, 2 * len(self._timers))
 
     def open(self, sock: socket.socket, on_frame: OnFrame, on_close: OnClose) -> Conn:
         """Serve *sock*, a stream socket: each frame read goes to *on_frame*,
@@ -439,6 +463,7 @@ class Conn:
             except BlockingIOError:
                 break
             except OSError:
+                self._read_rest()
                 self._lost()
                 return
             self._sent += n
@@ -464,6 +489,21 @@ class Conn:
                 self._finish()
             else:
                 self._io._interest(self, writing=False)
+
+    def _read_rest(self) -> None:
+        """Thread: a write failed, the peer most likely gone: deliver the
+        frames it sent before it went, which the socket still holds unread.
+        The selector can see the socket writable before those bytes come,
+        so the write can come first."""
+        while self._state is not _CLOSED:
+            try:
+                data = self._sock.recv(_CHUNK)
+            except OSError:  # BlockingIOError too: nothing more held
+                return
+            if not data:
+                return
+            self._in += data
+            self._deliver_frames()
 
     def _lost(self) -> None:
         """Thread: the peer is gone or the socket failed: close now, dropping

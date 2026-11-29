@@ -8,6 +8,7 @@ process."""
 from __future__ import annotations
 
 import errno
+import gc
 import multiprocessing as mp
 import os
 import queue
@@ -15,6 +16,7 @@ import socket
 import struct
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock
@@ -23,7 +25,7 @@ import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.io import IO, LOW_WATER, Conn, Timer
+from appinfra.runtime.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
 from appinfra.testing import FakeClock
 from tests.helpers.service.runner import wait_until
 
@@ -241,6 +243,34 @@ class TestEnds:
         pair[1].close()
         assert inbox.ended.wait(DUE)
         assert conn.closed.is_set()
+
+    def test_a_write_to_a_peer_gone_still_delivers_what_it_sent(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """The peer sends a frame and closes; the connection writes before
+        it reads, as when the selector saw the socket writable before the
+        frame came: the write fails, and the peer's frame is delivered all
+        the same, then the end. The thread is held while the peer goes, and
+        the write is made in that same call, ahead of any read."""
+        conn, inbox = opened(io, pair[0])
+        registered = threading.Event()
+        io.call_soon(registered.set)  # after the connection's registration
+        assert registered.wait(DUE)
+        held, gate = threading.Event(), threading.Event()
+
+        def write_first() -> None:
+            held.set()
+            gate.wait(DUE)
+            conn._on_writable()  # Private: the write ahead of the read
+
+        io.call_soon(write_first)
+        assert held.wait(DUE)
+        pair[1].sendall(framed(b"last"))
+        pair[1].close()
+        conn.send(b"unread")
+        gate.set()
+        assert inbox.take(1) == [b"last"]
+        assert inbox.ended.wait(DUE)
 
     def test_a_partial_frame_is_released_on_close(self, io: IO, pair: Pair) -> None:
         """The peer ends partway through a frame: the closed connection keeps
@@ -537,6 +567,37 @@ class TestTimers:
         io.call_soon(lambda: None)  # wake the select, timed on the real clock
         assert later_ran.wait(DUE)
         assert ran_at[0] >= whens[0]  # never before it was due
+
+    def test_cancelled_timers_do_not_pile_up(self, io: IO) -> None:
+        """Timers far ahead, each cancelled once set, as calls that settle
+        long before their deadline, behind a live one due sooner: the heap
+        keeps about as many as are live, not every one set. Cancelled ones
+        at the top of the heap are dropped as the thread waits; these are
+        never at its top."""
+        live = io.call_at(time.monotonic() + 1800, lambda: None)
+        for _ in range(1000):
+            io.call_at(time.monotonic() + 3600, lambda: None).cancel()
+        sizes: list[int] = []
+        measured = threading.Event()
+        io.call_soon(lambda: (sizes.append(len(io._timers)), measured.set()))
+        assert measured.wait(DUE)
+        assert sizes[0] <= 2 * _COMPACT_MIN
+        assert not live.cancelled
+
+    def test_a_cancelled_timer_lets_go_of_its_callback(self, io: IO) -> None:
+        """What the callback holds is freed at the cancel, not when the
+        timer would have been due."""
+
+        class Held:
+            pass
+
+        held = [Held()]
+        gone = weakref.ref(held[0])
+        timer = io.call_at(time.monotonic() + 3600, held.clear)
+        del held
+        timer.cancel()
+        gc.collect()
+        assert gone() is None
 
 
 # The children run these by name: module level, as the start method needs

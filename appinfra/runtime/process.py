@@ -22,6 +22,7 @@ from ..log import Logger, LoggerFactory
 from .chan.crossing import Carried, Crossing, child_lg, close_child
 from .config import ProcessConfig
 from .errors import ProcessExitError, StoppedError
+from .io import IO
 from .stop import StopToken
 from .task import ProcessDetail, TaskKind, _label, _Task
 from .thread import _ThreadTask
@@ -60,6 +61,7 @@ class _ProcessTask(_ThreadTask):
 
     __slots__ = (
         "_lg",
+        "_io",
         "_config",
         "_derive_lg",
         "_process",
@@ -75,6 +77,7 @@ class _ProcessTask(_ThreadTask):
     def __init__(
         self,
         lg: Logger,
+        io: IO,
         config: ProcessConfig,
         on_end: Callable[[_Task], None],
         task_id: int,
@@ -84,12 +87,14 @@ class _ProcessTask(_ThreadTask):
         token: StopToken,
         derive_lg: str | None,
     ) -> None:
-        """Initialize task, logging to the runtime's *lg*, its child started
-        and forced to end as *config* says, its call logging through a logger
-        derived from *lg* with the suffix *derive_lg*, or through *lg*'s name
-        without one; see _Task."""
+        """Initialize task, logging to the runtime's *lg*, the link to its
+        child served by the runtime's *io*, its child started and forced to
+        end as *config* says, its call logging through a logger derived from
+        *lg* with the suffix *derive_lg*, or through *lg*'s name without one;
+        see _Task."""
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._lg = lg
+        self._io = io
         self._config = config
         self._derive_lg = derive_lg
         # The child, once started. Under _lock: terminate() and kill() record
@@ -113,7 +118,7 @@ class _ProcessTask(_ThreadTask):
         with contextlib.ExitStack() as ends:
             # Closed last: it waits for the child's end of the link, which the
             # child closes as it ends, told to stop by then on an early exit
-            crossing = Crossing(self._lg, ctx)
+            crossing = Crossing(self._lg, self._io, ctx)
             ends.callback(crossing.close)
             # Each end is closed on any exit from the moment it is opened
             outcome_recv, outcome_send = _opened(ends, ctx.Pipe(duplex=False))

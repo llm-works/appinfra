@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import threading
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -27,7 +28,7 @@ def test_records_handled_after_the_wait_are_not_dropped(
     run's end does not wait at all: close() returns, the rest are handled
     after it, and only then is the queue closed."""
     monkeypatch.setattr(crossing_module, "_DRAIN_WAIT", 0)
-    crossing = Crossing(quiet_lg(), mp.get_context("spawn"))
+    crossing = Crossing(quiet_lg(), MagicMock(), mp.get_context("spawn"))
     crossing.carry()
     records, listener = crossing._queue, crossing._listener
     assert listener is not None

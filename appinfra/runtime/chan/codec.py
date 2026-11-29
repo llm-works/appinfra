@@ -29,6 +29,7 @@ import threading
 import weakref
 from typing import Any, Protocol
 
+from ..io import MAX_FRAME
 from .chan import _LOCAL_ONLY, Chan
 from .errors import ClosedError
 from .home import Home
@@ -36,6 +37,9 @@ from .link import Codec
 from .proxy import Caller, _ChanProxy
 
 _HOMED = "h"  # homed at the side that encoded it
+# The longest payload an encoding gives: a frame's own fields (its class,
+# ids, op and timeout) take far under the room left to MAX_FRAME
+MAX_PAYLOAD = MAX_FRAME - (64 << 10)
 _BACK = "b"  # going back to its home, the side that decodes it
 
 
@@ -84,15 +88,20 @@ class LinkCodec(Codec):
     def encode(self, value: Any) -> bytes:
         """*value* as bytes, its process Chans as references. An encoding that
         fails hands nothing over: the Chans it registered are counted back.
+        So does one longer than a frame can carry: it fails here, not as its
+        frame is sent, where what it registered would stay at its home.
 
         Raises:
             TypeError: If *value* holds a local Chan, or a proxy of another link.
+            ValueError: If the encoding is longer than MAX_PAYLOAD.
             Exception: As pickle.dumps(), for a value that cannot be encoded.
         """
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, self)
         try:
             pickler.dump(value)
+            if (size := buffer.tell()) > MAX_PAYLOAD:
+                raise ValueError(f"payload of {size} bytes exceeds {MAX_PAYLOAD}")
         except BaseException:
             for object_id in pickler.handed:
                 self._side.home.release(object_id, 1)
