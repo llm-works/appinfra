@@ -118,7 +118,7 @@ class Endpoint:
         # lock (_post() takes none): see _post()
         self._draining = False
         self._codec = LinkCodec(self)  # process Chans in payloads as references
-        self.home = Home(self._lg, self._post, self._codec)
+        self.home = Home(self._lg, io, self._post, self._codec)
         # Guards _pending and _closed; held only for table changes
         self._lock = threading.Lock()
         self._ids = itertools.count(1)

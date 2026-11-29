@@ -312,6 +312,25 @@ class TestOpen:
         with pytest.raises(ClosedError):
             other.call(1, "len", (), DUE)
 
+    def test_an_endpoint_starts_no_thread_of_its_own(self) -> None:
+        """Two endpoints made, a call timed out at a home, and both closed:
+        no thread is started; rt-io serves the links and keeps the
+        deadline."""
+        with running_io() as io:
+            before = set(threading.enumerate())
+            near, far = link()
+            home, caller = (
+                Endpoint(MagicMock(), io, near),
+                Endpoint(MagicMock(), io, far),
+            )
+            object_id = home.home.register(Chan(1))
+            with pytest.raises(TimeoutError):
+                caller.call(object_id, "recv", (), 0.01)
+            during = set(threading.enumerate())
+            caller.close()
+            home.close()
+        assert during == before
+
 
 class TestClose:
     def test_an_answer_decided_before_the_close_still_goes_out(

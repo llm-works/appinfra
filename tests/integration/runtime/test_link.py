@@ -34,7 +34,7 @@ from appinfra.runtime.chan.link import (
     Return,
     link,
 )
-from appinfra.runtime.io import Conn
+from appinfra.runtime.io import IO, Conn
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
 
@@ -163,19 +163,21 @@ def _decoded(frame: Any) -> Result:
     return replace(frame, value=CODEC.decode(frame.value))
 
 
-def _homed(capacity: int) -> Homed:
-    """A home with a Chan of *capacity* registered, its Results collected."""
+def _homed(io: IO, capacity: int) -> Homed:
+    """A home with a Chan of *capacity* registered, its Results collected,
+    its deadlines kept by *io*."""
     results: queue.SimpleQueue[Result] = queue.SimpleQueue()
-    home = Home(MagicMock(), results.put, CODEC)
+    home = Home(MagicMock(), io, results.put, CODEC)
     chan: Chan[Any] = Chan(capacity)
     return Homed(home, results, chan, home.register(chan))
 
 
 @pytest.fixture
 def homed() -> Iterator[Homed]:
-    made = _homed(1)
-    yield made
-    made.home.close()
+    with running_io() as io:
+        made = _homed(io, 1)
+        yield made
+        made.home.close()
 
 
 class TestLink:
@@ -352,7 +354,11 @@ class TestHome:
     def test_values_given_back_are_received_in_their_send_order(self) -> None:
         """Taken by calls whose callers left, and given back out of order:
         received again as sent, before the rest of the buffer."""
-        homed = _homed(3)
+        with running_io() as io:
+            self._given_back_in_order(_homed(io, 3))
+
+    def _given_back_in_order(self, homed: Homed) -> None:
+        """The steps of the test above, on a home with room for three."""
         try:
             for value in (1, 2, 3):
                 homed.chan.send(value)
