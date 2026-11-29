@@ -29,13 +29,24 @@ DUE = 10.0
 
 class Round:
     """One round of a scenario: its actors, and the random choices they make
-    (``rng``, ``jitter()``), seeded so a failing round can be replayed."""
+    (``rng``, ``jitter()``), seeded so a failing round can be replayed. Each
+    actor draws from a stream of its own: a replay gives every actor the same
+    choices, whatever order the threads draw in."""
 
     def __init__(self, number: int, seed: int) -> None:
         self.number = number
         self.seed = seed
-        self.rng = random.Random(seed)
+        self._rng = random.Random(seed)  # outside the actors
+        self._local = threading.local()  # .rng: an actor's own stream
         self._actors: list[Callable[[], None]] = []
+
+    @property
+    def rng(self) -> random.Random:
+        """The random stream of the actor calling, seeded from the round's
+        seed and the actor's place among them; outside an actor, the round's
+        own."""
+        rng: random.Random = getattr(self._local, "rng", self._rng)
+        return rng
 
     def actor(self, fn: Callable[[], None]) -> None:
         """Run *fn* concurrently with the round's other actors."""
@@ -53,21 +64,23 @@ class Round:
         errors: list[BaseException] = []
         start = threading.Barrier(len(self._actors))
 
-        def go(fn: Callable[[], None]) -> None:
-            start.wait(DUE)
+        def go(i: int, fn: Callable[[], None]) -> None:
+            self._local.rng = random.Random(f"{self.seed}/{i}")
             try:
+                start.wait(DUE)  # a broken barrier is an error of the round
                 fn()
             except BaseException as e:  # noqa: BLE001 - raised by run()
                 errors.append(e)
 
         threads = [
-            threading.Thread(target=go, args=(fn,), name=f"actor-{i}", daemon=True)
+            threading.Thread(target=go, args=(i, fn), name=f"actor-{i}", daemon=True)
             for i, fn in enumerate(self._actors)
         ]
         for thread in threads:
             thread.start()
+        deadline = time.monotonic() + DUE  # one for all of them
         for thread in threads:
-            thread.join(DUE)
+            thread.join(max(0.0, deadline - time.monotonic()))
         stuck = [t.name for t in threads if t.is_alive()]
         assert not stuck, f"actors still running, a waiter never woke: {stuck}"
         if errors:
