@@ -320,6 +320,7 @@ def process_task() -> Any:
     return process_module._ProcessTask(
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
+        MagicMock(),  # its relay: no record comes
         ProcessConfig(),
         lambda _: None,
         1,
@@ -623,7 +624,7 @@ def run_child_here(monkeypatch: pytest.MonkeyPatch) -> None:
     no child's logger, and the child state it sets restored after."""
     monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
     monkeypatch.setattr(crossing_module, "child_lg", lambda *_: MagicMock())
-    for attr in ("lg", "io", "endpoint", "token"):
+    for attr in ("lg", "sink", "io", "endpoint", "token"):
         monkeypatch.setattr(crossing_module._Child, attr, None)
 
 
@@ -632,10 +633,21 @@ def thread_names() -> list[str]:
     return sorted(t.name for t in threading.enumerate())
 
 
+def logs_then_thread_names() -> list[str]:
+    """Logs a warning, then the names of the threads running here."""
+    this_task().lg.warning("from the child")
+    return thread_names()
+
+
 class TestThreads:
     def test_a_child_runs_main_and_rt_io_alone(self, rt: Runtime) -> None:
         """The stop signal and the outcome are frames on the child's link,
         served by rt-io: no thread waits for either. The task runs inline on
         main; it logs nothing, so the log queue starts no feeder."""
         names = rt.spawn(thread_names, process=True).wait(timeout=30.0)
+        assert names == ["MainThread", "appinfra-rt-io"]
+
+    def test_a_child_that_logs_runs_main_and_rt_io_alone(self, rt: Runtime) -> None:
+        """Its records are frames on the link too: no feeder thread."""
+        names = rt.spawn(logs_then_thread_names, process=True).wait(timeout=30.0)
         assert names == ["MainThread", "appinfra-rt-io"]

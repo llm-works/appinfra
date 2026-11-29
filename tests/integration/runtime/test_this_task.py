@@ -17,6 +17,8 @@ import pytest
 from appinfra.log import Logger, LoggerExistsError
 from appinfra.runtime import (
     Chan,
+    Config,
+    ProcessConfig,
     Runtime,
     Spawner,
     StopToken,
@@ -52,9 +54,12 @@ def lg() -> Iterator[Logger]:
     yield lg
 
 
-@pytest.fixture
-def rt(lg: Logger) -> Iterator[Runtime]:
-    runtime = Runtime(lg)
+@pytest.fixture(params=["thread", "rt-io"], ids=["logs on a thread", "logs on rt-io"])
+def rt(lg: Logger, request: pytest.FixtureRequest) -> Iterator[Runtime]:
+    """A runtime on *lg*, handling its children's records on a log thread
+    of its own, or on rt-io."""
+    config = Config(process=ProcessConfig(logs=request.param))
+    runtime = Runtime(lg, config)
     runtime.start()
     yield runtime
     runtime.stop()
@@ -95,6 +100,31 @@ def logs_and_sends(message: str, out: Chan[str]) -> None:
 
 def echoes(*args: Any) -> tuple[Any, ...]:
     return args
+
+
+def logs_many(count: int) -> None:
+    """Logs *count* numbered warnings through this task's logger."""
+    lg = this_task().lg
+    for i in range(count):
+        lg.warning(f"record {i}")
+
+
+def sends(message: str, out: Chan[str]) -> None:
+    """Sends *message* on *out*, logging nothing."""
+    out.send(message, timeout=DUE)
+
+
+class Held(logging.Handler):
+    """Holds the thread handling its first record until *release* is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.entered.set()
+        self.release.wait(DUE)
 
 
 def spawn_in_child() -> str:
@@ -339,6 +369,31 @@ class TestDeriveLg:
         assert captured(lg).arrived.wait(DUE)
         record = captured(lg).records[0]
         assert (record.name, record.getMessage()) == (name, "two hops")
+
+    def test_a_childs_records_are_all_handled_by_its_end(
+        self, rt: Runtime, lg: Logger
+    ) -> None:
+        """Every record the child logged is handled here, in order, by the
+        time its task ends: they come before its Report on the link."""
+        rt.spawn(logs_many, 50, process=True).wait(timeout=DUE)
+        messages = [r.getMessage() for r in captured(lg).records]
+        assert messages == [f"record {i}" for i in range(50)]
+
+    def test_a_slow_handler_holds_no_other_childs_link(self) -> None:
+        """With the log thread, a handler held on one child's record keeps
+        rt-io free: another child's Chan send arrives meanwhile."""
+        lg = quiet_lg()
+        held = Held()
+        lg.addHandler(held)
+        with Runtime(lg) as rt:
+            rt.spawn(logs, "held", process=True)
+            assert held.entered.wait(DUE)  # the log thread is in the handler
+            out: Chan[str] = Chan(1, process=True)
+            try:
+                rt.spawn(sends, "through", out, process=True)
+                assert out.recv(timeout=DUE) == "through"
+            finally:
+                held.release.set()
 
     def test_a_clashing_name_is_refused_and_leaves_no_token(
         self, rt: Runtime, lg: Logger

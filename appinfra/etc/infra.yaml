@@ -35,6 +35,7 @@ runtime:
     process:
       method: forkserver       # start method of a process task's child: forkserver or spawn
       grace: 2s                # a child that outlives its stop: SIGTERM, then SIGKILL, this far apart
+      logs: thread             # where the children's log records are handled: thread or rt-io
     stop_timeout: 5s           # how long Runtime.stop() waits for the tasks when given no timeout
 
 # Test Configuration

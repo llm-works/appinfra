@@ -6,11 +6,13 @@ link, the runtime's logger, and process Chans in its arguments. The function
 and its arguments go to the child as always, pickled by multiprocessing.
 
 Every run has a link, made as it starts: the task's control frames cross it
-(Stop to the child, the child's Report back, last), beside the frames of the
-process Chans in the arguments. Such a Chan pickles, during the start only,
-as a reference registered at the home of the run's link, and is rebuilt in
-the child as a proxy over it. The logger crosses to every child, as the
-config of one whose records the runtime's logger emits here.
+(Stop to the child; the child's records as Log frames, and its Report, last,
+back), beside the frames of the process Chans in the arguments. Such a Chan
+pickles, during the start only, as a reference registered at the home of the
+run's link, and is rebuilt in the child as a proxy over it. The logger
+crosses to every child, as the config of one whose records go back over the
+link, to the runtime's relay, which hands them to the runtime logger's
+handlers (relay.py).
 
 Multiprocessing rebuilds the arguments before the child's main runs: the
 first reference rebuilt there starts the child's rt-io and opens the child's
@@ -24,18 +26,19 @@ Internal: the process task uses it."""
 from __future__ import annotations
 
 import contextlib
+import logging
+import pickle
 import threading
 from collections.abc import Iterator
-from multiprocessing.context import BaseContext
 from typing import Any
 
 from ...log import Logger
-from ...log.mp import LogQueueListener
 from ..io import IO
+from ..relay import Relay
 from ..stop import StopToken
 from .chan import Chan, _starting
 from .endpoint import Controls, Endpoint
-from .link import Control, LinkEnd, Report, Stop, link
+from .link import Control, LinkEnd, Log, Report, Stop, link
 from .proxy import _ChanProxy
 
 _RELAYED = (
@@ -44,7 +47,7 @@ _RELAYED = (
 )
 
 # Seconds a run's end waits for the child's records to be handled; past it,
-# their handling goes on, and the queue is closed after, on a thread of its own
+# their handling goes on, on the relay's thread
 _DRAIN_WAIT = 5.0
 
 # The config of the logger carried over to a child, and that logger's name
@@ -56,25 +59,17 @@ Linked = tuple[LinkEnd, dict[str, Any], str]
 
 class Crossing:
     """The parent's side of one run: the run's link with its endpoint here,
-    and the listener of the child's log records, both made with the crossing.
-    Closed when the run ends."""
+    made with the crossing. Closed when the run ends."""
 
-    def __init__(
-        self, lg: Logger, io: IO, ctx: BaseContext, controls: Controls
-    ) -> None:
-        """A crossing for the runtime's *lg*, into a child of *ctx*: its link
-        served by the runtime's *io*, its control frames for *controls*.
-        What it opened is closed again if it cannot be made whole."""
-        self._lg = lg
-        self._ctx = ctx
-        self._queue: Any = None  # the child's log records, with their listener
-        self._listener: LogQueueListener | None = None
-        self._carried = self._carry()
-        try:
-            self.endpoint, far = _opened(lg, io, controls)
-        except BaseException:
-            self._close_records()
-            raise
+    def __init__(self, lg: Logger, io: IO, relay: Relay, controls: Controls) -> None:
+        """A crossing for the runtime's *lg*: its link served by the
+        runtime's *io*, its control frames for *controls*, the child's
+        records for the runtime's *relay*. Both ends are closed again if the
+        link cannot be opened here."""
+        self._relay = relay
+        # The logger as the child rebuilds it; its queue is the child's own
+        self._carried: Carried = (lg.queue_config(None), lg.name)
+        self.endpoint, far = _opened(lg, io, controls)
         self._far: LinkEnd | None = far  # the child's end, until it has it
         # What the child gets: its end of the link, and the logger
         self.linked: Linked = (far, *self._carried)
@@ -91,7 +86,8 @@ class Crossing:
 
     def carried(self) -> Carried:
         """The runtime's logger, as the child rebuilds it: the config of a
-        logger whose records the runtime's logger emits here, and its name."""
+        logger whose records the runtime's logger's handlers get here, and
+        its name."""
         return self._carried
 
     def handed(self) -> None:
@@ -113,43 +109,14 @@ class Crossing:
         self.endpoint.finish()
 
     def close(self) -> None:
-        """End the run's link and the forwarding of the child's records,
-        once the child has ended. The queue is let go here, and closed
-        explicitly, once every record the child sent is handled: none is
-        dropped however long their handling takes, and the run's end waits
-        on it for _DRAIN_WAIT at most. The crossing can outlive the run (a
-        task's error keeps the frame that holds it), and a queue left to the
-        cyclic collector frees its semaphores wherever that runs, inside the
-        resource tracker too, which refuses the reentrant call."""
+        """End the run's link once the child has ended, every frame it sent
+        handled; then wait for the records it logged to be handled, for
+        _DRAIN_WAIT at most. None is dropped however long their handling
+        takes: past the wait, the relay goes on with them."""
         try:
             self.finish()
         finally:
-            self._close_records()
-            self._listener = self._queue = None
-
-    def _carry(self) -> Carried:
-        """Open the queue of the child's records and its listener, before the
-        child starts, as the queue reaches it only then; the logger's config
-        as the child rebuilds it."""
-        self._queue = self._ctx.Queue()
-        self._listener = LogQueueListener(self._queue, self._lg)
-        self._listener.start()
-        return (self._lg.queue_config(self._queue), self._lg.name)
-
-    def _close_records(self) -> None:
-        """Stop forwarding the child's records and close their queue, on a
-        thread of its own once their handling outlasts _DRAIN_WAIT."""
-        if self._listener is not None:
-            closer = threading.Thread(
-                target=_drain_and_close,
-                args=(self._listener, self._queue),
-                name="crossing-close",
-                daemon=True,
-            )
-            closer.start()
-            closer.join(_DRAIN_WAIT)
-        elif self._queue is not None:  # its listener never made: nothing fed it
-            self._queue.close()
+            self._relay.drained(_DRAIN_WAIT)
 
     def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
         """The reduction of *chan*: its id at the run's home, with the
@@ -177,15 +144,49 @@ def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
 
 
 class _Child:
-    """The child's side: the logger carried to it, once made; its end of the
-    run's link, the rt-io serving it, and its task's token, once its first
-    Chan arrives or its main opens them. One of each per child, as a child
-    runs one call."""
+    """The child's side: the logger carried to it and the sink of its
+    records, once made; its end of the run's link, the rt-io serving it, and
+    its task's token, once its first Chan arrives or its main opens them.
+    One of each per child, as a child runs one call."""
 
     lg: Logger | None = None
+    sink: _Sink | None = None
     io: IO | None = None
     endpoint: Endpoint | None = None
     token: StopToken | None = None
+
+
+class _Sink:
+    """The queue of the child's logger (MPQueueHandler's): each record,
+    prepared by the handler, pickled in the thread that logs and sent as a
+    Log frame on the run's link; held until the link opens (rt-io's own
+    records can come first). A record that cannot be pickled raises here,
+    reported by the handler as any record it fails to emit."""
+
+    def __init__(self) -> None:
+        # Guards _held and the order of the sends: held records go first
+        self._lock = threading.Lock()
+        self._held: list[bytes] | None = []  # None once the link opened
+        self._endpoint: Endpoint | None = None
+
+    def put_nowait(self, record: logging.LogRecord) -> None:
+        """Send *record*, or hold it until the link opens."""
+        payload = pickle.dumps(record, pickle.HIGHEST_PROTOCOL)
+        with self._lock:
+            if self._endpoint is None:
+                assert self._held is not None  # None only with an endpoint
+                self._held.append(payload)
+            else:
+                self._endpoint.send_control(Log(payload))
+
+    def opened(self, endpoint: Endpoint) -> None:
+        """The link opened: send what was held, then each record as it
+        comes."""
+        with self._lock:
+            held, self._held = self._held or [], None
+            for payload in held:
+                endpoint.send_control(Log(payload))
+            self._endpoint = endpoint
 
 
 class _ChildControls:
@@ -205,20 +206,14 @@ class _ChildControls:
         self._token.stop()
 
 
-def _drain_and_close(listener: LogQueueListener, records: Any) -> None:
-    """Stop *listener* once it has handled every record queued before its
-    sentinel, however long that takes; then close *records* and join its
-    feeder. Nothing closes the queue under the listener."""
-    listener.stop(timeout=None)
-    records.close()
-    records.join_thread()
-
-
 def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
     """In the child: the runtime's logger as carried over, made from
-    *log_config* on the first call, and named *lg_name*."""
+    *log_config* on the first call, and named *lg_name*; its records go to
+    the child's sink, sent on the run's link once it opens."""
     if _Child.lg is None:
-        _Child.lg = Logger.from_queue_config(log_config, name=lg_name)
+        _Child.sink = _Sink()
+        config = {**log_config, "queue": _Child.sink}
+        _Child.lg = Logger.from_queue_config(config, name=lg_name)
     return _Child.lg
 
 
@@ -247,6 +242,8 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopToken]:
             io.stop()
             raise
         _Child.io, _Child.token, _Child.endpoint = io, token, endpoint
+        if _Child.sink is not None:  # the logger carried over: its records
+            _Child.sink.opened(endpoint)
     assert _Child.token is not None  # set with the endpoint
     return _Child.endpoint, _Child.token
 

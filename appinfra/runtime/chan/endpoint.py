@@ -53,6 +53,7 @@ from .link import (
     Control,
     Frame,
     LinkEnd,
+    Log,
     Push,
     Release,
     Report,
@@ -432,7 +433,7 @@ class Endpoint:
         frame = pickle.loads(payload)
         if isinstance(frame, Result):
             self._settle(frame)
-        elif isinstance(frame, Stop | Report):
+        elif isinstance(frame, Stop | Report | Log):
             self._controls.control(frame)
         elif not isinstance(frame, Push):
             self.home.handle(frame)

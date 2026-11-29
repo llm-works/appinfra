@@ -20,6 +20,7 @@ Frames:
                              over is released
     Stop     parent -> child the process task's token stopped
     Report   child -> parent how the task ended, the child's last frame
+    Log      child -> parent a record the child logged
 
 A frame's payload (Call.args, Result.value and Result.error, Return.value,
 Push.value) crosses as bytes, encoded by the Codec of the side that sends
@@ -124,10 +125,18 @@ class Report:
     payload: bytes
 
 
-# The frames of a process task's run, beside the objects' frames
-Control = Stop | Report
+@dataclass(frozen=True, slots=True)
+class Log:
+    """Child -> parent: a record the child logged, pickled (*payload*), as
+    MPQueueHandler prepared it."""
 
-Frame = Call | Result | Cancel | Return | Push | Release | Stop | Report
+    payload: bytes
+
+
+# The frames of a process task's run, beside the objects' frames
+Control = Stop | Report | Log
+
+Frame = Call | Result | Cancel | Return | Push | Release | Stop | Report | Log
 
 
 class Codec:

@@ -28,10 +28,11 @@ from .chan.crossing import (
     read_sent,
     report_child,
 )
-from .chan.link import Control, Report
+from .chan.link import Control, Log, Report
 from .config import ProcessConfig
 from .errors import ProcessExitError, StoppedError
 from .io import IO
+from .relay import Relay
 from .stop import StopToken
 from .task import ProcessDetail, TaskKind, _label, _Task
 from .thread import _ThreadTask
@@ -71,6 +72,7 @@ class _ProcessTask(_ThreadTask):
     __slots__ = (
         "_lg",
         "_io",
+        "_relay",
         "_config",
         "_derive_lg",
         "_process",
@@ -88,6 +90,7 @@ class _ProcessTask(_ThreadTask):
         self,
         lg: Logger,
         io: IO,
+        relay: Relay,
         config: ProcessConfig,
         on_end: Callable[[_Task], None],
         task_id: int,
@@ -98,13 +101,15 @@ class _ProcessTask(_ThreadTask):
         derive_lg: str | None,
     ) -> None:
         """Initialize task, logging to the runtime's *lg*, the link to its
-        child served by the runtime's *io*, its child started and forced to
-        end as *config* says, its call logging through a logger derived from
-        *lg* with the suffix *derive_lg*, or through *lg*'s name without one;
-        see _Task."""
+        child served by the runtime's *io*, the child's records handled by
+        the runtime's *relay*, its child started and forced to end as
+        *config* says, its call logging through a logger derived from *lg*
+        with the suffix *derive_lg*, or through *lg*'s name without one; see
+        _Task."""
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._lg = lg
         self._io = io
+        self._relay = relay
         self._config = config
         self._derive_lg = derive_lg
         # The child, once started. Under _lock: terminate() and kill() record
@@ -121,8 +126,11 @@ class _ProcessTask(_ThreadTask):
         self._reported: bytes | None = None
 
     def control(self, frame: Control) -> None:
-        """rt-io: a control frame from the child; its Report is kept."""
-        if isinstance(frame, Report):
+        """rt-io: a control frame from the child: a record it logged goes
+        to the runtime's relay; its Report is kept."""
+        if isinstance(frame, Log):
+            self._relay.deliver(frame.payload)
+        elif isinstance(frame, Report):
             self._reported = frame.payload
 
     def link_ended(self) -> None:
@@ -140,7 +148,7 @@ class _ProcessTask(_ThreadTask):
         with contextlib.ExitStack() as ends:
             # Closed last: it waits for the child's end of the link, which the
             # child closes as it ends, told to stop by then on an early exit
-            crossing = Crossing(self._lg, self._io, ctx, self)
+            crossing = Crossing(self._lg, self._io, self._relay, self)
             ends.callback(crossing.close)
             ends.callback(self.token._on_stop(crossing.stop_child))
             process = ctx.Process(

@@ -112,6 +112,7 @@ def process_task() -> Any:
     return _ProcessTask(
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
+        MagicMock(),  # its relay: no record comes
         ProcessConfig(),
         lambda _: None,
         1,
