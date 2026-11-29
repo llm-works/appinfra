@@ -13,13 +13,22 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable
-from multiprocessing.connection import Connection, wait
 from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
 from typing import Any, Final, cast
 
 from ..log import Logger, LoggerFactory
-from .chan.crossing import Carried, Crossing, child_lg, close_child
+from .chan.codec import MAX_PAYLOAD
+from .chan.crossing import (
+    Carried,
+    Crossing,
+    Linked,
+    child_lg,
+    open_child,
+    read_sent,
+    report_child,
+)
+from .chan.link import Control, Report
 from .config import ProcessConfig
 from .errors import ProcessExitError, StoppedError
 from .io import IO
@@ -43,20 +52,20 @@ class _ProcessTask(_ThreadTask):
     then SIGKILL, the config's grace apart.
 
     The child runs the call as a thread task of its own, inline: this_task()
-    works there, with this task's id and name. Its token stops when this
-    task's does, or when the parent's end of the stop connection closes, so a
-    child outliving its parent stops. The outcome comes back over a second
-    connection: the result, the exception with the child's traceback as a
-    note (PEP 678), which, unlike a cause, survives any later pickling, as a
-    done process channel's, or the stop. A child that exits without one
+    works there, with this task's id and name. Every run has a link to the
+    child, served by rt-io on both sides (chan/crossing.py): its token stops
+    when this task's does, on a Stop frame, or when the link ends, so a child
+    outliving its parent stops. The outcome comes back as the child's last
+    frame, a Report: the result, the exception with the child's traceback as
+    a note (PEP 678), which, unlike a cause, survives any later pickling, as
+    a done process channel's, or the stop. A child that exits without one
     fails the task with ProcessExitError, unless the task was stopped.
 
     The runtime's logger, *lg*, is carried to every child: the child's task
     logs through a logger of the same name, or one derived from it with
     *derive_lg*, whose records *lg* emits here. A process Chan in the
-    arguments pickles, as the child starts, as a reference over a link made
-    for the run, and arrives in the child as a proxy (chan/crossing.py). A
-    start that meets none makes no link.
+    arguments pickles, as the child starts, as a reference over the run's
+    link, and arrives in the child as a proxy.
     """
 
     __slots__ = (
@@ -68,6 +77,7 @@ class _ProcessTask(_ThreadTask):
         "_lock",
         "_forced",
         "_ended",
+        "_reported",
     )
 
     killable = True
@@ -106,6 +116,18 @@ class _ProcessTask(_ThreadTask):
         self._forced = 0  # _TERMINATE or _KILL once forced
         # The reaped child, as it ended: a closed Process answers nothing
         self._ended: ProcessDetail | None = None
+        # The child's Report, pickled, once its frame arrived; set on rt-io,
+        # read once the link has ended
+        self._reported: bytes | None = None
+
+    def control(self, frame: Control) -> None:
+        """rt-io: a control frame from the child; its Report is kept."""
+        if isinstance(frame, Report):
+            self._reported = frame.payload
+
+    def link_ended(self) -> None:
+        """rt-io: the link to the child ended; the run's thread waits for it
+        (Crossing.finish())."""
 
     def _call(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> Any:
         """Run *fn*(*args*) in a child and return or raise its outcome."""
@@ -118,41 +140,38 @@ class _ProcessTask(_ThreadTask):
         with contextlib.ExitStack() as ends:
             # Closed last: it waits for the child's end of the link, which the
             # child closes as it ends, told to stop by then on an early exit
-            crossing = Crossing(self._lg, self._io, ctx)
+            crossing = Crossing(self._lg, self._io, ctx, self)
             ends.callback(crossing.close)
-            # Each end is closed on any exit from the moment it is opened
-            outcome_recv, outcome_send = _opened(ends, ctx.Pipe(duplex=False))
-            stop_recv, stop_send = _opened(ends, ctx.Pipe(duplex=False))
-            ends.callback(self.token._on_stop(functools.partial(_signal, stop_send)))
-            lg_carry = (crossing.carry(), self._derive_lg)
+            ends.callback(self.token._on_stop(crossing.stop_child))
             process = ctx.Process(
                 target=_child,
-                args=(self.id, self.name, fn, args, lg_carry, stop_recv, outcome_send),
+                args=(
+                    self.id,
+                    self.name,
+                    fn,
+                    args,
+                    (crossing.carried(), self._derive_lg),
+                    crossing.linked,
+                ),
                 name=_label(self.id, self.name),
             )
             with crossing.starting():  # the arguments are pickled here
                 process.start()
             crossing.handed()
             self._publish(process)
-            # The child has its copies: EOF on either side means the other end
-            # is gone
-            stop_recv.close()
-            outcome_send.close()
-            return self._outcome(process, outcome_recv)
+            return self._outcome(process, crossing)
 
-    def _outcome(self, process: BaseProcess, outcome: Connection) -> Any:
-        """Wait for the child to report its outcome or exit. A report is
-        recorded on this task as the child made it, and its result returned.
-        Without one: StoppedError if this task's token is stopped, else
-        ProcessExitError, read as any call's error is (_raised())."""
-        wait([outcome, process.sentinel])
-        payload: bytes | None = None
-        if outcome.poll():
-            with contextlib.suppress(EOFError, OSError):
-                payload = outcome.recv_bytes()
+    def _outcome(self, process: BaseProcess, crossing: Crossing) -> Any:
+        """Wait for the child's end of the link, every frame it sent handled,
+        and for it to exit. Its Report is recorded on this task as the child
+        made it, and its result returned. Without one: StoppedError if this
+        task's token is stopped, else ProcessExitError, read as any call's
+        error is (_raised())."""
+        crossing.finish()
         process.join()
         exitcode = process.exitcode
         self._release(process)
+        payload = self._reported
         if payload is None:
             if self.token.is_set():
                 raise StoppedError()
@@ -268,49 +287,25 @@ def _preload(ctx: Any) -> None:
     ctx.set_forkserver_preload(["__main__", *imported])
 
 
-def _opened(
-    ends: contextlib.ExitStack, pair: tuple[Connection, Connection]
-) -> tuple[Connection, Connection]:
-    """*pair*, each end closed when *ends* exits."""
-    for end in pair:
-        ends.callback(end.close)
-    return pair
-
-
-def _signal(stop: Connection) -> None:
-    """Stop callback: tell the child to stop. A write that never waits for the
-    reader; a child already gone, or a connection closed meanwhile, needs no
-    signal."""
-    with contextlib.suppress(OSError, ValueError):
-        stop.send_bytes(b"")
-
-
 def _child(
     task_id: int,
     name: str | None,
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     lg_carry: tuple[Carried, str | None],
-    stop: Connection,
-    outcome: Connection,
+    linked: Linked,
 ) -> None:
-    """The child's main: run the call as a thread task, inline, and send its
-    outcome; its token stops on a signal or EOF on *stop*. The task logs
-    through the logger *lg_carry* carries, derived with its suffix if it has
-    one. A signal sent before the child started is read here, before the
-    call, not left to the listener thread to win the race against it: the
-    runtime's stop signals a child before it forces it, so a child its stop
-    forced before it was started skips the call. The run's link, if a Chan
-    in the arguments opened one, closes before the outcome is sent: what its
-    proxies posted reaches the parent first."""
-    token = StopToken()
-    if stop.poll(0):  # a signal, or EOF: the parent is gone
-        token.stop()
-    threading.Thread(
-        target=_stop_on_signal, args=(stop, token), name="stop", daemon=True
-    ).start()
-    report = functools.partial(_report, outcome=outcome)
-    task = _ThreadTask(_task_lg(*lg_carry), report, task_id, name, fn, args, token)
+    """The child's main: run the call as a thread task, inline, and report
+    its outcome, last, on the run's link (*linked*), opened here unless a
+    Chan in the arguments opened it; its token stops on a Stop frame or the
+    link's end. The task logs through the logger *lg_carry* carries, derived
+    with its suffix if it has one. What the parent sent before the child
+    started is read before the call: the runtime's stop signals a child
+    before it forces it, so a child its stop forced before it was started
+    skips the call, as one whose parent is gone does."""
+    _, token = open_child(linked)
+    read_sent()
+    task = _ThreadTask(_task_lg(*lg_carry), _report, task_id, name, fn, args, token)
     task._context.run(task._run)
 
 
@@ -321,19 +316,16 @@ def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:
     return lg if derive_lg is None else LoggerFactory.derive(lg, derive_lg)
 
 
-def _stop_on_signal(stop: Connection, token: StopToken) -> None:
-    """Stop *token* once the parent signals or its end of *stop* closes."""
-    with contextlib.suppress(EOFError, OSError):
-        stop.recv_bytes()
-    token.stop()
+def _report(task: _Task) -> None:
+    """Send *task*'s outcome to the parent, the link's last frame, then close
+    the link and stop rt-io (report_child())."""
+    report_child(_payload(task))
 
 
-def _report(task: _Task, outcome: Connection) -> None:
-    """Close the run's link, if one was opened, then send *task*'s outcome
-    to the parent: pickled, once the bytes unpickle here; else a
-    RuntimeError naming why, in place of its result and error. An error
-    carries its traceback in the child as a note."""
-    close_child()
+def _payload(task: _Task) -> bytes:
+    """*task*'s outcome, pickled, once the bytes unpickle here and fit a
+    frame; else a RuntimeError naming why, in place of its result and error.
+    An error carries its traceback in the child as a note."""
     error = task.exception
     note = None
     if error is not None:
@@ -345,7 +337,12 @@ def _report(task: _Task, outcome: Connection) -> None:
         pickle.loads(payload)
     except Exception as e:
         failure = RuntimeError(f"task {task.id} ended unpicklable: {e!r}")
-        if note is not None:
-            failure.add_note(note)
-        payload = pickle.dumps((None, failure, False))
-    outcome.send_bytes(payload)
+    else:
+        if len(payload) <= MAX_PAYLOAD:
+            return payload
+        failure = RuntimeError(
+            f"task {task.id}'s outcome of {len(payload)} bytes exceeds {MAX_PAYLOAD}"
+        )
+    if note is not None:
+        failure.add_note(note)
+    return pickle.dumps((None, failure, False))

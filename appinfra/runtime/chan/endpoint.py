@@ -38,7 +38,7 @@ import pickle
 import queue
 import threading
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from ...log import Logger
 from ..errors import StoppedError
@@ -50,18 +50,34 @@ from .home import Home
 from .link import (
     Call,
     Cancel,
+    Control,
     Frame,
     LinkEnd,
     Push,
     Release,
+    Report,
     Result,
     Return,
+    Stop,
     describe,
 )
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
 # Queued behind the last frame by close(): the link closes once it is sent
 _END = object()
+
+
+class Controls(Protocol):
+    """The side of a process task's run that the link's control frames (Stop,
+    Report) are for: the task in the parent, or in the child. Both calls run
+    on rt-io and must not wait."""
+
+    def control(self, frame: Control) -> None:
+        """A control frame from the other side."""
+
+    def link_ended(self) -> None:
+        """The link ended: the other side's frames are all handled, or this
+        side closed it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +117,9 @@ class Endpoint:
     across, and the calls on objects homed on the other side. Made per link
     and process, from the end of the link this process uses."""
 
-    def __init__(self, lg: Logger, io: IO, end: LinkEnd) -> None:
-        """Open *end* on *io*, which then serves this side of the link.
+    def __init__(self, lg: Logger, io: IO, end: LinkEnd, controls: Controls) -> None:
+        """Open *end* on *io*, which then serves this side of the link; its
+        control frames, and its end, go to *controls*.
 
         Raises:
             ClosedError: If *io* is stopped; *end* is closed then.
@@ -110,6 +127,7 @@ class Endpoint:
         """
         self._lg = lg
         self._io = io
+        self._controls = controls
         # Every frame this side sends, the home's Results too, in the order
         # posted, then _END. Never blocks, and put() is safe from a finalizer
         # at any point (a proxy's Release)
@@ -204,6 +222,13 @@ class Endpoint:
                 return
             call_id = next(self._ids)  # no pending call: _settle() drops it
         self._post(Call(call_id, object_id, op, data, None))
+
+    def send_control(self, frame: Control) -> None:
+        """Post *frame* to the other side, behind every frame posted before
+        it: a Report the child posts last comes after all its proxies posted.
+        Never waits, takes no lock; nothing once the link is closed. A stop
+        callback calls this from the stopping thread."""
+        self._post(frame)
 
     def release(self, object_id: int, count: int) -> None:
         """Post a Release of *count* handings over of *object_id*, homed on
@@ -407,18 +432,21 @@ class Endpoint:
         frame = pickle.loads(payload)
         if isinstance(frame, Result):
             self._settle(frame)
+        elif isinstance(frame, Stop | Report):
+            self._controls.control(frame)
         elif not isinstance(frame, Push):
             self.home.handle(frame)
 
     def _on_close(self, conn: Conn) -> None:
         """rt-io: the link ended, the other side's frames all handled, or
         this side's close is done: this side closes, if it has not, without
-        waiting for rt-io, which runs it. It can come before the endpoint is
-        made (an end the other side closed at once): the connection is kept
-        from it, as in _on_frame()."""
+        waiting for rt-io, which runs it, and its controls are told. It can
+        come before the endpoint is made (an end the other side closed at
+        once): the connection is kept from it, as in _on_frame()."""
         self._conn = conn
-        self._link_ended.set()
         self._end()
+        self._link_ended.set()
+        self._controls.link_ended()
 
 
 def _outcome(answer: _Answer) -> Any:

@@ -18,6 +18,8 @@ Frames:
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it: dropped there once every handing
                              over is released
+    Stop     parent -> child the process task's token stopped
+    Report   child -> parent how the task ended, the child's last frame
 
 A frame's payload (Call.args, Result.value and Result.error, Return.value,
 Push.value) crosses as bytes, encoded by the Codec of the side that sends
@@ -109,7 +111,23 @@ class Release:
     count: int
 
 
-Frame = Call | Result | Cancel | Return | Push | Release
+@dataclass(frozen=True, slots=True)
+class Stop:
+    """Parent -> child: the task's token stopped; the child stops its own."""
+
+
+@dataclass(frozen=True, slots=True)
+class Report:
+    """Child -> parent: how the task ended, pickled (*payload*). The child's
+    last frame: everything its proxies posted comes before it."""
+
+    payload: bytes
+
+
+# The frames of a process task's run, beside the objects' frames
+Control = Stop | Report
+
+Frame = Call | Result | Cancel | Return | Push | Release | Stop | Report
 
 
 class Codec:

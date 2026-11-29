@@ -9,13 +9,13 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import threading
-from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.runtime.chan import crossing as crossing_module
 from appinfra.runtime.chan.crossing import Crossing
 from tests.helpers.lg import quiet_lg
+from tests.helpers.rt_io import NO_CONTROLS, running_io
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -28,8 +28,15 @@ def test_records_handled_after_the_wait_are_not_dropped(
     run's end does not wait at all: close() returns, the rest are handled
     after it, and only then is the queue closed."""
     monkeypatch.setattr(crossing_module, "_DRAIN_WAIT", 0)
-    crossing = Crossing(quiet_lg(), MagicMock(), mp.get_context("spawn"))
-    crossing.carry()
+    with running_io() as io:
+        crossing = Crossing(quiet_lg(), io, mp.get_context("spawn"), NO_CONTROLS)
+        _drain_after_close(crossing)
+
+
+def _drain_after_close(crossing: Crossing) -> None:
+    """The steps of the test above, the crossing's link served by rt-io: its
+    close() waits for the link's end, which releasing the child's unused end
+    gives at once."""
     records, listener = crossing._queue, crossing._listener
     assert listener is not None
     handled: list[str] = []
