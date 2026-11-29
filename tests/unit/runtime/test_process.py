@@ -7,13 +7,15 @@ the errors a process task ends with."""
 import pickle
 import time
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.runtime import ProcessConfig, ProcessExitError, Runtime, StopToken
-from appinfra.runtime.process import _preload, _ProcessTask
+from appinfra.runtime import process as process_module
+from appinfra.runtime.process import _payload, _preload, _ProcessTask
 
 
 async def parked() -> None:
@@ -167,3 +169,36 @@ def test_a_process_exit_error_survives_a_pickle_round_trip() -> None:
     error = pickle.loads(pickle.dumps(ProcessExitError(7, -9)))
     assert (error.task_id, error.exitcode) == (7, -9)
     assert str(error) == "task 7's process exited with code -9"
+
+
+class TestPayload:
+    """_payload(): a child's outcome, pickled to fit a frame; a RuntimeError in
+    its place when it does not. Payloads made small here (4 KiB)."""
+
+    @pytest.fixture(autouse=True)
+    def small_payloads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(process_module, "MAX_PAYLOAD", 4096)
+
+    @staticmethod
+    def ended(result: Any, error: BaseException | None) -> Any:
+        """A task that ended with *result* or *error*, as _payload() reads it."""
+        return SimpleNamespace(id=7, result=result, exception=error, stopped=False)
+
+    def test_an_error_too_long_is_replaced_and_its_note_cut(self) -> None:
+        """The error's own text is past the limit, so is its traceback note:
+        the RuntimeError in its place carries the note cut short."""
+        payload = _payload(self.ended(None, ValueError("x" * 10_000)))
+        assert len(payload) <= 4096
+        _, failure, _ = pickle.loads(payload)
+        assert isinstance(failure, RuntimeError)
+        assert "exceeds" in str(failure)
+        assert failure.__notes__[-1].endswith("more characters]")
+
+    def test_a_note_within_bounds_is_kept_whole(self) -> None:
+        """A result past the limit, a small error: its note goes over as it
+        is."""
+        error = ValueError("small")
+        payload = _payload(self.ended(bytes(10_000), error))
+        _, failure, _ = pickle.loads(payload)
+        assert "exceeds" in str(failure)
+        assert failure.__notes__ == error.__notes__

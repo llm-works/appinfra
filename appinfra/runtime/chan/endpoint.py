@@ -406,15 +406,23 @@ class Endpoint:
         """rt-io: the frames in the outbox as it starts onto the link, or up
         to _END, which closes the link. A frame posted meanwhile goes in a
         later drain, which its posting queued (_post()): a stream of posts
-        never holds rt-io from its other links and timers."""
+        never holds rt-io from its other links and timers. A frame that fails
+        to go is lost, its error raised to rt-io, which logs it; the frames
+        behind it get a drain of their own."""
         self._draining = False
-        for _ in range(self._outbox.qsize()):
-            frame = self._outbox.get_nowait()
-            if frame is _END:
-                self._conn.close()  # once the frames before it are written
-                return
-            self._send(cast(Frame, frame))
-            del frame  # not kept, with its payload, until the next one
+        try:
+            for _ in range(self._outbox.qsize()):
+                frame = self._outbox.get_nowait()
+                if frame is _END:
+                    self._conn.close()  # once the frames before it are written
+                    return
+                self._send(cast(Frame, frame))
+                del frame  # not kept, with its payload, until the next one
+        except Exception:
+            if not self._outbox.empty() and not self._draining:
+                self._draining = True
+                self._io.call_soon(self._drain)
+            raise
 
     def _send(self, frame: Frame) -> None:
         """rt-io: put *frame* on the link, a Result made ready by the home;

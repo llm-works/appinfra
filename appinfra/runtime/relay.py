@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import pickle
 import queue
+import sys
 import threading
+import traceback
 from typing import Protocol
 
 from ..log import Logger
@@ -104,13 +106,15 @@ class ThreadRelay:
 
     def close(self, timeout: float) -> None:
         """End the thread once it has handled what was queued; drop what
-        comes after."""
+        comes after. From a handler, on the relay's own thread, it does not
+        wait: the thread ends once the handler returns."""
         with self._lock:
             self._closed = True
             thread = self._thread
         if thread is not None:
             self._records.put(None)
-            thread.join(timeout)
+            if thread is not threading.current_thread():
+                thread.join(timeout)
 
     def _run(self) -> None:
         """Thread: handle each record, and set each marker, in order."""
@@ -130,12 +134,27 @@ def relay(lg: Logger, logs: str) -> Relay:
 
 def _handle(lg: Logger, payload: bytes) -> None:
     """Hand the record *payload* pickles to *lg*'s handlers. One that cannot
-    be unpickled here (a class only the child imports) is dropped, logged."""
+    be unpickled here (a class only the child imports) is dropped, logged.
+    A failure escaping the handlers is written to stderr, not to *lg*, whose
+    handlers just failed: the relay goes on to the next record."""
     try:
-        record = pickle.loads(payload)
-    except Exception as e:
-        lg.warning(
-            "child log record dropped: cannot be decoded", extra={"exception": e}
-        )
-        return
-    handle_record(lg, record)
+        try:
+            record = pickle.loads(payload)
+        except Exception as e:
+            lg.warning(
+                "child log record dropped: cannot be decoded", extra={"exception": e}
+            )
+            return
+        handle_record(lg, record)
+    except Exception:
+        _report_failure()
+
+
+def _report_failure() -> None:
+    """Write the exception being handled to stderr; a failure doing so is
+    dropped, as nothing is left to report it to."""
+    try:
+        sys.stderr.write("runtime log relay: error handling a child's record:\n")
+        traceback.print_exc(file=sys.stderr)
+    except Exception:
+        pass

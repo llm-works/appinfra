@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""ThreadRelay: the records the children send, handled on a thread of the
-runtime's own."""
+"""The relays: the records the children send, handled on a thread of the
+runtime's own (ThreadRelay) or on rt-io (InlineRelay)."""
 
 from __future__ import annotations
 
@@ -13,11 +13,84 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime.relay import ThreadRelay
+from appinfra.runtime.relay import InlineRelay, Relay, ThreadRelay
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
+
+
+def payload(message: str) -> bytes:
+    """A record of *message*, pickled as a child sends it."""
+    record = logging.LogRecord("t", logging.WARNING, "t.py", 1, message, (), None)
+    return pickle.dumps(record)
+
+
+class FailsFirst(logging.Handler):
+    """Keeps the messages it handles; on the first, emit() raises and so does
+    handleError(), so the failure escapes the handler."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.handled: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage() == "r0":
+            raise RuntimeError("emit failed")
+        self.handled.append(record.getMessage())
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("handleError failed")
+
+
+class ClosesTheRelay(logging.Handler):
+    """Closes the relay it handles records for, from its own thread, as a
+    handler stopping the runtime does; keeps what the close raised."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.relay: ThreadRelay | None = None
+        self.raised: list[BaseException] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        assert self.relay is not None
+        try:
+            self.relay.close(DUE)
+        except BaseException as e:
+            self.raised.append(e)
+
+
+def test_a_close_from_a_handler_does_not_wait_for_its_own_thread() -> None:
+    """On the relay's thread, close() queues the end and returns: the thread
+    ends once the handler has."""
+    lg = quiet_lg()
+    handler = ClosesTheRelay()
+    lg.addHandler(handler)
+    relay = handler.relay = ThreadRelay(lg)
+    relay.deliver(payload("r0"))
+    thread = relay._thread  # Private: the relay's thread
+    assert thread is not None
+    thread.join(DUE)
+    assert not thread.is_alive()
+    assert handler.raised == []
+
+
+@pytest.mark.parametrize("kind", [ThreadRelay, InlineRelay], ids=["thread", "rt-io"])
+def test_a_record_whose_handler_fails_does_not_stop_the_next(
+    kind: type[ThreadRelay] | type[InlineRelay], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failure escaping a handler is written to stderr, and the relay goes
+    on to the next record."""
+    lg = quiet_lg()
+    handler = FailsFirst()
+    lg.addHandler(handler)
+    relay: Relay = kind(lg)
+    relay.deliver(payload("r0"))
+    relay.deliver(payload("r1"))
+    assert relay.drained(DUE)
+    relay.close(DUE)
+    assert handler.handled == ["r1"]
+    assert "handleError failed" in capsys.readouterr().err
 
 
 class CloseOnRelease:

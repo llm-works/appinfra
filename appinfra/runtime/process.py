@@ -352,5 +352,14 @@ def _payload(task: _Task) -> bytes:
             f"task {task.id}'s outcome of {len(payload)} bytes exceeds {MAX_PAYLOAD}"
         )
     if note is not None:
-        failure.add_note(note)
+        failure.add_note(_bounded(note))
     return pickle.dumps((None, failure, False))
+
+
+def _bounded(note: str) -> str:
+    """*note*, cut to MAX_PAYLOAD // 8 characters if longer: at most 4 bytes
+    a character pickled, half a payload, the rest left to the error."""
+    limit = MAX_PAYLOAD // 8
+    if len(note) <= limit:
+        return note
+    return f"{note[:limit]}\n[... {len(note) - limit} more characters]"

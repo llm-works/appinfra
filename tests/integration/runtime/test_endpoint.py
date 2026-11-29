@@ -21,7 +21,7 @@ from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import codec as codec_module
 from appinfra.runtime.chan.endpoint import Endpoint
-from appinfra.runtime.chan.link import link
+from appinfra.runtime.chan.link import Log, link
 from appinfra.runtime.io import IO
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
@@ -335,6 +335,18 @@ class TestTooLong:
             pair.caller.call(pair.object_id, "recv", (), DUE)
         assert id(homed) not in pair.home.home._by_object  # Private
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
+
+    def test_a_frame_too_long_holds_none_behind_it(self, pair: Pair) -> None:
+        """A Log too long for the link, then a send, posted while rt-io is
+        held, so one drain takes both: the Log is lost, the send still goes."""
+        io = pair.caller._io  # Private: the rt-io both endpoints run on
+        held, go = threading.Event(), threading.Event()
+        io.call_soon(lambda: (held.set(), go.wait(DUE)))
+        assert held.wait(DUE)
+        pair.caller.send_control(Log(bytes(4096)))
+        pair.caller.post(pair.object_id, "send", ("behind",))
+        go.set()
+        assert pair.chan.recv(timeout=DUE) == "behind"
 
 
 class TestOpen:
