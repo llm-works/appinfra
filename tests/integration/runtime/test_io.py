@@ -63,10 +63,10 @@ class Inbox:
         self.frames: queue.SimpleQueue[bytes] = queue.SimpleQueue()
         self.ended = threading.Event()
 
-    def frame(self, payload: bytes) -> None:
+    def frame(self, conn: Conn, payload: bytes) -> None:
         self.frames.put(payload)
 
-    def end(self) -> None:
+    def end(self, conn: Conn) -> None:
         self.ended.set()
 
     def take(self, count: int) -> list[bytes]:
@@ -122,6 +122,25 @@ class TestFrames:
         conn, _ = opened(io, pair[0])
         for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
             assert conn._sock.getsockopt(socket.SOL_SOCKET, option) >= 64 << 10
+
+    def test_a_callback_answers_on_the_conn_it_is_given(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """A frame already waiting when open() is called can be delivered
+        before open() returns: the callback gets its Conn, the one open()
+        returns, and answers on it."""
+        pair[1].sendall(framed(b"ping"))
+        given: list[Conn] = []
+
+        def on_frame(conn: Conn, payload: bytes) -> None:
+            given.append(conn)
+            conn.send(b"echo:" + payload)
+
+        conn = io.open(pair[0], on_frame, lambda c: None)
+        pair[1].settimeout(DUE)
+        reply = pair[1].recv(64)
+        assert reply == framed(b"echo:ping")
+        assert given == [conn]
 
     def test_bytes_that_come_one_at_a_time_are_reassembled(
         self, io: IO, pair: Pair
@@ -216,7 +235,7 @@ class TestEnds:
         rt_io.start()
         rt_io.stop()
         with pytest.raises(ClosedError):
-            rt_io.open(pair[0], lambda p: None, lambda: None)
+            rt_io.open(pair[0], lambda c, p: None, lambda c: None)
         assert pair[0].fileno() >= 0
 
     def test_a_callback_that_raises_is_logged_and_frames_go_on(
@@ -229,12 +248,12 @@ class TestEnds:
             conn, _ = opened(rt_io, pair[0])
             seen: queue.SimpleQueue[bytes] = queue.SimpleQueue()
 
-            def on_frame(payload: bytes) -> None:
+            def on_frame(conn: Conn, payload: bytes) -> None:
                 seen.put(payload)
                 if payload == b"bad":
                     raise RuntimeError("callback bug")
 
-            rt_io.open(pair[1], on_frame, lambda: None)
+            rt_io.open(pair[1], on_frame, lambda c: None)
             conn.send(b"bad")
             conn.send(b"good")
             assert [seen.get(timeout=DUE) for _ in range(2)] == [b"bad", b"good"]
@@ -310,9 +329,7 @@ def echo(sock: socket.socket) -> None:
     closes."""
     rt_io = IO(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
     rt_io.start()
-    holder: list[Conn] = []
-    conn = rt_io.open(sock, lambda p: holder[0].send(b"echo:" + p), lambda: None)
-    holder.append(conn)
+    conn = rt_io.open(sock, lambda c, p: c.send(b"echo:" + p), lambda c: None)
     conn.closed.wait()
     rt_io.stop()
 

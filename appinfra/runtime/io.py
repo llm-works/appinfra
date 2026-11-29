@@ -7,8 +7,10 @@ A selector waits on every connection the thread serves, and on timers. A
 connection (Conn) carries frames, each a 4-byte big-endian length and its
 payload, over a non-blocking stream socket, an AF_UNIX socketpair end:
 written as the socket takes them, read and reassembled as bytes come. Its
-frames and its end go to callbacks on the thread, which must not block: the
-thread is every connection's, and a callback that waits holds them all.
+frames and its end go to callbacks on the thread, each given the connection,
+which must not block: the thread is every connection's, and a callback that
+waits holds them all. A frame can come before IO.open() has returned, so a
+callback answers on the connection it is given.
 
 Any thread may send, close, and set timers: what touches the selector, the
 sockets or the timer heap runs on the thread, handed to it through a queue
@@ -54,6 +56,10 @@ _BUFFER = 1 << 20
 _CHUNK = 1 << 18
 
 _OPEN, _CLOSING, _CLOSED = "open", "closing", "closed"
+
+# A connection's callbacks, run on the thread: a frame's payload, and its end
+OnFrame = Callable[["Conn", bytes], None]
+OnClose = Callable[["Conn"], None]
 
 
 @dataclass(order=True)
@@ -130,14 +136,10 @@ class IO:
             self.call_soon(lambda: heapq.heappush(self._timers, timer))
         return timer
 
-    def open(
-        self,
-        sock: socket.socket,
-        on_frame: Callable[[bytes], None],
-        on_close: Callable[[], None],
-    ) -> Conn:
+    def open(self, sock: socket.socket, on_frame: OnFrame, on_close: OnClose) -> Conn:
         """Serve *sock*, a stream socket: each frame read goes to *on_frame*,
-        and its end, once, to *on_close*, both on the thread.
+        and its end, once, to *on_close*, both on the thread and given the
+        Conn returned here. The first frame can come before this returns.
 
         Raises:
             ClosedError: If stop() was called; *sock* stays the caller's.
@@ -241,15 +243,15 @@ class IO:
 class Conn:
     """A framed connection served by an IO thread: send() and close() from
     any thread; its frames and its end go to the callbacks given to
-    IO.open(), on the thread. Made by IO.open()."""
+    IO.open(), on the thread, with the Conn. Made by IO.open()."""
 
     def __init__(
         self,
         io: IO,
         lg: Logger,
         sock: socket.socket,
-        on_frame: Callable[[bytes], None],
-        on_close: Callable[[], None],
+        on_frame: OnFrame,
+        on_close: OnClose,
     ) -> None:
         """*sock* made non-blocking, its buffers asked for; for IO.open()."""
         sock.setblocking(False)
@@ -344,7 +346,7 @@ class Conn:
                 break
             frame = bytes(buf[start + _HEADER.size : end])
             start = end
-            self._io._guarded(lambda: self._on_frame(frame))
+            self._io._guarded(lambda: self._on_frame(self, frame))
             if self._state is _CLOSED:  # the callback closed it, or lost it
                 return
         del buf[:start]
@@ -402,7 +404,7 @@ class Conn:
             self._io._forget(self)
         self._sock.close()
         self.closed.set()
-        self._io._guarded(self._on_close)
+        self._io._guarded(lambda: self._on_close(self))
 
 
 def _tune(sock: socket.socket) -> None:
