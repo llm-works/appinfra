@@ -19,6 +19,7 @@ import pytest
 from appinfra.runtime import Chan
 from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
+from appinfra.runtime.chan import codec as codec_module
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
 from appinfra.runtime.io import IO
@@ -274,25 +275,64 @@ class TestEnd:
             pair.chan.recv(timeout=0)
 
 
-class TestTooLong:
-    """A frame longer than the link carries fails what it is for alone, not
-    the link: MAX_FRAME made small here, as a real one is 1 GiB."""
+class TestDrain:
+    def test_a_stream_of_posts_does_not_hold_rt_io(self, pair: Pair) -> None:
+        """Each frame sent posts one more, as callers on other threads that
+        keep the outbox from emptying: a callback queued on rt-io behind the
+        first drain still runs before the stream ends. Release frames, for an
+        object the home does not hold: it drops them."""
+        io = pair.caller._io  # Private: the rt-io both endpoints run on
+        stream = 1_000
+        sent: list[int] = []
+        streamed, marked = threading.Event(), threading.Event()
+        marked_at: list[int] = []
+        send = pair.caller._send
 
-    def test_a_call_too_long_fails_its_caller(
-        self, pair: Pair, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+        def send_and_post(frame: Any) -> None:
+            send(frame)
+            sent.append(1)
+            if len(sent) < stream:
+                pair.caller.release(999, 1)
+            else:
+                streamed.set()
+
+        def start() -> None:  # on rt-io: the drain is queued ahead of the marker
+            pair.caller.release(999, 1)
+            io.call_soon(lambda: (marked_at.append(len(sent)), marked.set()))
+
+        pair.caller._send = send_and_post  # type: ignore[method-assign]
+        io.call_soon(start)
+        assert marked.wait(DUE)
+        assert streamed.wait(DUE)
+        assert marked_at[0] < stream
+
+
+class TestTooLong:
+    """A payload longer than a frame can carry fails what it is for alone,
+    not the link, and hands nothing over: a process Chan in it is not left
+    registered at its home, where no Release would ever come for it. Frames
+    made small here (1 KiB, payloads half that), as real ones are 1 GiB."""
+
+    @pytest.fixture(autouse=True)
+    def small_frames(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(io_module, "MAX_FRAME", 1024)
-        with pytest.raises(ValueError, match="exceeds 1024"):
-            pair.caller.call(pair.object_id, "send", (bytes(4096),), DUE)
+        monkeypatch.setattr(codec_module, "MAX_PAYLOAD", 512)
+
+    def test_a_call_too_long_fails_its_caller(self, pair: Pair) -> None:
+        mine: Chan[Any] = Chan(1, process=True)
+        with pytest.raises(ValueError, match="exceeds"):
+            pair.caller.call(
+                pair.object_id, "send", ({"c": mine, "b": bytes(4096)},), DUE
+            )
+        assert id(mine) not in pair.caller.home._by_object  # Private
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
 
-    def test_a_result_too_long_fails_its_call(
-        self, pair: Pair, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        pair.chan.send(bytes(4096))
-        monkeypatch.setattr(io_module, "MAX_FRAME", 1024)
-        with pytest.raises(RuntimeError, match="result could not be sent: ValueError"):
+    def test_a_result_too_long_fails_its_call(self, pair: Pair) -> None:
+        homed: Chan[Any] = Chan(1, process=True)
+        pair.chan.send({"c": homed, "b": bytes(4096)})
+        with pytest.raises(Exception, match="exceeds"):
             pair.caller.call(pair.object_id, "recv", (), DUE)
+        assert id(homed) not in pair.home.home._by_object  # Private
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
 
 

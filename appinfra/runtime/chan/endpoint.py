@@ -375,14 +375,13 @@ class Endpoint:
             self._io.call_soon(self._drain)
 
     def _drain(self) -> None:
-        """rt-io: each frame from the outbox onto the link, until it is
-        empty or _END closes the link."""
+        """rt-io: the frames in the outbox as it starts onto the link, or up
+        to _END, which closes the link. A frame posted meanwhile goes in a
+        later drain, which its posting queued (_post()): a stream of posts
+        never holds rt-io from its other links and timers."""
         self._draining = False
-        while True:
-            try:
-                frame = self._outbox.get_nowait()
-            except queue.Empty:
-                return
+        for _ in range(self._outbox.qsize()):
+            frame = self._outbox.get_nowait()
             if frame is _END:
                 self._conn.close()  # once the frames before it are written
                 return
@@ -390,39 +389,15 @@ class Endpoint:
             del frame  # not kept, with its payload, until the next one
 
     def _send(self, frame: Frame) -> None:
-        """rt-io: put *frame* on the link, a Result made ready by the home.
-        A frame past what the link carries fails what it is for alone."""
+        """rt-io: put *frame* on the link, a Result made ready by the home;
+        with the link gone (the other side, or this one closing), the frame
+        goes with it. No frame is longer than the link carries: its payload
+        is at most the codec's MAX_PAYLOAD, which fails its encoding past
+        that."""
         if isinstance(frame, Result):
             frame = self.home.ready(frame)
-        try:
-            self._put(frame)
-        except ValueError as e:  # longer than a frame can be
-            self._too_long(frame, e)
-
-    def _put(self, frame: Frame) -> None:
-        """rt-io: *frame*, ready, on the link; with the link gone (the other
-        side, or this one closing), the frame goes with it.
-
-        Raises:
-            ValueError: If it is longer than a frame can be.
-        """
         with contextlib.suppress(ClosedError):
             self._conn.send(pickle.dumps(frame, pickle.HIGHEST_PROTOCOL))
-
-    def _too_long(self, frame: Frame, error: ValueError) -> None:
-        """rt-io: *frame* is too long for the link. A Call fails its caller,
-        a Result its call at the other side; any other frame is dropped,
-        logged."""
-        if isinstance(frame, Call):
-            self._settle(Result(frame.call_id, error=self._codec.encode(error)))
-        elif isinstance(frame, Result):
-            failed = RuntimeError(f"result could not be sent: {describe(error)}")
-            self._put(Result(frame.call_id, error=self._codec.encode(failed)))
-        else:
-            self._lg.warning(
-                "link frame dropped: too long",
-                extra={"frame": type(frame).__name__, "exception": error},
-            )
 
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
         """rt-io: a frame from the other side to its caller or the home. It
