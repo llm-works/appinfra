@@ -1722,6 +1722,31 @@ def _stop_queued(host: LoopHost) -> threading.Thread:
     return stopping
 
 
+class _SchedulesFirst:
+    """A host's lock that, the first time it is taken, first has another
+    thread schedule *callback* on the host: the first callback, from a task
+    ending as the runtime stops, arriving just as stop() takes the lock."""
+
+    def __init__(self, host: LoopHost, callback: Callable[[], object]) -> None:
+        self._lock = threading.Lock()
+        self._host = host
+        self._callback = callback
+        self._raced = False
+
+    def __enter__(self) -> None:
+        if not self._raced:
+            self._raced = True
+            racer = threading.Thread(
+                target=self._host._schedule, args=(self._callback,)
+            )
+            racer.start()
+            racer.join(5.0)
+        self._lock.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self._lock.release()
+
+
 class TestLoopHostStop:
     def test_an_exit_just_before_a_stop_still_lets_the_tasks_finish(self):
         """An exit leaves the loop's run with its stop still queued: that stop
@@ -1756,3 +1781,14 @@ class TestLoopHostStop:
             release.set()
         stopping.join(10.0)  # the deadline is the failure path
         assert host._thread is None  # Private: stop() saw the thread end
+
+    def test_a_first_callback_racing_a_stop_does_not_outlive_it(self):
+        """A host whose loop never started: a callback scheduled as stop()
+        looks for the thread starts the loop, which the stop then ends."""
+        host = LoopHost()
+        ran = threading.Event()
+        host._lock = _SchedulesFirst(host, ran.set)  # Private: the host's lock
+        host.stop(5.0)
+        thread = host._thread  # Private: the loop's thread, if one started
+        assert thread is None or not thread.is_alive()
+        assert ran.is_set()  # it ran before the stop

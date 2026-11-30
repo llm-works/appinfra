@@ -777,14 +777,18 @@ def spawns_a_thread_and_an_async_task() -> tuple[int, int, int, str]:
     return os.getpid(), on_thread.wait(timeout=30.0), loop_pid, loop_thread
 
 
-def tells_once_stopped(said: Chan[str]) -> None:
+def tells_once_stopped(said: Chan[str], started: threading.Event) -> None:
+    started.set()
     this_task().token.wait()
     said.send("stopped", timeout=30.0)
 
 
 def leaves_a_task_running(said: Chan[str]) -> None:
-    """Returns with the task it spawned still waiting for its stop."""
-    this_task().spawn(tells_once_stopped, said)
+    """Returns with the task it spawned running, waiting for its stop: a task
+    whose token stops before it starts skips its call."""
+    started = threading.Event()
+    this_task().spawn(tells_once_stopped, said, started)
+    assert started.wait(30.0)  # the deadline is the failure path
 
 
 def spawns_ids(count: int) -> list[int]:

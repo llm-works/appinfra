@@ -86,10 +86,12 @@ class LoopHost:
         Raises:
             RuntimeError: If called from the loop's own thread.
         """
-        if self._thread is None or self._loop is None:
-            with self._lock:  # never started: none starts after
-                self._closing = True
-            return
+        # Under the lock: _schedule() starts the thread under it, so a first
+        # callback is either seen here, and its loop stopped, or refused
+        with self._lock:
+            if self._thread is None or self._loop is None:
+                self._closing = True  # never started: none starts after
+                return
         if self.on_loop_thread():
             raise RuntimeError(
                 "stopping the runtime loop on its own thread would block it"
