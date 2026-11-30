@@ -40,7 +40,8 @@ For API stability guarantees and deprecation policy, see
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
   shared event loop, a thread of its own or a child process; `this_task()`, `StopToken`, `Chan`
   and `select()` (across processes too), `Correlator` for request and reply over a caller's
-  transport, and `Config`. See `docs/api/runtime.md`.
+  transport, `Group` (tasks waited for together, at most so many at once), `Pool` (workers
+  running submitted jobs from a bounded queue), and `Config`. See `docs/api/runtime.md`.
 
 ### Changed
 - The log listener's thread is named `appinfra-lg-listen` (was unnamed), the config watcher's
