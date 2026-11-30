@@ -735,3 +735,41 @@ class TestWatch:
         io.watch(r, watched.ready, watched.shut)  # closed: the selector refuses
         assert watched.shut_set.wait(DUE)
         assert watched.calls == ["shut"]
+
+
+class TestAtShut:
+    def test_runs_on_the_thread_as_it_ends_after_the_watches(self) -> None:
+        """What a watch's on_shut ends comes before."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        r, w = os.pipe()
+        try:
+            calls: list[tuple[str, bool]] = []
+            rt_io.watch(r, lambda: None, lambda: calls.append(("watch", True)))
+            rt_io.at_shut(lambda: calls.append(("at_shut", rt_io.on_thread())))
+            served(rt_io)
+            assert calls == []
+            rt_io.stop(DUE)
+            assert calls == [("watch", True), ("at_shut", True)]
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_unregistered_it_does_not_run(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        calls: list[int] = []
+        unregister = rt_io.at_shut(lambda: calls.append(1))
+        unregister()
+        unregister()  # twice: harmless
+        rt_io.stop(DUE)
+        assert calls == []
+
+    def test_once_the_thread_has_ended_it_runs_now(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop(DUE)
+        calls: list[int] = []
+        unregister = rt_io.at_shut(lambda: calls.append(1))
+        assert calls == [1]
+        unregister()  # nothing to unregister: harmless

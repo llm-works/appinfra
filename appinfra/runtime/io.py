@@ -24,6 +24,7 @@ Internal: the runtime's links and process tasks are built on it."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import heapq
 import itertools
 import queue
@@ -151,6 +152,8 @@ class IO:
         self._pending: set[Conn] = set()
         self._pending_watches: set[Watch] = set()
         self._watches: set[Watch] = set()  # the thread's only
+        # at_shut() callbacks (under _lock); None once _shut() has taken them
+        self._at_shut: dict[object, Callable[[], None]] | None = {}
         self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
 
     def start(self) -> None:
@@ -198,6 +201,30 @@ class IO:
         timer = Timer(when, next(self._seq), fn)
         self.call_soon(lambda: self._push(timer))
         return timer
+
+    def at_shut(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Run *fn* once the thread ends, on it, after every connection and
+        watch is shut; from any thread. Once it has ended, *fn* runs now, on
+        the caller's. For what a timer would end, which the thread's end
+        drops.
+
+        Returns:
+            A function that unregisters *fn*, from any thread; it does nothing
+            once *fn* has run or is running.
+        """
+        key = object()
+        with self._lock:
+            if self._at_shut is not None:
+                self._at_shut[key] = fn
+                return functools.partial(self._drop_at_shut, key)
+        fn()
+        return _nothing
+
+    def _drop_at_shut(self, key: object) -> None:
+        """Unregister the at_shut() callback *key*, unless taken to run."""
+        with self._lock:
+            if self._at_shut is not None:
+                self._at_shut.pop(key, None)
 
     def _push(self, timer: Timer) -> None:
         """Thread: put *timer* on the heap. Once the heap has doubled since
@@ -382,8 +409,8 @@ class IO:
 
     def _shut(self) -> None:
         """Thread, at its end, however it came: refuse new connections and
-        watches, then close every connection, shut every watch, and close
-        the selector."""
+        watches, then close every connection, shut every watch, run the
+        at_shut() callbacks, and close the selector."""
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
@@ -397,6 +424,10 @@ class IO:
             self._guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
+        with self._lock:  # after the watches: what they end comes first
+            at_shut, self._at_shut = self._at_shut or {}, None
+        for fn in at_shut.values():
+            self._guarded(fn)
         # After every on_close: what they handed in is released with the rest
         self._ended = True
         self._drain_calls()

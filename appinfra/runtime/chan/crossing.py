@@ -125,13 +125,21 @@ class Crossing:
     def after_drained(self, fn: Callable[[], None]) -> None:
         """Call *fn*, once, when the records the child logged are handled:
         on the relay's thread, or here; or on rt-io once _DRAIN_WAIT has
-        passed. None is dropped however long their handling takes: past the
-        wait, the relay goes on with them. Never waits."""
+        passed, or rt-io ends, whichever comes first. None is dropped however
+        long their handling takes: past the wait, the relay goes on with
+        them. Never waits."""
         once = _once(fn)
-        timer = self._io.call_at(time.monotonic() + _DRAIN_WAIT, once)
+        unshut = self._io.at_shut(once)
+
+        def waited() -> None:
+            unshut()
+            once()
+
+        timer = self._io.call_at(time.monotonic() + _DRAIN_WAIT, waited)
 
         def drained() -> None:
             timer.cancel()
+            unshut()
             once()
 
         self._relay.after_drained(drained)
