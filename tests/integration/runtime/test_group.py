@@ -75,6 +75,17 @@ class TestResults:
         g.spawn(double, 21, process=True)
         assert g.wait(timeout=DUE) == [42]
 
+    def test_tasks_take_the_group_name_unless_spawn_names_them(
+        self, rt: Runtime
+    ) -> None:
+        def own_name() -> str | None:
+            return this_task().name
+
+        g = Group(rt, name="batch")
+        g.spawn(own_name)
+        g.spawn(own_name, name="own")
+        assert g.wait(timeout=DUE) == ["batch", "own"]
+
     def test_a_waited_group_takes_no_more_tasks(self, rt: Runtime) -> None:
         g = Group(rt)
         g.wait(timeout=DUE)

@@ -14,7 +14,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from appinfra.runtime import Pool, Runtime, StoppedError, this_task
+from appinfra.runtime import Pool, Runtime, StoppedError, StopToken, this_task
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -89,6 +89,37 @@ class TestJobs:
         with pytest.raises(SystemExit):
             pool.submit(sys.exit, 3).result(timeout=DUE)
         assert pool.submit(double, 1).result(timeout=DUE) == 2
+
+    def test_the_workers_take_the_pool_name(self, rt: Runtime) -> None:
+        pool = Pool(rt, workers=1, name="fetchers")
+        try:
+            # A job runs as its worker: this_task() names the worker
+            job = pool.submit(lambda: this_task().name)
+            assert job.result(timeout=DUE) == "fetchers"
+        finally:
+            pool.stop()
+            pool.wait(timeout=DUE)
+
+    def test_a_job_runs_as_its_worker_with_a_token_of_its_own(
+        self, rt: Runtime
+    ) -> None:
+        """this_task() in a job is its worker's: same id, and it spawns on
+        the worker's runtime; only the token is the job's."""
+
+        def identity() -> tuple[int, StopToken, int]:
+            task = this_task()
+            return task.id, task.token, task.spawn(double, 2).wait(timeout=DUE)
+
+        pool = Pool(rt, workers=1)
+        try:
+            first = pool.submit(identity).result(timeout=DUE)
+            second = pool.submit(identity).result(timeout=DUE)
+        finally:
+            pool.stop()
+            pool.wait(timeout=DUE)
+        assert first[0] == second[0]
+        assert first[1] is not second[1]
+        assert first[2] == second[2] == 4
 
     def test_jobs_run_on_the_workers_not_a_thread_each(self, pool: Pool) -> None:
         jobs = [pool.submit(threading.get_ident) for _ in range(50)]
