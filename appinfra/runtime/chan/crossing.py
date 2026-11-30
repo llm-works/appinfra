@@ -296,7 +296,9 @@ def read_sent() -> None:
     parent sent so far, so a Stop sent before the child started, or the
     parent's end closed, has stopped the token. Two rounds: the first
     registers the link's connection; the call it queues wakes the second,
-    whose select sees what the socket holds, handled before that call runs."""
+    whose select sees what the socket holds, handled before that call runs.
+    The Stop arrives whole: it is the only frame the parent sends before the
+    call runs, written in one piece on a link carrying nothing else."""
     io = _Child.io
     assert io is not None  # open_child() made it
     read = threading.Event()

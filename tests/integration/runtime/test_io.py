@@ -841,6 +841,22 @@ class TestAtShut:
         rt_io.stop(DUE)
         assert calls == []
 
+    def test_one_unregistered_by_an_earlier_one_does_not_run(self) -> None:
+        """Not run yet, it is still unregistered: the shut claims each in turn."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        calls: list[str] = []
+        unregister: list[Callable[[], None]] = []
+
+        def first() -> None:
+            calls.append("first")
+            unregister[0]()
+
+        rt_io.at_shut(first)
+        unregister.append(rt_io.at_shut(lambda: calls.append("second")))
+        rt_io.stop(DUE)
+        assert calls == ["first"]
+
     def test_once_the_thread_has_ended_it_runs_now(self) -> None:
         rt_io = IO(MagicMock())
         rt_io.start()

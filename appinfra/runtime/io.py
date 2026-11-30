@@ -222,6 +222,20 @@ class IO:
         fn()
         return _nothing
 
+    def _run_at_shut(self) -> None:
+        """Thread, at its end: run the at_shut() callbacks in the order given,
+        each claimed under _lock as it runs, so one unregistered meanwhile,
+        by a callback before it or another thread, does not run. Once none
+        is left, at_shut() runs its callback at once."""
+        while True:
+            with self._lock:
+                if not self._at_shut:
+                    self._at_shut = None
+                    return
+                key = next(iter(self._at_shut))
+                fn = self._at_shut.pop(key)
+            self._guarded(fn)
+
     def _drop_at_shut(self, key: object) -> None:
         """Unregister the at_shut() callback *key*, unless taken to run."""
         with self._lock:
@@ -427,10 +441,7 @@ class IO:
             self._guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
-        with self._lock:  # after the watches: what they end comes first
-            at_shut, self._at_shut = self._at_shut or {}, None
-        for fn in at_shut.values():
-            self._guarded(fn)
+        self._run_at_shut()  # after the watches: what they end comes first
         # After every on_close: what they handed in is released with the rest
         self._ended = True
         self._drain_calls()
@@ -553,9 +564,12 @@ class Conn:
 
     def _on_writable(self) -> None:
         """Thread: write queued bytes until the socket takes no more. Each
-        write gathers up to _GATHER chunks in one call: a frame's header and
-        payload go together, so a small frame reaches the peer whole, never
-        a header alone."""
+        write gathers up to _GATHER chunks in one call, a frame's header with
+        its payload: a frame queued while nothing else is, small enough for
+        the socket's buffer, reaches the peer in one write, whole. Otherwise
+        a write can end anywhere in a frame (one sent while earlier ones are
+        written, a buffer that fills, a frame larger than it), and the
+        peer's reads reassemble it."""
         written = 0
         while self._out:
             # Indexing, not iterating: send() appends from other threads
