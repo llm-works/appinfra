@@ -17,6 +17,8 @@ from .chan import Send as ChanSend
 from .config import Config, ProcessConfig
 from .errors import ProcessExitError, StoppedError
 from .factory import Factory
+from .group import Group
+from .pool import Job, Pool
 from .runtime import Runtime, process_context
 from .stop import StopToken
 from .task import (
@@ -39,6 +41,9 @@ __all__ = [
     "Config",
     "Correlator",
     "Factory",
+    "Group",
+    "Job",
+    "Pool",
     "ProcessConfig",
     "ProcessDetail",
     "Runtime",

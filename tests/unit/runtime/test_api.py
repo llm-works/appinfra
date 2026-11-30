@@ -10,7 +10,7 @@ import pytest
 
 import appinfra.runtime
 import appinfra.runtime.chan
-from appinfra.runtime import Task, TaskProcess
+from appinfra.runtime import Job, Task, TaskProcess
 
 
 @pytest.mark.parametrize(
@@ -18,6 +18,7 @@ from appinfra.runtime import Task, TaskProcess
     [
         (Task, "spawn"),
         (TaskProcess, "Task.process"),
+        (Job, "submit"),
     ],
 )
 def test_what_the_api_makes_cannot_be_constructed(cls: type, maker: str) -> None:
@@ -38,6 +39,9 @@ def test_the_runtime_exports_its_api() -> None:
         "Config",
         "Correlator",
         "Factory",
+        "Group",
+        "Job",
+        "Pool",
         "ProcessConfig",
         "ProcessDetail",
         "ProcessExitError",
