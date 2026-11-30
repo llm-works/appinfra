@@ -100,6 +100,12 @@ if __name__ == "__main__":
   outcome, and are handled on one thread the runtime shares among its children, or on its I/O
   thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
   from an `atexit` handler say, is dropped
+- `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
+  child's own, made on the first spawn; `process=True` raises, as only the root runtime starts
+  processes. Their ids come from the root's counter in ranges of
+  [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
+  As the call ends, its tasks are told to stop and waited for, `stop_timeout` at most, before the
+  outcome goes back
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` process Chan too; an outcome that does not survive a
   pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
