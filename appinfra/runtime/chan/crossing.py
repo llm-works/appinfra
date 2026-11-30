@@ -116,7 +116,9 @@ class Crossing:
         try:
             self.finish()
         finally:
-            self._relay.drained(_DRAIN_WAIT)
+            drained = threading.Event()
+            self._relay.after_drained(drained.set)
+            drained.wait(_DRAIN_WAIT)
 
     def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
         """The reduction of *chan*: its id at the run's home, with the

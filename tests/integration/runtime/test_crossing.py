@@ -61,6 +61,8 @@ def test_records_handled_after_the_wait_are_not_dropped(
         crossing.close()  # the child's end released: the link ends at once
     assert slow.handled == []  # close() did not wait for them
     slow.go.set()
-    assert relay.drained(DUE)
+    done = threading.Event()
+    relay.after_drained(done.set)
+    assert done.wait(DUE)
     assert slow.handled == ["r0", "r1", "r2"]
     relay.close(DUE)
