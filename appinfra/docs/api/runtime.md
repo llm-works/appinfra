@@ -211,7 +211,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `token` | the task's `StopToken` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it raises `RuntimeError` |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `stop()` or `start()`: a task cannot
 stop the runtime it runs on. `Spawner` is the protocol both `Runtime` and `TaskContext` satisfy;
@@ -323,6 +323,7 @@ runtime:
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.grace` | `2s` | a child outliving its stop: SIGTERM, then SIGKILL, this far apart |
 | `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
+| `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
 | `stop_timeout` | `5s` | how long `stop()` waits when given no timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not

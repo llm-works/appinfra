@@ -322,6 +322,7 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
         MagicMock(),  # its rt-io: no link is made
         MagicMock(),  # its relay: no record comes
         MagicMock(),  # its asks' answer: no ask comes
+        MagicMock(),  # its child's spawner: no child starts
         ProcessConfig(),
         on_end,
         1,
@@ -654,7 +655,10 @@ class TestStop:
                 parent.close()
                 assert parent.closed.wait(DUE)
             process_module._child(
-                1, None, called.set, (), (({}, "lg"), None), (far, {}, "lg")
+                (1, None, called.set, ()),
+                (({}, "lg"), None),
+                (far, {}, "lg"),
+                MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
                 report = frames.get(timeout=DUE)
@@ -670,6 +674,7 @@ def run_child_here(monkeypatch: pytest.MonkeyPatch) -> None:
     """_child() run in this process: its loggers mocks, so this process keeps
     no child's logger, and the child state it sets restored after."""
     monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
+    monkeypatch.setattr(process_module, "child_lg", lambda *_: MagicMock())
     monkeypatch.setattr(crossing_module, "child_lg", lambda *_: MagicMock())
     for attr in ("lg", "sink", "io", "endpoint", "token", "controls"):
         monkeypatch.setattr(crossing_module._Child, attr, None)
@@ -687,12 +692,16 @@ def logs_then_thread_names() -> list[str]:
 
 
 def asks_for_task_ids() -> list[int]:
-    """Two task ids from the parent's runtime."""
-    return [crossing_module.ask("task_id"), crossing_module.ask("task_id")]
+    """The first ids of two ranges the parent's runtime reserves: of 3, of 1."""
+    return [crossing_module.ask("task_id", 3), crossing_module.ask("task_id", 1)]
 
 
 def asks_for_nothing_known() -> None:
     crossing_module.ask("no-such-op")
+
+
+def asks_for_no_ids() -> None:
+    crossing_module.ask("task_id", 0)
 
 
 class TestAsk:
@@ -703,13 +712,21 @@ class TestAsk:
         t = rt.spawn(asks_for_task_ids, process=True)
         ids = t.wait(timeout=30.0)
         after = rt.spawn(lambda: None)
-        assert t.id < ids[0] < ids[1] < after.id
+        assert t.id < ids[0]
+        assert ids[1] == ids[0] + 3  # the first range held 3
+        assert after.id == ids[1] + 1
 
     def test_an_op_the_parent_does_not_serve_fails_in_the_child(
         self, rt: Runtime
     ) -> None:
         t = rt.spawn(asks_for_nothing_known, process=True)
         with pytest.raises(RuntimeError, match="no-such-op"):
+            t.wait(timeout=30.0)
+
+    def test_an_op_failing_in_the_parent_fails_in_the_child(self, rt: Runtime) -> None:
+        """The parent's error is the answer: an empty range reserves nothing."""
+        t = rt.spawn(asks_for_no_ids, process=True)
+        with pytest.raises(RuntimeError, match="positive int, not 0"):
             t.wait(timeout=30.0)
 
     def test_an_ask_still_waiting_as_the_link_ends_fails(
@@ -742,6 +759,85 @@ class TestAsk:
                 child_io = crossing_module._Child.io
                 assert child_io is not None  # open_child() started it
                 child_io.stop()
+
+
+def pid() -> int:
+    return os.getpid()
+
+
+async def pid_on_the_loop() -> tuple[int, str]:
+    return os.getpid(), threading.current_thread().name
+
+
+def spawns_a_thread_and_an_async_task() -> tuple[int, int, int, str]:
+    """Its own pid, and where the tasks it spawned ran."""
+    on_thread = this_task().spawn(pid)
+    on_loop = this_task().spawn(pid_on_the_loop)
+    loop_pid, loop_thread = on_loop.wait(timeout=30.0)
+    return os.getpid(), on_thread.wait(timeout=30.0), loop_pid, loop_thread
+
+
+def tells_once_stopped(said: Chan[str]) -> None:
+    this_task().token.wait()
+    said.send("stopped", timeout=30.0)
+
+
+def leaves_a_task_running(said: Chan[str]) -> None:
+    """Returns with the task it spawned still waiting for its stop."""
+    this_task().spawn(tells_once_stopped, said)
+
+
+def spawns_ids(count: int) -> list[int]:
+    """The ids of *count* tasks it spawns here."""
+    tasks = [this_task().spawn(int) for _ in range(count)]
+    for t in tasks:
+        t.wait(timeout=30.0)
+    return [t.id for t in tasks]
+
+
+def spawns_a_process() -> None:
+    this_task().spawn(int, process=True)
+
+
+class TestLocalRuntime:
+    """A process task's child runs a runtime of its own on its first spawn:
+    thread and async tasks live there, stop with the task, and take their ids
+    from the parent's counter."""
+
+    def test_thread_and_async_tasks_run_in_the_child(self, rt: Runtime) -> None:
+        t = rt.spawn(spawns_a_thread_and_an_async_task, process=True)
+        child, on_thread, on_loop, loop_thread = t.wait(timeout=30.0)
+        assert child != os.getpid()
+        assert on_thread == on_loop == child
+        assert loop_thread == "appinfra-rt-loop"
+
+    def test_a_task_still_running_is_stopped_and_waited_for(self, rt: Runtime) -> None:
+        """The call returns: its tasks are told to stop and waited for before
+        the child reports, so what they sent is here once the task ends."""
+        said: Chan[str] = Chan(1, process=True)
+        t = rt.spawn(leaves_a_task_running, said, process=True)
+        t.wait(timeout=30.0)
+        assert said.recv(timeout=0) == "stopped"
+
+    def test_ids_are_unique_across_children_and_ranges(self) -> None:
+        """Ranges of 4: each child takes several, and no id repeats."""
+        config = Config(process=ProcessConfig(task_ids=4))
+        with Runtime(quiet_lg(), config) as rt:
+            children = [rt.spawn(spawns_ids, 10, process=True) for _ in range(2)]
+            here = [rt.spawn(int) for _ in range(3)]
+            ids = [i for c in children for i in c.wait(timeout=30.0)]
+            ids += [c.id for c in children] + [t.id for t in here]
+        assert len(ids) == len(set(ids)) == 25
+
+    def test_a_child_that_spawns_nothing_runs_no_runtime(self, rt: Runtime) -> None:
+        """Its main runs the call; rt-io serves the link, nothing more."""
+        t = rt.spawn(thread_names, process=True)
+        assert t.wait(timeout=30.0) == ["MainThread", "appinfra-rt-io"]
+
+    def test_a_child_starts_no_process(self, rt: Runtime) -> None:
+        t = rt.spawn(spawns_a_process, process=True)
+        with pytest.raises(RuntimeError, match="only the root runtime"):
+            t.wait(timeout=30.0)
 
 
 class TestThreads:

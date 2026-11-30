@@ -127,16 +127,13 @@ class Held(logging.Handler):
         self.release.wait(DUE)
 
 
-def spawn_in_child() -> str:
-    """In a child: why this_task().spawn() is refused; the rest of the
-    context still answers."""
+def spawn_in_child() -> tuple[int, tuple[Any, ...]]:
+    """In a child: the context answers, and this_task().spawn() runs a task
+    there: its id, and its result."""
     me = this_task()
     assert me.id and me.lg and not me.token.is_set()
-    try:
-        me.spawn(echoes)
-    except RuntimeError as e:
-        return str(e)
-    return "no error"
+    spawned = me.spawn(echoes, 1, 2)
+    return spawned.id, spawned.wait(timeout=DUE)
 
 
 def stops_with_its_spawner(started: threading.Event) -> bool:
@@ -287,9 +284,11 @@ class TestSpawner:
         outer.cancel()
         assert spawned[0].wait(timeout=DUE) is True
 
-    def test_a_process_tasks_child_cannot_spawn(self, rt: Runtime) -> None:
-        message = rt.spawn(spawn_in_child, process=True).wait(timeout=DUE)
-        assert "no runtime of its own" in message
+    def test_a_process_tasks_child_spawns_in_the_child(self, rt: Runtime) -> None:
+        t = rt.spawn(spawn_in_child, process=True)
+        spawned_id, result = t.wait(timeout=DUE)
+        assert spawned_id > t.id
+        assert result == (1, 2)
 
     def test_the_context_exposes_no_runtime(self, rt: Runtime) -> None:
         """Only spawn(): nothing that could stop or restart the runtime the

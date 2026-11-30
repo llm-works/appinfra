@@ -20,7 +20,13 @@ class TestConfig:
         assert config.process.method == "forkserver"
         assert config.process.grace == 2.0
         assert config.process.logs == "thread"
+        assert config.process.task_ids == 1024
         assert config.stop_timeout == 5.0
+
+    @pytest.mark.parametrize("bad", [0, -1, 1.5, True])
+    def test_task_ids_must_be_a_positive_int(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="task_ids"):
+            ProcessConfig(task_ids=bad)  # type: ignore[arg-type]
 
     def test_unknown_logs_are_refused(self) -> None:
         with pytest.raises(ValueError, match="'io'"):
@@ -57,8 +63,8 @@ class TestFromConfig:
     def test_logs_are_read_from_the_section(self) -> None:
         """Every key the section accepts reaches the config: none is checked
         and then left at its default."""
-        config = Config.from_config({"process": {"logs": "rt-io"}})
-        assert config.process.logs == "rt-io"
+        config = Config.from_config({"process": {"logs": "rt-io", "task_ids": 64}})
+        assert (config.process.logs, config.process.task_ids) == ("rt-io", 64)
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
         section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})

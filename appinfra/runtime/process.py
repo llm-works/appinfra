@@ -15,7 +15,7 @@ import traceback
 from collections.abc import Callable
 from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
-from typing import Any, Final, cast
+from typing import Any, Final, Protocol, cast
 
 from ..log import Logger, LoggerFactory
 from .chan.codec import MAX_PAYLOAD
@@ -23,6 +23,7 @@ from .chan.crossing import (
     Carried,
     Crossing,
     Linked,
+    child_io,
     child_lg,
     open_child,
     read_sent,
@@ -35,7 +36,7 @@ from .errors import ProcessExitError, StoppedError
 from .io import IO
 from .relay import Relay
 from .stop import StopToken
-from .task import ProcessDetail, TaskKind, _label, _Task
+from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner
 from .thread import _ThreadTask
 
 # What terminate() and kill() ask of a child, the stronger one winning
@@ -44,6 +45,19 @@ _TERMINATE, _KILL = 1, 2
 
 def _nothing() -> None:
     """A task's Stop unregistering, before the child's start registers it."""
+
+
+class _ChildSpawner(_TokenSpawner, Protocol):
+    """What a process task's child spawns on, pickled to it: a runtime of the
+    child's own, made on its first spawn."""
+
+    def open(self, lg: Logger, io: IO) -> None:
+        """In the child, before the call: its logger and rt-io."""
+        ...
+
+    def stop(self) -> None:
+        """At the end of the call: stop the tasks it spawned, and wait."""
+        ...
 
 
 # The package whose modules the fork server imports before it forks a child
@@ -82,6 +96,7 @@ class _ProcessTask(_Task):
         "_io",
         "_relay",
         "_answer",
+        "_spawner",
         "_config",
         "_derive_lg",
         "_process",
@@ -107,6 +122,7 @@ class _ProcessTask(_Task):
         io: IO,
         relay: Relay,
         answer: Callable[[Ask], Answer],
+        spawner: _ChildSpawner,
         config: ProcessConfig,
         on_end: Callable[[_Task], None],
         task_id: int,
@@ -119,14 +135,16 @@ class _ProcessTask(_Task):
         """Initialize task, logging to the runtime's *lg*, the link to its
         child served by the runtime's *io*, the child's records handled by
         the runtime's *relay* and its Asks answered by the runtime's
-        *answer*, its child started and forced to end as *config* says, its
-        call logging through a logger derived from *lg* with the suffix
-        *derive_lg*, or through *lg*'s name without one; see _Task."""
+        *answer*, the call spawning on *spawner* in the child, its child
+        started and forced to end as *config* says, its call logging through
+        a logger derived from *lg* with the suffix *derive_lg*, or through
+        *lg*'s name without one; see _Task."""
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._lg = lg
         self._io = io
         self._relay = relay
         self._answer = answer
+        self._spawner = spawner
         self._config = config
         self._derive_lg = derive_lg
         # The child, once started. Under _lock: terminate() and kill() record
@@ -240,9 +258,10 @@ class _ProcessTask(_Task):
         if self._config.method == "forkserver":
             _preload(ctx)
         carried = (crossing.carried(), self._derive_lg)
+        call = (self.id, self.name, fn, args)
         return ctx.Process(
             target=_child,
-            args=(self.id, self.name, fn, args, carried, crossing.linked),
+            args=(call, carried, crossing.linked, self._spawner),
             name=_label(self.id, self.name),
         )
 
@@ -422,24 +441,28 @@ def _preload(ctx: Any) -> None:
 
 
 def _child(
-    task_id: int,
-    name: str | None,
-    fn: Callable[..., Any],
-    args: tuple[Any, ...],
+    call: tuple[int, str | None, Callable[..., Any], tuple[Any, ...]],
     lg_carry: tuple[Carried, str | None],
     linked: Linked,
+    spawner: _ChildSpawner,
 ) -> None:
-    """The child's main: run the call as a thread task, inline, and report
-    its outcome, last, on the run's link (*linked*), opened here unless a
-    Chan in the arguments opened it; its token stops on a Stop frame or the
-    link's end. The task logs through the logger *lg_carry* carries, derived
-    with its suffix if it has one. What the parent sent before the child
+    """The child's main: run the call, the task's id, name, function and
+    arguments, as a thread task, inline, and report its outcome, last, on
+    the run's link (*linked*), opened here unless a Chan in the arguments
+    opened it; its token stops on a Stop frame or the link's end. The task
+    logs through the logger *lg_carry* carries, derived with its suffix if it
+    has one, and spawns on *spawner*: the tasks it spawned are stopped and
+    waited for before the report. What the parent sent before the child
     started is read before the call: the runtime's stop signals a child
     before it forces it, so a child its stop forced before it was started
     skips the call, as one whose parent is gone does."""
     _, token = open_child(linked)
     read_sent()
-    task = _ThreadTask(_task_lg(*lg_carry), _report, task_id, name, fn, args, token)
+    carried, _ = lg_carry
+    spawner.open(child_lg(*carried), child_io())
+    end = functools.partial(_end, spawner)
+    task = _ThreadTask(_task_lg(*lg_carry), end, *call, token)
+    task.bind(spawner)
     task._context.run(task._run)
 
 
@@ -450,10 +473,16 @@ def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:
     return lg if derive_lg is None else LoggerFactory.derive(lg, derive_lg)
 
 
-def _report(task: _Task) -> None:
-    """Send *task*'s outcome to the parent, the link's last frame, then close
-    the link and stop rt-io (report_child())."""
-    report_child(_payload(task))
+def _end(spawner: _ChildSpawner, task: _Task) -> None:
+    """The child's call has ended: its token stops, telling the tasks it
+    spawned, which *spawner*'s stop waits for; then *task*'s outcome goes to
+    the parent, the link's last frame, and the link closes and rt-io stops
+    (report_child())."""
+    try:
+        task.token.stop()
+        spawner.stop()
+    finally:
+        report_child(_payload(task))
 
 
 def _payload(task: _Task) -> bytes:
