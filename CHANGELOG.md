@@ -13,18 +13,9 @@ For API stability guarantees and deprecation policy, see
 ### Added
 - `LogQueueListener.close(wait)`: handles every record queued before it, then closes the queue,
   holding the caller `wait` seconds at most; later calls wait for the same close.
-- `appinfra.runtime.Config`: a runtime's start method, forcing grace and stop timeout, all with
-  defaults; `Factory(lg, config).create(name)` builds one from the config's `runtime.<name>`,
-  overridable through `INFRA_RUNTIME_*` when loaded by `appinfra.config.Config`. The service
-  `Runtime` takes it as `config=`.
-- `appinfra.runtime`: `Task.kind` tells what a task runs as (`TaskKind`: loop, thread, process).
-  A process task's `Task.process` gives its child's `detail()` (pid, exit code, liveness) and
-  `terminate()`/`kill()`; `Runtime.process_context` and `process_context()` give the context its
-  children start in.
-- `Task.stop(timeout)`: a process task still running *timeout* seconds on is terminated, then
-  killed. The service `Runtime` stops an isolated service this way, waiting through it;
-  `RestartPolicy.stop_timeout` applies when it stops one on its own. `Runner.task` is the task of
-  its current step, setup or run.
+- `RestartPolicy.stop_timeout`: seconds an isolated service gets to end when the `Runtime` stops
+  it on its own, before its process is terminated, then killed. `Runner.task` is the task of its
+  current step, setup or run.
 - `pgserver.bind` sets the host address the port of the local dev server (`make pg.server.up`,
   `appinfra pg up`) listens on. `pgserver.pass`, set through `INFRA_PGSERVER_PASS`, makes the
   server require that password on its port; it takes effect on the next start, existing volumes
@@ -45,50 +36,20 @@ For API stability guarantees and deprecation policy, see
   stopped before it.
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
-- `appinfra.runtime`: `Runtime.spawn(fn, *args)` calls a function once as a task (an async one on
-  a shared event loop, any other on a thread of its own) and returns its `Task`: `wait()`, or
-  `await task` on any event loop, as often as wanted; `cancel()`, `alive()`, `detach()`. Inside a
-  task, `this_task()` returns its `TaskContext`: id, name, logger and token, and `spawn()` for
-  tasks told to stop when it ends (a `Spawner`, as `Runtime` is); a task its stop ended without a
-  result raises `StoppedError`. A task on a thread or the loop runs in a copy of the spawner's
-  `contextvars`.
-- `Runtime.spawn(..., derive_lg="worker")`: the task logs through `<runtime lg>/worker`, its own
-  logger; without it, through the runtime's. A process task's child logs too, its records emitted
-  by the parent's handlers.
-- `Runtime.spawn(..., name=, token=, done=)`: the task's name, on its thread and log records; its
-  token derives from the given one; its end (`TaskDone`: its name, result, or error as `wait()`
-  would raise it) is sent on a channel, a process Chan too.
-- `Runtime.spawn(fn, *args, process=True)`: the call runs in a child process, with the same `Task`;
-  the child's token stops with the task's. A child that exits without an outcome fails the task
-  with `ProcessExitError`.
-- `StopToken` (`appinfra.runtime`, also exported by `appinfra.service`): a one-way stop signal
-  that derives tokens stopped with it (`child()`), and is checked (`is_set()`) or waited on
-  (`wait()`).
-- `appinfra.runtime.Chan`: a one-way FIFO channel like Go's, with a capacity (0: hand-over;
-  None: unbounded, a send never waits, also from the event loop), `close()`, iteration and
-  `len()`, for thread tasks (`send`/`recv`) and loop tasks (`asend`/`arecv`) alike. A wait ends
-  with `StoppedError` when the task's token stops.
-- `appinfra.runtime.select()` / `aselect()`: wait on several channel cases (`ChanRecv`,
-  `ChanSend`) and complete exactly one, chosen at random among those ready, like Go's `select`.
-- `Chan(n, process=True)`: a channel process tasks can use. Handed to one, in its arguments or
-  inside a value sent on a process Chan, it arrives in the child as the same channel; each send
-  stores a pickled copy, and `select` works on it in the process that made it.
-- `appinfra.runtime`: one I/O thread per process serves every process task's link (its Chans,
-  stop, outcome and log records) and waits for its child, so a running child holds no thread in
-  the parent. `process.logs` sets where the children's records are handled: `thread` or `rt-io`.
-- `appinfra.runtime.Correlator`: request and reply over a message stream the caller owns, each
-  reply routed by a key it shares with its request; `submit()`, `stream()`, and `recv()` for the
-  rest. Takes the place of the removed `BufferedChannel`; a failed reply raises `ChanResponseError`.
+- `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
+  shared event loop, a thread of its own or a child process; `this_task()`, `StopToken`, `Chan`
+  and `select()` (across processes too), `Correlator` for request and reply over a caller's
+  transport, and `Config`. See `docs/api/runtime.md`.
 
 ### Changed
-- Every thread appinfra starts is named `appinfra-<pkg>-<role>`: `appinfra-rt-loop`,
-  `appinfra-rt-<id>[-<name>]` (thread and asyncio tasks, a process task's child),
-  `appinfra-lg-listen`, `appinfra-svc-health`, `appinfra-cfg-stop`.
+- Every thread appinfra starts is named `appinfra-<pkg>-<role>`: the log listener's is
+  `appinfra-lg-listen` (was unnamed), the config watcher's stop thread `appinfra-cfg-stop` (was
+  `config-watcher-stop`).
 - `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
   before `start()` does nothing. `stop()` closes the queue once its records are handled.
-- Process tasks start through `forkserver` instead of `spawn`: children share appinfra's modules,
-  imported once by the fork server, instead of each importing its own copy. The runtime sets the
-  server's process-wide preload. `Runtime.stop()` defaults to the config's `stop_timeout`.
+- An isolated service and the FastAPI server's subprocess start through `forkserver` by default,
+  as every process task does, instead of multiprocessing's default (`fork` on Linux before Python
+  3.14). The runtime sets the fork server's process-wide preload.
 - **Breaking:** the FastAPI server's subprocess runs as an isolated service of a service `Runtime`
   (its own, or one given with `.subprocess.with_runtime()`). `.subprocess.with_ipc()` takes no
   queues; `start_subprocess()` returns `None`, with `server.process`, `pid` and `is_running` for
@@ -168,8 +129,6 @@ For API stability guarantees and deprecation policy, see
   once, no longer next to a placeholder of the same name.
 - Service errors (`SetupError`, `RunError`, …) can be pickled, so they reach the parent intact
   from a process of their own.
-- An ended `appinfra.runtime` task, a failed `ready()` and a stopped service no longer keep their
-  arguments in a reference cycle: they are freed once dropped, not at the next garbage collection.
 - Timeouts from `safe_compile`/`safe_match`, shutdown phases and the database handler's critical
   flush are no longer lost when they fire inside a finalizer or gc callback, or are caught inside
   the block: the block raises.
