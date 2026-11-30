@@ -280,7 +280,9 @@ class TestResult:
         def holds(name: str, old: State, new: State) -> None:
             if new == State.RUNNING:
                 entered.set()
-                hold.wait(DUE)
+                # Only the finally below releases it: the runtime stays busy for
+                # as long as the assertion waits
+                hold.wait()
 
         def poll() -> None:
             with pytest.raises(TimeoutError):
