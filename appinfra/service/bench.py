@@ -58,7 +58,7 @@ class Minimal(AsyncService):
         """``minimal-<i>``."""
         return f"minimal-{self._i}"
 
-    async def run(self) -> None:  # type: ignore[override]
+    async def run(self) -> None:
         """Arrive, then park on the shared event."""
         self._arrivals.arrive()
         await self._shared.wait()
@@ -77,7 +77,7 @@ class Doubler(AsyncService):
         """``doubler``."""
         return "doubler"
 
-    async def run(self) -> None:  # type: ignore[override]
+    async def run(self) -> None:
         """Answer requests until stopped."""
         async for value, reply in self._requests:
             await reply.asend(value * 2)
@@ -262,7 +262,7 @@ class _Caller(AsyncService):
         """The Doubler it calls."""
         return ["doubler"]
 
-    async def run(self) -> None:  # type: ignore[override]
+    async def run(self) -> None:
         """Make the round trips, report their rate, then park until stopped."""
         try:
             began = time.perf_counter()

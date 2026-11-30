@@ -9,6 +9,7 @@ import pickle
 import pytest
 
 from appinfra.service import (
+    ChildFailedError,
     CycleError,
     DependencyFailedError,
     DependencyNotRunningError,
@@ -27,6 +28,7 @@ ERRORS = [
     DependencyNotRunningError("api", "db"),
     InvalidTransitionError("svc", State.CREATED, State.RUNNING),
     CycleError(["a", "b"]),
+    ChildFailedError("parent", "kid", None),
 ]
 
 
@@ -40,3 +42,19 @@ def test_an_error_survives_pickling(error: Exception) -> None:
     assert vars(copy).keys() == vars(error).keys()
     for name, value in vars(error).items():
         assert getattr(copy, name) == value
+
+
+def test_a_child_failure_keeps_the_childs_error() -> None:
+    """The child's error comes back as an equal copy: exceptions compare by
+    identity, so its type and args are checked."""
+    copy = pickle.loads(pickle.dumps(ChildFailedError("p", "kid", RuntimeError("x"))))
+    assert copy.child == "kid"
+    assert type(copy.error) is RuntimeError
+    assert copy.error.args == ("x",)
+    assert copy.__cause__ is copy.error
+
+
+def test_a_child_failure_without_an_error_has_no_cause() -> None:
+    copy = pickle.loads(pickle.dumps(ChildFailedError("p", "kid", None)))
+    assert copy.error is None
+    assert copy.__cause__ is None

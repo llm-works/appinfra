@@ -381,3 +381,22 @@ def test_a_stop_queued_before_a_finished_backoff_ends_the_restart() -> None:
     assert reply.recv(timeout=0) == 5.0  # the stop's span
     assert reply.recv(timeout=0) is None
     assert runner.name not in owner._runners
+
+
+def test_a_childs_result_wait_ends_once_its_parent_lists_it_no_more() -> None:
+    """The caller of the child's result() wakes as the wait closes: what it
+    reads of the parent then shows the child gone, as a stop's caller does."""
+    owner = Runtime(MagicMock())._owner
+    parent = _admit(owner, SimpleService("parent"), State.RUNNING)
+    child = _admit(owner, SimpleService("kid"), State.RUNNING)
+    child._state = State.STOPPED  # Private: the owner moves it
+    child._parent = parent
+    parent._children = [child]
+    listed: list[bool] = []
+    left = MagicMock()
+    left.close.side_effect = lambda: listed.append(child in parent.children)
+    owner._ends[child] = left
+
+    owner._drop(child)
+
+    assert listed == [False]

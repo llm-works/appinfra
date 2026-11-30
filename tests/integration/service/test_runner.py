@@ -206,12 +206,13 @@ class TestLifecycle:
         assert runner.state == State.FAILED
         assert "intentional failure" in str(runner.exception)
 
-    def test_a_run_returning_while_starting_fails_its_start(self, rt: Runtime) -> None:
+    def test_a_run_returning_while_starting_is_done(self, rt: Runtime) -> None:
+        """Returning by itself before a health check passed is a clean end:
+        ready() returns, as for any service that came up and ended."""
         runner = rt.spawn(NeverHealthy())
 
-        with pytest.raises(RunError, match="exited during startup"):
-            rt.ready(runner, timeout=5.0)
-        assert runner.state == State.FAILED
+        rt.ready(runner, timeout=5.0)
+        assert runner.state == State.DONE
 
     def test_a_service_not_healthy_in_time_fails(self, rt: Runtime) -> None:
         """ready() gives up on it, and its run ends: it fails and leaves."""

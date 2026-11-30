@@ -207,7 +207,8 @@ class Runtime:
             DependencyNotRunningError: If one still waits for a dependency.
             DependencyFailedError: If a dependency of one left the runtime first.
             SetupError: If one's setup() failed.
-            RunError: If one exited or was stopped while starting.
+            RunError: If one's run raised or was stopped while starting; one
+                that returned by itself is DONE, and ready() returns for it.
             HealthTimeoutError: If one is not healthy in time.
         """
         deadline = time.monotonic() + timeout

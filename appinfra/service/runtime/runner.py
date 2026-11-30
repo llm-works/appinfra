@@ -5,7 +5,13 @@
 
 from __future__ import annotations
 
-from ...runtime import Task
+import contextlib
+import time
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Any, Protocol
+
+from ...runtime import Chan, ChanClosedError, Task
 from ..base import AsyncService, ScheduledService, Service
 from ..errors import InvalidTransitionError
 from ..state import TRANSITIONS, RestartPolicy, State, StateHook
@@ -15,6 +21,31 @@ _DEFAULT_POLICY = RestartPolicy()
 
 # Where a run's teardown() stands; none is owed before the first run
 OWED, TEARING, TORN = 0, 1, 2
+
+# A run's result when it did not end by itself: it was told to stop, or raised
+UNSET: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class Returned:
+    """A service's end, as end_of() gives it: what its last run returned.
+    Wrapped, as an error given stands for itself: a run may return an
+    exception as its value."""
+
+    value: Any
+
+
+class _Ends(Protocol):
+    """The runtime that admitted a runner, as the runner asks it for its end."""
+
+    def ask_end(self, runner: Runner) -> Chan[Any]:
+        """A channel the answer comes on: the channel closed once *runner* has
+        left, or None if it has left already."""
+        ...
+
+    def end_of(self, runner: Runner) -> object:
+        """How *runner* ended, once it has left: Returned or an error."""
+        ...
 
 
 def _check_service(service: object) -> Service:
@@ -63,7 +94,9 @@ class Runner:
         "_hooks",
         "_retries",
         "_task",
-        "_error",
+        "_err",
+        "_err_tb",
+        "_result",
         "_teardown",
         "_owner",
         "_parent",
@@ -86,10 +119,12 @@ class Runner:
         self._hooks: list[StateHook] | None = None
         self._retries = 0
         self._task: Task | None = None  # the current step: setup or run
-        self._error: BaseException | None = None
+        self._err: BaseException | None = None  # set through _error
+        self._err_tb: TracebackType | None = None
+        self._result: Any = UNSET  # what the last run returned, if it ended by itself
         self._teardown = TORN
         # The runtime task that admitted it, which alone moves it; set there
-        self._owner: object = None
+        self._owner: _Ends | None = None
         # The service whose run spawned it, and those its own run spawned and
         # that are still in the runtime, in start order; set by that task.
         # Created by the first child: most services have none
@@ -123,8 +158,78 @@ class Runner:
 
     @property
     def exception(self) -> BaseException | None:
-        """What the service's last run raised, if anything."""
-        return self._error
+        """What the service's last run raised, or why it did not run (a failed
+        dependency, a child that failed it), if anything."""
+        return self._err
+
+    @property
+    def _error(self) -> BaseException | None:
+        """The error exception gives; the runtime's task sets it."""
+        return self._err
+
+    @_error.setter
+    def _error(self, error: BaseException | None) -> None:
+        # Its traceback as recorded, the run's own frames: each result() raises
+        # the error from it, as raising the one object again would add every
+        # earlier caller's frames to it
+        self._err = error
+        self._err_tb = None if error is None else error.__traceback__
+
+    def result(self, timeout: float | None = None) -> Any:
+        """Wait up to *timeout* seconds until the service has left the runtime
+        for good, then return what its last run returned. Called in a run, the
+        wait ends with StoppedError once that run is told to stop.
+
+        Raises:
+            Exception: What the service failed with (its run's error, a
+                SetupError, ChildFailedError, ...), if it failed.
+            StoppedError: If it was stopped; also as above.
+            TimeoutError: If it has not left in time.
+            RuntimeError: If it was never spawned, or from a state hook.
+        """
+        owner = self._admitted()
+        # One deadline for both waits: the runtime's answer, then the end
+        deadline = _deadline(timeout)
+        left: Chan[None] | None = owner.ask_end(self).recv(timeout=_rest(deadline))
+        if left is not None:
+            # Nothing is sent on it: the wait ends as it closes, or times out
+            with contextlib.suppress(ChanClosedError):
+                left.recv(timeout=_rest(deadline))
+        return self._ended(owner.end_of(self))
+
+    async def aresult(self, timeout: float | None = None) -> Any:
+        """result(), awaited on the event loop.
+
+        Raises:
+            As result().
+        """
+        owner = self._admitted()
+        deadline = _deadline(timeout)
+        reply = owner.ask_end(self)
+        left: Chan[None] | None = await reply.arecv(timeout=_rest(deadline))
+        if left is not None:
+            with contextlib.suppress(ChanClosedError):
+                await left.arecv(timeout=_rest(deadline))
+        return self._ended(owner.end_of(self))
+
+    def _ended(self, outcome: object) -> Any:
+        """What the service's end says, as _ended() raises it; its recorded
+        error from the traceback recorded with it."""
+        error = self._err
+        if error is not None and outcome is error:
+            error.with_traceback(self._err_tb)
+        return _ended(outcome)
+
+    def _admitted(self) -> _Ends:
+        """The runtime that admitted the service, which result() asks.
+
+        Raises:
+            RuntimeError: If it was never spawned.
+        """
+        owner = self._owner
+        if owner is None:
+            raise RuntimeError(f"service '{self.name}' was never spawned")
+        return owner
 
     @property
     def task(self) -> Task | None:
@@ -199,3 +304,27 @@ class Runner:
                     "state hook failed", extra={"exception": e, "hook": hook}
                 )
         return old
+
+
+def _deadline(timeout: float | None) -> float | None:
+    """When a wait of *timeout* seconds from now ends (time.monotonic()); None
+    for no limit."""
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def _rest(deadline: float | None) -> float | None:
+    """Seconds left until *deadline*, none below 0; None for no limit."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _ended(outcome: object) -> Any:
+    """What a service's end says: the value returned, or its error raised."""
+    if isinstance(outcome, Returned):
+        return outcome.value
+    assert isinstance(outcome, BaseException), "end_of() gives one of the two"
+    try:
+        raise outcome
+    finally:
+        # Its traceback holds this frame: holding it in turn, the frame would
+        # keep it and the caller's frames in a cycle
+        del outcome

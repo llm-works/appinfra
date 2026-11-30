@@ -28,7 +28,7 @@ class State(Enum):
 TRANSITIONS: dict[State, set[State]] = {
     State.CREATED: {State.INITD, State.FAILED, State.DONE},
     State.INITD: {State.STARTING, State.DONE},
-    State.STARTING: {State.RUNNING, State.FAILED, State.STOPPING},
+    State.STARTING: {State.RUNNING, State.FAILED, State.STOPPING, State.DONE},
     State.RUNNING: {State.IDLE, State.STOPPING, State.FAILED, State.DONE},
     State.IDLE: {State.RUNNING, State.STOPPING, State.FAILED},
     State.STOPPING: {State.STOPPED, State.FAILED, State.DONE},
