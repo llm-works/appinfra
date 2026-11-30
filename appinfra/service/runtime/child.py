@@ -18,11 +18,12 @@ from ..errors import SetupError
 HEALTH_INTERVAL = 0.1
 
 
-def main(service: Service, healthy: Any, log_config: dict[str, Any]) -> None:
+def main(service: Service, healthy: Any, log_config: dict[str, Any]) -> Any:
     """The run of an isolated service, in its child process: set up, run, and
     tear down there, with a logger forwarding to the parent's (*log_config*).
     The service's stopping token is this task's, which the parent's stop
-    stops. *healthy* is set once is_healthy() reports it.
+    stops. *healthy* is set once is_healthy() reports it. Returns what run()
+    returned, back in the parent pickled, as the service's result.
 
     Raises:
         SetupError: If setup() fails; what is_healthy() raised, which ends the
@@ -46,7 +47,7 @@ def main(service: Service, healthy: Any, log_config: dict[str, Any]) -> None:
         daemon=True,
     ).start()
     try:
-        service.run()
+        result = service.run()
     finally:
         with ending:
             token.stop()
@@ -56,6 +57,7 @@ def main(service: Service, healthy: Any, log_config: dict[str, Any]) -> None:
             lg.warning("teardown failed", extra={"exception": e})
     if failed:
         raise failed[0]
+    return result
 
 
 def wait_healthy(healthy: Any) -> bool:

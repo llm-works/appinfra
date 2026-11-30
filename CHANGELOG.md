@@ -31,7 +31,8 @@ For API stability guarantees and deprecation policy, see
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
   `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order. A
-  service that fails while running is restarted per its policy. A running service spawns
+  service that fails while running is restarted per its policy; what a run returns by itself is
+  its result, `Runner.result()` / `aresult()` once it has left. A running service spawns
   children (`Service.spawn()`, `aspawn()`), up to 32 levels deep, that never outlive its run,
   stopped before it; a child that fails for good fails its parent with `ChildFailedError`.
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service

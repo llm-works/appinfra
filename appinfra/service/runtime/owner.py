@@ -41,7 +41,7 @@ from ..errors import (
 from ..state import State
 from . import child as child_process
 from .deps import Dependencies
-from .runner import OWED, TEARING, TORN, Runner
+from .runner import OWED, TEARING, TORN, UNSET, Returned, Runner
 
 # States in which a service has started and is, or was, healthy
 UP = (State.RUNNING, State.IDLE, State.DONE)
@@ -72,6 +72,14 @@ class Spawn:
 
 @dataclass(frozen=True, slots=True)
 class Ready:
+    runner: Runner
+    reply: Chan[Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Ended:
+    """A result() asks for *runner*'s end: answered once it left for good."""
+
     runner: Runner
     reply: Chan[Any]
 
@@ -173,7 +181,18 @@ class Owner:
         self._deps = Dependencies(self._runners)
         self._isolated: set[Runner] = set()
         self._children: dict[Runner, _Child] = {}
+        self._init_waits()
+        self._health: dict[str, int] = {}  # health task ids, by service
+        self._tearing: dict[str, int] = {}  # teardown task ids, by service
+        self._backoffs: dict[str, Task] = {}  # waiting out a restart's backoff
+        self._restarting: set[str] = set()
+        self._shutdown: _Shutdown | None = None
+        self._task_id: int | None = None  # serve()'s, once it runs
+
+    def _init_waits(self) -> None:
+        """The requests waiting on a service, and what they will be told."""
         self._ready: dict[Runner, list[Chan[Any]]] = {}  # ready() waiting
+        self._ends: dict[Runner, list[Chan[Any]]] = {}  # result() waiting
         self._stops: dict[Runner, list[Chan[Any]]] = {}  # stops waiting
         self._stop_asked: set[Runner] = set()  # stopped during setup
         self._expired: set[Runner] = set()  # a ready() gave up during setup
@@ -182,11 +201,30 @@ class Owner:
         self._failures: weakref.WeakKeyDictionary[Runner, BaseException] = (
             weakref.WeakKeyDictionary()
         )
-        self._health: dict[str, int] = {}  # health task ids, by service
-        self._tearing: dict[str, int] = {}  # teardown task ids, by service
-        self._backoffs: dict[str, Task] = {}  # waiting out a restart's backoff
-        self._restarting: set[str] = set()
-        self._shutdown: _Shutdown | None = None
+
+    # -- asked from any thread --------------------------------------------------------
+
+    def ask_end(self, runner: Runner) -> Chan[Any]:
+        """A channel *runner*'s end comes on once it has left the runtime for
+        good: Returned(value), or the error it failed or was stopped with.
+        Asked of serve(); once it has ended, every service has left, and the
+        channel holds the end at once.
+
+        Raises:
+            RuntimeError: On serve()'s own task (a state hook): it would wait
+                for an answer only it gives.
+        """
+        if self._task_id is not None and _task_id() == self._task_id:
+            raise RuntimeError(
+                f"result() of '{runner.name}' called from a state hook: hooks run "
+                "on the runtime's own task, which answers it"
+            )
+        reply: Chan[Any] = Chan(1)
+        try:
+            self._inbox.send(Ended(runner, reply))
+        except ChanClosedError:
+            _reply(reply, _end_of(runner))
+        return reply
 
     # -- read once serve() has ended ------------------------------------------------
 
@@ -207,6 +245,7 @@ class Owner:
         error; the next message is handled regardless. The spawn handle is
         set here, in this task's context, which each step's task copies."""
         _SPAWNER.set(self._spawner)
+        self._task_id = this_task().id
         with contextlib.suppress(StoppedError):
             for message in self._inbox:
                 try:
@@ -268,6 +307,14 @@ class Owner:
         else:
             self._ready.setdefault(runner, []).append(m.reply)
             self._watch(runner)
+
+    def _on_ended(self, m: Ended) -> None:
+        """A result(): answered now if the runner has left, else once it does
+        (_drop())."""
+        if self._runners.get(m.runner.name) is not m.runner:
+            _reply(m.reply, _end_of(m.runner))
+        else:
+            self._ends.setdefault(m.runner, []).append(m.reply)
 
     def _on_give_up(self, m: GiveUp) -> None:
         """A ready() timed out: its wait is taken back, then name the missing
@@ -510,6 +557,10 @@ class Owner:
         runner._task = None
         if m.error is not None and not isinstance(m.error, StoppedError):
             runner._error = m.error
+        # A result only from a run that ended by itself: one told to stop, or
+        # ended by a failed health check or a ready() given up on, has none
+        ended_itself = m.error is None and not runner.service.stopping.is_set()
+        runner._result = m.result if ended_itself else UNSET
         _end_token(runner)
         # A check blocked in is_healthy() outlives the run: what it reports
         # later is the ended run's, and the next start gets a check of its own
@@ -564,7 +615,13 @@ class Owner:
             return
         old = runner.state
         to = {State.STOPPING: State.STOPPED, State.STARTING: State.FAILED}.get(old)
-        if old in (State.RUNNING, State.IDLE):
+        if (
+            old == State.STARTING
+            and runner._error is None
+            and runner._result is not UNSET
+        ):
+            to = State.DONE  # returned before its health check passed: a clean end
+        elif old in (State.RUNNING, State.IDLE):
             to = State.DONE if runner._error is None else State.FAILED
         elif old == State.CREATED:  # set up, then its dependency left
             to = State.FAILED
@@ -575,7 +632,7 @@ class Owner:
     def _ended(self, runner: Runner, old: State, new: State) -> None:
         """Act on a settled run: answer the waits, restart a failed service the
         policy allows, else take it out of the runtime."""
-        if old in (State.STARTING, State.CREATED):
+        if old in (State.STARTING, State.CREATED) and new != State.DONE:
             self._fail(runner, _startup_error(runner))
         # Answered once out of the runtime and its parent's children: what a
         # caller reads then shows it gone
@@ -1013,7 +1070,10 @@ class Owner:
 
     def _fail(self, runner: Runner, error: BaseException) -> None:
         """*runner* will not run: tell the ready() calls waiting, or keep
-        *error* for the next one."""
+        *error* for the next one. A runner without an error of its own (a
+        failed dependency, a refusal) takes *error*, its result() raises."""
+        if runner._error is None:
+            runner._error = error
         waiting = self._ready.pop(runner, None)
         if waiting is None:
             self._failures[runner] = error
@@ -1066,6 +1126,8 @@ class Owner:
             outcome = None if runner.state in UP else _startup_error(runner)
             for reply in self._ready.pop(runner):
                 _reply(reply, outcome)
+        for reply in self._ends.pop(runner, ()):
+            _reply(reply, _end_of(runner))
         parent = runner._parent
         if parent is not None:
             # Last: a drain the parent waits on may go on from here
@@ -1096,6 +1158,7 @@ class Owner:
 _HANDLERS: dict[type, Callable[[Owner, Any], None]] = {
     Spawn: Owner._on_spawn,
     Ready: Owner._on_ready,
+    Ended: Owner._on_ended,
     GiveUp: Owner._on_give_up,
     StopService: Owner._on_stop_service,
     Stop: Owner._on_stop,
@@ -1186,7 +1249,8 @@ def _back_off(delay: float) -> None:
 def _startup_error(runner: Runner) -> BaseException:
     """Why *runner*, no longer starting, did not become healthy."""
     error = runner.exception
-    if isinstance(error, (SetupError, DependencyFailedError)):
+    # A RunError is one already: _fail() keeps the first it is given
+    if isinstance(error, (SetupError, DependencyFailedError, RunError)):
         return error
     if runner.state != State.FAILED:
         return RunError(runner.name, "stopped during startup")
@@ -1195,6 +1259,27 @@ def _startup_error(runner: Runner) -> BaseException:
     failure = RunError(runner.name, f"exited during startup: {error}")
     failure.__cause__ = error
     return failure
+
+
+def _task_id() -> int | None:
+    """The id of the task the caller runs in; None outside any task."""
+    try:
+        return this_task().id
+    except RuntimeError:
+        return None
+
+
+def _end_of(runner: Runner) -> object:
+    """How *runner*, gone from the runtime, ended, as result() replies:
+    Returned(value) if DONE, StoppedError if STOPPED, else its error."""
+    if runner.state == State.DONE:
+        return Returned(None if runner._result is UNSET else runner._result)
+    if runner.state == State.STOPPED:
+        return StoppedError(f"service '{runner.name}' was stopped")
+    if runner.state == State.FAILED:
+        return runner.exception or _startup_error(runner)
+    # Left behind by a stop that gave up on it: the runtime has stopped
+    return RunError(runner.name, "the runtime stopped before it ended")
 
 
 def _reply(reply: Chan[Any], value: object) -> None:

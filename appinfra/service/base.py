@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextvars
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..log import Logger
 from ..runtime import StopToken
@@ -193,13 +193,16 @@ class Service(ABC):
         return []
 
     @abstractmethod
-    def run(self) -> None:
-        """Do the service's work, blocking until it is stopped.
+    def run(self) -> Any:
+        """Do the service's work, blocking until it is stopped, or until the
+        work is done.
 
         The runtime calls it once, and it returns once ``self.stopping`` is set.
         In the runtime's process, a stop also calls teardown() while run()
         still runs, so a run() blocked elsewhere can be released there; in a
-        process of its own, teardown() runs there after run() returns.
+        process of its own, teardown() runs there after run() returns. A run
+        that returns by itself ends the service DONE, and what it returned is
+        its result (Runner.result()); one told to stop has none.
         """
         ...
 
@@ -274,8 +277,9 @@ class AsyncService(Service):
     # A coroutine, unlike Service.run(): the runtime runs it on its event loop,
     # and never in a process of its own
     @abstractmethod
-    async def run(self) -> None:  # type: ignore[override]
-        """Do the service's work until it returns or is cancelled."""
+    async def run(self) -> Any:
+        """Do the service's work until it returns or is cancelled; what it
+        returns is its result, as for Service.run()."""
         ...
 
 

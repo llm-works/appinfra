@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
-from ...runtime import Task
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from ...runtime import Chan, Task
 from ..base import AsyncService, ScheduledService, Service
 from ..errors import InvalidTransitionError
 from ..state import TRANSITIONS, RestartPolicy, State, StateHook
@@ -15,6 +18,26 @@ _DEFAULT_POLICY = RestartPolicy()
 
 # Where a run's teardown() stands; none is owed before the first run
 OWED, TEARING, TORN = 0, 1, 2
+
+# A run's result when it did not end by itself: it was told to stop, or raised
+UNSET: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class Returned:
+    """A service's end, as a result() reply carries it: what its last run
+    returned. Wrapped, as an error replied stands for itself: a run may return
+    an exception as its value."""
+
+    value: Any
+
+
+class _Ends(Protocol):
+    """The runtime that admitted a runner, as the runner asks it for its end."""
+
+    def ask_end(self, runner: Runner) -> Chan[Any]:
+        """A channel the end of *runner* comes on, once it has left."""
+        ...
 
 
 def _check_service(service: object) -> Service:
@@ -64,6 +87,7 @@ class Runner:
         "_retries",
         "_task",
         "_error",
+        "_result",
         "_teardown",
         "_owner",
         "_parent",
@@ -87,9 +111,10 @@ class Runner:
         self._retries = 0
         self._task: Task | None = None  # the current step: setup or run
         self._error: BaseException | None = None
+        self._result: Any = UNSET  # what the last run returned, if it ended by itself
         self._teardown = TORN
         # The runtime task that admitted it, which alone moves it; set there
-        self._owner: object = None
+        self._owner: _Ends | None = None
         # The service whose run spawned it, and those its own run spawned and
         # that are still in the runtime, in start order; set by that task.
         # Created by the first child: most services have none
@@ -123,8 +148,38 @@ class Runner:
 
     @property
     def exception(self) -> BaseException | None:
-        """What the service's last run raised, if anything."""
+        """What the service's last run raised, or why it did not run (a failed
+        dependency, a child that failed it), if anything."""
         return self._error
+
+    def result(self, timeout: float | None = None) -> Any:
+        """Wait up to *timeout* seconds until the service has left the runtime
+        for good, then return what its last run returned. Called in a run, the
+        wait ends with StoppedError once that run is told to stop.
+
+        Raises:
+            Exception: What the service failed with (its run's error, a
+                SetupError, ChildFailedError, ...), if it failed.
+            StoppedError: If it was stopped; also as above.
+            TimeoutError: If it has not left in time.
+            RuntimeError: If it was never spawned, or from a state hook.
+        """
+        return _ended(self._end().recv(timeout=timeout))
+
+    async def aresult(self, timeout: float | None = None) -> Any:
+        """result(), awaited on the event loop.
+
+        Raises:
+            As result().
+        """
+        return _ended(await self._end().arecv(timeout=timeout))
+
+    def _end(self) -> Chan[Any]:
+        """The channel the service's end comes on, asked of its runtime."""
+        owner = self._owner
+        if owner is None:
+            raise RuntimeError(f"service '{self.name}' was never spawned")
+        return owner.ask_end(self)
 
     @property
     def task(self) -> Task | None:
@@ -199,3 +254,16 @@ class Runner:
                     "state hook failed", extra={"exception": e, "hook": hook}
                 )
         return old
+
+
+def _ended(outcome: object) -> Any:
+    """What a result() reply says: the value returned, or its error raised."""
+    if isinstance(outcome, Returned):
+        return outcome.value
+    assert isinstance(outcome, BaseException), "the runtime replies with one of the two"
+    try:
+        raise outcome
+    finally:
+        # Its traceback holds this frame: holding it in turn, the frame would
+        # keep it and the caller's frames in a cycle
+        del outcome

@@ -257,6 +257,15 @@ needed. `rt.services` maps the names of the services in the runtime to their run
 `stop_service(runner, timeout=5.0)` stops one service and waits until it has ended and been torn
 down; it then leaves the runtime.
 
+`runner.result(timeout=None)`, or `await runner.aresult(timeout=None)`, waits until the service
+has left the runtime for good and returns what its last run returned: a run that returns by
+itself ends the service `DONE`, before or after its health check passed. A service that failed
+raises its error (the run's, `SetupError`, `ChildFailedError`, ...), one that was stopped
+`StoppedError`, and one still in the runtime at the timeout `TimeoutError`. Called in a run, the
+wait also ends with `StoppedError` once that run is told to stop. The result stays on the runner
+the caller holds; the runtime keeps nothing of a service once it has left. An isolated service's
+result comes back pickled.
+
 ### Isolated services
 
 `isolate=True` runs the service in a child process started with the `spawn` method: `setup()`,
@@ -288,8 +297,9 @@ class Api(Service):
   runner `CREATED`, and starts as soon as the last of them reaches `RUNNING`. The runtime checks
   the health of a service others wait on, so a chain moves on without `ready()`.
 - **`ready(*runners, timeout=30.0)`** waits until each is healthy, *timeout* in all, and raises how
-  a start failed: `SetupError` if `setup()` failed, `RunError` if the run ended or was stopped
+  a start failed: `SetupError` if `setup()` failed, `RunError` if the run raised or was stopped
   while starting, `HealthTimeoutError` if it is not healthy in time (its run is then ended). A
+  run that returns by itself while starting ends `DONE`, and `ready()` returns for it. A
   service still waiting for a dependency raises `DependencyNotRunningError`, which names it.
 - **Health is checked while something waits.** Only `ready()`, a service waiting on it, or a
   restart under way moves a service from `STARTING` to `RUNNING`.
@@ -408,7 +418,7 @@ rt.spawn(service, policy=policy)
 | Error | When Raised |
 |-------|-------------|
 | `SetupError` | `setup()` failed; from `ready()`. Any other exception from `setup()` becomes one, caused by it |
-| `RunError` | The run ended or was stopped while starting, or the runtime stopped before the service started |
+| `RunError` | The run raised or was stopped while starting, or the runtime stopped before the service started |
 | `HealthTimeoutError` | Service doesn't become healthy |
 | `InvalidTransitionError` | Invalid state transition attempted |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
