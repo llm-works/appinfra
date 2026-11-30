@@ -130,8 +130,9 @@ class _Entry(Waiter):
         self.select = select
         self.index = index
         self.chan = case.chan
-        recv = isinstance(case, Recv)
-        self.queue: deque[Waiter] = self.chan._receivers if recv else self.chan._senders
+        # Made under the channel's lock: start() holds it
+        sending = not isinstance(case, Recv)
+        self.queue: deque[Waiter] = self.chan._queue(sending)
 
     def claim(self) -> bool:
         """Win the select for this case, unless it was won or ended already."""

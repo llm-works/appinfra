@@ -182,7 +182,6 @@ class Home:
                 home is, before the call would park.
         """
         sending = call.op == "send"
-        queue = chan._senders if sending else chan._receivers
         with chan._lock:
             if sending:
                 done, value, seq = chan._put(args[0]), None, 0
@@ -194,6 +193,7 @@ class Home:
             if call.timeout == 0:
                 self._post(_error(call, TimeoutError("channel not ready")))
                 return
+            queue = chan._queue(sending)
             waiter = _CallWaiter(self, call, chan, queue, args[0] if sending else None)
             with self._lock:
                 # A close since _call() found the Chan: parked, the call would

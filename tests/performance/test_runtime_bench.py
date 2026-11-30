@@ -27,8 +27,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Runtime
+from appinfra.runtime import Chan, Runtime
 from appinfra.runtime.bench import (
+    bytes_per,
     loop_cost,
     loop_rates,
     loop_round_trip_rate,
@@ -62,6 +63,9 @@ PROCESS_CEILING = 256 * 2**20
 # Linux. Forked from a fork server that imported the runtime, about 5 MiB; a
 # child that imports its own copy, as one the spawn method starts, about 22
 PRIVATE_CEILING = 12 * 2**20
+# What a channel only made and closed may cost, as a done signal is: its own
+# slots and lock, no containers until it is used
+CHAN_CEILING = 400
 # Seconds of wall time over which idle CPU is measured: long enough to catch two
 # wakeups of a receive that polled every 0.1 s
 IDLE_WINDOW = 0.2
@@ -150,6 +154,22 @@ class TestTaskCost:
 
         print(f"\nround trips: {trips:,.0f}/s")
         assert trips > floor, f"{trips:,.0f} round trips/s"
+
+
+class TestChanCost:
+    def test_memory_per_closed_chan(self):
+        """A Chan(0) made and closed, never sent on: a done signal."""
+
+        def closed() -> list[Chan[None]]:
+            chans: list[Chan[None]] = [Chan(0) for _ in range(TASKS)]
+            for chan in chans:
+                chan.close()
+            return chans
+
+        size, _ = bytes_per(closed, TASKS)
+
+        print(f"\na Chan(0) made and closed ({TASKS:,}): {size:,.0f} B each")
+        assert size <= CHAN_CEILING, f"{size:,.0f} B per channel"
 
 
 class TestThreadCost:
