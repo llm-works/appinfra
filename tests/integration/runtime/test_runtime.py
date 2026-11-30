@@ -406,7 +406,7 @@ class TestThreadTask:
     def test_its_thread_name_carries_its_id(self, rt):
         """A thread dump ties the thread to the task's log records."""
         t = rt.spawn(lambda: threading.current_thread().name)
-        assert t.wait(timeout=5.0) == f"appinfra-task-{t.id}"
+        assert t.wait(timeout=5.0) == f"appinfra-rt-{t.id}"
 
     def test_cancel_stops_its_token(self, rt):
         fn = WaitsForStop()
@@ -563,7 +563,7 @@ class TestNames:
 
         t = rt.spawn(async_mine if on_loop else mine, name="db")
         assert t.name == "db"
-        assert t.wait(timeout=5.0) == f"appinfra-task-{t.id}-db"
+        assert t.wait(timeout=5.0) == f"appinfra-rt-{t.id}-db"
         assert repr(t) == f"<Task {t.id} db ended>"
 
     def test_an_unnamed_task_has_no_name(self, rt):

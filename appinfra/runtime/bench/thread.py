@@ -71,7 +71,12 @@ def _start_plain(count: int) -> _Parked:
     not all start, those that did are released: nothing else sets their event."""
     arrivals, event = ThreadArrivals(count), threading.Event()
     plain = [
-        threading.Thread(target=_parked, args=(arrivals, event), daemon=True)
+        threading.Thread(
+            target=_parked,
+            args=(arrivals, event),
+            name="appinfra-rt-bench-park",
+            daemon=True,
+        )
         for _ in range(count)
     ]
     try:

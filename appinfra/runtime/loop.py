@@ -18,7 +18,7 @@ from .stop import StopToken
 from .task import TaskKind, _label, _past_own_frames, _Task
 
 # Prefixed, as the stdlib names the threads it creates: a thread dump shows whose it is
-THREAD_NAME = "appinfra-loop"
+THREAD_NAME = "appinfra-rt-loop"
 
 
 class LoopHost:

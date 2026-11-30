@@ -42,7 +42,7 @@ def main(service: Service, healthy: Any, log_config: dict[str, Any]) -> None:
     threading.Thread(
         target=_report_health,
         args=(lg, service, healthy, failed, ending),
-        name="health",
+        name="appinfra-svc-health",
         daemon=True,
     ).start()
     try:

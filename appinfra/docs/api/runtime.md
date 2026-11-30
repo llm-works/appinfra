@@ -254,8 +254,8 @@ cancelled, with `CancelledError` at the `await` it is parked on. Every channel w
 
 ### Spawn options
 
-**`name=`** names the task: its thread or asyncio task (`appinfra-task-7-db`), the `task_name`
-field of its log records, and its `TaskDone`.
+**`name=`** names the task: its thread, asyncio task or child process (`appinfra-rt-7-db`),
+the `task_name` field of its log records, and its `TaskDone`.
 
 **`token=`** derives the task's token from the given one instead of the spawner's. A layer that
 runs its own units as tasks stops them with its own tokens; `Runtime.stop()` still stops them.

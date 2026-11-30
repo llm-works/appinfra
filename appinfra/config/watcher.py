@@ -343,7 +343,7 @@ class ConfigWatcher:
     def _stop_bounded(self, observer: Any) -> bool:
         """Run observer.stop() for at most the stop bound; whether it returned."""
         stopper = threading.Thread(
-            target=observer.stop, name="config-watcher-stop", daemon=True
+            target=observer.stop, name="appinfra-cfg-stop", daemon=True
         )
         stopper.start()
         stopper.join(timeout=_OBSERVER_STOP_TIMEOUT_S)

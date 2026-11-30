@@ -398,7 +398,7 @@ class TaskProcess:
 def _label(task_id: int, name: str | None) -> str:
     """The name of a task's thread or asyncio task: prefixed, so a thread dump
     shows whose it is, and carrying the id the runtime's log records carry."""
-    label = f"appinfra-task-{task_id}"
+    label = f"appinfra-rt-{task_id}"
     return label if name is None else f"{label}-{name}"
 
 

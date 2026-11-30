@@ -401,8 +401,18 @@ def _start_readers(
     out_chunks: list[str] = []
     err_chunks: list[str] = []
     readers = [
-        threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True),
-        threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True),
+        threading.Thread(
+            target=_drain,
+            args=(proc.stdout, out_chunks),
+            name="appinfra-scripts-drain",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_drain,
+            args=(proc.stderr, err_chunks),
+            name="appinfra-scripts-drain",
+            daemon=True,
+        ),
     ]
     for reader in readers:
         reader.start()

@@ -81,6 +81,9 @@ For API stability guarantees and deprecation policy, see
   rest. Takes the place of the removed `BufferedChannel`; a failed reply raises `ChanResponseError`.
 
 ### Changed
+- Every thread appinfra starts is named `appinfra-<pkg>-<role>`: `appinfra-rt-loop`,
+  `appinfra-rt-<id>[-<name>]` (thread and asyncio tasks, a process task's child),
+  `appinfra-lg-listen`, `appinfra-svc-health`, `appinfra-cfg-stop`.
 - `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
   before `start()` does nothing. `stop()` closes the queue once its records are handled.
 - Process tasks start through `forkserver` instead of `spawn`: children share appinfra's modules,
