@@ -42,9 +42,9 @@ For API stability guarantees and deprecation policy, see
   transport, and `Config`. See `docs/api/runtime.md`.
 
 ### Changed
-- Every thread appinfra starts is named `appinfra-<pkg>-<role>`: the log listener's is
-  `appinfra-lg-listen` (was unnamed), the config watcher's stop thread `appinfra-cfg-stop` (was
-  `config-watcher-stop`).
+- The log listener's thread is named `appinfra-lg-listen` (was unnamed), the config watcher's
+  stop thread `appinfra-cfg-stop` (was `config-watcher-stop`), after the `appinfra-<pkg>-<role>`
+  convention appinfra's threads follow.
 - `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
   before `start()` does nothing. `stop()` closes the queue once its records are handled.
 - An isolated service and the FastAPI server's subprocess start through `forkserver` by default,
