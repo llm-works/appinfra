@@ -247,7 +247,7 @@ class _Select:
         if isinstance(fired, _Entry) and fired.queue is fired.chan._receivers:
             with fired.chan._lock:  # the claim and the hand-over hold it
                 if fired.outcome is Outcome.DONE:
-                    fired.chan._return(fired.value, fired.seq, counted=True)
+                    fired.chan._return(fired.value, fired.seq)
 
     def unqueue(self) -> None:
         """Take every entry still queued out of its channel: a select in a

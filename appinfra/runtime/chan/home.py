@@ -272,7 +272,7 @@ class Home:
             chan = self._handed.pop(frame.call_id, None)
         if chan is not None:  # None once the link ended: out of flight already
             with chan._lock:
-                chan._return(value, frame.seq, counted=True)
+                chan._return(value, frame.seq)
 
     def _track(self, call_id: int, chan: Chan[Any], *, counted: bool) -> None:
         """The value of the receive *call_id* goes to the other side: in

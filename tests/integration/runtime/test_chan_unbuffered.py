@@ -244,7 +244,7 @@ def wait_until(condition: Callable[[], bool]) -> bool:
     return True
 
 
-# -- A: thread and loop sides ------------------------------------------------
+# -- thread and loop sides ---------------------------------------------------
 
 
 class TestThreadsAndLoop:
@@ -269,7 +269,7 @@ class TestThreadsAndLoop:
         rounds(scenario, ROUNDS)
 
 
-# -- B: timeouts racing the hand-off -----------------------------------------
+# -- timeouts racing the hand-off --------------------------------------------
 
 
 def polling_sender(
@@ -402,7 +402,7 @@ class TestTimeouts:
         rounds(scenario, ROUNDS)
 
 
-# -- C: stops racing the hand-off --------------------------------------------
+# -- stops racing the hand-off -----------------------------------------------
 
 
 class Stoppable:
@@ -486,7 +486,7 @@ class TestStops:
         rounds(scenario, ROUNDS)
 
 
-# -- D: select ---------------------------------------------------------------
+# -- select ------------------------------------------------------------------
 
 
 def select_sender(
@@ -563,7 +563,7 @@ class TestSelect:
         rounds(scenario, ROUNDS)
 
 
-# -- E: arrival order --------------------------------------------------------
+# -- arrival order -----------------------------------------------------------
 
 
 def _parked(ch: Chan[Any], senders: int = 0, receivers: int = 0) -> bool:
@@ -605,7 +605,7 @@ class TestArrivalOrder:
             t.wait(DUE)
 
 
-# -- F: task ends on an unbuffered done --------------------------------------
+# -- task ends on an unbuffered done -----------------------------------------
 
 
 def _ends_with(i: int) -> int:
@@ -661,7 +661,7 @@ class TestTaskEnds:
         assert _parked(done)
 
 
-# -- G: Pool with no queue ---------------------------------------------------
+# -- Pool with no queue ------------------------------------------------------
 
 
 class PoolRound:
@@ -748,7 +748,7 @@ class TestPoolWithoutQueue:
         rounds(scenario, ROUNDS)
 
 
-# -- H: across processes -----------------------------------------------------
+# -- across processes --------------------------------------------------------
 
 
 # The children run these by name: module level, as the start method needs

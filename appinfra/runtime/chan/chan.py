@@ -100,9 +100,9 @@ class Chan(Generic[T]):
         self._given_back: deque[tuple[int, T]] = _UNUSED
         self._sent = 0  # values put so far, numbering them in send order
         self._closed = False
-        # Values handed to waiting receivers that may still give them back
-        # (Waiter.gives_back): until each is kept or back, a closed channel is
-        # not drained, and its receivers wait instead of ending
+        # Values handed to waiting receivers, which may still give them back
+        # (_hand()): until each is kept or back, a closed channel is not
+        # drained, and its receivers wait instead of ending
         self._inflight = 0
         # Waiters in the order they came. A waiter that leaves early (timeout,
         # stop, cancel) is removed in O(n); handing over pops the first
@@ -401,13 +401,12 @@ class Chan(Generic[T]):
                 queue.remove(waiter)
                 waiter.settle(Outcome.GONE)
             elif waiter.outcome is Outcome.DONE and queue is self._receivers:
-                self._return(waiter.value, waiter.seq, counted=waiter.gives_back)
+                self._return(waiter.value, waiter.seq)
 
-    def _return(self, value: Any, seq: int, *, counted: bool) -> None:
+    def _return(self, value: Any, seq: int) -> None:
         """Put *value*, number *seq* in the send order, back to be received
-        in that order; *counted* if it was in flight. Under the lock."""
-        if counted:
-            self._inflight -= 1
+        in that order: out of flight, given back. Under the lock."""
+        self._inflight -= 1
         receiver = _first(self._receivers)
         if receiver is not None:
             # Receivers wait only while nothing is given back: it is next
@@ -418,9 +417,10 @@ class Chan(Generic[T]):
 
     def _hand(self, receiver: Waiter, value: Any, seq: int) -> None:
         """Hand *value*, number *seq* in the send order, to a waiting
-        *receiver*: in flight if it may give it back. Under the lock."""
-        if receiver.gives_back:
-            self._inflight += 1
+        *receiver*: in flight until the receiving side keeps it (_kept()) or
+        gives it back (_return()), as one cancelled before it resumes does, or
+        a call from another process whose caller left. Under the lock."""
+        self._inflight += 1
         receiver.value = value
         receiver.seq = seq
         receiver.settle(Outcome.DONE)
