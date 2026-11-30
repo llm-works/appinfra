@@ -13,6 +13,7 @@ import functools
 import inspect
 import multiprocessing as mp
 import operator
+import pickle
 import threading
 import time
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from typing import Any, final
 from ..log import Logger, LoggerFactory
 from .chan import Chan, ClosedError
 from .chan.chan import _copied
+from .chan.link import Answer, Ask, describe
 from .chan.proxy import _ChanProxy
 from .config import DEFAULT_CONFIG, Config
 from .current import _current_token
@@ -103,6 +105,8 @@ class Runtime:
         self._sending: set[asyncio.Task[None]] = set()
         # One bound method every task reports its end to, not one per task
         self._end_hook = self._on_end
+        # What a process task's child may ask this runtime, by op
+        self._asked: dict[str, Callable[[Any], Any]] = {"task_id": self._ask_task_id}
 
     def start(self) -> None:
         """Start the runtime: its rt-io thread. Its event loop's thread starts
@@ -216,8 +220,7 @@ class Runtime:
             if not self._started_runtime or self._closing:
                 token.detach()
                 raise RuntimeError("runtime is not running")
-            task_id = self._next_task_id
-            self._next_task_id += 1
+            task_id = self._take_task_id()
             try:
                 t = self._task_for(task_id, name, fn, args, token, process, derive_lg)
             except BaseException:  # e.g. derive_lg's name held by a library's logger
@@ -251,6 +254,7 @@ class Runtime:
                 self._lg,
                 self._io,
                 self._relay,
+                self._answer_ask,
                 self._config.process,
                 self._end_hook,
                 task_id,
@@ -268,6 +272,30 @@ class Runtime:
                 lg, self._end_hook, self._host, task_id, name, fn, args, token
             )
         return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, token)
+
+    def _take_task_id(self) -> int:
+        """The next task id, under the lock: one counter for the tasks here
+        and in every process task's child, never reused (ints do not wrap)."""
+        task_id = self._next_task_id
+        self._next_task_id += 1
+        return task_id
+
+    def _answer_ask(self, ask: Ask) -> Answer:
+        """rt-io: the Answer to a process task's child's *ask*, served from
+        _asked: the value, or why there is none."""
+        serve = self._asked.get(ask.op)
+        if serve is None:
+            return Answer(ask.seq, error=f"the runtime serves no ask {ask.op!r}")
+        try:
+            value = serve(pickle.loads(ask.payload))
+            return Answer(ask.seq, payload=pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
+        except Exception as e:
+            return Answer(ask.seq, error=describe(e))
+
+    def _ask_task_id(self, _: None) -> int:
+        """A child's Ask "task_id": the next id of this runtime's counter."""
+        with self._lock:
+            return self._take_task_id()
 
     def _launch(self, t: _Task) -> None:
         """Launch *t*; under the lock. A task the loop refuses leaves the

@@ -38,6 +38,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime import process as process_module
+from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import crossing as crossing_module
 from appinfra.runtime.chan.link import Report, Stop, link
 from tests.helpers.lg import quiet_lg
@@ -320,6 +321,7 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
         MagicMock(),  # its relay: no record comes
+        MagicMock(),  # its asks' answer: no ask comes
         ProcessConfig(),
         on_end,
         1,
@@ -669,7 +671,7 @@ def run_child_here(monkeypatch: pytest.MonkeyPatch) -> None:
     no child's logger, and the child state it sets restored after."""
     monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
     monkeypatch.setattr(crossing_module, "child_lg", lambda *_: MagicMock())
-    for attr in ("lg", "sink", "io", "endpoint", "token"):
+    for attr in ("lg", "sink", "io", "endpoint", "token", "controls"):
         monkeypatch.setattr(crossing_module._Child, attr, None)
 
 
@@ -682,6 +684,64 @@ def logs_then_thread_names() -> list[str]:
     """Logs a warning, then the names of the threads running here."""
     this_task().lg.warning("from the child")
     return thread_names()
+
+
+def asks_for_task_ids() -> list[int]:
+    """Two task ids from the parent's runtime."""
+    return [crossing_module.ask("task_id"), crossing_module.ask("task_id")]
+
+
+def asks_for_nothing_known() -> None:
+    crossing_module.ask("no-such-op")
+
+
+class TestAsk:
+    """A child asks the parent's runtime over its link, and waits for the
+    answer: its tasks' ids come from the parent's one counter."""
+
+    def test_a_childs_task_ids_come_from_the_parents_counter(self, rt: Runtime) -> None:
+        t = rt.spawn(asks_for_task_ids, process=True)
+        ids = t.wait(timeout=30.0)
+        after = rt.spawn(lambda: None)
+        assert t.id < ids[0] < ids[1] < after.id
+
+    def test_an_op_the_parent_does_not_serve_fails_in_the_child(
+        self, rt: Runtime
+    ) -> None:
+        t = rt.spawn(asks_for_nothing_known, process=True)
+        with pytest.raises(RuntimeError, match="no-such-op"):
+            t.wait(timeout=30.0)
+
+    def test_an_ask_still_waiting_as_the_link_ends_fails(
+        self, run_child_here: None
+    ) -> None:
+        """The parent's end closes before it answers: the wait ends with the
+        link, not never. Run in this process: the link's parent end is the
+        test's, which never answers."""
+        near, far = link()
+        asked = threading.Event()
+        outcome: queue.SimpleQueue[Any] = queue.SimpleQueue()
+
+        def asker() -> None:
+            try:
+                outcome.put(crossing_module.ask("task_id"))
+            except Exception as e:
+                outcome.put(e)
+
+        with running_io() as io:
+            parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
+            crossing_module.open_child((far, {}, "lg"))
+            try:
+                thread = threading.Thread(target=asker)
+                thread.start()
+                assert asked.wait(DUE)
+                parent.close()
+                assert isinstance(outcome.get(timeout=DUE), ClosedError)
+                thread.join(DUE)
+            finally:
+                child_io = crossing_module._Child.io
+                assert child_io is not None  # open_child() started it
+                child_io.stop()
 
 
 class TestThreads:

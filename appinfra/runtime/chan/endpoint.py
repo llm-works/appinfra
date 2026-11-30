@@ -48,6 +48,8 @@ from .codec import LinkCodec
 from .errors import ClosedError
 from .home import Home
 from .link import (
+    Answer,
+    Ask,
     Call,
     Cancel,
     Control,
@@ -70,7 +72,8 @@ _END = object()
 
 class Controls(Protocol):
     """The side of a process task's run that the link's control frames (Stop,
-    Report, Log) are for: the task in the parent, or in the child. Both calls
+    Report, Log, Ask, Answer) are for: the task in the parent, or in the
+    child. Both calls
     run on rt-io: what waits in them holds every link of the process, as a
     record's handlers do with ProcessConfig.logs "rt-io", or a stop callback
     in the child."""
@@ -443,7 +446,7 @@ class Endpoint:
         frame = pickle.loads(payload)
         if isinstance(frame, Result):
             self._settle(frame)
-        elif isinstance(frame, Stop | Report | Log):
+        elif isinstance(frame, Stop | Report | Log | Ask | Answer):
             self._controls.control(frame)
         elif not isinstance(frame, Push):
             self.home.handle(frame)

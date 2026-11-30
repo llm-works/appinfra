@@ -26,6 +26,7 @@ Internal: the process task uses it."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import pickle
 import threading
@@ -39,7 +40,8 @@ from ..relay import Relay
 from ..stop import StopToken
 from .chan import Chan, _starting
 from .endpoint import Controls, Endpoint
-from .link import Control, LinkEnd, Log, Report, Stop, link
+from .errors import ClosedError
+from .link import Answer, Ask, Control, LinkEnd, Log, Report, Stop, link
 from .proxy import _ChanProxy
 
 _RELAYED = (
@@ -197,6 +199,7 @@ class _Child:
     io: IO | None = None
     endpoint: Endpoint | None = None
     token: StopToken | None = None
+    controls: _ChildControls | None = None
 
 
 class _Sink:
@@ -232,21 +235,78 @@ class _Sink:
             self._endpoint = endpoint
 
 
+class _Asked:
+    """An Ask waiting for its Answer: None once the link ended first."""
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+        self._answer: Answer | None = None
+
+    def settle(self, answer: Answer | None) -> None:
+        self._answer = answer
+        self._done.set()
+
+    def wait(self) -> Answer | None:
+        self._done.wait()
+        return self._answer
+
+
 class _ChildControls:
     """The child's controls: a Stop, or the link ending (the parent gone),
-    stops its task's token. On rt-io: the token's callbacks run there."""
+    stops its task's token; an Answer settles the Ask of its seq. On rt-io:
+    the token's callbacks run there."""
 
     def __init__(self, token: StopToken) -> None:
         self._token = token
+        self._lock = threading.Lock()  # guards _asks and _ended
+        self._asks: dict[int, _Asked] = {}
+        self._seqs = itertools.count(1)
+        self._ended = False
 
     def control(self, frame: Control) -> None:
-        """Stop the token on a Stop; nothing else comes to a child."""
+        """Stop the token on a Stop; hand an Answer to its Ask."""
         if isinstance(frame, Stop):
             self._token.stop()
+        elif isinstance(frame, Answer):
+            with self._lock:
+                asked = self._asks.pop(frame.seq, None)
+            if asked is not None:
+                asked.settle(frame)
 
     def link_ended(self) -> None:
-        """The parent is gone, or the child closed its end: stop the token."""
+        """The parent is gone, or the child closed its end: the Asks still
+        waiting get no answer, and the token stops."""
+        with self._lock:
+            self._ended = True
+            asks, self._asks = self._asks, {}
+        for asked in asks.values():
+            asked.settle(None)
         self._token.stop()
+
+    def ask(self, endpoint: Endpoint, op: str, value: Any) -> Any:
+        """Send an Ask of *op* with *value* on *endpoint*, and wait for its
+        Answer: the value it carries. Registered before it is sent, so the
+        link's end settles it however late it comes.
+
+        Raises:
+            ClosedError: If the link ended first.
+            RuntimeError: With the error the parent answered.
+        """
+        asked = _Asked()
+        with self._lock:
+            if self._ended:
+                raise ClosedError("link to the parent ended")
+            seq = next(self._seqs)
+            self._asks[seq] = asked
+        endpoint.send_control(
+            Ask(seq, op, pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
+        )
+        answer = asked.wait()
+        if answer is None:
+            raise ClosedError("link to the parent ended")
+        if answer.error is not None:
+            raise RuntimeError(answer.error)
+        return pickle.loads(answer.payload)
 
 
 def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
@@ -277,18 +337,35 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopToken]:
         end, log_config, lg_name = linked
         lg = child_lg(log_config, lg_name)
         token = StopToken()
+        controls = _ChildControls(token)
         io = IO(lg)
         io.start()
         try:
-            endpoint = Endpoint(lg, io, end, _ChildControls(token))
+            endpoint = Endpoint(lg, io, end, controls)
         except BaseException:
             io.stop()
             raise
         _Child.io, _Child.token, _Child.endpoint = io, token, endpoint
+        _Child.controls = controls
         if _Child.sink is not None:  # the logger carried over: its records
             _Child.sink.opened(endpoint)
     assert _Child.token is not None  # set with the endpoint
     return _Child.endpoint, _Child.token
+
+
+def ask(op: str, value: Any = None) -> Any:
+    """In the child: ask the parent's runtime *op* with *value* over the run's
+    link, and wait for its answer: the value the parent gives.
+
+    Raises:
+        RuntimeError: Before the link opens, or with the error the parent
+            answered (an op it does not serve, or one that failed there).
+        ClosedError: If the link ends first.
+    """
+    endpoint, controls = _Child.endpoint, _Child.controls
+    if endpoint is None or controls is None:
+        raise RuntimeError("no link to a parent runtime: not in a process task's child")
+    return controls.ask(endpoint, op, value)
 
 
 def read_sent() -> None:

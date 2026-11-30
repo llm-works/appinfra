@@ -21,6 +21,10 @@ Frames:
     Stop     parent -> child the process task's token stopped
     Report   child -> parent how the task ended, the child's last frame
     Log      child -> parent a record the child logged
+    Ask      child -> parent a request to the parent's runtime: an op, and
+                             its argument (the next task id, say)
+    Answer   parent -> child the answer to the Ask of the same seq: a value,
+                             or why there is none
 
 A frame's payload (Call.args, Result.value and Result.error, Return.value,
 Push.value) crosses as bytes, encoded by the Codec of the side that sends
@@ -133,10 +137,42 @@ class Log:
     payload: bytes
 
 
-# The frames of a process task's run, beside the objects' frames
-Control = Stop | Report | Log
+@dataclass(frozen=True, slots=True)
+class Ask:
+    """Child -> parent: a request *op* to the parent's runtime, with its
+    argument pickled (*payload*); answered by the Answer of the same *seq*."""
 
-Frame = Call | Result | Cancel | Return | Push | Release | Stop | Report | Log
+    seq: int
+    op: str
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    """Parent -> child: the answer to the Ask *seq*: its value pickled
+    (*payload*), or *error*, why the parent has none."""
+
+    seq: int
+    payload: bytes = b""
+    error: str | None = None
+
+
+# The frames of a process task's run, beside the objects' frames
+Control = Stop | Report | Log | Ask | Answer
+
+Frame = (
+    Call
+    | Result
+    | Cancel
+    | Return
+    | Push
+    | Release
+    | Stop
+    | Report
+    | Log
+    | Ask
+    | Answer
+)
 
 
 class Codec:
