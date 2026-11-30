@@ -356,6 +356,12 @@ async def returns_on_the_loop() -> int:
     return 1
 
 
+async def holds_the_loop(entered: threading.Event, go: threading.Event) -> None:
+    """Blocks the loop's thread until *go*: no other loop callback runs."""
+    entered.set()
+    go.wait(DUE)
+
+
 # A test that hands a process task a multiprocessing Event, and catches the
 # task's error from wait(), deletes the Event once done. The error, kept on the
 # task, has the test's frame in its traceback, and the frame holds the task:
@@ -409,6 +415,26 @@ class TestStopWithTimeout:
                 task.wait(timeout=30.0)
             assert task.process.detail().exitcode == -signal.SIGKILL
             del started  # freed here: the error caught keeps this frame in a cycle
+
+    def test_a_held_loop_does_not_hold_the_forcing(self, rt: Runtime) -> None:
+        """The SIGTERM is rt-io's timer: a loop task blocking the loop's
+        thread does not delay it."""
+        started = rt.process_context.Event()
+        task = rt.spawn(ignores_its_stop, started, process=True)
+        assert task.process is not None
+        assert started.wait(30.0)
+        entered, go = threading.Event(), threading.Event()
+        holder = rt.spawn(holds_the_loop, entered, go)
+        try:
+            assert entered.wait(DUE)
+            task.stop(timeout=0.1)
+            with pytest.raises(StoppedError):  # not TimeoutError: forced
+                task.wait(timeout=DUE)
+            assert task.process.detail().exitcode == -signal.SIGTERM
+        finally:
+            go.set()
+        holder.wait(timeout=DUE)
+        del started  # freed here, as in the tests above
 
     def test_a_thread_task_is_stopped_as_cancel_stops_it(self, rt: Runtime) -> None:
         """Stopped once its call runs: stopped before, the call is skipped."""

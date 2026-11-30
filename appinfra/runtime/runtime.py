@@ -348,14 +348,19 @@ class Runtime:
 
     def _stop(self, t: _Task, timeout: float) -> None:
         """Task.stop(): cancel *t*; a killable one still running *timeout*
-        seconds on is terminated, then killed the config's grace later, on the
-        loop's timers. Once the loop is stopping, stop() escalates instead."""
+        seconds on is terminated, then killed the config's grace later, on
+        rt-io's timers, which a held loop does not delay. Once rt-io has
+        stopped, they are dropped: stop() escalates instead."""
         t.cancel()
         if not t.killable or t.ended:
             return
+        io = self._io
+        assert io is not None  # a killable task is spawned on a started runtime
         grace = self._config.process.grace
-        with contextlib.suppress(RuntimeError):  # the loop is stopping
-            self._host._schedule(functools.partial(_force_later, t, timeout, grace))
+        io.call_at(
+            time.monotonic() + timeout,
+            functools.partial(_terminate_late, io, t, grace),
+        )
 
     def _on_end(self, t: _Task) -> None:
         """Once *t*'s call has ended: forget it, wake the awaits waiting for
@@ -579,22 +584,16 @@ def process_context() -> BaseContext:
     return mp.get_context(DEFAULT_CONFIG.process.method)
 
 
-def _force_later(t: _Task, timeout: float, grace: float) -> None:
-    """On the loop: terminate *t* *timeout* seconds from now, if it still runs,
-    and kill it *grace* seconds after that."""
-    asyncio.get_running_loop().call_later(timeout, _terminate_late, t, grace)
-
-
-def _terminate_late(t: _Task, grace: float) -> None:
-    """On the loop: terminate *t*, which outlived its stop's timeout, and kill
+def _terminate_late(io: IO, t: _Task, grace: float) -> None:
+    """On rt-io: terminate *t*, which outlived its stop's timeout, and kill
     it *grace* seconds later if it outlives that too."""
     if not t.ended:
         t.terminate()
-        asyncio.get_running_loop().call_later(grace, _kill_late, t)
+        io.call_at(time.monotonic() + grace, functools.partial(_kill_late, t))
 
 
 def _kill_late(t: _Task) -> None:
-    """On the loop: kill *t*, which outlived its SIGTERM's grace."""
+    """On rt-io: kill *t*, which outlived its SIGTERM's grace."""
     if not t.ended:
         t.kill()
 

@@ -73,6 +73,9 @@ For API stability guarantees and deprecation policy, see
 - `Chan(n, process=True)`: a channel process tasks can use. Handed to one, in its arguments or
   inside a value sent on a process Chan, it arrives in the child as the same channel; each send
   stores a pickled copy, and `select` works on it in the process that made it.
+- `appinfra.runtime`: one I/O thread per process serves every process task's link (its Chans,
+  stop, outcome and log records) and waits for its child, so a running child holds no thread in
+  the parent. `process.logs` sets where the children's records are handled: `thread` or `rt-io`.
 - `appinfra.runtime.Correlator`: request and reply over a message stream the caller owns, each
   reply routed by a key it shares with its request; `submit()`, `stream()`, and `recv()` for the
   rest. Takes the place of the removed `BufferedChannel`; a failed reply raises `ChanResponseError`.
