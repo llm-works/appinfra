@@ -313,14 +313,15 @@ def reported(task: Any, report: tuple[Any, ...]) -> None:
     task._record(0)
 
 
-def process_task() -> Any:
-    """A process task not launched: its outcome is recorded directly."""
+def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
+    """A process task not launched, reporting its end to *on_end*: its
+    outcome is recorded directly."""
     return process_module._ProcessTask(
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
         MagicMock(),  # its relay: no record comes
         ProcessConfig(),
-        lambda _: None,
+        on_end,
         1,
         None,
         double,
@@ -328,6 +329,21 @@ def process_task() -> Any:
         StopToken(),
         None,
     )
+
+
+def fails_to_report(_: Any) -> None:
+    """An end hook that raises, as a log handler raising from emit() makes
+    the runtime's failure log for a detached task raise."""
+    raise RuntimeError("the handler failed")
+
+
+class TestEnd:
+    def test_an_end_hook_that_raises_still_ends_the_task(self) -> None:
+        """The error goes on to the caller; join() returns all the same."""
+        task = process_task(fails_to_report)
+        with pytest.raises(RuntimeError, match="the handler failed"):
+            task._complete()
+        assert task.join(0)
 
 
 class TestReport:
@@ -357,9 +373,11 @@ async def returns_on_the_loop() -> int:
 
 
 async def holds_the_loop(entered: threading.Event, go: threading.Event) -> None:
-    """Blocks the loop's thread until *go*: no other loop callback runs."""
+    """Blocks the loop's thread until *go*: no other loop callback runs. No
+    timeout: released before the task's wait gives up, the loop could run a
+    forcing still on it in time. The test sets *go* in its finally."""
     entered.set()
-    go.wait(DUE)
+    go.wait()
 
 
 # A test that hands a process task a multiprocessing Event, and catches the

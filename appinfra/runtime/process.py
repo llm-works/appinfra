@@ -284,9 +284,13 @@ class _ProcessTask(_Task):
             self._raised(e)
 
     def _complete(self) -> None:
-        """End the task: once, on the thread that got here."""
-        self._end()
-        self._done.set()
+        """End the task: once, on the thread that got here. It has ended even
+        if reporting the end raises (a log handler, for a detached task's
+        failure): the error goes on to the caller."""
+        try:
+            self._end()
+        finally:
+            self._done.set()
 
     def _outcome(self, exitcode: int | None) -> Any:
         """The child's Report, recorded on this task as the child made it,

@@ -295,12 +295,13 @@ class IO:
 
     def _register_watch(self, watch: Watch) -> None:
         """Thread: start watching *watch*'s descriptor; one the selector
-        refuses (closed, or epoll's limit) is shut at once."""
+        refuses (closed, already held, or epoll's limit) is shut at once,
+        and what it already held goes on."""
         with self._lock:
             self._pending_watches.discard(watch)
         try:
             self._selector.register(watch.fd, selectors.EVENT_READ, watch)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, KeyError) as e:
             self._lg.warning("rt-io watch failed", extra={"exception": e})
             self._guarded(watch.on_shut)
             return

@@ -158,17 +158,17 @@ class Crossing:
 
 def _once(fn: Callable[[], None]) -> Callable[[], None]:
     """*fn*, run by the first of the threads that call it; the others
-    return at once."""
+    return at once. Let go of once taken: a caller that comes later, long
+    after (a relay stuck on a record), holds nothing of *fn*'s."""
     lock = threading.Lock()
-    called = False
+    held: Callable[[], None] | None = fn
 
     def call() -> None:
-        nonlocal called
+        nonlocal held
         with lock:
-            if called:
-                return
-            called = True
-        fn()
+            run, held = held, None
+        if run is not None:
+            run()
 
     return call
 

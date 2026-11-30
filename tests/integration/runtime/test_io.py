@@ -796,6 +796,22 @@ class TestWatch:
         assert watched.shut_set.wait(DUE)
         assert watched.calls == ["shut"]
 
+    def test_a_second_watch_of_a_watched_descriptor_is_shut(self, io: IO) -> None:
+        """The selector refuses a descriptor it already holds: the second watch
+        is shut at once, and the first goes on watching."""
+        r, w = os.pipe()
+        try:
+            first, second = Watched(), Watched()
+            io.watch(r, first.ready, first.shut)
+            io.watch(r, second.ready, second.shut)
+            assert second.shut_set.wait(DUE)
+            os.write(w, b"x")
+            assert first.ready_set.wait(DUE)
+            assert (first.calls, second.calls) == (["ready"], ["shut"])
+        finally:
+            os.close(r)
+            os.close(w)
+
 
 class TestAtShut:
     def test_runs_on_the_thread_as_it_ends_after_the_watches(self) -> None:
