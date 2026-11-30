@@ -655,3 +655,83 @@ class TestAcrossAProcess:
             child.kill()
             child.join(DUE)
             assert inbox.ended.wait(DUE)
+
+    def test_a_childs_sentinel_is_ready_once_it_exits(self, io: IO, pair: Pair) -> None:
+        with spawned(hold, pair[1]) as child:
+            watched = Watched()
+            io.watch(child.sentinel, watched.ready, watched.shut)
+            served(io)
+            assert not watched.ready_set.is_set()  # alive: not readable
+            child.kill()
+            assert watched.ready_set.wait(DUE)
+
+
+class Watched:
+    """A watch's two callbacks, recorded."""
+
+    def __init__(self) -> None:
+        self.ready_set, self.shut_set = threading.Event(), threading.Event()
+        self.calls: list[str] = []
+
+    def ready(self) -> None:
+        self.calls.append("ready")
+        self.ready_set.set()
+
+    def shut(self) -> None:
+        self.calls.append("shut")
+        self.shut_set.set()
+
+
+def served(io: IO) -> None:
+    """Return once rt-io has run a round past what was handed it so far: a
+    watch registered then, and its descriptor seen by a select."""
+    done = threading.Event()
+    io.call_soon(lambda: io.call_soon(done.set))
+    assert done.wait(DUE)
+
+
+class TestWatch:
+    def test_a_readable_descriptor_is_ready_once(self, io: IO) -> None:
+        r, w = os.pipe()
+        try:
+            watched = Watched()
+            io.watch(r, watched.ready, watched.shut)
+            served(io)
+            assert watched.calls == []  # nothing to read yet
+            os.write(w, b"x")
+            assert watched.ready_set.wait(DUE)
+            os.write(w, b"y")  # watched no more
+            served(io)
+            assert watched.calls == ["ready"]
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_a_watch_pending_when_the_thread_ends_is_shut(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        r, w = os.pipe()
+        try:
+            watched = Watched()
+            rt_io.watch(r, watched.ready, watched.shut)
+            rt_io.stop(DUE)
+            assert watched.calls == ["shut"]
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_a_watch_after_stop_raises(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop(DUE)
+        with pytest.raises(ClosedError):
+            rt_io.watch(0, lambda: None, lambda: None)
+
+    def test_a_watch_whose_registration_fails_is_shut(self, io: IO) -> None:
+        r, w = os.pipe()
+        os.close(r)
+        os.close(w)
+        watched = Watched()
+        io.watch(r, watched.ready, watched.shut)  # closed: the selector refuses
+        assert watched.shut_set.wait(DUE)
+        assert watched.calls == ["shut"]

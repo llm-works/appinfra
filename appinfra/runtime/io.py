@@ -3,7 +3,8 @@
 
 """rt-io: one thread that serves a process's runtime communication.
 
-A selector waits on every connection the thread serves, and on timers. A
+A selector waits on every connection the thread serves, on the descriptors
+it watches until readable (a child's sentinel, as it exits), and on timers. A
 connection (Conn) carries frames, each a 4-byte big-endian length and its
 payload, over a non-blocking stream socket, an AF_UNIX socketpair end:
 written as the socket takes them, read and reassembled as bytes come. Its
@@ -108,9 +109,22 @@ class Timer:
             return True
 
 
+@dataclass(eq=False)
+class Watch:
+    """A file descriptor watched until it is readable, as a child process's
+    sentinel is once it exits; from IO.watch(). One of its callbacks runs,
+    once, on the thread: *on_ready* when it is readable, *on_shut* if the
+    thread ends first."""
+
+    fd: int
+    on_ready: Callable[[], None]
+    on_shut: Callable[[], None]
+
+
 class IO:
-    """The thread and its selector: the connections it serves, its timers,
-    and the callbacks other threads hand it. start() it before use."""
+    """The thread and its selector: the connections it serves, the
+    descriptors it watches, its timers, and the callbacks other threads hand
+    it. start() it before use."""
 
     def __init__(self, lg: Logger) -> None:
         """A thread not yet started, logging a callback's failure on *lg*."""
@@ -133,8 +147,10 @@ class IO:
         self._stopped = False
         self._lock = threading.Lock()
         # Opened, not yet registered (under _lock): a thread that ends before
-        # their registration runs closes them in _shut()
+        # their registration runs closes them in _shut(); watches likewise
         self._pending: set[Conn] = set()
+        self._pending_watches: set[Watch] = set()
+        self._watches: set[Watch] = set()  # the thread's only
         self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
 
     def start(self) -> None:
@@ -230,6 +246,44 @@ class IO:
             return
         self._conns.add(conn)
 
+    def watch(
+        self, fd: int, on_ready: Callable[[], None], on_shut: Callable[[], None]
+    ) -> None:
+        """Watch *fd* until it is readable, then stop: *on_ready* runs then,
+        or *on_shut* if the thread ends first, or the selector refuses *fd*;
+        one of them, once, on the thread. *fd* stays the caller's, open until
+        one has run.
+
+        Raises:
+            ClosedError: If stop() was called.
+        """
+        with self._lock:
+            if self._stopped:
+                raise ClosedError("rt-io stopped")
+            watch = Watch(fd, on_ready, on_shut)
+            self._pending_watches.add(watch)
+            self.call_soon(lambda: self._register_watch(watch))
+
+    def _register_watch(self, watch: Watch) -> None:
+        """Thread: start watching *watch*'s descriptor; one the selector
+        refuses (closed, or epoll's limit) is shut at once."""
+        with self._lock:
+            self._pending_watches.discard(watch)
+        try:
+            self._selector.register(watch.fd, selectors.EVENT_READ, watch)
+        except (OSError, ValueError) as e:
+            self._lg.warning("rt-io watch failed", extra={"exception": e})
+            self._guarded(watch.on_shut)
+            return
+        self._watches.add(watch)
+
+    def _ready(self, watch: Watch) -> None:
+        """Thread: *watch*'s descriptor is readable: stop watching it, then
+        run its callback."""
+        self._watches.discard(watch)
+        self._selector.unregister(watch.fd)
+        self._guarded(watch.on_ready)
+
     def _interest(self, conn: Conn, writing: bool) -> None:
         """Thread: wait for *conn* to be readable, and writable if *writing*."""
         events = selectors.EVENT_READ | (selectors.EVENT_WRITE if writing else 0)
@@ -276,6 +330,9 @@ class IO:
                         return
                 except BlockingIOError:
                     return
+        if isinstance(conn, Watch):
+            self._ready(conn)
+            return
         if conn._state is _CLOSED:  # closed by a callback earlier this round
             return
         if events & selectors.EVENT_READ:
@@ -324,15 +381,21 @@ class IO:
                 return
 
     def _shut(self) -> None:
-        """Thread, at its end, however it came: refuse new connections, then
-        close every connection, and the selector."""
+        """Thread, at its end, however it came: refuse new connections and
+        watches, then close every connection, shut every watch, and close
+        the selector."""
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
+            watches, self._pending_watches = self._pending_watches, set()
         # Outside the lock: on_close runs here. A pending one is not in _conns,
         # so _finish() does not unregister it
         for conn in [*self._conns, *pending]:
             conn._lost()
+        # After the connections: a watch's owner sees its link end first
+        for watch in [*self._watches, *watches]:
+            self._guarded(watch.on_shut)
+        self._watches.clear()
         self._timers.clear()
         # After every on_close: what they handed in is released with the rest
         self._ended = True
