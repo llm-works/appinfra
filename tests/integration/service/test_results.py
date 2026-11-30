@@ -13,11 +13,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError
+from appinfra.runtime import Chan, ChanClosedError, StoppedError
 from appinfra.service import (
     AsyncService,
     ChildFailedError,
     RestartPolicy,
+    RunError,
     Runner,
     Runtime,
     Service,
@@ -73,6 +74,27 @@ class Fails(Service):
         raise RuntimeError("run failed")
 
 
+class FalsyError(Exception):
+    """An error that tests false, as one defining __bool__ may."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class FailsFalsy(Service):
+    """Raises a FalsyError once running."""
+
+    def __init__(self) -> None:
+        self._lg = MagicMock()
+
+    @property
+    def name(self) -> str:
+        return "fails-falsy"
+
+    def run(self) -> None:
+        raise FalsyError("tests false")
+
+
 class Blocks(Service):
     """Runs until stopped."""
 
@@ -86,6 +108,21 @@ class Blocks(Service):
 
     def run(self) -> None:
         self.stopping.wait()
+
+
+class Stubborn(Service):
+    """Runs until *release* is set, whatever its token says."""
+
+    def __init__(self, release: threading.Event) -> None:
+        self._lg = MagicMock()
+        self._release = release
+
+    @property
+    def name(self) -> str:
+        return "stubborn"
+
+    def run(self) -> None:
+        assert self._release.wait(DUE)
 
 
 class Collects(Service):
@@ -142,6 +179,24 @@ class WaitsOn(Service):
             self.raised = e
 
 
+class Raises(Service):
+    """Once *go* is set, returns the result of *other*, letting what that
+    raises end its run."""
+
+    def __init__(self, other: Runner, go: threading.Event) -> None:
+        self._lg = MagicMock()
+        self._other = other
+        self._go = go
+
+    @property
+    def name(self) -> str:
+        return "raises"
+
+    def run(self) -> Any:
+        assert self._go.wait(DUE)
+        return self._other.result(timeout=DUE)
+
+
 class TestResult:
     def test_a_returned_value_is_the_result(self, rt: Runtime) -> None:
         go = threading.Event()
@@ -163,12 +218,35 @@ class TestResult:
         with pytest.raises(RuntimeError, match="run failed"):
             runner.result(timeout=DUE)
 
+    def test_a_failed_runs_error_is_raised_even_if_it_tests_false(
+        self, rt: Runtime
+    ) -> None:
+        runner = rt.spawn(FailsFalsy(), NO_RESTART)
+        with pytest.raises(FalsyError, match="tests false"):
+            runner.result(timeout=DUE)
+
     def test_a_stopped_service_has_no_result(self, rt: Runtime) -> None:
         runner = rt.spawn(Blocks("blocks"))
         rt.ready(runner)
         rt.stop_service(runner)
         with pytest.raises(StoppedError):
             runner.result(timeout=DUE)
+
+    def test_a_run_raising_another_services_stopped_error_fails(
+        self, rt: Runtime
+    ) -> None:
+        """The StoppedError is the other service's: this run was not told to
+        stop, and fails with it."""
+        other = rt.spawn(Blocks("other"))
+        rt.ready(other)
+        rt.stop_service(other)
+        go = threading.Event()
+        runner = rt.spawn(Raises(other, go), NO_RESTART)
+        rt.ready(runner)
+        go.set()
+        with pytest.raises(StoppedError, match="'other' was stopped"):
+            runner.result(timeout=DUE)
+        assert runner.state == State.FAILED
 
     def test_a_running_service_times_out(self, rt: Runtime) -> None:
         runner = rt.spawn(Blocks("blocks"))
@@ -199,6 +277,42 @@ class TestResult:
             runner = rt.spawn(Returns("returns", "kept"))
             assert runner.result(timeout=DUE) == "kept"
         assert runner.result(timeout=0) == "kept"
+
+    def test_a_wait_on_a_service_the_stop_gave_up_on_is_answered(
+        self, rt: Runtime
+    ) -> None:
+        """The wait was asked before the runtime stopped; the service never
+        left, yet the wait ends as one asked after the stop does."""
+        release = threading.Event()
+        runner = rt.spawn(Stubborn(release))
+        try:
+            rt.ready(runner)
+            assert runner._owner is not None
+            # The wait a result() makes, asked ahead of the stop
+            left = runner._owner.ask_end(runner).recv(timeout=DUE)
+            assert left is not None
+            rt.stop(timeout=0)
+            with pytest.raises(ChanClosedError):
+                left.recv(timeout=DUE)
+            with pytest.raises(RunError, match="stubborn: the runtime stopped"):
+                runner.result(timeout=DUE)
+        finally:
+            release.set()
+
+    def test_a_result_wait_given_up_leaves_nothing_behind(self, rt: Runtime) -> None:
+        """Polled with no time to wait: every call shares the one wait on the
+        service, which closes as it leaves."""
+        runner = rt.spawn(Blocks("polled"))
+        rt.ready(runner)
+        for _ in range(100):
+            with pytest.raises(TimeoutError):
+                runner.result(timeout=0)
+        assert rt.services  # a round trip: the polls' requests are handled
+        assert runner._owner is not None
+        waits = runner._owner._ends  # type: ignore[attr-defined]
+        assert isinstance(waits[runner], Chan), type(waits[runner])
+        rt.stop_service(runner)
+        assert runner not in waits
 
 
 class TestCollect:

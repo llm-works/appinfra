@@ -78,7 +78,8 @@ class Ready:
 
 @dataclass(frozen=True, slots=True)
 class Ended:
-    """A result() asks for *runner*'s end: answered once it left for good."""
+    """A result() asks for *runner*'s end: answered at once with the channel
+    closed once it has left for good, or None if it has left already."""
 
     runner: Runner
     reply: Chan[Any]
@@ -192,7 +193,9 @@ class Owner:
     def _init_waits(self) -> None:
         """The requests waiting on a service, and what they will be told."""
         self._ready: dict[Runner, list[Chan[Any]]] = {}  # ready() waiting
-        self._ends: dict[Runner, list[Chan[Any]]] = {}  # result() waiting
+        # Closed as the service leaves; made by the first result() asked of
+        # it, which every later one shares: a wait given up leaves nothing
+        self._ends: dict[Runner, Chan[None]] = {}
         self._stops: dict[Runner, list[Chan[Any]]] = {}  # stops waiting
         self._stop_asked: set[Runner] = set()  # stopped during setup
         self._expired: set[Runner] = set()  # a ready() gave up during setup
@@ -205,14 +208,14 @@ class Owner:
     # -- asked from any thread --------------------------------------------------------
 
     def ask_end(self, runner: Runner) -> Chan[Any]:
-        """A channel *runner*'s end comes on once it has left the runtime for
-        good: Returned(value), or the error it failed or was stopped with.
-        Asked of serve(); once it has ended, every service has left, and the
-        channel holds the end at once.
+        """A channel the answer comes on, at once: the channel closed once
+        *runner* has left the runtime for good, or None if it has left already
+        (end_of() then says how it ended). Asked of serve(); once it has
+        ended, the answer is None.
 
         Raises:
             RuntimeError: On serve()'s own task (a state hook): it would wait
-                for an answer only it gives.
+                for a close only it makes.
         """
         if self._task_id is not None and _task_id() == self._task_id:
             raise RuntimeError(
@@ -223,8 +226,13 @@ class Owner:
         try:
             self._inbox.send(Ended(runner, reply))
         except ChanClosedError:
-            _reply(reply, _end_of(runner))
+            _reply(reply, None)
         return reply
+
+    def end_of(self, runner: Runner) -> object:
+        """How *runner* ended, once it has left or serve() has ended:
+        Returned(value), or the error it failed or was stopped with."""
+        return _end_of(runner)
 
     # -- read once serve() has ended ------------------------------------------------
 
@@ -262,6 +270,15 @@ class Owner:
                 # The next message can be long in coming: meanwhile this frame
                 # holds nothing of this one, the runner a stop let go of least
                 del message
+        self._answer_ends()
+
+    def _answer_ends(self) -> None:
+        """serve() has ended: the result() calls still waiting are on services
+        a stop gave up on, which will not leave through it. Their channels
+        close, as every service's has for a call asked from now on."""
+        for left in self._ends.values():
+            left.close()
+        self._ends.clear()
 
     # -- requests --------------------------------------------------------------------
 
@@ -309,12 +326,16 @@ class Owner:
             self._watch(runner)
 
     def _on_ended(self, m: Ended) -> None:
-        """A result(): answered now if the runner has left, else once it does
-        (_drop())."""
-        if self._runners.get(m.runner.name) is not m.runner:
-            _reply(m.reply, _end_of(m.runner))
-        else:
-            self._ends.setdefault(m.runner, []).append(m.reply)
+        """A result(): None if the runner has left, else the channel closed
+        once it does (_drop())."""
+        runner = m.runner
+        if self._runners.get(runner.name) is not runner:
+            _reply(m.reply, None)
+            return
+        left = self._ends.get(runner)
+        if left is None:
+            left = self._ends[runner] = Chan(0)
+        _reply(m.reply, left)
 
     def _on_give_up(self, m: GiveUp) -> None:
         """A ready() timed out: its wait is taken back, then name the missing
@@ -556,13 +577,17 @@ class Owner:
             return
         runner._task = None
         # The run's error, unless the run was failed first: a child that
-        # failed it, or its health check; what it raised then follows from that
+        # failed it, or its health check; what it raised then follows from that.
+        # A StoppedError is no error of a run told to stop (its token is set
+        # here, before _end_token()); from an unstopped run, it is another's
         failed = runner._error is not None  # _launch() clears it for each run
-        if m.error is not None and not isinstance(m.error, StoppedError) and not failed:
+        told = runner.service.stopping.is_set()
+        stopped = isinstance(m.error, StoppedError) and told
+        if m.error is not None and not stopped and not failed:
             runner._error = m.error
         # A result only from a run that ended by itself: one told to stop, or
         # ended by a failed health check or a ready() given up on, has none
-        ended_itself = m.error is None and not runner.service.stopping.is_set()
+        ended_itself = m.error is None and not told
         runner._result = m.result if ended_itself else UNSET
         _end_token(runner)
         # A check blocked in is_healthy() outlives the run: what it reports
@@ -1129,16 +1154,19 @@ class Owner:
             outcome = None if runner.state in UP else _startup_error(runner)
             for reply in self._ready.pop(runner):
                 _reply(reply, outcome)
-        for reply in self._ends.pop(runner, ()):
-            _reply(reply, _end_of(runner))
         parent = runner._parent
         if parent is not None:
-            # Last: a drain the parent waits on may go on from here
+            # A drain the parent waits on may go on from here
             assert parent._children is not None, "admitted into it (_on_spawn())"
             parent._children.remove(runner)
             self._child_left(parent, runner)
             if runner.state == State.FAILED:
                 self._child_failed(parent, runner)
+        # Last: a result() woken here reads the runtime with it gone, out of
+        # its parent's children too, as a stop's caller does (_ended())
+        left = self._ends.pop(runner, None)
+        if left is not None:
+            left.close()
         return waiting
 
     def _child_failed(self, parent: Runner, child: Runner) -> None:
@@ -1280,7 +1308,8 @@ def _end_of(runner: Runner) -> object:
     if runner.state == State.STOPPED:
         return StoppedError(f"service '{runner.name}' was stopped")
     if runner.state == State.FAILED:
-        return runner.exception or _startup_error(runner)
+        error = runner.exception
+        return error if error is not None else _startup_error(runner)
     # Left behind by a stop that gave up on it: the runtime has stopped
     return RunError(runner.name, "the runtime stopped before it ended")
 

@@ -51,3 +51,10 @@ def test_a_child_failure_keeps_the_childs_error() -> None:
     assert copy.child == "kid"
     assert type(copy.error) is RuntimeError
     assert copy.error.args == ("x",)
+    assert copy.__cause__ is copy.error
+
+
+def test_a_child_failure_without_an_error_has_no_cause() -> None:
+    copy = pickle.loads(pickle.dumps(ChildFailedError("p", "kid", None)))
+    assert copy.error is None
+    assert copy.__cause__ is None

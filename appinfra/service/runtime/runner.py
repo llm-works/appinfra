@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from ...runtime import Chan, Task
+from ...runtime import Chan, ChanClosedError, Task
 from ..base import AsyncService, ScheduledService, Service
 from ..errors import InvalidTransitionError
 from ..state import TRANSITIONS, RestartPolicy, State, StateHook
@@ -25,9 +26,9 @@ UNSET: Any = object()
 
 @dataclass(frozen=True, slots=True)
 class Returned:
-    """A service's end, as a result() reply carries it: what its last run
-    returned. Wrapped, as an error replied stands for itself: a run may return
-    an exception as its value."""
+    """A service's end, as end_of() gives it: what its last run returned.
+    Wrapped, as an error given stands for itself: a run may return an
+    exception as its value."""
 
     value: Any
 
@@ -36,7 +37,12 @@ class _Ends(Protocol):
     """The runtime that admitted a runner, as the runner asks it for its end."""
 
     def ask_end(self, runner: Runner) -> Chan[Any]:
-        """A channel the end of *runner* comes on, once it has left."""
+        """A channel the answer comes on: the channel closed once *runner* has
+        left, or None if it has left already."""
+        ...
+
+    def end_of(self, runner: Runner) -> object:
+        """How *runner* ended, once it has left: Returned or an error."""
         ...
 
 
@@ -164,7 +170,13 @@ class Runner:
             TimeoutError: If it has not left in time.
             RuntimeError: If it was never spawned, or from a state hook.
         """
-        return _ended(self._end().recv(timeout=timeout))
+        owner = self._admitted()
+        left: Chan[None] | None = owner.ask_end(self).recv()
+        if left is not None:
+            # Nothing is sent on it: the wait ends as it closes, or times out
+            with contextlib.suppress(ChanClosedError):
+                left.recv(timeout=timeout)
+        return _ended(owner.end_of(self))
 
     async def aresult(self, timeout: float | None = None) -> Any:
         """result(), awaited on the event loop.
@@ -172,14 +184,23 @@ class Runner:
         Raises:
             As result().
         """
-        return _ended(await self._end().arecv(timeout=timeout))
+        owner = self._admitted()
+        left: Chan[None] | None = await owner.ask_end(self).arecv()
+        if left is not None:
+            with contextlib.suppress(ChanClosedError):
+                await left.arecv(timeout=timeout)
+        return _ended(owner.end_of(self))
 
-    def _end(self) -> Chan[Any]:
-        """The channel the service's end comes on, asked of its runtime."""
+    def _admitted(self) -> _Ends:
+        """The runtime that admitted the service, which result() asks.
+
+        Raises:
+            RuntimeError: If it was never spawned.
+        """
         owner = self._owner
         if owner is None:
             raise RuntimeError(f"service '{self.name}' was never spawned")
-        return owner.ask_end(self)
+        return owner
 
     @property
     def task(self) -> Task | None:
@@ -257,10 +278,10 @@ class Runner:
 
 
 def _ended(outcome: object) -> Any:
-    """What a result() reply says: the value returned, or its error raised."""
+    """What a service's end says: the value returned, or its error raised."""
     if isinstance(outcome, Returned):
         return outcome.value
-    assert isinstance(outcome, BaseException), "the runtime replies with one of the two"
+    assert isinstance(outcome, BaseException), "end_of() gives one of the two"
     try:
         raise outcome
     finally:

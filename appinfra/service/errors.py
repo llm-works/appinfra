@@ -21,6 +21,10 @@ class Error(InfraError):
     def __reduce__(self) -> tuple[Any, ...]:
         return (_restore, (type(self), self.args, self.__dict__))
 
+    def _restored(self) -> None:
+        """Restore what the attributes do not hold, once unpickled; nothing
+        by default."""
+
 
 def _restore(cls: type[Error], args: tuple[Any, ...], state: dict[str, Any]) -> Error:
     """An Error of type *cls* with *args* and the attributes *state*, as it
@@ -28,6 +32,7 @@ def _restore(cls: type[Error], args: tuple[Any, ...], state: dict[str, Any]) -> 
     error = cls.__new__(cls)
     Exception.__init__(error, *args)
     error.__dict__.update(state)
+    error._restored()
     return error
 
 
@@ -96,6 +101,10 @@ class ChildFailedError(Error):
         detail = "" if error is None else f": {error}"
         super().__init__(f"{name}: child '{child}' failed{detail}")
         self.__cause__ = error
+
+    def _restored(self) -> None:
+        """The cause, which pickling does not keep: the child's error."""
+        self.__cause__ = self.error
 
 
 class DependencyNotRunningError(Error, TimeoutError):
