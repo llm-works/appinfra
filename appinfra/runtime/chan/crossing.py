@@ -29,7 +29,8 @@ import contextlib
 import logging
 import pickle
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from ...log import Logger
@@ -66,6 +67,7 @@ class Crossing:
         runtime's *io*, its control frames for *controls*, the child's
         records for the runtime's *relay*. Both ends are closed again if the
         link cannot be opened here."""
+        self._io = io
         self._relay = relay
         # The logger as the child rebuilds it; its queue is the child's own
         self._carried: Carried = (lg.queue_config(None), lg.name)
@@ -111,12 +113,36 @@ class Crossing:
     def close(self) -> None:
         """End the run's link once the child has ended, every frame it sent
         handled; then wait for the records it logged to be handled, for
-        _DRAIN_WAIT at most. None is dropped however long their handling
-        takes: past the wait, the relay goes on with them."""
+        _DRAIN_WAIT at most. For a child that never started: the run's
+        thread waits."""
         try:
             self.finish()
         finally:
-            self._relay.drained(_DRAIN_WAIT)
+            drained = threading.Event()
+            self.after_drained(drained.set)
+            drained.wait(_DRAIN_WAIT)
+
+    def after_drained(self, fn: Callable[[], None]) -> None:
+        """Call *fn*, once, when the records the child logged are handled:
+        on the relay's thread, or here; or on rt-io once _DRAIN_WAIT has
+        passed, or rt-io ends, whichever comes first. None is dropped however
+        long their handling takes: past the wait, the relay goes on with
+        them. Never waits."""
+        once = _once(fn)
+        unshut = self._io.at_shut(once)
+
+        def waited() -> None:
+            unshut()
+            once()
+
+        timer = self._io.call_at(time.monotonic() + _DRAIN_WAIT, waited)
+
+        def drained() -> None:
+            timer.cancel()
+            unshut()
+            once()
+
+        self._relay.after_drained(drained)
 
     def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
         """The reduction of *chan*: its id at the run's home, with the
@@ -128,6 +154,23 @@ class Crossing:
         if isinstance(chan, _ChanProxy):
             raise TypeError(_RELAYED)
         return (_arrived, (self.endpoint.home.register(chan), self.linked))
+
+
+def _once(fn: Callable[[], None]) -> Callable[[], None]:
+    """*fn*, run by the first of the threads that call it; the others
+    return at once. Let go of once taken: a caller that comes later, long
+    after (a relay stuck on a record), holds nothing of *fn*'s."""
+    lock = threading.Lock()
+    held: Callable[[], None] | None = fn
+
+    def call() -> None:
+        nonlocal held
+        with lock:
+            run, held = held, None
+        if run is not None:
+            run()
+
+    return call
 
 
 def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
@@ -253,7 +296,9 @@ def read_sent() -> None:
     parent sent so far, so a Stop sent before the child started, or the
     parent's end closed, has stopped the token. Two rounds: the first
     registers the link's connection; the call it queues wakes the second,
-    whose select sees what the socket holds, handled before that call runs."""
+    whose select sees what the socket holds, handled before that call runs.
+    The Stop arrives whole: it is the only frame the parent sends before the
+    call runs, written in one piece on a link carrying nothing else."""
     io = _Child.io
     assert io is not None  # open_child() made it
     read = threading.Event()

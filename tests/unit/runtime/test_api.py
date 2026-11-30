@@ -11,7 +11,6 @@ import pytest
 import appinfra.runtime
 import appinfra.runtime.chan
 from appinfra.runtime import Task, TaskProcess
-from appinfra.runtime.chan import PipeRecvEnd, PipeSendEnd, Receiver, Sender
 
 
 @pytest.mark.parametrize(
@@ -19,10 +18,6 @@ from appinfra.runtime.chan import PipeRecvEnd, PipeSendEnd, Receiver, Sender
     [
         (Task, "spawn"),
         (TaskProcess, "Task.process"),
-        (PipeSendEnd, "pipe"),
-        (PipeRecvEnd, "pipe"),
-        (Sender, "open"),
-        (Receiver, "open"),
     ],
 )
 def test_what_the_api_makes_cannot_be_constructed(cls: type, maker: str) -> None:
@@ -69,15 +64,10 @@ def test_the_chan_package_exports_its_api() -> None:
         "Chan",
         "ClosedError",
         "Correlator",
-        "PipeRecvEnd",
         "ResponseError",
-        "PipeSendEnd",
-        "Receiver",
         "Recv",
         "Send",
-        "Sender",
         "aselect",
-        "pipe",
         "select",
     }
     for name in appinfra.runtime.chan.__all__:

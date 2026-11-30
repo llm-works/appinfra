@@ -306,24 +306,22 @@ class TestOutcome:
         assert (end.task_id, end.name, end.result, end.error) == (t.id, "d", 8, None)
 
 
-def reported(task: Any, report: tuple[Any, ...]) -> tuple[Any, Any]:
-    """A child that has exited, its *report* given to *task* as the child's
-    Report frame gives it, and a crossing whose link has ended: for
-    _outcome() to read."""
+def reported(task: Any, report: tuple[Any, ...]) -> None:
+    """*task*'s child exited with *report*, given to *task* as the child's
+    Report frame gives it, and its outcome recorded from it."""
     task.control(Report(pickle.dumps(report)))
-    process = mp.get_context("spawn").Process(target=os.getpid)
-    process.start()
-    return process, MagicMock()
+    task._record(0)
 
 
-def process_task() -> Any:
-    """A process task not launched: _outcome() is called on it directly."""
+def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
+    """A process task not launched, reporting its end to *on_end*: its
+    outcome is recorded directly."""
     return process_module._ProcessTask(
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
         MagicMock(),  # its relay: no record comes
         ProcessConfig(),
-        lambda _: None,
+        on_end,
         1,
         None,
         double,
@@ -333,6 +331,21 @@ def process_task() -> Any:
     )
 
 
+def fails_to_report(_: Any) -> None:
+    """An end hook that raises, as a log handler raising from emit() makes
+    the runtime's failure log for a detached task raise."""
+    raise RuntimeError("the handler failed")
+
+
+class TestEnd:
+    def test_an_end_hook_that_raises_still_ends_the_task(self) -> None:
+        """The error goes on to the caller; join() returns all the same."""
+        task = process_task(fails_to_report)
+        with pytest.raises(RuntimeError, match="the handler failed"):
+            task._complete()
+        assert task.join(0)
+
+
 class TestReport:
     """The child's report decides the outcome; the parent's token only counts
     when no report arrives."""
@@ -340,7 +353,7 @@ class TestReport:
     def test_a_reported_stop_is_a_stop_with_the_parents_token_running(self) -> None:
         """The child stopped its own token and ended on it."""
         task = process_task()
-        task._outcome(*reported(task, (None, None, True)))
+        reported(task, (None, None, True))
         assert (task.stopped, task.exception) == (True, None)
 
     def test_a_reported_failure_stays_one_with_the_parents_token_stopped(
@@ -350,13 +363,21 @@ class TestReport:
         parent was cancelled before it read the report."""
         task = process_task()
         task.token.stop()
-        task._outcome(*reported(task, (None, StoppedError("its own"), False)))
+        reported(task, (None, StoppedError("its own"), False))
         assert task.stopped is False
         assert isinstance(task.exception, StoppedError)
 
 
 async def returns_on_the_loop() -> int:
     return 1
+
+
+async def holds_the_loop(entered: threading.Event, go: threading.Event) -> None:
+    """Blocks the loop's thread until *go*: no other loop callback runs. No
+    timeout: released before the task's wait gives up, the loop could run a
+    forcing still on it in time. The test sets *go* in its finally."""
+    entered.set()
+    go.wait()
 
 
 # A test that hands a process task a multiprocessing Event, and catches the
@@ -412,6 +433,26 @@ class TestStopWithTimeout:
                 task.wait(timeout=30.0)
             assert task.process.detail().exitcode == -signal.SIGKILL
             del started  # freed here: the error caught keeps this frame in a cycle
+
+    def test_a_held_loop_does_not_hold_the_forcing(self, rt: Runtime) -> None:
+        """The SIGTERM is rt-io's timer: a loop task blocking the loop's
+        thread does not delay it."""
+        started = rt.process_context.Event()
+        task = rt.spawn(ignores_its_stop, started, process=True)
+        assert task.process is not None
+        assert started.wait(30.0)
+        entered, go = threading.Event(), threading.Event()
+        holder = rt.spawn(holds_the_loop, entered, go)
+        try:
+            assert entered.wait(DUE)
+            task.stop(timeout=0.1)
+            with pytest.raises(StoppedError):  # not TimeoutError: forced
+                task.wait(timeout=DUE)
+            assert task.process.detail().exitcode == -signal.SIGTERM
+        finally:
+            go.set()
+        holder.wait(timeout=DUE)
+        del started  # freed here, as in the tests above
 
     def test_a_thread_task_is_stopped_as_cancel_stops_it(self, rt: Runtime) -> None:
         """Stopped once its call runs: stopped before, the call is skipped."""
@@ -655,3 +696,32 @@ class TestThreads:
         """Its records are frames on the link too: no feeder thread."""
         names = rt.spawn(logs_then_thread_names, process=True).wait(timeout=30.0)
         assert names == ["MainThread", "appinfra-rt-io"]
+
+    def test_idle_process_tasks_hold_no_thread_here(self, rt: Runtime) -> None:
+        """32 children running, idle: rt-io waits for every one of them, and
+        the threads that started them are gone. Polled: a starting thread
+        ends once it has handed its child to rt-io, which nothing signals."""
+        ready: Chan[int] = Chan(IDLE, process=True)
+        before = set(thread_names())
+        tasks = [rt.spawn(idle_until_stopped, ready, process=True) for _ in range(IDLE)]
+        for _ in range(IDLE):
+            ready.recv(timeout=30.0)
+        assert _until(lambda: set(thread_names()) <= before, timeout=30.0), sorted(
+            set(thread_names()) - before
+        )
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            with pytest.raises(StoppedError):
+                t.wait(timeout=30.0)
+
+
+# Process tasks held idle at once
+IDLE = 32
+
+
+def idle_until_stopped(ready: Chan[int]) -> None:
+    """Say it runs, then wait for the task's stop."""
+    ready.send(1, timeout=30.0)
+    this_task().token.wait()
+    raise StoppedError()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import gc
+import itertools
 import multiprocessing as mp
 import os
 import queue
@@ -19,6 +20,7 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -210,6 +212,64 @@ class TestFrames:
         got = [f.decode().split(":") for f in inbox.take(threads * count)]
         for t in range(threads):
             assert [int(i) for tt, i in got if tt == str(t)] == list(range(count))
+
+    def test_a_frame_goes_in_one_write(self, io: IO) -> None:
+        """Header and payload together: a peer reading the moment its socket
+        turns readable gets the whole frame, never a header alone (a child
+        reading the Stop its parent sent before it started)."""
+        mine, peer = socket.socketpair()
+        writes = Recording(mine)
+        try:
+            conn, _ = opened(io, writes)
+            payloads = [b"stop", os.urandom(100)]
+            for p in payloads:
+                conn.send(p)
+            assert [read_frame(peer) for _ in payloads] == payloads
+            frame_ends = set(
+                itertools.accumulate(_HEADER.size + len(p) for p in payloads)
+            )
+            assert set(itertools.accumulate(writes.sizes)) <= frame_ends
+        finally:
+            peer.close()
+
+    def test_frames_written_a_few_bytes_at_a_time_arrive_whole(self, io: IO) -> None:
+        """Every write stops partway: each resumes where the last one ended,
+        inside a header, a payload or between frames."""
+        mine, peer = socket.socketpair()
+        writes = Recording(mine, limit=3)
+        try:
+            conn, _ = opened(io, writes)
+            payloads = [b"", b"a", b"hello world", os.urandom(1000)]
+            for p in payloads:
+                conn.send(p)
+            assert [read_frame(peer) for _ in payloads] == payloads
+            assert max(writes.sizes) <= 3
+        finally:
+            peer.close()
+
+
+class Recording(socket.socket):
+    """A socket that records how many bytes each write call took, and takes
+    *limit* at most per call when given one."""
+
+    def __init__(self, sock: socket.socket, limit: int | None = None) -> None:
+        super().__init__(fileno=sock.detach())
+        self.sizes: list[int] = []
+        self._limit = limit
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        return self._write([data])
+
+    def sendmsg(self, buffers: Any, *rest: Any) -> int:
+        return self._write(list(buffers))
+
+    def _write(self, buffers: list[Any]) -> int:
+        data = b"".join(bytes(b) for b in buffers)
+        if self._limit is not None:
+            data = data[: self._limit]
+        n = super().send(data)
+        self.sizes.append(n)
+        return n
 
 
 class TestBackpressure:
@@ -655,3 +715,153 @@ class TestAcrossAProcess:
             child.kill()
             child.join(DUE)
             assert inbox.ended.wait(DUE)
+
+    def test_a_childs_sentinel_is_ready_once_it_exits(self, io: IO, pair: Pair) -> None:
+        with spawned(hold, pair[1]) as child:
+            watched = Watched()
+            io.watch(child.sentinel, watched.ready, watched.shut)
+            served(io)
+            assert not watched.ready_set.is_set()  # alive: not readable
+            child.kill()
+            assert watched.ready_set.wait(DUE)
+
+
+class Watched:
+    """A watch's two callbacks, recorded."""
+
+    def __init__(self) -> None:
+        self.ready_set, self.shut_set = threading.Event(), threading.Event()
+        self.calls: list[str] = []
+
+    def ready(self) -> None:
+        self.calls.append("ready")
+        self.ready_set.set()
+
+    def shut(self) -> None:
+        self.calls.append("shut")
+        self.shut_set.set()
+
+
+def served(io: IO) -> None:
+    """Return once rt-io has run a round past what was handed it so far: a
+    watch registered then, and its descriptor seen by a select."""
+    done = threading.Event()
+    io.call_soon(lambda: io.call_soon(done.set))
+    assert done.wait(DUE)
+
+
+class TestWatch:
+    def test_a_readable_descriptor_is_ready_once(self, io: IO) -> None:
+        r, w = os.pipe()
+        try:
+            watched = Watched()
+            io.watch(r, watched.ready, watched.shut)
+            served(io)
+            assert watched.calls == []  # nothing to read yet
+            os.write(w, b"x")
+            assert watched.ready_set.wait(DUE)
+            os.write(w, b"y")  # watched no more
+            served(io)
+            assert watched.calls == ["ready"]
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_a_watch_pending_when_the_thread_ends_is_shut(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        r, w = os.pipe()
+        try:
+            watched = Watched()
+            rt_io.watch(r, watched.ready, watched.shut)
+            rt_io.stop(DUE)
+            assert watched.calls == ["shut"]
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_a_watch_after_stop_raises(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop(DUE)
+        with pytest.raises(ClosedError):
+            rt_io.watch(0, lambda: None, lambda: None)
+
+    def test_a_watch_whose_registration_fails_is_shut(self, io: IO) -> None:
+        r, w = os.pipe()
+        os.close(r)
+        os.close(w)
+        watched = Watched()
+        io.watch(r, watched.ready, watched.shut)  # closed: the selector refuses
+        assert watched.shut_set.wait(DUE)
+        assert watched.calls == ["shut"]
+
+    def test_a_second_watch_of_a_watched_descriptor_is_shut(self, io: IO) -> None:
+        """The selector refuses a descriptor it already holds: the second watch
+        is shut at once, and the first goes on watching."""
+        r, w = os.pipe()
+        try:
+            first, second = Watched(), Watched()
+            io.watch(r, first.ready, first.shut)
+            io.watch(r, second.ready, second.shut)
+            assert second.shut_set.wait(DUE)
+            os.write(w, b"x")
+            assert first.ready_set.wait(DUE)
+            assert (first.calls, second.calls) == (["ready"], ["shut"])
+        finally:
+            os.close(r)
+            os.close(w)
+
+
+class TestAtShut:
+    def test_runs_on_the_thread_as_it_ends_after_the_watches(self) -> None:
+        """What a watch's on_shut ends comes before."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        r, w = os.pipe()
+        try:
+            calls: list[tuple[str, bool]] = []
+            rt_io.watch(r, lambda: None, lambda: calls.append(("watch", True)))
+            rt_io.at_shut(lambda: calls.append(("at_shut", rt_io.on_thread())))
+            served(rt_io)
+            assert calls == []
+            rt_io.stop(DUE)
+            assert calls == [("watch", True), ("at_shut", True)]
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_unregistered_it_does_not_run(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        calls: list[int] = []
+        unregister = rt_io.at_shut(lambda: calls.append(1))
+        unregister()
+        unregister()  # twice: harmless
+        rt_io.stop(DUE)
+        assert calls == []
+
+    def test_one_unregistered_by_an_earlier_one_does_not_run(self) -> None:
+        """Not run yet, it is still unregistered: the shut claims each in turn."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        calls: list[str] = []
+        unregister: list[Callable[[], None]] = []
+
+        def first() -> None:
+            calls.append("first")
+            unregister[0]()
+
+        rt_io.at_shut(first)
+        unregister.append(rt_io.at_shut(lambda: calls.append("second")))
+        rt_io.stop(DUE)
+        assert calls == ["first"]
+
+    def test_once_the_thread_has_ended_it_runs_now(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop(DUE)
+        calls: list[int] = []
+        unregister = rt_io.at_shut(lambda: calls.append(1))
+        assert calls == [1]
+        unregister()  # nothing to unregister: harmless

@@ -23,6 +23,7 @@ import queue
 import sys
 import threading
 import traceback
+from collections.abc import Callable
 from typing import Protocol
 
 from ..log import Logger
@@ -37,9 +38,10 @@ class Relay(Protocol):
     def deliver(self, payload: bytes) -> None:
         """rt-io: a record a child sent, pickled. Never raises."""
 
-    def drained(self, timeout: float) -> bool:
-        """Wait until every record delivered before this call is handled,
-        for *timeout* seconds at most: True if they are."""
+    def after_drained(self, fn: Callable[[], None]) -> None:
+        """Call *fn* once every record delivered before this call is
+        handled: on the relay's thread, or now, on the caller's. Never waits;
+        *fn* must not either."""
 
     def close(self, timeout: float) -> None:
         """Handle what was delivered, waiting for it *timeout* seconds at
@@ -59,9 +61,9 @@ class InlineRelay:
         if not self._closed:
             _handle(self._lg, payload)
 
-    def drained(self, timeout: float) -> bool:
-        """True: each record was handled as it came."""
-        return True
+    def after_drained(self, fn: Callable[[], None]) -> None:
+        """Call *fn* now: each record was handled as it came."""
+        _call(fn)
 
     def close(self, timeout: float) -> None:
         """Drop what comes after; a record being handled, on rt-io, ends
@@ -76,13 +78,14 @@ class ThreadRelay:
     def __init__(self, lg: Logger) -> None:
         """A relay to *lg*'s handlers, its thread not started."""
         self._lg = lg
-        # Pickled records, an Event a drained() waits on, or None to end
-        self._records: queue.SimpleQueue[bytes | threading.Event | None] = (
+        # Pickled records, an after_drained() callback, or None to end
+        self._records: queue.SimpleQueue[bytes | Callable[[], None] | None] = (
             queue.SimpleQueue()
         )
-        self._lock = threading.Lock()  # guards _thread and _closed
+        self._lock = threading.Lock()  # guards _thread, _closed and _finished
         self._thread: threading.Thread | None = None
         self._closed = False
+        self._finished = False  # the thread has handled its last record
 
     def deliver(self, payload: bytes) -> None:
         """Queue the record, starting the thread on the first; dropped once
@@ -97,23 +100,17 @@ class ThreadRelay:
                 self._thread.start()
         self._records.put(payload)
 
-    def drained(self, timeout: float) -> bool:
-        """Wait for the records queued so far, behind which a marker goes,
-        under the lock: a close() then queues its end after the marker, or
-        this sees the relay closed. Closed, the thread ends once it has
-        handled the records queued before the end, so this waits for it:
-        close() may have stopped waiting first, or not waited at all."""
+    def after_drained(self, fn: Callable[[], None]) -> None:
+        """Queue *fn* behind the records queued so far, under the lock: the
+        thread calls it in order, or, past close()'s end, as it finishes.
+        Called now if no record was ever delivered, or the thread has
+        finished."""
         with self._lock:
-            thread, closed = self._thread, self._closed
-            if thread is None:
-                return True  # none delivered
-            if not closed:
-                done = threading.Event()
-                self._records.put(done)
-        if closed:
-            thread.join(timeout)
-            return not thread.is_alive()
-        return done.wait(timeout)
+            now = self._thread is None or self._finished
+            if not now:
+                self._records.put(fn)
+        if now:
+            _call(fn)
 
     def close(self, timeout: float) -> None:
         """End the thread once it has handled what was queued; drop what
@@ -128,13 +125,25 @@ class ThreadRelay:
                 thread.join(timeout)
 
     def _run(self) -> None:
-        """Thread: handle each record, and set each marker, in order."""
+        """Thread: handle each record, and call each after_drained()
+        callback, in order, until close()'s end; then the callbacks queued
+        behind it. A record behind it, delivered as the relay closed, is
+        dropped."""
         while (item := self._records.get()) is not None:
-            if isinstance(item, threading.Event):
-                item.set()
-            else:
+            if isinstance(item, bytes):
                 _handle(self._lg, item)
+            else:
+                _call(item)
             del item  # not kept, with its record, until the next one
+        with self._lock:
+            self._finished = True
+        while True:
+            try:
+                item = self._records.get_nowait()
+            except queue.Empty:
+                return
+            if item is not None and not isinstance(item, bytes):
+                _call(item)
 
 
 def relay(lg: Logger, logs: str) -> Relay:
@@ -158,14 +167,23 @@ def _handle(lg: Logger, payload: bytes) -> None:
             return
         handle_record(lg, record)
     except Exception:
-        _report_failure()
+        _report_failure("handling a child's record")
 
 
-def _report_failure() -> None:
-    """Write the exception being handled to stderr; a failure doing so is
-    dropped, as nothing is left to report it to."""
+def _call(fn: Callable[[], None]) -> None:
+    """Call *fn*, an after_drained() callback; a failure is written to
+    stderr, as a record's: the relay goes on."""
     try:
-        sys.stderr.write("runtime log relay: error handling a child's record:\n")
+        fn()
+    except Exception:
+        _report_failure("in an after_drained() callback")
+
+
+def _report_failure(doing: str) -> None:
+    """Write the exception being handled, met *doing*, to stderr; a failure
+    doing so is dropped, as nothing is left to report it to."""
+    try:
+        sys.stderr.write(f"runtime log relay: error {doing}:\n")
         traceback.print_exc(file=sys.stderr)
     except Exception:
         pass

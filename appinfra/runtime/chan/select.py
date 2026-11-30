@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import pickle
 import random
 import threading
 from collections import deque
@@ -27,60 +26,45 @@ from .chan import (
     _snapshot,
 )
 from .errors import ClosedError
-from .pipe import Receiver, Sender
 from .proxy import _ChanProxy
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
 
 @dataclass(frozen=True)
 class Recv:
-    """A select case: receive from *chan*, a Chan or a pipe's Receiver."""
+    """A select case: receive from *chan*."""
 
-    chan: Chan[Any] | Receiver[Any]
-    # The channel the select waits on: a Receiver's own, out of reach
-    _target: Chan[Any] = field(init=False, repr=False, compare=False)
+    chan: Chan[Any]
 
     def __post_init__(self) -> None:
-        """Resolve a Receiver's case to its channel.
+        """Refuse a case the select cannot decide here.
 
         Raises:
             TypeError: If *chan* is a proxy of a process Chan homed elsewhere.
         """
         _check_local(self.chan)
-        target = self.chan._chan if isinstance(self.chan, Receiver) else self.chan
-        object.__setattr__(self, "_target", target)
 
 
 @dataclass(frozen=True)
 class Send:
-    """A select case: send *value* on *chan*, a Chan or a pipe's Sender. On
-    a Sender, the value is pickled here, and on a process Chan snapshotted
-    here, each select of the case sending a copy of its own, as send()
-    does: a value that cannot be pickled raises here."""
+    """A select case: send *value* on *chan*. On a process Chan the value
+    is snapshotted here, each select of the case sending a copy of its own,
+    as send() does: a value that cannot be pickled raises here."""
 
-    chan: Chan[Any] | Sender[Any]
+    chan: Chan[Any]
     value: Any
-    # The channel the select waits on, and what it sends there: a Sender's
-    # own channel to its writer, and the pickled value, out of reach; a
-    # process Chan's snapshot of the value
-    _target: Chan[Any] = field(init=False, repr=False, compare=False)
+    # What the case sends: on a process Chan a snapshot of the value
     _payload: Any = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Resolve the case to its channel and what it sends there.
+        """Refuse a case the select cannot decide here, and take what it
+        sends.
 
         Raises:
             TypeError: If *chan* is a proxy of a process Chan homed elsewhere.
         """
         _check_local(self.chan)
-        payload: Any  # bytes for a Sender, a _Snapshot, or the value itself
-        if isinstance(self.chan, Sender):
-            target, payload = self.chan._chan, pickle.dumps(self.value)
-        elif self.chan._process:
-            target, payload = self.chan, _snapshot(self.value)
-        else:
-            target, payload = self.chan, self.value
-        object.__setattr__(self, "_target", target)
+        payload = _snapshot(self.value) if self.chan._process else self.value
         object.__setattr__(self, "_payload", payload)
 
     def _value(self) -> Any:
@@ -145,7 +129,7 @@ class _Entry(Waiter):
         super().__init__(select.payloads[index])
         self.select = select
         self.index = index
-        self.chan = _chan(case)
+        self.chan = case.chan
         recv = isinstance(case, Recv)
         self.queue: deque[Waiter] = self.chan._receivers if recv else self.chan._senders
 
@@ -191,7 +175,7 @@ class _Select:
         case. All the channels are locked meanwhile, in one order for every
         select, so no value slips past between the check and the queueing,
         and no entry of this select is queued while it checks."""
-        chans = {id(chan): chan for chan in map(_chan, self.cases)}
+        chans = {id(case.chan): case.chan for case in self.cases}
         with contextlib.ExitStack() as locks:
             for key in sorted(chans):
                 locks.enter_context(chans[key]._lock)
@@ -295,14 +279,9 @@ def _try(case: Recv | Send, index: int, payload: Any) -> tuple[bool, Any]:
     sending *payload* if it is a send; under its channel's lock."""
     try:
         if isinstance(case, Recv):
-            ready, value, _ = case._target._take()
+            ready, value, _ = case.chan._take()
             return ready, value
-        return case._target._put(payload), None
+        return case.chan._put(payload), None
     except ClosedError as e:
         e.index = index
         raise
-
-
-def _chan(case: Recv | Send) -> Chan[Any]:
-    """The channel *case* waits on, resolved as the case was made."""
-    return case._target

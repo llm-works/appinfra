@@ -3,7 +3,8 @@
 
 """rt-io: one thread that serves a process's runtime communication.
 
-A selector waits on every connection the thread serves, and on timers. A
+A selector waits on every connection the thread serves, on the descriptors
+it watches until readable (a child's sentinel, as it exits), and on timers. A
 connection (Conn) carries frames, each a 4-byte big-endian length and its
 payload, over a non-blocking stream socket, an AF_UNIX socketpair end:
 written as the socket takes them, read and reassembled as bytes come. Its
@@ -23,6 +24,7 @@ Internal: the runtime's links and process tasks are built on it."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import heapq
 import itertools
 import queue
@@ -54,6 +56,8 @@ LOW_WATER = HIGH_WATER // 2
 _BUFFER = 1 << 20
 # Bytes read from a socket at a time
 _CHUNK = 1 << 18
+# Queued chunks one write gathers, well under IOV_MAX (1024 on Linux and macOS)
+_GATHER = 64
 # The longest a select waits: an early wake finds nothing due and waits again;
 # epoll takes its timeout as int milliseconds (about 24.8 days at most)
 _MAX_WAIT = 3600.0
@@ -108,9 +112,22 @@ class Timer:
             return True
 
 
+@dataclass(eq=False)
+class Watch:
+    """A file descriptor watched until it is readable, as a child process's
+    sentinel is once it exits; from IO.watch(). One of its callbacks runs,
+    once, on the thread: *on_ready* when it is readable, *on_shut* if the
+    thread ends first."""
+
+    fd: int
+    on_ready: Callable[[], None]
+    on_shut: Callable[[], None]
+
+
 class IO:
-    """The thread and its selector: the connections it serves, its timers,
-    and the callbacks other threads hand it. start() it before use."""
+    """The thread and its selector: the connections it serves, the
+    descriptors it watches, its timers, and the callbacks other threads hand
+    it. start() it before use."""
 
     def __init__(self, lg: Logger) -> None:
         """A thread not yet started, logging a callback's failure on *lg*."""
@@ -133,8 +150,12 @@ class IO:
         self._stopped = False
         self._lock = threading.Lock()
         # Opened, not yet registered (under _lock): a thread that ends before
-        # their registration runs closes them in _shut()
+        # their registration runs closes them in _shut(); watches likewise
         self._pending: set[Conn] = set()
+        self._pending_watches: set[Watch] = set()
+        self._watches: set[Watch] = set()  # the thread's only
+        # at_shut() callbacks (under _lock); None once _shut() has taken them
+        self._at_shut: dict[object, Callable[[], None]] | None = {}
         self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
 
     def start(self) -> None:
@@ -183,6 +204,44 @@ class IO:
         self.call_soon(lambda: self._push(timer))
         return timer
 
+    def at_shut(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Run *fn* once the thread ends, on it, after every connection and
+        watch is shut; from any thread. Once it has ended, *fn* runs now, on
+        the caller's. For what a timer would end, which the thread's end
+        drops.
+
+        Returns:
+            A function that unregisters *fn*, from any thread; it does nothing
+            once *fn* has run or is running.
+        """
+        key = object()
+        with self._lock:
+            if self._at_shut is not None:
+                self._at_shut[key] = fn
+                return functools.partial(self._drop_at_shut, key)
+        fn()
+        return _nothing
+
+    def _run_at_shut(self) -> None:
+        """Thread, at its end: run the at_shut() callbacks in the order given,
+        each claimed under _lock as it runs, so one unregistered meanwhile,
+        by a callback before it or another thread, does not run. Once none
+        is left, at_shut() runs its callback at once."""
+        while True:
+            with self._lock:
+                if not self._at_shut:
+                    self._at_shut = None
+                    return
+                key = next(iter(self._at_shut))
+                fn = self._at_shut.pop(key)
+            self._guarded(fn)
+
+    def _drop_at_shut(self, key: object) -> None:
+        """Unregister the at_shut() callback *key*, unless taken to run."""
+        with self._lock:
+            if self._at_shut is not None:
+                self._at_shut.pop(key, None)
+
     def _push(self, timer: Timer) -> None:
         """Thread: put *timer* on the heap. Once the heap has doubled since
         it was last rebuilt, it is rebuilt without the cancelled timers: a
@@ -230,6 +289,45 @@ class IO:
             return
         self._conns.add(conn)
 
+    def watch(
+        self, fd: int, on_ready: Callable[[], None], on_shut: Callable[[], None]
+    ) -> None:
+        """Watch *fd* until it is readable, then stop: *on_ready* runs then,
+        or *on_shut* if the thread ends first, or the selector refuses *fd*;
+        one of them, once, on the thread. *fd* stays the caller's, open until
+        one has run.
+
+        Raises:
+            ClosedError: If stop() was called.
+        """
+        with self._lock:
+            if self._stopped:
+                raise ClosedError("rt-io stopped")
+            watch = Watch(fd, on_ready, on_shut)
+            self._pending_watches.add(watch)
+            self.call_soon(lambda: self._register_watch(watch))
+
+    def _register_watch(self, watch: Watch) -> None:
+        """Thread: start watching *watch*'s descriptor; one the selector
+        refuses (closed, already held, or epoll's limit) is shut at once,
+        and what it already held goes on."""
+        with self._lock:
+            self._pending_watches.discard(watch)
+        try:
+            self._selector.register(watch.fd, selectors.EVENT_READ, watch)
+        except (OSError, ValueError, KeyError) as e:
+            self._lg.warning("rt-io watch failed", extra={"exception": e})
+            self._guarded(watch.on_shut)
+            return
+        self._watches.add(watch)
+
+    def _ready(self, watch: Watch) -> None:
+        """Thread: *watch*'s descriptor is readable: stop watching it, then
+        run its callback."""
+        self._watches.discard(watch)
+        self._selector.unregister(watch.fd)
+        self._guarded(watch.on_ready)
+
     def _interest(self, conn: Conn, writing: bool) -> None:
         """Thread: wait for *conn* to be readable, and writable if *writing*."""
         events = selectors.EVENT_READ | (selectors.EVENT_WRITE if writing else 0)
@@ -276,6 +374,9 @@ class IO:
                         return
                 except BlockingIOError:
                     return
+        if isinstance(conn, Watch):
+            self._ready(conn)
+            return
         if conn._state is _CLOSED:  # closed by a callback earlier this round
             return
         if events & selectors.EVENT_READ:
@@ -324,16 +425,23 @@ class IO:
                 return
 
     def _shut(self) -> None:
-        """Thread, at its end, however it came: refuse new connections, then
-        close every connection, and the selector."""
+        """Thread, at its end, however it came: refuse new connections and
+        watches, then close every connection, shut every watch, run the
+        at_shut() callbacks, and close the selector."""
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
+            watches, self._pending_watches = self._pending_watches, set()
         # Outside the lock: on_close runs here. A pending one is not in _conns,
         # so _finish() does not unregister it
         for conn in [*self._conns, *pending]:
             conn._lost()
+        # After the connections: a watch's owner sees its link end first
+        for watch in [*self._watches, *watches]:
+            self._guarded(watch.on_shut)
+        self._watches.clear()
         self._timers.clear()
+        self._run_at_shut()  # after the watches: what they end comes first
         # After every on_close: what they handed in is released with the rest
         self._ended = True
         self._drain_calls()
@@ -388,7 +496,8 @@ class Conn:
             if self._state is not _OPEN:
                 raise ClosedError("connection closed")
             self._out.append(memoryview(_HEADER.pack(size)))
-            self._out.append(memoryview(payload))
+            if size:  # no empty chunk: a write of it would take no bytes
+                self._out.append(memoryview(payload))
             self._buffered += _HEADER.size + size
             if not self._writing:
                 self._writing = True
@@ -454,24 +563,42 @@ class Conn:
         del buf[:start]
 
     def _on_writable(self) -> None:
-        """Thread: write queued bytes until the socket takes no more."""
+        """Thread: write queued bytes until the socket takes no more. Each
+        write gathers up to _GATHER chunks in one call, a frame's header with
+        its payload: a frame queued while nothing else is, small enough for
+        the socket's buffer, reaches the peer in one write, whole. Otherwise
+        a write can end anywhere in a frame (one sent while earlier ones are
+        written, a buffer that fills, a frame larger than it), and the
+        peer's reads reassemble it."""
         written = 0
         while self._out:
-            chunk = self._out[0]
+            # Indexing, not iterating: send() appends from other threads
+            count = min(len(self._out), _GATHER)
+            chunks = [self._out[0][self._sent :]]
+            chunks.extend(self._out[i] for i in range(1, count))
             try:
-                n = self._sock.send(chunk[self._sent :])
+                n = self._sock.sendmsg(chunks)
             except BlockingIOError:
                 break
             except OSError:
                 self._read_rest()
                 self._lost()
                 return
-            self._sent += n
             written += n
-            if self._sent == len(chunk):
-                self._out.popleft()
-                self._sent = 0
+            self._consume(n)
         self._wrote(written)
+
+    def _consume(self, n: int) -> None:
+        """Thread: drop the *n* bytes just written from the front of _out; a
+        chunk written in part is resumed from _sent."""
+        while n:
+            left = len(self._out[0]) - self._sent
+            if n < left:
+                self._sent += n
+                return
+            n -= left
+            self._out.popleft()
+            self._sent = 0
 
     def _wrote(self, written: int) -> None:
         """Thread: account for *written* bytes; stop writing once nothing is
