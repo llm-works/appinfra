@@ -366,7 +366,9 @@ a depth means: log it, alert, or slow its senders.
 
 - `timeout=0` means do not wait (`TimeoutError` when the call would have to wait)
 - after `close()`, a receive still gets the buffered values, then raises `ChanClosedError`; a
-  send raises `ChanClosedError`
+  send raises `ChanClosedError`. A value handed to a receiver that is cancelled before it resumes
+  comes back to the channel: until it is back, or kept, a receive waits for it instead of
+  raising
 - a wait ends with `StoppedError` when the waiting task's token is stopped
 - on an event loop's thread, `send()` and `recv()` take only `timeout=0`: coroutines await
   `asend()` and `arecv()`. A `send()` on an unbounded channel is allowed there with any timeout,

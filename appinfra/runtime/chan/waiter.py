@@ -11,7 +11,7 @@ import contextlib
 import enum
 import threading
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 
 class Outcome(enum.Enum):
@@ -34,6 +34,13 @@ class Waiter(ABC):
     schedules a callback, and waits for nothing."""
 
     __slots__ = ("value", "seq", "outcome")
+
+    # A receiver's that may give back a value handed to it, as one cancelled
+    # before it resumes does: its channel counts the value in flight until
+    # the receiving side keeps it or gives it back, and is drained only once
+    # none is (Chan._kept(), Chan._return()). False for a call parked from
+    # another process, whose value comes back in a frame of its own
+    gives_back: ClassVar[bool] = True
 
     def __init__(self, value: Any = None) -> None:
         """A pending waiter, carrying *value* if it is a sender's."""

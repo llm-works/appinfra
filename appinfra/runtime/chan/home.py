@@ -53,6 +53,9 @@ class _CallWaiter(Waiter):
 
     __slots__ = ("call_id", "chan", "queue", "receiving", "timer", "_home")
 
+    # Its value comes back in a Return frame, not counted in flight
+    gives_back = False
+
     def __init__(
         self,
         home: Home,
@@ -255,7 +258,7 @@ class Home:
         if chan is None:
             return
         with chan._lock:
-            chan._return(value, frame.seq)
+            chan._return(value, frame.seq, counted=False)
 
     def _cancel(self, call_id: int) -> None:
         """End the parked call *call_id* as cancelled; nothing for one settled

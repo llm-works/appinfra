@@ -545,3 +545,105 @@ class TestSelect:
         with pytest.raises(RuntimeError, match="await aselect"):
             select(Recv(a))
         assert select(Recv(a), timeout=0) == (0, 1)
+
+
+async def _arecv(ch: Chan[int]) -> int:
+    return await ch.arecv(5.0)
+
+
+async def _aselect_recv(ch: Chan[int]) -> int:
+    _, value = await aselect(Recv(ch), timeout=5.0)
+    return value
+
+
+class HeldLoop:
+    """The runtime's loop thread held by a task blocking on it, until
+    release(): a loop task handed a value meanwhile cannot resume, so a
+    cancel lands after the hand-over."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self._gate = threading.Event()
+        held = threading.Event()
+
+        async def hold() -> None:
+            held.set()
+            self._gate.wait()  # blocks the loop thread, on purpose
+
+        rt.spawn(hold)
+        assert held.wait(5.0)
+
+    def release(self) -> None:
+        self._gate.set()
+
+
+class TestDrainAfterAHandOver:
+    """recv()'s ClosedError means closed and drained: no value is still on
+    its way to a receiver that may give it back. A value handed to a loop
+    receiver that is cancelled before it resumes comes back to the channel,
+    and a receiver of the closed channel waits for it."""
+
+    @staticmethod
+    def _handed_to(rt: Runtime, ch: Chan[int], receive: Callable[..., Any]) -> Any:
+        """A loop task running *receive*(*ch*), parked on *ch*, then handed 1
+        with the loop held. Returns (task, held loop)."""
+        task = rt.spawn(receive, ch)
+        assert _wait_until(lambda: _waiting(ch, receivers=1))
+        held = HeldLoop(rt)
+        ch.send(1, timeout=0)  # handed over to the parked task: send returns
+        return task, held
+
+    def test_a_value_given_back_after_the_close_is_received(self, rt: Runtime):
+        ch = Chan[int](0)
+        task, held = self._handed_to(rt, ch, _arecv)
+        task.cancel()  # lands after the hand-over: the value comes back
+        ch.close()
+        drain = Call(lambda: ch.recv(timeout=5.0))
+        assert _wait_until(lambda: drain.done or _waiting(ch, receivers=1))
+        assert not drain.done, f"drained before the value came back: {drain.error!r}"
+        held.release()
+        drain.join()
+        assert drain.result == 1
+        with pytest.raises(ChanClosedError):
+            ch.recv(timeout=0)
+
+    def test_a_value_taken_after_the_close_ends_the_drain(self, rt: Runtime):
+        ch = Chan[int](0)
+        task, held = self._handed_to(rt, ch, _arecv)
+        ch.close()
+        drain = Call(lambda: ch.recv(timeout=5.0))
+        assert _wait_until(lambda: drain.done or _waiting(ch, receivers=1))
+        assert not drain.done, f"drained before the value was taken: {drain.error!r}"
+        held.release()
+        assert task.wait(5.0) == 1
+        drain.join()
+        assert isinstance(drain.error, ChanClosedError)
+
+    def test_an_aselect_cancelled_after_the_hand_over_gives_the_value_back(
+        self, rt: Runtime
+    ):
+        ch = Chan[int](0)
+        task, held = self._handed_to(rt, ch, _aselect_recv)
+        task.cancel()
+        ch.close()
+        drain = Call(lambda: ch.recv(timeout=5.0))
+        assert _wait_until(lambda: drain.done or _waiting(ch, receivers=1))
+        assert not drain.done, f"drained before the value came back: {drain.error!r}"
+        held.release()
+        drain.join()
+        assert drain.result == 1
+
+    def test_timeout_0_on_a_closed_channel_with_a_value_on_its_way_is_not_closed(
+        self, rt: Runtime
+    ):
+        """Not drained yet: a receive that cannot wait times out instead."""
+        ch = Chan[int](0)
+        task, held = self._handed_to(rt, ch, _arecv)
+        ch.close()
+        try:
+            with pytest.raises(TimeoutError):
+                ch.recv(timeout=0)
+        finally:
+            held.release()
+        assert task.wait(5.0) == 1
+        with pytest.raises(ChanClosedError):
+            ch.recv(timeout=0)

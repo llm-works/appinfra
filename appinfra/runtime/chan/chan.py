@@ -70,6 +70,7 @@ class Chan(Generic[T]):
         "_given_back",
         "_sent",
         "_closed",
+        "_inflight",
         "_senders",
         "_receivers",
     )
@@ -99,6 +100,10 @@ class Chan(Generic[T]):
         self._given_back: deque[tuple[int, T]] = _UNUSED
         self._sent = 0  # values put so far, numbering them in send order
         self._closed = False
+        # Values handed to waiting receivers that may still give them back
+        # (Waiter.gives_back): until each is kept or back, a closed channel is
+        # not drained, and its receivers wait instead of ending
+        self._inflight = 0
         # Waiters in the order they came. A waiter that leaves early (timeout,
         # stop, cancel) is removed in O(n); handing over pops the first
         self._senders: deque[Waiter] = _UNUSED
@@ -152,7 +157,9 @@ class Chan(Generic[T]):
             waiter = ThreadWaiter()
             queue = self._queue(sending=False)
             queue.append(waiter)
-        return cast(T, self._block(waiter, queue, timeout))
+        value = self._block(waiter, queue, timeout)
+        self._kept()
+        return cast(T, value)
 
     async def asend(self, value: T, timeout: float | None = None) -> None:
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
@@ -181,19 +188,25 @@ class Chan(Generic[T]):
             waiter = LoopWaiter(asyncio.get_running_loop())
             queue = self._queue(sending=False)
             queue.append(waiter)
-        return cast(T, await self._await(waiter, queue, timeout))
+        value = await self._await(waiter, queue, timeout)
+        self._kept()  # no await before it: a cancel cannot land in between
+        return cast(T, value)
 
     def close(self) -> None:
-        """Close the channel; idempotent. Waiting receivers and senders raise
-        ClosedError: the channel is empty while receivers wait, and a waiting
-        sender's value is not delivered."""
+        """Close the channel; idempotent. Waiting senders raise ClosedError,
+        their values not delivered. Receivers end with ClosedError once the
+        channel is drained: nothing buffered or given back, and no value on
+        its way to a receiver that may give it back (one cancelled before it
+        resumed); until then they wait, and receive such a value."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            waiters = [*self._receivers, *self._senders]
-            self._receivers.clear()
+            waiters = list(self._senders)
             self._senders.clear()
+            if not self._inflight:
+                waiters += self._receivers
+                self._receivers.clear()
             for waiter in waiters:
                 if waiter.claim():
                     waiter.settle(Outcome.CLOSED)
@@ -260,7 +273,7 @@ class Chan(Generic[T]):
             raise ClosedError("send on a closed channel")
         receiver = _first(self._receivers)
         if receiver is not None:
-            _hand(receiver, value, self._number())
+            self._hand(receiver, value, self._number())
             return True
         buffer = self._buffer
         if self._capacity is None or len(buffer) < self._capacity:
@@ -294,7 +307,8 @@ class Chan(Generic[T]):
         if sender is not None:
             sender.settle(Outcome.DONE)
             return True, sender.value, self._number()
-        if self._closed:
+        # Drained: closed, empty, and nothing in flight that may come back
+        if self._closed and not self._inflight:
             raise ClosedError("receive on a closed channel")
         return False, None, 0
 
@@ -387,18 +401,42 @@ class Chan(Generic[T]):
                 queue.remove(waiter)
                 waiter.settle(Outcome.GONE)
             elif waiter.outcome is Outcome.DONE and queue is self._receivers:
-                self._return(waiter.value, waiter.seq)
+                self._return(waiter.value, waiter.seq, counted=waiter.gives_back)
 
-    def _return(self, value: Any, seq: int) -> None:
+    def _return(self, value: Any, seq: int, *, counted: bool) -> None:
         """Put *value*, number *seq* in the send order, back to be received
-        in that order. Under the lock."""
+        in that order; *counted* if it was in flight. Under the lock."""
+        if counted:
+            self._inflight -= 1
         receiver = _first(self._receivers)
         if receiver is not None:
             # Receivers wait only while nothing is given back: it is next
-            _hand(receiver, value, seq)
+            self._hand(receiver, value, seq)
         else:
             at = bisect.bisect_right(self._given_back, seq, key=lambda e: e[0])
             self._returned().insert(at, (seq, value))
+
+    def _hand(self, receiver: Waiter, value: Any, seq: int) -> None:
+        """Hand *value*, number *seq* in the send order, to a waiting
+        *receiver*: in flight if it may give it back. Under the lock."""
+        if receiver.gives_back:
+            self._inflight += 1
+        receiver.value = value
+        receiver.seq = seq
+        receiver.settle(Outcome.DONE)
+
+    def _kept(self) -> None:
+        """A receiver kept the value handed to it while it waited."""
+        with self._lock:
+            self._kept_locked()
+
+    def _kept_locked(self) -> None:
+        """_kept(), under the lock: the last value in flight kept, a closed
+        channel is drained, and its waiting receivers end."""
+        self._inflight -= 1
+        if self._closed and not self._inflight and not self._given_back:
+            while (receiver := _first(self._receivers)) is not None:
+                receiver.settle(Outcome.CLOSED)
 
 
 # The start of a process task's child under way on this thread, if any: its
@@ -534,14 +572,6 @@ def _refused() -> NoReturn:
 
 
 _UNUSED: deque[Any] = _Unused()
-
-
-def _hand(receiver: Waiter, value: Any, seq: int) -> None:
-    """Hand *value*, number *seq* in the send order, to a waiting *receiver*.
-    Under the channel's lock."""
-    receiver.value = value
-    receiver.seq = seq
-    receiver.settle(Outcome.DONE)
 
 
 def _check_valid(timeout: float | None) -> None:

@@ -247,7 +247,7 @@ class _Select:
         if isinstance(fired, _Entry) and fired.queue is fired.chan._receivers:
             with fired.chan._lock:  # the claim and the hand-over hold it
                 if fired.outcome is Outcome.DONE:
-                    fired.chan._return(fired.value, fired.seq)
+                    fired.chan._return(fired.value, fired.seq, counted=True)
 
     def unqueue(self) -> None:
         """Take every entry still queued out of its channel: a select in a
@@ -265,13 +265,16 @@ class _Select:
         if fired is Outcome.TIMEOUT:
             raise TimeoutError("no case ready")
         entry = cast(_Entry, fired)
-        with entry.chan._lock:  # claimed and settled under it: settled now
+        chan = entry.chan
+        with chan._lock:  # claimed and settled under it: settled now
             outcome = entry.outcome
+            received = outcome is Outcome.DONE and entry.queue is chan._receivers
+            if received:
+                chan._kept_locked()  # the value handed to this case is kept
         if outcome is Outcome.CLOSED:
             error = ClosedError("channel closed")
             error.index = entry.index
             raise error
-        received = entry.queue is entry.chan._receivers
         return entry.index, entry.value if received else None
 
 
