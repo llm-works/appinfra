@@ -23,9 +23,11 @@ THREAD_NAME = "appinfra-rt-loop"
 
 class LoopHost:
     """The runtime's event loop, on a thread of its own, shared by every async
-    task, so one waiting on an await holds no thread. Once stop() begins, the
-    host takes no new tasks; it cancels the tasks still running and lets them
-    finish before the loop closes. The runtime stops every task's token first.
+    task, so one waiting on an await holds no thread. The thread starts with
+    the first callback scheduled: a runtime that runs no async task has none.
+    Once stop() begins, the host takes no new tasks; it cancels the tasks still
+    running and lets them finish before the loop closes. The runtime stops
+    every task's token first.
     """
 
     def __init__(self) -> None:
@@ -53,18 +55,22 @@ class LoopHost:
         return self._thread is not None and threading.current_thread() is self._thread
 
     def _schedule(self, callback: Callable[[], object]) -> None:
-        """Run *callback* on the loop soon.
+        """Run *callback* on the loop soon, starting the loop's thread if this
+        is the first.
 
         Raises:
-            RuntimeError: If the host is not running, or stop() has begun.
+            RuntimeError: If stop() has begun.
         """
         with self._lock:
             if self._closing:
                 raise RuntimeError("runtime loop is stopping")
+            if self._thread is None:
+                self.start()
             self.loop.call_soon_threadsafe(callback)
 
     def start(self) -> None:
-        """Start the loop on its own thread; once."""
+        """Start the loop on its own thread; once. _schedule() calls it for the
+        first callback."""
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._serve, args=(self._loop,), name=THREAD_NAME, daemon=True
@@ -81,6 +87,8 @@ class LoopHost:
             RuntimeError: If called from the loop's own thread.
         """
         if self._thread is None or self._loop is None:
+            with self._lock:  # never started: none starts after
+                self._closing = True
             return
         if self.on_loop_thread():
             raise RuntimeError(

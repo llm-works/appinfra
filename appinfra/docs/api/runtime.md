@@ -55,7 +55,7 @@ t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_
 
 | Function | Runs as |
 |----------|---------|
-| `async def` | a task on the runtime's event loop, shared by every async task |
+| `async def` | a task on the runtime's event loop, shared by every async task; its thread starts with the first |
 | any other callable | a daemon thread of its own |
 | any other callable, `process=True` | a child process of its own |
 

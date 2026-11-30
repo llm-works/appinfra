@@ -105,7 +105,8 @@ class Runtime:
         self._end_hook = self._on_end
 
     def start(self) -> None:
-        """Start the runtime's event loop.
+        """Start the runtime: its rt-io thread. Its event loop's thread starts
+        with the first async task.
 
         Raises:
             RuntimeError: If the runtime was started already.
@@ -114,11 +115,6 @@ class Runtime:
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
         io.start()
-        try:
-            self._host.start()
-        except BaseException:
-            io.stop()
-            raise
         self._io = io
         self._started_runtime = True
         # Its threads are daemons, ended unwound at exit: a runtime left running

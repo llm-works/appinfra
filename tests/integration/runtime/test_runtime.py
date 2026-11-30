@@ -225,7 +225,20 @@ def _hold_loop(rt: Runtime) -> threading.Event:
 class TestLoopTask:
     """An async function as a task on the runtime's loop."""
 
+    def test_the_loop_thread_starts_with_the_first_async_task(self, rt):
+        """A runtime running thread tasks only has no loop thread."""
+
+        async def on_loop() -> threading.Thread:
+            return threading.current_thread()
+
+        rt.spawn(lambda: None).wait(timeout=5.0)
+        assert rt._host._thread is None  # Private: the loop's thread, none yet
+        thread = rt.spawn(on_loop).wait(timeout=5.0)
+        assert thread.name == "appinfra-rt-loop"
+        assert rt._host._thread is thread
+
     def test_many_tasks_share_the_loop_thread(self, rt):
+        rt.spawn(Parked().run).cancel()  # the loop thread starts with the first
         # A set, not a count: a thread an earlier test left may end meanwhile
         threads_before = set(threading.enumerate())
         fns = [Parked() for _ in range(50)]
