@@ -10,11 +10,20 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 
-from appinfra.runtime import Pool, Runtime, StoppedError, StopToken, this_task
+from appinfra.runtime import (
+    Pool,
+    Runtime,
+    StoppedError,
+    StopToken,
+    Task,
+    TaskContext,
+    this_task,
+)
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -50,6 +59,41 @@ def fails() -> None:
 def until_stopped() -> bool:
     """Wait on the job's token; True once it was stopped."""
     return this_task().token.wait(DUE)
+
+
+def stopped_context(rt: Runtime) -> TaskContext:
+    """this_task() of a task that was cancelled: what it spawns starts with
+    its token stopped, so the runtime skips the call."""
+    held: list[TaskContext] = []
+    got = threading.Event()
+
+    def hold() -> None:
+        held.append(this_task())
+        got.set()
+        this_task().token.wait(DUE)
+
+    task = rt.spawn(hold)
+    assert got.wait(DUE)
+    task.cancel()
+    with contextlib.suppress(StoppedError):
+        task.wait(timeout=DUE)
+    return held[0]
+
+
+class RefusingWorkers:
+    """A spawner that starts *allowed* of a pool's workers on *rt*, then
+    refuses the rest, as a runtime out of threads would."""
+
+    def __init__(self, rt: Runtime, allowed: int = 0) -> None:
+        self._rt = rt
+        self._allowed = allowed
+
+    def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
+        if getattr(fn, "__name__", "") == "_work":
+            if self._allowed == 0:
+                raise ValueError("refused")
+            self._allowed -= 1
+        return self._rt.spawn(fn, *args, **kwargs)
 
 
 class Blocker:
@@ -214,6 +258,35 @@ class TestCancel:
 
 
 class TestLifecycle:
+    def test_a_pool_whose_workers_cannot_start_raises(self, rt: Runtime) -> None:
+        """No pool exists without its workers: one taking jobs no worker
+        runs would hang every submit() and result()."""
+        with pytest.raises(ValueError, match="refused"):
+            Pool(RefusingWorkers(rt), workers=2, queue=4)
+
+    def test_a_pool_on_a_stopped_spawner_raises(self, rt: Runtime) -> None:
+        """On a spawner already stopped, no worker runs: Pool() raises
+        StoppedError instead of waiting for them."""
+        context = stopped_context(rt)
+        raised: list[BaseException] = []
+
+        def make() -> None:
+            try:
+                Pool(context, workers=2)
+            except BaseException as e:
+                raised.append(e)
+
+        # A daemon: a Pool() that never returns must not hold the process
+        thread = threading.Thread(target=make, daemon=True)
+        thread.start()
+        thread.join(DUE)
+        assert [type(e) for e in raised] == [StoppedError]
+
+    def test_a_worker_that_cannot_start_ends_those_that_did(self, rt: Runtime) -> None:
+        """Pool() raises once the workers that did start have ended."""
+        with pytest.raises(ValueError, match="refused"):
+            Pool(RefusingWorkers(rt, allowed=1), workers=2, queue=4)
+
     def test_close_lets_the_workers_drain_the_queue(self, rt: Runtime) -> None:
         pool = Pool(rt, workers=1, queue=8)
         jobs = [pool.submit(double, n) for n in range(8)]

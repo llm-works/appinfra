@@ -15,8 +15,9 @@ from collections.abc import Callable
 from types import TracebackType
 from typing import Any, final
 
-from .chan import Chan
+from .chan import Chan, select
 from .chan import ClosedError as ChanClosedError
+from .chan import Recv as ChanRecv
 from .current import _current
 from .errors import StoppedError
 from .group import Group
@@ -179,10 +180,14 @@ class Pool:
         self, spawner: Spawner, workers: int, *, queue: int = 0, name: str | None = None
     ) -> None:
         """A pool of *workers* tasks spawned on *spawner*, named *name*, and
-        a queue of *queue* jobs (0: submit() waits for a worker).
+        a queue of *queue* jobs (0: submit() waits for a worker). Returns once
+        every worker runs: no pool takes jobs that no worker would run.
 
         Raises:
             ValueError: If *workers* is below 1 or *queue* negative.
+            StoppedError: If the calling task is told to stop meanwhile.
+            BaseException: The error a worker failed to start with, once the
+                workers that did start have ended.
         """
         if workers < 1:
             raise ValueError(f"workers must be 1 or more, not {workers}")
@@ -191,9 +196,12 @@ class Pool:
         self._jobs: Chan[Job] = Chan(queue)
         # Every job's token derives from it: stop() cancels them all at once
         self._token = StopToken()
+        # A send from each worker as it starts; never waits
+        self._started: Chan[None] = Chan(workers)
         self._group = Group(spawner, name=name)
         for _ in range(workers):
             self._group.spawn(self._work)
+        self._await_workers(workers)
 
     def submit(self, fn: Callable[..., Any], *args: Any) -> Job:
         """Queue *fn*(*args*) for a worker, waiting while the queue is full.
@@ -241,6 +249,35 @@ class Pool:
         """
         self._group.wait(timeout=timeout)
 
+    def _await_workers(self, workers: int) -> None:
+        """Wait until each of *workers* has started, or one failed to.
+
+        Raises:
+            StoppedError: If the calling task is told to stop meanwhile.
+            BaseException: The error a worker failed to start with, once the
+                workers that did start have ended.
+        """
+        group = self._group
+        cases = (
+            ChanRecv(self._started),
+            ChanRecv(group._failed),
+            ChanRecv(group._owner_end),
+        )
+        for _ in range(workers):
+            try:
+                index, _ = select(*cases)
+            except ChanClosedError:
+                break  # the group failed
+            if index == 2:
+                group._ended()  # its own task ended without running
+                break
+        else:
+            return
+        # End the workers that started, and raise the group's error
+        self.stop()
+        group.wait()
+        raise AssertionError("a failed group's wait() raises")
+
     def _offer(self, job: Job, timeout: float | None) -> None:
         """Hand *job* to the queue, which hands it to a worker.
 
@@ -264,6 +301,7 @@ class Pool:
         drained. A stop of the worker stops the pool: it and the others then
         end the jobs left."""
         token = _running_token()
+        self._started.send(None)
         while True:
             try:
                 job = self._jobs.recv()

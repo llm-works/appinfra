@@ -7,13 +7,21 @@ the rest."""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 
-from appinfra.runtime import Group, Runtime, StoppedError, Task, this_task
+from appinfra.runtime import (
+    Group,
+    Runtime,
+    StoppedError,
+    Task,
+    TaskContext,
+    this_task,
+)
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -43,15 +51,53 @@ def fails() -> None:
 
 
 class Refusing:
-    """A spawner that refuses to start double(), and starts the rest on *rt*."""
+    """A spawner that refuses to start double(), raising *error*, and starts
+    the rest on *rt*."""
 
-    def __init__(self, rt: Runtime) -> None:
+    def __init__(self, rt: Runtime, error: BaseException | None = None) -> None:
         self._rt = rt
+        self._error = ValueError("refused") if error is None else error
 
     def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
         if fn is double:
-            raise ValueError("refused")
+            raise self._error
         return self._rt.spawn(fn, *args, **kwargs)
+
+
+def stopped_context(rt: Runtime) -> TaskContext:
+    """this_task() of a task that was cancelled: what it spawns starts with
+    its token stopped, so the runtime skips the call."""
+    held: list[TaskContext] = []
+    got = threading.Event()
+
+    def hold() -> None:
+        held.append(this_task())
+        got.set()
+        this_task().token.wait(DUE)
+
+    task = rt.spawn(hold)
+    assert got.wait(DUE)
+    task.cancel()
+    with contextlib.suppress(StoppedError):
+        task.wait(timeout=DUE)
+    return held[0]
+
+
+def spawn_off_thread(g: Group) -> threading.Thread:
+    """g.spawn(double, 1) on a thread of its own; what it raises lands in
+    the thread's *raised* list."""
+    raised: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            g.spawn(double, 1)
+        except BaseException as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=call)
+    thread.raised = raised  # type: ignore[attr-defined]
+    thread.start()
+    return thread
 
 
 class TestResults:
@@ -126,6 +172,39 @@ class TestLimit:
         assert g.wait(timeout=DUE) == list(range(30))
         assert most <= 3
 
+    def test_a_closed_full_group_refuses_spawns_at_once(self, rt: Runtime) -> None:
+        """Once waited for, a group refuses a task without waiting for a
+        slot: the slot frees only when a task ends, which may be never."""
+        release = threading.Event()
+        g = Group(rt, limit=1)
+        g.spawn(release.wait)  # holds the slot until released, below
+        try:
+            with pytest.raises(TimeoutError):
+                g.wait(timeout=0)
+            with pytest.raises(RuntimeError, match="waited"):
+                g.try_spawn(double, 1)
+            thread = spawn_off_thread(g)
+            thread.join(DUE)
+            assert [type(e) for e in thread.raised] == [RuntimeError]  # type: ignore[attr-defined]
+        finally:
+            release.set()
+
+    def test_a_spawn_waiting_for_a_slot_is_refused_as_the_group_closes(
+        self, rt: Runtime
+    ) -> None:
+        release = threading.Event()
+        g = Group(rt, limit=1)
+        g.spawn(release.wait)  # holds the slot until released, below
+        try:
+            # It waits for the slot, or reaches the group closed: refused both ways
+            thread = spawn_off_thread(g)
+            with pytest.raises(TimeoutError):
+                g.wait(timeout=0)
+            thread.join(DUE)
+            assert [type(e) for e in thread.raised] == [RuntimeError]  # type: ignore[attr-defined]
+        finally:
+            release.set()
+
     def test_a_limit_below_one_is_refused(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="limit"):
             Group(rt, limit=0)
@@ -195,6 +274,13 @@ class TestFailure:
         finally:
             release.set()
 
+    def test_a_group_whose_own_task_never_runs_ends_its_wait(self, rt: Runtime) -> None:
+        """On a spawner already stopped, the runtime skips the group's own
+        task: wait() ends with StoppedError instead of waiting for it."""
+        g = Group(stopped_context(rt))
+        with pytest.raises(StoppedError):
+            g.wait(timeout=DUE)
+
     def test_a_task_that_cannot_start_fails_the_group_at_wait(
         self, rt: Runtime
     ) -> None:
@@ -203,6 +289,14 @@ class TestFailure:
         g = Group(Refusing(rt))
         g.spawn(double, 1)
         with pytest.raises(ValueError, match="refused"):
+            g.wait(timeout=DUE)
+
+    def test_a_start_failing_beyond_exception_is_the_group_error(
+        self, rt: Runtime
+    ) -> None:
+        g = Group(Refusing(rt, SystemExit(3)))
+        g.spawn(double, 1)
+        with pytest.raises(SystemExit):
             g.wait(timeout=DUE)
 
 

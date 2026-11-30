@@ -14,11 +14,14 @@ import dataclasses
 from collections.abc import Callable
 from typing import Any
 
-from .chan import Chan, aselect
+from .chan import Chan, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
+from .chan import Send as ChanSend
 from .errors import StoppedError
 from .task import Spawner, Task, TaskDone
+
+_WAITED = "the group was waited for: it takes no more tasks"
 
 
 class Group:
@@ -55,11 +58,20 @@ class Group:
         # A slot taken per task asked for, given back as it ends: a send waits
         # while limit are taken
         self._slots: Chan[None] | None = None if limit is None else Chan(limit)
+        # Closed by wait(), never sent on: a spawn() waiting for a slot ends
+        self._closed: Chan[None] = Chan(0)
         # Unbounded: asking never waits on the group's own task
         self._requests: Chan[_Request] = Chan(None)
         self._finished: Chan[None] = Chan(0)
-        self._owner = _Owner(spawner, self._requests, self._slots, self._finished)
-        spawner.spawn(self._owner.run, name="group")
+        # Closed by the group's own task at its first error, never sent on
+        self._failed: Chan[None] = Chan(0)
+        self._owner = _Owner(
+            spawner, self._requests, self._slots, self._finished, self._failed
+        )
+        # The group's own task's end, sent even when the runtime skips its
+        # call, its token stopped before it ran
+        self._owner_end: Chan[TaskDone] = Chan(1)
+        spawner.spawn(self._owner.run, name="group", done=self._owner_end)
 
     def spawn(
         self,
@@ -76,8 +88,7 @@ class Group:
             RuntimeError: Once the group was waited for.
             StoppedError: If the calling task is told to stop while waiting.
         """
-        if self._slots is not None:
-            self._slots.send(None)
+        self._take_slot(None)
         self._ask(_Request(fn, args, name or self._name, process))
 
     def try_spawn(
@@ -95,11 +106,10 @@ class Group:
         Raises:
             As spawn().
         """
-        if self._slots is not None:
-            try:
-                self._slots.send(None, timeout=0)
-            except TimeoutError:
-                return False
+        try:
+            self._take_slot(0)
+        except TimeoutError:
+            return False
         self._ask(_Request(fn, args, name or self._name, process))
         return True
 
@@ -117,15 +127,41 @@ class Group:
         """
         # A spawn() asked before the close is started, one after it refused
         self._requests.close()
-        # Nothing is sent on it: the wait ends as it closes, or times out
-        with contextlib.suppress(ChanClosedError):
-            self._finished.recv(timeout=timeout)
+        self._closed.close()
+        try:
+            # Nothing is sent on _finished: it ends the wait as it closes
+            select(ChanRecv(self._finished), ChanRecv(self._owner_end), timeout=timeout)
+        except ChanClosedError:
+            pass
+        else:
+            self._ended()
         # Written before the close the wait ended on
         outcome = self._owner.outcome
         if isinstance(outcome, BaseException):
             raise outcome
         assert outcome is not None, "set before _finished is closed"
         return list(outcome)
+
+    def _ended(self) -> None:
+        """Finish the group for its own task, whose end the caller has just
+        received: the task is gone, and its state is the caller's alone."""
+        self._owner.finish_for()
+
+    def _take_slot(self, timeout: float | None) -> None:
+        """Take a slot, waiting up to *timeout* seconds while *limit* tasks
+        run; a wait() meanwhile ends the wait.
+
+        Raises:
+            RuntimeError: Once the group was waited for.
+            TimeoutError: If no slot freed in time.
+            StoppedError: If the calling task is told to stop while waiting.
+        """
+        if self._slots is None:
+            return
+        try:
+            select(ChanSend(self._slots, None), ChanRecv(self._closed), timeout=timeout)
+        except ChanClosedError:
+            raise RuntimeError(_WAITED) from None
 
     def _ask(self, request: _Request) -> None:
         """Ask the group's own task to start *request*.
@@ -140,9 +176,7 @@ class Group:
             if self._slots is not None:
                 with contextlib.suppress(TimeoutError):
                     self._slots.recv(timeout=0)
-            raise RuntimeError(
-                "the group was waited for: it takes no more tasks"
-            ) from None
+            raise RuntimeError(_WAITED) from None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -159,7 +193,8 @@ class _Owner:
     """The group's own task and its state, which that task alone touches:
     the tasks it started, their order, results, the first error. The one
     field read elsewhere is *outcome*: written before *finished* is closed,
-    and read by wait() only once it is."""
+    and read by wait() only once it is. Once the task has ended, whoever
+    receives its end owns the state, and finishes for it if it never ran."""
 
     def __init__(
         self,
@@ -167,11 +202,13 @@ class _Owner:
         requests: Chan[_Request],
         slots: Chan[None] | None,
         finished: Chan[None],
+        failed: Chan[None],
     ) -> None:
         self._spawner = spawner
         self._requests = requests
         self._slots = slots
         self._finished = finished
+        self._failed = failed
         self._ends: Chan[TaskDone] = Chan(None)  # each task's end
         self._running: dict[int, Task] = {}
         self._order: list[int] = []  # task ids in spawn order
@@ -191,10 +228,17 @@ class _Owner:
             else:
                 self.outcome = [self._results[task_id] for task_id in self._order]
         finally:
-            if self.outcome is None:
-                # Stopped with the caller: the tasks it started stop with it
-                self.outcome = StoppedError("the group was stopped")
-            self._finished.close()
+            self.finish_for()
+
+    def finish_for(self) -> None:
+        """Publish the outcome and end every wait on the group: by the task
+        as it ends, or by whoever received its end, when it never ran. With
+        no outcome yet, the task was stopped, with the caller, and the tasks
+        it started stop with it."""
+        if self.outcome is None:
+            self.outcome = StoppedError("the group was stopped")
+            self._failed.close()
+        self._finished.close()
 
     async def _serve(self) -> None:
         """Take requests and ends as they come, until the requests are
@@ -226,7 +270,8 @@ class _Owner:
                 done=self._ends,
                 process=request.process,
             )
-        except Exception as e:
+        except BaseException as e:
+            # A sync call: no cancellation of this task can arrive inside it
             self._fail(e)
             await self._free_slot()
             return
@@ -243,12 +288,13 @@ class _Owner:
         await self._free_slot()
 
     def _fail(self, error: BaseException) -> None:
-        """Make *error* the group's, if it is the first, and stop the tasks
-        still running."""
+        """Make *error* the group's, if it is the first, stop the tasks still
+        running, and say so on *failed*."""
         if self._error is None:
             self._error = error
             for task in self._running.values():
                 task.cancel()
+            self._failed.close()
 
     async def _free_slot(self) -> None:
         """Give back the slot spawn() took for a task that has ended or

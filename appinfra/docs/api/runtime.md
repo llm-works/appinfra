@@ -517,7 +517,7 @@ def versions_of(names: list[str]) -> list[str]:
 - `spawn(fn, *args, name=None, process=False)` adds a task and returns nothing; while `limit`
   tasks run, it waits for one to end first. `try_spawn()` returns `False` instead of waiting
 - `wait(timeout=None)` waits for every task and returns their results in spawn order; the group
-  takes no more tasks after it
+  takes no more tasks after it, and a `spawn()` waiting for a slot is refused then
 - the first task to fail stops the others as soon as its end is seen, not at `wait()`, which
   raises its error once all have ended; no task added after that starts. A task that fails to
   start fails the group the same way
@@ -556,6 +556,8 @@ pool.wait(timeout=30.0)
   the jobs queued and running, and the workers end once they have ended them; `wait(timeout=None)`
   waits for the workers to end. A stop of the pool's caller stops the pool the same way
 - a job that raises, `SystemExit` included, ends with that error; its worker goes on
+- `Pool()` returns once every worker runs: if one cannot start, it ends those that did and raises
+  that error, so no pool takes jobs that no worker would run
 - workers are thread tasks: a coroutine function submitted is not awaited
 
 The pool holds no lock either. A job has one owner at a time, and the queue hands it over: the
