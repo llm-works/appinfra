@@ -19,7 +19,12 @@ class TestConfig:
         config = Config()
         assert config.process.method == "forkserver"
         assert config.process.grace == 2.0
+        assert config.process.logs == "thread"
         assert config.stop_timeout == 5.0
+
+    def test_unknown_logs_are_refused(self) -> None:
+        with pytest.raises(ValueError, match="'io'"):
+            ProcessConfig(logs="io")
 
     def test_fork_is_refused_for_the_runtimes_threads(self) -> None:
         with pytest.raises(ValueError, match="threads"):
@@ -48,6 +53,12 @@ class TestFromConfig:
         assert config == Config(
             process=ProcessConfig(method="spawn", grace=0.5), stop_timeout=12.0
         )
+
+    def test_logs_are_read_from_the_section(self) -> None:
+        """Every key the section accepts reaches the config: none is checked
+        and then left at its default."""
+        config = Config.from_config({"process": {"logs": "rt-io"}})
+        assert config.process.logs == "rt-io"
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
         section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})

@@ -9,6 +9,8 @@ import gc
 import multiprocessing as mp
 import os
 import pickle
+import queue
+import select
 import signal
 import sys
 import threading
@@ -36,8 +38,13 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime import process as process_module
-from appinfra.runtime.process import _stop_on_signal
+from appinfra.runtime.chan import crossing as crossing_module
+from appinfra.runtime.chan.link import Report, Stop, link
 from tests.helpers.lg import quiet_lg
+from tests.helpers.rt_io import running_io
+
+# Seconds a frame or a call expected now may take: the failure path
+DUE = 10.0
 
 # A runtime whose forced children get a short grace after SIGTERM and SIGKILL
 QUICK_GRACE = Config(process=ProcessConfig(grace=0.1))
@@ -244,32 +251,28 @@ class TestOutcome:
         assert isinstance(end.error, ProcessExitError)
         assert end.error.exitcode == 3
 
-    def test_a_pipe_that_fails_to_open_leaves_none_open(
+    def test_a_link_that_fails_to_open_leaves_neither_end_open(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The second Pipe() fails: the task fails with its error, and the ends
-        of the first are closed, not left to the collector."""
-        real = mp.get_context("spawn")
-        opened: list[Any] = []
+        """The run's endpoint cannot open: the task fails with its error, and
+        both ends of its link are closed, not left to the collector."""
+        made: list[Any] = []
+        real_link = crossing_module.link
 
-        class SecondPipeFails:
-            def __getattr__(self, name: str) -> Any:
-                return getattr(real, name)
+        def recorded() -> Any:
+            ends = real_link()
+            made.extend(ends)
+            return ends
 
-            def Pipe(self, duplex: bool = True) -> Any:  # noqa: N802
-                if opened:
-                    raise OSError("no more descriptors")
-                pair = real.Pipe(duplex=duplex)
-                opened.extend(pair)
-                return pair
+        def refused(*_: Any) -> Any:
+            raise OSError("no more descriptors")
 
-        monkeypatch.setattr(
-            process_module.mp, "get_context", lambda _: SecondPipeFails()
-        )
+        monkeypatch.setattr(crossing_module, "link", recorded)
+        monkeypatch.setattr(crossing_module, "Endpoint", refused)
         with pytest.raises(OSError, match="no more descriptors"):
             rt.spawn(double, 1, process=True).wait(timeout=30.0)
-        assert len(opened) == 2
-        assert all(conn.closed for conn in opened)
+        assert len(made) == 2
+        assert all(end._sock is None for end in made)  # Private: released
 
     def test_a_reaped_child_is_closed_and_signals_after_it_are_harmless(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -303,16 +306,14 @@ class TestOutcome:
         assert (end.task_id, end.name, end.result, end.error) == (t.id, "d", 8, None)
 
 
-def reported(report: tuple[Any, ...]) -> tuple[Any, Any]:
-    """A child that has exited, and a connection holding *report*, as a child
-    sends it: for _outcome() to read."""
-    ctx = mp.get_context("spawn")
-    recv, send = ctx.Pipe(duplex=False)
-    send.send_bytes(pickle.dumps(report))
-    send.close()
-    process = ctx.Process(target=os.getpid)
+def reported(task: Any, report: tuple[Any, ...]) -> tuple[Any, Any]:
+    """A child that has exited, its *report* given to *task* as the child's
+    Report frame gives it, and a crossing whose link has ended: for
+    _outcome() to read."""
+    task.control(Report(pickle.dumps(report)))
+    process = mp.get_context("spawn").Process(target=os.getpid)
     process.start()
-    return process, recv
+    return process, MagicMock()
 
 
 def process_task() -> Any:
@@ -320,6 +321,7 @@ def process_task() -> Any:
     return process_module._ProcessTask(
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
+        MagicMock(),  # its relay: no record comes
         ProcessConfig(),
         lambda _: None,
         1,
@@ -338,7 +340,7 @@ class TestReport:
     def test_a_reported_stop_is_a_stop_with_the_parents_token_running(self) -> None:
         """The child stopped its own token and ended on it."""
         task = process_task()
-        task._outcome(*reported((None, None, True)))
+        task._outcome(*reported(task, (None, None, True)))
         assert (task.stopped, task.exception) == (True, None)
 
     def test_a_reported_failure_stays_one_with_the_parents_token_stopped(
@@ -348,7 +350,7 @@ class TestReport:
         parent was cancelled before it read the report."""
         task = process_task()
         task.token.stop()
-        task._outcome(*reported((None, StoppedError("its own"), False)))
+        task._outcome(*reported(task, (None, StoppedError("its own"), False)))
         assert task.stopped is False
         assert isinstance(task.exception, StoppedError)
 
@@ -585,31 +587,71 @@ class TestStop:
             for child in mp.active_children():  # a failing run leaves it running
                 child.kill()
 
-    def test_a_stop_sent_before_the_child_started_skips_the_call(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("before", ["stop", "parent gone"])
+    def test_a_stop_before_the_call_skips_it(
+        self, run_child_here: None, before: str
     ) -> None:
-        """A stop signalled before the child starts is seen before the call,
-        whatever its listener thread does: here the listener never reads it.
-        Run in this process: _child() is the child's main. Its logger is a
-        mock, so this process keeps no child's logger."""
-        monkeypatch.setattr(process_module, "_stop_on_signal", lambda *_: None)
-        monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
-        ctx = mp.get_context("spawn")
-        stop_recv, stop_send = ctx.Pipe(duplex=False)
-        outcome_recv, outcome_send = ctx.Pipe(duplex=False)
-        stop_send.send_bytes(b"")  # as the task's token stopping does
+        """A Stop the parent sent before the child read anything, or the
+        parent's end closed, as when it is gone: either is read before the
+        call, which then never runs. Run in this process: _child() is the
+        child's main; the parent's end of the link is the test's."""
+        near, far = link()
         called = threading.Event()
-        carry = (({}, "lg"), None)
-        process_module._child(1, None, called.set, (), carry, stop_recv, outcome_send)
-        _, error, stopped = pickle.loads(outcome_recv.recv_bytes())
-        assert (stopped, error) == (True, None)
+        frames: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        with running_io() as io:
+            parent = near.open(
+                io, lambda c, p: frames.put(pickle.loads(p)), lambda c: None
+            )
+            if before == "stop":
+                parent.send(pickle.dumps(Stop()))  # as the task's token stopping does
+                # Queued: rt-io writes it in its own time, which a busy machine
+                # delays. In the child's socket before the child starts
+                assert select.select([far._sock], [], [], DUE)[0]
+            else:
+                parent.close()
+                assert parent.closed.wait(DUE)
+            process_module._child(
+                1, None, called.set, (), (({}, "lg"), None), (far, {}, "lg")
+            )
+            if before == "stop":
+                report = frames.get(timeout=DUE)
+                assert isinstance(report, Report)
+                _, error, stopped = pickle.loads(report.payload)
+                assert (stopped, error) == (True, None)
+            parent.close()
         assert not called.is_set()
 
-    def test_a_closed_stop_connection_stops_the_child(self) -> None:
-        """EOF on the stop connection, as when the parent is gone, stops the
-        child's token like a stop signal does."""
-        recv, send = mp.get_context("spawn").Pipe(duplex=False)
-        token = StopToken()
-        send.close()
-        _stop_on_signal(recv, token)
-        assert token.is_set()
+
+@pytest.fixture
+def run_child_here(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_child() run in this process: its loggers mocks, so this process keeps
+    no child's logger, and the child state it sets restored after."""
+    monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
+    monkeypatch.setattr(crossing_module, "child_lg", lambda *_: MagicMock())
+    for attr in ("lg", "sink", "io", "endpoint", "token"):
+        monkeypatch.setattr(crossing_module._Child, attr, None)
+
+
+def thread_names() -> list[str]:
+    """The names of the threads running here, sorted."""
+    return sorted(t.name for t in threading.enumerate())
+
+
+def logs_then_thread_names() -> list[str]:
+    """Logs a warning, then the names of the threads running here."""
+    this_task().lg.warning("from the child")
+    return thread_names()
+
+
+class TestThreads:
+    def test_a_child_runs_main_and_rt_io_alone(self, rt: Runtime) -> None:
+        """The stop signal and the outcome are frames on the child's link,
+        served by rt-io: no thread waits for either. The task runs inline on
+        main; it logs nothing, so the log queue starts no feeder."""
+        names = rt.spawn(thread_names, process=True).wait(timeout=30.0)
+        assert names == ["MainThread", "appinfra-rt-io"]
+
+    def test_a_child_that_logs_runs_main_and_rt_io_alone(self, rt: Runtime) -> None:
+        """Its records are frames on the link too: no feeder thread."""
+        names = rt.spawn(logs_then_thread_names, process=True).wait(timeout=30.0)
+        assert names == ["MainThread", "appinfra-rt-io"]

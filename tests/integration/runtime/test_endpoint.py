@@ -21,9 +21,9 @@ from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import codec as codec_module
 from appinfra.runtime.chan.endpoint import Endpoint
-from appinfra.runtime.chan.link import link
+from appinfra.runtime.chan.link import Log, link
 from appinfra.runtime.io import IO
-from tests.helpers.rt_io import running_io
+from tests.helpers.rt_io import NO_CONTROLS, running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -47,7 +47,8 @@ def pair() -> Iterator[Pair]:
     with running_io() as io:
         near, far = link()
         caller_lg = MagicMock()
-        home, caller = Endpoint(MagicMock(), io, near), Endpoint(caller_lg, io, far)
+        home = Endpoint(MagicMock(), io, near, NO_CONTROLS)
+        caller = Endpoint(caller_lg, io, far, NO_CONTROLS)
         chan: Chan[Any] = Chan(1)
         yield Pair(home, caller, chan, home.home.register(chan), caller_lg)
         caller.close()
@@ -335,6 +336,18 @@ class TestTooLong:
         assert id(homed) not in pair.home.home._by_object  # Private
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
 
+    def test_a_frame_too_long_holds_none_behind_it(self, pair: Pair) -> None:
+        """A Log too long for the link, then a send, posted while rt-io is
+        held, so one drain takes both: the Log is lost, the send still goes."""
+        io = pair.caller._io  # Private: the rt-io both endpoints run on
+        held, go = threading.Event(), threading.Event()
+        io.call_soon(lambda: (held.set(), go.wait(DUE)))
+        assert held.wait(DUE)
+        pair.caller.send_control(Log(bytes(4096)))
+        pair.caller.post(pair.object_id, "send", ("behind",))
+        go.set()
+        assert pair.chan.recv(timeout=DUE) == "behind"
+
 
 class TestOpen:
     def test_an_endpoint_on_a_stopped_io_closes_its_end(self) -> None:
@@ -345,9 +358,9 @@ class TestOpen:
         stopped.start()
         stopped.stop()
         with pytest.raises(ClosedError):
-            Endpoint(MagicMock(), stopped, near)
+            Endpoint(MagicMock(), stopped, near, NO_CONTROLS)
         with running_io() as io:
-            other = Endpoint(MagicMock(), io, far)
+            other = Endpoint(MagicMock(), io, far, NO_CONTROLS)
             other.finish()  # returns: the near end's close is read
         with pytest.raises(ClosedError):
             other.call(1, "len", (), DUE)
@@ -360,8 +373,8 @@ class TestOpen:
             before = set(threading.enumerate())
             near, far = link()
             home, caller = (
-                Endpoint(MagicMock(), io, near),
-                Endpoint(MagicMock(), io, far),
+                Endpoint(MagicMock(), io, near, NO_CONTROLS),
+                Endpoint(MagicMock(), io, far, NO_CONTROLS),
             )
             object_id = home.home.register(Chan(1))
             with pytest.raises(TimeoutError):

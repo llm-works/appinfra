@@ -25,6 +25,25 @@ if TYPE_CHECKING:
     from ..logger import Logger
 
 
+def handle_record(
+    logger: Logger, record: logging.LogRecord, respect_handler_level: bool = True
+) -> None:
+    """Dispatch *record*, logged in another process, to *logger*'s handlers:
+    not logger.handle(), as the other process filtered it by level already.
+    A view logger's are its root's. With *respect_handler_level*, a handler
+    above the record's level skips it. A handler that fails reports it
+    itself (handleError()); the others still get the record."""
+    root = getattr(logger, "_root_logger", None)
+    handlers = list(root.handlers if root is not None else logger.handlers)
+    for handler in handlers:
+        if respect_handler_level and record.levelno < handler.level:
+            continue
+        try:
+            handler.handle(record)
+        except Exception:
+            handler.handleError(record)
+
+
 def _report(doing: str) -> None:
     """Write the exception being handled to stderr, as the listener met it
     *doing* a record: no logger can be trusted with its own failure."""
@@ -223,30 +242,7 @@ class LogQueueListener:
         Args:
             record: Log record to handle
         """
-        # Use logger.handle() which respects the logger's level and calls handlers
-        # But we want to use the logger's handlers directly to avoid level filtering
-        # since the record was already filtered in the subprocess
-        for handler in self._get_handlers():
-            if self._respect_handler_level and record.levelno < handler.level:
-                continue
-            try:
-                handler.handle(record)
-            except Exception:
-                handler.handleError(record)
-
-    def _get_handlers(self) -> list[logging.Handler]:
-        """
-        Get handlers to dispatch to.
-
-        For view loggers (those with _root_logger), uses the root's handlers.
-
-        Returns:
-            List of handlers to use
-        """
-        root = getattr(self._logger, "_root_logger", None)
-        if root is not None:
-            return list(root.handlers)
-        return list(self._logger.handlers)
+        handle_record(self._logger, record, self._respect_handler_level)
 
     @property
     def is_alive(self) -> bool:

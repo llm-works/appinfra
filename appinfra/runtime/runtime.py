@@ -30,6 +30,7 @@ from .errors import StoppedError
 from .io import IO
 from .loop import LoopHost, _LoopTask
 from .process import _ProcessTask
+from .relay import relay
 from .stop import StopToken
 from .task import Task, TaskDone, _in_task, _Task
 from .thread import _ThreadTask
@@ -87,6 +88,9 @@ class Runtime:
         # The process's rt-io for this runtime's links: made and started by
         # start(), stopped last by stop()
         self._io: IO | None = None
+        # Where the records the children log are handled; its thread, if it
+        # has one, starts with the first record. Closed after rt-io
+        self._relay = relay(lg, config.process.logs)
         self._root = StopToken()
         self._lock = threading.Lock()  # guards everything below
         # The tasks still running, for stop(); a task keeps its own outcome
@@ -250,6 +254,7 @@ class Runtime:
             return _ProcessTask(
                 self._lg,
                 self._io,
+                self._relay,
                 self._config.process,
                 self._end_hook,
                 task_id,
@@ -464,7 +469,8 @@ class Runtime:
         its link there, its child gone; one still running has its link
         closed under it. rt-io is stopped however the waits end: a second
         stop() returns at once, so nothing else would. It gets what is left
-        of the budget, at least IO_STOP_FLOOR."""
+        of the budget, at least IO_STOP_FLOOR; so does the relay, after it,
+        for the children's records rt-io delivered."""
         try:
             self._host.stop(max(0.0, deadline - time.monotonic()))
             for t in self._still_running(running, deadline):
@@ -473,8 +479,11 @@ class Runtime:
                     extra={"task_id": t.id, "task_name": t.name, "timeout": timeout},
                 )
         finally:
-            if self._io is not None:
-                self._io.stop(max(IO_STOP_FLOOR, deadline - time.monotonic()))
+            try:
+                if self._io is not None:
+                    self._io.stop(max(IO_STOP_FLOOR, deadline - time.monotonic()))
+            finally:
+                self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
     def _still_running(self, tasks: list[_Task], deadline: float) -> list[_Task]:
         """The *tasks* still running once the loop has stopped and the killable

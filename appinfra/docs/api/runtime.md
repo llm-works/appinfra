@@ -96,8 +96,10 @@ if __name__ == "__main__":
   `contextvars`
 - inside the child, `this_task()` works as in any task, with the parent's task id and name. Its
   logger has the runtime logger's name, or the derived one with `derive_lg`, and the runtime's
-  handlers in the parent emit its records: every child gets a queue for them, with a listener
-  thread in the parent while it runs
+  handlers in the parent emit its records: they come back over the child's link, ahead of its
+  outcome, and are handled on one thread the runtime shares among its children, or on its I/O
+  thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
+  from an `atexit` handler say, is dropped
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` process Chan too; an outcome that does not survive a
   pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
@@ -312,6 +314,7 @@ runtime:
     process:
       method: spawn   # forkserver or spawn
       grace: 5s       # seconds, or a duration: 500ms, 2s, 1m30s
+      logs: thread    # thread or rt-io
     stop_timeout: 30s
 ```
 
@@ -319,6 +322,7 @@ runtime:
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.grace` | `2s` | a child outliving its stop: SIGTERM, then SIGKILL, this far apart |
+| `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
 | `stop_timeout` | `5s` | how long `stop()` waits when given no timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
@@ -489,7 +493,7 @@ c.send(answer_to(request))
 | Name | Kind |
 |------|------|
 | `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `process_context`, context manager |
-| `Config`, `ProcessConfig` | what a runtime is configured with: start method, grace, stop timeout |
+| `Config`, `ProcessConfig` | what a runtime is configured with: start method, grace, logs, stop timeout |
 | `Factory` | runtimes by name from a config's `runtime` section: `create(name)`, `config(name)` |
 | `Task` | the handle `spawn()` returns |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |

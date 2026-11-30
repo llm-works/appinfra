@@ -17,6 +17,10 @@ from ..time.delta import InvalidDurationError, delta_to_secs
 # them held
 METHODS = ("forkserver", "spawn")
 
+# Where the records a process task's child logs are handled in the parent: on
+# a thread of the runtime's own, or on rt-io (runtime/relay.py)
+LOGS = ("thread", "rt-io")
+
 
 @dataclass(frozen=True)
 class ProcessConfig:
@@ -28,17 +32,22 @@ class ProcessConfig:
             starts a fresh interpreter that imports it again.
         grace: Seconds a child that outlived its stop gets after SIGTERM, and
             again after SIGKILL.
+        logs: Where the records the children log are handled: "thread", on
+            a thread of the runtime's own, started once one logs; "rt-io", on
+            rt-io, which then waits for the logger's handlers, and every link
+            with it.
     """
 
     method: str = "forkserver"
     grace: float = 2.0
+    logs: str = "thread"
 
     def __post_init__(self) -> None:
-        """Refuse a method the runtime cannot start children with, and a
-        grace that is not a positive number of seconds.
+        """Refuse a method the runtime cannot start children with, a grace
+        that is not a positive number of seconds, and unknown logs.
 
         Raises:
-            ValueError: If either is invalid.
+            ValueError: If any is invalid.
         """
         if self.method == "fork":
             raise ValueError(
@@ -48,6 +57,8 @@ class ProcessConfig:
         if self.method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, not {self.method!r}")
         _check_positive("grace", self.grace)
+        if self.logs not in LOGS:
+            raise ValueError(f"logs must be one of {LOGS}, not {self.logs!r}")
 
 
 @dataclass(frozen=True)
@@ -74,8 +85,10 @@ class Config:
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:
         """The config a section gives, a key left out keeping its default:
-        process.method, process.grace and stop_timeout, durations as seconds
-        or strings such as "500ms", "2s" or "1m30s".
+        process.method, process.grace, process.logs and stop_timeout,
+        durations as seconds or strings such as "500ms", "2s" or "1m30s".
+        Every key the section accepts is passed on: none is checked and then
+        left at its default.
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
@@ -83,11 +96,10 @@ class Config:
         _check_keys("runtime", section, {f.name for f in fields(cls)})
         process = section.get("process") or {}
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})
-        given: dict[str, Any] = {}
-        if "method" in process:
-            given["method"] = process["method"]
-        if "grace" in process:
-            given["grace"] = _seconds("grace", process["grace"])
+        given: dict[str, Any] = {
+            key: _seconds(key, value) if key == "grace" else value
+            for key, value in process.items()
+        }
         if "stop_timeout" not in section:
             return cls(process=ProcessConfig(**given))
         stop_timeout = _seconds("stop_timeout", section["stop_timeout"])
