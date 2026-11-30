@@ -306,18 +306,15 @@ class TestOutcome:
         assert (end.task_id, end.name, end.result, end.error) == (t.id, "d", 8, None)
 
 
-def reported(task: Any, report: tuple[Any, ...]) -> tuple[Any, Any]:
-    """A child that has exited, its *report* given to *task* as the child's
-    Report frame gives it, and a crossing whose link has ended: for
-    _outcome() to read."""
+def reported(task: Any, report: tuple[Any, ...]) -> None:
+    """*task*'s child exited with *report*, given to *task* as the child's
+    Report frame gives it, and its outcome recorded from it."""
     task.control(Report(pickle.dumps(report)))
-    process = mp.get_context("spawn").Process(target=os.getpid)
-    process.start()
-    return process, MagicMock()
+    task._record(0)
 
 
 def process_task() -> Any:
-    """A process task not launched: _outcome() is called on it directly."""
+    """A process task not launched: its outcome is recorded directly."""
     return process_module._ProcessTask(
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
@@ -340,7 +337,7 @@ class TestReport:
     def test_a_reported_stop_is_a_stop_with_the_parents_token_running(self) -> None:
         """The child stopped its own token and ended on it."""
         task = process_task()
-        task._outcome(*reported(task, (None, None, True)))
+        reported(task, (None, None, True))
         assert (task.stopped, task.exception) == (True, None)
 
     def test_a_reported_failure_stays_one_with_the_parents_token_stopped(
@@ -350,7 +347,7 @@ class TestReport:
         parent was cancelled before it read the report."""
         task = process_task()
         task.token.stop()
-        task._outcome(*reported(task, (None, StoppedError("its own"), False)))
+        reported(task, (None, StoppedError("its own"), False))
         assert task.stopped is False
         assert isinstance(task.exception, StoppedError)
 
@@ -655,3 +652,32 @@ class TestThreads:
         """Its records are frames on the link too: no feeder thread."""
         names = rt.spawn(logs_then_thread_names, process=True).wait(timeout=30.0)
         assert names == ["MainThread", "appinfra-rt-io"]
+
+    def test_idle_process_tasks_hold_no_thread_here(self, rt: Runtime) -> None:
+        """32 children running, idle: rt-io waits for every one of them, and
+        the threads that started them are gone. Polled: a starting thread
+        ends once it has handed its child to rt-io, which nothing signals."""
+        ready: Chan[int] = Chan(IDLE, process=True)
+        before = set(thread_names())
+        tasks = [rt.spawn(idle_until_stopped, ready, process=True) for _ in range(IDLE)]
+        for _ in range(IDLE):
+            ready.recv(timeout=30.0)
+        assert _until(lambda: set(thread_names()) <= before, timeout=30.0), sorted(
+            set(thread_names()) - before
+        )
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            with pytest.raises(StoppedError):
+                t.wait(timeout=30.0)
+
+
+# Process tasks held idle at once
+IDLE = 32
+
+
+def idle_until_stopped(ready: Chan[int]) -> None:
+    """Say it runs, then wait for the task's stop."""
+    ready.send(1, timeout=30.0)
+    this_task().token.wait()
+    raise StoppedError()
