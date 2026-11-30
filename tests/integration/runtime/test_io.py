@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import gc
+import itertools
 import multiprocessing as mp
 import os
 import queue
@@ -19,6 +20,7 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -210,6 +212,64 @@ class TestFrames:
         got = [f.decode().split(":") for f in inbox.take(threads * count)]
         for t in range(threads):
             assert [int(i) for tt, i in got if tt == str(t)] == list(range(count))
+
+    def test_a_frame_goes_in_one_write(self, io: IO) -> None:
+        """Header and payload together: a peer reading the moment its socket
+        turns readable gets the whole frame, never a header alone (a child
+        reading the Stop its parent sent before it started)."""
+        mine, peer = socket.socketpair()
+        writes = Recording(mine)
+        try:
+            conn, _ = opened(io, writes)
+            payloads = [b"stop", os.urandom(100)]
+            for p in payloads:
+                conn.send(p)
+            assert [read_frame(peer) for _ in payloads] == payloads
+            frame_ends = set(
+                itertools.accumulate(_HEADER.size + len(p) for p in payloads)
+            )
+            assert set(itertools.accumulate(writes.sizes)) <= frame_ends
+        finally:
+            peer.close()
+
+    def test_frames_written_a_few_bytes_at_a_time_arrive_whole(self, io: IO) -> None:
+        """Every write stops partway: each resumes where the last one ended,
+        inside a header, a payload or between frames."""
+        mine, peer = socket.socketpair()
+        writes = Recording(mine, limit=3)
+        try:
+            conn, _ = opened(io, writes)
+            payloads = [b"", b"a", b"hello world", os.urandom(1000)]
+            for p in payloads:
+                conn.send(p)
+            assert [read_frame(peer) for _ in payloads] == payloads
+            assert max(writes.sizes) <= 3
+        finally:
+            peer.close()
+
+
+class Recording(socket.socket):
+    """A socket that records how many bytes each write call took, and takes
+    *limit* at most per call when given one."""
+
+    def __init__(self, sock: socket.socket, limit: int | None = None) -> None:
+        super().__init__(fileno=sock.detach())
+        self.sizes: list[int] = []
+        self._limit = limit
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        return self._write([data])
+
+    def sendmsg(self, buffers: Any, *rest: Any) -> int:
+        return self._write(list(buffers))
+
+    def _write(self, buffers: list[Any]) -> int:
+        data = b"".join(bytes(b) for b in buffers)
+        if self._limit is not None:
+            data = data[: self._limit]
+        n = super().send(data)
+        self.sizes.append(n)
+        return n
 
 
 class TestBackpressure:

@@ -56,6 +56,8 @@ LOW_WATER = HIGH_WATER // 2
 _BUFFER = 1 << 20
 # Bytes read from a socket at a time
 _CHUNK = 1 << 18
+# Queued chunks one write gathers, well under IOV_MAX (1024 on Linux and macOS)
+_GATHER = 64
 # The longest a select waits: an early wake finds nothing due and waits again;
 # epoll takes its timeout as int milliseconds (about 24.8 days at most)
 _MAX_WAIT = 3600.0
@@ -482,7 +484,8 @@ class Conn:
             if self._state is not _OPEN:
                 raise ClosedError("connection closed")
             self._out.append(memoryview(_HEADER.pack(size)))
-            self._out.append(memoryview(payload))
+            if size:  # no empty chunk: a write of it would take no bytes
+                self._out.append(memoryview(payload))
             self._buffered += _HEADER.size + size
             if not self._writing:
                 self._writing = True
@@ -548,24 +551,39 @@ class Conn:
         del buf[:start]
 
     def _on_writable(self) -> None:
-        """Thread: write queued bytes until the socket takes no more."""
+        """Thread: write queued bytes until the socket takes no more. Each
+        write gathers up to _GATHER chunks in one call: a frame's header and
+        payload go together, so a small frame reaches the peer whole, never
+        a header alone."""
         written = 0
         while self._out:
-            chunk = self._out[0]
+            # Indexing, not iterating: send() appends from other threads
+            count = min(len(self._out), _GATHER)
+            chunks = [self._out[0][self._sent :]]
+            chunks.extend(self._out[i] for i in range(1, count))
             try:
-                n = self._sock.send(chunk[self._sent :])
+                n = self._sock.sendmsg(chunks)
             except BlockingIOError:
                 break
             except OSError:
                 self._read_rest()
                 self._lost()
                 return
-            self._sent += n
             written += n
-            if self._sent == len(chunk):
-                self._out.popleft()
-                self._sent = 0
+            self._consume(n)
         self._wrote(written)
+
+    def _consume(self, n: int) -> None:
+        """Thread: drop the *n* bytes just written from the front of _out; a
+        chunk written in part is resumed from _sent."""
+        while n:
+            left = len(self._out[0]) - self._sent
+            if n < left:
+                self._sent += n
+                return
+            n -= left
+            self._out.popleft()
+            self._sent = 0
 
     def _wrote(self, written: int) -> None:
         """Thread: account for *written* bytes; stop writing once nothing is
