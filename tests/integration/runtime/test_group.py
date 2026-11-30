@@ -210,12 +210,30 @@ class TestLimit:
         self, rt: Runtime
     ) -> None:
         """On a spawner already stopped, nothing frees a slot: a spawn()
-        waiting for one ends with StoppedError instead of waiting forever."""
+        waiting for one ends with StoppedError instead of waiting forever.
+
+        The skipped task's end lands a moment after Group() returns: while
+        the slot is free, a spawn() may take it or see that end, either
+        picked at random. Once the slot is taken, the next can only end on
+        the end."""
         g = Group(stopped_context(rt), limit=1)
-        g.spawn(double, 1)  # takes the only slot
-        thread = spawn_off_thread(g)
+        raised: list[type[BaseException]] = []
+
+        def fill_then_spawn() -> None:
+            while True:
+                with contextlib.suppress(StoppedError):
+                    g.spawn(double, 1)
+                    break
+            try:
+                g.spawn(double, 1)
+            except BaseException as e:
+                raised.append(type(e))
+
+        # A daemon: a spawn() that never returns must not hold the process
+        thread = threading.Thread(target=fill_then_spawn, daemon=True)
+        thread.start()
         thread.join(DUE)
-        assert [type(e) for e in thread.raised] == [StoppedError]  # type: ignore[attr-defined]
+        assert raised == [StoppedError]
 
     def test_a_spawn_waiting_for_a_slot_ends_when_the_group_is_stopped(
         self, rt: Runtime
@@ -348,6 +366,39 @@ class TestFailure:
             with pytest.raises(StoppedError):
                 made[0].wait(timeout=DUE)
             assert ended.is_set()
+        finally:
+            release.set()
+
+    def test_a_stopped_group_raises_the_error_a_task_failed_with(
+        self, rt: Runtime
+    ) -> None:
+        """The group's task stopped with its caller, a member still running
+        then fails: wait() from elsewhere raises the member's error, not the
+        stop."""
+        release = threading.Event()
+        started = threading.Event()
+        made: list[Group] = []
+
+        def fails_late() -> None:
+            started.set()
+            release.wait(DUE)
+            raise ValueError("late")
+
+        def caller() -> None:
+            g = Group(this_task())
+            g.spawn(fails_late)
+            made.append(g)
+            this_task().token.wait(DUE)
+
+        task = rt.spawn(caller)
+        try:
+            assert started.wait(DUE)
+            task.cancel()
+            with contextlib.suppress(StoppedError):
+                task.wait(timeout=DUE)
+            release.set()
+            with pytest.raises(ValueError, match="late"):
+                made[0].wait(timeout=DUE)
         finally:
             release.set()
 

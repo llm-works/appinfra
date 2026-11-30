@@ -308,10 +308,12 @@ class _Owner:
 
     def finish(self) -> None:
         """Publish the outcome and end every wait on the group. With no
-        outcome yet, the group's task was stopped, with its caller."""
+        outcome yet, the group's task was stopped, with its caller: the
+        outcome is the first task's error, or the stop if none failed."""
         if self.outcome is None:
-            self.outcome = StoppedError("the group was stopped")
-            self._failed.close()
+            if self._error is None:
+                self._fail(StoppedError("the group was stopped"))
+            self.outcome = self._error
         self._finished.close()
 
     async def _serve(self) -> None:
