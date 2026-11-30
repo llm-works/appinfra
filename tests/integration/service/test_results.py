@@ -7,6 +7,7 @@ or aresult() once it has left the runtime, or why it has none."""
 from __future__ import annotations
 
 import threading
+import traceback
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -218,6 +219,20 @@ class TestResult:
         with pytest.raises(RuntimeError, match="run failed"):
             runner.result(timeout=DUE)
 
+    def test_reading_a_failed_result_again_does_not_grow_its_traceback(
+        self, rt: Runtime
+    ) -> None:
+        """Each read raises the run's error from the run's own frames: earlier
+        reads leave none of theirs on it."""
+        runner = rt.spawn(Fails(), NO_RESTART)
+        frames: list[list[str]] = []
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="run failed") as caught:
+                runner.result(timeout=DUE)
+            frames.append([f.name for f in traceback.extract_tb(caught.tb)])
+        assert frames[0] == frames[1] == frames[2], frames
+        assert "run" in frames[0]  # Fails.run(), where it was raised
+
     def test_a_failed_runs_error_is_raised_even_if_it_tests_false(
         self, rt: Runtime
     ) -> None:
@@ -253,6 +268,35 @@ class TestResult:
         rt.ready(runner)
         with pytest.raises(TimeoutError):
             runner.result(timeout=0)
+
+    def test_a_timeout_holds_while_the_runtime_is_busy(self, rt: Runtime) -> None:
+        """The runtime's task is held in a state hook: a result() with no time
+        to wait still times out at once, not once the hook returns."""
+        runner = rt.spawn(Blocks("polled"))
+        rt.ready(runner)
+        entered, hold, done = (threading.Event() for _ in range(3))
+        busy = rt.spawn(Blocks("busy"))
+
+        def holds(name: str, old: State, new: State) -> None:
+            if new == State.RUNNING:
+                entered.set()
+                hold.wait(DUE)
+
+        def poll() -> None:
+            with pytest.raises(TimeoutError):
+                runner.result(timeout=0)
+            done.set()
+
+        busy.on_state_change(holds)
+        try:
+            # ready() starts the health check; the move to RUNNING then holds
+            # the runtime's task in the hook, and ready() with it
+            threading.Thread(target=rt.ready, args=(busy,), daemon=True).start()
+            assert entered.wait(DUE)
+            threading.Thread(target=poll, daemon=True).start()
+            assert done.wait(DUE), "result(timeout=0) waited on the busy runtime"
+        finally:
+            hold.set()
 
     def test_a_parent_failed_by_a_child_raises_child_failed(self, rt: Runtime) -> None:
         class FailsItsChild(Service):
