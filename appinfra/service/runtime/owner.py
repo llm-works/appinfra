@@ -31,6 +31,7 @@ from ...runtime import (
 from ...runtime import Runtime as Tasks
 from ..base import _SPAWNER, AsyncService, ScheduledService, Service, _ChildSpawner
 from ..errors import (
+    ChildFailedError,
     CycleError,
     DependencyFailedError,
     DependencyNotRunningError,
@@ -1071,7 +1072,25 @@ class Owner:
             assert parent._children is not None, "admitted into it (_on_spawn())"
             parent._children.remove(runner)
             self._child_left(parent, runner)
+            if runner.state == State.FAILED:
+                self._child_failed(parent, runner)
         return waiting
+
+    def _child_failed(self, parent: Runner, child: Runner) -> None:
+        """*child* left the runtime FAILED, for good: no restart left, or its
+        start failed. Fail its parent's run with ChildFailedError, and the
+        parent's policy decides, unless that run is ending already: stopped,
+        failed by another child first, or the runtime stopping."""
+        live = parent.state in (State.STARTING, State.RUNNING, State.IDLE)
+        ending = parent in self._draining or parent.service.stopping.is_set()
+        if self._closing or not live or ending:
+            return
+        self._lg.warning(
+            "service failed: a child failed",
+            extra={"service": parent.name, "child": child.name},
+        )
+        parent._error = ChildFailedError(parent.name, child.name, child._error)
+        self._end_run(parent, parent.policy.stop_timeout)
 
 
 _HANDLERS: dict[type, Callable[[Owner, Any], None]] = {

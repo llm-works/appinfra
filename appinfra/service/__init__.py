@@ -49,6 +49,7 @@ observes its transitions.
 from ..runtime import StopToken
 from .base import AsyncService, ScheduledService, Service
 from .errors import (
+    ChildFailedError,
     CycleError,
     DependencyFailedError,
     DependencyNotRunningError,
@@ -81,5 +82,6 @@ __all__ = [
     "HealthTimeoutError",
     "DependencyFailedError",
     "DependencyNotRunningError",
+    "ChildFailedError",
     "InvalidTransitionError",
 ]

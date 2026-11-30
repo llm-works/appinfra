@@ -84,6 +84,20 @@ class DependencyFailedError(Error):
         super().__init__(f"{name}: dependency '{dependency}' failed to start")
 
 
+class ChildFailedError(Error):
+    """A child the service spawned failed for good: no restart its policy
+    allowed is left, or its start failed. Its error is *error*, also the
+    cause."""
+
+    def __init__(self, name: str, child: str, error: BaseException | None) -> None:
+        self.service_name = name
+        self.child = child
+        self.error = error
+        detail = "" if error is None else f": {error}"
+        super().__init__(f"{name}: child '{child}' failed{detail}")
+        self.__cause__ = error
+
+
 class DependencyNotRunningError(Error, TimeoutError):
     """A service still waited for a dependency to run when the wait for it ended."""
 

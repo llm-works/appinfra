@@ -33,7 +33,7 @@ For API stability guarantees and deprecation policy, see
   `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order. A
   service that fails while running is restarted per its policy. A running service spawns
   children (`Service.spawn()`, `aspawn()`), up to 32 levels deep, that never outlive its run,
-  stopped before it.
+  stopped before it; a child that fails for good fails its parent with `ChildFailedError`.
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a

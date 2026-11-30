@@ -342,6 +342,11 @@ class Crawler(Service):
   left, so a child that never stops keeps its parent `STOPPING`.
 - **A restart starts empty.** A restarted parent has no children: its run spawns them again. A
   child that fails restarts per its own policy.
+- **A child that fails for good fails its parent.** Once a child's policy allows no more
+  restarts, or its start fails, the parent's run fails with `ChildFailedError` (`child` names
+  it, `error` is what it raised), its other children stop, and the parent's own policy decides:
+  restart, empty, or fail. The first such child decides; a parent already stopping, or the
+  runtime stopping, ends as the stop says.
 - **Who may spawn.** Only a run under way: `spawn()` in `setup()` raises `RuntimeError`, and a run
   told to stop gets `StoppedError`, as from its other waits. The runtime is found through the
   run's task context, so the run itself, its asyncio tasks and tasks from `this_task().spawn()`
@@ -409,6 +414,7 @@ rt.spawn(service, policy=policy)
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
 | `DependencyFailedError` | A dependency left the runtime before the waiting service started |
 | `DependencyNotRunningError` | `ready()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
+| `ChildFailedError` | A child failed for good, failing its parent's run; `Runner.exception` of the parent |
 
 ## Talking to a Service
 
