@@ -7,6 +7,7 @@ Chan homed at one, its proxy at the other."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import pickle
 import threading
 import time
@@ -189,6 +190,46 @@ class TestClose:
         h.chan.close()  # before the recv or after: closed and drained either way
         receiver.join(DUE)
         assert isinstance(received[0], ClosedError)
+
+    def test_a_value_kept_through_the_proxy_lets_the_home_drain(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        """The proxy's caller keeps the value: its Taken reaches the home,
+        and the closed Chan there is drained."""
+        h = homed(1)
+        h.chan.send(3)
+        assert h.proxy.recv(timeout=DUE) == 3
+        h.chan.close()
+        with pytest.raises(ClosedError):  # once the Taken is read; else TimeoutError
+            h.chan.recv(timeout=DUE)
+
+    def test_a_value_a_loop_caller_left_comes_back_after_the_close(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        """The caller is cancelled after its Result came, before it resumed:
+        the value is given back, and a receive at the closed home waiting
+        for it gets it."""
+        h = homed(0)
+
+        async def scenario() -> Any:
+            task = asyncio.create_task(h.proxy.arecv(DUE))
+            await asyncio.to_thread(_parked, h.chan, 1)
+            # From here the loop is not let go until the cancel: the task
+            # cannot resume and keep its value
+            h.chan.send(3, timeout=0)  # handed to the parked call
+            deadline = time.monotonic() + DUE
+            while h.caller._pending and time.monotonic() < deadline:  # Private
+                time.sleep(0.001)  # its Result settles the call, off the loop
+            h.chan.close()
+            drain, got = _in_thread(lambda: h.chan.recv(timeout=DUE))
+            assert _parked(h.chan, 1), "drained with the value still out"
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await asyncio.to_thread(drain.join, DUE)
+            return got[0]
+
+        assert asyncio.run(scenario()) == 3
 
     def test_the_link_ending_closes_the_proxy(
         self, homed: Callable[[int | None], Homed]

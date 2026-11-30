@@ -179,7 +179,7 @@ class TestRelease:
         gone_id = linked.a.home.register(Chan(1, process=True))
         linked.a.home.release(gone_id, 1)
         mine: Chan[Any] = Chan(1, process=True)
-        linked.b._post(Return(gone_id, linked.b._codec.encode({"x": mine}), 1))
+        linked.b._post(Return(gone_id, linked.b._codec.encode({"x": mine}), 1, 1))
         assert _released(linked.b, mine)
 
 

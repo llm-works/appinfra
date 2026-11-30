@@ -31,7 +31,7 @@ from ...log import Logger
 from ..io import IO, Timer
 from .chan import Chan, _check_valid
 from .errors import ClosedError
-from .link import Call, Cancel, Codec, Release, Result, Return, describe
+from .link import Call, Cancel, Codec, Release, Result, Return, Taken, describe
 from .waiter import Outcome, Waiter
 
 
@@ -52,9 +52,6 @@ class _CallWaiter(Waiter):
     wake() answers the call: under the Chan's lock, so it only queues."""
 
     __slots__ = ("call_id", "chan", "queue", "receiving", "timer", "_home")
-
-    # Its value comes back in a Return frame, not counted in flight
-    gives_back = False
 
     def __init__(
         self,
@@ -103,6 +100,10 @@ class Home:
         self._objects: dict[int, _Export] = {}
         self._by_object: dict[int, int] = {}  # id() of an object: its id here
         self._parked: dict[int, _CallWaiter] = {}
+        # The Chan of each receive whose value was posted to the other side:
+        # in flight there until a Taken or a Return for the call comes back,
+        # or the link ends (Chan._inflight)
+        self._handed: dict[int, Chan[Any]] = {}
         # Guards the tables and _closed. Taken after a Chan's lock,
         # never before: a waker holds the Chan's when it answers, so a path
         # holding this one drops it before taking a Chan's (_cancel, close)
@@ -123,7 +124,7 @@ class Home:
             self._by_object[id(obj)] = object_id
             return object_id
 
-    def handle(self, frame: Call | Cancel | Return | Release) -> None:
+    def handle(self, frame: Call | Cancel | Return | Taken | Release) -> None:
         """Act on a frame from the other side, without waiting."""
         if isinstance(frame, Call):
             self._call(frame)
@@ -131,6 +132,8 @@ class Home:
             self._cancel(frame.call_id)
         elif isinstance(frame, Return):
             self._give_back(frame)
+        elif isinstance(frame, Taken):
+            self._dropped(frame.call_id)
         else:
             self._release(frame)
 
@@ -138,14 +141,19 @@ class Home:
         """The link is ending: drop the objects, and end the parked calls
         without an answer, as no one is left to read it, their deadlines
         cancelled. The Results decided before were posted already: they go
-        out ahead of the link's end."""
+        out ahead of the link's end. The values they carry are out of flight:
+        with the other side gone, none comes back."""
         with self._lock:
             self._closed = True
             self._objects.clear()
             self._by_object.clear()
             parked = list(self._parked.values())
+            handed = list(self._handed.values())
+            self._handed.clear()
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
+        for chan in handed:
+            chan._kept()
 
     def _call(self, call: Call) -> None:
         """Run *call* on its object: answered at once if it completes, else
@@ -191,6 +199,8 @@ class Home:
             else:
                 done, value, seq = chan._take()
             if done:
+                if not sending:
+                    self._track(call.call_id, chan, counted=False)
                 self._post(Result(call.call_id, value=value, seq=seq))
                 return
             if call.timeout == 0:
@@ -253,12 +263,40 @@ class Home:
                 "returned value dropped: cannot be decoded",
                 extra={"object_id": frame.object_id, "exception": e},
             )
+            self._dropped(frame.call_id)
             return
-        chan = self.exported(frame.object_id)
-        if chan is None:
+        if self.exported(frame.object_id) is None:
+            self._dropped(frame.call_id)
             return
-        with chan._lock:
-            chan._return(value, frame.seq, counted=False)
+        with self._lock:
+            chan = self._handed.pop(frame.call_id, None)
+        if chan is not None:  # None once the link ended: out of flight already
+            with chan._lock:
+                chan._return(value, frame.seq, counted=True)
+
+    def _track(self, call_id: int, chan: Chan[Any], *, counted: bool) -> None:
+        """The value of the receive *call_id* goes to the other side: in
+        flight on *chan* until a Taken or a Return for it; *counted* already
+        if a parked call was handed it. Under *chan*'s lock. With the link
+        ended, its Result goes nowhere: out of flight at once."""
+        with self._lock:
+            closed = self._closed
+            if not closed:
+                self._handed[call_id] = chan
+        if closed:
+            if counted:
+                chan._kept_locked()
+        elif not counted:
+            chan._inflight += 1
+
+    def _dropped(self, call_id: int) -> None:
+        """The value of the receive *call_id* is out of flight: kept by its
+        caller across the link (Taken), or lost (it could not cross, or its
+        object is gone). Nothing for a call that carried none."""
+        with self._lock:
+            chan = self._handed.pop(call_id, None)
+        if chan is not None:
+            chan._kept()
 
     def _cancel(self, call_id: int) -> None:
         """End the parked call *call_id* as cancelled; nothing for one settled
@@ -278,9 +316,12 @@ class Home:
             waiter.timer.cancel()
         with self._lock:
             self._parked.pop(waiter.call_id, None)
-            if self._closed:
-                return
-        self._post(_result(waiter))
+            closed = self._closed
+        if waiter.receiving and waiter.outcome is Outcome.DONE:
+            # Handed a value, counted in flight (Chan._hand())
+            self._track(waiter.call_id, waiter.chan, counted=True)
+        if not closed:
+            self._post(_result(waiter))
 
     def _post(self, result: Result) -> None:
         """Post *result* as it is; never waits and never raises: a waker
@@ -301,6 +342,7 @@ class Home:
         try:
             return self._encoded(result)
         except Exception as e:
+            self._dropped(result.call_id)  # a value it held is lost
             error = RuntimeError(f"result could not be sent: {describe(e)}")
             return Result(result.call_id, error=self._codec.encode(error))
 
@@ -324,6 +366,7 @@ class Home:
             try:
                 return replace(result, value=self._codec.encode(result.value))
             except Exception as e:
+                self._dropped(result.call_id)  # the value is lost, out of flight
                 error = pickle.PicklingError(f"result not picklable: {describe(e)}")
         return Result(result.call_id, error=self._codec.encode(error))
 

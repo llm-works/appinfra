@@ -14,6 +14,9 @@ Frames:
                              result already decided, or cancelled, never both
     Return   proxy -> home   a value received for a caller that left, given
                              back to be received again in its send order
+    Taken    proxy -> home   a value received was kept (or dropped): every
+                             receive's value is answered by a Taken or a
+                             Return, and in flight at its home until then
     Push     home -> proxy   the latest version of an object a proxy copies
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it: dropped there once every handing
@@ -81,13 +84,23 @@ class Result:
 @dataclass(frozen=True, slots=True)
 class Return:
     """*value*, encoded, number *seq* in the send order of the object
-    *object_id*, received for a caller that left: received again in its
-    place. Encoded anew by the side giving it back, which decoded it, its
-    Chans with it, as it does every Result."""
+    *object_id*, received by the call *call_id* for a caller that left:
+    received again in its place. Encoded anew by the side giving it back,
+    which decoded it, its Chans with it, as it does every Result."""
 
     object_id: int
     value: bytes
     seq: int
+    call_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class Taken:
+    """The value the Result of the receive *call_id* carried is kept by its
+    caller, or dropped on the side that received it: no longer in flight at
+    its home, which a Return would otherwise give it back to."""
+
+    call_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +178,7 @@ Frame = (
     | Result
     | Cancel
     | Return
+    | Taken
     | Push
     | Release
     | Stop

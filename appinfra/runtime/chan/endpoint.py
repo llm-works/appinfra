@@ -27,7 +27,9 @@ posts a Cancel and waits on for the home's answer, the value of a call the
 home decided first, or cancelled, raised as StoppedError. A caller that
 leaves before its Result (a cancel, an interrupt) posts a Cancel too; a
 Result that still comes, with a value received, goes back to the home as a
-Return, to be received again in its send order: no value is lost."""
+Return, to be received again in its send order: no value is lost. A caller
+that keeps a value received posts a Taken: until one or the other comes,
+the value is in flight at its home, whose closed Chan is not drained yet."""
 
 from __future__ import annotations
 
@@ -62,6 +64,7 @@ from .link import (
     Result,
     Return,
     Stop,
+    Taken,
     describe,
 )
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
@@ -194,7 +197,7 @@ class Endpoint:
         except BaseException:
             self._abandon(call_id, pending)
             raise
-        return _outcome(pending.answer)
+        return self._kept(call_id, pending)
 
     async def acall(
         self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
@@ -211,7 +214,7 @@ class Endpoint:
         except BaseException:
             self._abandon(call_id, pending)
             raise
-        return _outcome(pending.answer)
+        return self._kept(call_id, pending)  # no await before: no cancel between
 
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
         """Run *op* with *args* on the object *object_id* homed on the other
@@ -323,9 +326,22 @@ class Endpoint:
             if waiting:
                 pending.abandoned = True
         if not waiting:  # answered before the caller left
-            self._give_back(pending, pending.answer)
+            self._give_back(call_id, pending, pending.answer)
         elif not pending.stopped:  # else a stop's Cancel is on its way
             self._post(Cancel(call_id))
+
+    def _kept(self, call_id: int, pending: _Pending) -> Any:
+        """The outcome of *call_id* for its caller, who keeps it: a value a
+        receive carried, or one lost decoding it, is out of flight at the
+        home (Taken).
+
+        Raises:
+            As _outcome().
+        """
+        answer = pending.answer
+        if pending.op == "recv" and (answer.received or answer.lost):
+            self._post(Taken(call_id))
+        return _outcome(answer)
 
     def _decoded(self, result: Result) -> _Answer:
         """Reader: *result* decoded, in the order frames come, so a Chan it
@@ -361,13 +377,14 @@ class Endpoint:
                 pending.answer = answer
                 pending.waiter.settle(Outcome.DONE)  # wakes, waits for nothing
                 return
-        self._give_back(pending, answer)
+        self._give_back(result.call_id, pending, answer)
 
-    def _give_back(self, pending: _Pending, answer: _Answer) -> None:
-        """Return the value *answer* received for a caller that left, to be
-        received again at the home in its send order: encoded anew, its
-        Chans as this side holds them. One that could not be decoded here,
-        or decoded but cannot be encoded again, is lost, and logged."""
+    def _give_back(self, call_id: int, pending: _Pending, answer: _Answer) -> None:
+        """Return the value *answer* received for the caller of *call_id*,
+        who left, to be received again at the home in its send order: encoded
+        anew, its Chans as this side holds them. One that could not be
+        decoded here, or decoded but cannot be encoded again, is lost, and
+        logged: Taken, so the home no longer waits for it."""
         if pending.op != "recv":
             return
         if answer.lost:
@@ -375,6 +392,7 @@ class Endpoint:
                 "received value dropped: cannot be decoded",
                 extra={"object_id": pending.object_id, "exception": answer.error},
             )
+            self._post(Taken(call_id))
             return
         if not answer.received:
             return
@@ -385,8 +403,9 @@ class Endpoint:
                 "given-back value dropped: cannot be encoded again",
                 extra={"object_id": pending.object_id, "exception": e},
             )
+            self._post(Taken(call_id))
             return
-        self._post(Return(pending.object_id, data, answer.seq))
+        self._post(Return(pending.object_id, data, answer.seq, call_id))
 
     def _post(self, frame: Frame) -> None:
         """Queue *frame* for rt-io; never waits, never raises, and takes no
