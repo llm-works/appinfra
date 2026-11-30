@@ -265,11 +265,17 @@ class Pool:
         )
         for _ in range(workers):
             try:
-                index, _ = select(*cases)
+                index, end = select(*cases)
             except ChanClosedError:
                 break  # the group failed
+            except StoppedError:
+                # The caller stopped; workers spawned on another task's
+                # context run on: end them, and the group, before raising
+                self.stop()
+                group._close()
+                raise
             if index == 2:
-                group._ended()  # its own task ended without running
+                group._hand_back(end)  # its own task ended: wait() takes over
                 break
         else:
             return

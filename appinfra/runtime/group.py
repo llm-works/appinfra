@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -86,7 +87,8 @@ class Group:
 
         Raises:
             RuntimeError: Once the group was waited for.
-            StoppedError: If the calling task is told to stop while waiting.
+            StoppedError: If the group was stopped while this call waited for
+                a slot, or the calling task is told to stop while waiting.
         """
         self._take_slot(None)
         self._ask(_Request(fn, args, name or self._name, process))
@@ -125,16 +127,17 @@ class Group:
             StoppedError: If the calling task is told to stop meanwhile.
             BaseException: The first task's error, once all have ended.
         """
-        # A spawn() asked before the close is started, one after it refused
-        self._requests.close()
-        self._closed.close()
+        self._close()
+        deadline = _deadline(timeout)
         try:
             # Nothing is sent on _finished: it ends the wait as it closes
-            select(ChanRecv(self._finished), ChanRecv(self._owner_end), timeout=timeout)
+            _, end = select(
+                ChanRecv(self._finished), ChanRecv(self._owner_end), timeout=timeout
+            )
         except ChanClosedError:
             pass
         else:
-            self._ended()
+            self._take_over(end, _rest(deadline))
         # Written before the close the wait ended on
         outcome = self._owner.outcome
         if isinstance(outcome, BaseException):
@@ -142,26 +145,72 @@ class Group:
         assert outcome is not None, "set before _finished is closed"
         return list(outcome)
 
-    def _ended(self) -> None:
-        """Finish the group for its own task, whose end the caller has just
-        received: the task is gone, and its state is the caller's alone."""
-        self._owner.finish_for()
+    def _close(self) -> None:
+        """Take no more tasks: a spawn() asked before this is started, one
+        after it refused; the group's own task ends once all have ended."""
+        self._requests.close()
+        self._closed.close()
+
+    def _take_over(self, end: TaskDone, timeout: float | None) -> None:
+        """Finish the group for its own task, whose *end* the caller has just
+        received: the task is gone, and its state is the caller's alone. One
+        that cannot finish within *timeout* hands *end* on to the next.
+
+        Raises:
+            TimeoutError: If a task is still running after *timeout*.
+            StoppedError: If the calling task is told to stop meanwhile.
+        """
+        try:
+            self._owner.drain(timeout)
+        except BaseException:
+            self._hand_back(end)
+            raise
+
+    def _hand_back(self, end: TaskDone) -> None:
+        """Put back the end of the group's own task, for the next caller:
+        its channel holds one, and the caller took it."""
+        self._owner_end.send(end, timeout=0)
 
     def _take_slot(self, timeout: float | None) -> None:
         """Take a slot, waiting up to *timeout* seconds while *limit* tasks
-        run; a wait() meanwhile ends the wait.
+        run; a wait(), or the end of the group's own task, ends the wait.
 
         Raises:
             RuntimeError: Once the group was waited for.
+            StoppedError: If the group was stopped, its own task ended, or
+                the calling task is told to stop while waiting.
             TimeoutError: If no slot freed in time.
-            StoppedError: If the calling task is told to stop while waiting.
         """
         if self._slots is None:
             return
         try:
-            select(ChanSend(self._slots, None), ChanRecv(self._closed), timeout=timeout)
+            index, end = select(
+                ChanSend(self._slots, None),
+                ChanRecv(self._closed),
+                ChanRecv(self._finished),
+                ChanRecv(self._owner_end),
+                timeout=timeout,
+            )
         except ChanClosedError:
-            raise RuntimeError(_WAITED) from None
+            index = -1
+        if index == 0:
+            return
+        if index == 3:
+            # Its own task ended: wait() takes over from it, not spawn()
+            self._hand_back(end)
+        if self._was_waited():
+            raise RuntimeError(_WAITED)
+        raise StoppedError("the group was stopped")
+
+    def _was_waited(self) -> bool:
+        """True once wait() has closed the group to new tasks."""
+        try:
+            self._closed.recv(timeout=0)
+        except ChanClosedError:
+            return True
+        except TimeoutError:
+            pass
+        return False
 
     def _ask(self, request: _Request) -> None:
         """Ask the group's own task to start *request*.
@@ -193,8 +242,12 @@ class _Owner:
     """The group's own task and its state, which that task alone touches:
     the tasks it started, their order, results, the first error. The one
     field read elsewhere is *outcome*: written before *finished* is closed,
-    and read by wait() only once it is. Once the task has ended, whoever
-    receives its end owns the state, and finishes for it if it never ran."""
+    and read by wait() only once it is.
+
+    A task stopped before it finished (with its caller, or before it ever
+    ran) leaves the rest to whoever receives its end: that caller then owns
+    the state, takes the ends of the tasks still running, and finishes. One
+    that cannot finish in time hands the end on, for the next caller."""
 
     def __init__(
         self,
@@ -228,13 +281,34 @@ class _Owner:
             else:
                 self.outcome = [self._results[task_id] for task_id in self._order]
         finally:
-            self.finish_for()
+            if self.outcome is not None or not self._running:
+                self.finish()
+            else:
+                # Stopped with tasks running: tell them to stop; whoever
+                # receives this task's end waits for them (drain())
+                for task in self._running.values():
+                    task.cancel()
 
-    def finish_for(self) -> None:
-        """Publish the outcome and end every wait on the group: by the task
-        as it ends, or by whoever received its end, when it never ran. With
-        no outcome yet, the task was stopped, with the caller, and the tasks
-        it started stop with it."""
+    def drain(self, timeout: float | None) -> None:
+        """Take the ends of the tasks still running, up to *timeout* seconds,
+        then finish: by whoever received the end of this task, stopped
+        before it finished.
+
+        Raises:
+            TimeoutError: If a task is still running after *timeout*.
+            StoppedError: If the calling task is told to stop meanwhile.
+        """
+        deadline = _deadline(timeout)
+        while self._running:
+            self._record(self._ends.recv(timeout=_rest(deadline)))
+            if self._slots is not None:
+                with contextlib.suppress(TimeoutError):
+                    self._slots.recv(timeout=0)
+        self.finish()
+
+    def finish(self) -> None:
+        """Publish the outcome and end every wait on the group. With no
+        outcome yet, the group's task was stopped, with its caller."""
         if self.outcome is None:
             self.outcome = StoppedError("the group was stopped")
             self._failed.close()
@@ -279,13 +353,17 @@ class _Owner:
         self._order.append(task.id)
 
     async def _ended(self, end: TaskDone) -> None:
+        """Take *end*, and give back its slot."""
+        self._record(end)
+        await self._free_slot()
+
+    def _record(self, end: TaskDone) -> None:
         """Take *end*: its result, or its error as the group's if first."""
         del self._running[end.task_id]
         if end.error is None:
             self._results[end.task_id] = end.result
         else:
             self._fail(end.error)
-        await self._free_slot()
 
     def _fail(self, error: BaseException) -> None:
         """Make *error* the group's, if it is the first, stop the tasks still
@@ -301,3 +379,13 @@ class _Owner:
         was not started."""
         if self._slots is not None:
             await self._slots.arecv()
+
+
+def _deadline(timeout: float | None) -> float | None:
+    """The monotonic time *timeout* seconds from now; None for no limit."""
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def _rest(deadline: float | None) -> float | None:
+    """Seconds left until *deadline*, never negative; None for no limit."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())

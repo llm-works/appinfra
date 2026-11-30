@@ -96,6 +96,32 @@ class RefusingWorkers:
         return self._rt.spawn(fn, *args, **kwargs)
 
 
+class HeldWorkers:
+    """A spawner on *context* that holds each pool worker until *go* is
+    set, says when one is held, and sets *done* when one ends."""
+
+    def __init__(self, context: TaskContext) -> None:
+        self._context = context
+        self.held = threading.Event()
+        self.go = threading.Event()
+        self.done = threading.Event()
+
+    def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
+        if getattr(fn, "__name__", "") == "_work":
+            work = fn
+
+            def held(*inner: Any) -> Any:
+                self.held.set()
+                self.go.wait(DUE)
+                try:
+                    return work(*inner)
+                finally:
+                    self.done.set()
+
+            fn = held
+        return self._context.spawn(fn, *args, **kwargs)
+
+
 class Blocker:
     """A job that says it started, then waits to be released."""
 
@@ -281,6 +307,46 @@ class TestLifecycle:
         thread.start()
         thread.join(DUE)
         assert [type(e) for e in raised] == [StoppedError]
+
+    def test_a_pool_interrupted_at_start_ends_its_workers(self, rt: Runtime) -> None:
+        """Pool() stopped while it waits for its workers, which another
+        task's context spawned: it stops the pool before it raises, so the
+        workers end instead of waiting on the queue for good."""
+        contexts: list[TaskContext] = []
+        got = threading.Event()
+        let_go = threading.Event()
+
+        def hold() -> None:
+            contexts.append(this_task())
+            got.set()
+            let_go.wait()  # alive until the end of the test, below
+
+        holder = rt.spawn(hold)
+        spawner: HeldWorkers | None = None
+        try:
+            assert got.wait(DUE)
+            spawner = HeldWorkers(contexts[0])
+            raised: list[BaseException] = []
+
+            def make() -> None:
+                try:
+                    Pool(spawner, workers=1)
+                except BaseException as e:
+                    raised.append(e)
+
+            maker = rt.spawn(make)
+            assert spawner.held.wait(DUE)  # Pool() now waits for it
+            maker.cancel()
+            with contextlib.suppress(StoppedError):
+                maker.wait(timeout=DUE)
+            assert [type(e) for e in raised] == [StoppedError]
+            spawner.go.set()
+            assert spawner.done.wait(DUE)
+        finally:
+            if spawner is not None:
+                spawner.go.set()
+            let_go.set()
+            holder.cancel()
 
     def test_a_worker_that_cannot_start_ends_those_that_did(self, rt: Runtime) -> None:
         """Pool() raises once the workers that did start have ended."""

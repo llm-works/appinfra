@@ -94,7 +94,8 @@ def spawn_off_thread(g: Group) -> threading.Thread:
         except BaseException as e:
             raised.append(e)
 
-    thread = threading.Thread(target=call)
+    # A daemon: a spawn() that never returns must not hold the process
+    thread = threading.Thread(target=call, daemon=True)
     thread.raised = raised  # type: ignore[attr-defined]
     thread.start()
     return thread
@@ -205,6 +206,45 @@ class TestLimit:
         finally:
             release.set()
 
+    def test_a_spawn_waiting_for_a_slot_ends_when_the_group_task_never_ran(
+        self, rt: Runtime
+    ) -> None:
+        """On a spawner already stopped, nothing frees a slot: a spawn()
+        waiting for one ends with StoppedError instead of waiting forever."""
+        g = Group(stopped_context(rt), limit=1)
+        g.spawn(double, 1)  # takes the only slot
+        thread = spawn_off_thread(g)
+        thread.join(DUE)
+        assert [type(e) for e in thread.raised] == [StoppedError]  # type: ignore[attr-defined]
+
+    def test_a_spawn_waiting_for_a_slot_ends_when_the_group_is_stopped(
+        self, rt: Runtime
+    ) -> None:
+        """The group's task stopped with its caller, a member still running:
+        a spawn() from elsewhere waiting for its slot ends with StoppedError."""
+        release = threading.Event()
+        made: list[Group] = []
+        ready = threading.Event()
+
+        def caller() -> None:
+            g = Group(this_task(), limit=1)
+            g.spawn(release.wait)  # holds the slot until released, below
+            made.append(g)
+            ready.set()
+            this_task().token.wait(DUE)
+
+        task = rt.spawn(caller)
+        try:
+            assert ready.wait(DUE)
+            task.cancel()
+            with contextlib.suppress(StoppedError):
+                task.wait(timeout=DUE)
+            thread = spawn_off_thread(made[0])
+            thread.join(DUE)
+            assert [type(e) for e in thread.raised] == [StoppedError]  # type: ignore[attr-defined]
+        finally:
+            release.set()
+
     def test_a_limit_below_one_is_refused(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="limit"):
             Group(rt, limit=0)
@@ -271,6 +311,43 @@ class TestFailure:
         try:
             with pytest.raises(TimeoutError):
                 g.wait(timeout=0)
+        finally:
+            release.set()
+
+    def test_a_stopped_group_waits_for_a_task_that_ignores_its_stop(
+        self, rt: Runtime
+    ) -> None:
+        """The group's task stopped with its caller while a member, blocked
+        on something else, kept running: wait() from elsewhere still waits
+        for that member, as for every task."""
+        release = threading.Event()
+        started = threading.Event()
+        ended = threading.Event()
+        made: list[Group] = []
+
+        def ignores_stop() -> None:
+            started.set()
+            release.wait(DUE)
+            ended.set()
+
+        def caller() -> None:
+            g = Group(this_task())
+            g.spawn(ignores_stop)
+            made.append(g)
+            this_task().token.wait(DUE)
+
+        task = rt.spawn(caller)
+        try:
+            assert started.wait(DUE)
+            task.cancel()
+            with contextlib.suppress(StoppedError):
+                task.wait(timeout=DUE)
+            with pytest.raises(TimeoutError):
+                made[0].wait(timeout=0)
+            release.set()
+            with pytest.raises(StoppedError):
+                made[0].wait(timeout=DUE)
+            assert ended.is_set()
         finally:
             release.set()
 
