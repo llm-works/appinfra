@@ -55,7 +55,7 @@ t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_
 
 | Function | Runs as |
 |----------|---------|
-| `async def` | a task on the runtime's event loop, shared by every async task |
+| `async def` | a task on the runtime's event loop, shared by every async task; its thread starts with the first |
 | any other callable | a daemon thread of its own |
 | any other callable, `process=True` | a child process of its own |
 
@@ -100,6 +100,12 @@ if __name__ == "__main__":
   outcome, and are handled on one thread the runtime shares among its children, or on its I/O
   thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
   from an `atexit` handler say, is dropped
+- `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
+  child's own, made on the first spawn; `process=True` raises, as only the root runtime starts
+  processes. Their ids come from the root's counter in ranges of
+  [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
+  As the call ends, its tasks are told to stop and waited for, `stop_timeout` at most, before the
+  outcome goes back
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` process Chan too; an outcome that does not survive a
   pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
@@ -211,7 +217,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `token` | the task's `StopToken` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it raises `RuntimeError` |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `stop()` or `start()`: a task cannot
 stop the runtime it runs on. `Spawner` is the protocol both `Runtime` and `TaskContext` satisfy;
@@ -254,8 +260,8 @@ cancelled, with `CancelledError` at the `await` it is parked on. Every channel w
 
 ### Spawn options
 
-**`name=`** names the task: its thread or asyncio task (`appinfra-task-7-db`), the `task_name`
-field of its log records, and its `TaskDone`.
+**`name=`** names the task: its thread, asyncio task or child process (`appinfra-rt-7-db`),
+the `task_name` field of its log records, and its `TaskDone`.
 
 **`token=`** derives the task's token from the given one instead of the spawner's. A layer that
 runs its own units as tasks stops them with its own tokens; `Runtime.stop()` still stops them.
@@ -323,6 +329,7 @@ runtime:
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.grace` | `2s` | a child outliving its stop: SIGTERM, then SIGKILL, this far apart |
 | `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
+| `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
 | `stop_timeout` | `5s` | how long `stop()` waits when given no timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not

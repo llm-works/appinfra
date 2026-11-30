@@ -137,6 +137,16 @@ class Bench(App):
         sizes = {"process": (a.processes, a.count), "thread": (a.threads, a.count)}
         sizes |= {"loop": (a.count, a.count), "service": (a.count, a.count)}
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
+        self.lg.info(
+            "measuring",
+            extra={
+                "jobs": len(jobs),
+                "cores": a.cores,
+                "processes": a.processes,
+                "threads": a.threads,
+                "count": a.count,
+            },
+        )
         results = _run_jobs(self.lg, jobs, a.cores)
         if results is None:
             return 1
@@ -245,7 +255,7 @@ def _job(name: str, count: int, trips: int) -> JobResult:
         # cost paid once, not by every task, so not in what is measured
         with Runtime(lg) as rt:
             rt.spawn(int, process=True).wait(timeout=120.0)
-    lg.info(f"measuring {name}...", extra={"items": count, "round_trips": trips})
+    lg.debug("measuring", extra={"job": name, "items": count, "round_trips": trips})
     return _JOBS[name](lg, count, trips)
 
 
@@ -269,9 +279,24 @@ def _run_jobs(
                 )
                 return None
             results[str(end.name)] = end.result
+            _log_column(lg, jobs, results, str(end.name))
             if pending:
                 _spawn_job(rt, pending.pop(0), ends)
     return results
+
+
+def _log_column(
+    lg: Logger,
+    jobs: list[tuple[str, int, int]],
+    results: dict[str, JobResult],
+    name: str,
+) -> None:
+    """Log the column of the job *name*, just measured, if it was the
+    column's last."""
+    kind = name.split()[0]
+    of_kind = [job for job in jobs if job[0].split()[0] == kind]
+    if all(job[0] in results for job in of_kind):
+        lg.info("measured", extra={"column": kind, "items": of_kind[0][1]})
 
 
 def _spawn_job(rt: Runtime, job: tuple[str, int, int], ends: Chan[TaskDone]) -> None:

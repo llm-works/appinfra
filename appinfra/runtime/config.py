@@ -36,15 +36,19 @@ class ProcessConfig:
             a thread of the runtime's own, started once one logs; "rt-io", on
             rt-io, which then waits for the logger's handlers, and every link
             with it.
+        task_ids: How many task ids a child takes from the root runtime at
+            a time, for the tasks it spawns: one request to the root per range.
     """
 
     method: str = "forkserver"
     grace: float = 2.0
     logs: str = "thread"
+    task_ids: int = 1024
 
     def __post_init__(self) -> None:
         """Refuse a method the runtime cannot start children with, a grace
-        that is not a positive number of seconds, and unknown logs.
+        that is not a positive number of seconds, unknown logs, and task_ids
+        that are not a positive int.
 
         Raises:
             ValueError: If any is invalid.
@@ -59,6 +63,8 @@ class ProcessConfig:
         _check_positive("grace", self.grace)
         if self.logs not in LOGS:
             raise ValueError(f"logs must be one of {LOGS}, not {self.logs!r}")
+        if type(self.task_ids) is not int or self.task_ids < 1:
+            raise ValueError(f"task_ids must be a positive int, not {self.task_ids!r}")
 
 
 @dataclass(frozen=True)
@@ -85,7 +91,8 @@ class Config:
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:
         """The config a section gives, a key left out keeping its default:
-        process.method, process.grace, process.logs and stop_timeout,
+        process.method, process.grace, process.logs, process.task_ids and
+        stop_timeout,
         durations as seconds or strings such as "500ms", "2s" or "1m30s".
         Every key the section accepts is passed on: none is checked and then
         left at its default.

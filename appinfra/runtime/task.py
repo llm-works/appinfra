@@ -83,7 +83,7 @@ class TaskContext:
     lg: Logger
     token: StopToken
     # The runtime it spawns on: not one of the fields, set once by
-    # _Task.bind() before the launch; None in a process task's child, or
+    # _Task.bind() before the launch, in a process task's child too; None
     # in a context made by hand
     _spawner: _TokenSpawner | None = field(
         default=None, init=False, repr=False, compare=False
@@ -103,16 +103,17 @@ class TaskContext:
         thread makes the call: when this task ends or is cancelled, the
         spawned task is told to stop. This task does not wait for it to end.
 
+        In a process task's child, the task spawns on a runtime of the
+        child's own, made on the first spawn: its tasks run in the child,
+        take their ids from the root runtime, and are stopped and waited for
+        as the call ends; it starts no process of its own.
+
         Raises:
-            RuntimeError: In a process task's child, whose runtime is in the
-                parent, or in a context made by hand; and as Runtime.spawn()
-                raises.
+            RuntimeError: In a context made by hand, with no runtime; and as
+                Runtime.spawn() raises.
         """
         if self._spawner is None:
-            raise RuntimeError(
-                "no runtime to spawn on: a process task's child has no "
-                "runtime of its own"
-            )
+            raise RuntimeError("no runtime to spawn on: the context was made by hand")
         return self._spawner.spawn(
             fn,
             *args,
@@ -398,7 +399,7 @@ class TaskProcess:
 def _label(task_id: int, name: str | None) -> str:
     """The name of a task's thread or asyncio task: prefixed, so a thread dump
     shows whose it is, and carrying the id the runtime's log records carry."""
-    label = f"appinfra-task-{task_id}"
+    label = f"appinfra-rt-{task_id}"
     return label if name is None else f"{label}-{name}"
 
 

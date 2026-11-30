@@ -137,7 +137,9 @@ class LogQueueListener:
             if self._thread.is_alive():
                 return  # Already running
             raise RuntimeError("LogQueueListener starts once")
-        self._thread = threading.Thread(target=self._listen, daemon=True)
+        self._thread = threading.Thread(
+            target=self._listen, name="appinfra-lg-listen", daemon=True
+        )
         self._thread.start()
 
     def stop(self, timeout: float | None = 5.0) -> None:

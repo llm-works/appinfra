@@ -225,7 +225,20 @@ def _hold_loop(rt: Runtime) -> threading.Event:
 class TestLoopTask:
     """An async function as a task on the runtime's loop."""
 
+    def test_the_loop_thread_starts_with_the_first_async_task(self, rt):
+        """A runtime running thread tasks only has no loop thread."""
+
+        async def on_loop() -> threading.Thread:
+            return threading.current_thread()
+
+        rt.spawn(lambda: None).wait(timeout=5.0)
+        assert rt._host._thread is None  # Private: the loop's thread, none yet
+        thread = rt.spawn(on_loop).wait(timeout=5.0)
+        assert thread.name == "appinfra-rt-loop"
+        assert rt._host._thread is thread
+
     def test_many_tasks_share_the_loop_thread(self, rt):
+        rt.spawn(Parked().run).cancel()  # the loop thread starts with the first
         # A set, not a count: a thread an earlier test left may end meanwhile
         threads_before = set(threading.enumerate())
         fns = [Parked() for _ in range(50)]
@@ -406,7 +419,7 @@ class TestThreadTask:
     def test_its_thread_name_carries_its_id(self, rt):
         """A thread dump ties the thread to the task's log records."""
         t = rt.spawn(lambda: threading.current_thread().name)
-        assert t.wait(timeout=5.0) == f"appinfra-task-{t.id}"
+        assert t.wait(timeout=5.0) == f"appinfra-rt-{t.id}"
 
     def test_cancel_stops_its_token(self, rt):
         fn = WaitsForStop()
@@ -563,7 +576,7 @@ class TestNames:
 
         t = rt.spawn(async_mine if on_loop else mine, name="db")
         assert t.name == "db"
-        assert t.wait(timeout=5.0) == f"appinfra-task-{t.id}-db"
+        assert t.wait(timeout=5.0) == f"appinfra-rt-{t.id}-db"
         assert repr(t) == f"<Task {t.id} db ended>"
 
     def test_an_unnamed_task_has_no_name(self, rt):
@@ -1709,6 +1722,31 @@ def _stop_queued(host: LoopHost) -> threading.Thread:
     return stopping
 
 
+class _SchedulesFirst:
+    """A host's lock that, the first time it is taken, first has another
+    thread schedule *callback* on the host: the first callback, from a task
+    ending as the runtime stops, arriving just as stop() takes the lock."""
+
+    def __init__(self, host: LoopHost, callback: Callable[[], object]) -> None:
+        self._lock = threading.Lock()
+        self._host = host
+        self._callback = callback
+        self._raced = False
+
+    def __enter__(self) -> None:
+        if not self._raced:
+            self._raced = True
+            racer = threading.Thread(
+                target=self._host._schedule, args=(self._callback,)
+            )
+            racer.start()
+            racer.join(5.0)
+        self._lock.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self._lock.release()
+
+
 class TestLoopHostStop:
     def test_an_exit_just_before_a_stop_still_lets_the_tasks_finish(self):
         """An exit leaves the loop's run with its stop still queued: that stop
@@ -1743,3 +1781,14 @@ class TestLoopHostStop:
             release.set()
         stopping.join(10.0)  # the deadline is the failure path
         assert host._thread is None  # Private: stop() saw the thread end
+
+    def test_a_first_callback_racing_a_stop_does_not_outlive_it(self):
+        """A host whose loop never started: a callback scheduled as stop()
+        looks for the thread starts the loop, which the stop then ends."""
+        host = LoopHost()
+        ran = threading.Event()
+        host._lock = _SchedulesFirst(host, ran.set)  # Private: the host's lock
+        host.stop(5.0)
+        thread = host._thread  # Private: the loop's thread, if one started
+        assert thread is None or not thread.is_alive()
+        assert ran.is_set()  # it ran before the stop

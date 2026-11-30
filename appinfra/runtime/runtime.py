@@ -13,6 +13,7 @@ import functools
 import inspect
 import multiprocessing as mp
 import operator
+import pickle
 import threading
 import time
 from collections.abc import Callable
@@ -23,10 +24,12 @@ from typing import Any, final
 from ..log import Logger, LoggerFactory
 from .chan import Chan, ClosedError
 from .chan.chan import _copied
+from .chan.link import Answer, Ask, describe
 from .chan.proxy import _ChanProxy
 from .config import DEFAULT_CONFIG, Config
 from .current import _current_token
 from .errors import StoppedError
+from .ids import TaskIds
 from .io import IO
 from .loop import LoopHost, _LoopTask
 from .process import _ProcessTask
@@ -103,9 +106,28 @@ class Runtime:
         self._sending: set[asyncio.Task[None]] = set()
         # One bound method every task reports its end to, not one per task
         self._end_hook = self._on_end
+        # What a process task's child may ask this runtime, by op
+        self._asked: dict[str, Callable[[Any], Any]] = {"task_id": self._ask_task_id}
+        # The runtime a process task's child spawns on, pickled to each child
+        self._child_runtime = _ChildRuntime(config)
+        # Set in a process task's child (_in_child()): its tasks' ids come
+        # from the root's ranges, its rt-io is the child's, and it starts no
+        # process
+        self._ids: TaskIds | None = None
+
+    @classmethod
+    def _in_child(cls, lg: Logger, config: Config, io: IO, ids: TaskIds) -> Runtime:
+        """A process task's child's runtime, running: on the child's *io*,
+        which the child stops, its tasks' ids from *ids*. Its stop is the
+        child's, at the end of the call: nothing at exit."""
+        rt = cls(lg, config)
+        rt._io, rt._ids = io, ids
+        rt._started_runtime = True
+        return rt
 
     def start(self) -> None:
-        """Start the runtime's event loop.
+        """Start the runtime: its rt-io thread. Its event loop's thread starts
+        with the first async task.
 
         Raises:
             RuntimeError: If the runtime was started already.
@@ -114,11 +136,6 @@ class Runtime:
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
         io.start()
-        try:
-            self._host.start()
-        except BaseException:
-            io.stop()
-            raise
         self._io = io
         self._started_runtime = True
         # Its threads are daemons, ended unwound at exit: a runtime left running
@@ -210,8 +227,7 @@ class Runtime:
         """
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
-        if process and _async_callable(fn):
-            raise TypeError("an async function runs on the loop, not in a process")
+        reserved = self._reserved_id(fn, process)
         if token is None:
             parent = _current_token()
             token = self._root if parent is None else parent
@@ -220,8 +236,7 @@ class Runtime:
             if not self._started_runtime or self._closing:
                 token.detach()
                 raise RuntimeError("runtime is not running")
-            task_id = self._next_task_id
-            self._next_task_id += 1
+            task_id = self._take_task_id() if reserved is None else reserved
             try:
                 t = self._task_for(task_id, name, fn, args, token, process, derive_lg)
             except BaseException:  # e.g. derive_lg's name held by a library's logger
@@ -234,6 +249,24 @@ class Runtime:
             # Under the lock, so stop() never finds a task here not launched
             self._launch(t)
         return Task._of(self, t)
+
+    def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int | None:
+        """Refuse a process task this runtime cannot start; in a child, the
+        new task's id, taken before spawn() holds the lock, as taking a range
+        waits for the root. None at the root: the lock's counter gives it.
+
+        Raises:
+            TypeError: If *process* is asked for an async function.
+            RuntimeError: If *process* is asked in a child.
+        """
+        if process and _async_callable(fn):
+            raise TypeError("an async function runs on the loop, not in a process")
+        if process and self._ids is not None:
+            raise RuntimeError(
+                "only the root runtime starts processes: a process task's child "
+                "runs thread and async tasks"
+            )
+        return None if self._ids is None else self._ids.take()
 
     def _task_for(
         self,
@@ -255,6 +288,8 @@ class Runtime:
                 self._lg,
                 self._io,
                 self._relay,
+                self._answer_ask,
+                self._child_runtime,
                 self._config.process,
                 self._end_hook,
                 task_id,
@@ -272,6 +307,35 @@ class Runtime:
                 lg, self._end_hook, self._host, task_id, name, fn, args, token
             )
         return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, token)
+
+    def _take_task_id(self) -> int:
+        """The next task id, under the lock: one counter for the tasks here
+        and in every process task's child, never reused (ints do not wrap)."""
+        task_id = self._next_task_id
+        self._next_task_id += 1
+        return task_id
+
+    def _answer_ask(self, ask: Ask) -> Answer:
+        """rt-io: the Answer to a process task's child's *ask*, served from
+        _asked: the value, or why there is none."""
+        serve = self._asked.get(ask.op)
+        if serve is None:
+            return Answer(ask.seq, error=f"the runtime serves no ask {ask.op!r}")
+        try:
+            value = serve(pickle.loads(ask.payload))
+            return Answer(ask.seq, payload=pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
+        except Exception as e:
+            return Answer(ask.seq, error=describe(e))
+
+    def _ask_task_id(self, count: int) -> int:
+        """A child's Ask "task_id": reserve *count* ids of this runtime's
+        counter for it, and answer the first."""
+        if type(count) is not int or count < 1:
+            raise ValueError(f"a range of task ids is a positive int, not {count!r}")
+        with self._lock:
+            first = self._next_task_id
+            self._next_task_id += count
+            return first
 
     def _launch(self, t: _Task) -> None:
         """Launch *t*; under the lock. A task the loop refuses leaves the
@@ -475,7 +539,8 @@ class Runtime:
         closed under it. rt-io is stopped however the waits end: a second
         stop() returns at once, so nothing else would. It gets what is left
         of the budget, at least IO_STOP_FLOOR; so does the relay, after it,
-        for the children's records rt-io delivered."""
+        for the children's records rt-io delivered. A child's runtime leaves
+        rt-io to the child, which sends its outcome there after."""
         try:
             self._host.stop(max(0.0, deadline - time.monotonic()))
             for t in self._still_running(running, deadline):
@@ -485,7 +550,7 @@ class Runtime:
                 )
         finally:
             try:
-                if self._io is not None:
+                if self._io is not None and self._ids is None:
                     self._io.stop(max(IO_STOP_FLOOR, deadline - time.monotonic()))
             finally:
                 self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
@@ -528,6 +593,76 @@ class Runtime:
     ) -> None:
         """Stop the runtime."""
         self.stop()
+
+
+class _ChildRuntime:
+    """What a process task's child spawns on: a Runtime of the child's own,
+    made with the root's *config* on the first spawn, on the child's rt-io,
+    its tasks' ids from the root's ranges. Made once by each runtime, pickled
+    to every child with the config alone: the rest is the child's."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._lock = threading.Lock()  # guards everything below
+        self._parts: tuple[Logger, IO] | None = None  # set by open()
+        self._runtime: Runtime | None = None  # made by the first spawn
+        self._stopped = False
+
+    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config]]:
+        """Pickled as its config: the lock, the logger and rt-io are the
+        child's."""
+        return (_ChildRuntime, (self._config,))
+
+    def open(self, lg: Logger, io: IO) -> None:
+        """In the child, before its call: the runtime's logger as carried
+        over, and the child's rt-io."""
+        self._parts = (lg, io)
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        token: StopToken | None = None,
+        done: Chan[TaskDone] | None = None,
+        process: bool = False,
+        derive_lg: str | None = None,
+    ) -> Task:
+        """Runtime.spawn() on the child's runtime, made on the first."""
+        return self._running().spawn(
+            fn,
+            *args,
+            name=name,
+            token=token,
+            done=done,
+            process=process,
+            derive_lg=derive_lg,
+        )
+
+    def _running(self) -> Runtime:
+        """The child's runtime, made now if this is the first spawn.
+
+        Raises:
+            RuntimeError: Once the child's call has ended (stop()).
+        """
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("runtime is not running")
+            if self._runtime is None:
+                assert self._parts is not None  # open() comes before the call
+                lg, io = self._parts
+                ids = TaskIds(self._config.process.task_ids)
+                self._runtime = Runtime._in_child(lg, self._config, io, ids)
+            return self._runtime
+
+    def stop(self) -> None:
+        """At the end of the child's call: stop its runtime, if one was made,
+        and wait for its tasks, the config's stop_timeout at most."""
+        with self._lock:
+            self._stopped = True
+            runtime = self._runtime
+        if runtime is not None:
+            runtime.stop()
 
 
 def _resolve(future: asyncio.Future[None]) -> None:

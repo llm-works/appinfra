@@ -104,7 +104,7 @@ def _pruning(repo: Repo) -> Iterator[None]:
         except BaseException as e:
             error = e
 
-    thread = threading.Thread(target=pruner)
+    thread = threading.Thread(target=pruner, name="appinfra-cas-prune")
     thread.start()
     try:
         yield
@@ -125,7 +125,7 @@ def _blocked_while(store: Store, exclusive: bool, call: Callable[[], object]) ->
         except BaseException as e:
             errors.append(e)
 
-    thread = threading.Thread(target=run)
+    thread = threading.Thread(target=run, name="appinfra-cas-call")
     with store.lock("r", exclusive=exclusive):
         thread.start()
         thread.join(_HOLD)
@@ -156,7 +156,7 @@ def _finishes_while_shared_held(store: Store, call: Callable[[], object]) -> boo
         finally:
             done.set()
 
-    thread = threading.Thread(target=run)
+    thread = threading.Thread(target=run, name="appinfra-cas-call")
     with store.lock("r"):
         thread.start()
         finished = done.wait(_DEADLINE)
