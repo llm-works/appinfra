@@ -959,6 +959,31 @@ class TestFailure:
         assert isinstance(error, ChildFailedError)
         assert error.child in ("first", "second")
 
+    def test_a_parent_waiting_on_its_child_still_fails_with_child_failed(
+        self, rt: Runtime
+    ) -> None:
+        """The parent's run waits on the child's result, which raises the
+        child's error out of it: the run fails as the child failed it."""
+        kid = FailsWhenTold("kid", [])
+
+        class Waits(Service):
+            _lg = MagicMock()
+
+            @property
+            def name(self) -> str:
+                return "parent"
+
+            def run(self) -> None:
+                self.spawn(kid, NO_RESTART).result(timeout=DUE)
+
+        runner = rt.spawn(Waits(), NO_RESTART)
+        rt.ready(runner)
+        kid.fail.set()
+        assert wait_until(lambda: runner.state == State.FAILED, DUE)
+        error = runner.exception
+        assert isinstance(error, ChildFailedError), repr(error)
+        assert error.child == "kid"
+
     def test_a_child_failing_as_its_parent_stops_leaves_it_stopped(
         self, rt: Runtime
     ) -> None:

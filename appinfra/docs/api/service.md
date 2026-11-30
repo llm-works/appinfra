@@ -73,9 +73,9 @@ with Runtime(lg) as rt:
 ## Services
 
 Services define WHAT to run. A `Service` implements `run()`, which holds its thread until the
-service is stopped. A `ScheduledService` implements `tick()` instead: its `run()` is the tick loop.
-An `AsyncService`'s `run()` is a coroutine: it runs as a task on the runtime's event loop, shared
-with every other async service.
+service is stopped, or until its work is done and it returns its result. A `ScheduledService`
+implements `tick()` instead: its `run()` is the tick loop. An `AsyncService`'s `run()` is a
+coroutine: it runs as a task on the runtime's event loop, shared with every other async service.
 
 ```python
 class Service(ABC):
@@ -90,8 +90,9 @@ class Service(ABC):
         return []
 
     @abstractmethod
-    def run(self) -> None:
-        """Do the work, blocking until stopped. ScheduledService implements it."""
+    def run(self) -> Any:
+        """Do the work, until stopped or done; what it returns is its result
+        (Runner.result()). ScheduledService implements it."""
 
     def setup(self) -> None:
         """Initialize resources. Raise SetupError to abort."""

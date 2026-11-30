@@ -555,7 +555,10 @@ class Owner:
         if not _current(runner, m):
             return
         runner._task = None
-        if m.error is not None and not isinstance(m.error, StoppedError):
+        # The run's error, unless the run was failed first: a child that
+        # failed it, or its health check; what it raised then follows from that
+        failed = runner._error is not None  # _launch() clears it for each run
+        if m.error is not None and not isinstance(m.error, StoppedError) and not failed:
             runner._error = m.error
         # A result only from a run that ended by itself: one told to stop, or
         # ended by a failed health check or a ready() given up on, has none
