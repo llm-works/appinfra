@@ -125,15 +125,25 @@ async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> N
         if task is None:
             await _areport(events, jid, None, StoppedError(f"job {jid} was cancelled"))
             continue
+        error: BaseException | None
         try:
             result, error = await task, None
-        except asyncio.CancelledError:
-            raise  # This runner's own cancel: the worker is stopping
+        except asyncio.CancelledError as e:
+            if _cancelling():
+                raise  # This runner's own cancel: the worker is stopping
+            result, error = None, e  # The job's own, never asked to cancel
         except BaseException as e:
             result, error = None, e
         finally:
             running.finish(jid)
         await _areport(events, jid, result, error)
+
+
+def _cancelling() -> bool:
+    """True if the running asyncio task was asked to cancel: a CancelledError
+    it sees is its own, not one the task it awaited raised."""
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
 
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:

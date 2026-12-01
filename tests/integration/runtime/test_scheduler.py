@@ -6,12 +6,13 @@ each job's Task is waited for and cancelled here as any."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -102,6 +103,17 @@ def spins(report: Chan[int]) -> None:
         pass
 
 
+def makes_a_scheduler(rt: Runtime, made: Chan[Scheduler]) -> None:
+    """In a task: make a scheduler, hand it over, then wait to be stopped."""
+    made.send(Scheduler(rt, SchedulerPolicy(max_workers=1)), timeout=DUE)
+    this_task().token.wait(DUE)
+
+
+async def cancels_itself() -> None:
+    """Raise CancelledError, never cancelled: the job's own error."""
+    raise asyncio.CancelledError()
+
+
 def fails() -> None:
     raise ValueError("boom")
 
@@ -118,11 +130,26 @@ def drain(report: Chan[int], count: int) -> list[int]:
     return [report.recv(timeout=DUE) for _ in range(count)]
 
 
-def until(predicate: Callable[[], bool]) -> None:
-    """Poll *predicate* until true; the deadline is the failure path. For a
-    state change in the scheduler, which signals nothing outside it."""
+def hold_loop(rt: Runtime) -> threading.Event:
+    """Block the runtime's loop until the returned event is set; returns once
+    it is blocked, so what is scheduled meanwhile runs after."""
+    held, release = threading.Event(), threading.Event()
+
+    async def hold() -> None:
+        held.set()
+        release.wait(DUE)  # blocks the loop on purpose
+
+    rt.spawn(hold).detach()
+    assert held.wait(DUE)
+    return release
+
+
+def until(predicate: Callable[[], bool], within: float = DUE) -> None:
+    """Poll *predicate* until true, for *within* seconds at most: the
+    deadline is the failure path. For a state change in the scheduler, which
+    signals nothing outside it."""
     deadline = threading.Event()
-    timer = threading.Timer(DUE, deadline.set)
+    timer = threading.Timer(within, deadline.set)
     timer.start()
     try:
         while not predicate():
@@ -221,6 +248,14 @@ class TestEnds:
             None,
         )
 
+    def test_a_job_raising_cancelled_error_fails_with_it(self, rt: Runtime) -> None:
+        """Its own CancelledError is its outcome, not its runner's cancel:
+        the runner reports it and takes the next job, in its one slot."""
+        sched = scheduler(rt, max_workers=1, async_slots=1)
+        with pytest.raises(asyncio.CancelledError):
+            sched.spawn(cancels_itself).wait(DUE)
+        assert sched.spawn(apid).wait(DUE) != os.getpid()
+
     def test_a_dead_worker_fails_its_job_and_another_starts(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(ProcessExitError):
@@ -242,6 +277,28 @@ class TestEnds:
         failing with it, not with a stop that hides it."""
         sched = Scheduler(rt, FailingRetire(max_workers=1))
         with pytest.raises(ValueError, match="retire failed"):
+            sched.spawn(pid).wait(DUE)
+        with pytest.raises(RuntimeError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_an_error_dispatching_from_spawn_stops_the_scheduler(
+        self, rt: Runtime
+    ) -> None:
+        """A policy's error while spawn() dispatches fails that job, and
+        stops the scheduler as on the serving task: the job is not left
+        queued, to run once the policy places it after all."""
+
+        class PlaceFailsOnce(SchedulerPolicy):
+            failed: ClassVar[list[bool]] = []
+
+            def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+                if not self.failed:
+                    self.failed.append(True)
+                    raise ValueError("place failed")
+                return super().place(lane, load)
+
+        sched = Scheduler(rt, PlaceFailsOnce(max_workers=1))
+        with pytest.raises(ValueError, match="place failed"):
             sched.spawn(pid).wait(DUE)
         with pytest.raises(RuntimeError, match="stopped"):
             sched.spawn(pid)
@@ -332,6 +389,37 @@ class TestStop:
         with pytest.raises(RuntimeError, match="stopped"):
             sched.spawn(pid)
 
+    def test_a_stop_of_its_token_is_no_failure(
+        self, rt: Runtime, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A scheduler made in a task stops as the task is stopped, through
+        its token alone, as the runtime's stop stops it first: quietly, not
+        logged as a failure."""
+        made: Chan[Scheduler] = Chan(1)
+        task = rt.spawn(makes_a_scheduler, rt, made)
+        sched = made.recv(timeout=DUE)
+        until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
+        task.cancel()
+        until(lambda: sched._closed)
+        assert [
+            r.getMessage() for r in caplog.records if r.levelname == "WARNING"
+        ] == []
+
+    def test_stopped_before_it_serves_it_refuses_jobs(self, rt: Runtime) -> None:
+        """Its token stopped before its loop task ever runs, which then never
+        does: no job is taken, to wait for a scheduler that is not there."""
+        made: Chan[Scheduler] = Chan(1)
+        release = hold_loop(rt)
+        try:
+            task = rt.spawn(makes_a_scheduler, rt, made)
+            sched = made.recv(timeout=DUE)
+            task.cancel()
+        finally:
+            release.set()
+        until(lambda: not sched._serving.alive())
+        with pytest.raises(RuntimeError, match="stopped"):
+            sched.spawn(pid)
+
     def test_stop_ends_a_worker_whose_job_ignores_its_token(self) -> None:
         """Past the runtime's stop_timeout, the worker is ended by force."""
         config = Config(stop_timeout=0.2, process=ProcessConfig(grace=0.2))
@@ -343,7 +431,9 @@ class TestStop:
             drain(report, 1)
             (worker,) = sched._workers.values()
             sched.stop()
-            until(lambda: not worker.task.alive())
+            # Well before spins() returns by itself, DUE on: only a forced
+            # stop ends the worker in time
+            until(lambda: not worker.task.alive(), within=DUE / 3)
 
 
 class TestRefused:

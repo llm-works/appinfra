@@ -142,7 +142,8 @@ class Scheduler:
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
         self._unstarted = 0  # workers in a row that ended before ready
-        self._closed = False
+        self._closed = False  # spawn() refuses: stop() was called, or shut down
+        self._down = False  # shut down: workers stopped, jobs failed
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
         # What the serving task and every worker derive from, given
         # explicitly: a worker started from a job's task would otherwise derive
@@ -168,7 +169,7 @@ class Scheduler:
             TypeError: If *fn* cannot be pickled by name.
             RuntimeError: If the scheduler is stopped.
         """
-        if self._closed:
+        if self._stopped():
             raise RuntimeError("the scheduler is stopped")
         _check_picklable(fn)
         job = _Job(next(self._job_ids), fn, args, self._policy.lane(fn))
@@ -186,6 +187,12 @@ class Scheduler:
         self._closed = True
         self._serving.cancel()
 
+    def _stopped(self) -> bool:
+        """True once stop() was called, the scheduler shut down, or its token
+        was stopped: also before its loop task ever ran, which a loop task
+        whose token is stopped by then never does."""
+        return self._closed or self._token.is_set()
+
     # -- on the loop --------------------------------------------------------
 
     async def _serve(self) -> None:
@@ -194,8 +201,9 @@ class Scheduler:
         check. Workers that keep ending before they are ready stop it too,
         the jobs not ended failing with what ended the last of them; so does
         an error here, a policy's or a worker's spawn, the jobs failing with
-        it. Either is logged: nothing waits for this task."""
-        error: BaseException = StoppedError("the scheduler is stopped")
+        it. Either is logged: nothing waits for this task. This task stopped,
+        the wait for an event may raise StoppedError ahead of the loop's
+        cancel: a stop, not a failure."""
         try:
             self._dispatch()
             while True:
@@ -204,18 +212,18 @@ class Scheduler:
                     event = await self._events.arecv(timeout=wait)
                 except TimeoutError:  # The policy's next check is due
                     pass
+                except StoppedError:  # This task stopped
+                    return
                 else:
                     self._on(event)
                 self._retire()
                 self._snapshot = self._loaded()
         except _WorkersNeverReadyError as e:
-            error = e.cause
-            self._lg.warning(str(e), extra={"exception": e.cause})
+            self._fail(e.cause, str(e))
         except Exception as e:  # The scheduler cannot go on: its jobs fail with it
-            error = e
-            self._lg.warning("scheduler failed", extra={"exception": e})
+            self._fail(e, "scheduler failed")
         finally:
-            self._shut_down(error)
+            self._shut_down(StoppedError("the scheduler is stopped"))
 
     async def _run(self, job: _Job) -> Any:
         """A job's Task: queue it, then wait for its outcome."""
@@ -231,13 +239,21 @@ class Scheduler:
         return result
 
     def _submit(self, job: _Job) -> None:
-        if self._closed:
+        """Queue *job* and dispatch. An error dispatching stops the scheduler
+        as one on the serving task does, *job* and every other job not ended
+        failing with it: none is left queued, to be placed later all the
+        same."""
+        if self._stopped():
             self._finish(job, None, StoppedError("the scheduler is stopped"))
             return
         self._jobs[job.id] = job
         self._queued[job.lane].append(job)
         self._lg.trace("job queued", extra={"job": job.id, "lane": job.lane.value})
-        self._dispatch()
+        try:
+            self._dispatch()
+        except Exception as e:
+            self._fail(e, "scheduler failed")
+            self._serving.cancel()
 
     def _dispatch(self) -> None:
         """Place the jobs waiting while the policy finds them a worker, then
@@ -399,9 +415,22 @@ class Scheduler:
         if job.future is not None and not job.future.done():
             job.future.set_result((result, error))
 
+    def _fail(self, error: BaseException, message: str) -> None:
+        """The scheduler cannot go on: log *error*, then shut down, the jobs
+        not ended failing with it. Shut down already, what failed since is
+        what the shutdown left behind, a closed channel: not logged."""
+        if self._down:
+            return
+        self._lg.warning(message, extra={"exception": error})
+        self._shut_down(error)
+
     def _shut_down(self, error: BaseException) -> None:
         """Stop every worker, ending by force one still running the runtime's
-        stop_timeout on, and fail every job not ended with *error*."""
+        stop_timeout on, and fail every job not ended with *error*; once; a
+        shutdown after the first finds nothing left."""
+        if self._down:
+            return
+        self._down = True
         self._closed = True
         for w in self._workers.values():
             w.task.stop(self._rt.config.stop_timeout)
