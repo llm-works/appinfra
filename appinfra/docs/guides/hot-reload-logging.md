@@ -228,8 +228,11 @@ process task (`spawn(..., process=True)`, an isolated service) logs through the 
 which crosses to the child as it starts:
 
 - formatting follows a reload: the child's records are formatted by the parent's handlers
-- the level and topic rules are the ones the child started with: a reload reaches the children
-  started after it, not one already running
+- the parent's handler levels follow a reload too, and apply to the child's records: raising
+  the level filters a running child's records as well
+- the child's own level and topic rules are the ones it started with: a record below its
+  starting level is dropped in the child, so lowering the level, or a topic rule, reaches
+  only the children started after the reload
 
 ### Using Ticker for Periodic Tasks
 
