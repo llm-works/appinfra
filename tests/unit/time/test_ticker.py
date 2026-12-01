@@ -247,6 +247,36 @@ class TestTickerInitialization:
 # =============================================================================
 
 
+class TestScheduledRun:
+    """run() in scheduled mode, on the fake clock."""
+
+    def test_ticks_keep_the_interval_from_their_start(self, mock_logger, clock):
+        """FLEX, the default: a tick that takes part of the interval does not
+        push the next one back. Each next tick is scheduled an interval after
+        this tick's start, what the tick took coming off the wait; one counted
+        from the tick before would wait a whole interval after each tick. A
+        tick takes at least its sleep on any clock, so each wait is at most
+        the interval less that."""
+        interval, work, count = 0.5, 0.125, 5
+        ticks = 0
+
+        class Working(TickerHandler):
+            def ticker_tick(self) -> None:
+                nonlocal ticks
+                ticks += 1
+                time.sleep(work)
+                if ticks == count:
+                    ticker.stop()
+
+        ticker = Ticker(mock_logger, Working(), secs=interval)
+        delays = _recording_delays(ticker)
+        ticker.run()
+
+        assert ticks == count
+        assert len(delays) == count
+        assert all(d <= interval - work for d in delays), delays
+
+
 # =============================================================================
 # Test Continuous Execution Mode
 # =============================================================================
@@ -1078,6 +1108,13 @@ class TestNextTickDelay:
         # at 2.5, past its successor's 2.0): a full interval from the end, no catch-up
         delays = self._delays(mock_logger, TickerMode.FLEX, [(0.0, 0.25), (1.0, 2.5)])
         assert delays == [0.75, 1.0]
+
+    def test_flex_keeps_the_interval_from_each_ticks_start(self, mock_logger):
+        # Every tick on time, each taking a quarter of the interval: each next tick
+        # an interval after this one's start, not after the tick before it
+        ticks = [(0.0, 0.25), (1.0, 1.25), (2.0, 2.25)]
+        delays = self._delays(mock_logger, TickerMode.FLEX, ticks)
+        assert delays == [0.75, 0.75, 0.75]
 
     def test_strict_catches_up_back_to_back(self, mock_logger):
         # The first tick runs 2.5s: ticks due at 1.0 and 2.0 fire at once, then the
