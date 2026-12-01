@@ -531,7 +531,7 @@ class TestTickerIterator:
 
 
 class TestTickerIteratorIntegration:
-    """Integration tests for Ticker iterator with SubprocessContext pattern."""
+    """Integration tests for the Ticker iterator."""
 
     @pytest.mark.integration
     def test_multiple_ticks_with_timing(self, mock_logger):

@@ -115,18 +115,6 @@ class UvicornService(Service):
             self._config.ipc = IPCConfig()
         return IPCChannel(self._requests, self._config.ipc)
 
-    def _get_config_files_for_watcher(self) -> list[str]:
-        """Get config files for hot-reload watcher.
-
-        Note: Currently only supports single config file from ApiConfig.
-        For layered configs, config_files should be passed via ApiConfig.
-        """
-        if self._config.etc_dir and self._config.config_file:
-            from pathlib import Path
-
-            return [str(Path(self._config.etc_dir) / self._config.config_file)]
-        return []
-
     def _build_uvicorn_config(self, app: Any) -> Any:
         """Build uvicorn.Config for the given app."""
         import uvicorn
@@ -148,7 +136,6 @@ class UvicornService(Service):
         Exits on SIGTERM/SIGINT, once ``stopping`` is set, or when the parent
         process dies (see ``WatchedServer``).
         """
-        from ....subprocess import SubprocessContext
         from .watched_server import WatchedServer
 
         # A restart's run starts unbound: the last run's port is not this one's
@@ -156,24 +143,19 @@ class UvicornService(Service):
         bound_port.value = 0
         self._setup_subprocess_logging()
 
-        with SubprocessContext(
-            lg=self._lg,
-            config_files=self._get_config_files_for_watcher(),
-            handle_signals=False,  # uvicorn handles SIGTERM/SIGINT
-        ):
-            ipc_channel = self._create_ipc_channel()
-            app = self._adapter.build(ipc_channel=ipc_channel)
-            config = self._build_uvicorn_config(app)
-            server = WatchedServer(config, self.stopping, bound_port)
-            self._server = server
-            try:
-                server.run()
-            except KeyboardInterrupt:
-                # uvicorn shuts down on SIGINT, then raises it again: an
-                # interrupt asked the server to end, it did not crash
-                return
-            if not server.started:
-                raise SystemExit(_UVICORN_STARTUP_FAILURE)
+        ipc_channel = self._create_ipc_channel()
+        app = self._adapter.build(ipc_channel=ipc_channel)
+        config = self._build_uvicorn_config(app)
+        server = WatchedServer(config, self.stopping, bound_port)
+        self._server = server
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            # uvicorn shuts down on SIGINT, then raises it again: an
+            # interrupt asked the server to end, it did not crash
+            return
+        if not server.started:
+            raise SystemExit(_UVICORN_STARTUP_FAILURE)
 
     def teardown(self) -> None:
         """In the subprocess, once run() returned: uvicorn shut itself down

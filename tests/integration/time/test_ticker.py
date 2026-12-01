@@ -705,7 +705,7 @@ class TestEdgeCases:
 
 
 class TestTickerIteratorIntegration:
-    """Integration tests for Ticker iterator with SubprocessContext pattern."""
+    """Integration tests for the Ticker iterator."""
 
     def test_callback_and_iterator_are_separate_modes(self, mock_logger):
         """Test that callback mode and iterator mode are independent."""

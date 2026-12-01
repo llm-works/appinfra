@@ -268,11 +268,10 @@ class Ticker:
         # Stop gracefully
         ticker.stop()
 
-        # Or use iterator pattern with subprocess context
-        with app.subprocess_context() as ctx:
-            with Ticker(ctx.lg, secs=30) as ticker:
-                for tick in ticker:
-                    sync_data()
+        # Or iterate over its ticks
+        with Ticker(lg, secs=30) as ticker:
+            for tick in ticker:
+                sync_data()
     """
 
     @staticmethod

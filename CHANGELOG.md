@@ -96,6 +96,9 @@ For API stability guarantees and deprecation policy, see
   expressions with it.
 
 ### Removed
+- **Breaking:** `appinfra.subprocess`: `Lazy` is `appinfra.runtime.Lazy`; `SubprocessContext`,
+  `App.subprocess_context()` and `ApiConfig.etc_dir`/`config_file` are gone. A runtime process
+  task stops through its token; its logging follows a reload when started after it.
 - **Breaking:** the FastAPI server's start method (`ApiConfig.start_method`,
   `.subprocess.with_start_method()`): its subprocess starts as every process task does.
 - **Breaking:** `ThreadRunner`, `ProcessRunner`, `RunnerFactory` and `RunnerWithChannel` from

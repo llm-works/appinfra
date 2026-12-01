@@ -84,20 +84,6 @@ for tick in ticker:
         ticker.stop()
 ```
 
-**With Subprocess Context:**
-
-```python
-from appinfra.time import Ticker
-
-
-def worker_process(app):
-    with app.subprocess_context() as ctx:
-        with Ticker(ctx.lg, secs=30) as ticker:
-            for tick in ticker:
-                sync_data()
-                # Config hot-reload + signal handling
-```
-
 **Callback Pattern (Simple Callable):**
 
 ```python

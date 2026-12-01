@@ -35,10 +35,6 @@ class ApiConfig:
         log_file: Path for subprocess log isolation (optional).
             When set, subprocess logs are written to this file and
             stdout/stderr are redirected.
-        etc_dir: Base directory for config files (from --etc-dir).
-            Required for subprocess config hot-reload.
-        config_file: Config filename relative to etc_dir (e.g., "config.yaml").
-            Required for subprocess config hot-reload.
         auto_restart: Restart subprocess on crash (default: True)
         restart_delay: Delay before restart in seconds (default: 1.0)
         max_restarts: Max restarts before giving up (default: 5, 0=unlimited)
@@ -57,8 +53,6 @@ class ApiConfig:
     openapi_url: str | None = None
     response_timeout: float = 60.0
     log_file: str | None = None
-    etc_dir: str | None = None  # For subprocess config hot-reload
-    config_file: str | None = None  # For subprocess config hot-reload
     auto_restart: bool = True
     restart_delay: float = 1.0
     max_restarts: int = 5

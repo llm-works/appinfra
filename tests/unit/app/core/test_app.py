@@ -13,8 +13,6 @@ Tests key functionality including:
 """
 
 import argparse
-import logging
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -916,142 +914,8 @@ class TestDeepMerge:
 
 
 # =============================================================================
-# Test App Helper Methods (subprocess_context, create_config_watcher)
+# Test App Helper Methods (create_config_watcher)
 # =============================================================================
-
-
-class TestSubprocessContextMethod:
-    """Test App.subprocess_context() helper method."""
-
-    def test_subprocess_context_yields_entered_context(self):
-        """The block gets an entered SubprocessContext."""
-        from appinfra.subprocess import SubprocessContext
-
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-
-        with app.subprocess_context(handle_signals=False) as ctx:
-            assert isinstance(ctx, SubprocessContext)
-            assert ctx.running is True
-
-    def test_subprocess_context_creates_fresh_logger(self):
-        """The context logs through a root logger of its own, not the app's."""
-        app = App()
-        app.config = DotDict(logging=DotDict(level="debug", location=1))
-        app.lifecycle._logger = Mock()
-
-        with app.subprocess_context(handle_signals=False) as ctx:
-            assert ctx.lg is not app.lifecycle._logger
-            assert ctx.lg.name == "/"
-
-    def test_subprocess_context_passes_config_files(self):
-        """Test that subprocess_context() passes the resolved config file."""
-        from appinfra.config import ConfigFile
-
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-        app._config_source = ConfigFile(
-            Path("/etc/myapp/config.yaml"), Path("/etc/myapp"), rule=6
-        )
-
-        with (
-            patch("appinfra.subprocess.SubprocessContext._start_config_watcher"),
-            app.subprocess_context(handle_signals=False) as ctx,
-        ):
-            assert ctx._config_files == ["/etc/myapp/config.yaml"]
-
-    @pytest.mark.integration
-    def test_subprocess_context_forwards_origin(self, tmp_path):
-        """Test that subprocess_context() forwards the resolved include root."""
-        from appinfra.config import ConfigFile
-
-        etc = tmp_path / "etc"
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-        app._config_source = ConfigFile(etc / "config.yaml", etc, rule=6)
-        app._origin = etc
-
-        with (
-            patch("appinfra.subprocess.SubprocessContext._start_config_watcher"),
-            app.subprocess_context(handle_signals=False) as ctx,
-        ):
-            assert ctx._origin == etc.resolve()
-
-    def test_subprocess_context_handles_missing_config(self):
-        """Test subprocess_context() works without a resolved config file."""
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-
-        with app.subprocess_context(handle_signals=False) as ctx:
-            assert ctx._config_files == []
-
-    def test_subprocess_context_handle_signals_parameter(self):
-        """handle_signals is passed through to the context."""
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-
-        with app.subprocess_context(handle_signals=False) as ctx:
-            assert ctx._handle_signals is False
-
-    def test_subprocess_context_destroys_its_root_logger_on_exit(self):
-        """The root logger lives exactly as long as the block."""
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-
-        with app.subprocess_context(handle_signals=False) as ctx:
-            assert logging.root.manager.loggerDict["/"] is ctx.lg
-
-        assert "/" not in logging.root.manager.loggerDict
-        assert ctx.lg.handlers == []
-
-    def test_subprocess_context_can_be_entered_once_per_task(self):
-        """A worker that runs several tasks enters it again without a name conflict."""
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-
-        for _ in range(2):
-            with app.subprocess_context(handle_signals=False) as ctx:
-                ctx.lg.info("task")
-
-        assert "/" not in logging.root.manager.loggerDict
-
-    def test_subprocess_context_destroys_root_when_block_raises(self):
-        """The block's exception propagates and the root logger is still destroyed."""
-        app = App()
-        app.config = DotDict(logging=DotDict(level="info", location=0))
-
-        with (
-            pytest.raises(RuntimeError, match="task failed"),
-            app.subprocess_context(handle_signals=False),
-        ):
-            raise RuntimeError("task failed")
-
-        assert "/" not in logging.root.manager.loggerDict
-
-
-@pytest.mark.integration
-@pytest.mark.skipif(
-    "fork" not in __import__("multiprocessing").get_all_start_methods(),
-    reason="needs the fork start method",
-)
-def test_subprocess_context_in_a_reused_pool_worker():
-    """One pool worker runs two tasks, each with its own root logger.
-
-    In an interpreter of its own: forked from this xdist worker, whose other
-    threads may hold a lock at that instant, the pool's child can hang for
-    good (tests/helpers/pool_reuse.py)."""
-    code = "from tests.helpers.pool_reuse import run; run()"
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            cwd=Path(__file__).resolve().parents[4],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail("the pool did not finish within 60 s")
-    assert proc.returncode == 0, proc.stderr
 
 
 class TestCreateConfigWatcherMethod:
