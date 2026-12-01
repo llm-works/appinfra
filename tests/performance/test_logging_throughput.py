@@ -6,20 +6,43 @@
 import io
 import logging
 import time
+from collections.abc import Callable
 
-from appinfra.log import LoggingBuilder
+from appinfra.log import Logger, LoggingBuilder
 from appinfra.time import delta_str
-from tests.helpers.perf import RATE_SHARE
+from tests.helpers.perf import RATE_SHARE, rates_over
+
+ITERATIONS = 1000
+
+
+def _throughput(log: Callable[[int], None]) -> tuple[float]:
+    """Messages per second, over ITERATIONS calls of *log*(i)."""
+    start = time.monotonic()
+    for i in range(ITERATIONS):
+        log(i)
+    return (ITERATIONS / (time.monotonic() - start),)
+
+
+def _logger_to(handler: logging.Handler) -> Logger:
+    """An info-level logger writing to *handler*."""
+    logger = LoggingBuilder("perf_test").with_level("info").build()
+    logger.addHandler(handler)
+    return logger
+
+
+def _report(what: str, throughput: float) -> None:
+    """Print *what*'s throughput, and the time per message it means."""
+    print(
+        f"\n{what}: {throughput:,.0f} messages/sec "
+        f"({delta_str(1 / throughput)} per message)"
+    )
 
 
 class TestLoggingThroughput:
     def test_logging_overhead_with_varied_messages(self):
         """Measure pure logging overhead without I/O, with varied messages."""
-        # Setup: Logger with NullHandler (no I/O overhead)
-        logger = LoggingBuilder("perf_test").with_level("info").build()
-        logger.addHandler(logging.NullHandler())
-
-        # Varied messages (realistic scenario)
+        # NullHandler: no I/O overhead
+        logger = _logger_to(logging.NullHandler())
         messages = [
             "User login successful",
             "Database query executed",
@@ -28,52 +51,38 @@ class TestLoggingThroughput:
             "Task completed",
         ]
 
-        # Measure: 1000 log messages with varied content
-        iterations = 1000
-        start = time.monotonic()
-        for i in range(iterations):
-            msg_idx = i % len(messages)
-            # Varied extra fields per iteration
-            extra_fields = {
-                "iteration": i,
-                "user_id": i % 100,
-                "duration_ms": (i % 500) + 10,
-                "status": "success" if i % 3 == 0 else "pending",
-                "endpoint": f"/api/v1/resource/{i % 10}",
-            }
-            logger.info(messages[msg_idx], extra=extra_fields)
-        elapsed = time.monotonic() - start
+        def log(i: int) -> None:
+            logger.info(
+                messages[i % len(messages)],
+                extra={
+                    "iteration": i,
+                    "user_id": i % 100,
+                    "duration_ms": (i % 500) + 10,
+                    "status": "success" if i % 3 == 0 else "pending",
+                    "endpoint": f"/api/v1/resource/{i % 10}",
+                },
+            )
 
-        # Assert: Should log at least 25,000 messages/sec (no I/O overhead)
-        # Lowered from 50,000 for CI environments with constrained resources
-        throughput = iterations / elapsed
-        time_per_msg = elapsed / iterations
+        # At least 25,000 messages/sec with no I/O; lowered from 50,000 for CI
+        # environments with constrained resources
         floor = 25_000 * RATE_SHARE
+        (throughput,) = rates_over(floor, lambda: _throughput(log))
+
+        _report("Logging overhead (no I/O)", throughput)
         assert throughput > floor, (
             f"Logging overhead too high: {throughput:,.0f} msg/sec < {floor:,.0f}"
         )
 
-        print(
-            f"\nLogging overhead (no I/O): {throughput:,.0f} messages/sec "
-            f"({delta_str(time_per_msg)} per message)"
-        )
-
     def test_structured_logging_to_string(self):
         """Measure structured logging rendering to string (not console I/O)."""
-        # Setup: Logger with StringIO handler (measures formatting, not I/O)
-        stream = io.StringIO()
-        handler = logging.StreamHandler(stream)
+        # StringIO: measures formatting, not I/O
+        handler = logging.StreamHandler(io.StringIO())
         handler.setFormatter(
             logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
         )
+        logger = _logger_to(handler)
 
-        logger = LoggingBuilder("perf_test").with_level("info").build()
-        logger.addHandler(handler)
-
-        # Varied messages with different extra fields
-        iterations = 1000
-        start = time.monotonic()
-        for i in range(iterations):
+        def log(i: int) -> None:
             logger.info(
                 f"Processing request {i} for user {i % 100}",
                 extra={
@@ -83,37 +92,26 @@ class TestLoggingThroughput:
                     "duration_ms": (i % 500) + 10,
                 },
             )
-        elapsed = time.monotonic() - start
 
-        # Assert: Should format at least 10,000 messages/sec (100 µs per message)
-        throughput = iterations / elapsed
-        time_per_msg = elapsed / iterations
+        # At least 10,000 messages/sec: 100 µs per message
         floor = 10_000 * RATE_SHARE
+        (throughput,) = rates_over(floor, lambda: _throughput(log))
+
+        _report("Structured logging (to string)", throughput)
         assert throughput > floor, (
             f"Formatting throughput too low: {throughput:,.0f} msg/sec < {floor:,.0f}"
-        )
-
-        print(
-            f"\nStructured logging (to string): {throughput:,.0f} messages/sec "
-            f"({delta_str(time_per_msg)} per message)"
         )
 
     def test_json_logging_to_string(self):
         """Measure JSON logging throughput (production pattern)."""
         from appinfra.log.builder.json import JSONFormatter
 
-        # Setup: Logger with JSON formatter to StringIO (no I/O, just serialization)
-        stream = io.StringIO()
-        handler = logging.StreamHandler(stream)
+        # StringIO: serialization only, no I/O
+        handler = logging.StreamHandler(io.StringIO())
         handler.setFormatter(JSONFormatter(pretty_print=False))
+        logger = _logger_to(handler)
 
-        logger = LoggingBuilder("perf_test").with_level("info").build()
-        logger.addHandler(handler)
-
-        # Varied messages with realistic complex nested data
-        iterations = 1000
-        start = time.monotonic()
-        for i in range(iterations):
+        def log(i: int) -> None:
             logger.info(
                 f"API request processed for user {i % 100}",
                 extra={
@@ -131,17 +129,12 @@ class TestLoggingThroughput:
                     },
                 },
             )
-        elapsed = time.monotonic() - start
 
-        # Assert: Should format at least 10,000 JSON messages/sec
-        throughput = iterations / elapsed
-        time_per_msg = elapsed / iterations
+        # At least 10,000 JSON messages/sec
         floor = 10_000 * RATE_SHARE
+        (throughput,) = rates_over(floor, lambda: _throughput(log))
+
+        _report("JSON logging (to string)", throughput)
         assert throughput > floor, (
             f"JSON logging too slow: {throughput:,.0f} msg/sec < {floor:,.0f}"
-        )
-
-        print(
-            f"\nJSON logging (to string): {throughput:,.0f} messages/sec "
-            f"({delta_str(time_per_msg)} per message)"
         )

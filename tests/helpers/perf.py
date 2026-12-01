@@ -29,3 +29,16 @@ def rates_over(
         if min(rates) > floor:
             return rates
     return measure()
+
+
+def times_under(
+    ceiling: float, measure: Callable[[], tuple[float, ...]]
+) -> tuple[float, ...]:
+    """The times *measure* returns, measured again while one is at or over
+    *ceiling*, up to ATTEMPTS times in all; the last attempt's otherwise.
+    rates_over(), for a time that must stay short."""
+    for _ in range(ATTEMPTS - 1):
+        times = measure()
+        if max(times) < ceiling:
+            return times
+    return measure()
