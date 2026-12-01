@@ -82,7 +82,11 @@ class Round:
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
         stuck = [t.name for t in threads if t.is_alive()]
-        assert not stuck, f"actors still running, a waiter never woke: {stuck}"
+        # The errors of those that ended name what may have kept them waiting
+        assert not stuck, (
+            f"actors still running, a waiter never woke: {stuck}; "
+            f"errors of the others: {errors!r}"
+        )
         if errors:
             raise errors[0]
 

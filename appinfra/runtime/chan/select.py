@@ -130,8 +130,9 @@ class _Entry(Waiter):
         self.select = select
         self.index = index
         self.chan = case.chan
-        recv = isinstance(case, Recv)
-        self.queue: deque[Waiter] = self.chan._receivers if recv else self.chan._senders
+        # Made under the channel's lock: start() holds it
+        sending = not isinstance(case, Recv)
+        self.queue: deque[Waiter] = self.chan._queue(sending)
 
     def claim(self) -> bool:
         """Win the select for this case, unless it was won or ended already."""
@@ -264,13 +265,16 @@ class _Select:
         if fired is Outcome.TIMEOUT:
             raise TimeoutError("no case ready")
         entry = cast(_Entry, fired)
-        with entry.chan._lock:  # claimed and settled under it: settled now
+        chan = entry.chan
+        with chan._lock:  # claimed and settled under it: settled now
             outcome = entry.outcome
+            received = outcome is Outcome.DONE and entry.queue is chan._receivers
+            if received:
+                chan._kept_locked()  # the value handed to this case is kept
         if outcome is Outcome.CLOSED:
             error = ClosedError("channel closed")
             error.index = entry.index
             raise error
-        received = entry.queue is entry.chan._receivers
         return entry.index, entry.value if received else None
 
 

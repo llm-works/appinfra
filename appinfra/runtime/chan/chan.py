@@ -12,7 +12,7 @@ import pickle
 import threading
 from collections import deque
 from collections.abc import Callable
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, NoReturn, TypeVar, cast
 
 from ..current import _current_token
 from ..errors import StoppedError
@@ -70,6 +70,7 @@ class Chan(Generic[T]):
         "_given_back",
         "_sent",
         "_closed",
+        "_inflight",
         "_senders",
         "_receivers",
     )
@@ -86,20 +87,27 @@ class Chan(Generic[T]):
         self._process = process
         self._capacity = capacity
         self._lock = threading.Lock()
+        # Each container below is _UNUSED until its first value or waiter
+        # (_buffered(), _returned(), _queue()): a channel only made and
+        # closed, as a done signal is, makes none.
         # Each value with its number in the send order, as for the values
         # given back
-        self._buffer: deque[tuple[int, T]] = deque()
+        self._buffer: deque[tuple[int, T]] = _UNUSED
         # Values taken by receivers that left before having them, by their
         # number: received before the buffer, in send order. A value is taken
         # only from the front of the buffer, or handed over while it is empty,
         # so every value given back was sent before all the buffer holds
-        self._given_back: list[tuple[int, T]] = []
+        self._given_back: deque[tuple[int, T]] = _UNUSED
         self._sent = 0  # values put so far, numbering them in send order
         self._closed = False
+        # Values handed to waiting receivers, which may still give them back
+        # (_hand()): until each is kept or back, a closed channel is not
+        # drained, and its receivers wait instead of ending
+        self._inflight = 0
         # Waiters in the order they came. A waiter that leaves early (timeout,
         # stop, cancel) is removed in O(n); handing over pops the first
-        self._senders: deque[Waiter] = deque()
-        self._receivers: deque[Waiter] = deque()
+        self._senders: deque[Waiter] = _UNUSED
+        self._receivers: deque[Waiter] = _UNUSED
 
     def send(self, value: T, timeout: float | None = None) -> None:
         """Send *value*, waiting up to *timeout* seconds for room.
@@ -125,8 +133,9 @@ class Chan(Generic[T]):
                 return
             _check_timeout(timeout)
             waiter = ThreadWaiter(value)
-            self._senders.append(waiter)
-        self._block(waiter, self._senders, timeout)
+            queue = self._queue(sending=True)
+            queue.append(waiter)
+        self._block(waiter, queue, timeout)
 
     def recv(self, timeout: float | None = None) -> T:
         """Receive the next value, waiting up to *timeout* seconds for one.
@@ -146,8 +155,11 @@ class Chan(Generic[T]):
                 return cast(T, value)
             _check_timeout(timeout)
             waiter = ThreadWaiter()
-            self._receivers.append(waiter)
-        return cast(T, self._block(waiter, self._receivers, timeout))
+            queue = self._queue(sending=False)
+            queue.append(waiter)
+        value = self._block(waiter, queue, timeout)
+        self._kept()
+        return cast(T, value)
 
     async def asend(self, value: T, timeout: float | None = None) -> None:
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
@@ -160,8 +172,9 @@ class Chan(Generic[T]):
                 return
             _check_timeout(timeout)
             waiter = LoopWaiter(asyncio.get_running_loop(), value)
-            self._senders.append(waiter)
-        await self._await(waiter, self._senders, timeout)
+            queue = self._queue(sending=True)
+            queue.append(waiter)
+        await self._await(waiter, queue, timeout)
 
     async def arecv(self, timeout: float | None = None) -> T:
         """Receive the next value, awaiting up to *timeout* seconds for one.
@@ -173,20 +186,27 @@ class Chan(Generic[T]):
                 return cast(T, value)
             _check_timeout(timeout)
             waiter = LoopWaiter(asyncio.get_running_loop())
-            self._receivers.append(waiter)
-        return cast(T, await self._await(waiter, self._receivers, timeout))
+            queue = self._queue(sending=False)
+            queue.append(waiter)
+        value = await self._await(waiter, queue, timeout)
+        self._kept()  # no await before it: a cancel cannot land in between
+        return cast(T, value)
 
     def close(self) -> None:
-        """Close the channel; idempotent. Waiting receivers and senders raise
-        ClosedError: the channel is empty while receivers wait, and a waiting
-        sender's value is not delivered."""
+        """Close the channel; idempotent. Waiting senders raise ClosedError,
+        their values not delivered. Receivers end with ClosedError once the
+        channel is drained: nothing buffered or given back, and no value on
+        its way to a receiver that may give it back (one cancelled before it
+        resumed); until then they wait, and receive such a value."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            waiters = [*self._receivers, *self._senders]
-            self._receivers.clear()
+            waiters = list(self._senders)
             self._senders.clear()
+            if not self._inflight:
+                waiters += self._receivers
+                self._receivers.clear()
             for waiter in waiters:
                 if waiter.claim():
                     waiter.settle(Outcome.CLOSED)
@@ -239,8 +259,9 @@ class Chan(Generic[T]):
             "process task's arguments, or inside a value sent on a process Chan"
         )
 
-    # The internals below, with _lock, _senders and _receivers, are also used
-    # by home.py: a call from another process parks there as one more Waiter.
+    # The internals below, with _lock, _queue() and _receivers, are also used
+    # by home.py and select.py: a call from another process, or a select's
+    # case, parks there as one more Waiter.
     # It relies on _put() and _take() completing at once or reporting that the
     # caller has to wait, on a Waiter being settled once under _lock, and on
     # _leave() ending a pending waiter without giving a handed value back.
@@ -252,10 +273,13 @@ class Chan(Generic[T]):
             raise ClosedError("send on a closed channel")
         receiver = _first(self._receivers)
         if receiver is not None:
-            _hand(receiver, value, self._number())
+            self._hand(receiver, value, self._number())
             return True
-        if self._capacity is None or len(self._buffer) < self._capacity:
-            self._buffer.append((self._number(), value))
+        buffer = self._buffer
+        if self._capacity is None or len(buffer) < self._capacity:
+            if buffer is _UNUSED:  # inline, not _buffered(): every send passes here
+                buffer = self._buffer = deque()
+            buffer.append((self._number(), value))
             return True
         return False
 
@@ -266,7 +290,7 @@ class Chan(Generic[T]):
         has to wait. Under the lock."""
         if self._given_back:
             # Frees no buffer slot: a waiting sender still waits
-            seq, value = self._given_back.pop(0)
+            seq, value = self._given_back.popleft()
             return True, value, seq
         if self._buffer:
             seq, value = self._buffer.popleft()
@@ -283,7 +307,8 @@ class Chan(Generic[T]):
         if sender is not None:
             sender.settle(Outcome.DONE)
             return True, sender.value, self._number()
-        if self._closed:
+        # Drained: closed, empty, and nothing in flight that may come back
+        if self._closed and not self._inflight:
             raise ClosedError("receive on a closed channel")
         return False, None, 0
 
@@ -292,6 +317,29 @@ class Chan(Generic[T]):
         lock."""
         self._sent += 1
         return self._sent
+
+    def _queue(self, sending: bool) -> deque[Waiter]:
+        """The queue of waiting senders, or receivers, made on first use: the
+        one a waiter is appended to. Under the lock; once made, it stays."""
+        if sending:
+            if self._senders is _UNUSED:
+                self._senders = deque()
+            return self._senders
+        if self._receivers is _UNUSED:
+            self._receivers = deque()
+        return self._receivers
+
+    def _buffered(self) -> deque[tuple[int, T]]:
+        """The buffer, made on first use. Under the lock."""
+        if self._buffer is _UNUSED:
+            self._buffer = deque()
+        return self._buffer
+
+    def _returned(self) -> deque[tuple[int, T]]:
+        """The values given back, made on first use. Under the lock."""
+        if self._given_back is _UNUSED:
+            self._given_back = deque()
+        return self._given_back
 
     def _block(
         self, waiter: ThreadWaiter, queue: deque[Waiter], timeout: float | None
@@ -357,14 +405,38 @@ class Chan(Generic[T]):
 
     def _return(self, value: Any, seq: int) -> None:
         """Put *value*, number *seq* in the send order, back to be received
-        in that order. Under the lock."""
+        in that order: out of flight, given back. Under the lock."""
+        self._inflight -= 1
         receiver = _first(self._receivers)
         if receiver is not None:
             # Receivers wait only while nothing is given back: it is next
-            _hand(receiver, value, seq)
+            self._hand(receiver, value, seq)
         else:
             at = bisect.bisect_right(self._given_back, seq, key=lambda e: e[0])
-            self._given_back.insert(at, (seq, value))
+            self._returned().insert(at, (seq, value))
+
+    def _hand(self, receiver: Waiter, value: Any, seq: int) -> None:
+        """Hand *value*, number *seq* in the send order, to a waiting
+        *receiver*: in flight until the receiving side keeps it (_kept()) or
+        gives it back (_return()), as one cancelled before it resumes does, or
+        a call from another process whose caller left. Under the lock."""
+        self._inflight += 1
+        receiver.value = value
+        receiver.seq = seq
+        receiver.settle(Outcome.DONE)
+
+    def _kept(self) -> None:
+        """A receiver kept the value handed to it while it waited."""
+        with self._lock:
+            self._kept_locked()
+
+    def _kept_locked(self) -> None:
+        """_kept(), under the lock: the last value in flight kept, a closed
+        channel is drained, and its waiting receivers end."""
+        self._inflight -= 1
+        if self._closed and not self._inflight and not self._given_back:
+            while (receiver := _first(self._receivers)) is not None:
+                receiver.settle(Outcome.CLOSED)
 
 
 # The start of a process task's child under way on this thread, if any: its
@@ -464,12 +536,42 @@ def _first(queue: deque[Waiter]) -> Waiter | None:
     return None
 
 
-def _hand(receiver: Waiter, value: Any, seq: int) -> None:
-    """Hand *value*, number *seq* in the send order, to a waiting *receiver*.
-    Under the channel's lock."""
-    receiver.value = value
-    receiver.seq = seq
-    receiver.settle(Outcome.DONE)
+class _Unused(deque[Any]):
+    """The empty container every channel holds until it makes its own (an
+    empty deque allocates a block of 64 slots: 760 B on 64-bit CPython).
+    One is shared by all channels, so it refuses whatever would fill it:
+    reading it is reading an empty deque."""
+
+    __slots__ = ()
+
+    def append(self, x: Any) -> NoReturn:
+        """Refused: see _refused()."""
+        _refused()
+
+    def appendleft(self, x: Any) -> NoReturn:
+        """Refused: see _refused()."""
+        _refused()
+
+    def extend(self, iterable: Any) -> NoReturn:
+        """Refused: see _refused()."""
+        _refused()
+
+    def extendleft(self, iterable: Any) -> NoReturn:
+        """Refused: see _refused()."""
+        _refused()
+
+    def insert(self, i: int, x: Any) -> NoReturn:
+        """Refused: see _refused()."""
+        _refused()
+
+
+def _refused() -> NoReturn:
+    """Raises RuntimeError: a channel fills a container it made itself
+    (Chan._queue(), _buffered(), _returned()), never the shared one."""
+    raise RuntimeError("a channel's container is made on first use, not shared")
+
+
+_UNUSED: deque[Any] = _Unused()
 
 
 def _check_valid(timeout: float | None) -> None:

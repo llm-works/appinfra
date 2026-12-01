@@ -146,7 +146,7 @@ def rt() -> Iterator[Runtime]:
 
 
 class TestAcrossProcesses:
-    @pytest.mark.parametrize("capacity", [1, None])
+    @pytest.mark.parametrize("capacity", [0, 1, None])
     def test_senders_in_children_receivers_here(self, rt, capacity):
         """The senders are process tasks, sending through proxies; the Chan,
         its receivers and its close are here."""
