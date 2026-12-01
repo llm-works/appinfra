@@ -17,11 +17,11 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from ...log import Logger
+from ..core.runtime import Runtime
+from ..core.task import Task
 from ..current import _current_token
 from ..errors import StoppedError
-from ..runtime import Runtime
 from ..stop import StopToken
-from ..task import Task
 
 T = TypeVar("T")
 

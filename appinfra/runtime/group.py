@@ -19,8 +19,8 @@ from .chan import Chan, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
 from .chan import Send as ChanSend
+from .core.task import Spawner, Task, TaskDone
 from .errors import StoppedError
-from .task import Spawner, Task, TaskDone
 
 _WAITED = "the group was waited for: it takes no more tasks"
 

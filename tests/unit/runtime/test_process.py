@@ -14,8 +14,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import ProcessConfig, ProcessExitError, Runtime, StopToken
-from appinfra.runtime import process as process_module
-from appinfra.runtime.process import _payload, _preload, _ProcessTask
+from appinfra.runtime.core import process as process_module
+from appinfra.runtime.core.process import _payload, _preload, _ProcessTask
+from appinfra.runtime.core.shutdown import _still_running
 
 
 async def parked() -> None:
@@ -70,8 +71,8 @@ def test_the_stop_escalates_every_late_task_before_waiting_on_one() -> None:
     killed before the last wait: one shared budget, not one per task."""
     log: list[tuple[str, str]] = []
     tasks = [Stubborn("a", log), Stubborn("b", log)]
-    rt = Runtime(MagicMock())
-    late = rt._still_running(tasks, time.monotonic())  # type: ignore[arg-type]
+    grace = Runtime(MagicMock()).config.process.grace
+    late = _still_running(tasks, time.monotonic(), grace)  # type: ignore[arg-type]
     assert late == tasks
     assert log == [
         ("join", "a"), ("join", "b"),            # the cooperative wait
@@ -161,7 +162,7 @@ def test_the_fork_server_preloads_the_main_module_and_appinfras_imports() -> Non
     _preload.__wrapped__(ctx)
     (preload,), _ = ctx.set_forkserver_preload.call_args
     assert preload[0] == "__main__"
-    assert "appinfra.runtime.process" in preload
+    assert "appinfra.runtime.core.process" in preload
     assert all(m == "appinfra" or m.startswith("appinfra.") for m in preload[1:])
 
 

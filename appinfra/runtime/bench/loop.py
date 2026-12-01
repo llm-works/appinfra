@@ -24,8 +24,8 @@ from dataclasses import dataclass
 
 from ...log import Logger
 from ..chan import Chan
-from ..runtime import Runtime
-from ..task import Task
+from ..core.runtime import Runtime
+from ..core.task import Task
 from .measure import (
     Arrivals,
     TaskCost,

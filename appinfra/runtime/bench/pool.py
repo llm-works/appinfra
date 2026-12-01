@@ -22,9 +22,9 @@ import tracemalloc
 from collections.abc import Callable
 from typing import TypeVar
 
+from ..core.runtime import Runtime
 from ..errors import StoppedError
 from ..pool import Job, Pool
-from ..runtime import Runtime
 from .measure import ThreadArrivals, bytes_per, check_count, held_children
 
 T = TypeVar("T")

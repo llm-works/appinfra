@@ -12,9 +12,9 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from ..log import Logger
-from .errors import StoppedError
-from .stop import StopToken
+from ...log import Logger
+from ..errors import StoppedError
+from ..stop import StopToken
 from .task import TaskKind, _label, _past_own_frames, _Task
 
 # Prefixed, as the stdlib names the threads it creates: a thread dump shows whose it is

@@ -37,10 +37,10 @@ from appinfra.runtime import (
     TaskKind,
     this_task,
 )
-from appinfra.runtime import process as process_module
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import crossing as crossing_module
 from appinfra.runtime.chan.link import Report, Stop, link
+from appinfra.runtime.core import process as process_module
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
 
