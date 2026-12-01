@@ -10,7 +10,7 @@ from typing import Any
 
 from ..log import Logger
 from .config import Config
-from .runtime import Runtime
+from .core.runtime import Runtime
 
 
 class Factory:

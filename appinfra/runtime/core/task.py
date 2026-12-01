@@ -18,11 +18,11 @@ from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
 from typing import Any, Protocol, cast, final
 
-from ..log import Logger
-from .chan import Chan
-from .current import _current
-from .errors import StoppedError
-from .stop import StopToken
+from ...log import Logger
+from ..chan import Chan
+from ..current import _current
+from ..errors import StoppedError
+from ..stop import StopToken
 
 
 class Spawner(Protocol):

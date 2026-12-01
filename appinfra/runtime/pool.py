@@ -18,11 +18,11 @@ from typing import Any, final
 from .chan import Chan, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
+from .core.task import Spawner, _Running, _running
 from .current import _current
 from .errors import StoppedError
 from .group import Group
 from .stop import StopToken
-from .task import Spawner, _Running, _running
 
 
 @final

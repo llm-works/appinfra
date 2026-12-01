@@ -8,8 +8,8 @@ from __future__ import annotations
 import contextlib
 import threading
 
-from .chan.crossing import Asked, ask_soon
-from .chan.errors import ClosedError
+from ..chan.crossing import Asked, ask_soon
+from ..chan.errors import ClosedError
 
 
 class TaskIds:

@@ -25,10 +25,17 @@ from appinfra.runtime import (
     TaskDone,
     this_task,
 )
-from appinfra.runtime.loop import LoopHost, _LoopTask
-from appinfra.runtime.runtime import IO_STOP_FLOOR
-from appinfra.runtime.thread import _ThreadTask
+from appinfra.runtime.core.loop import LoopHost, _LoopTask
+from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
+from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
+
+# Where stop() reads the clock: its budget, its waits, and rt-io's share
+STOP_CLOCKS = [
+    "appinfra.runtime.core.base",
+    "appinfra.runtime.core.runtime",
+    "appinfra.runtime.core.shutdown",
+]
 
 
 class Parked:
@@ -1569,7 +1576,7 @@ class TestStop:
         rt.spawn(Parked().run)
         loop_timeouts: list[float] = []
         real_token_stop, real_host_stop = StopToken.stop, LoopHost.stop
-        with FakeClock(modules=["appinfra.runtime.runtime"]) as clock:
+        with FakeClock(modules=STOP_CLOCKS) as clock:
 
             def slow_token_stop(token: StopToken) -> None:
                 clock.sleep(0.4)  # stopping tokens takes time before the loop's stop
@@ -1599,7 +1606,7 @@ class TestStop:
         rt.spawn(Parked().run)
         thread_waits: list[float | None] = []
         loop_waits: list[float | None] = []
-        with FakeClock(modules=["appinfra.runtime.runtime"]) as clock:
+        with FakeClock(modules=STOP_CLOCKS) as clock:
 
             def thread_join(task: _ThreadTask, timeout: float | None = None) -> bool:
                 thread_waits.append(timeout)

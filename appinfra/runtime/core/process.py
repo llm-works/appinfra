@@ -17,9 +17,9 @@ from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
 from typing import Any, Final, Protocol, cast
 
-from ..log import Logger, LoggerFactory
-from .chan.codec import MAX_PAYLOAD
-from .chan.crossing import (
+from ...log import Logger, LoggerFactory
+from ..chan.codec import MAX_PAYLOAD
+from ..chan.crossing import (
     Carried,
     Crossing,
     Linked,
@@ -29,13 +29,13 @@ from .chan.crossing import (
     read_sent,
     report_child,
 )
-from .chan.errors import ClosedError
-from .chan.link import Answer, Ask, Control, Log, Report
-from .config import ProcessConfig
-from .errors import ProcessExitError, StoppedError
-from .io import IO
-from .relay import Relay
-from .stop import StopToken
+from ..chan.errors import ClosedError
+from ..chan.link import Answer, Ask, Control, Log, Report
+from ..config import ProcessConfig
+from ..errors import ProcessExitError, StoppedError
+from ..io import IO
+from ..relay import Relay
+from ..stop import StopToken
 from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner
 from .thread import _ThreadTask
 
