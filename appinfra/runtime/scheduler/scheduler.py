@@ -1,0 +1,389 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Scheduler: jobs run in worker processes, so the process that schedules them
+only coordinates. Every process channel's home and every child's link are
+served there; work that held its GIL would slow every worker down.
+
+Its state lives on the runtime's event loop thread: the task serving the
+workers' events and each job's task both run there, so no lock guards it."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+import pickle
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Any
+
+from ...log import Logger, LoggerFactory
+from ..chan import Chan, ClosedError
+from ..core.runtime import Runtime
+from ..core.task import Task, TaskDone
+from ..current import _current_token
+from ..errors import StoppedError
+from ..stop import StopToken
+from .policy import DEFAULT_POLICY, Lane, Load, Policy, WorkerLoad
+from .worker import CANCEL, DONE, READY, Job, work
+
+
+class _Job:
+    """A job, from spawn() to its outcome: its worker once placed."""
+
+    __slots__ = ("id", "fn", "args", "lane", "future", "worker")
+
+    def __init__(
+        self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], lane: Lane
+    ) -> None:
+        self.id = jid
+        self.fn = fn
+        self.args = args
+        self.lane = lane
+        # (result, error), set on the loop; made there by the job's task
+        self.future: asyncio.Future[tuple[Any, BaseException | None]] | None = None
+        self.worker: int | None = None
+
+
+class _Worker:
+    """A worker process as the scheduler holds it: its task, its lanes and
+    control channel, and the jobs it was sent."""
+
+    def __init__(
+        self,
+        wid: int,
+        task: Task,
+        lanes: dict[Lane, Chan[Job]],
+        control: Chan[tuple[str, int]],
+        slots: dict[Lane, int],
+    ) -> None:
+        self.id = wid
+        self.task = task
+        self.lanes = lanes
+        self.control = control
+        self.slots = slots
+        self.running = dict.fromkeys(Lane, 0)
+        self.jobs: set[int] = set()
+        self.ready = False
+        self.retiring = False
+        self.idle_since: float | None = None
+
+    def load(self) -> WorkerLoad:
+        return WorkerLoad(
+            self.id, self.ready, dict(self.slots), dict(self.running), self.idle_since
+        )
+
+    def close(self) -> None:
+        """Close its lanes and control: it drains them, then exits."""
+        chans: list[Chan[Any]] = [*self.lanes.values(), self.control]
+        for chan in chans:
+            chan.close()
+
+
+class Scheduler:
+    """Runs jobs in worker processes, placed and scaled by a Policy. spawn()
+    returns a Task at once, waited for and cancelled as any; the job runs in
+    a worker, as a task on the worker's own runtime: a plain function on a
+    thread there, a coroutine function on its loop.
+
+    A job's function and arguments are pickled to its worker: the function is
+    defined at module level, and the arguments are small. A job given a path,
+    a key or a Lazy loads its data in the worker; one given the data has it
+    pickled through the scheduling process, which serves every worker.
+
+    stop() stops the workers and fails the jobs not ended; the runtime's stop
+    does the same.
+
+    It logs under its runtime's logger: its decisions on <runtime>/<name>, at
+    trace level, each job queued, placed and ended, each worker started,
+    ready, retired and ended; each worker, and the jobs it runs, on
+    <runtime>/worker-<id>. A runtime from runtime.Factory logs as runtime.
+
+    Example:
+        sched = Scheduler(rt)  # or Scheduler(rt, Policy(max_workers=8))
+        tasks = [sched.spawn(render, path) for path in paths]
+        frames = [t.wait() for t in tasks]
+    """
+
+    def __init__(
+        self, rt: Runtime, policy: Policy = DEFAULT_POLICY, *, name: str = "sched"
+    ) -> None:
+        """A scheduler running jobs on workers that *rt* starts as process
+        tasks, deciding per *policy*, the defaults unless given; its
+        *min_workers* start now."""
+        self._lg: Logger = LoggerFactory.derive(rt.lg, name)
+        self._rt = rt
+        self._policy = policy
+        self._name = name
+        self._job_ids = itertools.count(1)
+        self._worker_ids = itertools.count(1)
+        # From the workers: READY, DONE, and each worker's own TaskDone
+        self._events: Chan[Any] = Chan(None, process=True)
+        self._queued: dict[Lane, deque[_Job]] = {lane: deque() for lane in Lane}
+        self._jobs: dict[int, _Job] = {}
+        self._workers: dict[int, _Worker] = {}
+        self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
+        self._closed = False
+        self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
+        # What the serving task and every worker derive from, given
+        # explicitly: a worker started from a job's task would otherwise derive
+        # from that task's token, and stop as the job ends. A scheduler made in
+        # a task stops with it
+        parent = _current_token()
+        self._token = StopToken() if parent is None else parent.child()
+        self._serving = rt.spawn(self._serve, name=name, token=self._token)
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Chan[TaskDone] | None = None,
+    ) -> Task:
+        """Run *fn*(*args*) as a job in a worker. Returns its Task, a task of
+        the scheduling runtime's: its *name*, its *done* channel, its
+        cancel(), which tells the worker to stop the job and ends the Task at
+        once. Its outcome is the job's.
+
+        Raises:
+            TypeError: If *fn* cannot be pickled by name.
+            RuntimeError: If the scheduler is stopped.
+        """
+        if self._closed:
+            raise RuntimeError("the scheduler is stopped")
+        _check_picklable(fn)
+        job = _Job(next(self._job_ids), fn, args, self._policy.lane(fn))
+        return self._rt.spawn(self._run, job, name=name, done=done)
+
+    def load(self) -> Load:
+        """The jobs waiting and the live workers, as last seen on the loop."""
+        return self._snapshot
+
+    def stop(self) -> None:
+        """Stop the workers and fail the jobs not ended with StoppedError;
+        spawn() refuses from now on. Returns at once."""
+        self._closed = True
+        self._serving.cancel()
+
+    # -- on the loop --------------------------------------------------------
+
+    async def _serve(self) -> None:
+        """The workers' events, until stopped: each updates the state and
+        dispatches. Between events, waits no longer than the policy's next
+        check."""
+        try:
+            self._dispatch()
+            while True:
+                wait = self._policy.next_check(self._loaded())
+                with contextlib.suppress(TimeoutError):
+                    self._on(await self._events.arecv(timeout=wait))
+                self._retire()
+                self._snapshot = self._loaded()
+        finally:
+            self._shut_down()
+
+    async def _run(self, job: _Job) -> Any:
+        """A job's Task: queue it, then wait for its outcome."""
+        job.future = asyncio.get_running_loop().create_future()
+        self._submit(job)
+        try:
+            result, error = await job.future
+        except asyncio.CancelledError:
+            self._cancel(job)
+            raise
+        if error is not None:
+            raise error
+        return result
+
+    def _submit(self, job: _Job) -> None:
+        if self._closed:
+            self._finish(job, None, StoppedError("the scheduler is stopped"))
+            return
+        self._jobs[job.id] = job
+        self._queued[job.lane].append(job)
+        self._lg.trace("job queued", extra={"job": job.id, "lane": job.lane.value})
+        self._dispatch()
+
+    def _dispatch(self) -> None:
+        """Place the jobs waiting while the policy finds them a worker, then
+        start the workers it asks for."""
+        for lane, queue in self._queued.items():
+            while queue:
+                wid = self._policy.place(lane, self._loaded())
+                if wid is None:
+                    break
+                self._send(queue.popleft(), self._placed(wid, lane))
+        for _ in range(self._policy.start(self._loaded())):
+            self._start_worker()
+        self._snapshot = self._loaded()
+
+    def _placed(self, wid: int, lane: Lane) -> _Worker:
+        """The worker the policy placed a job on, checked.
+
+        Raises:
+            ValueError: If it is not a live, ready worker with a free slot.
+        """
+        w = self._workers.get(wid)
+        if w is None or w.retiring or w.load().free(lane) <= 0:
+            raise ValueError(
+                f"policy placed a job on worker {wid}: no free {lane.value} slot"
+            )
+        return w
+
+    def _send(self, job: _Job, w: _Worker) -> None:
+        """Hand *job* to *w*: its lane has room, as it has a slot free. A job
+        whose arguments do not pickle fails here."""
+        try:
+            w.lanes[job.lane].send((job.id, job.fn, job.args), timeout=0)
+        except TimeoutError:
+            raise
+        except Exception as e:
+            self._finish(job, None, e)
+            return
+        job.worker = w.id
+        w.jobs.add(job.id)
+        w.running[job.lane] += 1
+        w.idle_since = None
+        self._lg.trace(
+            "job placed",
+            extra={"job": job.id, "worker": w.id, "lane": job.lane.value},
+        )
+
+    def _start_worker(self) -> None:
+        wid = next(self._worker_ids)
+        slots = self._policy.slots()
+        lanes: dict[Lane, Chan[Job]] = {
+            lane: Chan(slots[lane], process=True) for lane in Lane
+        }
+        control: Chan[tuple[str, int]] = Chan(None, process=True)
+        task = self._rt.spawn(
+            work,
+            wid,
+            (lanes[Lane.SYNC], lanes[Lane.ASYNC]),
+            control,
+            self._events,
+            (slots[Lane.SYNC], slots[Lane.ASYNC]),
+            name=f"{self._name}-worker-{wid}",
+            process=True,
+            done=self._events,
+            derive_lg=f"worker-{wid}",
+            token=self._token,
+        )
+        self._workers[wid] = _Worker(wid, task, lanes, control, slots)
+        self._by_task[task.id] = wid
+        self._lg.trace("worker started", extra={"worker": wid, "task_id": task.id})
+
+    def _on(self, event: Any) -> None:
+        """A worker's event: ready, a job's end, or its own end."""
+        if isinstance(event, TaskDone):
+            self._worker_ended(event)
+        elif event[0] == READY:
+            w = self._workers.get(event[1])
+            if w is not None:
+                w.ready, w.idle_since = True, time.monotonic()
+                self._lg.trace("worker ready", extra={"worker": w.id})
+        elif event[0] == DONE:
+            _, jid, result, error = event
+            self._job_done(jid, result, error)
+        self._dispatch()
+
+    def _job_done(self, jid: int, result: Any, error: BaseException | None) -> None:
+        """A job ended in its worker: its slot is free, its Task gets the
+        outcome, unless it was cancelled."""
+        job = self._jobs.get(jid)
+        if job is None:
+            return
+        w = self._workers.get(job.worker) if job.worker is not None else None
+        if w is not None:
+            w.jobs.discard(jid)
+            w.running[job.lane] -= 1
+            if not any(w.running.values()):
+                w.idle_since = time.monotonic()
+        self._lg.trace(
+            "job ended",
+            extra={
+                "job": jid,
+                "worker": job.worker,
+                "error": type(error).__name__ if error else None,
+            },
+        )
+        self._finish(job, result, error)
+
+    def _worker_ended(self, end: TaskDone) -> None:
+        """A worker's process task ended: retired, stopped, or dead. Its jobs
+        not ended fail with what ended it."""
+        wid = self._by_task.pop(end.task_id, None)
+        w = self._workers.pop(wid, None) if wid is not None else None
+        if w is None:
+            return
+        error = end.error or RuntimeError(f"worker {wid} exited")
+        self._lg.trace(
+            "worker ended",
+            extra={"worker": wid, "jobs": sorted(w.jobs), "error": end.error},
+        )
+        for jid in list(w.jobs):
+            job = self._jobs.get(jid)
+            if job is not None:
+                self._finish(job, None, error)
+
+    def _retire(self) -> None:
+        """Close the workers the policy retires: each drains, then exits."""
+        for wid in self._policy.retire(self._loaded()):
+            w = self._workers.get(wid)
+            if w is not None and not w.retiring:
+                w.retiring = True
+                self._lg.trace("worker retired", extra={"worker": wid})
+                w.close()
+
+    def _cancel(self, job: _Job) -> None:
+        """A job's Task was cancelled: take it from its queue, or tell its
+        worker to stop it, whose DONE then frees the slot."""
+        if job.worker is None:
+            with contextlib.suppress(ValueError):
+                self._queued[job.lane].remove(job)
+            self._jobs.pop(job.id, None)
+            return
+        w = self._workers.get(job.worker)
+        if w is not None:
+            with contextlib.suppress(ClosedError):  # retiring: the job ends anyway
+                w.control.send((CANCEL, job.id), timeout=0)
+            self._lg.trace("job cancelled", extra={"job": job.id, "worker": w.id})
+
+    def _finish(self, job: _Job, result: Any, error: BaseException | None) -> None:
+        self._jobs.pop(job.id, None)
+        if job.future is not None and not job.future.done():
+            job.future.set_result((result, error))
+
+    def _shut_down(self) -> None:
+        """Stop every worker and fail every job not ended."""
+        self._closed = True
+        for w in self._workers.values():
+            w.task.cancel()
+        stopped = StoppedError("the scheduler is stopped")
+        for job in list(self._jobs.values()):
+            self._finish(job, None, stopped)
+        for queue in self._queued.values():
+            queue.clear()
+        self._events.close()
+        self._snapshot = self._loaded()
+
+    def _loaded(self) -> Load:
+        workers = tuple(w.load() for w in self._workers.values() if not w.retiring)
+        queued = {lane: len(queue) for lane, queue in self._queued.items()}
+        return Load(time.monotonic(), queued, workers)
+
+
+def _check_picklable(fn: Callable[..., Any]) -> None:
+    """Refuse a function no worker could import by name.
+
+    Raises:
+        TypeError: If pickling *fn* fails.
+    """
+    try:
+        pickle.dumps(fn)
+    except Exception as e:
+        raise TypeError(
+            f"a job's function is pickled to its worker: {fn!r} cannot be: {e}"
+        ) from e

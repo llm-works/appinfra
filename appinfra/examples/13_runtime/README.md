@@ -59,3 +59,19 @@ Process Chans: `Chan(n, process=True)` handed to a process task, used there as h
 ```bash
 python processes.py
 ```
+
+## `scheduler.py`
+
+CPU-bound jobs in worker processes, one core each: a `Scheduler` starts a worker per job waiting,
+up to every core but one, and the process running the script only coordinates. Watch `htop`
+while it runs.
+
+| Flag | What it sets |
+|------|--------------|
+| `-j`, `--jobs` | jobs to run; past the workers, they queue |
+| `-s`, `--seconds` | CPU seconds each job burns |
+| `-l trace` | every scheduling decision, logged on `runtime/sched` |
+
+```bash
+python scheduler.py -j 64 -s 2
+```

@@ -69,6 +69,12 @@ class _Runtime:
         """What the runtime is configured with."""
         return self._config
 
+    @property
+    def lg(self) -> Logger:
+        """The runtime's logger: its tasks log through it, or through one
+        derived from it with spawn(derive_lg=...)."""
+        return self._lg
+
     # -- spawn --------------------------------------------------------------
 
     def spawn(

@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A Scheduler's worker: a process task taking jobs from its own lanes, each
+job a task on the worker's own runtime, its outcome sent back to the
+scheduling process. Runs in the child; nothing here touches the scheduler's
+state."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import traceback
+from collections.abc import Callable
+from typing import Any
+
+from ..chan import Chan
+from ..core.task import Task, this_task
+from ..errors import StoppedError
+
+# A job as a lane carries it: its id, the function and its arguments
+Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
+
+# What a worker sends the scheduling process
+READY = "ready"  # (READY, worker id): it takes jobs from now on
+DONE = "done"  # (DONE, job id, result, error)
+CANCEL = "cancel"  # on its control Chan: (CANCEL, job id)
+
+
+class _Running:
+    """The jobs a worker runs, by id, for its control loop to cancel; and the
+    ids cancelled before their job was taken. Shared by the worker's runner
+    threads, its loop and its control loop."""
+
+    def __init__(self, lg_suffix: str) -> None:
+        self._lg_suffix = lg_suffix  # each job logs as its worker does
+        self._lock = threading.Lock()  # guards everything below
+        self._tasks: dict[int, Task] = {}
+        self._cancelled: set[int] = set()
+
+    def start(self, job: Job) -> Task | None:
+        """Spawn *job* as a task of the calling runner's, and keep it; None if
+        it was cancelled before."""
+        jid, fn, args = job
+        spawner = this_task()
+        with self._lock:
+            if jid in self._cancelled:
+                self._cancelled.discard(jid)
+                return None
+            task = self._tasks[jid] = spawner.spawn(
+                fn, *args, name=f"job-{jid}", derive_lg=self._lg_suffix
+            )
+            return task
+
+    def finish(self, jid: int) -> None:
+        with self._lock:
+            self._tasks.pop(jid, None)
+
+    def cancel(self, jid: int) -> None:
+        """Cancel job *jid*: now if it runs, else as it is taken."""
+        with self._lock:
+            task = self._tasks.get(jid)
+            if task is None:
+                self._cancelled.add(jid)
+                return
+        task.cancel()
+
+
+def work(
+    wid: int,
+    lanes: tuple[Chan[Job], Chan[Job]],
+    control: Chan[tuple[str, int]],
+    events: Chan[Any],
+    slots: tuple[int, int],
+) -> None:
+    """The worker process's call: *slots* runners per lane (sync, async), each
+    taking one job at a time from that lane, and a control loop; then ready.
+    Returns once the scheduler has closed both lanes and their runners have
+    drained them."""
+    me = this_task()
+    running = _Running(f"worker-{wid}")
+    sync_lane, async_lane = lanes
+    runners = [me.spawn(_run_sync, sync_lane, events, running) for _ in range(slots[0])]
+    runners += [
+        me.spawn(_run_async, async_lane, events, running) for _ in range(slots[1])
+    ]
+    me.spawn(_control, control, running)
+    events.send((READY, wid))
+    for runner in runners:
+        runner.wait()
+
+
+def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
+    """A sync runner, on a thread: job after job from *lane* until it is
+    closed and drained, each a task of its own, waited for here."""
+    for job in lane:
+        jid = job[0]
+        task = running.start(job)
+        if task is None:
+            _report(events, jid, None, StoppedError(f"job {jid} was cancelled"))
+            continue
+        try:
+            result, error = task.wait(), None
+        except BaseException as e:  # The job's outcome, not this thread's
+            result, error = None, e
+        finally:
+            running.finish(jid)
+        _report(events, jid, result, error)
+
+
+async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
+    """An async runner, on the worker's loop: as _run_sync(), awaiting."""
+    async for job in lane:
+        jid = job[0]
+        task = running.start(job)
+        if task is None:
+            await _areport(events, jid, None, StoppedError(f"job {jid} was cancelled"))
+            continue
+        try:
+            result, error = await task, None
+        except asyncio.CancelledError:
+            raise  # This runner's own cancel: the worker is stopping
+        except BaseException as e:
+            result, error = None, e
+        finally:
+            running.finish(jid)
+        await _areport(events, jid, result, error)
+
+
+def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
+    """Cancel the jobs the scheduler asks to, until it closes *control*."""
+    for kind, jid in control:
+        if kind == CANCEL:
+            running.cancel(jid)
+
+
+def _report(
+    events: Chan[Any], jid: int, result: Any, error: BaseException | None
+) -> None:
+    """Send job *jid*'s outcome to the scheduling process."""
+    try:
+        events.send((DONE, jid, result, _noted(error)))
+    except Exception as e:  # The result or the error does not pickle
+        events.send((DONE, jid, None, _unpicklable(jid, e)))
+
+
+async def _areport(
+    events: Chan[Any], jid: int, result: Any, error: BaseException | None
+) -> None:
+    """_report() from the worker's loop."""
+    try:
+        await events.asend((DONE, jid, result, _noted(error)))
+    except Exception as e:
+        await events.asend((DONE, jid, None, _unpicklable(jid, e)))
+
+
+def _noted(error: BaseException | None) -> BaseException | None:
+    """*error* with the worker's traceback as a note, which survives the trip
+    back as a pickled traceback does not."""
+    if error is not None and error.__traceback__ is not None:
+        tb = "".join(traceback.format_exception(error))
+        error.add_note(f"in the worker:\n{tb}")
+    return error
+
+
+def _unpicklable(jid: int, e: Exception) -> RuntimeError:
+    return RuntimeError(f"job {jid} ended unpicklable: {e!r}")

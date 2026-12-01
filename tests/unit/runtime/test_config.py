@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.dot_dict import DotDict
+from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Config, Factory, ProcessConfig, Runtime
 
 
@@ -97,7 +98,8 @@ class TestFactory:
     )
 
     def test_a_runtime_by_name_from_its_section(self) -> None:
-        rt = Factory(MagicMock(), self.CONFIG).create("compute")
+        lg = LoggerFactory.create("/app", LogConfig.from_params(level="warning"))
+        rt = Factory(lg, self.CONFIG).create("compute")
         assert isinstance(rt, Runtime)
         assert rt.config.process.method == "spawn"
         assert rt.config.stop_timeout == 30.0
@@ -110,6 +112,25 @@ class TestFactory:
         with pytest.raises(KeyError, match="'compute', 'default'"):
             Factory(MagicMock(), self.CONFIG).config("comptue")
 
-    def test_a_config_without_a_runtime_section_has_no_runtimes(self) -> None:
-        with pytest.raises(KeyError, match="no runtime section"):
-            Factory(MagicMock(), DotDict({})).create()
+    def test_without_a_config_the_default_runtime_has_the_defaults(self) -> None:
+        lg = LoggerFactory.create("/app", LogConfig.from_params(level="warning"))
+        rt = Factory(lg).create()
+        assert rt.config == Config()
+        assert rt.lg.name == "/app/runtime"
+
+    def test_a_config_without_the_default_still_gives_it(self) -> None:
+        factory = Factory(MagicMock(), {"runtime": {"compute": {}}})
+        assert factory.config() == Config()
+
+    def test_a_named_runtime_must_be_declared(self) -> None:
+        with pytest.raises(KeyError, match="no runtime 'compute'"):
+            Factory(MagicMock()).config("compute")
+
+    @pytest.mark.parametrize(
+        ("name", "topic"),
+        [("default", "/app/runtime"), ("compute", "/app/runtime/compute")],
+    )
+    def test_a_runtime_logs_under_its_own_topic(self, name: str, topic: str) -> None:
+        lg = LoggerFactory.create("/app", LogConfig.from_params(level="warning"))
+        rt = Factory(lg, self.CONFIG).create(name)
+        assert rt.lg.name == topic

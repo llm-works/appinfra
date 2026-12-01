@@ -15,6 +15,8 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   operations and completes one; `Chan(n, process=True)` crosses into process tasks
 - **Groups and pools**, built on the above: a `Group` waits for tasks spawned together, at most
   so many at once; a `Pool` keeps workers that run submitted jobs from a bounded queue
+- **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
+  by a policy, the default one or a subclass of it
 
 The package imports nothing from `appinfra.service`. What it exports is the whole API: `Runtime`
 and `Task` are final, and the handles `spawn()` returns cannot be constructed directly.
@@ -352,12 +354,15 @@ from appinfra.runtime import Config, Factory, ProcessConfig, Runtime
 
 rt = Runtime(lg)  # forkserver, a 2 s grace, a 5 s stop
 rt = Runtime(lg, Config(process=ProcessConfig(method="spawn"), stop_timeout=10.0))
-rt = Factory(lg, config).create("compute")  # config's runtime.compute
+rt = Factory(lg).create()  # the defaults, logging as runtime
+rt = Factory(lg, config).create(
+    "compute"
+)  # config's runtime.compute, as runtime/compute
 ```
 
 ```yaml
 runtime:
-  default:            # what Factory.create() with no name builds
+  default:            # what Factory.create() with no name builds; the defaults if left out
     process:
       method: forkserver
   compute:
@@ -377,7 +382,9 @@ runtime:
 | `stop_timeout` | `5s` | how long `stop()` waits when given no timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
-  silently ignored; an unknown runtime name raises `KeyError` naming the known ones
+  silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
+  `default`, which has the defaults when the config leaves it out, or has no `runtime` section
+- the config is any mapping: a plain dict, or an app's loaded config
 - `INFRA_RUNTIME_<NAME>_<KEY>` overrides a key the config declares, e.g.
   `INFRA_RUNTIME_COMPUTE_PROCESS_METHOD=forkserver`, when the config given to `Factory` is loaded
   through `appinfra.config.Config` (an App's, `Config.from_path()`, `Config.from_spec()`), which
@@ -629,13 +636,92 @@ worker that receives a job alone writes its outcome, then closes the job's done 
 `result()` waits on. `cancel()` and `stop()` only stop tokens; while a job runs, its worker's
 stop is linked to the job's token.
 
+## Scheduler
+
+`Scheduler(rt, policy=SchedulerPolicy())` runs jobs in worker processes, each with a GIL and a
+runtime of its own, so CPU-bound Python spreads over every core. The process that schedules only
+coordinates: every process Chan's home and every child's link go through it, and work holding
+its GIL would slow every worker down.
+
+```python
+from appinfra.runtime import Factory, Scheduler
+
+
+def render(path: str) -> int:  # module level: a worker imports it
+    ...
+
+
+with Factory(lg).create() as rt:
+    sched = Scheduler(
+        rt
+    )  # the default policy; Scheduler(rt, SchedulerPolicy(...)) for another
+    tasks = [sched.spawn(render, path) for path in paths]
+    frames = [t.wait() for t in tasks]
+```
+
+- `spawn(fn, *args, name=None, done=None)` returns a `Task` at once, a task of the scheduling
+  runtime: `wait()`, `await`, `done=` as any. Its `cancel()` takes a queued job out of the queue,
+  or tells the worker to stop a running one, and ends the `Task` at once
+- in its worker, a job is a task on the worker's runtime: a plain function on a thread there, a
+  coroutine function on its loop. Its error comes back with the worker's traceback as a note
+- a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
+  another as jobs need one
+- `stop()` stops the workers and fails the jobs not ended with `StoppedError`; the runtime's
+  stop does the same, and a scheduler made in a task stops with it
+- `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
+
+A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`
+refuses one that does not pickle, a lambda say. Its arguments are pickled too, through the
+scheduling process: keep them small. A job given a path, a key or a [`Lazy`](#lazy) loads its data
+in the worker; a job given the data has it copied through the one process every worker shares.
+
+### Policy
+
+What the scheduler decides is the policy's; how it carries the decisions out is the
+scheduler's. `SchedulerPolicy` decides, by default:
+
+| Method | Default answer |
+|--------|----------------|
+| `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
+| `slots()` | per worker: `sync_slots` (1) sync jobs, which hold a core; `async_slots` (100) async jobs, which yield while they wait |
+| `place(lane, load)` | the least busy ready worker with a free slot in the lane, the oldest of equals; `None` keeps the job queued |
+| `start(load)` | up to `min_workers` (1), then one worker per job queued that no slot will take, up to `max_workers` (every core but one) |
+| `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
+| `next_check(load)` | seconds until `retire()` may answer otherwise with no job coming or ending |
+
+A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
+otherwise. Each
+method answers from the `SchedulerLoad` it is given, at once: it runs on the runtime's loop
+thread, `lane()` on the spawning thread. A worker a policy retires gets no more jobs, drains
+what it has, and exits; `place()` returning a worker without a free slot is refused.
+
+```python
+class OneWorker(SchedulerPolicy):
+    """Every job on one worker, however busy."""
+
+    def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+        ready = [w.id for w in load.workers if w.free(lane) > 0]
+        return min(ready, default=None)
+
+    def start(self, load: SchedulerLoad) -> int:
+        return 0 if load.workers else 1
+```
+
+### Logging
+
+The scheduler logs under its runtime's logger: its decisions on `<runtime>/sched` at trace level
+(each job queued, placed and ended, each worker started, ready, retired and ended), each worker
+and the jobs it runs on `<runtime>/worker-<id>`. A runtime from `Factory` logs as `runtime`, or
+`runtime/<name>` for a runtime other than the default: an app's `--log-topic` turns on the
+scheduler's decisions alone.
+
 ## API Reference
 
 | Name | Kind |
 |------|------|
-| `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `process_context`, context manager |
+| `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `lg`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, grace, logs, stop timeout |
-| `Factory` | runtimes by name from a config's `runtime` section: `create(name)`, `config(name)` |
+| `Factory` | runtimes by name from a config's `runtime` section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
@@ -651,6 +737,8 @@ stop is linked to the job's token.
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
 | `Pool`, `Job` | workers running submitted jobs: `submit`, `try_submit`, `close`, `stop`, `wait`; a job's `result`, `cancel`, `done` |
+| `Scheduler` | jobs in worker processes: `spawn`, `load`, `stop` |
+| `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 
 ## See Also
 
