@@ -416,8 +416,17 @@ operations are decided in its home. What a select there would do takes another s
   token stops
 - waiting on several inputs: one channel carrying tagged values, `(source, value)`, instead of a
   channel per input
-- anything else: a thread task that receives from the proxy and sends each value on to a local
-  `Chan`, which the select then waits on
+- receiving from a proxy among other cases: a thread task that receives from the proxy and sends
+  each value on to a local `Chan`, which the select then waits on
+
+A send on a proxy has no such shape: a select cannot choose it against other cases, so it is made
+on its own.
+
+The forwarding task takes each value off the proxy before the select chooses: that receive is not
+one of the select's cases, and no other receiver of the proxy gets the value, whichever case the
+select completes. A stop of the task while it passes a value on ends its `send()` with
+`StoppedError`, the value still in its hands: the task handles that value, which nothing else
+will receive.
 
 ## Process channels
 

@@ -29,6 +29,7 @@ from ..task import Task
 from .measure import (
     Arrivals,
     TaskCost,
+    _spawn_parent,
     bytes_per_warmed,
     cancel_all,
     check_count,
@@ -232,7 +233,7 @@ def loop_cost(tasks: Runtime, count: int) -> TaskCost:
     end = functools.partial(_end, tasks)
     plain, parked = bytes_per_warmed(lambda: _start_plain(tasks, count), end, count)
     end(parked)
-    with held_children(tasks._root):
+    with held_children(_spawn_parent(tasks)):
         net, parked = bytes_per_warmed(lambda: _start_tasks(tasks, count), end, count)
         end(parked)
     return TaskCost(base=plain, runtime=net - plain)

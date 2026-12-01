@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from ...log import Logger
+from ..current import _current_token
 from ..errors import StoppedError
 from ..runtime import Runtime
 from ..stop import StopToken
@@ -189,6 +190,15 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
             tracemalloc.stop()
     size = sum(d.size_diff for d in after.compare_to(before, "filename"))
     return size / count, started
+
+
+def _spawn_parent(tasks: Runtime) -> StopToken:
+    """The token a task spawned now on *tasks* derives from, as spawn() picks
+    it: the calling task's, or the runtime's root outside any task. What
+    held_children() holds a child on: the benches run in a task of their own
+    under scripts/runtime_bench.py, and on the root in the tests."""
+    parent = _current_token()
+    return tasks._root if parent is None else parent
 
 
 @contextlib.contextmanager

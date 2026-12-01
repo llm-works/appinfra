@@ -50,19 +50,27 @@ class _Hold:
 
     def __init__(self, pool: Pool, workers: int) -> None:
         """Hold the *workers* of *pool*: one held job each, all running by
-        the time this returns.
+        the time this returns. A hold that fails releases the workers it
+        took: a held job waits on the hold's event, which a stop of the pool
+        does not set.
 
         Raises:
             TimeoutError: If they are not all running within DUE seconds.
+            And whatever submit() raises.
         """
         self._release = threading.Event()
         arrivals = ThreadArrivals(workers)
-        self._jobs = [
-            pool.submit(_held, arrivals, self._release) for _ in range(workers)
-        ]
-        if not arrivals.all.wait(timeout=DUE):
+        try:
+            self._jobs = [
+                pool.submit(_held, arrivals, self._release) for _ in range(workers)
+            ]
+            if not arrivals.all.wait(timeout=DUE):
+                raise TimeoutError(
+                    f"{workers} held jobs did not all run in {DUE:.0f} s"
+                )
+        except BaseException:
             self.release()
-            raise TimeoutError(f"{workers} held jobs did not all run in {DUE:.0f} s")
+            raise
 
     def release(self) -> None:
         """Let the workers go on to the jobs queued behind the held ones."""
@@ -107,8 +115,10 @@ def _queued_cost(pool: Pool, count: int) -> float:
         tracemalloc.start()
     try:
         hold = _Hold(pool, 1)
-        warm = _queue(pool, count)
-        hold.release()
+        try:
+            warm = _queue(pool, count)
+        finally:
+            hold.release()
         _drain(warm)
         del warm
         hold = _Hold(pool, 1)
@@ -160,9 +170,12 @@ def _stop_rate(pool: Pool, count: int) -> float:
         hold.release()
         raise
     began = time.perf_counter()
-    for job in jobs:
-        job.cancel()
-    hold.release()
+    try:
+        for job in jobs:
+            job.cancel()
+    finally:
+        # After the cancels: the workers, released, end each job unrun
+        hold.release()
     for job in jobs:
         with contextlib.suppress(StoppedError):  # its cancel ended it: no result
             job.result(timeout=DUE)
