@@ -824,7 +824,9 @@ class TestLifetime:
                 rt.stop_service(runner, timeout=0.0)
             assert wait_until(lambda: log == ["first", "parent"], DUE)
             assert runner.state == State.STOPPING
-            assert runner.children == (parent.runners[1],)
+            # The first child leaves the children once the runtime's task has
+            # taken its teardown's end, after the teardown logged
+            assert wait_until(lambda: runner.children == (parent.runners[1],), DUE)
         finally:
             last.release.set()
         assert wait_until(lambda: rt.services == {}, DUE)
