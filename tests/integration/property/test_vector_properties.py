@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import random
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from appinfra.cas import Blob, MemoryStore, Repo, Vector
@@ -54,6 +54,8 @@ def _apply(
     size=st.sampled_from([0, 5, 300, 6000]),
     edits=st.lists(edit, min_size=1, max_size=8),
 )
+# An insert at the start of a one-leaf vector whose new chunk ends where the root begins
+@example(seed=0, size=5, edits=[(0.0, 0, [0] * 11, 370)])
 def test_edits_match_a_fresh_build(seed: int, size: int, edits: list) -> None:  # type: ignore[type-arg]
     """After any edits, the vector reads as the edited list and has its fresh-build root."""
     repo, pool, model = _setup(seed, size)

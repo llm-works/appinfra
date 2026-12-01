@@ -123,6 +123,8 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
+  the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an
   interval after each tick's start, or at once after a tick that overran it. It waited a full
   interval after each tick ended, so slow ticks lowered its rate.
