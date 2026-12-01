@@ -347,17 +347,19 @@ exit.
 ### Configuration
 
 Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides them in code, and
-`Factory` builds a runtime by name from a config's `runtime` section:
+`Factory` builds a runtime by name from a runtime section, an app config's `runtime`:
 
 ```python
 from appinfra.runtime import Config, Factory, ProcessConfig, Runtime
 
 rt = Runtime(lg)  # forkserver, a 2 s grace, a 5 s stop
 rt = Runtime(lg, Config(process=ProcessConfig(method="spawn"), stop_timeout=10.0))
-rt = Factory(lg).create()  # the defaults, logging as runtime
-rt = Factory(lg, config).create(
-    "compute"
-)  # config's runtime.compute, as runtime/compute
+
+# The defaults, logging as runtime
+rt = Factory(lg).create()
+
+# The section's compute entry, logging as runtime/compute
+rt = Factory(lg, config.runtime).create("compute")
 ```
 
 ```yaml
@@ -383,10 +385,11 @@ runtime:
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
-  `default`, which has the defaults when the config leaves it out, or has no `runtime` section
-- the config is any mapping: a plain dict, or an app's loaded config
+  `default`, which has the defaults when the section leaves it out
+- the section is any mapping of names to runtime configs: a plain dict, or an app config's
+  `runtime`; an app whose config may have none passes `config.get("runtime", {})`
 - `INFRA_RUNTIME_<NAME>_<KEY>` overrides a key the config declares, e.g.
-  `INFRA_RUNTIME_COMPUTE_PROCESS_METHOD=forkserver`, when the config given to `Factory` is loaded
+  `INFRA_RUNTIME_COMPUTE_PROCESS_METHOD=forkserver`, when the section given to `Factory` is loaded
   through `appinfra.config.Config` (an App's, `Config.from_path()`, `Config.from_spec()`), which
   applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/infra.yaml`
   declares a `default` runtime with every key, so `INFRA_RUNTIME_DEFAULT_...` works there out of
@@ -652,9 +655,8 @@ def render(path: str) -> int:  # module level: a worker imports it
 
 
 with Factory(lg).create() as rt:
-    sched = Scheduler(
-        rt
-    )  # the default policy; Scheduler(rt, SchedulerPolicy(...)) for another
+    # The default policy; Scheduler(rt, SchedulerPolicy(...)) for another
+    sched = Scheduler(rt)
     tasks = [sched.spawn(render, path) for path in paths]
     frames = [t.wait() for t in tasks]
 ```
@@ -690,10 +692,9 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no job coming or ending |
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
-otherwise. Each
-method answers from the `SchedulerLoad` it is given, at once: it runs on the runtime's loop
-thread, `lane()` on the spawning thread. A worker a policy retires gets no more jobs, drains
-what it has, and exits; `place()` returning a worker without a free slot is refused.
+otherwise. Each method answers from the `SchedulerLoad` it is given, at once: it runs on the
+runtime's loop thread, `lane()` on the spawning thread. A worker a policy retires gets no more
+jobs, drains what it has, and exits; `place()` returning a worker without a free slot is refused.
 
 ```python
 class OneWorker(SchedulerPolicy):
@@ -721,7 +722,7 @@ scheduler's decisions alone.
 |------|------|
 | `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `lg`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, grace, logs, stop timeout |
-| `Factory` | runtimes by name from a config's `runtime` section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
+| `Factory` | runtimes by name from a runtime section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |

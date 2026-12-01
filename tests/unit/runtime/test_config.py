@@ -88,38 +88,43 @@ class TestFromConfig:
 
 
 class TestFactory:
-    CONFIG = DotDict(
+    # An app config's runtime section, as Factory takes it
+    RUNTIMES = DotDict(
         {
             "runtime": {
                 "default": {"process": {"method": "forkserver"}},
                 "compute": {"process": {"method": "spawn"}, "stop_timeout": "30s"},
             }
         }
-    )
+    ).runtime
 
     def test_a_runtime_by_name_from_its_section(self) -> None:
         lg = LoggerFactory.create("/app", LogConfig.from_params(level="warning"))
-        rt = Factory(lg, self.CONFIG).create("compute")
+        rt = Factory(lg, self.RUNTIMES).create("compute")
         assert isinstance(rt, Runtime)
         assert rt.config.process.method == "spawn"
         assert rt.config.stop_timeout == 30.0
 
+    def test_a_plain_dict_is_a_section(self) -> None:
+        factory = Factory(MagicMock(), {"compute": {"stop_timeout": "30s"}})
+        assert factory.config("compute").stop_timeout == 30.0
+
     def test_the_name_defaults_to_default(self) -> None:
-        factory = Factory(MagicMock(), self.CONFIG)
+        factory = Factory(MagicMock(), self.RUNTIMES)
         assert factory.config() == Config()
 
     def test_an_unknown_name_is_refused_with_the_known_ones(self) -> None:
         with pytest.raises(KeyError, match="'compute', 'default'"):
-            Factory(MagicMock(), self.CONFIG).config("comptue")
+            Factory(MagicMock(), self.RUNTIMES).config("comptue")
 
-    def test_without_a_config_the_default_runtime_has_the_defaults(self) -> None:
+    def test_without_a_section_the_default_runtime_has_the_defaults(self) -> None:
         lg = LoggerFactory.create("/app", LogConfig.from_params(level="warning"))
         rt = Factory(lg).create()
         assert rt.config == Config()
         assert rt.lg.name == "/app/runtime"
 
-    def test_a_config_without_the_default_still_gives_it(self) -> None:
-        factory = Factory(MagicMock(), {"runtime": {"compute": {}}})
+    def test_a_section_without_the_default_still_gives_it(self) -> None:
+        factory = Factory(MagicMock(), {"compute": {}})
         assert factory.config() == Config()
 
     def test_a_named_runtime_must_be_declared(self) -> None:
@@ -132,5 +137,5 @@ class TestFactory:
     )
     def test_a_runtime_logs_under_its_own_topic(self, name: str, topic: str) -> None:
         lg = LoggerFactory.create("/app", LogConfig.from_params(level="warning"))
-        rt = Factory(lg, self.CONFIG).create(name)
+        rt = Factory(lg, self.RUNTIMES).create(name)
         assert rt.lg.name == topic
