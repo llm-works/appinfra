@@ -179,7 +179,7 @@ def _build_server_with_shutdown_callback(marker_path: Path) -> Any:
     """Build a server, on an OS-picked port, that writes a marker file on shutdown."""
     from appinfra.app.fastapi.builder.server import ServerBuilder
     from appinfra.log import Logger
-    from appinfra.subprocess import Lazy
+    from appinfra.runtime import Lazy
 
     lg = Logger("test-shutdown-callback")
     return (

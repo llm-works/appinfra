@@ -27,8 +27,7 @@ from appinfra.app.fastapi.runtime.adapter import (
     RouterDefinition,
 )
 from appinfra.app.fastapi.runtime.ipc import IPCChannel
-from appinfra.runtime import Chan
-from appinfra.subprocess import Lazy
+from appinfra.runtime import Chan, Lazy
 
 # Module-level factories used by Lazy tests. Must be importable via qualname
 # so the tests exercise the real importlib resolution path.
@@ -1361,7 +1360,7 @@ class TestLazy:
 
     def test_unset_pickle_preserves_identity(self):
         """UNSET sentinel must be the same object after pickle round-trip."""
-        from appinfra.subprocess.lazy import UNSET
+        from appinfra.runtime.lazy import UNSET
 
         restored = pickle.loads(pickle.dumps(UNSET))
         assert restored is UNSET

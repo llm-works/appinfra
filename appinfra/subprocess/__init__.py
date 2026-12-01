@@ -7,7 +7,7 @@ This module provides utilities for subprocess lifecycle management,
 including signal handling, config hot-reload, and graceful shutdown.
 """
 
+from ..runtime import Lazy
 from .context import SubprocessContext
-from .lazy import Lazy
 
 __all__ = ["Lazy", "SubprocessContext"]

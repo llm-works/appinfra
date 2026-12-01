@@ -38,7 +38,7 @@ from appinfra.app.fastapi.runtime.adapter import (
     LifecycleCallbackDefinition,
     RouteDefinition,
 )
-from appinfra.subprocess import Lazy
+from appinfra.runtime import Lazy
 
 
 def _make_nested_closure_handler() -> Any:

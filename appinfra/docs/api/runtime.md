@@ -148,6 +148,48 @@ memory (Linux), not its resident set, which counts the shared pages in every chi
 `detail()` reads the child at that moment: two calls can see it end in between, so keep one
 snapshot for the fields read together. Before the child has started, its `pid` is `None`.
 
+### Lazy
+
+A value that cannot be pickled (a nested closure, a live resource) cannot cross into a child.
+`Lazy` carries how to build it instead: the qualified name of a module-level factory, and a
+picklable config. The child imports the factory and calls it, so the value is made there.
+
+```python
+from appinfra.runtime import Lazy, Runtime
+
+
+def build_tick(config: TickConfig):  # module level: the child imports it
+    counter = {"n": 0}
+
+    def tick() -> int:  # a nested closure: does not pickle
+        counter["n"] += 1
+        return counter["n"]
+
+    return tick
+
+
+def run(lazy: Lazy) -> int:
+    tick = lazy.resolve()  # build_tick(config), called in the child
+    return sum(tick() for _ in range(3))
+
+
+if __name__ == "__main__":
+    with Runtime(lg) as rt:
+        lazy = Lazy("myapp.workers:build_tick", TickConfig(start=0))
+        print(rt.spawn(run, lazy, process=True).wait(timeout=10.0))
+```
+
+- `factory` is `"module.path:attr"`; `resolve()` raises `ValueError` for one without both parts
+- `config` is passed to the factory; left out, the factory is called with no argument, while an
+  explicit `None` is passed as `None`
+- needed under `forkserver` and `spawn` (the defaults from Python 3.14, and on macOS), which pickle
+  a child's arguments; under `fork` a closure crosses as is
+- parent state made after the child started, an `mp.Value` say, cannot cross `forkserver`, and
+  `Lazy` does not change that
+- the FastAPI layer takes `Lazy` for every handler, router, middleware, exception handler,
+  lifecycle callback and rate limiter: see
+  [FastAPI subprocess mode](fastapi.md#nested-closures-in-subprocess-mode)
+
 ### The Task handle
 
 | Member | Meaning |
@@ -598,6 +640,7 @@ stop is linked to the job's token.
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
+| `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
 | `TaskDone` | `(task_id, name, result, error)`, sent on `done` |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |

@@ -41,6 +41,7 @@ def test_the_runtime_exports_its_api() -> None:
         "Factory",
         "Group",
         "Job",
+        "Lazy",
         "Pool",
         "ProcessConfig",
         "ProcessDetail",

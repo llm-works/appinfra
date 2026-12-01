@@ -68,9 +68,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-# ``Lazy`` lives in appinfra.subprocess (parent→child boundary helper);
-# re-exported here as a convenience for FastAPI users.
-from ...subprocess import Lazy
+# ``Lazy`` lives in appinfra.runtime, next to the process tasks it crosses
+# into; re-exported here as a convenience for FastAPI users.
+from ...runtime import Lazy
 
 # Config classes are always available (no FastAPI dependency)
 from .config.api import ApiConfig

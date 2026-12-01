@@ -17,7 +17,7 @@ class _Unset:
 
     def __reduce__(self) -> tuple[object, tuple[()]]:
         # Import at call time so _get_unset (defined after UNSET) is available.
-        from appinfra.subprocess.lazy import _get_unset
+        from appinfra.runtime.lazy import _get_unset
 
         return (_get_unset, ())
 

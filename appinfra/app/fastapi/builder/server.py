@@ -21,9 +21,8 @@ if TYPE_CHECKING:
 
 from dataclasses import replace
 
-from ....runtime import Chan
+from ....runtime import Chan, Lazy
 from ....service import Runtime as ServiceRuntime
-from ....subprocess import Lazy
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from ..runtime.adapter import (

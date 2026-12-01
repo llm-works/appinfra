@@ -18,6 +18,7 @@ from .config import Config, ProcessConfig
 from .errors import ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
+from .lazy import Lazy
 from .pool import Job, Pool
 from .runtime import Runtime, process_context
 from .stop import StopToken
@@ -43,6 +44,7 @@ __all__ = [
     "Factory",
     "Group",
     "Job",
+    "Lazy",
     "Pool",
     "ProcessConfig",
     "ProcessDetail",
