@@ -390,7 +390,10 @@ class Vector:
             chunker.add(entry)
         cur = [_Frame(frame.node, frame.idx) for frame in upper]
         while True:
-            if cur[0].idx == 0 and not chunker.pending:
+            # A new chunk ends where an old node starts: from there on the level
+            # above keeps the old nodes. The root has no level above, so its
+            # entries are chunked on instead.
+            if cur[0].idx == 0 and not chunker.pending and len(cur) > 1:
                 return chunker.nodes, lower[1:], cur[1:]
             for entry in _entries(cur[0].node)[cur[0].idx :]:
                 chunker.add(entry)

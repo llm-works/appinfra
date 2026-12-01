@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
 
-from ....subprocess import Lazy
+from ....runtime import Lazy
 from ..runtime.adapter import (
     CORSDefinition,
     ExceptionHandlerDefinition,

@@ -38,9 +38,9 @@ class ConfigWatcher:
 
     Example:
         >>> from appinfra.config import ConfigWatcher
-        >>> from appinfra.log import LogConfigReloader
+        >>> from appinfra.log import ConfigReloader
         >>>
-        >>> reloader = LogConfigReloader(root_logger)
+        >>> reloader = ConfigReloader(root_logger)
         >>> watcher = ConfigWatcher(lg=logger, etc_dir="/etc/myapp")
         >>> watcher.configure("config.yaml", on_change=reloader)
         >>> watcher.start()
@@ -121,7 +121,7 @@ class ConfigWatcher:
             Self for method chaining
 
         Example:
-            >>> reloader = LogConfigReloader(root_logger)
+            >>> reloader = ConfigReloader(root_logger)
             >>> watcher.configure("config.yaml", on_change=reloader).start()
         """
         with self._lock:

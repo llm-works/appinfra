@@ -186,6 +186,19 @@ class TestCanonical:
                 repo, model[:at] + model[:CHUNK_MIN] + model[at:]
             )
 
+    def test_an_insert_ending_a_chunk_at_the_root_keeps_the_root(
+        self, repo: Repo
+    ) -> None:
+        """An insert at the start whose new chunk ends right where the old root's
+        entries begin: the root has no level above to keep them, so they are
+        chunked on, not dropped."""
+        plain, boundary = _blob_where(repo, False), _blob_where(repo, True)
+        model = _blobs(repo, 5)  # one leaf: the root
+        run = [plain] * (CHUNK_MIN - 1) + [boundary]  # closes a chunk on its last id
+        vector = Vector.build(repo, model).splice(0, 0, run)
+        assert list(vector) == run + model
+        assert vector == Vector.build(repo, run + model)
+
     def test_equal_lists_are_equal_vectors(self, repo: Repo) -> None:
         """Built at once or appended piece by piece: one root, equal and same hash."""
         ids = _blobs(repo, 3000)

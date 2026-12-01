@@ -151,7 +151,7 @@ Config File Change
        ↓ (debounced)
    ┌──────────────────────────────────────┐
    │  on_change callback invoked          │
-   │  (LogConfigReloader updates logger)  │
+   │  (ConfigReloader updates logger)  │
    ├──────────────────────────────────────┤
    │  Root Logger's Holder updated        │  ← Logging updates
    │  All child loggers share holder      │
@@ -163,7 +163,7 @@ Config File Change
 ```
 
 The `ConfigWatcher` is generic - it watches files and calls the `on_change` callback with the full
-config dict. The `LogConfigReloader` class (in `appinfra.log`) handles the logger-specific updates.
+config dict. The `ConfigReloader` class (in `appinfra.log`) handles the logger-specific updates.
 
 ### Accessing from Tools
 
@@ -223,96 +223,18 @@ watcher.remove_section_callback("proxy.plugins", on_plugins_changed)
 
 ## Hot-Reload in Child Processes
 
-When your application spawns child processes (e.g., background workers), each process needs its own
-config watcher since file watchers don't cross process boundaries.
+The watcher runs in the application's process and reloads that process's loggers. A runtime
+process task (`spawn(..., process=True)`, an isolated service) logs through the runtime's logger,
+which crosses to the child as it starts:
 
-### Using app.subprocess_context() (Recommended)
-
-The simplest approach uses the `app.subprocess_context()` helper, which creates the process's root
-logger, wires up config watching automatically, and destroys the root logger as the last step when
-the block exits, so a worker running several tasks can enter it once per task:
-
-```python
-import multiprocessing
-
-
-def worker_process(app):
-    """Worker that runs in a subprocess with hot-reload support."""
-    with app.subprocess_context() as ctx:
-        while ctx.running:
-            # Do work...
-            # Config changes are automatically applied
-            pass
-
-
-# Spawn the worker (app is available via fork)
-process = multiprocessing.Process(target=worker_process, args=(app,))
-process.start()
-```
-
-The helper:
-- Creates a fresh logger for the subprocess (forked memory is isolated)
-- Automatically uses `app._etc_dir` and `app._config_file`
-- Sets up `LogConfigReloader` to apply config changes
-
-### Using SubprocessContext Directly
-
-For more control, use `SubprocessContext` directly:
-
-```python
-from appinfra.subprocess import SubprocessContext
-from appinfra.log import LoggerFactory
-from appinfra.log.config import LogConfig
-
-
-def worker_process(etc_dir: str, config_file: str):
-    """Worker with manual subprocess setup."""
-    # Create logger for this subprocess
-    config = LogConfig.from_params(level="info", location=1)
-    lg = LoggerFactory.create_root(config)
-
-    with SubprocessContext(lg=lg, etc_dir=etc_dir, config_file=config_file) as ctx:
-        while ctx.running:
-            # Do work...
-            pass
-
-
-# Pass etc_dir and config_file from app
-etc_dir = getattr(app, "_etc_dir", None)
-config_file = getattr(app, "_config_file", None)
-process = multiprocessing.Process(target=worker_process, args=(etc_dir, config_file))
-```
-
-`SubprocessContext` provides:
-- **Signal handling**: Graceful shutdown on SIGTERM/SIGINT (sets `ctx.running = False`)
-- **Config watching**: Starts its own `ConfigWatcher` with `LogConfigReloader`
-- **Clean lifecycle**: Proper setup/teardown of infrastructure
-
-For blocking frameworks like uvicorn that handle their own signals:
-
-```python
-with SubprocessContext(
-    lg=lg, etc_dir=etc_dir, config_file=config_file, handle_signals=False
-):
-    uvicorn.run(app)  # uvicorn handles SIGTERM/SIGINT
-```
+- formatting follows a reload: the child's records are formatted by the parent's handlers
+- the parent's handler levels follow a reload too, and apply to the child's records: raising
+  the level filters a running child's records as well
+- the child's own level and topic rules are the ones it started with: a record below its
+  starting level is dropped in the child, so lowering the level, or a topic rule, reaches
+  only the children started after the reload
 
 ### Using Ticker for Periodic Tasks
-
-For subprocesses that run periodic tasks, combine `subprocess_context()` with `Ticker`:
-
-```python
-from appinfra.time import Ticker
-
-
-def worker_process(app):
-    """Worker that syncs data every 30 seconds."""
-    with app.subprocess_context() as ctx:
-        with Ticker(ctx.lg, secs=30) as ticker:
-            for tick in ticker:
-                sync_data()
-                # Stops gracefully on SIGTERM/SIGINT
-```
 
 The `Ticker` class supports three usage patterns:
 
@@ -393,16 +315,10 @@ app = (
 ### App Helper Methods
 
 ```python
-# Create SubprocessContext with fresh logger (recommended for child processes)
-with app.subprocess_context(handle_signals=True) as ctx:
-    while ctx.running:
-        # Do work...
-        pass
-
 # Create ConfigWatcher for manual hot-reload setup
 watcher = app.create_config_watcher()  # Returns None if not configured
 if watcher:
-    reloader = LogConfigReloader(lg)
+    reloader = ConfigReloader(lg)
     watcher.configure("config.yaml", on_change=reloader)
     watcher.start()
 ```
@@ -424,34 +340,14 @@ watcher.start()
 watcher.stop()
 ```
 
-### LogConfigReloader
+### ConfigReloader
 
 ```python
-from appinfra.log import LogConfigReloader
+from appinfra.log import ConfigReloader
 
 # Creates a callback that updates logger config
-reloader = LogConfigReloader(root_logger, section="logging")
+reloader = ConfigReloader(root_logger, section="logging")
 
 # Use with ConfigWatcher
 watcher.configure("config.yaml", on_change=reloader)
-```
-
-### SubprocessContext
-
-```python
-from appinfra.subprocess import SubprocessContext
-
-# Get etc_dir and config_file from app
-etc_dir = getattr(app, "_etc_dir", None)
-config_file = getattr(app, "_config_file", None)
-
-with SubprocessContext(
-    lg=logger,  # Logger for subprocess
-    etc_dir=etc_dir,  # Config directory (optional)
-    config_file=config_file,  # Config filename (optional)
-    handle_signals=True,  # Install SIGTERM/SIGINT handlers (default: True)
-) as ctx:
-    while ctx.running:  # False after signal received
-        # Do work...
-        pass
 ```

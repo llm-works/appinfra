@@ -357,10 +357,10 @@ class ConfigWatcher:
 
 ```python
 from appinfra.config import ConfigWatcher
-from appinfra.log import LogConfigReloader
+from appinfra.log import ConfigReloader
 
 # Create reloader callback for logging config
-reloader = LogConfigReloader(root_logger, section="logging")
+reloader = ConfigReloader(root_logger, section="logging")
 
 # Create and start watcher
 watcher = ConfigWatcher(lg=logger, etc_dir="/etc/myapp")
@@ -556,5 +556,5 @@ full `--etc-dir` semantics, and [`ConfigSpec`](#config-spec) for the resolution 
 - [Configuration Precedence](../guides/configuration-precedence.md) - Full precedence hierarchy (CLI > Env > YAML)
 - [Environment Variables](../guides/environment-variables.md) - Detailed env var documentation
 - [Utilities](utilities.md#dotdict) - DotDict base class
-- [Logging System](logging.md) - LogConfigReloader for hot-reload
+- [Logging System](logging.md) - ConfigReloader for hot-reload
 - [Hot-Reload Guide](../guides/hot-reload-logging.md) - Full hot-reload documentation

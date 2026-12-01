@@ -166,12 +166,12 @@ class LifecycleManager:
     ) -> Any:
         """Create and configure the config watcher."""
         from ...config import ConfigWatcher
-        from ...log import LogConfigReloader
+        from ...log import ConfigReloader
 
         debounce_ms = getattr(hot_reload_config, "debounce_ms", 500)
 
         assert self._logger is not None
-        reloader = LogConfigReloader(self._logger, section="logging")
+        reloader = ConfigReloader(self._logger, section="logging")
 
         assert self._lifecycle_logger is not None
         origin = getattr(self.application, "_origin", None)

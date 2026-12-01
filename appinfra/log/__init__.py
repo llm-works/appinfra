@@ -73,7 +73,7 @@ from .logger import Logger
 
 # Multiprocessing support
 from .mp import LogQueueListener, MPQueueHandler
-from .reloader import LogConfigReloader
+from .reloader import ConfigReloader
 
 # Define custom log levels for more granular debugging
 logging.TRACE = LogConstants.CUSTOM_LEVELS["TRACE"]  # type: ignore[attr-defined]
@@ -325,7 +325,7 @@ __all__ = [
     "LogConstants",
     "LogLevelManager",
     "LevelRule",
-    "LogConfigReloader",
+    "ConfigReloader",
     # Multiprocessing support
     "MPQueueHandler",
     "LogQueueListener",

@@ -3,18 +3,14 @@
 
 """Tests for Server runtime."""
 
-import gc
 import sys
-import threading
-import weakref
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
-from appinfra.runtime import Chan
-from appinfra.service import State
+from appinfra.runtime import Chan, StoppedError
 
 
 class TestServer:
@@ -140,10 +136,14 @@ def _subprocess_server(config: ApiConfig | None = None, **kwargs):
     )
 
 
-def _runner(state: State, can_restart: bool = False) -> MagicMock:
+def _runner(server, runtime: MagicMock, in_runtime: bool) -> MagicMock:
+    """*server*'s last runner, still among *runtime*'s services (running, or
+    waiting out a restart) or gone from them (left for good)."""
     runner = MagicMock()
-    runner.state = state
-    runner.can_restart = can_restart
+    runner.name = "uvicorn-test"
+    runtime.services = {runner.name: runner} if in_runtime else {}
+    server._runtime = runtime
+    server._runner = runner
     return runner
 
 
@@ -162,15 +162,16 @@ class TestServerSubprocessMode:
 
     def test_start_subprocess_raises_if_running(self, runtime_deps):
         server = _subprocess_server()
-        server._runner = _runner(State.RUNNING)
+        _runner(server, runtime_deps["runtime"], in_runtime=True)
 
         with pytest.raises(RuntimeError, match="already running"):
             server.start_subprocess()
 
-    def test_a_settled_server_starts_again(self, runtime_deps):
-        """Failed with no restart left, the server can be started anew."""
+    def test_a_server_gone_from_its_runtime_starts_again(self, runtime_deps):
+        """Left its runtime for good (failed with no restart left, say), the
+        server can be started anew."""
         server = _subprocess_server()
-        server._runner = _runner(State.FAILED, can_restart=False)
+        _runner(server, runtime_deps["runtime"], in_runtime=False)
 
         server.start_subprocess()
 
@@ -438,14 +439,14 @@ class TestServerRun:
         return _subprocess_server()
 
     def test_process_is_the_current_runs(self, server):
-        runner = _runner(State.RUNNING)
+        runner = MagicMock()
         server._runner = runner
 
         assert server.process is runner.task.process
 
     def test_no_task_no_process(self, server):
         """Between a crash and its restart, or in setup: no subprocess."""
-        runner = _runner(State.FAILED, can_restart=True)
+        runner = MagicMock()
         runner.task = None
         server._runner = runner
 
@@ -455,7 +456,7 @@ class TestServerRun:
 
     @pytest.mark.parametrize("alive", [True, False])
     def test_pid_and_is_running_read_the_current_detail(self, server, alive):
-        runner = _runner(State.RUNNING)
+        runner = MagicMock()
         detail = runner.task.process.detail.return_value
         detail.pid, detail.alive = 4321, alive
         server._runner = runner
@@ -477,64 +478,17 @@ class TestServerValidation:
         with pytest.raises(RuntimeError, match="subprocess mode"):
             server._validate_subprocess_mode()
 
-    @pytest.mark.parametrize(
-        "runner",
-        [_runner(State.STARTING), _runner(State.FAILED, can_restart=True)],
-        ids=["starting", "restart-pending"],
-    )
-    def test_validate_subprocess_mode_already_running(self, runtime_deps, runner):
+    def test_validate_subprocess_mode_already_running(self, runtime_deps):
+        """Still among its runtime's services, starting or waiting out a
+        restart: the runtime's answer, whatever state the runner shows."""
         server = _subprocess_server()
-        server._runner = runner
+        _runner(server, runtime_deps["runtime"], in_runtime=True)
 
         with pytest.raises(RuntimeError, match="already running"):
             server._validate_subprocess_mode()
 
     def test_validate_subprocess_mode_passes(self, runtime_deps):
         _subprocess_server()._validate_subprocess_mode()
-
-
-class TestSettled:
-    @pytest.mark.parametrize(
-        ("state", "can_restart", "settled"),
-        [
-            (State.STOPPED, False, True),
-            (State.DONE, False, True),
-            (State.FAILED, False, True),
-            (State.FAILED, True, False),
-            (State.RUNNING, False, False),
-            (State.STARTING, False, False),
-        ],
-    )
-    def test_settled_is_for_good(self, state, can_restart, settled):
-        """Stopped, done, or failed with no restart left; a failure with
-        restarts left is not."""
-        from appinfra.app.fastapi.runtime.server import _settled
-
-        assert _settled(_runner(state, can_restart)) is settled
-
-    def test_the_settle_wait_keeps_its_runner_in_no_cycle(self):
-        """The hook _wait_settled() leaves on the runner holds it weakly: once
-        dropped, the runner, its service and what that holds are freed at
-        once, not whenever the cyclic GC next runs."""
-        from appinfra.app.fastapi.runtime.server import _wait_settled
-        from appinfra.service import Runner, Service
-
-        class Idle(Service):
-            name = "idle"
-
-            def run(self) -> None:
-                """Never run: the runner is made settled."""
-
-        runner = Runner(Idle())
-        runner._state = State.STOPPED  # Private: settled, so the wait returns
-        freed = weakref.ref(runner)
-        gc.disable()
-        try:
-            _wait_settled(runner)
-            del runner
-            assert freed() is None, "held by a cycle through its hook"
-        finally:
-            gc.enable()
 
 
 class TestBuildUvicornLogConfig:
@@ -575,53 +529,42 @@ class TestBuildUvicornLogConfig:
 class TestServerStart:
     """Tests for server start methods."""
 
-    def test_start_returns_once_settled_and_stops(self, runtime_deps):
-        """Blocking start() in subprocess mode: a run already settled returns
-        at once, and the server is stopped."""
+    def test_start_returns_once_the_server_has_left_and_stops(self, runtime_deps):
+        """Blocking start() in subprocess mode waits on the runner's result():
+        once it returns, the server is stopped."""
         server = _subprocess_server()
-        runtime_deps["runtime"].spawn.return_value = _runner(State.DONE)
+        runner = runtime_deps["runtime"].spawn.return_value
 
         with patch.object(server, "stop", wraps=server.stop) as stop:
             server.start()
 
+        runner.result.assert_called_once_with()
         stop.assert_called_once()
 
-    def test_start_wakes_on_a_settling_transition(self, runtime_deps):
-        """The state hook ends the wait: the runner settles while start()
-        waits, and the hook it registered sets the event the wait is on."""
-        runner = _runner(State.RUNNING)
-        hooks: list = []
-        runner.on_state_change.side_effect = hooks.append
-        runtime_deps["runtime"].spawn.return_value = runner
-        waited: list[bool] = []
+    def test_a_stop_ends_a_blocking_start_quietly(self, runtime_deps):
+        """A stop() ends the run: result() raises StoppedError, start() returns."""
+        runtime_deps["runtime"].spawn.return_value.result.side_effect = StoppedError()
 
-        class SettlesOnWait(threading.Event):
-            """The runner stops once the wait begins; its hooks hear of it."""
+        _subprocess_server().start()
 
-            def wait(self, timeout: float | None = None) -> bool:
-                waited.append(True)
-                runner.state = State.STOPPED
-                for hook in hooks:
-                    hook("uvicorn-test", State.RUNNING, State.STOPPED)
-                assert self.is_set(), "the hook did not wake the wait"
-                return True
+    def test_a_server_that_failed_for_good_fails_a_blocking_start(self, runtime_deps):
+        """No restart left: start() raises what the server failed with, and
+        stops the server still."""
+        server = _subprocess_server()
+        runtime = runtime_deps["runtime"]
+        runtime.spawn.return_value.result.side_effect = RuntimeError("crashed")
 
-        with patch("appinfra.app.fastapi.runtime.server.Event", SettlesOnWait):
-            _subprocess_server().start()
+        with pytest.raises(RuntimeError, match="crashed"):
+            server.start()
 
-        assert waited, "start() returned before it waited"
+        runtime.stop.assert_called_once()
 
     def test_ctrl_c_while_blocking_stops_the_server(self, runtime_deps):
         server = _subprocess_server()
         runtime = runtime_deps["runtime"]
+        runtime.spawn.return_value.result.side_effect = KeyboardInterrupt
 
-        with (
-            patch(
-                "appinfra.app.fastapi.runtime.server._wait_settled",
-                side_effect=KeyboardInterrupt,
-            ),
-            pytest.raises(KeyboardInterrupt),
-        ):
+        with pytest.raises(KeyboardInterrupt):
             server.start()
 
         runtime.stop_service.assert_called_once()

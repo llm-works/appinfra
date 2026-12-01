@@ -61,6 +61,9 @@ For API stability guarantees and deprecation policy, see
   `server.response_queue`. Messages need no `id`; `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
+- The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with
+  once it has no restart left, instead of returning.
+- **Breaking:** `appinfra.log.LogConfigReloader` is renamed `ConfigReloader`.
 - `make check.ci` gives each pytest run `APPINFRA_PYTEST_WORKERS` workers (default: one per CPU),
   since its stages run one after another; `make check` keeps its worker shares.
 - `make test.coverage` (and its `.v` / `.html` / `.json` variants) and `make check` measure with
@@ -95,6 +98,9 @@ For API stability guarantees and deprecation policy, see
   expressions with it.
 
 ### Removed
+- **Breaking:** `appinfra.subprocess`: `Lazy` is `appinfra.runtime.Lazy`; `SubprocessContext`,
+  `App.subprocess_context()` and `ApiConfig.etc_dir`/`config_file` are gone. A runtime process
+  task stops through its token; its logging follows a reload when started after it.
 - **Breaking:** the FastAPI server's start method (`ApiConfig.start_method`,
   `.subprocess.with_start_method()`): its subprocess starts as every process task does.
 - **Breaking:** `ThreadRunner`, `ProcessRunner`, `RunnerFactory` and `RunnerWithChannel` from
@@ -117,6 +123,8 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
+  the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an
   interval after each tick's start, or at once after a tick that overran it. It waited a full
   interval after each tick ended, so slow ticks lowered its rate.

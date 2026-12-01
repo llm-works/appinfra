@@ -7,7 +7,7 @@ Invariant for new *Definition* dataclasses that carry a callable field
 (handler, router, callback, middleware class, rate limiter, etc.):
 
     1. The callable field's type MUST include ``| Lazy`` (imported from
-       ``appinfra.subprocess``).
+       ``appinfra.runtime``).
     2. ``FastAPIAdapter._resolve_lazy`` MUST resolve that field in the same
        pass that walks the other definition lists.
 
@@ -25,7 +25,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from ....subprocess import Lazy
+from ....runtime import Lazy
 from ..config.api import ApiConfig
 from ..ratelimit.interface import RateLimiter
 

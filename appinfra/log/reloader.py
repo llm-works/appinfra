@@ -4,7 +4,7 @@
 """
 Log configuration reloader for hot-reload support.
 
-This module provides the LogConfigReloader class that handles updating
+This module provides the ConfigReloader class that handles updating
 logger configuration when config files change. It is designed to be used
 as a callback for ConfigWatcher.
 """
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .logger import Logger
 
 
-class LogConfigReloader:
+class ConfigReloader:
     """
     Handles logger config updates from config file changes.
 
@@ -28,10 +28,10 @@ class LogConfigReloader:
     level changes.
 
     Example:
-        >>> from appinfra.log import LogConfigReloader
+        >>> from appinfra.log import ConfigReloader
         >>> from appinfra.config import ConfigWatcher
         >>>
-        >>> reloader = LogConfigReloader(root_logger, section="logging")
+        >>> reloader = ConfigReloader(root_logger, section="logging")
         >>> watcher = ConfigWatcher(lg=lifecycle_logger)
         >>> watcher.configure(config_path, on_change=reloader)
         >>> watcher.start()

@@ -480,7 +480,7 @@ definitions it holds, when the process starts. Route handlers, routers, middlewa
 anything constructed via a nested function or local class — cannot cross that boundary: the
 pickle protocol rejects any callable whose qualname contains `<locals>`.
 
-Wrap such values in [`Lazy`](subprocess.md#lazy) to defer construction to the child process:
+Wrap such values in [`Lazy`](runtime.md#lazy) to defer construction to the child process:
 
 ```python
 from appinfra.app.fastapi import ServerBuilder, Lazy
@@ -512,7 +512,7 @@ child during `FastAPIAdapter.build()`, so the closure never pickles.
 
 **Unsupported:** parent state created *after* subprocess spawn (e.g. an `mp.Value` shared
 post-spawn) cannot cross `spawn` at all — `Lazy` is not a workaround for that. See
-[`appinfra.subprocess.Lazy`](subprocess.md#lazy) for the full contract.
+[`appinfra.runtime.Lazy`](runtime.md#lazy) for the full contract.
 
 ### Uvicorn Configuration
 
@@ -559,7 +559,7 @@ server.pid  # Current run's pid, or None (subprocess mode)
 server.is_running  # True while the current run's subprocess is alive
 
 # Methods
-server.start()  # Run server (blocking; in subprocess mode, until it ends for good)
+server.start()  # Blocking; subprocess mode: until it ends for good, raising its failure
 server.start_subprocess()  # Start in subprocess (non-blocking, returns once serving)
 server.stop()  # Stop subprocess
 ```

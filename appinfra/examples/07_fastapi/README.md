@@ -108,5 +108,5 @@ kill -9 <PID>
 
 - [FastAPI API Reference](../../docs/api/fastapi.md) - Complete API documentation
 - [Service Framework](../../docs/api/service.md) - Service orchestration
-- [Subprocess Management](../../docs/api/subprocess.md) - Process lifecycle
+- [Runtime](../../docs/api/runtime.md) - Process tasks, and `Lazy` for values built in the child
 - [Main README](../README.md) - Full examples index
