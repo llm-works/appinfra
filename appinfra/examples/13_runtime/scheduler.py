@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from appinfra.app import App, AppBuilder
 from appinfra.log import Logger
-from appinfra.runtime import Factory, Scheduler
+from appinfra.runtime import Factory, Scheduler, SchedulerPolicy
 
 
 def burn(seconds: float) -> tuple[int, int]:
@@ -63,9 +63,13 @@ class SchedulerApp(App):
 
     def add_args(self) -> None:
         super().add_args()
-        cores = os.cpu_count() or 2
+        # One job per worker the default policy runs at once
         self.parser.add_argument(
-            "-j", "--jobs", type=int, default=max(1, cores - 1), help="jobs to run"
+            "-j",
+            "--jobs",
+            type=int,
+            default=SchedulerPolicy().max_workers,
+            help="jobs to run",
         )
         self.parser.add_argument(
             "-s", "--seconds", type=float, default=3.0, help="CPU seconds per job"

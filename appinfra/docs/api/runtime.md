@@ -654,11 +654,12 @@ def render(path: str) -> int:  # module level: a worker imports it
     ...
 
 
-with Factory(lg).create() as rt:
-    # The default policy; Scheduler(rt, SchedulerPolicy(...)) for another
-    sched = Scheduler(rt)
-    tasks = [sched.spawn(render, path) for path in paths]
-    frames = [t.wait() for t in tasks]
+if __name__ == "__main__":
+    with Factory(lg).create() as rt:
+        # The default policy; Scheduler(rt, SchedulerPolicy(...)) for another
+        sched = Scheduler(rt)
+        tasks = [sched.spawn(render, path) for path in paths]
+        frames = [t.wait() for t in tasks]
 ```
 
 - `spawn(fn, *args, name=None, done=None)` returns a `Task` at once, a task of the scheduling

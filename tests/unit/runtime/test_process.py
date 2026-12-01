@@ -24,7 +24,7 @@ async def parked() -> None:
 
 
 async def ticks() -> AsyncIterator[int]:
-    """An async generator function: what it returns needs a loop too."""
+    """An async generator function: no task runs one, a process's least."""
     yield 1
 
 
@@ -35,10 +35,17 @@ class AsyncCallable:
         """Nothing to do."""
 
 
-@pytest.mark.parametrize("fn", [parked, ticks, AsyncCallable()])
-def test_an_async_callable_is_refused_a_process(fn: Any) -> None:
+@pytest.mark.parametrize(
+    ("fn", "why"),
+    [
+        (parked, "not in a process"),
+        (AsyncCallable(), "not in a process"),
+        (ticks, "async generator"),
+    ],
+)
+def test_an_async_callable_is_refused_a_process(fn: Any, why: str) -> None:
     """Refused by spawn() itself: the runtime here is not even running."""
-    with pytest.raises(TypeError, match="not in a process"):
+    with pytest.raises(TypeError, match=why):
         Runtime(MagicMock()).spawn(fn, process=True)
 
 

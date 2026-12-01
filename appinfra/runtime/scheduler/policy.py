@@ -61,8 +61,14 @@ class Load:
 
 
 def _cores_but_one() -> int:
-    """Every core but one, which the scheduling process keeps."""
-    return max(1, (os.cpu_count() or 2) - 1)
+    """Every core this process may run on but one, which the scheduling
+    process keeps: its CPU affinity where the platform has one (Linux; a
+    cpuset or taskset limits it), else every core of the machine."""
+    if hasattr(os, "sched_getaffinity"):
+        cores = len(os.sched_getaffinity(0))
+    else:
+        cores = os.cpu_count() or 2
+    return max(1, cores - 1)
 
 
 @dataclass(frozen=True)

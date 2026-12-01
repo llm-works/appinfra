@@ -92,10 +92,15 @@ def work(
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
     """A sync runner, on a thread: job after job from *lane* until it is
-    closed and drained, each a task of its own, waited for here."""
+    closed and drained, each a task of its own, waited for here. A job the
+    worker's runtime refuses to spawn fails with why; the runner goes on."""
     for job in lane:
         jid = job[0]
-        task = running.start(job)
+        try:
+            task = running.start(job)
+        except Exception as e:
+            _report(events, jid, None, e)
+            continue
         if task is None:
             _report(events, jid, None, StoppedError(f"job {jid} was cancelled"))
             continue
@@ -112,7 +117,11 @@ async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> N
     """An async runner, on the worker's loop: as _run_sync(), awaiting."""
     async for job in lane:
         jid = job[0]
-        task = running.start(job)
+        try:
+            task = running.start(job)
+        except Exception as e:
+            await _areport(events, jid, None, e)
+            continue
         if task is None:
             await _areport(events, jid, None, StoppedError(f"job {jid} was cancelled"))
             continue

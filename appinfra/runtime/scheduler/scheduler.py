@@ -29,6 +29,19 @@ from ..stop import StopToken
 from .policy import DEFAULT_POLICY, Lane, Load, Policy, WorkerLoad
 from .worker import CANCEL, DONE, READY, Job, work
 
+# Workers in a row that end before they are ready, none ready between, at
+# which the scheduler stops: whatever kills them is not going away, and the
+# jobs waiting would wait for good while one worker after another starts
+_UNSTARTED_LIMIT = 3
+
+
+class _WorkersNeverReadyError(Exception):
+    """Ends the serving task: workers keep ending before they are ready."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(f"{_UNSTARTED_LIMIT} workers ended before they were ready")
+        self.cause = cause  # what ended the last of them
+
 
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
@@ -107,6 +120,9 @@ class Scheduler:
         frames = [t.wait() for t in tasks]
     """
 
+    # The call each worker process runs
+    _worker = staticmethod(work)
+
     def __init__(
         self, rt: Runtime, policy: Policy = DEFAULT_POLICY, *, name: str = "sched"
     ) -> None:
@@ -125,6 +141,7 @@ class Scheduler:
         self._jobs: dict[int, _Job] = {}
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
+        self._unstarted = 0  # workers in a row that ended before ready
         self._closed = False
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
         # What the serving task and every worker derive from, given
@@ -163,7 +180,9 @@ class Scheduler:
 
     def stop(self) -> None:
         """Stop the workers and fail the jobs not ended with StoppedError;
-        spawn() refuses from now on. Returns at once."""
+        spawn() refuses from now on. A worker still running the runtime's
+        stop_timeout on, its job ignoring its token, is ended by force, as
+        the runtime's stop() ends a process task. Returns at once."""
         self._closed = True
         self._serving.cancel()
 
@@ -172,17 +191,31 @@ class Scheduler:
     async def _serve(self) -> None:
         """The workers' events, until stopped: each updates the state and
         dispatches. Between events, waits no longer than the policy's next
-        check."""
+        check. Workers that keep ending before they are ready stop it too,
+        the jobs not ended failing with what ended the last of them; so does
+        an error here, a policy's or a worker's spawn, the jobs failing with
+        it. Either is logged: nothing waits for this task."""
+        error: BaseException = StoppedError("the scheduler is stopped")
         try:
             self._dispatch()
             while True:
                 wait = self._policy.next_check(self._loaded())
-                with contextlib.suppress(TimeoutError):
-                    self._on(await self._events.arecv(timeout=wait))
+                try:
+                    event = await self._events.arecv(timeout=wait)
+                except TimeoutError:  # The policy's next check is due
+                    pass
+                else:
+                    self._on(event)
                 self._retire()
                 self._snapshot = self._loaded()
+        except _WorkersNeverReadyError as e:
+            error = e.cause
+            self._lg.warning(str(e), extra={"exception": e.cause})
+        except Exception as e:  # The scheduler cannot go on: its jobs fail with it
+            error = e
+            self._lg.warning("scheduler failed", extra={"exception": e})
         finally:
-            self._shut_down()
+            self._shut_down(error)
 
     async def _run(self, job: _Job) -> Any:
         """A job's Task: queue it, then wait for its outcome."""
@@ -259,7 +292,7 @@ class Scheduler:
         }
         control: Chan[tuple[str, int]] = Chan(None, process=True)
         task = self._rt.spawn(
-            work,
+            self._worker,
             wid,
             (lanes[Lane.SYNC], lanes[Lane.ASYNC]),
             control,
@@ -283,6 +316,7 @@ class Scheduler:
             w = self._workers.get(event[1])
             if w is not None:
                 w.ready, w.idle_since = True, time.monotonic()
+                self._unstarted = 0
                 self._lg.trace("worker ready", extra={"worker": w.id})
         elif event[0] == DONE:
             _, jid, result, error = event
@@ -313,7 +347,12 @@ class Scheduler:
 
     def _worker_ended(self, end: TaskDone) -> None:
         """A worker's process task ended: retired, stopped, or dead. Its jobs
-        not ended fail with what ended it."""
+        not ended fail with what ended it.
+
+        Raises:
+            _WorkersNeverReadyError: If it is the last of _UNSTARTED_LIMIT workers in
+                a row to end before it was ready.
+        """
         wid = self._by_task.pop(end.task_id, None)
         w = self._workers.pop(wid, None) if wid is not None else None
         if w is None:
@@ -327,6 +366,10 @@ class Scheduler:
             job = self._jobs.get(jid)
             if job is not None:
                 self._finish(job, None, error)
+        if not w.ready and not w.retiring:
+            self._unstarted += 1
+            if self._unstarted >= _UNSTARTED_LIMIT:
+                raise _WorkersNeverReadyError(error)
 
     def _retire(self) -> None:
         """Close the workers the policy retires: each drains, then exits."""
@@ -356,14 +399,14 @@ class Scheduler:
         if job.future is not None and not job.future.done():
             job.future.set_result((result, error))
 
-    def _shut_down(self) -> None:
-        """Stop every worker and fail every job not ended."""
+    def _shut_down(self, error: BaseException) -> None:
+        """Stop every worker, ending by force one still running the runtime's
+        stop_timeout on, and fail every job not ended with *error*."""
         self._closed = True
         for w in self._workers.values():
-            w.task.cancel()
-        stopped = StoppedError("the scheduler is stopped")
+            w.task.stop(self._rt.config.stop_timeout)
         for job in list(self._jobs.values()):
-            self._finish(job, None, stopped)
+            self._finish(job, None, error)
         for queue in self._queued.values():
             queue.clear()
         self._events.close()

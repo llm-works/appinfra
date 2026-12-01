@@ -9,7 +9,8 @@ from __future__ import annotations
 import contextlib
 import os
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -18,6 +19,8 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
+    Config,
+    ProcessConfig,
     ProcessExitError,
     Runtime,
     Scheduler,
@@ -58,6 +61,18 @@ async def apid() -> int:
     return os.getpid()
 
 
+class PidCallable:
+    """A job that is an object whose __call__ is a coroutine function."""
+
+    async def __call__(self) -> int:
+        return os.getpid()
+
+
+async def ticks() -> AsyncIterator[int]:
+    """An async generator function: no result for a job to end with."""
+    yield 1
+
+
 def held(report: Chan[int], gate: Chan[None]) -> int:
     """Report this worker's pid, then wait for the gate to close."""
     report.send(os.getpid(), timeout=DUE)
@@ -76,6 +91,15 @@ async def aheld(report: Chan[int], gate: Chan[None]) -> int:
 def until_stopped(report: Chan[int]) -> bool:
     report.send(os.getpid(), timeout=DUE)
     return this_task().token.wait(DUE)
+
+
+def spins(report: Chan[int]) -> None:
+    """Report this worker's pid, then hold its core without ever looking at
+    its token; for DUE seconds at most, the failure path."""
+    report.send(os.getpid(), timeout=DUE)
+    deadline = time.monotonic() + DUE
+    while time.monotonic() < deadline:
+        pass
 
 
 def fails() -> None:
@@ -111,6 +135,20 @@ class TestPlacement:
     def test_a_job_runs_in_a_worker_not_here(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert sched.spawn(apid).wait(DUE) != os.getpid()
+
+    def test_an_object_whose_call_is_async_is_awaited_in_its_worker(
+        self, rt: Runtime
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        assert sched.spawn(PidCallable()).wait(DUE) != os.getpid()
+
+    def test_a_job_its_worker_refuses_fails_and_the_worker_goes_on(
+        self, rt: Runtime
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="async generator"):
+            sched.spawn(ticks).wait(DUE)
         assert sched.spawn(apid).wait(DUE) != os.getpid()
 
     def test_sync_jobs_take_one_worker_each(self, rt: Runtime) -> None:
@@ -189,6 +227,67 @@ class TestEnds:
             sched.spawn(dies).wait(DUE)
         assert sched.spawn(pid).wait(DUE) > 0
 
+    def test_workers_that_never_get_ready_stop_the_scheduler(self, rt: Runtime) -> None:
+        """A worker dead before it is ready has no job to fail: the jobs
+        waiting for one fail once several in a row have, and no more start."""
+        sched = NoWorkerStarts(rt, SchedulerPolicy(max_workers=1))
+        with pytest.raises(ProcessExitError):
+            sched.spawn(pid).wait(DUE)
+        assert sched.started == 3
+        with pytest.raises(RuntimeError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_an_error_serving_fails_the_jobs_with_it(self, rt: Runtime) -> None:
+        """A policy's error on the serving task stops the scheduler, the jobs
+        failing with it, not with a stop that hides it."""
+        sched = Scheduler(rt, FailingRetire(max_workers=1))
+        with pytest.raises(ValueError, match="retire failed"):
+            sched.spawn(pid).wait(DUE)
+        with pytest.raises(RuntimeError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_a_timeout_serving_is_an_error_not_a_quiet_wait(self, rt: Runtime) -> None:
+        """Only the wait for an event times out quietly: a TimeoutError from
+        a policy fails the jobs as any error does."""
+        sched = Scheduler(rt, TimingOutPlace(max_workers=1))
+        with pytest.raises(TimeoutError, match="place failed"):
+            sched.spawn(pid).wait(DUE)
+
+
+class FailingRetire(SchedulerPolicy):
+    """A policy with a bug: retire() raises, on the serving task."""
+
+    def retire(self, load: SchedulerLoad) -> list[int]:
+        raise ValueError("retire failed")
+
+
+class TimingOutPlace(SchedulerPolicy):
+    """A policy whose place() times out once a worker is ready to take a job."""
+
+    def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+        if any(w.ready for w in load.workers):
+            raise TimeoutError("place failed")
+        return None
+
+
+def exit_now(*args: Any) -> None:
+    """A worker's call that exits before it is ready."""
+    os._exit(3)
+
+
+class NoWorkerStarts(Scheduler):
+    """A scheduler whose every worker exits before it is ready."""
+
+    _worker = staticmethod(exit_now)
+
+    def __init__(self, rt: Runtime, policy: SchedulerPolicy) -> None:
+        self.started = 0
+        super().__init__(rt, policy)
+
+    def _start_worker(self) -> None:
+        self.started += 1
+        super()._start_worker()
+
 
 class TestCancel:
     def test_a_queued_job_cancelled_never_runs(self, rt: Runtime) -> None:
@@ -232,6 +331,19 @@ class TestStop:
                 t.wait(DUE)
         with pytest.raises(RuntimeError, match="stopped"):
             sched.spawn(pid)
+
+    def test_stop_ends_a_worker_whose_job_ignores_its_token(self) -> None:
+        """Past the runtime's stop_timeout, the worker is ended by force."""
+        config = Config(stop_timeout=0.2, process=ProcessConfig(grace=0.2))
+        lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        with Runtime(lg, config) as quick:
+            sched = scheduler(quick, max_workers=1)
+            report: Chan[int] = Chan(None, process=True)
+            sched.spawn(spins, report)
+            drain(report, 1)
+            (worker,) = sched._workers.values()
+            sched.stop()
+            until(lambda: not worker.task.alive())
 
 
 class TestRefused:

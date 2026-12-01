@@ -6,6 +6,8 @@ to, when workers start and retire. Pure decisions over a Load snapshot."""
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from appinfra.runtime.scheduler import Lane, Load, Policy, WorkerLoad
@@ -43,6 +45,25 @@ async def coro(n: int) -> int:
 
 class AsyncCallable:
     async def __call__(self) -> None: ...
+
+
+class TestDefaults:
+    def test_max_workers_counts_the_cores_the_process_may_run_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Limited to 2 of a 64-core machine's CPUs, as a cpuset or taskset
+        does: every one of those 2 but one."""
+        monkeypatch.setattr(os, "cpu_count", lambda: 64)
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+        assert Policy().max_workers == 1
+
+    def test_max_workers_without_an_affinity_counts_every_core(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A platform without CPU affinity, as macOS."""
+        monkeypatch.setattr(os, "cpu_count", lambda: 8)
+        monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+        assert Policy().max_workers == 7
 
 
 class TestLane:

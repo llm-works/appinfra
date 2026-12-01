@@ -14,14 +14,27 @@ def _async_callable(fn: Callable[..., Any]) -> bool:
     """True if calling *fn* makes something only a loop can run: a coroutine
     function or an async generator function, or an object whose __call__ is
     one."""
+    return _makes_coroutine(fn) or _makes_async_gen(fn)
 
-    def is_async(f: object) -> bool:
-        return inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f)
 
-    if is_async(fn):
+def _makes_coroutine(fn: Callable[..., Any]) -> bool:
+    """True if calling *fn* makes a coroutine: a coroutine function, or an
+    object whose __call__ is one."""
+    return _is_or_calls(fn, inspect.iscoroutinefunction)
+
+
+def _makes_async_gen(fn: Callable[..., Any]) -> bool:
+    """True if calling *fn* makes an async generator: an async generator
+    function, or an object whose __call__ is one."""
+    return _is_or_calls(fn, inspect.isasyncgenfunction)
+
+
+def _is_or_calls(fn: Callable[..., Any], test: Callable[[object], bool]) -> bool:
+    """True if *test* holds for *fn*, or for the __call__ of an object."""
+    if test(fn):
         return True
     call = getattr(type(fn), "__call__", None)
-    return not inspect.isfunction(fn) and is_async(call)
+    return not inspect.isfunction(fn) and test(call)
 
 
 def _task_name(name: object) -> str | None:
