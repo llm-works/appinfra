@@ -559,7 +559,8 @@ server.pid  # Current run's pid, or None (subprocess mode)
 server.is_running  # True while the current run's subprocess is alive
 
 # Methods
-server.start()  # Run server (blocking; in subprocess mode, until it ends for good)
+server.start()  # Run server (blocking; in subprocess mode, until it ends for good,
+                # raising what it failed with once no restart is left)
 server.start_subprocess()  # Start in subprocess (non-blocking, returns once serving)
 server.stop()  # Stop subprocess
 ```
