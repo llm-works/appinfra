@@ -117,6 +117,9 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an
+  interval after each tick's start, or at once after a tick that overran it. It waited a full
+  interval after each tick ended, so slow ticks lowered its rate.
 - `size_str()` shows a size below a kilobyte as whole bytes, a fraction rounded: `precise=True`
   printed `815.000B`, and a fraction showed as `500.7B`.
 - `make pg.server.up.repl` starts from any project, not only from the appinfra repo: the

@@ -5,7 +5,7 @@
 runtime makes for each run of a process task. Objects a process hands across
 it (a Chan made with process=True) stay in that process, their home; the
 other side holds proxies, whose operations reach the home as calls and come
-back as results. The home pushes to proxies that keep a copy.
+back as results.
 
 Frames:
     Call     proxy -> home   an operation on an object, with its timeout
@@ -17,7 +17,6 @@ Frames:
     Taken    proxy -> home   a value received was kept (or dropped): every
                              receive's value is answered by a Taken or a
                              Return, and in flight at its home until then
-    Push     home -> proxy   the latest version of an object a proxy copies
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it: dropped there once every handing
                              over is released
@@ -29,8 +28,8 @@ Frames:
     Answer   parent -> child the answer to the Ask of the same seq: a value,
                              or why there is none
 
-A frame's payload (Call.args, Result.value and Result.error, Return.value,
-Push.value) crosses as bytes, encoded by the Codec of the side that sends
+A frame's payload (Call.args, Result.value and Result.error, Return.value)
+crosses as bytes, encoded by the Codec of the side that sends
 it, and decoded by the side that uses it. Only the payload: a payload that
 cannot be decoded fails its own call, while the frame itself, with the call
 it answers, still arrives. Every other field is a plain int, str, float or
@@ -111,16 +110,6 @@ class Cancel:
 
 
 @dataclass(frozen=True, slots=True)
-class Push:
-    """The latest *value*, encoded, of the object *object_id*, its
-    *version*-th."""
-
-    object_id: int
-    version: int
-    value: bytes
-
-
-@dataclass(frozen=True, slots=True)
 class Release:
     """The proxy of *object_id* on the sending side is gone, the object
     handed to it *count* times."""
@@ -179,7 +168,6 @@ Frame = (
     | Cancel
     | Return
     | Taken
-    | Push
     | Release
     | Stop
     | Report

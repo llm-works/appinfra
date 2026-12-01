@@ -26,8 +26,10 @@ from ..task import Task, this_task
 from .measure import (
     TaskCost,
     ThreadArrivals,
+    _spawn_parent,
     bytes_per_warmed,
     check_count,
+    held_children,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
@@ -136,8 +138,9 @@ def thread_cost(tasks: Runtime, count: int) -> TaskCost:
     plain, parked = bytes_per_warmed(lambda: _start_plain(count), _end, count)
     _end(parked)
     start = functools.partial(_start_tasks, tasks, count)
-    net, parked = bytes_per_warmed(start, _end, count)
-    _end(parked)
+    with held_children(_spawn_parent(tasks)):
+        net, parked = bytes_per_warmed(start, _end, count)
+        _end(parked)
     return TaskCost(base=plain, runtime=net - plain)
 
 

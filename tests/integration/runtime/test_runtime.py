@@ -1652,6 +1652,41 @@ class TestStop:
             rt_a.stop()
             rt_b.stop()
 
+    def test_an_interrupt_from_the_root_stop_still_stops_every_task(self):
+        """Ctrl-C out of the root's stop (a callback raising it on the main
+        thread) does not skip the tokens outside the root's tree: a task
+        spawned from another runtime's task is still stopped, and the
+        interrupt reaches the caller once the shutdown is done."""
+        lg = MagicMock()
+        rt_a, rt_b = Runtime(MagicMock()), Runtime(lg)
+        rt_a.start()
+        rt_b.start()
+        onto_b: list[Task] = []
+        child, spawned = WaitsForStop(), threading.Event()
+        release = threading.Event()
+
+        def spawns_onto_b() -> None:
+            onto_b.append(rt_b.spawn(child))
+            spawned.set()
+            release.wait(10.0)  # stays alive, so its token is not stopped
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        try:
+            rt_a.spawn(spawns_onto_b)
+            assert spawned.wait(5.0)
+            assert child.entered.wait(5.0)
+            rt_b._root._on_stop(interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                rt_b.stop(timeout=5.0)  # the deadline is the failure path
+            lg.warning.assert_not_called()
+            assert onto_b[0].wait(timeout=0).is_set()
+        finally:
+            release.set()
+            rt_a.stop()
+            rt_b.stop()
+
     def test_stop_on_the_loop_thread_is_refused(self, rt):
         async def stops() -> None:
             rt.stop()

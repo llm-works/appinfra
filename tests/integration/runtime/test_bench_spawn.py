@@ -15,11 +15,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Chan, Runtime, Task
+from appinfra.runtime import Chan, Runtime, Task, this_task
 from appinfra.runtime.bench import loop as bench_loop
 from appinfra.runtime.bench import process as bench_process
 from appinfra.runtime.bench import thread as bench_thread
-from appinfra.runtime.bench.measure import Arrivals
+from appinfra.runtime.bench.measure import Arrivals, _spawn_parent
 
 COUNT = 4
 DUE = 30.0
@@ -117,3 +117,17 @@ class TestStartTimingOut:
             bench_process._spawn_parked(prt, COUNT)
         assert len(spawned) == COUNT
         assert not any(t.alive() for t in spawned)
+
+
+class TestSpawnParent:
+    """The token a bench holds a child on while measuring: the one the
+    measured tasks derive from, as Runtime.spawn() picks it."""
+
+    def test_outside_a_task_it_is_the_root(self, rt: Runtime) -> None:
+        assert _spawn_parent(rt) is rt._root
+
+    def test_inside_a_task_it_is_that_tasks_token(self, rt: Runtime) -> None:
+        def parent_is_mine() -> bool:
+            return _spawn_parent(rt) is this_task().token
+
+        assert rt.spawn(parent_is_mine).wait(timeout=DUE)
