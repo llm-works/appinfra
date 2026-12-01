@@ -31,6 +31,10 @@ from .factory import Factory
 from .group import Group
 from .lazy import Lazy
 from .pool import Job, Pool
+from .scheduler import Lane as SchedulerLane
+from .scheduler import Load as SchedulerLoad
+from .scheduler import Policy as SchedulerPolicy
+from .scheduler import Scheduler, WorkerLoad
 from .stop import StopToken
 
 __all__ = [
@@ -49,7 +53,12 @@ __all__ = [
     "ProcessConfig",
     "ProcessDetail",
     "Runtime",
+    "Scheduler",
+    "SchedulerLane",
+    "SchedulerLoad",
+    "SchedulerPolicy",
     "StopToken",
+    "WorkerLoad",
     "ProcessExitError",
     "Spawner",
     "StoppedError",

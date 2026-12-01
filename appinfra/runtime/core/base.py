@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import contextvars
 import functools
-import inspect
 import threading
 import time
 from collections.abc import Callable
@@ -25,7 +24,13 @@ from ..current import _current_token
 from ..io import IO
 from ..relay import relay
 from ..stop import StopToken
-from .args import _async_callable, _lg_suffix, _task_name
+from .args import (
+    _async_callable,
+    _lg_suffix,
+    _makes_async_gen,
+    _makes_coroutine,
+    _task_name,
+)
 from .ends import _asend, _error, _outcome, _resolve, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _still_running, _terminate_late
@@ -68,6 +73,12 @@ class _Runtime:
     def config(self) -> Config:
         """What the runtime is configured with."""
         return self._config
+
+    @property
+    def lg(self) -> Logger:
+        """The runtime's logger: its tasks log through it, or through one
+        derived from it with spawn(derive_lg=...)."""
+        return self._lg
 
     # -- spawn --------------------------------------------------------------
 
@@ -164,8 +175,15 @@ class _Runtime:
         counter gives it.
 
         Raises:
-            TypeError: If *process* is asked for an async function.
+            TypeError: If *fn* is an async generator function, whose call
+                gives no result to end with; or if *process* is asked for an
+                async function.
         """
+        if _makes_async_gen(fn):
+            raise TypeError(
+                "an async generator function has no result to wait for: "
+                "iterate it in a coroutine function"
+            )
         if process and _async_callable(fn):
             raise TypeError("an async function runs on the loop, not in a process")
         return None
@@ -180,14 +198,15 @@ class _Runtime:
         process: bool,
         derive_lg: str | None,
     ) -> _Task:
-        """The task that calls *fn*: on the loop if it is an async function,
-        else on a thread. It logs through the runtime's logger, or one derived
-        with *derive_lg*. A runtime that starts processes overrides this."""
+        """The task that calls *fn*: on the loop if its call makes a coroutine
+        (a coroutine function, or an object whose __call__ is one), else on a
+        thread. It logs through the runtime's logger, or one derived with
+        *derive_lg*. A runtime that starts processes overrides this."""
         assert not process, "refused by _reserved_id()"
         lg = (
             self._lg if derive_lg is None else LoggerFactory.derive(self._lg, derive_lg)
         )
-        if inspect.iscoroutinefunction(fn):
+        if _makes_coroutine(fn):
             return _LoopTask(
                 lg, self._end_hook, self._host, task_id, name, fn, args, token
             )

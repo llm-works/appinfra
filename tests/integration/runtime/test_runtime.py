@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from unittest.mock import MagicMock
 
 import pytest
@@ -269,6 +269,30 @@ class TestLoopTask:
         assert x == 21
         assert first is second
         assert first is not threading.current_thread()
+
+    def test_an_object_whose_call_is_async_runs_on_the_loop(self, rt):
+        """Its call makes a coroutine, awaited on the loop as a coroutine
+        function's is: not a result left un-awaited on a thread."""
+
+        class Where:
+            async def __call__(self, x: int) -> tuple[threading.Thread, int]:
+                return threading.current_thread(), x
+
+        async def where() -> threading.Thread:
+            return threading.current_thread()
+
+        thread, x = rt.spawn(Where(), 21).wait(timeout=5.0)
+        assert x == 21
+        assert thread is rt.spawn(where).wait(timeout=5.0)
+
+    def test_an_async_generator_function_is_refused(self, rt):
+        """Its call makes an iterator, no result a task could end with."""
+
+        async def ticks() -> AsyncIterator[int]:
+            yield 1
+
+        with pytest.raises(TypeError, match="async generator"):
+            rt.spawn(ticks)
 
     def test_cancel_cancels_it_and_stops_its_token(self, rt):
         fn = Parked()

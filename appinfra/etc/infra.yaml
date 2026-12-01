@@ -27,7 +27,7 @@ dbs: !include pg.yaml#dbs
 
 # Runtime Configuration
 # =====================
-# Runtimes by name for appinfra.runtime.Factory: Factory(lg, config).create("default").
+# Runtimes by name for appinfra.runtime.Factory: Factory(lg, config.runtime).create("default").
 # Declared here so INFRA_RUNTIME_DEFAULT_* can override them as appinfra.config.Config loads this
 # file; a key left out keeps its default
 runtime:
