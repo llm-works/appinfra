@@ -1021,13 +1021,15 @@ class TestBlockingAPITimingModes:
 
         assert len(starts) == 3
         assert starts[1] >= start + 0.25
-        # Tick 2 ended late; FLEX waits a full interval from there instead of firing
-        # the missed tick at once
-        assert starts[2] >= ends[1] + 0.25
-        # What run() scheduled: at most an interval after the first tick, then a full
-        # interval from each late tick's end; and it waited no longer than it scheduled
+        # Tick 2 ran over two slots: FLEX fires the next tick at once, one tick, not
+        # one per slot missed, and counts the interval from it
+        assert starts[2] >= ends[1]
+        # What run() scheduled: at most an interval after each tick on time, none
+        # after the late one; and it waited no longer than it scheduled
+        assert len(delays) == 3
         assert delays[0] <= 0.25
-        assert delays[1:] == [0.25, 0.25]
+        assert delays[1] == 0.0
+        assert delays[2] <= 0.25
         assert all(c.args[0] <= max(delays) for c in waits.call_args_list)
         assert sleeps.sleeps == []
 
@@ -1105,9 +1107,17 @@ class TestNextTickDelay:
         self, mock_logger
     ):
         # On time: the rest of the interval from the start; late (the second tick ends
-        # at 2.5, past its successor's 2.0): a full interval from the end, no catch-up
+        # at 2.5, past its successor's 2.0): the next tick at once, its start the new
+        # reference, and no catch-up for the slots missed
         delays = self._delays(mock_logger, TickerMode.FLEX, [(0.0, 0.25), (1.0, 2.5)])
-        assert delays == [0.75, 1.0]
+        assert delays == [0.75, 0.0]
+
+    def test_flex_resets_from_the_tick_after_a_late_one(self, mock_logger):
+        # The second tick overruns (ends at 2.5): the third starts at once, at 2.5,
+        # and the one after it an interval after that start, at 3.5
+        ticks = [(0.0, 0.25), (1.0, 2.5), (2.5, 2.75)]
+        delays = self._delays(mock_logger, TickerMode.FLEX, ticks)
+        assert delays == [0.75, 0.0, 0.75]
 
     def test_flex_keeps_the_interval_from_each_ticks_start(self, mock_logger):
         # Every tick on time, each taking a quarter of the interval: each next tick

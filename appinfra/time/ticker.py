@@ -580,7 +580,9 @@ class Ticker:
         Calculate delay for FLEX mode (no catch-up, resets if late).
 
         run() calls it once the tick has run, so the next tick is due an interval
-        after this tick's start: what the tick took comes off the wait.
+        after this tick's start: what the tick took comes off the wait. A tick
+        that overran its interval is followed by the next at once, whose start
+        the interval then counts from: the slots it ran over are not made up.
         """
         # Invariant: secs must be set when calling this method
         if self._secs is None:  # pragma: no cover
@@ -589,9 +591,9 @@ class Ticker:
         next_tick_time = tick_start_time + self._secs
 
         if tick_end_time >= next_tick_time:
-            # Late - reset timing from now to prevent catch-up
+            # Late: tick again now, and reset the timing from here, no catch-up
             self._last_tick_time = tick_end_time
-            return self._secs
+            return 0.0
         # On time - maintain interval from last tick start
         self._last_tick_time = tick_start_time
         return next_tick_time - tick_end_time
