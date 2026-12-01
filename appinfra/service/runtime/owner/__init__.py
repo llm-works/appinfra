@@ -7,7 +7,6 @@ part that acts on it: admission, lifecycle, health, restarts, stopping, each
 a class over the state they share (base)."""
 
 from .admission import MAX_DEPTH
-from .base import _Drain
 from .common import UP
 from .core import Owner
 from .messages import Ended, GiveUp, Ready, Services, Spawn, Stop, StopService
@@ -23,5 +22,4 @@ __all__ = [
     "Spawn",
     "Stop",
     "StopService",
-    "_Drain",
 ]

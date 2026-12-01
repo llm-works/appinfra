@@ -18,8 +18,8 @@ from appinfra.service.runtime.owner import (
     Ready,
     Spawn,
     StopService,
-    _Drain,
 )
+from appinfra.service.runtime.owner.base import _Drain
 from appinfra.service.runtime.runner import TEARING
 from tests.helpers.service.runner import SimpleService
 
