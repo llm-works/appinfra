@@ -508,6 +508,9 @@ class Runtime:
 
         Raises:
             RuntimeError: If called on the runtime's loop thread.
+            BaseException: On the main thread, a KeyboardInterrupt or exit a
+                token's stop callback raised, once every token is stopped and
+                the shutdown is done.
         """
         if self._host.on_loop_thread():
             raise RuntimeError("Runtime.stop() on the loop thread would block it")
@@ -520,17 +523,32 @@ class Runtime:
             self._closing = True
             running = list(self._tasks.values())
         atexit.unregister(self._atexit_stop)
+        interrupt: BaseException | None = None
         try:
-            self._root.stop()
-            # A task spawned by another runtime's task derives from that
-            # task's token, outside this root's tree: its own token is stopped
-            # as well
-            for t in running:
-                t.token.stop()
+            interrupt = self._stop_tokens(running)
         finally:
-            # Ctrl-C during the stops reaches the caller once the shutdown is
-            # done: a second stop() returns at once
+            # A second stop() returns at once: the shutdown runs whatever
+            # the stops raised
             self._shut_down(running, deadline, timeout)
+        if interrupt is not None:
+            try:
+                raise interrupt
+            finally:
+                del interrupt  # its traceback holds this frame
+
+    def _stop_tokens(self, running: list[_Task]) -> BaseException | None:
+        """Stop the root's token, then each of *running*'s own: a task spawned
+        by another runtime's task derives from that task's token, outside the
+        root's tree. Ctrl-C out of one stop (a callback's, on the main thread)
+        skips none of the others; the first is returned, for stop() to raise
+        once the shutdown is done."""
+        interrupt: BaseException | None = None
+        for token in [self._root, *(t.token for t in running)]:
+            try:
+                token.stop()
+            except BaseException as e:
+                interrupt = interrupt or e
+        return interrupt
 
     def _shut_down(self, running: list[_Task], deadline: float, timeout: float) -> None:
         """Stop the loop, wait for the *running* tasks until *deadline*, log
