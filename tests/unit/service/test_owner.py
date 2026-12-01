@@ -18,8 +18,8 @@ from appinfra.service.runtime.owner import (
     Ready,
     Spawn,
     StopService,
-    _Drain,
 )
+from appinfra.service.runtime.owner.base import _Drain
 from appinfra.service.runtime.runner import TEARING
 from tests.helpers.service.runner import SimpleService
 
@@ -176,7 +176,11 @@ def test_a_stopped_child_is_unlinked_before_its_stop_is_answered(left: str) -> N
     owner._stops[kid] = [MagicMock()]
     seen, record = _linked_at_reply(parent, kid)
 
-    with patch("appinfra.service.runtime.owner._reply", side_effect=record):
+    # Answered from lifecycle once settled, from base once refused
+    with (
+        patch("appinfra.service.runtime.owner.lifecycle._reply", side_effect=record),
+        patch("appinfra.service.runtime.owner.base._reply", side_effect=record),
+    ):
         if left == "settled":
             owner._settle(kid)
         else:
@@ -193,7 +197,7 @@ def test_a_later_stop_keeps_the_childs_deadline_an_earlier_one_replaces_it(
     whose own would end later leaves it, as restarting it would hold the
     siblings and the parent back; one whose would end sooner replaces it.
     Either halts the child again, with the shorter timeout."""
-    fake_clock.patch("appinfra.service.runtime.owner")
+    fake_clock.patch("appinfra.service.runtime.owner.stopping")
     owner = Runtime(MagicMock())._owner
     parent, kid = _linked_kid(owner, State.RUNNING)
     drain = _Drain(MagicMock(), timeout=10.0)
