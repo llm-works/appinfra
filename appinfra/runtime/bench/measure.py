@@ -7,17 +7,19 @@ and end at."""
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TypeVar
 
 from ...log import Logger
 from ..errors import StoppedError
 from ..runtime import Runtime
+from ..stop import StopToken
 from ..task import Task
 
 T = TypeVar("T")
@@ -187,6 +189,20 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
             tracemalloc.stop()
     size = sum(d.size_diff for d in after.compare_to(before, "filename"))
     return size / count, started
+
+
+@contextlib.contextmanager
+def held_children(token: StopToken) -> Iterator[None]:
+    """One child held on *token* meanwhile, so its children set stays: the
+    measured items' tokens derive from it. A token drops its set once its
+    last child detaches, so a warm-up would leave none behind, and the
+    measured run would pay for growing it again (52 B per task at 10,000):
+    a container's growth, which bytes_per_warmed() keeps out of a figure."""
+    held = token.child()
+    try:
+        yield
+    finally:
+        held.detach()
 
 
 def bytes_per_warmed(

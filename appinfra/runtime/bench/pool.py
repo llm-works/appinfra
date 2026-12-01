@@ -25,7 +25,7 @@ from typing import TypeVar
 from ..errors import StoppedError
 from ..pool import Job, Pool
 from ..runtime import Runtime
-from .measure import ThreadArrivals, bytes_per, check_count
+from .measure import ThreadArrivals, bytes_per, check_count, held_children
 
 T = TypeVar("T")
 
@@ -132,7 +132,13 @@ def pool_cost(tasks: Runtime, count: int) -> float:
         ValueError: If *count* is less than 1.
     """
     check_count(count)
-    return _on_pool(tasks, 1, count, lambda pool: _queued_cost(pool, count))
+
+    def cost(pool: Pool) -> float:
+        # Each job's token is a child of the pool's
+        with held_children(pool._token):
+            return _queued_cost(pool, count)
+
+    return _on_pool(tasks, 1, count, cost)
 
 
 def _start_rate(pool: Pool, count: int) -> float:
