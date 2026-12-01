@@ -58,7 +58,6 @@ from .link import (
     Frame,
     LinkEnd,
     Log,
-    Push,
     Release,
     Report,
     Result,
@@ -467,7 +466,7 @@ class Endpoint:
             self._settle(frame)
         elif isinstance(frame, Stop | Report | Log | Ask | Answer):
             self._controls.control(frame)
-        elif not isinstance(frame, Push):
+        else:
             self.home.handle(frame)
 
     def _on_close(self, conn: Conn) -> None:
