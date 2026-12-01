@@ -408,6 +408,17 @@ except TimeoutError:
 
 A closed channel's case raises `ChanClosedError`, its `index` naming the case.
 
+A case on a [process channel](#process-channels) works in the channel's home only. In another
+process, making the case raises `TypeError`: a select completes exactly one case, and a proxy's
+operations are decided in its home. What a select there would do takes another shape:
+
+- waiting for data or a stop: a plain `recv()` already ends with `StoppedError` once the task's
+  token stops
+- waiting on several inputs: one channel carrying tagged values, `(source, value)`, instead of a
+  channel per input
+- anything else: a thread task that receives from the proxy and sends each value on to a local
+  `Chan`, which the select then waits on
+
 ## Process channels
 
 `Chan(capacity, process=True)` is a channel a process task can use. It lives in the process that
