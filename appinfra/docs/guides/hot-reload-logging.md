@@ -151,7 +151,7 @@ Config File Change
        ↓ (debounced)
    ┌──────────────────────────────────────┐
    │  on_change callback invoked          │
-   │  (LogConfigReloader updates logger)  │
+   │  (ConfigReloader updates logger)  │
    ├──────────────────────────────────────┤
    │  Root Logger's Holder updated        │  ← Logging updates
    │  All child loggers share holder      │
@@ -163,7 +163,7 @@ Config File Change
 ```
 
 The `ConfigWatcher` is generic - it watches files and calls the `on_change` callback with the full
-config dict. The `LogConfigReloader` class (in `appinfra.log`) handles the logger-specific updates.
+config dict. The `ConfigReloader` class (in `appinfra.log`) handles the logger-specific updates.
 
 ### Accessing from Tools
 
@@ -253,7 +253,7 @@ process.start()
 The helper:
 - Creates a fresh logger for the subprocess (forked memory is isolated)
 - Automatically uses `app._etc_dir` and `app._config_file`
-- Sets up `LogConfigReloader` to apply config changes
+- Sets up `ConfigReloader` to apply config changes
 
 ### Using SubprocessContext Directly
 
@@ -285,7 +285,7 @@ process = multiprocessing.Process(target=worker_process, args=(etc_dir, config_f
 
 `SubprocessContext` provides:
 - **Signal handling**: Graceful shutdown on SIGTERM/SIGINT (sets `ctx.running = False`)
-- **Config watching**: Starts its own `ConfigWatcher` with `LogConfigReloader`
+- **Config watching**: Starts its own `ConfigWatcher` with `ConfigReloader`
 - **Clean lifecycle**: Proper setup/teardown of infrastructure
 
 For blocking frameworks like uvicorn that handle their own signals:
@@ -402,7 +402,7 @@ with app.subprocess_context(handle_signals=True) as ctx:
 # Create ConfigWatcher for manual hot-reload setup
 watcher = app.create_config_watcher()  # Returns None if not configured
 if watcher:
-    reloader = LogConfigReloader(lg)
+    reloader = ConfigReloader(lg)
     watcher.configure("config.yaml", on_change=reloader)
     watcher.start()
 ```
@@ -424,13 +424,13 @@ watcher.start()
 watcher.stop()
 ```
 
-### LogConfigReloader
+### ConfigReloader
 
 ```python
-from appinfra.log import LogConfigReloader
+from appinfra.log import ConfigReloader
 
 # Creates a callback that updates logger config
-reloader = LogConfigReloader(root_logger, section="logging")
+reloader = ConfigReloader(root_logger, section="logging")
 
 # Use with ConfigWatcher
 watcher.configure("config.yaml", on_change=reloader)

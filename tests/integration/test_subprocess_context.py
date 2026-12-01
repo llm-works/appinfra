@@ -390,7 +390,7 @@ class TestSubprocessContextHotReload:
 
         from appinfra.app.core.logging_utils import setup_logging_from_config
         from appinfra.config import Config, ConfigWatcher
-        from appinfra.log import LogConfigReloader
+        from appinfra.log import ConfigReloader
 
         with tempfile.TemporaryDirectory() as tmpdir:
             etc_dir = Path(tmpdir)
@@ -414,7 +414,7 @@ class TestSubprocessContextHotReload:
                     handler.stream = log_capture
 
             # Set up hot-reload watcher
-            reloader = LogConfigReloader(lg, section="logging")
+            reloader = ConfigReloader(lg, section="logging")
             reloaded = threading.Event()
 
             def on_change(config_dict: dict) -> None:

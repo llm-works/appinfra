@@ -129,10 +129,10 @@ class SubprocessContext:
 
         try:
             from ..config import ConfigWatcher
-            from ..log import LogConfigReloader
+            from ..log import ConfigReloader
 
             first_path = Path(self._config_files[0])
-            reloader = LogConfigReloader(self._lg, section="logging")
+            reloader = ConfigReloader(self._lg, section="logging")
             self._watcher = ConfigWatcher(
                 lg=self._lg,
                 etc_dir=str(first_path.parent),

@@ -725,7 +725,7 @@ class App(Traceable):
         Usage:
             watcher = app.create_config_watcher()
             if watcher:
-                reloader = LogConfigReloader(lg)
+                reloader = ConfigReloader(lg)
                 watcher.configure(config_file, on_change=reloader)
                 watcher.start()
 

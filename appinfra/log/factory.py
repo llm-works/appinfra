@@ -97,7 +97,7 @@ class LoggerFactory:
         lg._config = config
         lg._logging_disabled = config.level is False
         lg.setLevel(effective.level)
-        # Handlers carry the logger's level, as LogConfigReloader sets them on reload
+        # Handlers carry the logger's level, as ConfigReloader sets them on reload
         for handler in lg.handlers:
             handler.setLevel(effective.level)
         if lg._holder is None:

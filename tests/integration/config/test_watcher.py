@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.config import ConfigWatcher
-from appinfra.log import LogConfigReloader
+from appinfra.log import ConfigReloader
 from appinfra.log.config import LogConfig
 from appinfra.log.config_holder import LogConfigHolder
 
@@ -163,10 +163,10 @@ class TestConfigWatcherDebounce:
 
 @pytest.mark.usefixtures("clean_env")
 class TestConfigWatcherIntegration:
-    """Integration tests for ConfigWatcher with LogConfigReloader."""
+    """Integration tests for ConfigWatcher with ConfigReloader."""
 
     def test_reload_now_updates_root_logger_holder(self, tmp_path):
-        """Test reload_now updates root logger's holder via LogConfigReloader."""
+        """Test reload_now updates root logger's holder via ConfigReloader."""
         import logging
 
         from appinfra.log.config import LogConfig
@@ -185,7 +185,7 @@ class TestConfigWatcherIntegration:
         root_logger = LoggerFactory.create_root(initial_config)
 
         # Create reloader and watcher
-        reloader = LogConfigReloader(root_logger)
+        reloader = ConfigReloader(root_logger)
         watcher = ConfigWatcher(lg=root_logger, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 
@@ -225,7 +225,7 @@ class TestConfigWatcherIntegration:
         child = LoggerFactory.create_child(root, "test_child")
 
         # Create reloader and watcher
-        reloader = LogConfigReloader(root)
+        reloader = ConfigReloader(root)
         watcher = ConfigWatcher(lg=root, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 
@@ -263,7 +263,7 @@ class TestConfigWatcherIntegration:
         root = LoggerFactory.create_root(config)
         child = LoggerFactory.create_child(root, "test_child")
 
-        reloader = LogConfigReloader(root)
+        reloader = ConfigReloader(root)
         watcher = ConfigWatcher(lg=root, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 
@@ -297,7 +297,7 @@ class TestConfigWatcherIntegration:
         root = LoggerFactory.create_root(config)
         child = LoggerFactory.create_child(root, "test_child")
 
-        reloader = LogConfigReloader(root)
+        reloader = ConfigReloader(root)
         watcher = ConfigWatcher(lg=root, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 
@@ -336,7 +336,7 @@ class TestConfigWatcherIntegration:
         l3 = LoggerFactory.create_child(l2, "l3")
         l4 = LoggerFactory.create_child(l3, "l4")
 
-        reloader = LogConfigReloader(root)
+        reloader = ConfigReloader(root)
         watcher = ConfigWatcher(lg=root, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 
@@ -371,7 +371,7 @@ class TestConfigWatcherIntegration:
         config = LogConfig.from_params("info")
         root = LoggerFactory.create_root(config)
 
-        reloader = LogConfigReloader(root)
+        reloader = ConfigReloader(root)
         watcher = ConfigWatcher(lg=root, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 

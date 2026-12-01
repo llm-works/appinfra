@@ -294,16 +294,16 @@ def on_error(record):
 CallbackRegistry.register("error", my_callback)
 ```
 
-## LogConfigReloader
+## ConfigReloader
 
 Callback for hot-reloading logger configuration. Used with `ConfigWatcher`:
 
 ```python
-from appinfra.log import LogConfigReloader
+from appinfra.log import ConfigReloader
 from appinfra.config import ConfigWatcher
 
 # Create reloader for root logger
-reloader = LogConfigReloader(root_logger, section="logging")
+reloader = ConfigReloader(root_logger, section="logging")
 
 # Use with ConfigWatcher (etc_dir in constructor, config_file in configure)
 watcher = ConfigWatcher(lg=lifecycle_logger, etc_dir="/etc/myapp")

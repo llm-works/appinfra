@@ -61,6 +61,7 @@ For API stability guarantees and deprecation policy, see
   `server.response_queue`. Messages need no `id`; `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
+- **Breaking:** `appinfra.log.LogConfigReloader` is renamed `ConfigReloader`.
 - `make check.ci` gives each pytest run `APPINFRA_PYTEST_WORKERS` workers (default: one per CPU),
   since its stages run one after another; `make check` keeps its worker shares.
 - `make test.coverage` (and its `.v` / `.html` / `.json` variants) and `make check` measure with
