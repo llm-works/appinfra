@@ -5,13 +5,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
-import weakref
-from threading import Event
 from typing import TYPE_CHECKING, Any
 
-from ....runtime import Chan, TaskProcess
-from ....service import RunError, Runner, State
+from ....runtime import Chan, StoppedError, TaskProcess
+from ....service import RunError, Runner
 from ....service import Runtime as ServiceRuntime
 from ....service.state import RestartPolicy
 from ..config.api import ApiConfig
@@ -199,15 +198,20 @@ class Server:
 
         In direct mode: calls uvicorn.run() directly.
         In subprocess mode: starts the subprocess and blocks until it has
-        ended for good: stopped, ended cleanly, or failed with no restart
-        left.
+        left its runtime for good: stopped, ended cleanly, or failed with no
+        restart left.
+
+        Raises:
+            Exception: In subprocess mode, what the server failed with, once
+                it has no restart left (see Runner.result()).
         """
         if self.is_subprocess_mode:
             self.start_subprocess()
             runner = self._runner
             assert runner is not None
             try:
-                _wait_settled(runner)
+                with contextlib.suppress(StoppedError):  # a stop() ended it
+                    runner.result()
             finally:  # Ctrl-C included; a runtime of its own stops too
                 self.stop()
         else:
@@ -220,8 +224,16 @@ class Server:
                 "start_subprocess() requires subprocess mode. "
                 "Configure IPC with .subprocess.with_ipc() first."
             )
-        if self._runner is not None and not _settled(self._runner):
+        if self._runner is not None and self._in_runtime(self._runner):
             raise RuntimeError("Server subprocess is already running")
+
+    def _in_runtime(self, runner: Runner) -> bool:
+        """Whether *runner* is still in its runtime: running, or waiting out a
+        restart. The runtime's own answer; one that has stopped holds none."""
+        runtime = self._own_runtime if self._own_runtime is not None else self._runtime
+        if runtime is None:
+            return False
+        return runtime.services.get(runner.name) is runner
 
     def _start_runtime(self) -> ServiceRuntime:
         """The runtime to run the subprocess in: the one given, else one of
@@ -393,31 +405,3 @@ class Server:
             )
 
         return LifecycleCallbackDefinition(log_server_started, "_server_started")
-
-
-def _settled(runner: Runner) -> bool:
-    """True once *runner* will not run again: stopped, ended cleanly, or
-    failed with no restart left."""
-    state = runner.state
-    if state in (State.STOPPED, State.DONE):
-        return True
-    return state == State.FAILED and not runner.can_restart
-
-
-def _wait_settled(runner: Runner) -> None:
-    """Block until *runner* has settled for good (see _settled()). The hook
-    sees every later transition; the check after it covers one made before
-    it was registered. It holds the runner weakly: the runner keeps its hooks,
-    and a strong one would keep both in a cycle."""
-    settled = Event()
-    ref = weakref.ref(runner)
-
-    def on_change(_name: str, _old: State, _new: State) -> None:
-        current = ref()
-        if current is not None and _settled(current):
-            settled.set()
-
-    runner.on_state_change(on_change)
-    if _settled(runner):
-        return
-    settled.wait()
