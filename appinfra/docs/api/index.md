@@ -58,7 +58,6 @@ appinfra/
 ├── observability/    # Monitoring hooks
 ├── runtime/          # Tasks, channels and select
 ├── service/          # Service execution and orchestration
-├── subprocess/       # Subprocess lifecycle management
 ├── time/             # Time and scheduling
 ├── ui/               # Terminal UI components
 └── version/          # Version and commit tracking
