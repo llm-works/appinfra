@@ -1014,6 +1014,41 @@ class TestSupervision:
         assert _wait_until(lambda: not admitted[1].is_alive())
         assert "fails" not in rt.services
 
+    def test_a_restart_stopped_as_admitted_is_called_off_if_it_ends_first(
+        self, rt, monkeypatch
+    ):
+        """As above, the restart's own end coming first: the runner the
+        restart halted reaches STOPPED, which ends supervision, before the
+        backoff task calls it off. Supervision ends called off all the same,
+        not with the halted runner's stop."""
+        run = rt._run
+        admitted: list[Runner] = []
+
+        def stopped_as_admitted(runner: Runner, *args, **kwargs) -> Runner:
+            admitted.append(runner)
+            if len(admitted) == 2:  # the restart, published, not yet admitted
+                restarter.stop_restarts()
+            return run(runner, *args, **kwargs)
+
+        monkeypatch.setattr(rt, "_run", stopped_as_admitted)
+        svc = FailsOnRelease(fails=1)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        call_off = restarter._call_off
+
+        def after_the_end() -> None:  # Private: the backoff task's call-off
+            assert _wait_until(restarter._done.is_set)  # the halted run ended it
+            call_off()
+
+        restarter._call_off = after_the_end  # type: ignore[method-assign]
+        first = restarter.spawn(svc)
+        rt.ready(first)
+        assert svc.parked.wait(5.0)
+        svc.release()
+
+        with pytest.raises(StoppedError, match="called off"):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert len(admitted) == 2
+
     def test_each_runner_is_published_before_it_can_move(self, rt, monkeypatch):
         """Its hooks may fire as soon as its task starts: by then the
         restarter's runner is that one, on the first spawn and a restart."""
