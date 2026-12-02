@@ -22,7 +22,7 @@ from typing import Any
 
 from ...log import Logger, LoggerFactory
 from ..chan import Chan, ClosedError
-from ..chan.chan import _check_crosses
+from ..chan.chan import _copied
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..current import _current_token
@@ -284,12 +284,14 @@ class Scheduler:
         return w
 
     def _send(self, job: _Job, w: _Worker) -> None:
-        """Hand *job* to *w*: its lane has room, as it has a slot free. A job
-        whose arguments do not pickle fails here: the lane pickles them only
-        as the worker takes them, where the job would be lost."""
+        """Hand *job* to *w*: its lane has room, as it has a slot free. Its
+        arguments go as a copy made here: one that does not pickle, or does
+        not unpickle, fails the job here, not in the worker's receive, where
+        the job would be lost with them; and a caller changing them later
+        changes nothing sent."""
         try:
-            _check_crosses(job.args)
-            w.lanes[job.lane].send((job.id, job.fn, job.args), timeout=0)
+            args = _copied(job.args)
+            w.lanes[job.lane].send((job.id, job.fn, args), timeout=0)
         except TimeoutError:
             raise
         except Exception as e:

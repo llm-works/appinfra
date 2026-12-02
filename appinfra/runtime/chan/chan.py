@@ -449,25 +449,17 @@ _LOCAL_ONLY = (
 )
 
 
-def _check_crosses(value: Any) -> None:
-    """Refuse *value* if it could not cross to another process, for a sender
-    that has to know now: a receiver in another process would fail on it,
-    and its sender is not told.
-
-    Raises:
-        TypeError: If *value* holds a channel made with process=False; and as
-            pickle.dumps() for a value it cannot pickle.
-    """
-    _Copier(io.BytesIO(), []).dump(value)
-
-
 def _copied(value: Any) -> Any:
     """A copy of *value*, as it would cross to another process: pickled and
-    unpickled, the channels in it kept as themselves.
+    unpickled, the channels in it kept as themselves. For a sender that has
+    to know now whether a value can cross: a receiver in another process
+    would fail on it, and its sender is not told.
 
     Raises:
         TypeError: If *value* holds a channel made with process=False; and as
             pickle.dumps() for a value it cannot pickle.
+        Exception: As pickle.loads(), for a value that pickles but cannot be
+            unpickled.
     """
     refs: list[Chan[Any]] = []
     buffer = io.BytesIO()

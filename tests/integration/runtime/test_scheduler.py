@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -32,6 +33,7 @@ from appinfra.runtime import (
     TaskDone,
     this_task,
 )
+from appinfra.runtime.scheduler.scheduler import _Job, _Worker
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -124,6 +126,13 @@ def dies() -> None:
 
 def identity(value: Any) -> Any:
     return value
+
+
+class _RestoresWithAnError:
+    """Pickles, but unpickling it raises ValueError: int("not-an-int")."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (int, ("not-an-int",))
 
 
 def drain(report: Chan[int], count: int) -> list[int]:
@@ -447,6 +456,34 @@ class TestRefused:
         with pytest.raises(TypeError):
             sched.spawn(identity, threading.Lock()).wait(DUE)
         assert sched.spawn(identity, 1).wait(DUE) == 1
+
+    def test_arguments_that_do_not_unpickle_fail_the_job(self, rt: Runtime) -> None:
+        """They pickle, so only restoring them fails: that fails the job at
+        dispatch, not the worker that would take it, which serves on."""
+        sched = scheduler(rt, max_workers=1)
+        before = sched.spawn(pid).wait(DUE)
+        with pytest.raises(ValueError):
+            sched.spawn(identity, _RestoresWithAnError()).wait(DUE)
+        assert sched.spawn(pid).wait(DUE) == before
+
+    def test_arguments_changed_after_dispatch_are_not_what_is_sent(
+        self, rt: Runtime
+    ) -> None:
+        """The lane holds a copy made at dispatch: a caller changing its
+        arguments after, before a worker takes the job, changes nothing
+        sent. Driven through _send() itself: the window between dispatch
+        and a worker's take is too short to hit through spawn()."""
+        sched = scheduler(rt, max_workers=1)
+        lane: Chan[Any] = Chan(1)
+        worker = _Worker(  # Private: a worker whose lane nobody takes from
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+        )
+        items = [1, 2]
+        sched._send(_Job(1, identity, (items,), SchedulerLane.SYNC), worker)  # Private
+        items.append(threading.Lock())  # after dispatch: it would not pickle
+        _, _, (sent,) = lane.recv(timeout=0)
+        assert sent == [1, 2]
+        assert sent is not items
 
 
 class FirstWorkerOnly(SchedulerPolicy):
