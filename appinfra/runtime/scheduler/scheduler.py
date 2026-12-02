@@ -289,10 +289,14 @@ class Scheduler:
         pickle, or does not unpickle, fails the job here, not in the worker's
         receive, where the job would be lost with them; and a caller changing
         them later, a partial's bound list say, changes nothing sent."""
-        try:
+        try:  # Any error copying is the job's, a TimeoutError too
             fn, args = _copied((job.fn, job.args))
+        except Exception as e:
+            self._finish(job, None, e)
+            return
+        try:
             w.lanes[job.lane].send((job.id, fn, args), timeout=0)
-        except TimeoutError:
+        except TimeoutError:  # A full lane
             raise
         except Exception as e:
             self._finish(job, None, e)

@@ -136,6 +136,22 @@ class _RestoresWithAnError:
         return (int, ("not-an-int",))
 
 
+def _time_out() -> None:
+    raise TimeoutError("timed out restoring")
+
+
+class _TimesOut:
+    """Raises TimeoutError as it is pickled, or as it is restored."""
+
+    def __init__(self, restoring: bool) -> None:
+        self.restoring = restoring
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        if self.restoring:
+            return (_time_out, ())
+        raise TimeoutError("timed out pickling")
+
+
 def drain(report: Chan[int], count: int) -> list[int]:
     return [report.recv(timeout=DUE) for _ in range(count)]
 
@@ -466,6 +482,17 @@ class TestRefused:
         with pytest.raises(ValueError):
             sched.spawn(identity, _RestoresWithAnError()).wait(DUE)
         assert sched.spawn(pid).wait(DUE) == before
+
+    @pytest.mark.parametrize("restoring", [False, True], ids=["pickling", "restoring"])
+    def test_a_copy_that_times_out_fails_only_its_job(
+        self, rt: Runtime, restoring: bool
+    ) -> None:
+        """A TimeoutError copying a job is the job's failure, not a full
+        lane: the scheduler serves on."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TimeoutError):
+            sched.spawn(identity, _TimesOut(restoring)).wait(DUE)
+        assert sched.spawn(identity, 1).wait(DUE) == 1
 
     def test_arguments_changed_after_dispatch_are_not_what_is_sent(
         self, rt: Runtime
