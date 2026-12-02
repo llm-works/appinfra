@@ -339,7 +339,7 @@ class Server:
             raise ValueError(f"timeout must not be negative, got {timeout}")
         self._stop_asked = True
         if self._restarter is not None:
-            self._restarter.stop()  # no restart from now on
+            self._restarter.stop_restarts()
         runtime = self._own_runtime if self._own_runtime is not None else self._runtime
         current = self._current()
         runner = current if current is not None else self._spawned(runtime)

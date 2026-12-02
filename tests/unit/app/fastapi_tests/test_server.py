@@ -145,7 +145,7 @@ class _SpawnsOnce:
     def wait(self, timeout: float | None = None) -> Any:
         return self.runner.result()
 
-    def stop(self) -> None:
+    def stop_restarts(self) -> None:
         pass
 
 

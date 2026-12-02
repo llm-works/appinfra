@@ -103,6 +103,15 @@ class TestRunner:
             runner._move(State.RUNNING)
         assert runner.state == State.CREATED
 
+    @pytest.mark.parametrize("end", [State.STOPPED, State.FAILED, State.DONE])
+    def test_a_runner_that_ended_moves_no_more(self, end: State):
+        """A restart is a new runner: one that ended is never started again."""
+        runner = Runner(SimpleService())
+        runner._set(end, final=True)  # Private: the Runtime's
+        with pytest.raises(InvalidTransitionError):
+            runner._move(State.INITD)
+        assert runner.state == end
+
     def test_hooks_see_each_move_and_a_failing_one_is_logged(self):
         svc = SimpleService()
         svc._lg = MagicMock()

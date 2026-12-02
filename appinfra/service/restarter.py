@@ -34,7 +34,7 @@ class Restarter:
         restarter = Restarter(rt, RestartPolicy(max_retries=5))
         restarter.spawn(Database(lg, cfg))
         ...
-        restarter.stop()  # no restart from now on
+        restarter.stop_restarts()  # no restart from now on; the service runs on
 
         def run(self) -> None:  # in a service: its child, restarted
             Restarter(self, RestartPolicy()).spawn(Fetcher(self.lg, site))
@@ -55,7 +55,8 @@ class Restarter:
             assert isinstance(spawner, _Children)
             self._rt, self._parent, scope = spawner._runtime, where, where.stopping
         self._policy = policy
-        # Stopped by stop(), the runtime's, or the end of the run spawned in:
+        # Stopped by stop_restarts(), the runtime's stop, or the end of the run
+        # spawned in:
         # no more restarts
         self._token: StopToken = scope.child()
         self._attempts: int | None = None  # in an episode: attempts made
@@ -106,8 +107,9 @@ class Restarter:
         self._runner = runner
         return runner
 
-    def stop(self) -> None:
-        """Restart no more: a restart waiting out its backoff is not made."""
+    def stop_restarts(self) -> None:
+        """Restart no more: a restart waiting out its backoff is not made. The
+        service itself runs on; Runtime.stop_service() stops it."""
         self._token.stop()
 
     def _on_state(

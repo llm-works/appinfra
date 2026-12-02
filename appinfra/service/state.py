@@ -33,16 +33,10 @@ TRANSITIONS: dict[State, set[State]] = {
     State.RUNNING: {State.IDLE, State.STOPPING, State.FAILED, State.DONE},
     State.IDLE: {State.RUNNING, State.STOPPING, State.FAILED},
     State.STOPPING: {State.STOPPED, State.FAILED, State.DONE},
-    # FAILED: a start whose setup() fails, as from CREATED
-    State.STOPPED: {State.INITD, State.STARTING, State.FAILED, State.DONE},
-    State.FAILED: {
-        State.INITD,
-        State.STARTING,
-        State.STOPPING,
-        State.STOPPED,
-        State.DONE,
-    },
-    State.DONE: set(),  # Terminal state
+    # Terminal: a restart is a new runner
+    State.STOPPED: set(),
+    State.FAILED: set(),
+    State.DONE: set(),
 }
 
 # Hook signature: (service_name, from_state, to_state) -> None

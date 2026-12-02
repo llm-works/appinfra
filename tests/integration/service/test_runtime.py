@@ -843,8 +843,8 @@ class TestSupervision:
         assert _wait_until(lambda: svc.runs == 3 and _restarted(restarter, first))
 
     def test_a_restarter_stopped_during_its_backoff_restarts_nothing(self, rt):
-        """Its service failed and the restart waits out the backoff: stop()
-        ends the wait, and no restart follows."""
+        """Its service failed and the restart waits out the backoff:
+        stop_restarts() ends the wait, and no restart follows."""
         svc = FailsOnRelease(fails=1)
         restarter = Restarter(rt, RestartPolicy(backoff=30.0))
         first = restarter.spawn(svc)
@@ -853,7 +853,7 @@ class TestSupervision:
 
         svc.release()
         assert _wait_until(lambda: first.state == State.FAILED)
-        restarter.stop()
+        restarter.stop_restarts()
 
         with pytest.raises(StoppedError, match="called off"):
             restarter.wait(5.0)  # the timeout is the failure path

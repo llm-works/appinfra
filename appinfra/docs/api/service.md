@@ -205,10 +205,14 @@ not return in time stays `STOPPING` until it does: `stop_service()` raises `Time
 Services transition through explicit states:
 
 ```
-CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED → DONE
-   ↓                 ↓           ↓          ↓
-STOPPED            FAILED ←←←←←←←←←←←←←←←←←←
+CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED
+   │                 │           │
+   │                 └─────┬─────┴──→ DONE (its run returned) or FAILED
+   └──→ STOPPED (stopped before it started) or FAILED (its setup failed)
 ```
+
+`STOPPED`, `FAILED` and `DONE` are final: a runner that reaches one moves no more, and a restart
+is a new runner.
 
 | State | Description |
 |-------|-------------|
@@ -433,7 +437,7 @@ policy = RestartPolicy(
 restarter = Restarter(rt, policy)
 restarter.spawn(service)  # the first runner; restarter.runner is always the latest
 ...
-restarter.stop()  # no restart from now on
+restarter.stop_restarts()  # no restart from now on; the service runs on
 ```
 
 - It restarts a service that fails once it has run, and each attempt that fails in turn, until
@@ -443,7 +447,8 @@ restarter.stop()  # no restart from now on
 - Each restart is a new `Runner` of the same service object. `restarter.runner` is the latest;
   `restarter.spawn(service, hooks=...)` registers hooks on every runner it makes.
 - A service stopped from outside, by `stop_service()` or `stop()`, is not restarted.
-  `restarter.stop()`, or the runtime's `stop()`, calls off a restart waiting out its backoff.
+  `restarter.stop_restarts()`, or the runtime's `stop()`, calls off a restart waiting out its
+  backoff; the service itself runs on until `stop_service()` stops it.
 - `restarter.wait(timeout=None)` waits until the service has ended with no restart to follow and
   returns what its last run returned, as `Runner.result()`; `StoppedError` if a stop called off
   the restart that was to follow.
