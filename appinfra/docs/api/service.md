@@ -117,7 +117,7 @@ class Service(ABC):
 |-------|-----------|---------|
 | `Service` | `run()` | a thread of its own, or a process with `isolate=True`; held until stopped |
 | `ScheduledService` | `tick()`, `interval` | as `Service`; `tick()` runs `interval` seconds after the last one returned |
-| `AsyncService` | `async def run()` | a task on the runtime's event loop, shared by every async service |
+| `AsyncService` | `async def run()` | a task on the runtime's event loop, shared by every async service; the loop of a process of its own with `isolate=True` |
 
 `setup()` and `teardown()` run on the service's task, before and after `run()`: on its thread, in
 its process when isolated, and on a thread off the event loop for an `AsyncService`. `teardown()`
@@ -157,7 +157,8 @@ costs its task, not a thread.
 - An exception from `run()` fails that service only; the loop and its other services run on.
 - `run()` must not call anything that blocks without awaiting: that stalls every service on the
   loop. Run blocking code through `asyncio.to_thread()`.
-- One loop uses one core. An `AsyncService` cannot run with `isolate=True`.
+- One loop uses one core. With `isolate=True`, an `AsyncService` runs on the loop of its own
+  process.
 
 ### Stopping a service
 
@@ -249,7 +250,7 @@ which runs it once its dependencies run:
 |---------|---------|
 | `AsyncService` | a task on the runtime's event loop, shared by every async service |
 | `Service`, `ScheduledService` | a task on a thread of its own |
-| `Service`, `ScheduledService` with `isolate=True` | a task in a process of its own |
+| any service with `isolate=True` | a task in a process of its own |
 
 ```python
 from appinfra.service import Restarter, RestartPolicy, Runtime
@@ -282,10 +283,16 @@ pickled.
 ### Isolated services
 
 `isolate=True` runs the service in a child process started with the runtime's start method
-(`forkserver` unless configured): `setup()`, `run()` and `teardown()` all run there. The service
-must be picklable; its logger is not pickled, the child makes one that forwards its records to the
-service's logger in the parent. The child reports its setup and its health to the parent, and its
-`self.stopping` is stopped when the parent stops the service.
+(`forkserver` unless configured): `setup()`, `run()` and `teardown()` all run there, an
+`AsyncService`'s `run()` on the child's own event loop. The service must be picklable; its logger
+is not pickled, the child makes one that forwards its records to the service's logger in the
+parent. Its `self.stopping` is stopped when the parent stops the service.
+
+An isolated service follows the same rules as any other: its states, hooks, result, errors and
+logs are those it would have in the runtime's process. The child runs the same lifecycle, on a
+runner of its own, and each of its transitions is made on the service's runner in the parent.
+What differs is what crosses: the service is a copy, so what it sets on itself in the child stays
+there.
 
 - While it runs, `runner.task.kind` is `TaskKind.PROCESS` and `runner.task.process` gives the
   child: `detail()` (pid, exit code, liveness), `terminate()`, `kill()` (see

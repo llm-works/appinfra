@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Every thread appinfra starts is named appinfra-<pkg>-<role>, so a thread
-dump shows which package each one belongs to: rt (runtime), lg (log), svc
-(service), cfg (config), cas, scripts. A task's thread is appinfra-rt-<id>,
-its spawn() name after it."""
+dump shows which package each one belongs to: rt (runtime), lg (log), cfg
+(config), cas, scripts. A task's thread is appinfra-rt-<id>, its spawn()
+name after it: a service's are tasks too."""
 
 from __future__ import annotations
 
@@ -105,13 +105,16 @@ class TestConfig:
 
 
 class TestService:
-    def test_an_isolated_services_health_thread(self) -> None:
+    @pytest.mark.parametrize("isolate", [False, True], ids=["in-process", "isolated"])
+    def test_a_services_health_thread(self, isolate: bool) -> None:
+        """The health check is a task of the service's: named health."""
         names: Chan[str] = Chan(1, process=True)
         rt = ServiceRuntime(quiet_lg(), name="names")
         rt.start()
         try:
-            runner = rt.spawn(ReportsItsHealthThread(names), isolate=True)
-            assert names.recv(timeout=DUE) == "appinfra-svc-health"
+            runner = rt.spawn(ReportsItsHealthThread(names), isolate=isolate)
+            name = names.recv(timeout=DUE)
+            assert name.startswith("appinfra-rt-") and name.endswith("-health"), name
             rt.ready(runner, timeout=DUE)
         finally:
             rt.stop()

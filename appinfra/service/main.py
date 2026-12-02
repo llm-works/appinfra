@@ -3,30 +3,27 @@
 
 """A service's lifecycle, run by its one task: wait for its dependencies,
 setup(), run(), then wait for its children and teardown(), moving its runner
-at each step. A thread runs it for a plain or scheduled service; the event
-loop for an AsyncService, setup() and teardown() off the loop; and for an
-isolated one, its process runs it, a relay on the loop moving the runner."""
+at each step. The same for every kind: a thread runs it for a plain or
+scheduled service, the event loop for an AsyncService (setup() and
+teardown() off the loop). An isolated service's process runs it too, on a
+runner of its own whose moves its parent's relay applies to the real one."""
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
 import functools
-import threading
 from typing import Any, Protocol
 
 from ..log import Logger
 from ..runtime import Chan, StoppedError, TaskDone, this_task
-from .base import Service
+from .base import AsyncService, Service
 from .errors import RunError, SetupError
 from .runner import UNSET, Runner
 from .state import State
 
 # Seconds between two health checks of a service starting
 HEALTH_INTERVAL = 0.1
-
-# What an isolated service's process reports, on its report channel
-SET_UP, UP = "set-up", "up"
 
 # States of a service whose run is under way
 _LIVE = (State.STARTING, State.RUNNING, State.IDLE)
@@ -54,9 +51,6 @@ class Host(Protocol):
     def _leave(self, runner: Runner, state: State) -> None:
         """*runner* leaves the runtime in *state*."""
         ...
-
-
-# -- in this process ----------------------------------------------------------------
 
 
 def run_thread(host: Host, runner: Runner) -> None:
@@ -150,7 +144,7 @@ def _watch_health(host: Host, runner: Runner) -> None:
     """RUNNING at once, or once is_healthy() says so if the service has one:
     checked on a subtask, which ends with this task."""
     if _overrides(runner.service, "is_healthy"):
-        this_task().spawn(_poll_health, host, runner)
+        this_task().spawn(_poll_health, host, runner, name="health")
     else:
         runner._move_if((State.STARTING,), State.RUNNING)
 
@@ -249,94 +243,104 @@ async def relay(host: Host, runner: Runner, launch: Any) -> None:
 
 
 async def _relay_reports(host: Host, runner: Runner, reports: Chan[Any]) -> None:
-    """Move the runner on each report, until the process task's end."""
+    """Make each move the process's runner made, until the process task's
+    end. A move from a state the runner has left is not made: a stop moved
+    it to STOPPING meanwhile, as a stop does a runner in this process."""
     async for report in reports:
-        if report == SET_UP:
-            runner._move(State.INITD)
-            runner._move(State.STARTING)
-            if runner.service.stopping.is_set():  # stopped during setup()
-                runner._move(State.STOPPING)
-        elif report == UP:
-            runner._move_if((State.STARTING,), State.RUNNING)
-        elif isinstance(report, TaskDone):
+        if isinstance(report, TaskDone):
             reports.close()
             await asyncio.to_thread(_ended, host, runner, report)
+        else:
+            old, new = report
+            runner._move_if((old,), new)
 
 
 def _ended(host: Host, runner: Runner, end: TaskDone) -> None:
-    """The isolated service's process has ended, its teardown done there."""
-    told = runner.service.stopping.is_set()
-    if runner.state != State.CREATED:
-        _record(runner, end.result, end.error, told)
+    """The isolated service's process has ended: leave as its lifecycle
+    ended, STOPPED if a stop moved it to STOPPING, as _final() says; or, if
+    the process died or its outcome did not cross, as that ends a run."""
+    if end.error is None:
+        state, runner._err, result = end.result
+        if state == State.DONE:
+            runner._result = result
+        if runner.state == State.STOPPING:
+            state = State.STOPPED
+    else:
+        told = runner.service.stopping.is_set()
+        _record(runner, UNSET, end.error, told)
         if told and runner._err is None:
             runner._move_if(_LIVE, State.STOPPING)
-    elif not told:  # it never set up: setup() failed, or its process died
-        error = end.error or RunError(runner.name, "exited before it set up")
-        runner._err = runner._err or error
+        state = _final(runner, told)
     runner.service.stopping.stop()
-    host._leave(runner, _final(runner, told))
+    host._leave(runner, state)
 
 
 def isolated_main(
     service: Service, reports: Chan[Any], log_config: dict[str, Any]
-) -> Any:
-    """An isolated service's lifecycle, in its process: set up, report, run,
-    tear down there. Its logger forwards to the parent's (*log_config*, a
-    queue config); its token is this task's. Returns what run() returned.
+) -> tuple[State, BaseException | None, Any]:
+    """An isolated service's lifecycle, in its process: the one every service
+    runs, on a runner of its own whose moves go to the parent on *reports*.
+    Its logger forwards to the parent's (*log_config*, a queue config); its
+    token is this task's, whose stop cancels an async run, as in the parent.
 
-    Raises:
-        SetupError: If setup() fails; else what the run or a health check
-            raised.
+    Returns:
+        How it ended: its state, its error and its result.
     """
     token = this_task().token
     lg = Logger.from_queue_config(log_config, name=f"svc/{service.name}")
     if hasattr(service, "_lg"):
         service._lg = lg
     service.stopping = token
+    runner = Runner(service)
+    runner.on_state_change(lambda _name, old, new: reports.send((old, new)))
+    host = _ChildHost()
+    if isinstance(service, AsyncService):
+        _on_the_loop(host, runner)
+    else:  # this task's own thread, the child's main: signals reach the run
+        run_thread(host, runner)
+    result = None if runner._result is UNSET else runner._result
+    return runner.state, runner._err, result
+
+
+def _on_the_loop(host: Host, runner: Runner) -> None:
+    """An async service's lifecycle on the child's loop, as a task of this
+    one, cancelled once this one's token is stopped, as the parent's stop
+    cancels it in the runtime's process."""
+    task = this_task().spawn(run_loop, host, runner, name=runner.name)
+    cancel = this_task().token._on_stop(task.cancel)
     try:
-        service.setup()
-    except Exception as e:
-        raise SetupError.of(service.name, e)  # noqa: B904  # of() sets the cause
-    reports.send(SET_UP)
-    failed: list[Exception] = []
-    _report_health(lg, service, reports, failed)
-    try:
-        result = service.run()
+        task.wait()
+    except StoppedError:  # stopped before its lifecycle began
+        _stopped_first(host, runner)
     finally:
-        token.stop()
-        try:
-            service.teardown()
-        except Exception as e:
-            lg.warning("teardown failed", extra={"exception": e})
-    if failed:
-        raise failed[0]
-    return result
+        cancel()
 
 
-def _report_health(
-    lg: Logger, service: Service, reports: Chan[Any], failed: list[Exception]
-) -> None:
-    """Report UP at once, or from a helper thread once is_healthy() says so;
-    one that raises ends the run (*failed* holds its error)."""
-    if not _overrides(service, "is_healthy"):
-        reports.send(UP)
-        return
+class _ChildHost:
+    """The host of an isolated service's lifecycle, in its process: the
+    runtime waited for its dependencies and started it there; it spawns no
+    children; it ends as the process task's outcome."""
 
-    def check() -> None:
-        """Poll is_healthy() until it says so, or the run ends."""
-        token = service.stopping
-        try:
-            while not token.is_set():
-                if service.is_healthy():
-                    reports.send(UP)
-                    return
-                token.wait(HEALTH_INTERVAL)
-        except Exception as e:
-            lg.warning("service health check failed", extra={"exception": e})
-            failed.append(e)
-            token.stop()
+    def _await_deps(self, runner: Runner) -> bool:
+        """Waited for already, by the runtime."""
+        return True
 
-    threading.Thread(target=check, name="appinfra-svc-health", daemon=True).start()
+    def _started(self, runner: Runner) -> None:
+        """Told already, by the runtime."""
+
+    def _fail(self, runner: Runner, error: BaseException) -> None:
+        """Fail the run with *error*: its token, whose stop cancels an async
+        run (isolated_main())."""
+        if runner._err is None:
+            runner._err = error
+        runner.service.stopping.stop()
+
+    def _stop_children(self, runner: Runner) -> None:
+        """None: an isolated service spawns no children."""
+
+    def _leave(self, runner: Runner, state: State) -> None:
+        """End in *state*: the outcome the parent leaves by."""
+        runner._set(state, final=True)
 
 
 def _overrides(service: Service, method: str) -> bool:

@@ -110,8 +110,7 @@ class Runtime:
         Raises:
             RuntimeError: If the runtime is not running.
             TypeError: If *service* is not a Service.
-            ValueError: If a service of the same name is in the runtime, or
-                *isolate* is asked for an AsyncService.
+            ValueError: If a service of the same name is in the runtime.
             CycleError: If its dependencies lead back to it.
         """
         return self._spawn(service, isolate, None, None)
@@ -241,8 +240,6 @@ class Runtime:
         runner = Runner(service)
         for hook in hooks:
             runner.on_state_change(hook)
-        if isolate:
-            _check_isolable(service)
         with self._cond:
             self._admit(runner, parent, caller)
             self._launch(runner, isolate)
@@ -528,16 +525,3 @@ def _check_timeout(timeout: float) -> None:
     """
     if timeout < 0:
         raise ValueError(f"timeout must not be negative: {timeout}")
-
-
-def _check_isolable(service: Service) -> None:
-    """Refuse isolate=True for an AsyncService: it runs on the loop.
-
-    Raises:
-        ValueError: If *service* is an AsyncService.
-    """
-    if isinstance(service, AsyncService):
-        raise ValueError(
-            f"async service '{service.name}' cannot run isolated: an async "
-            "service runs on the runtime's event loop"
-        )

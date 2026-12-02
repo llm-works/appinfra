@@ -492,11 +492,6 @@ class TestSpawn:
         assert runner.state == State.FAILED
         assert rt.services == {}
 
-    def test_an_async_service_cannot_be_isolated(self, rt):
-        with pytest.raises(ValueError, match="cannot run isolated"):
-            rt.spawn(Parked("async"), isolate=True)
-        assert rt.services == {}
-
     def test_a_name_runs_once(self, rt):
         rt.spawn(Parked("same"))
         with pytest.raises(ValueError, match="already"):

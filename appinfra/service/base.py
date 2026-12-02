@@ -216,8 +216,8 @@ class AsyncService(Service):
     The runtime runs it as a task on its event loop, alongside many others:
     while run() waits on an await, the service holds no thread. It stays on
     that loop for its lifetime. Stopping it cancels the task, raising
-    CancelledError at the await it is parked on. A process of its own is
-    refused for an AsyncService.
+    CancelledError at the await it is parked on. Isolated, it runs on the
+    loop of its own process.
 
     run() must not call anything that blocks without awaiting: that stalls
     every service on the loop. Run blocking code through asyncio.to_thread().
@@ -239,8 +239,8 @@ class AsyncService(Service):
                     await reply.asend(value * 2)
     """
 
-    # A coroutine, unlike Service.run(): the runtime runs it on its event loop,
-    # and never in a process of its own
+    # A coroutine, unlike Service.run(): it runs on an event loop, the
+    # runtime's or, isolated, its process's
     @abstractmethod
     async def run(self) -> Any:
         """Do the service's work until it returns or is cancelled; what it

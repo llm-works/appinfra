@@ -27,10 +27,12 @@ For API stability guarantees and deprecation policy, see
   `Store.object_types` and `Store.write_objects`; their defaults loop over the single-object calls.
 - `AsyncService`: a service whose `run()` is a coroutine. The `Runtime` runs it as a task on one
   shared event loop thread, so a service waiting on an `await` holds no thread of its own.
+  With `isolate=True` it runs on the loop of a process of its own.
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
   `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order.
-  Each service is one task running `setup()`, `run()` and `teardown()` in turn. What a run
+  Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same
+  rules whether on a thread, the loop or in a process. What a run
   returns by itself is its result, `Runner.result()` / `aresult()` once it has left. A running
   service spawns children (`Service.spawn()`, `aspawn()`) that never outlive its run, stopped
   with it; a child's failure is its own. A failed run is logged.
