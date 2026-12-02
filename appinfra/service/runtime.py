@@ -12,6 +12,7 @@ import contextvars
 import copy
 import functools
 import time
+from collections.abc import Callable
 from multiprocessing.context import BaseContext
 from types import TracebackType
 from typing import Any
@@ -478,26 +479,26 @@ class Runtime:
         with self._cond:
             self._cond.notify_all()
 
-    def _fail(self, runner: Runner, error: BaseException) -> bool:
-        """End *runner*'s run as failed with *error* (unless failed already),
-        without a stop's STOPPING: its token, and its task, which an async run
-        is cancelled through and a process must end within the stop timeout.
-        A run already ending, or ended, is left as its end says.
-
-        Returns:
-            True if it failed the run.
-        """
+    def _fail(
+        self, runner: Runner, error: BaseException, failing: Callable[[], None]
+    ) -> None:
+        """End *runner*'s run as failed with *error*, without a stop's
+        STOPPING: its token, and its task, which an async run is cancelled
+        through and a process must end within the stop timeout. A run already
+        ending, or ended, is left as its end says. *failing* is called once
+        the failure is the run's, before the run is stopped: what it does is
+        done before anyone can see the run end."""
         token = _token_of(runner)
         with self._cond:
             if runner._ended or token.is_set():
-                return False
+                return
             if runner._err is None:
                 runner._err = error
+        failing()
         token.stop()
         task = runner._task
         if task is not None:
             task.stop(self._tasks.config.stop_timeout)
-        return True
 
     def _halt(self, runner: Runner, timeout: float) -> None:
         """Tell *runner* and its children to stop: STOPPING, their tokens, and

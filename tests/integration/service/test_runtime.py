@@ -1381,6 +1381,38 @@ class TestLateHealth:
         assert "service health check failed" not in warned
 
 
+class HealthRaises(Service):
+    """Its health check raises at once; its logger notes, as each warning
+    is written, whether its run was told to stop by then."""
+
+    def __init__(self) -> None:
+        self._lg = MagicMock()
+        self.stopped_at_warning: list[bool] = []
+        self._lg.warning.side_effect = lambda *_a, **_k: self.stopped_at_warning.append(
+            self.stopping.is_set()
+        )
+
+    @property
+    def name(self) -> str:
+        return "health-raises"
+
+    def run(self) -> None:
+        self.stopping.wait()
+
+    def is_healthy(self) -> bool:
+        raise RuntimeError("no health")
+
+
+class TestHealthFailureLogged:
+    def test_the_failure_is_logged_before_the_run_is_stopped(self, rt):
+        """ready() raises once the run is stopped: by then the failure is
+        logged, so whoever reads the log then finds it."""
+        svc = HealthRaises()
+        with pytest.raises(RunError, match="no health"):
+            rt.ready(rt.spawn(svc), timeout=5.0)
+        assert svc.stopped_at_warning == [False]
+
+
 class TestIsolatedHooks:
     def test_a_hook_may_stop_its_own_isolated_service(self, rt):
         """As for any kind: the hook's stop asks and returns, and the service

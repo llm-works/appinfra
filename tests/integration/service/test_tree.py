@@ -589,13 +589,17 @@ class TestLifetime:
         assert rt.services == {}
 
     def test_stopping_the_runtime_stops_each_tree_children_first(self) -> None:
+        """The later tree first, each parent after its children. Siblings
+        set up on threads of their own, so their order is not defined."""
         log: list[str] = []
         first = Parent("first", log, kids=(Leaf("a", log), Leaf("b", log)))
         second = Parent("second", log, kids=(Leaf("c", log),))
         with Runtime(MagicMock()) as rt:
             started(rt, first)
             started(rt, second)
-        assert log == ["c", "second", "b", "a", "first"]
+        assert log[:2] == ["c", "second"]
+        assert sorted(log[2:4]) == ["a", "b"]
+        assert log[4:] == ["first"]
 
     def test_children_are_listed_in_spawn_order_and_stop_before_it(
         self, rt: Runtime

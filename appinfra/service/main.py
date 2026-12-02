@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from ..log import Logger
@@ -44,9 +45,11 @@ class Host(Protocol):
         """*runner* begins its setup."""
         ...
 
-    def _fail(self, runner: Runner, error: BaseException) -> bool:
+    def _fail(
+        self, runner: Runner, error: BaseException, failing: Callable[[], None]
+    ) -> None:
         """End *runner*'s run as failed with *error*, unless it is ending or
-        has ended; True if it failed the run."""
+        has ended; *failing* is called first, once the failure is the run's."""
         ...
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
@@ -181,16 +184,22 @@ def _poll_health(host: Host, runner: Runner) -> None:
         try:
             healthy = runner.service.is_healthy()
         except Exception as e:
-            if host._fail(runner, e):  # not once the run has ended meanwhile
-                runner.service.lg.warning(
-                    "service health check failed",
-                    extra={"service": runner.name, "exception": e},
-                )
+            # Logged only if it fails the run, not one ended meanwhile, and
+            # before the run is stopped: logged by the time anyone sees it end
+            host._fail(runner, e, functools.partial(_health_failed, runner, e))
             return
         if healthy:
             runner._move_if((State.STARTING,), State.RUNNING)
             return
         token.wait(HEALTH_INTERVAL)
+
+
+def _health_failed(runner: Runner, error: Exception) -> None:
+    """Log that *runner*'s health check failed its run with *error*."""
+    runner.service.lg.warning(
+        "service health check failed",
+        extra={"service": runner.name, "exception": error},
+    )
 
 
 def _finish(
@@ -377,17 +386,20 @@ class _ChildHost:
     def _started(self, runner: Runner) -> None:
         """Told already, by the runtime."""
 
-    def _fail(self, runner: Runner, error: BaseException) -> bool:
+    def _fail(
+        self, runner: Runner, error: BaseException, failing: Callable[[], None]
+    ) -> None:
         """Fail the run with *error*, unless it is ending or has ended: its
-        token, whose stop cancels an async run (isolated_main())."""
+        token, whose stop cancels an async run (isolated_main()); *failing*
+        is called first, once the failure is the run's."""
         token = runner.service.stopping
         with runner._cond:
             if runner._ended or token.is_set():
-                return False
+                return
             if runner._err is None:
                 runner._err = error
+        failing()
         token.stop()
-        return True
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
         """None: an isolated service spawns no children."""
