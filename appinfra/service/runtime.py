@@ -152,11 +152,23 @@ class Runtime:
         self._halt(runner, timeout)
         if _runs_on(runner):  # its own hook: the stop it asked follows this
             return
-        # A process is sent SIGTERM at the timeout, SIGKILL a grace later; a
-        # grace more for its end to be seen
-        span = timeout + 2 * self._tasks.config.process.grace
+        span = timeout + self._forcing(runner)
         if not runner._wait(runner._left, span):
             raise TimeoutError(f"service '{runner.name}' did not stop in {timeout}s")
+
+    def _forcing(self, runner: Runner) -> float:
+        """Seconds past a stop's timeout until *runner* is seen gone: for a
+        process in its tree, SIGTERM at the timeout, SIGKILL a grace later and
+        a grace more for its end to be seen; none if only threads and the
+        loop run it, which no stop forces."""
+        tree = [runner]
+        while tree:
+            each = tree.pop()
+            task = each._task
+            if task is not None and task.process is not None:
+                return 2 * self._tasks.config.process.grace
+            tree.extend(each.children)
+        return 0.0
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop every service, last started first, each given up to *timeout*

@@ -18,7 +18,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError, TaskKind
+from appinfra.runtime import Config as TasksConfig
+from appinfra.runtime import ProcessConfig, StoppedError, TaskKind
 from appinfra.service import (
     AsyncService,
     CycleError,
@@ -379,7 +380,48 @@ class TestIsolatedLogging:
         assert record.process != os.getpid()
 
 
+class Deaf(Service):
+    """Runs until *release* is set, deaf to its stop."""
+
+    def __init__(self) -> None:
+        self._lg = MagicMock()
+        self.release = threading.Event()
+
+    @property
+    def name(self) -> str:
+        return "deaf"
+
+    def run(self) -> None:
+        assert self.release.wait(30.0)
+
+
 class TestStopEscalation:
+    def test_a_thread_not_stopping_is_given_up_on_at_its_timeout(self):
+        """Only a process is forced, so only a process's stop waits a grace
+        past its timeout. The grace is long here: waiting it out is the
+        failure path."""
+        svc = Deaf()
+        config = TasksConfig(process=ProcessConfig(grace=60.0))
+        with Runtime(MagicMock(), config=config) as rt:
+            runner = rt.spawn(svc)
+            rt.ready(runner, timeout=30.0)
+            raised: list[TimeoutError] = []
+
+            def stop() -> None:
+                try:
+                    rt.stop_service(runner, timeout=0.0)
+                except TimeoutError as e:
+                    raised.append(e)
+
+            stopper = threading.Thread(target=stop)
+            stopper.start()
+            try:
+                stopper.join(30.0)
+                assert not stopper.is_alive(), "the stop waited out the grace"
+                assert len(raised) == 1
+            finally:
+                svc.release.set()
+
     def test_a_second_stop_leaves_an_async_cleanup_be(self, rt):
         """An async run cancelled by a first stop awaits in its cleanup: a
         second stop does not cancel it again, and the cleanup finishes."""
