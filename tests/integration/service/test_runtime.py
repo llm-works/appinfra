@@ -985,6 +985,35 @@ class TestSupervision:
             restarter.wait(5.0)  # the timeout is the failure path
         assert not restarter.active
 
+    def test_a_stop_landing_as_a_restart_is_admitted_stops_the_restart(
+        self, rt, monkeypatch
+    ):
+        """stop_restarts() comes between the restart's check of it and its
+        admission: the restart is stopped all the same, and supervision
+        ends called off, nothing left running."""
+        run = rt._run
+        admitted: list[Runner] = []
+
+        def stopped_as_admitted(runner: Runner, *args, **kwargs) -> Runner:
+            admitted.append(runner)
+            if len(admitted) == 2:  # the restart, published, not yet admitted
+                restarter.stop_restarts()
+            return run(runner, *args, **kwargs)
+
+        monkeypatch.setattr(rt, "_run", stopped_as_admitted)
+        svc = FailsOnRelease(fails=1)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        first = restarter.spawn(svc)
+        rt.ready(first)
+        assert svc.parked.wait(5.0)
+        svc.release()
+
+        with pytest.raises(StoppedError, match="called off"):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert len(admitted) == 2 and admitted[0] is first
+        assert _wait_until(lambda: not admitted[1].is_alive())
+        assert "fails" not in rt.services
+
     def test_each_runner_is_published_before_it_can_move(self, rt, monkeypatch):
         """Its hooks may fire as soon as its task starts: by then the
         restarter's runner is that one, on the first spawn and a restart."""

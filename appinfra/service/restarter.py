@@ -129,10 +129,17 @@ class Restarter:
         # Published before it can move: its hooks judge the current attempt
         previous, self._runner = self._runner, runner
         try:
-            return self._rt._run(runner, isolate, self._parent, None)
+            self._rt._run(runner, isolate, self._parent, None)
         except BaseException:
             self._runner = previous  # refused: it never ran
             raise
+        # A stop since the check above: the stop may have read the previous
+        # runner, so this one is stopped here. One after this check reads
+        # this runner, published already, and stops it itself.
+        if self._token.is_set():
+            self._rt._halt(runner, self._rt._tasks.config.stop_timeout)
+            raise StoppedError("the restarter is stopped")
+        return runner
 
     def stop_restarts(self) -> None:
         """Restart no more: a restart waiting out its backoff is not made. The
