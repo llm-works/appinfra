@@ -180,8 +180,8 @@ class TestPlacement:
 
     def test_sync_jobs_take_one_worker_each(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=3)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(3)]
         assert len(set(drain(report, 3))) == 3
         gate.close()
@@ -189,8 +189,8 @@ class TestPlacement:
 
     def test_async_jobs_share_a_worker(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=3)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(aheld, report, gate) for _ in range(5)]
         assert len(set(drain(report, 5))) == 1
         gate.close()
@@ -199,8 +199,8 @@ class TestPlacement:
 
     def test_a_job_waits_while_every_worker_is_full(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
         drain(report, 1)
         second = sched.spawn(pid)
@@ -216,8 +216,8 @@ class TestScaling:
 
     def test_idle_workers_beyond_the_minimum_retire(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=3, idle_timeout=0.0)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(3)]
         drain(report, 3)
         gate.close()
@@ -349,8 +349,8 @@ class NoWorkerStarts(Scheduler):
 class TestCancel:
     def test_a_queued_job_cancelled_never_runs(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
         drain(report, 1)
         queued = sched.spawn(held, report, gate)
@@ -366,7 +366,7 @@ class TestCancel:
         self, rt: Runtime
     ) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
+        report: Chan[int] = Chan(None)
         running = sched.spawn(until_stopped, report)
         drain(report, 1)
         running.cancel()
@@ -378,7 +378,7 @@ class TestCancel:
 class TestStop:
     def test_stop_fails_the_jobs_not_ended(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
+        report: Chan[int] = Chan(None)
         running = sched.spawn(until_stopped, report)
         drain(report, 1)
         queued = sched.spawn(pid)
@@ -426,7 +426,7 @@ class TestStop:
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
             sched = scheduler(quick, max_workers=1)
-            report: Chan[int] = Chan(None, process=True)
+            report: Chan[int] = Chan(None)
             sched.spawn(spins, report)
             drain(report, 1)
             (worker,) = sched._workers.values()
@@ -463,8 +463,8 @@ class FirstWorkerOnly(SchedulerPolicy):
 class TestPolicy:
     def test_a_policy_of_ones_own_decides(self, rt: Runtime) -> None:
         sched = Scheduler(rt, FirstWorkerOnly(max_workers=4, sync_slots=4))
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(4)]
         assert len(set(drain(report, 4))) == 1
         gate.close()

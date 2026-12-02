@@ -12,7 +12,7 @@ import random
 import threading
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 from ..errors import StoppedError
@@ -22,8 +22,6 @@ from .chan import (
     _check_timeout,
     _check_valid,
     _on_stop,
-    _Snapshot,
-    _snapshot,
 )
 from .errors import ClosedError
 from .proxy import _ChanProxy
@@ -40,38 +38,25 @@ class Recv:
         """Refuse a case the select cannot decide here.
 
         Raises:
-            TypeError: If *chan* is a proxy of a process Chan homed elsewhere.
+            TypeError: If *chan* is a proxy of a Chan homed elsewhere.
         """
         _check_local(self.chan)
 
 
 @dataclass(frozen=True)
 class Send:
-    """A select case: send *value* on *chan*. On a process Chan the value
-    is snapshotted here, each select of the case sending a copy of its own,
-    as send() does: a value that cannot be pickled raises here."""
+    """A select case: send *value* on *chan*."""
 
     chan: Chan[Any]
     value: Any
-    # What the case sends: on a process Chan a snapshot of the value
-    _payload: Any = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Refuse a case the select cannot decide here, and take what it
-        sends.
+        """Refuse a case the select cannot decide here.
 
         Raises:
-            TypeError: If *chan* is a proxy of a process Chan homed elsewhere.
+            TypeError: If *chan* is a proxy of a Chan homed elsewhere.
         """
         _check_local(self.chan)
-        payload = _snapshot(self.value) if self.chan._process else self.value
-        object.__setattr__(self, "_payload", payload)
-
-    def _value(self) -> Any:
-        """What the case sends in one select: on a process Chan a new copy
-        each call, so a receiver changing one changes no later send."""
-        payload = self._payload
-        return payload.restore() if isinstance(payload, _Snapshot) else payload
 
 
 def _check_local(chan: Any) -> None:
@@ -83,7 +68,7 @@ def _check_local(chan: Any) -> None:
     """
     if isinstance(chan, _ChanProxy):
         raise TypeError(
-            "select() cannot wait on a process Chan from a process other than its home"
+            "select() cannot wait on a Chan from a process other than its home"
         )
 
 
@@ -126,7 +111,7 @@ class _Entry(Waiter):
 
     def __init__(self, select: _Select, index: int, case: Recv | Send) -> None:
         """The entry of case *index* of *select*."""
-        super().__init__(select.payloads[index])
+        super().__init__(case.value if isinstance(case, Send) else None)
         self.select = select
         self.index = index
         self.chan = case.chan
@@ -146,7 +131,7 @@ class _Entry(Waiter):
 class _Select:
     """One select: who completed it, its entries, and the waiter they share."""
 
-    __slots__ = ("_lock", "waiter", "cases", "payloads", "entries", "fired")
+    __slots__ = ("_lock", "waiter", "cases", "entries", "fired")
 
     def __init__(self, waiter: Waiter, cases: Sequence[Recv | Send]) -> None:
         """A select of *cases*, waiting with *waiter*."""
@@ -155,10 +140,6 @@ class _Select:
         self._lock = threading.Lock()  # taken under a channel's lock, or alone
         self.waiter = waiter
         self.cases = cases
-        # What each send case sends in this select, None for a receive.
-        # Made before any channel is locked: restoring a copy unpickles,
-        # which runs the value's own code
-        self.payloads = [c._value() if isinstance(c, Send) else None for c in cases]
         self.entries: list[_Entry] = []
         # The entry whose channel completed it, or how it ended otherwise
         self.fired: _Entry | Outcome | None = None
@@ -183,7 +164,7 @@ class _Select:
             order = list(range(len(self.cases)))
             random.shuffle(order)
             for index in order:
-                ready, value = _try(self.cases[index], index, self.payloads[index])
+                ready, value = _try(self.cases[index], index)
                 if ready:
                     return index, value
             _check_timeout(timeout)
@@ -278,14 +259,14 @@ class _Select:
         return entry.index, entry.value if received else None
 
 
-def _try(case: Recv | Send, index: int, payload: Any) -> tuple[bool, Any]:
-    """Complete *case*, case *index* of a select, if it can be at once,
-    sending *payload* if it is a send; under its channel's lock."""
+def _try(case: Recv | Send, index: int) -> tuple[bool, Any]:
+    """Complete *case*, case *index* of a select, if it can be at once; under
+    its channel's lock."""
     try:
         if isinstance(case, Recv):
             ready, value, _ = case.chan._take()
             return ready, value
-        return case.chan._put(payload), None
+        return case.chan._put(case.value), None
     except ClosedError as e:
         e.index = index
         raise

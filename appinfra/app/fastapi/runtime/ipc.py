@@ -3,7 +3,7 @@
 
 """The FastAPI subprocess's side of its IPC with the parent.
 
-Requests go to the parent on server.requests, a process Chan homed there;
+Requests go to the parent on server.requests, a Chan homed there;
 each carries the Chan its reply comes back on, made here. IPCChannel adds
 what the routes need on top: a bound on the requests in flight, the health
 it reports, and the configured response timeout.
@@ -89,7 +89,7 @@ class IPCChannel:
             ClosedError: If the parent closed its requests Chan, or the reply
                 Chan without a reply
         """
-        reply: Chan[Any] = Chan(1, process=True)
+        reply: Chan[Any] = Chan(1)
         self._admit()
         try:
             deadline = time.monotonic() + self._timeout(timeout)
@@ -119,7 +119,7 @@ class IPCChannel:
             TimeoutError: If a value did not come within *timeout*
             ClosedError: If the parent closed its requests Chan
         """
-        reply: Chan[Any] = Chan(1, process=True)
+        reply: Chan[Any] = Chan(1)
         self._admit()
         try:
             wait = self._timeout(timeout)

@@ -39,8 +39,8 @@ def _is_or_calls(fn: Callable[..., Any], test: Callable[[object], bool]) -> bool
 
 def _task_name(name: object) -> str | None:
     """spawn()'s *name* as a plain str: bypassing a subclass's own __str__,
-    whose formatting or pickling could fail on the loop, a process channel or
-    in a child,
+    whose formatting or pickling could fail on the loop, a channel in
+    another process or in a child,
     where the caller never sees it. A StrEnum becomes its value.
 
     Raises:

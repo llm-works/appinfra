@@ -351,7 +351,7 @@ class TestDeriveLg:
     ) -> None:
         """The logger the Chan's link carries and the task's are one in the
         child: both its records and its sends arrive."""
-        out: Chan[str] = Chan(1, process=True)
+        out: Chan[str] = Chan(1)
         rt.spawn(logs_and_sends, "both", out, derive_lg="chan", process=True)
         assert out.recv(timeout=DUE) == "both"
         assert captured(lg).arrived.wait(DUE)
@@ -387,7 +387,7 @@ class TestDeriveLg:
         with Runtime(lg) as rt:
             rt.spawn(logs, "held", process=True)
             assert held.entered.wait(DUE)  # the log thread is in the handler
-            out: Chan[str] = Chan(1, process=True)
+            out: Chan[str] = Chan(1)
             try:
                 rt.spawn(sends, "through", out, process=True)
                 assert out.recv(timeout=DUE) == "through"

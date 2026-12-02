@@ -152,7 +152,7 @@ class TestAcrossProcesses:
         its receivers and its close are here."""
 
         def scenario(r: Round) -> None:
-            ch: Chan[Value] = Chan(capacity, process=True)
+            ch: Chan[Value] = Chan(capacity)
             book = Ledger()
 
             def child_sender(sender: int) -> Callable[[], None]:

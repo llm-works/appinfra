@@ -50,7 +50,7 @@ def homed() -> Iterator[Callable[[int | None], Homed]]:
             near, far = link()
             home = Endpoint(MagicMock(), io, near, NO_CONTROLS)
             caller = Endpoint(MagicMock(), io, far, NO_CONTROLS)
-            chan: Chan[Any] = Chan(capacity, process=True)
+            chan: Chan[Any] = Chan(capacity)
             proxy: _ChanProxy[Any] = _ChanProxy(caller, home.home.register(chan))
             made.append(Homed(home, caller, chan, proxy))
             return made[-1]

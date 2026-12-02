@@ -190,7 +190,7 @@ class TestOutcome:
     ) -> None:
         """A process Chan pickles the end again: the traceback, a note on the
         error, comes along."""
-        done: Chan[TaskDone] = Chan(1, process=True)
+        done: Chan[TaskDone] = Chan(1)
         rt.spawn(fails, "no", done=done, process=True)
         end = done.recv(timeout=30.0)
         assert isinstance(end.error, ValueError)
@@ -246,7 +246,7 @@ class TestOutcome:
     ) -> None:
         """On a process Chan the end is pickled again: the receiver gets the
         same ProcessExitError, with its exit code, as a waiter would."""
-        done: Chan[TaskDone] = Chan(1, process=True)
+        done: Chan[TaskDone] = Chan(1)
         rt.spawn(exits_hard, 3, done=done, process=True)
         end = done.recv(timeout=30.0)
         assert isinstance(end.error, ProcessExitError)
@@ -818,7 +818,7 @@ class TestLocalRuntime:
     def test_a_task_still_running_is_stopped_and_waited_for(self, rt: Runtime) -> None:
         """The call returns: its tasks are told to stop and waited for before
         the child reports, so what they sent is here once the task ends."""
-        said: Chan[str] = Chan(1, process=True)
+        said: Chan[str] = Chan(1)
         t = rt.spawn(leaves_a_task_running, said, process=True)
         t.wait(timeout=30.0)
         assert said.recv(timeout=0) == "stopped"
@@ -861,7 +861,7 @@ class TestThreads:
         """32 children running, idle: rt-io waits for every one of them, and
         the threads that started them are gone. Polled: a starting thread
         ends once it has handed its child to rt-io, which nothing signals."""
-        ready: Chan[int] = Chan(IDLE, process=True)
+        ready: Chan[int] = Chan(IDLE)
         before = set(thread_names())
         tasks = [rt.spawn(idle_until_stopped, ready, process=True) for _ in range(IDLE)]
         for _ in range(IDLE):

@@ -95,7 +95,7 @@ class Server:
             name: Server name (for logging)
             config: API configuration
             adapter: FastAPI adapter with route/middleware definitions
-            requests: The process Chan the subprocess's IPC requests arrive
+            requests: The Chan the subprocess's IPC requests arrive
                 on (enables subprocess mode)
             runtime: A started service Runtime to run the subprocess in, the
                 application's; None: start_subprocess() starts one of its

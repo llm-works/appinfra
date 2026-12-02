@@ -320,7 +320,7 @@ class TestTooLong:
         monkeypatch.setattr(codec_module, "MAX_PAYLOAD", 512)
 
     def test_a_call_too_long_fails_its_caller(self, pair: Pair) -> None:
-        mine: Chan[Any] = Chan(1, process=True)
+        mine: Chan[Any] = Chan(1)
         with pytest.raises(ValueError, match="exceeds"):
             pair.caller.call(
                 pair.object_id, "send", ({"c": mine, "b": bytes(4096)},), DUE
@@ -329,7 +329,7 @@ class TestTooLong:
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
 
     def test_a_result_too_long_fails_its_call(self, pair: Pair) -> None:
-        homed: Chan[Any] = Chan(1, process=True)
+        homed: Chan[Any] = Chan(1)
         pair.chan.send({"c": homed, "b": bytes(4096)})
         with pytest.raises(Exception, match="exceeds"):
             pair.caller.call(pair.object_id, "recv", (), DUE)

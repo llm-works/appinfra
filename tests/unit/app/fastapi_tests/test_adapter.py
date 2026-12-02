@@ -1288,7 +1288,7 @@ class TestLifespan:
 async def _parent():
     """An IPC channel whose parent, a task on this loop, answers each request
     with its value doubled until the requests Chan is closed."""
-    requests = Chan(1, process=True)
+    requests = Chan(1)
 
     async def answer():
         async for data, reply in requests:

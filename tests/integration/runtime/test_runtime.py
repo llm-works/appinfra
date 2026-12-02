@@ -148,17 +148,6 @@ class _Held:
     """A call's argument, its release seen through a weakref."""
 
 
-class _UndecodableError(Exception):
-    """Pickles, but cannot be unpickled: its args do not fit its __init__."""
-
-    def __init__(self, a: int, b: int) -> None:
-        super().__init__(f"{a} {b}")
-
-
-def _raises_undecodable() -> None:
-    raise _UndecodableError(1, 2)
-
-
 class _UnformattableName(str):
     """A name that raises where it is formatted."""
 
@@ -1270,49 +1259,25 @@ class TestSpawnHooks:
         with pytest.raises(ChanClosedError):
             done.recv(timeout=5.0)
 
-    def test_an_end_arrives_on_a_process_chan(self, rt):
-        done: Chan[TaskDone] = Chan(1, process=True)
-        t = rt.spawn(abs, -3, done=done)
-        assert done.recv(timeout=5.0) == TaskDone(t.id, None, 3, None)
-
-    def test_an_unpicklable_end_arrives_on_a_process_chan_as_a_runtime_error(self, rt):
-        """A process Chan stores a pickled copy; the runtime sends the end,
-        so there is no caller to raise to: the end must still arrive."""
-        done: Chan[TaskDone] = Chan(1, process=True)
-        t = rt.spawn(threading.Lock, done=done)  # returns a lock
-        end = done.recv(timeout=5.0)  # the timeout is the failure path
-        assert (end.task_id, end.result) == (t.id, None)
-        assert isinstance(end.error, RuntimeError)
-        assert "pickle" in str(end.error)
-
-    def test_an_end_that_cannot_be_unpickled_arrives_as_a_runtime_error(self, rt):
-        """It pickles, but its copy cannot be unpickled: the end must still
-        arrive, once per task."""
-        done: Chan[TaskDone] = Chan(1, process=True)
-        t = rt.spawn(_raises_undecodable, done=done)
-        end = done.recv(timeout=5.0)  # the timeout is the failure path
-        assert (end.task_id, end.result) == (t.id, None)
-        assert isinstance(end.error, RuntimeError)
-        assert "_Undecodable" in str(end.error)
-
     @pytest.mark.parametrize("full", [False, True], ids=["at-once", "once-room"])
-    def test_an_end_is_its_result_as_the_task_ended(self, rt, full):
-        """A full process Chan gets the end from the loop, later: what it
-        stores is the result as it was when the task ended, not as another
-        thread changed it since."""
-        done: Chan[TaskDone] = Chan(1, process=True)
+    def test_an_end_carries_the_result_itself(self, rt, full):
+        """In the Chan's own process nothing is pickled: the result arrives
+        as the task returned it, one that could not cross included. A full
+        Chan gets it from the loop, later. A Chan homed in another process
+        gets a snapshot (test_process_chan.py)."""
+        done: Chan[TaskDone] = Chan(1)
         if full:
             done.send(TaskDone(0, None, None, None))
-            release = _hold_loop(rt)  # the later send cannot start before the change
-        result = [1, 2, 3]
+            release = _hold_loop(rt)  # the later send runs from the loop
+        result = threading.Lock()
         t = rt.spawn(lambda: result, done=done)  # a thread task: ends off the loop
-        assert _wait_until(lambda: not t._t.is_running())  # Private: end sent
-        result.append(4)  # after the task ended, before its end is received
         if full:
+            assert _wait_until(lambda: not t._t.is_running())  # Private: ended
             release.set()
             assert done.recv(timeout=5.0).task_id == 0
         end = done.recv(timeout=5.0)  # the timeout is the failure path
-        assert (end.task_id, end.result, end.error) == (t.id, [1, 2, 3], None)
+        assert (end.task_id, end.error) == (t.id, None)
+        assert end.result is result
 
     def test_an_end_waiting_for_room_is_refused_once_the_loop_is_stopping(
         self, monkeypatch

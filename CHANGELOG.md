@@ -42,7 +42,8 @@ For API stability guarantees and deprecation policy, see
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
   shared event loop, a thread of its own or a child process; `this_task()`, `StopToken`, `Chan`
-  and `select()` (across processes too), `Correlator` for request and reply over a caller's
+  and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
+  `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Pool` (workers
   running submitted jobs from a bounded queue), `Scheduler` (jobs in worker processes, one core
   each, placed and scaled by a `SchedulerPolicy`, open to subclassing), and `Config`. A runtime from
@@ -61,7 +62,7 @@ For API stability guarantees and deprecation policy, see
   (its own, or one given with `.subprocess.with_runtime()`). `.subprocess.with_ipc()` takes no
   queues; `start_subprocess()` returns `None`, with `server.process`, `pid` and `is_running` for
   the current run.
-- **Breaking:** the FastAPI server's IPC is a process Chan: `server.requests` yields each
+- **Breaking:** the FastAPI server's IPC is a runtime Chan: `server.requests` yields each
   `(request, reply)`, answered with `reply.send()`, replacing `server.request_queue` and
   `server.response_queue`. Messages need no `id`; `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.

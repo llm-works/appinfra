@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Process Chans: channels between a process and its process tasks.
+"""Chans between a process and its process tasks.
 
-A ``Chan(n, process=True)`` lives in the process that made it, its home; handed
-to a process task, it arrives in the child as the same Chan, and the child uses
-it as the parent does. Each example is a function, from a child sending to a
+A ``Chan(n)`` lives in the process that made it, its home; handed to a process
+task, it arrives in the child as the same Chan, and the child uses it as the
+parent does. A value is copied only as it crosses: a receiver in the home gets
+the value itself, one in a child a copy. Each example is a function, from a child sending to a
 child's own tasks reporting their ends; main() runs them in order. A child's
 function is defined at module level, as the child finds it in this module by
 name.
@@ -74,7 +75,7 @@ def greet(out: Chan[str]) -> None:
 
 def from_a_child(lg: Logger, rt: Runtime) -> None:
     """A child sends; the parent receives until the child closes."""
-    out: Chan[int] = Chan(4, process=True)
+    out: Chan[int] = Chan(4)
     child = rt.spawn(squares, out, 10, process=True)
     lg.info("received", extra={"values": list(out)})
     child.wait(timeout=10.0)
@@ -83,11 +84,11 @@ def from_a_child(lg: Logger, rt: Runtime) -> None:
 def request_and_reply(lg: Logger, rt: Runtime) -> None:
     """Each request carries the Chan its reply comes back on: no ids, no
     second channel to match replies against."""
-    requests: Chan[tuple[int, Chan[int]]] = Chan(4, process=True)
+    requests: Chan[tuple[int, Chan[int]]] = Chan(4)
     child = rt.spawn(square_server, requests, process=True)
     answers = []
     for n in (3, 4, 5):
-        reply: Chan[int] = Chan(1, process=True)
+        reply: Chan[int] = Chan(1)
         requests.send((n, reply), timeout=10.0)
         answers.append(reply.recv(timeout=10.0))
     requests.close()  # the child's loop ends
@@ -98,8 +99,8 @@ def request_and_reply(lg: Logger, rt: Runtime) -> None:
 def a_childs_task_ends(lg: Logger, rt: Runtime) -> None:
     """A child runs its own tasks with done= on the parent's Chan: the parent
     learns of each end, errors included, as a TaskDone."""
-    done: Chan[TaskDone] = Chan(3, process=True)
-    go: Chan[bool] = Chan(1, process=True)
+    done: Chan[TaskDone] = Chan(3)
+    go: Chan[bool] = Chan(1)
     child = rt.spawn(run_jobs, done, go, process=True)
     for _ in range(3):
         end = done.recv(timeout=10.0)
@@ -115,9 +116,9 @@ def a_childs_task_ends(lg: Logger, rt: Runtime) -> None:
 
 
 def select_in_the_home(lg: Logger, rt: Runtime) -> None:
-    """A process Chan takes part in select in its home, next to a local
-    Chan; a child's proxy of it cannot."""
-    remote: Chan[str] = Chan(1, process=True)
+    """A Chan handed to a child takes part in select in its home, next to
+    one that never left; the child's proxy of it cannot."""
+    remote: Chan[str] = Chan(1)
     child = rt.spawn(greet, remote, process=True)
     local: Chan[str] = Chan(1)
     local.send("hello from this process")

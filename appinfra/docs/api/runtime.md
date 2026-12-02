@@ -12,7 +12,7 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **One stop signal**: each task has a `StopToken`, derived from the token of the task that
   spawned it; cancelling a task stops every task it spawned
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
-  operations and completes one; `Chan(n, process=True)` crosses into process tasks
+  operations and completes one; a `Chan` handed to a process task crosses into it
 - **Groups and pools**, built on the above: a `Group` waits for tasks spawned together, at most
   so many at once; a `Pool` keeps workers that run submitted jobs from a bounded queue
 - **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
@@ -111,8 +111,8 @@ if __name__ == "__main__":
   As the call ends, its tasks are told to stop and waited for, `stop_timeout` at most, before the
   outcome goes back
 - the result comes back pickled; an exception is raised with the child's traceback as a note
-  (`__notes__`), so it survives a `done=` process Chan too; an outcome that does not survive a
-  pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
+  (`__notes__`), so it survives a `done=` Chan in another process too; an outcome that does not
+  survive a pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
 - `cancel()` and the runtime's stop stop the child's token; so does the parent going away
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
@@ -328,10 +328,11 @@ for _ in urls:
 `error` is what `wait()` would raise: the exception, or `StoppedError` for a stop. The ending
 task never waits for room: an end that finds the channel full is sent from the loop once there
 is room, an end on a closed channel is dropped, and one still waiting when the runtime stops is
-lost. A process Chan, or a child's proxy of one, gets the end as it was when the task ended; an
-end that does not survive a pickle round trip arrives with a `RuntimeError` naming why, in place
-of its result and error. A child's own runtime can report its tasks' ends this way on a Chan of
-the parent.
+lost. A Chan in the runtime's own process gets the end as is, its result the object the task
+returned. A Chan homed in another process, through a child's proxy of it, gets the end as it was
+when the task ended; an end that does not survive a pickle round trip arrives with a
+`RuntimeError` naming why, in place of its result and error. A child's own runtime can report its
+tasks' ends this way on a Chan of the parent.
 
 ### Stopping
 
@@ -460,9 +461,10 @@ except TimeoutError:
 
 A closed channel's case raises `ChanClosedError`, its `index` naming the case.
 
-A case on a [process channel](#process-channels) works in the channel's home only. In another
-process, making the case raises `TypeError`: a select completes exactly one case, and a proxy's
-operations are decided in its home. What a select there would do takes another shape:
+A case on a [channel handed to a process task](#channels-across-processes) works in the channel's
+home only. In another process, making the case raises `TypeError`: a select completes exactly one
+case, and a proxy's operations are decided in its home. What a select there would do takes
+another shape:
 
 - waiting for data or a stop: a plain `recv()` already ends with `StoppedError` once the task's
   token stops
@@ -480,12 +482,12 @@ select completes. A stop of the task while it passes a value on ends its `send()
 `StoppedError`, the value still in its hands: the task handles that value, which nothing else
 will receive.
 
-## Process channels
+## Channels across processes
 
-`Chan(capacity, process=True)` is a channel a process task can use. It lives in the process that
-made it, its home. Handed to a process task, in its arguments or inside a value sent on another
-process Chan, it arrives in the child as a proxy of the same channel, used there as here: `send`,
-`recv`, iteration, `close`, and the coroutine forms.
+Any `Chan` can be handed to a process task. It lives in the process that made it, its home.
+Handed to a process task, in its arguments or inside a value sent to another process, it arrives
+in the child as a proxy of the same channel, used there as here: `send`, `recv`, iteration,
+`close`, and the coroutine forms.
 
 ```python
 from appinfra.runtime import Chan, Runtime
@@ -499,37 +501,41 @@ def squares(out: Chan[int], n: int) -> None:  # module level: the child imports 
 
 if __name__ == "__main__":
     with Runtime(lg) as rt:
-        out: Chan[int] = Chan(4, process=True)
+        out: Chan[int] = Chan(4)
         child = rt.spawn(squares, out, 3, process=True)
         assert list(out) == [0, 1, 4]
         child.wait(timeout=10.0)
 ```
 
-Request and reply needs no ids: each request carries the Chan its reply comes back on, a process
-Chan too.
+Request and reply needs no ids: each request carries the Chan its reply comes back on.
 
 ```python
-requests: Chan[tuple[int, Chan[int]]] = Chan(16, process=True)
+requests: Chan[tuple[int, Chan[int]]] = Chan(16)
 rt.spawn(
     serve, requests, process=True
 )  # def serve(requests): for n, reply in requests: ...
-reply: Chan[int] = Chan(1, process=True)
+reply: Chan[int] = Chan(1)
 requests.send((21, reply), timeout=5.0)
 result = reply.recv(timeout=5.0)
 ```
 
 - the channel's semantics are the same in every process: capacity, including 0, many senders
   and receivers, close; the buffer and the waits are in the home, a proxy's calls go there
-- every send stores a pickled copy of its value, local senders too: a value that cannot be
-  pickled fails at the sender, and every receiver gets a copy of its own
-- a local `Chan(n)` cannot cross, with a `TypeError` naming `process=True`: in a process task's
-  arguments the task fails with it, inside a value sent on a process Chan the send raises it
+- a value is copied only as it crosses: a receiver in the home gets the value itself, as sent;
+  one in another process gets a copy, pickled as the value crosses. A proxy's send pickles its
+  value at once, so a value that cannot cross fails at that sender. A value sent in the home
+  that cannot cross fails the receiver in another process that takes it, with
+  `pickle.PicklingError`, and is lost; its sender is not told
+- `Chan(n, process=False)` stays in its home: handed to a process task, the task fails with a
+  `TypeError` naming `process=False`; inside a value sent to another process, the receiver
+  there fails with it, as with any value that cannot cross. For a channel meant to stay local,
+  so that its crossing raises
 - a close on any side closes the channel for all of them; the home exiting fails the calls of
   every proxy with `ChanClosedError`; a proxy's process exiting drops its waiting calls, and the
   values it already sent stay
 - on an event loop's thread a proxy takes no sync call: coroutines `await asend()` and
   `arecv()`
-- `select` works on a process Chan in its home; on a proxy, in another process, it raises
+- `select` works on a channel in its home; on a proxy, in another process, it raises
   `TypeError`: a select must complete exactly one case, and a proxy's are decided in its home
 
 ## Correlator
@@ -643,8 +649,8 @@ stop is linked to the job's token.
 
 `Scheduler(rt, policy=SchedulerPolicy())` runs jobs in worker processes, each with a GIL and a
 runtime of its own, so CPU-bound Python spreads over every core. The process that schedules only
-coordinates: every process Chan's home and every child's link go through it, and work holding
-its GIL would slow every worker down.
+coordinates: the home of every Chan its workers use and every child's link go through it, and
+work holding its GIL would slow every worker down.
 
 ```python
 from appinfra.runtime import Factory, Scheduler
@@ -734,7 +740,7 @@ scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
-| `Chan`, `ChanClosedError` | a channel, local or `process=True`, and the error a closed one raises |
+| `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |

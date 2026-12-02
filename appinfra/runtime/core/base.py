@@ -110,18 +110,18 @@ class _Runtime:
                 does not wait for room: an end that finds the channel full
                 waits on the loop, so ends come in end order only while there
                 is room, and one still waiting when the runtime stops is lost.
-                On a closed channel the end is dropped. A process channel, or
-                a process's proxy of one, gets the end as it was when the task
-                ended; one that cannot be pickled and unpickled again is sent
-                with a RuntimeError naming why, in place of its result and
-                error.
+                On a closed channel the end is dropped. A channel homed in
+                another process, through its proxy here, gets the end as it
+                was when the task ended; one that cannot be pickled and
+                unpickled again is sent with a RuntimeError naming why, in
+                place of its result and error.
             process: Call *fn* in a child process, started with the runtime's
                 configured start method (``forkserver`` unless its Config says
                 ``spawn``): *fn* and *args* are pickled, so *fn* is defined at
                 module level, and process creation goes under ``if __name__ ==
                 "__main__":``. Its result or exception comes back pickled; an
                 exception carries the child's traceback as a note, which a
-                done process channel keeps. The child starts with a fresh
+                done channel in another process keeps. The child starts with a fresh
                 context: it does not see the spawner's contextvars;
                 this_task() works there, as the child sets it up itself. The
                 child's token stops with the task's, or once the parent is
@@ -331,15 +331,14 @@ class _Runtime:
     def _send_done(self, chan: Chan[TaskDone], end: TaskDone) -> None:
         """Send *end* without waiting, on the ending task's thread or the
         loop's: neither may block on a receiver. A full channel gets it from
-        the loop, once it has room. A process channel gets a snapshot of it,
-        taken now: sent later, the result would go as another thread had
-        changed it since. A proxy sends only from the loop: its send is a call
-        to the channel's home, which the ending thread would wait on, and the
-        loop must not."""
-        if chan._process:  # Private: a process channel, or a proxy of one
-            end = _snapshot(end)
+        the loop, once it has room. A proxy gets a snapshot of it, taken now:
+        the end crosses to another process, sent later, the result would go as
+        another thread had changed it since, and one that cannot be pickled
+        would never arrive. A proxy sends only from the loop: its send is a
+        call to the channel's home, which the ending thread would wait on, and
+        the loop must not."""
         if isinstance(chan, _ChanProxy):
-            self._send_on_loop(chan, end)
+            self._send_on_loop(chan, _snapshot(end))
             return
         try:
             chan.send(end, timeout=0)

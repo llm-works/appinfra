@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The link codec: an endpoint's payloads, with the process Chans in them
-crossing as references to their homes, so the side that decodes gets the
-same Chan, not a copy.
+"""The link codec: an endpoint's payloads, with the Chans in them crossing
+as references to their homes, so the side that decodes gets the same Chan,
+not a copy.
 
-A process Chan homed on the side that encodes crosses as ("h", id), its id
-at that home, and arrives as a proxy of it: one proxy per id while it
-lives. A proxy of this link crosses as ("b", id), going back to its home,
-and arrives as the Chan itself. A proxy of another link would need relaying
-through this process, and a local Chan cannot cross at all: both refused.
+A Chan homed on the side that encodes crosses as ("h", id), its id at that
+home, and arrives as a proxy of it: one proxy per id while it lives. A proxy
+of this link crosses as ("b", id), going back to its home, and arrives as
+the Chan itself. A proxy of another link would need relaying through this
+process, and a Chan made with process=False cannot cross at all: both
+refused.
 
 Each ("h", id) is a handing over the home counts (Home.register()), and the
 side that decodes it counts the ones it received, per proxy: once that proxy
@@ -66,8 +67,8 @@ class _Imported:
 
 
 class LinkCodec(Codec):
-    """The codec of one endpoint, *side*: references for the process Chans
-    in its payloads, both ways."""
+    """The codec of one endpoint, *side*: references for the Chans in its
+    payloads, both ways."""
 
     def __init__(self, side: Side) -> None:
         """The codec of *side*; its home is read as it encodes, so it may be
@@ -86,13 +87,14 @@ class LinkCodec(Codec):
         )
 
     def encode(self, value: Any) -> bytes:
-        """*value* as bytes, its process Chans as references. An encoding that
+        """*value* as bytes, its Chans as references. An encoding that
         fails hands nothing over: the Chans it registered are counted back.
         So does one longer than a frame can carry: it fails here, not as its
         frame is sent, where what it registered would stay at its home.
 
         Raises:
-            TypeError: If *value* holds a local Chan, or a proxy of another link.
+            TypeError: If *value* holds a Chan made with process=False, or a
+                proxy of another link.
             ValueError: If the encoding is longer than MAX_PAYLOAD.
             Exception: As pickle.dumps(), for a value that cannot be encoded.
         """
@@ -161,7 +163,8 @@ class _Pickler(pickle.Pickler):
         """A Chan's reference; None for anything else, pickled as usual.
 
         Raises:
-            TypeError: For a local Chan, or a proxy of another link.
+            TypeError: For a Chan made with process=False, or a proxy of
+                another link.
         """
         if not isinstance(obj, Chan):
             return None

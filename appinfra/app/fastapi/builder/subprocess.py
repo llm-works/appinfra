@@ -70,7 +70,7 @@ class SubprocessConfigurer(Generic[P]):
         """
         Enable subprocess mode with Chan-based IPC.
 
-        The built server's ``requests`` is a process Chan homed in this
+        The built server's ``requests`` is a Chan homed in this
         process: the subprocess's routes send each request on it with a
         Chan to reply on, and this process answers there.
 

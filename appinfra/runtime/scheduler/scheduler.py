@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Scheduler: jobs run in worker processes, so the process that schedules them
-only coordinates. Every process channel's home and every child's link are
-served there; work that held its GIL would slow every worker down.
+only coordinates. The home of every channel its workers use, and every
+child's link, are served there; work that held its GIL would slow every worker down.
 
 Its state lives on the runtime's event loop thread: the task serving the
 workers' events and each job's task both run there, so no lock guards it."""
@@ -21,6 +21,7 @@ from typing import Any
 
 from ...log import Logger, LoggerFactory
 from ..chan import Chan, ClosedError
+from ..chan.chan import _check_crosses
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..current import _current_token
@@ -136,7 +137,7 @@ class Scheduler:
         self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
         # From the workers: READY, DONE, and each worker's own TaskDone
-        self._events: Chan[Any] = Chan(None, process=True)
+        self._events: Chan[Any] = Chan(None)
         self._queued: dict[Lane, deque[_Job]] = {lane: deque() for lane in Lane}
         self._jobs: dict[int, _Job] = {}
         self._workers: dict[int, _Worker] = {}
@@ -283,8 +284,10 @@ class Scheduler:
 
     def _send(self, job: _Job, w: _Worker) -> None:
         """Hand *job* to *w*: its lane has room, as it has a slot free. A job
-        whose arguments do not pickle fails here."""
+        whose arguments do not pickle fails here: the lane pickles them only
+        as the worker takes them, where the job would be lost."""
         try:
+            _check_crosses(job.args)
             w.lanes[job.lane].send((job.id, job.fn, job.args), timeout=0)
         except TimeoutError:
             raise
@@ -303,10 +306,8 @@ class Scheduler:
     def _start_worker(self) -> None:
         wid = next(self._worker_ids)
         slots = self._policy.slots()
-        lanes: dict[Lane, Chan[Job]] = {
-            lane: Chan(slots[lane], process=True) for lane in Lane
-        }
-        control: Chan[tuple[str, int]] = Chan(None, process=True)
+        lanes: dict[Lane, Chan[Job]] = {lane: Chan(slots[lane]) for lane in Lane}
+        control: Chan[tuple[str, int]] = Chan(None)
         task = self._rt.spawn(
             self._worker,
             wid,

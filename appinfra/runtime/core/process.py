@@ -81,13 +81,13 @@ class _ProcessTask(_Task):
     outliving its parent stops. The outcome comes back as the child's last
     frame, a Report: the result, the exception with the child's traceback as
     a note (PEP 678), which, unlike a cause, survives any later pickling, as
-    a done process channel's, or the stop. A child that exits without one
+    a done channel's in another process, or the stop. A child that exits without one
     fails the task with ProcessExitError, unless the task was stopped.
 
     The runtime's logger, *lg*, is carried to every child: the child's task
     logs through a logger of the same name, or one derived from it with
-    *derive_lg*, whose records *lg* emits here. A process Chan in the
-    arguments pickles, as the child starts, as a reference over the run's
+    *derive_lg*, whose records *lg* emits here. A Chan in the arguments
+    pickles, as the child starts, as a reference over the run's
     link, and arrives in the child as a proxy.
     """
 

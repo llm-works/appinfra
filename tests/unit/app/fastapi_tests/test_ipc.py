@@ -15,7 +15,7 @@ from appinfra.runtime.chan import ClosedError
 
 
 def _channel(capacity: int = 1, **config: object) -> tuple[IPCChannel, Chan]:
-    requests: Chan = Chan(capacity, process=True)
+    requests: Chan = Chan(capacity)
     return IPCChannel(requests, IPCConfig(**config)), requests  # type: ignore[arg-type]
 
 
