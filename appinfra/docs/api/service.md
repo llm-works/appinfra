@@ -339,9 +339,9 @@ class Api(Service):
   and the rest stop regardless. `ready()` on a service stopped before it started raises `RunError`.
 - An isolated service's process still running when its stop's *timeout* runs out gets SIGTERM,
   then SIGKILL `task.process.grace` seconds later, and `stop_service()` and `stop()` wait through
-  that. A stop the runtime makes on its own (a failed health check, a failed child) gives the
-  runtime's `stop_timeout` (appinfra.runtime `Config`). A second stop of a service already
-  stopping forces a process within its own timeout.
+  that. A stop the runtime makes on its own (a failed health check, the children of a run that
+  ended) gives the runtime's `stop_timeout` (appinfra.runtime `Config`). A second stop of a
+  service already stopping forces a process within its own timeout.
 - A thread or an async service cannot be forced: one that does not return is given up on, and
   ends when its run does.
 - A negative timeout is refused with `ValueError`, before anything is stopped.
