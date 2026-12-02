@@ -36,11 +36,28 @@ def rt() -> Iterator[Runtime]:
 
 def _ends_its_workers(rt: Runtime, measure: Callable[[], object]) -> object:
     """*measure*(), checked to leave no worker thread behind: the pool's
-    wait() has joined them before it returns."""
-    before = threading.active_count()
+    wait() has joined them before it returns. Only threads it started
+    count: one alive before, another test's, may end meanwhile."""
+    before = set(threading.enumerate())
     result = measure()
-    assert threading.active_count() == before
+    assert set(threading.enumerate()) - before == set()
     return result
+
+
+class TestEndsItsWorkers:
+    def test_a_thread_ending_meanwhile_is_not_left_behind(self, rt: Runtime) -> None:
+        """A thread started before the measurement, another test's say, may
+        end while it runs: that thread is not one the measurement left."""
+        go = threading.Event()
+        other = threading.Thread(target=go.wait, args=(DUE,))
+        other.start()
+
+        def measure() -> int:
+            go.set()
+            other.join(DUE)
+            return 1
+
+        assert _ends_its_workers(rt, measure) == 1
 
 
 class TestPoolBench:
