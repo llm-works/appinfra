@@ -31,9 +31,10 @@ from ..stop import StopToken
 from .policy import DEFAULT_POLICY, Lane, Load, Policy, WorkerLoad
 from .worker import CANCEL, DONE, READY, Job, work
 
-# Workers in a row that end before they are ready, none ready between, at
-# which the scheduler stops: whatever kills them is not going away, and the
-# jobs waiting would wait for good while one worker after another starts
+# Shared workers in a row that end before they are ready, none ready between,
+# at which the scheduler stops: whatever kills them is not going away, and the
+# jobs waiting would wait for good while one worker after another starts. A
+# dedicated worker is not counted: its death fails its own job, none waits on it
 _UNSTARTED_LIMIT = 3
 
 
@@ -388,10 +389,10 @@ class Scheduler:
         if w is None:
             return
         w.ready, w.idle_since = True, time.monotonic()
-        self._unstarted = 0
         self._lg.trace("worker ready", extra={"worker": w.id})
         job = w.dedicated_job
         if job is None:
+            self._unstarted = 0
             return
         if job.id in self._jobs:
             self._send(job, w)
@@ -427,8 +428,8 @@ class Scheduler:
         not ended fail with what ended it.
 
         Raises:
-            _WorkersNeverReadyError: If it is the last of _UNSTARTED_LIMIT workers in
-                a row to end before it was ready.
+            _WorkersNeverReadyError: If it is the last of _UNSTARTED_LIMIT shared
+                workers in a row to end before it was ready.
         """
         wid = self._by_task.pop(end.task_id, None)
         w = self._workers.pop(wid, None) if wid is not None else None
@@ -446,7 +447,7 @@ class Scheduler:
             job = self._jobs.get(jid)
             if job is not None:
                 self._finish(job, None, error)
-        if not w.ready and not w.retiring:
+        if dedicated is None and not w.ready and not w.retiring:
             self._unstarted += 1
             if self._unstarted >= _UNSTARTED_LIMIT:
                 raise _WorkersNeverReadyError(error)

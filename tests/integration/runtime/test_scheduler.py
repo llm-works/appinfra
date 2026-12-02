@@ -241,6 +241,13 @@ def dedicated(sched: Scheduler) -> list[Any]:
     return [w for w in sched.load().workers if w.dedicated]
 
 
+def dedicated_alive(sched: Scheduler) -> list[Any]:
+    """The workers of process=True jobs whose process task has not ended yet:
+    a retiring one is gone from the load at once, but stays until it exits."""
+    workers = sched._workers.values()  # Private: the load omits retiring workers
+    return [w for w in workers if w.dedicated_job is not None]
+
+
 def gated_work(*args: Any) -> None:
     """A worker that starts serving only once the scheduler has closed it: its
     ready comes after anything done to it while it starts."""
@@ -254,6 +261,20 @@ class GatedWorkers(Scheduler):
     """Workers ready only once closed, for a cancel that lands before ready."""
 
     _worker = staticmethod(gated_work)  # Private: the call each worker runs
+
+
+def dedicated_exits(*args: Any) -> None:
+    """A worker that exits before it is ready if it is a process=True job's,
+    whose slots leave one lane empty, and serves as any other if shared."""
+    if 0 in args[4]:
+        os._exit(3)
+    work(*args)
+
+
+class DedicatedWorkersExit(Scheduler):
+    """Shared workers start as usual; every dedicated one dies before ready."""
+
+    _worker = staticmethod(dedicated_exits)  # Private: the call each worker runs
 
 
 class RetiresEveryWorker(SchedulerPolicy):
@@ -300,7 +321,7 @@ class TestProcessJobs:
     def test_its_worker_exits_once_its_job_ends(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
         assert sched.spawn(apid, process=True).wait(DUE) != os.getpid()
-        until(lambda: not dedicated(sched))
+        until(lambda: not dedicated_alive(sched))
 
     def test_cancelled_running_its_worker_goes_with_it(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
@@ -310,7 +331,7 @@ class TestProcessJobs:
         task.cancel()
         with pytest.raises(StoppedError):
             task.wait(DUE)
-        until(lambda: not dedicated(sched))
+        until(lambda: not dedicated_alive(sched))
 
     def test_cancelled_before_ready_its_worker_ends_and_it_never_runs(
         self, rt: Runtime
@@ -334,6 +355,18 @@ class TestProcessJobs:
         sched = NoWorkerStarts(rt, SchedulerPolicy(max_workers=1, min_workers=0))
         with pytest.raises(ProcessExitError):
             sched.spawn(pid, process=True).wait(DUE)
+
+    def test_dedicated_deaths_before_ready_leave_the_scheduler_running(
+        self, rt: Runtime
+    ) -> None:
+        """The limit on workers ending before ready is the shared workers':
+        a dedicated one's death fails its job alone, however many in a row."""
+        sched = DedicatedWorkersExit(rt, SchedulerPolicy(max_workers=1))
+        until(lambda: any(w.ready for w in sched.load().workers))
+        for _ in range(3):
+            with pytest.raises(ProcessExitError):
+                sched.spawn(pid, process=True).wait(DUE)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
 
     def test_its_death_fails_only_its_job(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
