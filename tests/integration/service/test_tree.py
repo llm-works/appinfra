@@ -9,16 +9,16 @@ from __future__ import annotations
 import asyncio
 import signal
 import threading
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, StoppedError, this_task
+from appinfra.runtime import StoppedError, this_task
 from appinfra.service import (
     AsyncService,
     ChildFailedError,
+    Restarter,
     RestartPolicy,
     RunError,
     Runner,
@@ -26,7 +26,6 @@ from appinfra.service import (
     Service,
     State,
 )
-from appinfra.service.runtime.owner import MAX_DEPTH, StopService
 from tests.helpers.service.runner import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -309,51 +308,6 @@ class FailsWhenTold(Leaf):
         raise RuntimeError("told to fail")
 
 
-class RestartsItsKids(Parent):
-    """Spawns each of *kids* with a restart a minute after it fails, then
-    blocks until stopped."""
-
-    def run(self) -> None:
-        policy = RestartPolicy(backoff=60.0)
-        self.runners.extend(self.spawn(kid, policy) for kid in self._kids)
-        self.spawned.set()
-        self.stopping.wait()
-
-
-class Chain(Service):
-    """Level *level* of a chain: its run spawns the next level, until that
-    spawn is refused, which it notes in *refused* and signals on *done*."""
-
-    def __init__(
-        self,
-        level: int,
-        log: list[str],
-        refused: dict[int, Exception],
-        done: threading.Event,
-    ) -> None:
-        self._lg = MagicMock()
-        self._level = level
-        self._log = log
-        self._refused = refused
-        self._done = done
-
-    @property
-    def name(self) -> str:
-        return f"level-{self._level}"
-
-    def run(self) -> None:
-        nxt = Chain(self._level + 1, self._log, self._refused, self._done)
-        try:
-            self.spawn(nxt)
-        except RuntimeError as e:
-            self._refused[self._level] = e
-            self._done.set()
-        self.stopping.wait()
-
-    def teardown(self) -> None:
-        self._log.append(self.name)
-
-
 class GatedLeaf(Leaf):
     """Its teardown holds its stop until *release* is set: it stays STOPPING."""
 
@@ -455,29 +409,19 @@ class FailsSetup(Leaf):
 
 
 class SpawnsOnFirstRun(Parent):
-    """Spawns each of *kids* with *policy* on its first run only, then blocks
-    until stopped; counts its runs."""
+    """Spawns each of *kids* on its first run only, then blocks until
+    stopped; counts its runs."""
 
-    def __init__(
-        self,
-        name: str,
-        kids: tuple[Service, ...],
-        policy: RestartPolicy,
-    ) -> None:
+    def __init__(self, name: str, kids: tuple[Service, ...]) -> None:
         super().__init__(name, [], kids=kids)
-        self._policy = policy
         self.runs = 0
 
     def run(self) -> None:
         self.runs += 1
         if self.runs == 1:
-            self.runners.extend(self.spawn(kid, self._policy) for kid in self._kids)
+            self.runners.extend(self.spawn(kid) for kid in self._kids)
         self.spawned.set()
         self.stopping.wait()
-
-
-# A policy for a service that fails for good on its first failure
-NO_RESTART = RestartPolicy(restart_on_failure=False)
 
 
 def started(rt: Runtime, parent: Parent) -> Runner:
@@ -537,8 +481,7 @@ class TestSpawn:
     def test_an_isolated_service_cannot_spawn(self, rt: Runtime) -> None:
         """Its spawn() raises in its process, failing the run: healthy first,
         so the failure is the run's, not its start's."""
-        policy = RestartPolicy(restart_on_failure=False)
-        runner = rt.spawn(SpawnsIsolated(), policy, isolate=True)
+        runner = rt.spawn(SpawnsIsolated(), isolate=True)
         assert wait_until(lambda: runner.state == State.FAILED, DUE)
         assert "it cannot spawn children" in str(runner.exception)
         assert "unnamed" not in rt.services
@@ -559,34 +502,19 @@ class TestSpawn:
         """A task the first run left behind spawns once the restart runs: it
         is refused as from a run told to stop, not taken as the new run's."""
         svc = LeavesAHelper()
-        runner = rt.spawn(svc, RestartPolicy(backoff=0.0))
-        rt.ready(runner)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        rt.ready(restarter.spawn(svc))
         assert svc.entered.wait(DUE)
         svc.fail.set()
         assert svc.second.wait(DUE)
-        rt.ready(runner)
+        restart = restarter.runner
+        assert restart is not None
+        rt.ready(restart)
         svc.go.set()
         assert svc.tried.wait(DUE)
         assert isinstance(svc.error, StoppedError)
         assert "late" not in rt.services
-        assert runner.children == ()
-
-    def test_a_tree_grows_to_its_depth_limit_and_stops_from_there(
-        self, rt: Runtime
-    ) -> None:
-        """Each level spawns the next: the one past MAX_DEPTH is refused at
-        its spawn, and the full-depth tree stops cleanly, deepest first."""
-        log: list[str] = []
-        refused: dict[int, Exception] = {}
-        done = threading.Event()
-        root = rt.spawn(Chain(1, log, refused, done))
-        assert done.wait(DUE)
-        assert list(refused) == [MAX_DEPTH]
-        assert "deeper than" in str(refused[MAX_DEPTH])
-        assert len(rt.services) == MAX_DEPTH
-        rt.stop_service(root)
-        assert log == [f"level-{n}" for n in range(MAX_DEPTH, 0, -1)]
-        assert rt.services == {}
+        assert restart.children == ()
 
     def test_a_service_told_to_stop_cannot_spawn(self, rt: Runtime) -> None:
         svc = SpawnsOnceStopped([])
@@ -598,15 +526,14 @@ class TestSpawn:
 
 
 class TestLifetime:
-    def test_stopping_a_parent_stops_its_children_last_started_first(
-        self, rt: Runtime
-    ) -> None:
+    def test_stopping_a_parent_stops_its_children_first(self, rt: Runtime) -> None:
+        """Its children are stopped together, and it is torn down after them."""
         log: list[str] = []
         kids = (Leaf("a", log), Leaf("b", log), Leaf("c", log))
         parent = Parent("parent", log, kids=kids)
         runner = started(rt, parent)
         rt.stop_service(runner)
-        assert log == ["c", "b", "a", "parent"]
+        assert sorted(log[:3]) == ["a", "b", "c"] and log[3:] == ["parent"]
         assert all(k.state == State.STOPPED for k in parent.runners)
         assert runner.state == State.STOPPED
         assert rt.services == {}
@@ -620,11 +547,11 @@ class TestLifetime:
             started(rt, second)
         assert log == ["c", "second", "b", "a", "first"]
 
-    def test_children_are_in_start_order_and_stop_in_its_reverse(
+    def test_children_are_listed_in_spawn_order_and_stop_before_it(
         self, rt: Runtime
     ) -> None:
         """A child waiting for a dependency starts after a sibling spawned
-        later: it is listed, and stopped, by when it started."""
+        later: both are listed as spawned, and both stop before the parent."""
         log: list[str] = []
         kids = (Dependent("waits", log, ["provider"]), Leaf("starts", log))
         parent = Parent("parent", log, kids=kids)
@@ -634,9 +561,9 @@ class TestLifetime:
         waits, starts = parent.runners
         rt.ready(starts)
         rt.ready(rt.spawn(Leaf("provider", log)), waits)
-        assert runner.children == (starts, waits)
+        assert runner.children == (waits, starts)
         rt.stop_service(runner)
-        assert log == ["waits", "starts", "parent"]
+        assert sorted(log[:2]) == ["starts", "waits"] and log[2:] == ["parent"]
 
     def test_the_runtime_stops_a_child_before_a_root_it_depends_on(self) -> None:
         """The child starts after the root it waits for, so it stops before
@@ -678,19 +605,19 @@ class TestLifetime:
     def test_a_restarted_parent_starts_with_no_children(self, rt: Runtime) -> None:
         log: list[str] = []
         svc = FailsOnce(log)
-        runner = rt.spawn(svc, RestartPolicy(backoff=0.0))
-        rt.ready(runner)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        rt.ready(restarter.spawn(svc))
         assert wait_until(lambda: len(svc.runners) == 1, DUE)
         first = svc.runners[0]
         svc.release.set()
         assert wait_until(lambda: len(svc.runners) == 2, DUE)
-        rt.ready(runner, svc.runners[1])
+        restart = restarter.runner
+        assert restart is not None
+        rt.ready(restart, svc.runners[1])
         assert first.state == State.STOPPED
-        assert runner.children == (svc.runners[1],)
+        assert restart.children == (svc.runners[1],)
 
-    def test_grandchildren_stop_before_their_parent_within_the_order(
-        self, rt: Runtime
-    ) -> None:
+    def test_grandchildren_stop_before_their_parent(self, rt: Runtime) -> None:
         log: list[str] = []
         middle = Parent("middle", log, kids=(Leaf("grandchild", log),))
         top = Parent("top", log, kids=(middle, Leaf("last", log)))
@@ -698,7 +625,8 @@ class TestLifetime:
         assert middle.spawned.wait(DUE)
         rt.ready(*middle.runners)
         rt.stop_service(runner)
-        assert log == ["last", "grandchild", "middle", "top"]
+        assert log.index("grandchild") < log.index("middle") < log.index("top")
+        assert log.index("last") < log.index("top")
         assert rt.services == {}
 
     def test_a_failed_start_stops_the_children_before_the_teardown(
@@ -712,54 +640,8 @@ class TestLifetime:
         with pytest.raises(RunError, match="unhealthy"):
             rt.ready(runner)
         assert sorted(log[:2]) == ["a", "b"] and log[2:] == ["parent"]
-        assert all(k.state == State.STOPPED for k in parent.runners)
+        assert [k.state for k in parent.runners] == [State.STOPPED] * 2
         assert runner.state == State.FAILED
-
-    def test_a_run_ending_during_its_ordered_stop_stops_the_rest_at_once(
-        self, rt: Runtime
-    ) -> None:
-        """The stop waits on the last child; the parent's run returns: the
-        other child is halted too, and the parent settles after both, not
-        restarted, as it was stopped."""
-        log: list[str] = []
-        end = threading.Event()
-        last = GatedLeaf("last", log)
-        parent = Parent("parent", log, kids=(Leaf("first", log), last), end=end)
-        runner = started(rt, parent)
-        stop = stopping_in_background(rt, runner)
-        assert last.tearing.wait(DUE)
-        end.set()
-        first = parent.runners[0]
-        assert wait_until(lambda: first.state == State.STOPPED, DUE)
-        last.release.set()
-        stop.join(DUE)
-        assert not stop.is_alive()
-        assert log == ["first", "last", "parent"]
-        assert runner.state == State.DONE
-        assert rt.services == {}
-
-    def test_a_child_ending_by_itself_during_the_ordered_stop_stops_nothing(
-        self, rt: Runtime
-    ) -> None:
-        """While the stop waits on the last child, an earlier one ends by
-        itself: the parent is not halted until the last has left."""
-        log: list[str] = []
-        first = EndsLeaf("first", log)
-        last = GatedLeaf("last", log)
-        parent = Parent("parent", log, kids=(first, last))
-        runner = started(rt, parent)
-        stop = stopping_in_background(rt, runner)
-        assert last.tearing.wait(DUE)
-        first.end.set()
-        # Unlinked after its DONE: once gone from the children, it is DONE
-        assert wait_until(lambda: runner.children == (parent.runners[1],), DUE)
-        assert parent.runners[0].state == State.DONE
-        assert runner.state == State.RUNNING
-        last.release.set()
-        stop.join(DUE)
-        assert not stop.is_alive()
-        assert log == ["first", "last", "parent"]
-        assert runner.state == State.STOPPED
 
     def test_a_second_stop_of_a_parent_waits_on_the_same_children(
         self, rt: Runtime
@@ -772,16 +654,12 @@ class TestLifetime:
         runner = started(rt, parent)
         first = stopping_in_background(rt, runner)
         assert last.tearing.wait(DUE)
-        # The second stop as stop_service() sends it: its first answer, the
-        # stop's span, shows the owner took it while the child still leaves
-        second: Chan[Any] = Chan(2)
-        rt._inbox.send(StopService(runner, second, timeout=DUE))
-        assert isinstance(second.recv(timeout=DUE), float)
+        second = stopping_in_background(rt, runner)
         last.release.set()
-        assert second.recv(timeout=DUE) is None
-        first.join(DUE)
-        assert not first.is_alive()
-        assert log == ["last", "first", "parent"]
+        for stop in (first, second):
+            stop.join(DUE)
+            assert not stop.is_alive()
+        assert sorted(log[:2]) == ["first", "last"] and log[2:] == ["parent"]
         assert runner.state == State.STOPPED
 
     def test_a_second_shorter_stop_forces_the_child_stopping_within_it(
@@ -809,12 +687,12 @@ class TestLifetime:
         assert task.process.detail().exitcode == -signal.SIGTERM
         assert runner.state == State.STOPPED
 
-    def test_a_child_not_stopping_in_time_does_not_hold_the_others(
+    def test_a_child_not_stopping_in_time_holds_only_its_parent(
         self, rt: Runtime
     ) -> None:
-        """A stop of the parent gives up on a child that does not leave within
-        its timeout, as stop() gives up on a service: the earlier child and
-        the parent are stopped regardless. The parent leaves only after it."""
+        """A stop of the parent reaches every child at once: one that does not
+        leave holds no other child, but keeps the parent STOPPING, its
+        teardown after the last child's."""
         log: list[str] = []
         last = HeldLeaf("last", log)
         parent = Parent("parent", log, kids=(Leaf("first", log), last))
@@ -822,22 +700,20 @@ class TestLifetime:
         try:
             with pytest.raises(TimeoutError):
                 rt.stop_service(runner, timeout=0.0)
-            assert wait_until(lambda: log == ["first", "parent"], DUE)
+            assert wait_until(lambda: log == ["first"], DUE)
             assert runner.state == State.STOPPING
-            # The first child leaves the children once the runtime's task has
-            # taken its teardown's end, after the teardown logged
             assert wait_until(lambda: runner.children == (parent.runners[1],), DUE)
         finally:
             last.release.set()
         assert wait_until(lambda: rt.services == {}, DUE)
-        assert log == ["first", "parent", "last"]
+        assert log == ["first", "last", "parent"]
         assert runner.state == State.STOPPED
 
-    def test_the_runtime_stop_stops_the_parent_of_a_child_not_stopping_in_time(
+    def test_the_runtime_stop_gives_up_on_a_child_not_stopping_in_time(
         self,
     ) -> None:
-        """stop() gives up on the child as on any service, then stops its
-        parent: its teardown runs, though the child is still there."""
+        """stop() gives up on the child as on any service, and so on its
+        parent, which waits for it: both leave once it does."""
         log: list[str] = []
         last = HeldLeaf("last", log)
         parent = Parent("parent", log, kids=(Leaf("first", log), last))
@@ -845,30 +721,10 @@ class TestLifetime:
             started(rt, parent)
             try:
                 rt.stop(timeout=0.0)
-                assert wait_until(lambda: log == ["first", "parent"], DUE)
+                assert log == ["first"]
             finally:
                 last.release.set()
-
-    def test_a_child_waiting_to_restart_leaves_with_its_parents_stop(
-        self, rt: Runtime
-    ) -> None:
-        """The child failed and waits out its backoff when its parent is
-        stopped: its restart is called off, it ends STOPPED and leaves, and
-        the parent stops after it."""
-        kid = FailsWhenTold("kid", [])
-        parent = RestartsItsKids("parent", [], kids=(kid,))
-        runner = started(rt, parent)
-        child = parent.runners[0]
-        failed = threading.Event()
-        child.on_state_change(
-            lambda _name, _old, new: new == State.FAILED and failed.set()
-        )
-        kid.fail.set()
-        assert failed.wait(DUE)  # its backoff is armed in the same step
-        rt.stop_service(runner)
-        assert child.state == State.STOPPED
-        assert runner.state == State.STOPPED
-        assert rt.services == {}
+            assert wait_until(lambda: log == ["first", "last", "parent"], DUE)
 
     def test_a_child_stopped_alone_leaves_its_parent(self, rt: Runtime) -> None:
         parent = Parent("parent", [], kids=(Leaf("kid", []),))
@@ -888,13 +744,13 @@ def failed_states(runner: Runner) -> list[State]:
 
 
 class TestFailure:
-    """A child that fails for good fails its parent's run, with
-    ChildFailedError; the parent's own policy then decides."""
+    """A child that fails fails its parent's run, with ChildFailedError; what
+    follows for the parent is its own: a Restarter, or nothing."""
 
     def test_a_child_failing_for_good_fails_its_parent(self, rt: Runtime) -> None:
         kid = FailsWhenTold("kid", [])
-        parent = SpawnsOnFirstRun("parent", (kid,), NO_RESTART)
-        runner = rt.spawn(parent, NO_RESTART)
+        parent = SpawnsOnFirstRun("parent", (kid,))
+        runner = rt.spawn(parent)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
         kid.fail.set()
@@ -906,39 +762,26 @@ class TestFailure:
         assert "told to fail" in str(error)
         assert wait_until(lambda: rt.services == {}, DUE)
 
-    def test_a_parent_its_policy_restarts_comes_back_without_children(
+    def test_a_parent_its_restarter_restarts_comes_back_without_children(
         self, rt: Runtime
     ) -> None:
         kid = FailsWhenTold("kid", [])
-        parent = SpawnsOnFirstRun("parent", (kid,), NO_RESTART)
-        runner = rt.spawn(parent, RestartPolicy(backoff=0.0))
-        rt.ready(runner)
+        parent = SpawnsOnFirstRun("parent", (kid,))
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        first = restarter.spawn(parent)
+        rt.ready(first)
         assert parent.spawned.wait(DUE)
         kid.fail.set()
         assert wait_until(lambda: parent.runs == 2, DUE)
-        rt.ready(runner)
-        assert runner.children == ()
+        restart = restarter.runner
+        assert restart is not None and restart is not first
+        rt.ready(restart)
+        assert restart.children == ()
         assert "kid" not in rt.services
 
-    def test_a_child_its_own_policy_restarts_leaves_its_parent_running(
-        self, rt: Runtime
-    ) -> None:
-        """Running first: a failed start is not restarted."""
-        kid = FailsFirstRun("kid", [])
-        parent = SpawnsOnFirstRun("parent", (kid,), RestartPolicy(backoff=0.0))
-        runner = rt.spawn(parent, NO_RESTART)
-        rt.ready(runner)
-        assert parent.spawned.wait(DUE)
-        rt.ready(*parent.runners)
-        kid.fail.set()
-        assert wait_until(lambda: kid.runs == 2, DUE)
-        rt.ready(*parent.runners)
-        assert runner.state == State.RUNNING
-        assert runner.exception is None
-
     def test_a_child_whose_start_fails_fails_its_parent(self, rt: Runtime) -> None:
-        parent = SpawnsOnFirstRun("parent", (FailsSetup("kid", []),), NO_RESTART)
-        runner = rt.spawn(parent, NO_RESTART)
+        parent = SpawnsOnFirstRun("parent", (FailsSetup("kid", []),))
+        runner = rt.spawn(parent)
         assert wait_until(lambda: runner.state == State.FAILED, DUE)
         error = runner.exception
         assert isinstance(error, ChildFailedError)
@@ -949,8 +792,8 @@ class TestFailure:
     ) -> None:
         first, second = FailsWhenTold("first", []), FailsWhenTold("second", [])
         second.fail = first.fail  # one event releases both
-        parent = SpawnsOnFirstRun("parent", (first, second), NO_RESTART)
-        runner = rt.spawn(parent, NO_RESTART)
+        parent = SpawnsOnFirstRun("parent", (first, second))
+        runner = rt.spawn(parent)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
         seen = failed_states(runner)
@@ -976,9 +819,9 @@ class TestFailure:
                 return "parent"
 
             def run(self) -> None:
-                self.spawn(kid, NO_RESTART).result(timeout=DUE)
+                self.spawn(kid).result(timeout=DUE)
 
-        runner = rt.spawn(Waits(), NO_RESTART)
+        runner = rt.spawn(Waits())
         rt.ready(runner)
         kid.fail.set()
         assert wait_until(lambda: runner.state == State.FAILED, DUE)
@@ -992,10 +835,11 @@ class TestFailure:
         """The child ignores its stop and fails during it: the parent was
         being stopped, so its stop, not the child, decides how it ends."""
         kid = FailsWhenTold("kid", [])
-        parent = SpawnsOnFirstRun("parent", (kid,), NO_RESTART)
-        runner = rt.spawn(parent, NO_RESTART)
+        parent = SpawnsOnFirstRun("parent", (kid,))
+        runner = rt.spawn(parent)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
+        rt.ready(*parent.runners)  # the child runs: it is the one ignoring the stop
         stopping = threading.Thread(target=rt.stop_service, args=(runner,))
         stopping.start()
         assert wait_until(lambda: runner.state == State.STOPPING, DUE)

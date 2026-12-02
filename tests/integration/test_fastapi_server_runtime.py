@@ -110,15 +110,22 @@ class TestSupervision:
         server = _build_server(rt, restart_delay=0.1).build()
         server.start_subprocess()
         try:
-            runner = rt.services[f"uvicorn-{NAME}"]
-            restarted = _on_state(runner, State.RUNNING)
+            name = f"uvicorn-{NAME}"
+            runner = rt.services[name]
             first = server.pid
             process = server.process
             assert process is not None
 
             process.kill()
 
-            assert restarted.wait(30.0)
+            # A restart is a new runner; the deadline is the failure path
+            assert _until(
+                lambda: (
+                    rt.services.get(name) not in (None, runner)
+                    and rt.services[name].state == State.RUNNING
+                ),
+                30.0,
+            )
             assert server.pid not in (None, first)
             _wait_ready(server)
         finally:
@@ -221,7 +228,8 @@ class TestStop:
         server: the start fails and no child is left running."""
         server = _build_server(rt).build()
         runner_seen = threading.Event()
-        original_spawn = rt.spawn
+        # Its Restarter spawns through _spawn(), its hooks set before the start
+        original_spawn = rt._spawn
 
         def spawn(*args: Any, **kwargs: Any) -> Runner:
             runner = original_spawn(*args, **kwargs)
@@ -233,11 +241,11 @@ class TestStop:
         )
         stopper.start()
         try:
-            rt.spawn = spawn  # type: ignore[method-assign]
+            rt._spawn = spawn  # type: ignore[method-assign]
             with pytest.raises(Exception):  # noqa: B017  # whichever ready() raises
                 server.start_subprocess()
         finally:
-            rt.spawn = original_spawn  # type: ignore[method-assign]
+            rt._spawn = original_spawn  # type: ignore[method-assign]
             stopper.join(30.0)
 
         assert not server.is_running

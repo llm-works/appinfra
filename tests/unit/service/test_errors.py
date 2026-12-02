@@ -11,7 +11,6 @@ import pytest
 from appinfra.service import (
     ChildFailedError,
     CycleError,
-    DependencyFailedError,
     DependencyNotRunningError,
     HealthTimeoutError,
     InvalidTransitionError,
@@ -24,7 +23,6 @@ ERRORS = [
     SetupError("svc", "no database"),
     RunError("svc", "exited during startup"),
     HealthTimeoutError("svc", 1.5),
-    DependencyFailedError("api", "db"),
     DependencyNotRunningError("api", "db"),
     InvalidTransitionError("svc", State.CREATED, State.RUNNING),
     CycleError(["a", "b"]),

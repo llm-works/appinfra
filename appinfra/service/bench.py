@@ -32,7 +32,8 @@ from ..runtime import Chan
 from ..runtime import Runtime as Tasks
 from ..runtime.bench import Arrivals, bytes_per_warmed, check_count
 from .base import AsyncService
-from .runtime import Runner, Runtime
+from .runner import Runner
+from .runtime import Runtime
 
 ServiceMaker = Callable[[int, Arrivals], AsyncService]
 """Makes the i-th service of a run, which calls arrive() once its run() has started."""

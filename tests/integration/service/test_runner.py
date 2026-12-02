@@ -11,6 +11,7 @@ import pytest
 
 from appinfra.service import (
     HealthTimeoutError,
+    Restarter,
     RestartPolicy,
     RunError,
     Runtime,
@@ -21,8 +22,6 @@ from appinfra.service import (
     StopToken,
 )
 from tests.helpers.service.runner import SimpleService, wait_until
-
-NO_RESTART = RestartPolicy(restart_on_failure=False)
 
 
 class CountsTeardowns(Service):
@@ -145,7 +144,8 @@ class FailsAfterFirstRun(Service):
         raise RuntimeError(f"run {self.runs} fails")
 
     def is_healthy(self) -> bool:
-        return self.runs == 1 and self.up.is_set()
+        # Read before run() counts a later run: released, never healthy again
+        return self.up.is_set() and not self.release.is_set()
 
 
 class HeldInSetup(SimpleService):
@@ -191,7 +191,7 @@ class TestLifecycle:
         and leaves the runtime: stopping the runtime does not tear it down
         again."""
         svc = CountsTeardowns(fails=fails)
-        rt.spawn(svc, NO_RESTART)
+        rt.spawn(svc)
 
         assert svc.torn_down.wait(5.0)  # the timeout is the failure path
         assert wait_until(lambda: "counts-teardowns" not in rt.services)
@@ -214,21 +214,24 @@ class TestLifecycle:
         rt.ready(runner, timeout=5.0)
         assert runner.state == State.DONE
 
-    def test_a_service_not_healthy_in_time_fails(self, rt: Runtime) -> None:
-        """ready() gives up on it, and its run ends: it fails and leaves."""
+    def test_a_ready_that_times_out_leaves_the_service_starting(
+        self, rt: Runtime
+    ) -> None:
+        """ready() gives up on it and raises; the service goes on starting,
+        what follows being the caller's."""
         runner = rt.spawn(NeverHealthy(blocks=True))
 
         with pytest.raises(HealthTimeoutError):
             rt.ready(runner, timeout=0.1)
 
-        assert wait_until(lambda: "never-healthy" not in rt.services)
-        assert runner.state == State.FAILED
+        assert runner.state == State.STARTING
+        assert rt.services == {"never-healthy": runner}
 
     def test_a_run_that_ends_stops_its_token(self, rt: Runtime) -> None:
         """A run that ends without a stop, here by failing, stops its token,
         so work derived from it ends with the run instead of outliving it."""
         svc = DerivesThenFails()
-        rt.spawn(svc, NO_RESTART)
+        rt.spawn(svc)
 
         assert svc.derived.wait(5.0)  # the timeouts are the failure path
         assert svc.work is not None
@@ -276,54 +279,23 @@ class TestLifecycle:
         assert wait_until(lambda: "outlives-stop" not in rt.services)
         assert runner.state == State.STOPPED
 
-    def test_hooks_cannot_call_the_runtime(self, rt: Runtime) -> None:
-        """A state hook runs on the runtime's own task: a call back into the
-        runtime would wait for itself, so it is refused, and the transitions
-        go on as without it."""
-        runner = rt.spawn(SimpleService())
-        refused: list[State] = []
-
-        def calls_back(_name: str, _old: State, new: State) -> None:
-            try:
-                rt.stop_service(runner)
-            except RuntimeError:
-                refused.append(new)
-
-        runner.on_state_change(calls_back)
-        rt.ready(runner, timeout=5.0)
-        rt.stop_service(runner)
-
-        # Registered after spawn() returned, the hook may also see INITD and
-        # STARTING, as the service starts at once: those are not under test
-        later = (State.RUNNING, State.STOPPING, State.STOPPED)
-        assert [s for s in refused if s in later] == list(later)
-        assert runner.state == State.STOPPED
-
-    def test_a_stop_refused_in_a_hook_leaves_the_runtime_running(
-        self, rt: Runtime
-    ) -> None:
-        """A hook's stop() is refused before it changes anything: the runtime
-        takes services and stops them as without it."""
-        runner = rt.spawn(SimpleService())
-        refused = threading.Event()
+    def test_a_hook_may_stop_its_own_service(self, rt: Runtime) -> None:
+        """A hook runs on the thread making the transition, the service's own
+        here: its stop_service() of that service asks the stop and returns,
+        and the service stops as from anywhere else."""
+        svc = SimpleService()
+        stopped = threading.Event()
 
         def stops(_name: str, _old: State, new: State) -> None:
             if new == State.RUNNING:
-                try:
-                    rt.stop()
-                except RuntimeError:
-                    refused.set()
+                rt.stop_service(runner)
+            elif new == State.STOPPED:
+                stopped.set()
 
-        runner.on_state_change(stops)
-        rt.ready(runner, timeout=5.0)
-        assert refused.is_set()
+        runner = rt._spawn(svc, False, None, None, (stops,))
 
-        other = rt.spawn(SimpleService("other"))  # still taking services
-        rt.ready(other, timeout=5.0)
-        rt.stop()
-
+        assert stopped.wait(5.0)  # the timeout is the failure path
         assert runner.state == State.STOPPED
-        assert other.state == State.STOPPED
 
     def test_a_service_spawned_again_whose_setup_fails_fails(self, rt: Runtime) -> None:
         """Spawned again after a stop, a service whose setup() fails is a
@@ -349,19 +321,20 @@ class TestLifecycle:
 
 class TestRestart:
     def test_restarts_end_once_the_retries_are_used_up(self, rt: Runtime) -> None:
-        """It ran, then failed: each restart fails before it is healthy,
-        until max_retries attempts have; then it leaves the runtime."""
+        """It ran, then failed: each restart, a new runner, fails before it
+        is healthy, until max_retries attempts have; then none follows."""
         svc = FailsAfterFirstRun()
-        runner = rt.spawn(svc, RestartPolicy(max_retries=2, backoff=0.0))
-        rt.ready(runner, timeout=5.0)
+        restarter = Restarter(rt, RestartPolicy(max_retries=2, backoff=0.0))
+        rt.ready(restarter.spawn(svc), timeout=5.0)
 
         svc.release.set()
 
-        assert wait_until(lambda: "fails-after-first-run" not in rt.services)
+        with pytest.raises(RuntimeError, match="run 3 fails"):
+            restarter.wait(5.0)  # the timeout is the failure path
         assert svc.runs == 3
-        assert runner.retries == 2
-        assert runner.state == State.FAILED
-        assert "run 3 fails" in str(runner.exception)
+        last = restarter.runner
+        assert last is not None and last.state == State.FAILED
+        assert "fails-after-first-run" not in rt.services
 
 
 class TestScheduledService:
@@ -448,7 +421,7 @@ class TestScheduledService:
             def teardown(self) -> None:
                 torn_down.set()
 
-        runner = rt.spawn(Boom(), NO_RESTART)
+        runner = rt.spawn(Boom())
 
         assert torn_down.wait(5.0)  # the timeout is the failure path
         assert wait_until(lambda: "boom" not in rt.services)

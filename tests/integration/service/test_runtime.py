@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import multiprocessing as mp
 import os
@@ -14,18 +13,18 @@ import random
 import signal
 import threading
 from collections.abc import Iterator
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, TaskKind
+from appinfra.runtime import StoppedError, TaskKind
 from appinfra.service import (
     AsyncService,
     CycleError,
-    DependencyFailedError,
     DependencyNotRunningError,
     HealthTimeoutError,
+    Restarter,
     RestartPolicy,
     RunError,
     Runner,
@@ -34,7 +33,6 @@ from appinfra.service import (
     SetupError,
     State,
 )
-from appinfra.service.runtime.owner import GiveUp
 from tests.helpers.service.runner import wait_until as _wait_until
 
 
@@ -440,10 +438,6 @@ class TestStopEscalation:
             getattr(rt, stop)(*args, timeout=-1.0)
         assert runner.state != State.STOPPING  # nothing was asked of it
 
-    def test_a_policy_refuses_a_negative_stop_timeout(self):
-        with pytest.raises(ValueError, match="negative"):
-            RestartPolicy(stop_timeout=-1.0)
-
 
 class TestSpawn:
     def test_each_kind_runs(self, rt):
@@ -496,7 +490,7 @@ class TestSpawn:
         with pytest.raises(RunError, match="no copy"):
             rt.ready(runner, timeout=10.0)
         assert runner.state == State.FAILED
-        assert rt._owner._children == {}
+        assert rt.services == {}
 
     def test_an_async_service_cannot_be_isolated(self, rt):
         with pytest.raises(ValueError, match="cannot run isolated"):
@@ -573,9 +567,9 @@ class TestSpawn:
             rt.ready(runner, timeout=15.0)
         assert runner.state == State.FAILED
 
-    def test_ready_returns_while_a_hook_blocks_the_runtime(self, rt):
-        """A state hook blocks the runtime's task: ready() still returns once
-        its timeout and the short grace for giving up have passed."""
+    def test_ready_returns_while_a_hook_blocks_another_service(self, rt):
+        """A state hook blocks the stop of one service: ready() on another
+        still returns once its timeout has passed."""
 
         class NeverHealthy(Parked):
             def is_healthy(self) -> bool:
@@ -605,10 +599,9 @@ class TestSpawn:
         waiter = threading.Thread(target=wait_ready)
         try:
             assert blocked.wait(5.0)
-            with patch("appinfra.service.runtime.runtime.GIVE_UP_GRACE", 0.05):
-                waiter.start()
-                waiter.join(5.0)  # the deadline is the failure path
-                assert not waiter.is_alive()
+            waiter.start()
+            waiter.join(5.0)  # the deadline is the failure path
+            assert not waiter.is_alive()
             assert [type(e) for e in errors] == [HealthTimeoutError]
         finally:
             release.set()
@@ -672,53 +665,32 @@ class TestDependencies:
 
         assert all(r.state == State.RUNNING for r in rt.services.values())
 
-    def test_waiters_fail_when_their_dependency_cannot_start(self, rt):
+    def test_waiters_keep_waiting_when_their_dependency_cannot_start(self, rt):
+        """A dependency that fails and leaves fails nothing that waits on it:
+        a service of its name may come and run yet."""
+
         class FailsSetup(Parked):
             def setup(self) -> None:
                 raise RuntimeError("no setup")
 
         api = rt.spawn(Parked("api", depends=("db",)))
-        web = rt.spawn(Parked("web", depends=("api",)))
         db = rt.spawn(FailsSetup("db"))
         with pytest.raises(SetupError, match="no setup"):
             rt.ready(db)
 
-        with pytest.raises(DependencyFailedError, match="'db'"):
-            rt.ready(api)
-        with pytest.raises(DependencyFailedError, match="'api'"):
-            rt.ready(web)
-        assert rt.services == {}
+        with pytest.raises(DependencyNotRunningError, match="'db'"):
+            rt.ready(api, timeout=0.1)
+        assert api.state == State.CREATED
 
-    def test_a_waiter_whose_dependency_left_during_its_setup_does_not_run(self, rt):
-        """Its dependencies are checked again once setup() returns: one left
-        meanwhile, so it is torn down and fails without running."""
-        gate = SetupGate()
-        torn_down: list[str] = []
-        waiter = rt.spawn(GatedSetup("waiter", ("d",), gate, torn_down))
-        d = rt.spawn(Parked("d"))  # RUNNING starts the waiter
-        assert gate.blocked.wait(5.0)  # the timeout is the failure path
-
-        rt.stop_service(d)  # d leaves while the waiter is in setup()
-        assert "d" not in rt.services
-        gate.release.set()
-
-        with pytest.raises(DependencyFailedError, match="'d'"):
-            rt.ready(waiter, timeout=5.0)
-        assert waiter.state == State.FAILED
-        assert "waiter" in torn_down
+        rt.spawn(Parked("db"))
+        rt.ready(api, timeout=5.0)
 
     def test_a_new_service_does_not_get_a_failure_of_one_with_its_name(self, rt):
         """A failure belongs to its runner: a service spawned after another of
         its name failed and left is not given that failure by ready()."""
-
-        class FailsSetup(Parked):
-            def setup(self) -> None:
-                raise RuntimeError("no setup")
-
-        rt.spawn(Parked("x", depends=("db",)))
-        db = rt.spawn(FailsSetup("db"))  # x fails and leaves, never ready()'d
-        with pytest.raises(SetupError, match="no setup"):
-            rt.ready(db)
+        first = rt.spawn(Parked("x", depends=("db",)))
+        rt.stop_service(first)  # stopped before it started, never ready()'d
+        assert first.state == State.STOPPED
         assert "x" not in rt.services
 
         again = rt.spawn(Parked("x"))
@@ -797,73 +769,85 @@ class TestStop:
         assert "one" not in rt.services
 
 
+def _restarted(restarter: Restarter, first: Runner) -> Runner | None:
+    """The runner of *restarter*'s restart RUNNING, None before one is."""
+    latest = restarter.runner
+    if latest is None or latest is first or latest.state != State.RUNNING:
+        return None
+    return latest
+
+
 class TestSupervision:
     def test_a_service_failing_while_running_is_restarted(self, rt):
         svc = FailsOnRelease(fails=1)
-        runner = rt.spawn(svc, RestartPolicy(backoff=0.0))
-        rt.ready(runner)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        first = restarter.spawn(svc)
+        rt.ready(first)
         assert svc.parked.wait(5.0)
 
         svc.release()
 
-        assert _wait_until(lambda: svc.runs == 2 and runner.state == State.RUNNING)
-        assert rt.services == {"fails": runner}
+        assert _wait_until(lambda: _restarted(restarter, first) is not None)
+        assert svc.runs == 2
+        assert first.state == State.FAILED
+        assert rt.services == {"fails": restarter.runner}
 
     def test_a_restarted_service_failing_again_is_restarted_again(self, rt):
         svc = FailsOnRelease(fails=2)
-        runner = rt.spawn(svc, RestartPolicy(backoff=0.0))
-        rt.ready(runner)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        first = restarter.spawn(svc)
+        rt.ready(first)
         assert svc.parked.wait(5.0)  # the timeouts are the failure path
         svc.release()  # the first run fails: a restart follows
 
         assert _wait_until(lambda: svc.runs == 2 and svc.parked.is_set())
         svc.release()  # and so does the second
 
-        assert _wait_until(lambda: svc.runs == 3 and runner.state == State.RUNNING)
+        assert _wait_until(lambda: svc.runs == 3 and _restarted(restarter, first))
 
-    def test_a_service_stopped_in_its_restart_backoff_ends_stopped(self, rt):
-        """Its run failed and its restart waits out the backoff: stop_service()
-        ends the wait, and the runner moves to STOPPED, its hooks seeing it,
-        instead of leaving the runtime FAILED with a restart pending."""
+    def test_a_restarter_stopped_during_its_backoff_restarts_nothing(self, rt):
+        """Its service failed and the restart waits out the backoff: stop()
+        ends the wait, and no restart follows."""
         svc = FailsOnRelease(fails=1)
-        runner = rt.spawn(svc, RestartPolicy(backoff=30.0))
-        rt.ready(runner)
+        restarter = Restarter(rt, RestartPolicy(backoff=30.0))
+        first = restarter.spawn(svc)
+        rt.ready(first)
         assert svc.parked.wait(5.0)
-        moves, failed = _moves_of(runner)
 
         svc.release()
-        assert failed.wait(5.0)  # the timeout is the failure path
-        rt.stop_service(runner, timeout=5.0)
+        assert _wait_until(lambda: first.state == State.FAILED)
+        restarter.stop()
 
-        assert runner.state == State.STOPPED
-        assert moves[-1] == (State.FAILED, State.STOPPED)
+        with pytest.raises(StoppedError, match="called off"):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert restarter.runner is first
         assert "fails" not in rt.services
 
-    def test_a_runtime_stop_ends_a_restart_backoff_as_a_stop(self):
-        """Runtime.stop() with a service waiting out its restart backoff: the
-        service ends STOPPED, and the stop does not wait for it until its
-        timeout runs out."""
+    def test_a_runtime_stop_ends_a_restart_backoff(self):
+        """Runtime.stop() with a restart waiting out its backoff: none
+        follows, and the stop does not wait out the backoff."""
         lg = MagicMock()
         rt = Runtime(lg, name="test-runtime")
         rt.start()
         svc = FailsOnRelease(fails=1)
-        runner = rt.spawn(svc, RestartPolicy(backoff=30.0))
-        rt.ready(runner)
+        restarter = Restarter(rt, RestartPolicy(backoff=30.0))
+        first = restarter.spawn(svc)
+        rt.ready(first)
         assert svc.parked.wait(5.0)
-        moves, failed = _moves_of(runner)
         svc.release()
-        assert failed.wait(5.0)  # the timeout is the failure path
+        assert _wait_until(lambda: first.state == State.FAILED)
 
         rt.stop(timeout=5.0)
 
-        assert runner.state == State.STOPPED
-        assert moves[-1] == (State.FAILED, State.STOPPED)
+        with pytest.raises(StoppedError, match="called off"):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert restarter.runner is first
         warned = [c.args[0] for c in lg.warning.call_args_list]
         assert "service did not stop in time" not in warned
 
-    def test_a_service_with_no_restart_left_leaves_the_runtime(self, rt):
+    def test_a_failed_service_no_restarter_restarts_leaves_the_runtime(self, rt):
         svc = FailsOnRelease(fails=1)
-        runner = rt.spawn(svc, RestartPolicy(restart_on_failure=False))
+        runner = rt.spawn(svc)
         other = rt.spawn(Parked("other"))
         rt.ready(runner, other)
         assert svc.parked.wait(5.0)
@@ -894,7 +878,7 @@ class TestSupervision:
                 self.torn_down.set()
 
         svc = FailsOnce()
-        rt.spawn(svc, RestartPolicy(restart_on_failure=False))
+        rt.spawn(svc)
 
         assert svc.torn_down.wait(5.0)  # the timeout is the failure path
         assert _wait_until(lambda: "fails" not in rt.services)
@@ -904,13 +888,16 @@ class TestSupervision:
         no attempt is left, so the service leaves the runtime instead of staying
         FAILED in it."""
         svc = FailsInProcess()
-        runner = rt.spawn(svc, RestartPolicy(max_retries=1, backoff=0.0), isolate=True)
-        rt.ready(runner, timeout=30.0)
+        restarter = Restarter(rt, RestartPolicy(max_retries=1, backoff=0.0))
+        rt.ready(restarter.spawn(svc, isolate=True), timeout=30.0)
         svc.go.set()
 
         # A process starts in seconds; the deadline is the failure path
-        assert _wait_until(lambda: "fails-in-process" not in rt.services, 30.0)
-        assert runner.state == State.FAILED
+        with pytest.raises(Exception):  # noqa: B017  # what its process raised
+            restarter.wait(30.0)
+        assert "fails-in-process" not in rt.services
+        last = restarter.runner
+        assert last is not None and last.state == State.FAILED
         assert svc.setups.value == 2  # restarted once
 
     def test_a_service_failing_to_start_is_not_restarted(self, rt):
@@ -918,9 +905,13 @@ class TestSupervision:
             def setup(self) -> None:
                 raise RuntimeError("no setup")
 
-        runner = rt.spawn(FailsSetup("broken"), RestartPolicy(backoff=0.0))
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        runner = restarter.spawn(FailsSetup("broken"))
         with pytest.raises(SetupError, match="no setup"):
             rt.ready(runner)
+        with pytest.raises(SetupError):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert restarter.runner is runner
         assert rt.services == {}
 
 
@@ -984,61 +975,13 @@ class TestTeardownWithoutRun:
         assert svc.in_setup.wait(5.0)
         stopper = threading.Thread(target=rt.stop_service, args=(runner, 10.0))
         stopper.start()
-        assert _wait_until(lambda: runner in rt._owner._stop_asked, 5.0)
+        assert _wait_until(lambda: runner.service.stopping.is_set(), 5.0)
 
         svc.release.set()
         stopper.join(10.0)
         assert svc.worker_ended is True
-
-    def test_a_service_whose_dependency_left_during_setup(self, rt):
-        dep = rt.spawn(Parked("dep"))
-        rt.ready(dep, timeout=5.0)
-        svc = SetsUpWork("needs-dep", depends=("dep",))
-        runner = rt.spawn(svc)
-        assert svc.in_setup.wait(5.0)
-        rt.stop_service(dep, timeout=5.0)
-
-        svc.release.set()
-        with pytest.raises(DependencyFailedError):
-            rt.ready(runner, timeout=10.0)
-        assert svc.worker_ended is True
-
-    def test_a_service_whose_dependency_is_stopping_once_set_up(self, rt):
-        """Its dependency is still in the runtime but no longer RUNNING when
-        setup() returns: the service never runs, and fails."""
-
-        class SlowToStop(Service):
-            """Its run() ends only when released, not on its token."""
-
-            def __init__(self) -> None:
-                self._lg = MagicMock()
-                self.release = threading.Event()
-
-            @property
-            def name(self) -> str:
-                return "dep"
-
-            def run(self) -> None:
-                self.release.wait(10.0)
-
-        dep_svc = SlowToStop()
-        dep = rt.spawn(dep_svc)
-        rt.ready(dep, timeout=5.0)
-        svc = SetsUpWork("needs-dep", depends=("dep",))
-        runner = rt.spawn(svc)
-        assert svc.in_setup.wait(5.0)
-        stopper = threading.Thread(target=rt.stop_service, args=(dep, 10.0))
-        stopper.start()
-        try:
-            assert _wait_until(lambda: dep.state == State.STOPPING, 5.0)
-            svc.release.set()
-            with pytest.raises(DependencyFailedError):
-                rt.ready(runner, timeout=10.0)
-            assert not svc.ran
-            assert svc.worker_ended is True
-        finally:
-            dep_svc.release.set()
-            stopper.join(10.0)
+        assert not svc.ran
+        assert runner.state == State.STOPPED
 
 
 class FailsThenFailsSetup(Service):
@@ -1064,51 +1007,6 @@ class FailsThenFailsSetup(Service):
     def run(self) -> None:
         self.fail.wait(10.0)
         raise RuntimeError("run fails")
-
-
-class HeldUntilTornDown(Service):
-    """A plain service whose run() blocks on what teardown() releases, not on
-    its token, as on a socket teardown() closes; never healthy, or its check
-    raises."""
-
-    def __init__(self, name: str, check_raises: bool) -> None:
-        self._lg = MagicMock()
-        self._name = name
-        self._check_raises = check_raises
-        self.released = threading.Event()
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    def run(self) -> None:
-        self.released.wait(10.0)  # the deadline is the failure path
-
-    def teardown(self) -> None:
-        self.released.set()
-
-    def is_healthy(self) -> bool:
-        if self._check_raises:
-            raise RuntimeError("no health")
-        return False
-
-
-class TestFailedStartReleasesTheRun:
-    """A start that fails ends a plain run the way a stop does: its teardown
-    runs at once, which may be what releases the run."""
-
-    def test_a_health_check_that_raises(self, rt):
-        runner = rt.spawn(HeldUntilTornDown("raises", check_raises=True))
-        with pytest.raises(RunError, match="no health"):
-            rt.ready(runner, timeout=5.0)
-
-    def test_a_ready_that_times_out(self, rt):
-        svc = HeldUntilTornDown("never-healthy", check_raises=False)
-        runner = rt.spawn(svc)
-        with pytest.raises(HealthTimeoutError):
-            rt.ready(runner, timeout=0.2)
-        assert _wait_until(lambda: "never-healthy" not in rt.services, 5.0)
-        assert runner.state == State.FAILED
 
 
 class RestartSetupStartsWork(Service):
@@ -1144,10 +1042,11 @@ class TestFailedRestartSetup:
         """Every restart attempt whose setup() fails has its token ended,
         the ones followed by another attempt too."""
         svc = RestartSetupStartsWork()
-        runner = rt.spawn(svc, RestartPolicy(max_retries=2, backoff=0.0))
-        rt.ready(runner, timeout=5.0)
+        restarter = Restarter(rt, RestartPolicy(max_retries=2, backoff=0.0))
+        rt.ready(restarter.spawn(svc), timeout=5.0)
         svc.fail.set()
-        assert _wait_until(lambda: svc.name not in rt.services, 5.0)
+        with pytest.raises(SetupError):
+            restarter.wait(5.0)  # the timeout is the failure path
 
         assert len(svc.workers) == 2
         for worker in svc.workers:
@@ -1156,7 +1055,8 @@ class TestFailedRestartSetup:
 
 
 class FailsOnceToldTo(Service):
-    """No setup() of its own; its run fails once told to. Counts its runs."""
+    """No setup() of its own; its first run fails once told to, the later ones
+    run until stopped. Counts its runs."""
 
     def __init__(self, name: str, depends: tuple[str, ...]) -> None:
         self._lg = MagicMock()
@@ -1175,26 +1075,36 @@ class FailsOnceToldTo(Service):
 
     def run(self) -> None:
         self.runs += 1
-        self.fail.wait(10.0)
+        if self.runs > 1:
+            self.stopping.wait()
+            return
+        self.fail.wait(10.0)  # the timeout is the failure path
         raise RuntimeError("run fails")
 
 
 class TestRestartNeedsItsDependencies:
-    def test_a_restart_with_a_dependency_down_does_not_run(self, rt):
+    def test_a_restart_with_a_dependency_down_waits_for_it(self, rt):
         """Its dependency left while it ran; when it fails, its restart finds
-        the dependency down: the attempt fails instead of running, and with no
-        attempt left the service leaves."""
+        the dependency down: it waits, as any start does, and runs once the
+        dependency runs again."""
         db = rt.spawn(Parked("db"))
         api_svc = FailsOnceToldTo("api", depends=("db",))
-        api = rt.spawn(api_svc, RestartPolicy(max_retries=1, backoff=0.0))
-        rt.ready(api, timeout=5.0)
+        restarter = Restarter(rt, RestartPolicy(max_retries=1, backoff=0.0))
+        first = restarter.spawn(api_svc)
+        rt.ready(first, timeout=5.0)
         rt.stop_service(db, timeout=5.0)
 
         api_svc.fail.set()
-        assert _wait_until(lambda: "api" not in rt.services, 5.0)
+        assert _wait_until(lambda: restarter.runner is not first, 5.0)
+        restart = restarter.runner
+        assert restart is not None
+        with pytest.raises(DependencyNotRunningError):
+            rt.ready(restart, timeout=0.1)
         assert api_svc.runs == 1
-        assert api.state == State.FAILED
-        assert isinstance(api.exception, DependencyFailedError)
+
+        rt.spawn(Parked("db"))
+        rt.ready(restart, timeout=5.0)
+        assert api_svc.runs == 2
 
 
 class TestStopDuringRestart:
@@ -1202,45 +1112,32 @@ class TestStopDuringRestart:
         """stop_service() lands while a restart is in setup(), which then
         raises: the stop returns, and no further restart follows."""
         svc = FailsThenFailsSetup()
-        runner = rt.spawn(svc, RestartPolicy(max_retries=3, backoff=0.0))
-        rt.ready(runner, timeout=5.0)
+        restarter = Restarter(rt, RestartPolicy(max_retries=3, backoff=0.0))
+        first = restarter.spawn(svc)
+        rt.ready(first, timeout=5.0)
         svc.fail.set()
         assert svc.in_setup.wait(5.0)  # the restart's setup()
+        restart = restarter.runner
+        assert restart is not None and restart is not first
         errors: list[BaseException] = []
 
         def stop() -> None:
             try:
-                rt.stop_service(runner, timeout=5.0)
+                rt.stop_service(restart, timeout=5.0)
             except BaseException as e:
                 errors.append(e)
 
         stopper = threading.Thread(target=stop)
         stopper.start()
-        assert _wait_until(lambda: runner in rt._owner._stop_asked, 5.0)
+        assert _wait_until(lambda: restart.service.stopping.is_set(), 5.0)
         svc.release.set()
         stopper.join(10.0)
 
         assert errors == []
+        with pytest.raises(SetupError):
+            restarter.wait(5.0)  # the timeout is the failure path
         assert svc.setups == 2
         assert "fails-then-fails-setup" not in rt.services
-
-
-class TestReadyExpiresASetup:
-    def test_a_service_given_up_on_during_setup_never_runs(self, rt):
-        """ready() times out while setup() runs: the start has failed for its
-        caller, so once set up the service is torn down and fails instead of
-        running unobserved."""
-        svc = SetsUpWork("slow-setup")
-        runner = rt.spawn(svc)
-        assert svc.in_setup.wait(5.0)
-        with pytest.raises(HealthTimeoutError):
-            rt.ready(runner, timeout=0.2)
-
-        svc.release.set()
-        assert _wait_until(lambda: "slow-setup" not in rt.services, 5.0)
-        assert not svc.ran
-        assert svc.worker_ended is True
-        assert runner.state == State.FAILED
 
 
 class TestForeignRunners:
@@ -1261,20 +1158,13 @@ class TestForeignRunners:
         with pytest.raises(ValueError, match="not a service of runtime"):
             rt.ready(runner, timeout=5.0)
 
-    def test_giving_up_leaves_a_runner_of_another_runtime_starting(self, rt, other):
-        """A ready() that timed out gives up on its runner; on a runner of
-        another runtime it ends nothing."""
-
-        class NeverHealthy(Parked):
-            def is_healthy(self) -> bool:
-                return False
-
-        runner = other.spawn(NeverHealthy("theirs"))
-        assert _wait_until(lambda: runner.state == State.STARTING, 5.0)
+    def test_stop_service_refuses_a_runner_of_another_runtime(self, rt, other):
+        runner = other.spawn(Parked("theirs"))
+        other.ready(runner, timeout=5.0)
 
         with pytest.raises(ValueError, match="not a service of runtime"):
-            rt._ask(functools.partial(GiveUp, runner, Chan(1)))
-        assert runner.state == State.STARTING
+            rt.stop_service(runner)
+        assert runner.state == State.RUNNING
 
 
 class TestStopAndStart:
@@ -1297,8 +1187,8 @@ class TestStopAndStart:
 
         stopper = threading.Thread(target=rt.stop)
         stopper.start()
-        # Private: the runtime's task has taken the stop, so setup() ends after it
-        assert _wait_until(lambda: rt._owner._closing)
+        # The stop has reached the service, so setup() ends after it
+        assert _wait_until(lambda: runner.service.stopping.is_set())
         release.set()
         stopper.join(10.0)
 

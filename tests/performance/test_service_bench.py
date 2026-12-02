@@ -27,9 +27,11 @@ from appinfra.service.bench import service_cost
 SERVICES = 100_000 if os.environ.get("APPINFRA_SERVICE_BENCH") == "full" else 1_000
 # What the framework may add per idle service over a plain asyncio task: the runtime
 # task it runs as (bounded at 1 KiB by test_runtime_bench.py), its runner, token and
-# names, and its share of the tables holding them. About 1,000 B on Linux, measured
-# alone; half again for macOS and the tables other tests in this process have grown
-CEILING = 1536
+# names, its share of the tables holding them, and the coroutine of its lifecycle
+# (main.run_loop, about 256 B), which runs setup(), run() and teardown() as one task.
+# About 1,600 B on Linux, measured alone; the rest for macOS and the tables other
+# tests in this process have grown
+CEILING = 2048
 LG = MagicMock()
 
 

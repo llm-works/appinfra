@@ -6,11 +6,11 @@ Services, and the runtime that runs them.
 
 The service module runs long-lived services with:
 - **One entry point**: `Runtime.spawn()` takes services in any order, from any thread, and runs
-  each as it needs to run
+  each as one task
 - **Dependency ordering**: a service starts as soon as the services it depends on run
 - **One stop signal**: every service gets a hierarchical `StopToken` as `self.stopping`
-- **State machine**: explicit states with hooks for observability
-- **Restart policies**: automatic restart with configurable backoff
+- **State machine**: explicit states, with hooks told of each transition
+- **Restarts outside the runtime**: `Restarter` spawns a failed service again, with backoff
 - **Execution kinds**: tasks on a shared event loop, threads, processes, scheduled ticks
 
 ## Architecture
@@ -18,12 +18,15 @@ The service module runs long-lived services with:
 | Layer | Responsibility | Examples |
 |-------|---------------|----------|
 | **Service** | WHAT to run (definition, config, behavior) | `Service`, `ScheduledService`, `AsyncService` |
-| **Runtime** | Running them: dependency ordering, health, restarts, ordered stop | `Runtime` |
-| **Runner** | A service's record in the runtime: state, policy, hooks | `Runner` |
+| **Runtime** | Running them: dependency ordering, health, ordered stop | `Runtime` |
+| **Runner** | A service's record in the runtime: state, hooks, outcome | `Runner` |
+| **Restarter** | Spawning a failed service again, per a `RestartPolicy` | `Restarter` |
 
-The `Runtime` runs every step of a service (`setup()`, its run, `teardown()`, its health checks) as
-a task on an [`appinfra.runtime`](runtime.md) runtime it owns. One task of its own holds the state
-of every service, so a service needs no lock of its own for it.
+Each service is one task of an [`appinfra.runtime`](runtime.md) runtime the `Runtime` owns: a
+thread, a task on the event loop, or a process of its own. That task runs the service's whole
+lifecycle, in order: it waits for its dependencies, calls `setup()`, then `run()`, waits for the
+children its run spawned, then calls `teardown()`, and moves the service's `Runner` at each step.
+A stop only signals the task; the task ends the lifecycle.
 
 ## Quick Start
 
@@ -98,7 +101,7 @@ class Service(ABC):
         """Initialize resources. Raise SetupError to abort."""
 
     def teardown(self) -> None:
-        """Cleanup, once the run is told to stop. run() returns on self.stopping, not on teardown()."""
+        """Cleanup, once run() has returned and the children have ended."""
 
     def is_healthy(self) -> bool:
         """Check if ready. The runtime waits for this before RUNNING state."""
@@ -116,9 +119,9 @@ class Service(ABC):
 | `ScheduledService` | `tick()`, `interval` | as `Service`; `tick()` runs `interval` seconds after the last one returned |
 | `AsyncService` | `async def run()` | a task on the runtime's event loop, shared by every async service |
 
-`setup()` and `teardown()` run on threads of their own, before and after the run: never on the
-event loop, and in a process of its own for an isolated service. `teardown()` of a scheduled
-service runs once its loop has ended (stopped or failed), so it never overlaps `tick()`.
+`setup()` and `teardown()` run on the service's task, before and after `run()`: on its thread, in
+its process when isolated, and on a thread off the event loop for an `AsyncService`. `teardown()`
+always follows `run()`, however it ended, so it never overlaps `run()` or `tick()`.
 
 ### AsyncService
 
@@ -156,7 +159,7 @@ costs its task, not a thread.
   loop. Run blocking code through `asyncio.to_thread()`.
 - One loop uses one core. An `AsyncService` cannot run with `isolate=True`.
 
-### Service with run()
+### Stopping a service
 
 ```python
 class Database(Service):
@@ -180,14 +183,21 @@ derived from the token is told to stop first. Stopping a token does not wait for
 service that must not release resources while its workers still use them waits for them, for
 instance by joining them in `teardown()`.
 
+A stop only sets the token, the equivalent of SIGTERM; the service stops itself:
+
 - **A service with its own synchronous `run()`** blocks on `self.stopping.wait()` or checks
-  `self.stopping.is_set()` instead of keeping an event of its own. In the runtime's process, a
-  stop also calls `teardown()` while `run()` still runs, so a `run()` blocked on something else
-  can be released there; in a process of its own, `teardown()` runs after `run()` returns.
+  `self.stopping.is_set()` between units of work, and returns soon after it is set. A `run()`
+  blocked in a call that does not see the token (a socket's `accept()`, a queue's `get()`)
+  gives that call a timeout and checks the token between attempts.
+- **A `ScheduledService`** stops between ticks: a long `tick()` delays its stop by that long.
 - **An `AsyncService`** needs no token to learn of a stop: stopping cancels its task at the
   `await` it is parked on. It never calls `self.stopping.wait()`, which blocks the loop every async
-  service shares. It derives tokens for work it hands to threads
-  (`await asyncio.to_thread(token.wait)`), and may check `is_set()`.
+  service shares, and does not swallow the `CancelledError`. It derives tokens for work it hands
+  to threads (`await asyncio.to_thread(token.wait)`), and may check `is_set()`.
+
+Only a process can be made to stop (see [Stop](#stop)). A thread or an async service that does
+not return in time stays `STOPPING` until it does: `stop_service()` raises `TimeoutError`, and
+`stop()` logs it and goes on.
 
 ## State Machine
 
@@ -195,8 +205,8 @@ Services transition through explicit states:
 
 ```
 CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED → DONE
-                     ↓           ↓          ↓
-                   FAILED ←←←←←←←←←←←←←←←←←←
+   ↓                 ↓           ↓          ↓
+STOPPED            FAILED ←←←←←←←←←←←←←←←←←←
 ```
 
 | State | Description |
@@ -206,8 +216,8 @@ CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED → DONE
 | `STARTING` | Running, not yet healthy |
 | `RUNNING` | Healthy and serving |
 | `IDLE` | Allowed after `RUNNING`; the Runtime does not enter it, and a `ScheduledService` ticks while `RUNNING` |
-| `STOPPING` | Shutdown in progress |
-| `STOPPED` | Cleanly stopped |
+| `STOPPING` | Told to stop, its run not ended yet |
+| `STOPPED` | Stopped: its run ended on a stop, or it was stopped before it started |
 | `FAILED` | Error occurred |
 | `DONE` | Terminal state, will not run again |
 
@@ -225,26 +235,28 @@ runner.on_state_change(on_change)
 ```
 
 `spawn()` starts the service at once, so a hook sees the transitions from the moment it is
-registered. Hooks run on the runtime's own task: a hook observes, and calling the runtime from it
-(`spawn()`, `ready()`, `stop_service()`, `stop()`) raises `RuntimeError`.
+registered. A hook runs on the thread making the transition, mostly the service's own task, and
+holds that task while it runs: it is quick. It may call the runtime: `stop_service()` of its own
+service asks the stop and returns, the service stopping as from anywhere else. A hook that raises
+is logged; the transition stands.
 
 ## Runtime
 
-`Runtime` is the entry point for running services. `spawn()` takes a service and starts it once its
-dependencies run; each step of the service is a task:
+`Runtime` is the entry point for running services. `spawn()` takes a service and starts its task,
+which runs it once its dependencies run:
 
-| Service | Its run |
+| Service | Its task |
 |---------|---------|
 | `AsyncService` | a task on the runtime's event loop, shared by every async service |
 | `Service`, `ScheduledService` | a task on a thread of its own |
 | `Service`, `ScheduledService` with `isolate=True` | a task in a process of its own |
 
 ```python
-from appinfra.service import RestartPolicy, Runtime
+from appinfra.service import Restarter, RestartPolicy, Runtime
 
 with Runtime(lg) as rt:
     api = rt.spawn(Api(lg))
-    rt.spawn(Database(lg, cfg), policy=RestartPolicy(max_retries=5))
+    Restarter(rt, RestartPolicy(max_retries=5)).spawn(Database(lg, cfg))
     rt.spawn(Indexer(lg), isolate=True)
     rt.ready(api, timeout=30.0)
     run_application()
@@ -252,27 +264,28 @@ with Runtime(lg) as rt:
 
 `Runtime(lg)` is started by `start()` or by entering the `with` block, once; `stop()` or leaving
 the block stops it. `spawn()` returns the service's `Runner`, its record in the runtime: `state`,
-`retries`, `exception`, `on_state_change()`, and `task`, the runtime `Task` of its current step
-(its `setup()` or its run; `None` between steps). A restart replaces the task, so read it when
-needed. `rt.services` maps the names of the services in the runtime to their runners.
+`exception`, `on_state_change()`, and `task`, the runtime `Task` the service runs on: set by
+`spawn()`, for an isolated service once its process starts, and `None` once it has left.
+`rt.services` maps the names of the services in the runtime to their runners.
 `stop_service(runner, timeout=5.0)` stops one service and waits until it has ended and been torn
 down; it then leaves the runtime.
 
 `runner.result(timeout=None)`, or `await runner.aresult(timeout=None)`, waits until the service
-has left the runtime for good and returns what its last run returned: a run that returns by
-itself ends the service `DONE`, before or after its health check passed. A service that failed
-raises its error (the run's, `SetupError`, `ChildFailedError`, ...), one that was stopped
-`StoppedError`, and one still in the runtime at the timeout `TimeoutError`. Called in a run, the
-wait also ends with `StoppedError` once that run is told to stop. The result stays on the runner
-the caller holds; the runtime keeps nothing of a service once it has left. An isolated service's
-result comes back pickled.
+has left the runtime and returns what its run returned: a run that returns by itself ends the
+service `DONE`, before or after its health check passed. A service that failed raises its error
+(the run's, `SetupError`, `ChildFailedError`, ...), one that was stopped `StoppedError`, and one
+still in the runtime at the timeout `TimeoutError`. Called in a run, the wait also ends with
+`StoppedError` once that run is told to stop. The result stays on the runner the caller holds;
+the runtime keeps nothing of a service once it has left. An isolated service's result comes back
+pickled.
 
 ### Isolated services
 
-`isolate=True` runs the service in a child process started with the `spawn` method: `setup()`,
-`run()` and `teardown()` all run there. The service must be picklable; its logger is not pickled,
-the child makes one that forwards its records to the service's logger in the parent. The child
-reports health to the parent, and its `self.stopping` is stopped when the parent stops the service.
+`isolate=True` runs the service in a child process started with the runtime's start method
+(`forkserver` unless configured): `setup()`, `run()` and `teardown()` all run there. The service
+must be picklable; its logger is not pickled, the child makes one that forwards its records to the
+service's logger in the parent. The child reports its setup and its health to the parent, and its
+`self.stopping` is stopped when the parent stops the service.
 
 - While it runs, `runner.task.kind` is `TaskKind.PROCESS` and `runner.task.process` gives the
   child: `detail()` (pid, exit code, liveness), `terminate()`, `kill()` (see
@@ -280,7 +293,7 @@ reports health to the parent, and its `self.stopping` is stopped when the parent
 - A queue, event or value the service shares with its child is made from `rt.process_context`
   before `spawn()` and handed to the service, e.g. in its constructor.
 - A child that has not ended when a stop's timeout runs out is terminated, then killed: see
-  [Restarts and stop](#restarts-and-stop).
+  [Stop](#stop).
 
 ### Dependencies
 
@@ -294,36 +307,36 @@ class Api(Service):
 ```
 
 - **Any order.** `spawn()` takes services in any order, from any thread, before or after others
-  start. A service whose dependencies are all `RUNNING` starts at once; any other waits, its
-  runner `CREATED`, and starts as soon as the last of them reaches `RUNNING`. The runtime checks
-  the health of a service others wait on, so a chain moves on without `ready()`.
+  start. A service's task waits, its runner `CREATED`, until each of its dependencies is
+  `RUNNING`, then sets up and runs. A service with no `is_healthy()` of its own is `RUNNING` once
+  its `run()` starts; one with its own is checked until it reports healthy.
 - **`ready(*runners, timeout=30.0)`** waits until each is healthy, *timeout* in all, and raises how
   a start failed: `SetupError` if `setup()` failed, `RunError` if the run raised or was stopped
-  while starting, `HealthTimeoutError` if it is not healthy in time (its run is then ended). A
-  run that returns by itself while starting ends `DONE`, and `ready()` returns for it. A
-  service still waiting for a dependency raises `DependencyNotRunningError`, which names it.
-- **Health is checked while something waits.** Only `ready()`, a service waiting on it, or a
-  restart under way moves a service from `STARTING` to `RUNNING`.
+  while starting, `HealthTimeoutError` if it is not healthy in time. A run that returns by itself
+  while starting ends `DONE`, and `ready()` returns for it. A service still waiting for a
+  dependency raises `DependencyNotRunningError`, which names it. A `ready()` that times out only
+  raises: the service goes on, and what follows is the caller's.
 - **Cycles.** A `spawn()` whose dependencies would lead back to the service raises `CycleError`.
-- **A dependency that leaves.** A service waiting on one that leaves the runtime (it failed with
-  no restart left, ended or was stopped) fails with `DependencyFailedError`, and so does what
-  waits on it in turn.
+- **A dependency that leaves.** A service waiting on one that leaves the runtime keeps waiting, for
+  a service of that name to run again, until it is stopped. A service already running is not
+  stopped when a dependency leaves.
 
-### Restarts and stop
+### Stop
 
-- A service that fails while `RUNNING` is restarted per its `RestartPolicy`, after the policy's
-  backoff: `setup()` and the run again, in a new process for an isolated service. A failure while
-  starting is not restarted. A service that ends, is stopped, or fails with no restart left
-  leaves the runtime.
-- `stop(timeout=5.0)` ends the backoffs under way, then stops the started services in reverse
-  start order, each within *timeout*: dependents before what they depend on. A service that does
-  not end in time is logged and the rest stop regardless. A service still waiting for its
-  dependencies never starts; `ready()` on it raises `RunError`.
+- `stop_service(runner, timeout=5.0)` sets the service's token, cancels an async run, and waits
+  until the service has left. It raises `TimeoutError` if the service has not left in time: it
+  stays `STOPPING` until it does.
+- `stop(timeout=5.0)` stops the services still waiting for their dependencies, which never start,
+  then the started ones in reverse start order, each within *timeout*: children before their
+  parents, dependents before what they depend on. A service that does not end in time is logged
+  and the rest stop regardless. `ready()` on a service stopped before it started raises `RunError`.
 - An isolated service's process still running when its stop's *timeout* runs out gets SIGTERM,
-  then SIGKILL `task.process.grace` seconds later: `stop_service()` and `stop()` give the timeout
-  they were called with and wait through the forcing; a stop the runtime makes on its own (a
-  failed health check, a `ready()` given up on) gives the policy's `stop_timeout`. A second stop
-  of a service already stopping forces it within its own, shorter timeout.
+  then SIGKILL `task.process.grace` seconds later, and `stop_service()` and `stop()` wait through
+  that. A stop the runtime makes on its own (a failed health check, a failed child) gives the
+  runtime's `stop_timeout` (appinfra.runtime `Config`). A second stop of a service already
+  stopping forces a process within its own timeout.
+- A thread or an async service cannot be forced: one that does not return is given up on, and
+  ends when its run does.
 - A negative timeout is refused with `ValueError`, before anything is stopped.
 
 ### Children
@@ -332,8 +345,7 @@ A running service spawns children from its run: `self.spawn(child)`, or `await
 self.aspawn(child)` from an `AsyncService`, whose loop the blocking `spawn()` would stall. They
 take `Runtime.spawn()`'s arguments, return the child's `Runner`, and the child runs as any
 service: its kind, `isolate=True`, `depends_on`, `ready()` and `stop_service()` as for one the
-runtime was given. Names are unique across the tree, and a tree has at most 32 levels, the
-service the runtime was given counted: a spawn deeper raises `RuntimeError`.
+runtime was given. Names are unique across the tree.
 
 ```python
 class Crawler(Service):
@@ -344,20 +356,13 @@ class Crawler(Service):
 ```
 
 - **Its lifetime is the run's.** The child's `stopping` derives from its parent run's, and no
-  child outlives that run: `stop_service()` on the parent, or `stop()` reaching it, stops its
-  children first, one at a time, last started first, each given the stop's timeout, and the wait
-  covers them all. A child that has not left by then is logged and the stop goes on with the
-  next, then the parent, as `stop()` does with any service. A run that ends otherwise (it
-  returned, failed, or failed its health check) stops them all at once, each within its policy's
-  `stop_timeout`, before the parent's teardown. The parent settles once the last of them has
-  left, so a child that never stops keeps its parent `STOPPING`.
-- **A restart starts empty.** A restarted parent has no children: its run spawns them again. A
-  child that fails restarts per its own policy.
-- **A child that fails for good fails its parent.** Once a child's policy allows no more
-  restarts, or its start fails, the parent's run fails with `ChildFailedError` (`child` names
-  it, `error` is what it raised), its other children stop, and the parent's own policy decides:
-  restart, empty, or fail. The first such child decides; a parent already stopping, or the
-  runtime stopping, ends as the stop says.
+  child outlives that run: a stop of the parent reaches all its children at once, and the
+  parent's run, once ended however it ended, stops the children still running and waits for every
+  one before its `teardown()`. A child that does not stop keeps its parent `STOPPING`.
+- **A child that fails fails its parent.** The parent's run fails with `ChildFailedError` (`child`
+  names it, `error` is what it raised), and its other children stop. The first such child
+  decides; a parent already stopping, or the runtime stopping, ends as the stop says. A parent a
+  `Restarter` spawned is restarted with no children: its run spawns them again.
 - **Who may spawn.** Only a run under way: `spawn()` in `setup()` raises `RuntimeError`, and a run
   told to stop gets `StoppedError`, as from its other waits. The runtime is found through the
   run's task context, so the run itself, its asyncio tasks and tasks from `this_task().spawn()`
@@ -365,7 +370,7 @@ class Crawler(Service):
   of its own, has no runtime there to spawn on: `RuntimeError`.
 - `Runner.parent` is the runner of the service whose run spawned it (`None` for one the runtime
   was given; its service is `parent.service`), and `Runner.children` the children still in the
-  runtime, in start order.
+  runtime, in spawn order.
 
 ## Scheduled Services
 
@@ -388,29 +393,42 @@ class MetricsCollector(ScheduledService):
         """Called repeatedly at interval."""
         metrics = collect_metrics()
         send_to_server(metrics)
-
-    def is_healthy(self) -> bool:
-        return True
 ```
 
-## Restart Policy
+## Restarts
 
-Configure automatic restart on failure:
+The runtime restarts nothing: a service that fails leaves it. `Restarter` keeps one service
+running by spawning it again after it fails, each time as a new runner:
 
 ```python
-from appinfra.service import RestartPolicy
+from appinfra.service import Restarter, RestartPolicy
 
 policy = RestartPolicy(
-    max_retries=5,  # Restart attempts since the service was last healthy
-    backoff=1.0,  # Initial backoff in seconds
-    backoff_multiplier=2.0,  # Exponential backoff
-    max_backoff=60.0,  # Maximum backoff cap
+    max_retries=5,  # Attempts after a failure, counted again once one reaches RUNNING
+    backoff=1.0,  # Seconds before the first attempt
+    backoff_multiplier=2.0,  # Each further wait is multiplied by it
+    max_backoff=60.0,  # The longest wait
     restart_on_failure=True,
-    stop_timeout=5.0,  # Seconds an isolated run gets when the runtime stops it on its own
 )
 
-rt.spawn(service, policy=policy)
+restarter = Restarter(rt, policy)
+restarter.spawn(service)  # the first runner; restarter.runner is always the latest
+...
+restarter.stop()  # no restart from now on
 ```
+
+- It restarts a service that fails once it has run, and each attempt that fails in turn, until
+  `max_retries` attempts have failed; an attempt that reaches `RUNNING` starts the count over. A
+  service whose first start fails is not restarted: its failure reaches the `ready()` waiting
+  for it.
+- Each restart is a new `Runner` of the same service object. `restarter.runner` is the latest;
+  `restarter.spawn(service, hooks=...)` registers hooks on every runner it makes.
+- A service stopped from outside, by `stop_service()` or `stop()`, is not restarted.
+  `restarter.stop()`, or the runtime's `stop()`, calls off a restart waiting out its backoff.
+- `restarter.wait(timeout=None)` waits until the service has ended with no restart to follow and
+  returns what its last run returned, as `Runner.result()`; `StoppedError` if a stop called off
+  the restart that was to follow.
+- A restart whose dependency is down waits for it, as any start does.
 
 `RestartPolicy` is frozen; derive a variant with `dataclasses.replace()`.
 
@@ -420,12 +438,11 @@ rt.spawn(service, policy=policy)
 |-------|-------------|
 | `SetupError` | `setup()` failed; from `ready()`. Any other exception from `setup()` becomes one, caused by it |
 | `RunError` | The run raised or was stopped while starting, or the runtime stopped before the service started |
-| `HealthTimeoutError` | Service doesn't become healthy |
+| `HealthTimeoutError` | `ready()` timed out on a service not yet healthy |
 | `InvalidTransitionError` | Invalid state transition attempted |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
-| `DependencyFailedError` | A dependency left the runtime before the waiting service started |
 | `DependencyNotRunningError` | `ready()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
-| `ChildFailedError` | A child failed for good, failing its parent's run; `Runner.exception` of the parent |
+| `ChildFailedError` | A child failed, failing its parent's run; `Runner.exception` of the parent |
 
 ## Talking to a Service
 
@@ -459,8 +476,9 @@ the service, and a restarted process reaches the same Chan.
 - `Service` - Base class for service definitions; its run() holds its thread until stopped
 - `ScheduledService` - Service whose run() calls tick() every interval seconds
 - `AsyncService` - Service whose run() is a coroutine, run as a task on the runtime's event loop
-- `Runtime` - The entry point: spawns services in dependency order, restarts and stops them
-- `Runner` - A service's record in the runtime: state, restart policy, hooks, parent and children
+- `Runtime` - The entry point: spawns services in dependency order, and stops them
+- `Runner` - A service's record in the runtime: state, hooks, task, outcome, parent and children
+- `Restarter` - Spawns a failed service again, per a `RestartPolicy`
+- `RestartPolicy` - How a `Restarter` restarts: attempts and backoff
 - `StopToken` - Hierarchical, one-way stop signal; every service's `self.stopping`
-- `RestartPolicy` - Restart configuration
 - `State` - State enum

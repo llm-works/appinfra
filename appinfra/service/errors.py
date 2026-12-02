@@ -80,15 +80,6 @@ class HealthTimeoutError(Error, TimeoutError):
         super().__init__(f"{name}: health check timed out after {timeout}s")
 
 
-class DependencyFailedError(Error):
-    """A dependency failed to start."""
-
-    def __init__(self, name: str, dependency: str) -> None:
-        self.service_name = name
-        self.dependency = dependency
-        super().__init__(f"{name}: dependency '{dependency}' failed to start")
-
-
 class ChildFailedError(Error):
     """A child the service spawned failed for good: no restart its policy
     allowed is left, or its start failed. Its error is *error*, also the

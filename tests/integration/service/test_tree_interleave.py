@@ -16,7 +16,6 @@ from unittest.mock import MagicMock
 from appinfra.runtime import Chan, ChanClosedError, StoppedError
 from appinfra.service import (
     ChildFailedError,
-    RestartPolicy,
     Runner,
     Runtime,
     Service,
@@ -28,7 +27,6 @@ KIDS = 3
 # Rounds: raise them for a soak run
 ROUNDS = 40
 
-NO_RESTART = RestartPolicy(restart_on_failure=False)
 ENDS = (State.STOPPED, State.FAILED, State.DONE)
 
 
@@ -66,7 +64,7 @@ class Parent(Service):
         return "parent"
 
     def run(self) -> None:
-        self.runners.extend(self.spawn(kid, NO_RESTART) for kid in self._kids)
+        self.runners.extend(self.spawn(kid) for kid in self._kids)
         self.spawned.set()
         self.stopping.wait()
 
@@ -96,7 +94,7 @@ def tree_round(r: Round) -> None:
     rt = Runtime(MagicMock(), name="tree")  # no isolated service: no logger carried
     rt.start()
     try:
-        runner = rt.spawn(parent, NO_RESTART)
+        runner = rt.spawn(parent)
         ends.watch(runner)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
