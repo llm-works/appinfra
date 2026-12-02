@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..runtime import StoppedError, StopToken, this_task
+from ..runtime.current import _current_token
 from .base import Service
 from .runner import Runner
 from .runtime import Runtime, _Children
@@ -129,7 +130,9 @@ class Restarter:
         # Published before it can move: its hooks judge the current attempt
         previous, self._runner = self._runner, runner
         try:
-            self._rt._run(runner, isolate, self._parent, None)
+            # The calling task's token, as Service.spawn() passes it: a task
+            # left by an ended run spawns into no later run
+            self._rt._run(runner, isolate, self._parent, _current_token())
         except BaseException:
             self._runner = previous  # refused: it never ran
             raise

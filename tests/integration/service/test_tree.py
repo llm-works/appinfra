@@ -297,6 +297,20 @@ class LeavesAHelper(Service):
         self.tried.set()
 
 
+class LeavesARestarterHelper(LeavesAHelper):
+    """LeavesAHelper whose leftover task spawns its child through a
+    Restarter it makes then, once the next run is under way."""
+
+    def _helper(self) -> None:
+        self.entered.set()
+        assert self.go.wait(DUE)  # deaf to its token, as a leftover can be
+        try:
+            Restarter(self, RestartPolicy()).spawn(Leaf("late", []))
+        except StoppedError as e:
+            self.error = e
+        self.tried.set()
+
+
 class FailsWhenTold(Leaf):
     """Its run fails once *fail* is set."""
 
@@ -552,6 +566,26 @@ class TestSpawn:
         """A task the first run left behind spawns once the restart runs: it
         is refused as from a run told to stop, not taken as the new run's."""
         svc = LeavesAHelper()
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        rt.ready(restarter.spawn(svc))
+        assert svc.entered.wait(DUE)
+        svc.fail.set()
+        assert svc.second.wait(DUE)
+        restart = restarter.runner
+        assert restart is not None
+        rt.ready(restart)
+        svc.go.set()
+        assert svc.tried.wait(DUE)
+        assert isinstance(svc.error, StoppedError)
+        assert "late" not in rt.services
+        assert restart.children == ()
+
+    def test_work_left_by_an_ended_run_cannot_restart_into_the_next(
+        self, rt: Runtime
+    ) -> None:
+        """As above, through a Restarter the leftover task makes once the
+        next run is under way: refused as Service.spawn() refuses it."""
+        svc = LeavesARestarterHelper()
         restarter = Restarter(rt, RestartPolicy(backoff=0.0))
         rt.ready(restarter.spawn(svc))
         assert svc.entered.wait(DUE)
