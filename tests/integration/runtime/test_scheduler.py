@@ -244,7 +244,9 @@ def dedicated(sched: Scheduler) -> list[Any]:
 def dedicated_alive(sched: Scheduler) -> list[Any]:
     """The workers of process=True jobs whose process task has not ended yet:
     a retiring one is gone from the load at once, but stays until it exits."""
-    workers = sched._workers.values()  # Private: the load omits retiring workers
+    # Private: the load omits retiring workers. Copied in one call, as the
+    # runtime loop may pop a worker while this thread reads them
+    workers = list(sched._workers.values())
     return [w for w in workers if w.dedicated_job is not None]
 
 
