@@ -793,7 +793,7 @@ class TestAcrossProcesses:
         call parked at the home until the other side comes."""
 
         def scenario(r: Round) -> None:
-            ch: Chan[Value] = Chan(0, process=True)
+            ch: Chan[Value] = Chan(0)
             book = Ledger(senders=3)
             for s in range(3):
                 r.actor(thread_sender(r, ch, book, s))
@@ -811,7 +811,7 @@ class TestAcrossProcesses:
         is given back."""
 
         def scenario(r: Round) -> None:
-            ch: Chan[Value] = Chan(0, process=True)
+            ch: Chan[Value] = Chan(0)
             book = Ledger(senders=2, ordered=False)
             stoppable = Stoppable(2)
             for s in range(2):

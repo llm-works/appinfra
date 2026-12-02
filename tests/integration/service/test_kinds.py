@@ -160,8 +160,8 @@ class Probe:
         self.captured = _Captured()
         lg = Logger(name=f"kinds/{test}")
         lg.addHandler(self.captured)
-        self.told: Chan[str] = Chan(1, process=True)
-        self.go: Chan[bool] = Chan(1, process=True)
+        self.told: Chan[str] = Chan(1)
+        self.go: Chan[bool] = Chan(1)
         cls = _probe_class(kind, health)
         self.moves: list[tuple[State, State]] = []
         self.runner: Runner = rt._spawn(

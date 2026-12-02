@@ -58,7 +58,7 @@ def _requests(config: IPCConfig) -> Chan[Any]:
     """The server's requests Chan, holding up to max_pending: as many as
     the subprocess lets be in flight, so a request it admits does not wait
     for room."""
-    return Chan(config.max_pending, process=True)
+    return Chan(config.max_pending)
 
 
 class ServerBuilder:

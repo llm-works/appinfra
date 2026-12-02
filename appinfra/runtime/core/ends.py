@@ -45,7 +45,7 @@ def _error(t: _Task) -> BaseException | None:
 
 
 def _snapshot(end: TaskDone) -> TaskDone:
-    """A copy of *end*, as a process channel stores one: pickled and
+    """A copy of *end*, as it crosses to another process: pickled and
     unpickled now, so what is sent later is the result as it was. One that
     cannot be is a TaskDone with a RuntimeError naming why, in place of its
     result and error: the runtime sends it, so there is no caller to raise to,

@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """What crosses to a process task's child as the runtime starts it: the run's
-link, the runtime's logger, and process Chans in its arguments. The function
+link, the runtime's logger, and the Chans in its arguments. The function
 and its arguments go to the child as always, pickled by multiprocessing.
 
 Every run has a link, made as it starts: the task's control frames cross it
 (Stop to the child; the child's records as Log frames, and its Report, last,
-back), beside the frames of the process Chans in the arguments. Such a Chan
+back), beside the frames of the Chans in the arguments. Such a Chan
 pickles, during the start only, as a reference registered at the home of the
 run's link, and is rebuilt in the child as a proxy over it. The logger
 crosses to every child, as the config of one whose records go back over the
@@ -80,7 +80,7 @@ class Crossing:
 
     @contextlib.contextmanager
     def starting(self) -> Iterator[None]:
-        """While the child starts on this thread: a process Chan pickled in
+        """While the child starts on this thread: a Chan pickled in
         its arguments is referenced through this crossing."""
         _starting.reference = self._reference
         try:

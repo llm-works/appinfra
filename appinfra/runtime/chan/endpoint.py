@@ -13,7 +13,7 @@ and rt-io puts them on the link: a caller is never held by the link, on a
 thread or on the loop, and a frame posted after another by one thread never
 overtakes it. The home's Results go through the same outbox, encoded by rt-io
 as they go out. Each caller encodes its own payload, so a value that cannot
-cross fails there; a process Chan in it crosses as a reference to its home
+cross fails there; a Chan in it crosses as a reference to its home
 (codec.py). Every frame from the other side is decoded on rt-io, in the
 order frames come: a Chan a Result refers to is resolved before a Release
 behind it is handled.
@@ -22,7 +22,7 @@ Payload code (a value's pickling and unpickling) runs on rt-io, which every
 link and timer of the process shares: a payload slow to encode or decode
 holds them all until it is done.
 
-A stop of the caller's task ends only a wait, as on a local Chan: the call
+A stop of the caller's task ends only a wait, as at the Chan's home: the call
 posts a Cancel and waits on for the home's answer, the value of a call the
 home decided first, or cancelled, raised as StoppedError. A caller that
 leaves before its Result (a cancel, an interrupt) posts a Cancel too; a
@@ -143,7 +143,7 @@ class Endpoint:
         # A drain of the outbox is queued on rt-io; read and set without a
         # lock (_post() takes none): see _post()
         self._draining = False
-        self._codec = LinkCodec(self)  # process Chans in payloads as references
+        self._codec = LinkCodec(self)  # Chans in payloads as references
         self.home = Home(self._lg, io, self._post, self._codec)
         # Guards _pending and _closed; held only for table changes
         self._lock = threading.Lock()

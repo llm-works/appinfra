@@ -63,7 +63,7 @@ class UvicornService(Service):
             config: API configuration; port 0 lets the OS pick the port
             context: The multiprocessing context its process starts in, which
                 makes the value the child writes its bound port to
-            requests: The process Chan the routes' IPC requests go to; None
+            requests: The Chan the routes' IPC requests go to; None
                 for a server without IPC
 
         Raises:

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -32,6 +34,7 @@ from appinfra.runtime import (
     TaskDone,
     this_task,
 )
+from appinfra.runtime.scheduler.scheduler import _Job, _Worker
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -126,6 +129,29 @@ def identity(value: Any) -> Any:
     return value
 
 
+class _RestoresWithAnError:
+    """Pickles, but unpickling it raises ValueError: int("not-an-int")."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (int, ("not-an-int",))
+
+
+def _time_out() -> None:
+    raise TimeoutError("timed out restoring")
+
+
+class _TimesOut:
+    """Raises TimeoutError as it is pickled, or as it is restored."""
+
+    def __init__(self, restoring: bool) -> None:
+        self.restoring = restoring
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        if self.restoring:
+            return (_time_out, ())
+        raise TimeoutError("timed out pickling")
+
+
 def drain(report: Chan[int], count: int) -> list[int]:
     return [report.recv(timeout=DUE) for _ in range(count)]
 
@@ -180,8 +206,8 @@ class TestPlacement:
 
     def test_sync_jobs_take_one_worker_each(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=3)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(3)]
         assert len(set(drain(report, 3))) == 3
         gate.close()
@@ -189,8 +215,8 @@ class TestPlacement:
 
     def test_async_jobs_share_a_worker(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=3)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(aheld, report, gate) for _ in range(5)]
         assert len(set(drain(report, 5))) == 1
         gate.close()
@@ -199,8 +225,8 @@ class TestPlacement:
 
     def test_a_job_waits_while_every_worker_is_full(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
         drain(report, 1)
         second = sched.spawn(pid)
@@ -216,8 +242,8 @@ class TestScaling:
 
     def test_idle_workers_beyond_the_minimum_retire(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=3, idle_timeout=0.0)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(3)]
         drain(report, 3)
         gate.close()
@@ -349,8 +375,8 @@ class NoWorkerStarts(Scheduler):
 class TestCancel:
     def test_a_queued_job_cancelled_never_runs(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
         drain(report, 1)
         queued = sched.spawn(held, report, gate)
@@ -366,7 +392,7 @@ class TestCancel:
         self, rt: Runtime
     ) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
+        report: Chan[int] = Chan(None)
         running = sched.spawn(until_stopped, report)
         drain(report, 1)
         running.cancel()
@@ -378,7 +404,7 @@ class TestCancel:
 class TestStop:
     def test_stop_fails_the_jobs_not_ended(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None, process=True)
+        report: Chan[int] = Chan(None)
         running = sched.spawn(until_stopped, report)
         drain(report, 1)
         queued = sched.spawn(pid)
@@ -426,7 +452,7 @@ class TestStop:
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
             sched = scheduler(quick, max_workers=1)
-            report: Chan[int] = Chan(None, process=True)
+            report: Chan[int] = Chan(None)
             sched.spawn(spins, report)
             drain(report, 1)
             (worker,) = sched._workers.values()
@@ -448,6 +474,63 @@ class TestRefused:
             sched.spawn(identity, threading.Lock()).wait(DUE)
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
+    def test_arguments_that_do_not_unpickle_fail_the_job(self, rt: Runtime) -> None:
+        """They pickle, so only restoring them fails: that fails the job at
+        dispatch, not the worker that would take it, which serves on."""
+        sched = scheduler(rt, max_workers=1)
+        before = sched.spawn(pid).wait(DUE)
+        with pytest.raises(ValueError):
+            sched.spawn(identity, _RestoresWithAnError()).wait(DUE)
+        assert sched.spawn(pid).wait(DUE) == before
+
+    @pytest.mark.parametrize("restoring", [False, True], ids=["pickling", "restoring"])
+    def test_a_copy_that_times_out_fails_only_its_job(
+        self, rt: Runtime, restoring: bool
+    ) -> None:
+        """A TimeoutError copying a job is the job's failure, not a full
+        lane: the scheduler serves on."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TimeoutError):
+            sched.spawn(identity, _TimesOut(restoring)).wait(DUE)
+        assert sched.spawn(identity, 1).wait(DUE) == 1
+
+    def test_arguments_changed_after_dispatch_are_not_what_is_sent(
+        self, rt: Runtime
+    ) -> None:
+        """The lane holds a copy made at dispatch: a caller changing its
+        arguments after, before a worker takes the job, changes nothing
+        sent. Driven through _send() itself: the window between dispatch
+        and a worker's take is too short to hit through spawn()."""
+        sched = scheduler(rt, max_workers=1)
+        lane: Chan[Any] = Chan(1)
+        worker = _Worker(  # Private: a worker whose lane nobody takes from
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+        )
+        items = [1, 2]
+        sched._send(_Job(1, identity, (items,), SchedulerLane.SYNC), worker)  # Private
+        items.append(threading.Lock())  # after dispatch: it would not pickle
+        _, _, (sent,) = lane.recv(timeout=0)
+        assert sent == [1, 2]
+        assert sent is not items
+
+    def test_a_function_changed_after_dispatch_is_not_what_is_sent(
+        self, rt: Runtime
+    ) -> None:
+        """As the arguments: a callable that carries state, a partial over a
+        list here, goes as a copy made at dispatch too."""
+        sched = scheduler(rt, max_workers=1)
+        lane: Chan[Any] = Chan(1)
+        worker = _Worker(  # Private: a worker whose lane nobody takes from
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+        )
+        items = [1, 2]
+        fn = functools.partial(identity, items)
+        sched._send(_Job(1, fn, (), SchedulerLane.SYNC), worker)  # Private
+        items.append(threading.Lock())  # after dispatch: it would not pickle
+        _, sent, _ = lane.recv(timeout=0)
+        assert sent.args == ([1, 2],)
+        assert sent.args[0] is not items
+
 
 class FirstWorkerOnly(SchedulerPolicy):
     """A policy of a user's own: one worker takes every job, however busy."""
@@ -463,8 +546,8 @@ class FirstWorkerOnly(SchedulerPolicy):
 class TestPolicy:
     def test_a_policy_of_ones_own_decides(self, rt: Runtime) -> None:
         sched = Scheduler(rt, FirstWorkerOnly(max_workers=4, sync_slots=4))
-        report: Chan[int] = Chan(None, process=True)
-        gate: Chan[None] = Chan(0, process=True)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(4)]
         assert len(set(drain(report, 4))) == 1
         gate.close()

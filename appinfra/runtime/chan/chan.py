@@ -53,13 +53,17 @@ class Chan(Generic[T]):
     loop runs uses ``timeout=0``. A send on an unbounded channel is the
     exception: it never waits, so it is allowed with any timeout.
 
-    ``Chan(n, process=True)`` can also be handed to a process task, and used
-    there as here. Every send stores a copy of its value, pickled at the
-    sender, so a value that cannot cross fails there, and every receiver,
-    wherever it runs, gets a value of its own. A process channel inside the
-    value stays itself, a reference as in Go; a local one is refused, as it
-    could not cross. A channel is pickled only on its way to a process task:
-    any other pickling raises TypeError.
+    A channel can also be handed to a process task, and used there as here.
+    A value is copied only as it crosses to another process: a receiver in
+    the channel's own process gets the value itself, as sent; one in another
+    process gets a copy, pickled as the value crosses. A value that cannot be
+    pickled fails there: the receiver in the other process gets
+    pickle.PicklingError, and the value is lost; its sender is not told. A
+    channel inside a value stays itself, a reference as in Go.
+    ``Chan(n, process=False)`` stays in the process that made it: handing it
+    to a process task, or sending it to one inside a value, raises TypeError.
+    A channel is pickled only on its way to a process task: any other
+    pickling raises TypeError.
     """
 
     __slots__ = (
@@ -75,9 +79,10 @@ class Chan(Generic[T]):
         "_receivers",
     )
 
-    def __init__(self, capacity: int | None, *, process: bool = False) -> None:
+    def __init__(self, capacity: int | None, *, process: bool = True) -> None:
         """A channel buffering up to *capacity* values; 0 for none, None for
-        no bound. A *process* channel can be handed to a process task.
+        no bound. With *process* False it cannot be handed to a process task:
+        for one meant to stay local, so that its crossing raises.
 
         Raises:
             ValueError: If *capacity* is negative.
@@ -119,15 +124,11 @@ class Chan(Generic[T]):
             ValueError: If *timeout* is negative.
             RuntimeError: If called on an event loop's thread with a timeout
                 other than 0, on a bounded channel.
-            TypeError: On a process channel, if *value* holds a local channel;
-                and as pickle.dumps() for a value it cannot pickle.
         """
         if self._capacity is None:
             _check_valid(timeout)  # Never waits: allowed on the loop as well
         else:
             _check_off_loop(timeout, "send")
-        if self._process:
-            value = _copied(value)
         with self._lock:
             if self._put(value):
                 return
@@ -165,8 +166,6 @@ class Chan(Generic[T]):
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
         send(), except RuntimeError."""
         _check_valid(timeout)
-        if self._process:
-            value = _copied(value)
         with self._lock:
             if self._put(value):
                 return
@@ -242,12 +241,13 @@ class Chan(Generic[T]):
             raise StopAsyncIteration from None
 
     def __reduce__(self) -> tuple[Any, ...]:
-        """A process channel in a process task's arguments, as the runtime
-        starts its child: a reference to it, given by the start under way on
-        this thread (crossing.py). Refused anywhere else.
+        """A channel in a process task's arguments, as the runtime starts its
+        child: a reference to it, given by the start under way on this thread
+        (crossing.py). Refused anywhere else.
 
         Raises:
-            TypeError: For a local channel, or with no start under way.
+            TypeError: For a channel made with process=False, or with no start
+                under way.
         """
         if not self._process:
             raise TypeError(_LOCAL_ONLY)
@@ -255,8 +255,8 @@ class Chan(Generic[T]):
         if reference is not None:
             return cast(tuple[Any, ...], reference(self))
         raise TypeError(
-            "a process Chan crosses to another process only over a link: in a "
-            "process task's arguments, or inside a value sent on a process Chan"
+            "a Chan crosses to another process only over a link: in a process "
+            "task's arguments, or inside a value sent to another process"
         )
 
     # The internals below, with _lock, _queue() and _receivers, are also used
@@ -440,58 +440,37 @@ class Chan(Generic[T]):
 
 
 # The start of a process task's child under way on this thread, if any: its
-# `reference(chan)` gives the reduction of a process Chan in the arguments
+# `reference(chan)` gives the reduction of a Chan in the arguments
 _starting = threading.local()
 
 _LOCAL_ONLY = (
-    "a Chan(n) stays in the process that made it; make it Chan(n, process=True) "
-    "to hand it to a process task"
+    "a Chan(n, process=False) stays in the process that made it; leave out "
+    "process=False to hand it to a process task"
 )
 
 
 def _copied(value: Any) -> Any:
-    """A copy of *value*, as a process channel stores it: pickled and
-    unpickled, the process channels in it kept as themselves.
+    """A copy of *value*, as it would cross to another process: pickled and
+    unpickled, the channels in it kept as themselves. For a sender that has
+    to know now whether a value can cross: a receiver in another process
+    would fail on it, and its sender is not told.
 
     Raises:
-        TypeError: If *value* holds a local channel; and as pickle.dumps()
-            for a value it cannot pickle.
-    """
-    return _snapshot(value).restore()
-
-
-def _snapshot(value: Any) -> _Snapshot:
-    """*value* pickled, the process channels in it kept aside, from which a
-    copy is restored as often as needed.
-
-    Raises:
-        TypeError: If *value* holds a local channel; and as pickle.dumps()
-            for a value it cannot pickle.
+        TypeError: If *value* holds a channel made with process=False; and as
+            pickle.dumps() for a value it cannot pickle.
+        Exception: As pickle.loads(), for a value that pickles but cannot be
+            unpickled.
     """
     refs: list[Chan[Any]] = []
     buffer = io.BytesIO()
     _Copier(buffer, refs).dump(value)
-    return _Snapshot(buffer.getvalue(), refs)
-
-
-class _Snapshot:
-    """A value pickled for copies, and the process channels it holds."""
-
-    __slots__ = ("_data", "_refs")
-
-    def __init__(self, data: bytes, refs: list[Chan[Any]]) -> None:
-        """The pickled *data*, its channels in *refs*."""
-        self._data = data
-        self._refs = refs
-
-    def restore(self) -> Any:
-        """A copy of the value, a new one each call, its channels themselves."""
-        return _Restorer(io.BytesIO(self._data), self._refs).load()
+    buffer.seek(0)
+    return _Restorer(buffer, refs).load()
 
 
 class _Copier(pickle.Pickler):
-    """Pickles a value for _copied(): each process channel in it as its index
-    in *refs*, which the unpickling side resolves back to the channel."""
+    """Pickles a value for _copied(): each channel in it as its index in
+    *refs*, which the unpickling side resolves back to the channel."""
 
     def __init__(self, file: io.BytesIO, refs: list[Chan[Any]]) -> None:
         """Pickle into *file*, the channels found appended to *refs*."""
@@ -502,7 +481,7 @@ class _Copier(pickle.Pickler):
         """A channel's index in refs; None, pickled as usual, for the rest.
 
         Raises:
-            TypeError: If *obj* is a local channel.
+            TypeError: If *obj* is a channel made with process=False.
         """
         if not isinstance(obj, Chan):
             return None

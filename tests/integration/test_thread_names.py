@@ -108,7 +108,7 @@ class TestService:
     @pytest.mark.parametrize("isolate", [False, True], ids=["in-process", "isolated"])
     def test_a_services_health_thread(self, isolate: bool) -> None:
         """The health check is a task of the service's: named health."""
-        names: Chan[str] = Chan(1, process=True)
+        names: Chan[str] = Chan(1)
         rt = ServiceRuntime(quiet_lg(), name="names")
         rt.start()
         try:

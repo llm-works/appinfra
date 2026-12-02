@@ -3,8 +3,8 @@
 
 """
 Measure what a task in a process of its own costs: the resident memory of its
-child, the rate tasks spawn and end, and the round-trip rate over process Chans
-between a task in the parent and one in a child.
+child, the rate tasks spawn and end, and the round-trip rate over Chans between
+a task in the parent and one in a child.
 
 A child's memory is measured twice once it runs. Its private memory, on Linux,
 is what each more task costs: the pages it alone holds, its own objects and the
@@ -39,7 +39,7 @@ from .measure import (
 )
 from .thread import doubler, round_trips
 
-# Seconds a child may take to start, or a call on a process Chan to end: a fresh
+# Seconds a child may take to start, or a call on a Chan's proxy to end: a fresh
 # interpreter starts in tens of milliseconds, far more on a loaded runner
 DUE = 120.0
 
@@ -59,7 +59,7 @@ def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
         ValueError: If *count* is less than 1.
     """
     check_count(count)
-    arrivals: Chan[bool] = Chan(count, process=True)
+    arrivals: Chan[bool] = Chan(count)
 
     def arrived() -> None:
         """Wait until every child has said it runs.
@@ -168,14 +168,14 @@ def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
 
 def process_round_trip_rate(tasks: Runtime, count: int) -> float:
     """Round trips per second, *count* of them, from a thread task on *tasks* to
-    a doubler in a process task and back, over two process Chans homed here.
+    a doubler in a process task and back, over two Chans homed here.
 
     Raises:
         ValueError: If *count* is less than 1.
     """
     check_count(count)
-    inbox: Chan[int] = Chan(1, process=True)
-    outbox: Chan[int] = Chan(1, process=True)
+    inbox: Chan[int] = Chan(1)
+    outbox: Chan[int] = Chan(1)
     doubling = tasks.spawn(doubler, inbox, outbox, process=True)
     try:
         rate: float = tasks.spawn(round_trips, inbox, outbox, count).wait(timeout=600.0)

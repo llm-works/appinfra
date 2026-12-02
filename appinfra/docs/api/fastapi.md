@@ -585,7 +585,7 @@ handler can map it to another status such as 503.
 ## IPCChannel
 
 Async IPC for FastAPI route handlers to communicate with the main process. Each request goes to
-the main process on `server.requests`, a process Chan homed there, together with a reply Chan made
+the main process on `server.requests`, a Chan homed there, together with a reply Chan made
 in the subprocess; the main process answers on that reply Chan. No ids, no polling.
 
 ```python

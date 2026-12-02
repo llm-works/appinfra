@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A process Chan as a process other than its home holds it: a proxy whose
+"""A Chan as a process other than its home holds it: a proxy whose
 every operation is a call to the home, over the link between the two."""
 
 from __future__ import annotations
@@ -32,20 +32,21 @@ class Caller(Protocol):
 
 
 class _ChanProxy(Chan[T]):
-    """A process Chan homed in another process: its operations are calls to
+    """A Chan homed in another process: its operations are calls to
     the home, made through *endpoint*, this process's end of the link there.
     The values and the waiters exist once, at the home, so a proxy keeps the
     Chan's semantics: capacity 0, many senders and receivers, close.
 
     A send's value is encoded here, so a value that cannot cross fails here,
     and the home stores a copy. A timeout is kept at the home: a call that
-    timed out took nothing. A stop of the task ends only a wait, as on a
-    local Chan, so a stopped task can still drain: a call the home completes
+    timed out took nothing. A stop of the task ends only a wait, as at the
+    home, so a stopped task can still drain: a call the home completes
     at once does, one that waits there raises StoppedError. A call left
     before its answer (a cancel, an interrupt) is cancelled at the home, and
     a value it had received is given back, to be received again in its send
     order. A loop task cancelled thus leaves every call through a proxy at
-    once: unlike a local Chan's, a proxy's arecv() always awaits the home.
+    once: unlike the Chan's own at its home, a proxy's arecv() always awaits
+    the home.
     A link that ends closes every proxy on it: their calls raise ClosedError.
 
     On an event loop's thread, ``send()``, ``recv()`` and ``len()`` are

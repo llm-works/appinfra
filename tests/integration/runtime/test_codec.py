@@ -51,7 +51,7 @@ def linked(io: IO) -> Iterator[Linked]:
     near, far = link()
     a = Endpoint(MagicMock(), io, near, NO_CONTROLS)
     b = Endpoint(MagicMock(), io, far, NO_CONTROLS)
-    requests: Chan[Any] = Chan(2, process=True)
+    requests: Chan[Any] = Chan(2)
     proxy: _ChanProxy[Any] = _ChanProxy(b, a.home.register(requests))
     yield Linked(a, b, requests, proxy)
     b.close()
@@ -83,7 +83,7 @@ class TestReferences:
     ) -> None:
         """Request/reply: the reply Chan crosses as a reference, so the
         answer reaches it where it was made."""
-        reply: Chan[Any] = Chan(1, process=True)
+        reply: Chan[Any] = Chan(1)
         linked.proxy.send({"ask": 1, "reply": reply}, timeout=DUE)
         request = linked.requests.recv(timeout=0)
         assert isinstance(request["reply"], _ChanProxy)
@@ -98,7 +98,7 @@ class TestReferences:
 
     def test_one_chan_crossing_twice_arrives_as_one_proxy(self, linked: Linked) -> None:
         """The Result direction too: received through the proxy."""
-        extra: Chan[Any] = Chan(1, process=True)
+        extra: Chan[Any] = Chan(1)
         linked.requests.send({"x": extra})
         linked.requests.send({"x": extra})
         first = linked.proxy.recv(timeout=DUE)["x"]
@@ -112,7 +112,7 @@ class TestReferences:
         """A receive cancelled after the hand-over gives its value back: the
         Chan in it is the home's own again, and once the proxy the caller's
         side decoded is gone, it is no longer held there."""
-        extra: Chan[Any] = Chan(1, process=True)
+        extra: Chan[Any] = Chan(1)
         object_id = linked.a.home.register(linked.requests)  # its own id again
 
         async def main() -> None:
@@ -131,7 +131,7 @@ class TestReferences:
 
 class TestRelease:
     def test_a_proxy_gone_releases_its_chan_at_the_home(self, linked: Linked) -> None:
-        extra: Chan[Any] = Chan(1, process=True)
+        extra: Chan[Any] = Chan(1)
         linked.requests.send({"x": extra})
         received = linked.proxy.recv(timeout=DUE)
         assert _exported(linked.a, extra)
@@ -143,7 +143,7 @@ class TestRelease:
     ) -> None:
         """Two handings over to one proxy: dropping one value keeps it, as the
         proxy lives on in the other; the release counts both."""
-        extra: Chan[Any] = Chan(1, process=True)
+        extra: Chan[Any] = Chan(1)
         linked.requests.send({"x": extra})
         linked.requests.send({"x": extra})
         first = linked.proxy.recv(timeout=DUE)
@@ -163,7 +163,7 @@ class TestRelease:
         value: A's proxy is collected as soon as A has encoded it, and its
         Release follows the Result, so B still finds the Chan; then B drops
         it, no proxy of it left."""
-        reply: Chan[Any] = Chan(1, process=True)
+        reply: Chan[Any] = Chan(1)
         linked.proxy.send({"reply": reply}, timeout=DUE)  # held at A as a proxy
         back = linked.proxy.recv(timeout=DUE)
         assert back["reply"] is reply
@@ -176,17 +176,17 @@ class TestRelease:
         comes: its Release reaches the home ahead of the Return, which finds
         the object gone. The Chans the giving side handed over in it are
         still released."""
-        gone_id = linked.a.home.register(Chan(1, process=True))
+        gone_id = linked.a.home.register(Chan(1))
         linked.a.home.release(gone_id, 1)
-        mine: Chan[Any] = Chan(1, process=True)
+        mine: Chan[Any] = Chan(1)
         linked.b._post(Return(gone_id, linked.b._codec.encode({"x": mine}), 1, 1))
         assert _released(linked.b, mine)
 
 
 class TestRefused:
-    def test_a_local_chan_cannot_cross(self, linked: Linked) -> None:
-        with pytest.raises(TypeError, match="process=True"):
-            linked.proxy.send({"c": Chan(1)}, timeout=DUE)
+    def test_a_chan_that_stays_local_cannot_cross(self, linked: Linked) -> None:
+        with pytest.raises(TypeError, match="process=False"):
+            linked.proxy.send({"c": Chan(1, process=False)}, timeout=DUE)
         assert len(linked.requests) == 0
 
     def test_a_proxy_of_another_link_is_not_relayed(
@@ -196,9 +196,7 @@ class TestRefused:
         c = Endpoint(MagicMock(), io, near, NO_CONTROLS)
         d = Endpoint(MagicMock(), io, far, NO_CONTROLS)
         try:
-            other: _ChanProxy[Any] = _ChanProxy(
-                d, c.home.register(Chan(1, process=True))
-            )
+            other: _ChanProxy[Any] = _ChanProxy(d, c.home.register(Chan(1)))
             with pytest.raises(TypeError, match="third process"):
                 linked.proxy.send({"p": other}, timeout=DUE)
         finally:
@@ -208,14 +206,14 @@ class TestRefused:
 
     def test_an_encoding_that_fails_hands_nothing_over(self, linked: Linked) -> None:
         """The Chan registered before the failure is counted back."""
-        mine: Chan[Any] = Chan(1, process=True)
+        mine: Chan[Any] = Chan(1)
         with pytest.raises(TypeError):
             linked.proxy.send({"c": mine, "bad": threading.Lock()}, timeout=DUE)
         assert not _exported(linked.b, mine)
 
     def test_a_chan_no_longer_at_its_home_fails_its_call(self, linked: Linked) -> None:
         """Its id released: the call carrying it fails, and the next one runs."""
-        gone: Chan[Any] = Chan(1, process=True)
+        gone: Chan[Any] = Chan(1)
         object_id = linked.a.home.register(gone)
         stale: _ChanProxy[Any] = _ChanProxy(linked.b, object_id)
         linked.a.home.release(object_id, 1)

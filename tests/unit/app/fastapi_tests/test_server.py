@@ -64,7 +64,7 @@ class TestServer:
             name="test",
             config=ApiConfig(),
             adapter=MagicMock(),
-            requests=Chan(1, process=True),
+            requests=Chan(1),
         )
 
         assert server.is_subprocess_mode is True
@@ -80,7 +80,7 @@ class TestServer:
     def test_requests_property(self, mock_dependencies, mock_lg):
         from appinfra.app.fastapi.runtime.server import Server
 
-        requests: Chan = Chan(1, process=True)
+        requests: Chan = Chan(1)
         server = Server(
             mock_lg,
             name="test",
@@ -161,7 +161,7 @@ def _subprocess_server(config: ApiConfig | None = None, **kwargs):
         name="test",
         config=config or ApiConfig(),
         adapter=MagicMock(),
-        requests=Chan(1, process=True),
+        requests=Chan(1),
         **kwargs,
     )
 

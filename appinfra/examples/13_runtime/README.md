@@ -47,14 +47,14 @@ python channels.py
 
 ## `processes.py`
 
-Process Chans: `Chan(n, process=True)` handed to a process task, used there as here.
+Chans across processes: a `Chan(n)` handed to a process task, used there as here.
 
 | Example | What it shows |
 |---------|---------------|
 | from a child | a child sends, the parent receives until the child closes |
 | request and reply | each request carries the Chan its reply comes back on |
 | a child's task ends | a child's own tasks report their ends on the parent's Chan with `done=` |
-| select in the home | a process Chan in select next to a local Chan, in its home |
+| select in the home | a Chan handed to a child, in select next to one that never left, in its home |
 
 ```bash
 python processes.py

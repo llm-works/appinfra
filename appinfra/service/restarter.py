@@ -138,8 +138,11 @@ class Restarter:
             raise
         # A stop since the check above: the stop may have read the previous
         # runner, so this one is stopped here. One after this check reads
-        # this runner, published already, and stops it itself.
+        # this runner, published already, and stops it itself. Called off
+        # before the halt: the halted runner's end may finish supervision
+        # first, and its outcome is the stop's, not the runner's
         if self._token.is_set():
+            self._called_off = True
             self._rt._halt(runner, self._rt._tasks.config.stop_timeout)
             raise StoppedError("the restarter is stopped")
         return runner

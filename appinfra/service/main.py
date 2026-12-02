@@ -284,7 +284,7 @@ async def relay(host: Host, runner: Runner, launch: Any) -> None:
         await asyncio.to_thread(_stopped_first, host, runner)
         return
     host._started(runner)
-    reports: Chan[Any] = Chan(None, process=True)
+    reports: Chan[Any] = Chan(None)
     try:
         launch(reports)
     except Exception as e:  # the process never started

@@ -180,7 +180,7 @@ Frame = (
 class Codec:
     """Encodes the payloads of frames, and decodes them: plain pickle here,
     which refuses any Chan in a payload. An endpoint's link codec turns the
-    process Chans in a payload into references to their homes."""
+    Chans in a payload into references to their homes."""
 
     def encode(self, value: Any) -> bytes:
         """*value* as bytes for a frame.
