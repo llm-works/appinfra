@@ -131,7 +131,7 @@ class Policy:
         """The worker the first job waiting in *lane* goes to: the least busy
         ready one with a free slot, the oldest of equals; None keeps it
         waiting. Asked while it returns a worker and jobs wait."""
-        free = [w for w in load.workers if w.free(lane) > 0]
+        free = [w for w in load.shared if w.free(lane) > 0]
         if not free:
             return None
         return min(free, key=lambda w: (w.busy, w.id)).id

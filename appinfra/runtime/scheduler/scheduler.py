@@ -79,14 +79,15 @@ class _Worker:
         lanes: dict[Lane, Chan[Job]],
         control: Chan[tuple[str, int]],
         slots: dict[Lane, int],
-        own: _Job | None,
+        dedicated_job: _Job | None,
     ) -> None:
         self.id = wid
         self.task = task
         self.lanes = lanes
         self.control = control
         self.slots = slots
-        self.own = own  # the process=True job it was started for, alone
+        # The process=True job it was started for, which alone runs on it
+        self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
         self.ready = False
@@ -100,7 +101,7 @@ class _Worker:
             dict(self.slots),
             dict(self.running),
             self.idle_since,
-            dedicated=self.own is not None,
+            dedicated=self.dedicated_job is not None,
         )
 
     def close(self) -> None:
@@ -276,7 +277,7 @@ class Scheduler:
         )
         try:
             if job.process:
-                self._start_worker(own=job)
+                self._start_worker(dedicated_job=job)
             self._dispatch()
         except Exception as e:
             self._fail(e, "scheduler failed")
@@ -335,14 +336,14 @@ class Scheduler:
             extra={"job": job.id, "worker": w.id, "lane": job.lane.value},
         )
 
-    def _start_worker(self, own: _Job | None = None) -> None:
-        """Start a worker with the policy's slots; or, for *own*, a job of
-        process=True, one slot in its lane and none in the other."""
+    def _start_worker(self, dedicated_job: _Job | None = None) -> None:
+        """Start a worker with the policy's slots; or, for *dedicated_job*,
+        a job of process=True, one slot in its lane and none in the other."""
         wid = next(self._worker_ids)
-        if own is None:
+        if dedicated_job is None:
             slots = self._policy.slots()
         else:
-            slots = {lane: int(lane == own.lane) for lane in Lane}
+            slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
         lanes: dict[Lane, Chan[Job]] = {lane: Chan(slots[lane]) for lane in Lane}
         control: Chan[tuple[str, int]] = Chan(None)
         task = self._rt.spawn(
@@ -358,14 +359,14 @@ class Scheduler:
             derive_lg=f"worker-{wid}",
             token=self._token,
         )
-        self._workers[wid] = _Worker(wid, task, lanes, control, slots, own)
+        self._workers[wid] = _Worker(wid, task, lanes, control, slots, dedicated_job)
         self._by_task[task.id] = wid
         self._lg.trace(
             "worker started",
             extra={
                 "worker": wid,
                 "task_id": task.id,
-                "job": None if own is None else own.id,
+                "job": None if dedicated_job is None else dedicated_job.id,
             },
         )
 
@@ -389,12 +390,12 @@ class Scheduler:
         w.ready, w.idle_since = True, time.monotonic()
         self._unstarted = 0
         self._lg.trace("worker ready", extra={"worker": w.id})
-        own = w.own
-        if own is None:
+        job = w.dedicated_job
+        if job is None:
             return
-        if own.id in self._jobs:
-            self._send(own, w)
-        if own.id not in self._jobs:
+        if job.id in self._jobs:
+            self._send(job, w)
+        if job.id not in self._jobs:
             self._close(w)
 
     def _job_done(self, jid: int, result: Any, error: BaseException | None) -> None:
@@ -409,7 +410,7 @@ class Scheduler:
             w.running[job.lane] -= 1
             if not any(w.running.values()):
                 w.idle_since = time.monotonic()
-            if w.own is not None:
+            if w.dedicated_job is not None:
                 self._close(w)
         self._lg.trace(
             "job ended",
@@ -439,7 +440,8 @@ class Scheduler:
             extra={"worker": wid, "jobs": sorted(w.jobs), "error": end.error},
         )
         # A dedicated worker's job, not sent yet if it died before ready
-        ended = w.jobs if w.own is None else w.jobs | {w.own.id}
+        dedicated = w.dedicated_job
+        ended = w.jobs if dedicated is None else w.jobs | {dedicated.id}
         for jid in list(ended):
             job = self._jobs.get(jid)
             if job is not None:
@@ -450,10 +452,12 @@ class Scheduler:
                 raise _WorkersNeverReadyError(error)
 
     def _retire(self) -> None:
-        """Close the workers the policy retires: each drains, then exits."""
+        """Close the workers the policy retires: each drains, then exits. A
+        dedicated worker is the scheduler's to retire, as its job ends: one
+        the policy names is left running."""
         for wid in self._policy.retire(self._loaded()):
             w = self._workers.get(wid)
-            if w is not None:
+            if w is not None and w.dedicated_job is None:
                 self._close(w)
 
     def _close(self, w: _Worker) -> None:
@@ -471,7 +475,7 @@ class Scheduler:
         if job.worker is None:
             if job.process:
                 for each in list(self._workers.values()):
-                    if each.own is job:
+                    if each.dedicated_job is job:
                         self._close(each)
             with contextlib.suppress(ValueError):
                 self._queued[job.lane].remove(job)

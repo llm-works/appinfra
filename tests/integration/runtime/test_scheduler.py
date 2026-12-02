@@ -256,6 +256,18 @@ class GatedWorkers(Scheduler):
     _worker = staticmethod(gated_work)  # Private: the call each worker runs
 
 
+class RetiresEveryWorker(SchedulerPolicy):
+    """A policy of one's own that names every worker to retire, dedicated
+    ones included, and asks again every 10 ms: the scheduler retires while a
+    process=True job's worker still starts, which takes far longer."""
+
+    def retire(self, load: SchedulerLoad) -> list[int]:
+        return [w.id for w in load.workers]
+
+    def next_check(self, load: SchedulerLoad) -> float | None:
+        return 0.01
+
+
 class TestProcessJobs:
     """spawn(process=True): a worker process of the job's own, as
     Runtime.spawn(process=True) gives a task one, outside max_workers."""
@@ -312,6 +324,16 @@ class TestProcessJobs:
             task.wait(DUE)
         until(lambda: not sched._workers)  # Private: its process task has ended
         assert len(report) == 0
+
+    def test_a_policy_cannot_retire_its_worker(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, RetiresEveryWorker(max_workers=1, min_workers=0))
+        assert sched.spawn(pid, process=True).wait(DUE) != os.getpid()
+
+    def test_its_worker_dead_before_ready_fails_it(self, rt: Runtime) -> None:
+        """Never sent, the job is in no worker's jobs: it fails all the same."""
+        sched = NoWorkerStarts(rt, SchedulerPolicy(max_workers=1, min_workers=0))
+        with pytest.raises(ProcessExitError):
+            sched.spawn(pid, process=True).wait(DUE)
 
     def test_its_death_fails_only_its_job(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
@@ -457,9 +479,9 @@ class NoWorkerStarts(Scheduler):
         self.started = 0
         super().__init__(rt, policy)
 
-    def _start_worker(self) -> None:
+    def _start_worker(self, dedicated_job: _Job | None = None) -> None:
         self.started += 1
-        super()._start_worker()
+        super()._start_worker(dedicated_job)
 
 
 class TestCancel:
