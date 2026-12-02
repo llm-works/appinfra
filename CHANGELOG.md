@@ -46,7 +46,8 @@ For API stability guarantees and deprecation policy, see
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Pool` (workers
   running submitted jobs from a bounded queue), `Scheduler` (jobs in worker processes, one core
-  each, placed and scaled by a `SchedulerPolicy`, open to subclassing), and `Config`. A runtime from
+  each, placed and scaled by a `SchedulerPolicy`, open to subclassing; `spawn(process=True)` gives
+  a job a worker of its own, outside `max_workers`), and `Config`. A runtime from
   `Factory` logs as `runtime`; `Factory(lg).create()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed

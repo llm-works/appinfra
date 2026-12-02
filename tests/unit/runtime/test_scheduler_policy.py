@@ -21,6 +21,7 @@ def worker(
     ready: bool = True,
     idle_since: float | None = None,
     slots: tuple[int, int] = (1, 100),
+    dedicated: bool = False,
 ) -> WorkerLoad:
     return WorkerLoad(
         id=wid,
@@ -28,7 +29,13 @@ def worker(
         slots={Lane.SYNC: slots[0], Lane.ASYNC: slots[1]},
         running={Lane.SYNC: sync, Lane.ASYNC: aio},
         idle_since=idle_since,
+        dedicated=dedicated,
     )
+
+
+def own(wid: int, **kwargs: object) -> WorkerLoad:
+    """A dedicated worker: started for one process=True job, idle here."""
+    return worker(wid, slots=(1, 0), dedicated=True, **kwargs)  # type: ignore[arg-type]
 
 
 def load(*workers: WorkerLoad, sync: int = 0, aio: int = 0, now: float = 100.0) -> Load:
@@ -142,6 +149,34 @@ class TestRetire:
     def test_no_next_check_without_a_worker_to_retire(self) -> None:
         policy = Policy(idle_timeout=30.0)
         assert policy.next_check(load(worker(1, idle_since=0.0))) is None
+
+
+class TestDedicatedWorkers:
+    """A process=True job's worker is the scheduler's to start and retire:
+    the default decisions leave it out of every count."""
+
+    def test_no_free_slot_for_any_other_job(self) -> None:
+        assert [own(1).free(lane) for lane in Lane] == [0, 0]
+        assert Policy().place(Lane.SYNC, load(own(1))) is None
+
+    def test_not_counted_toward_min_workers(self) -> None:
+        assert Policy(min_workers=1).start(load(own(1), own(2))) == 1
+
+    def test_not_counted_toward_max_workers(self) -> None:
+        full = worker(1, sync=1)
+        policy = Policy(max_workers=2)
+        assert policy.start(load(full, own(2), own(3), sync=5)) == 1
+
+    def test_one_starting_takes_no_job_waiting(self) -> None:
+        full = worker(1, sync=1)
+        starting = own(2, ready=False)
+        assert Policy(max_workers=8).start(load(full, starting, sync=1)) == 1
+
+    def test_never_retired_by_the_policy(self) -> None:
+        idle = own(2, idle_since=0.0)
+        policy = Policy(min_workers=1, idle_timeout=30.0)
+        assert policy.retire(load(worker(1), idle, now=100.0)) == []
+        assert policy.next_check(load(worker(1), idle, now=100.0)) is None
 
 
 class TestRefused:

@@ -35,6 +35,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.scheduler.scheduler import _Job, _Worker
+from appinfra.runtime.scheduler.worker import work
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -233,6 +234,95 @@ class TestPlacement:
         until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
         gate.close()
         assert second.wait(DUE) == first.wait(DUE)
+
+
+def dedicated(sched: Scheduler) -> list[Any]:
+    """The workers of process=True jobs, as the scheduler's load shows them."""
+    return [w for w in sched.load().workers if w.dedicated]
+
+
+def gated_work(*args: Any) -> None:
+    """A worker that starts serving only once the scheduler has closed it: its
+    ready comes after anything done to it while it starts."""
+    control = args[2]
+    for _ in control:  # until closed
+        pass
+    work(*args)
+
+
+class GatedWorkers(Scheduler):
+    """Workers ready only once closed, for a cancel that lands before ready."""
+
+    _worker = staticmethod(gated_work)  # Private: the call each worker runs
+
+
+class TestProcessJobs:
+    """spawn(process=True): a worker process of the job's own, as
+    Runtime.spawn(process=True) gives a task one, outside max_workers."""
+
+    def test_it_starts_beyond_max_workers(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        shared = sched.spawn(held, report, gate)
+        (shared_pid,) = drain(report, 1)
+        own = sched.spawn(pid, process=True).wait(DUE)
+        assert own not in (shared_pid, os.getpid())
+        gate.close()
+        assert shared.wait(DUE) == shared_pid
+
+    def test_no_other_job_is_placed_on_its_worker(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=2)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        own = sched.spawn(held, report, gate, process=True)
+        (own_pid,) = drain(report, 1)
+        others = [sched.spawn(aheld, report, gate) for _ in range(3)]
+        assert own_pid not in drain(report, 3)
+        (worker,) = dedicated(sched)
+        assert [worker.free(lane) for lane in SchedulerLane] == [0, 0]
+        gate.close()
+        for t in [own, *others]:
+            t.wait(DUE)
+
+    def test_its_worker_exits_once_its_job_ends(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        assert sched.spawn(apid, process=True).wait(DUE) != os.getpid()
+        until(lambda: not dedicated(sched))
+
+    def test_cancelled_running_its_worker_goes_with_it(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=True)
+        drain(report, 1)
+        task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        until(lambda: not dedicated(sched))
+
+    def test_cancelled_before_ready_its_worker_ends_and_it_never_runs(
+        self, rt: Runtime
+    ) -> None:
+        sched = GatedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=0))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=True)
+        until(lambda: bool(dedicated(sched)))
+        task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        until(lambda: not sched._workers)  # Private: its process task has ended
+        assert len(report) == 0
+
+    def test_its_death_fails_only_its_job(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        shared = sched.spawn(held, report, gate)
+        (shared_pid,) = drain(report, 1)
+        with pytest.raises(ProcessExitError):
+            sched.spawn(dies, process=True).wait(DUE)
+        gate.close()
+        assert shared.wait(DUE) == shared_pid
 
 
 class TestScaling:
@@ -504,10 +594,11 @@ class TestRefused:
         sched = scheduler(rt, max_workers=1)
         lane: Chan[Any] = Chan(1)
         worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
         )
         items = [1, 2]
-        sched._send(_Job(1, identity, (items,), SchedulerLane.SYNC), worker)  # Private
+        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False)  # Private
+        sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, _, (sent,) = lane.recv(timeout=0)
         assert sent == [1, 2]
@@ -521,11 +612,11 @@ class TestRefused:
         sched = scheduler(rt, max_workers=1)
         lane: Chan[Any] = Chan(1)
         worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        sched._send(_Job(1, fn, (), SchedulerLane.SYNC), worker)  # Private
+        sched._send(_Job(1, fn, (), SchedulerLane.SYNC, False), worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, sent, _ = lane.recv(timeout=0)
         assert sent.args == ([1, 2],)
