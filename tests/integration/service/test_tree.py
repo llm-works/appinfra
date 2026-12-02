@@ -323,6 +323,29 @@ class GatedLeaf(Leaf):
         super().teardown()
 
 
+class ReturnsWithAKid(AsyncService):
+    """Spawns *kid*, then returns by itself once *go* is set: its end waits
+    for the kid to leave. Notes its teardown in *log*."""
+
+    def __init__(self, kid: Service, log: list[str]) -> None:
+        self._lg = MagicMock()
+        self._kid = kid
+        self._log = log
+        self.go = threading.Event()
+        self.runners: list[Runner] = []
+
+    @property
+    def name(self) -> str:
+        return "returns"
+
+    async def run(self) -> None:
+        self.runners.append(await self.aspawn(self._kid))
+        assert await asyncio.to_thread(self.go.wait, DUE)
+
+    def teardown(self) -> None:
+        self._log.append("returns")
+
+
 class HeldLeaf(GatedLeaf):
     """A GatedLeaf with no deadline of its own: it stays STOPPING until the
     test, in its finally, sets *release*."""
@@ -669,6 +692,34 @@ class TestLifetime:
         assert sorted(log[:2]) == ["a", "b"] and log[2:] == ["parent"]
         assert [k.state for k in parent.runners] == [State.STOPPED] * 2
         assert runner.state == State.FAILED
+
+    def test_a_stop_of_an_async_parent_waiting_on_its_kids_is_answered(
+        self, rt: Runtime
+    ) -> None:
+        """Its run returned by itself and its end waits for its kid to leave:
+        a stop landing then is answered once the kid has left, and the
+        parent is torn down and leaves as its end says."""
+        log: list[str] = []
+        kid = GatedLeaf("kid", log)
+        parent = ReturnsWithAKid(kid, log)
+        runner = rt.spawn(parent)
+        rt.ready(runner)
+        assert wait_until(lambda: len(parent.runners) == 1, DUE)
+        rt.ready(*parent.runners)
+        parent.go.set()
+        assert kid.tearing.wait(DUE)
+        # Private: the parent's await on the loop for the kid's leaving, the
+        # only one awaited on the runtime's condition here
+        assert wait_until(lambda: len(rt._cond._awaited) == 1, DUE)
+
+        stop = stopping_in_background(rt, runner)
+        assert wait_until(lambda: runner.state == State.STOPPING, DUE)
+        kid.release.set()
+
+        stop.result()
+        assert log == ["kid", "returns"]
+        assert runner.state == State.STOPPED  # the stop came before it left
+        assert "returns" not in rt.services
 
     def test_a_second_stop_of_a_parent_waits_on_the_same_children(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch

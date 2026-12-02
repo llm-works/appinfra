@@ -1245,7 +1245,37 @@ class TestStopDuringRestart:
         assert "fails-then-fails-setup" not in rt.services
 
 
+class ReturnsAtOnce(Service):
+    """Returns 1 at once: a run that ends by itself."""
+
+    def __init__(self, name: str) -> None:
+        self._lg = MagicMock()
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> int:
+        return 1
+
+
 class TestLeaving:
+    def test_ended_runs_leave_no_token_in_the_runtime(self, rt):
+        """Each spawn's token, and each restarter's, leaves the runtime's
+        tree once it is done with: churn does not grow it. Private: the tree
+        shows only on the root."""
+        for i in range(20):
+            assert rt.spawn(ReturnsAtOnce(f"plain-{i}")).result(timeout=5.0) == 1
+        for i in range(20):
+            restarter = Restarter(rt, RestartPolicy())
+            restarter.spawn(ReturnsAtOnce(f"supervised-{i}"))
+            assert restarter.wait(5.0) == 1
+
+        assert _wait_until(lambda: not rt._root._children, 5.0), len(
+            rt._root._children or ()
+        )
+
     def test_the_runtime_keeps_nothing_of_a_service_that_left(self, rt):
         """Once stopped and left, its runner and service are freed with the
         caller's references: churn does not grow a long-lived runtime. Its

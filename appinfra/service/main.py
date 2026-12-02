@@ -97,9 +97,21 @@ async def run_loop(host: Host, runner: Runner) -> None:
         except BaseException as e:  # as run_thread: nothing skips the end
             error = e
     told, children = await _off_loop(_end_run, host, runner, result, error)
-    for child in children:
-        await child._cond.await_for(child._left)
+    await _children_left(children)
     await _off_loop(_close, host, runner, told)
+
+
+async def _children_left(children: tuple[Runner, ...]) -> None:
+    """Await until each of *children* has left. A stop cancelling the task
+    meanwhile is absorbed, as _off_loop() absorbs it: the children are told
+    to stop already, and the end must reach teardown and the leave."""
+    for child in children:
+        while True:
+            try:
+                await child._cond.await_for(child._left)
+                break
+            except asyncio.CancelledError:
+                continue  # await_for() left nothing behind: wait again
 
 
 async def _off_loop(fn: Any, *args: Any) -> Any:

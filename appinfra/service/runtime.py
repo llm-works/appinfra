@@ -432,11 +432,19 @@ class Runtime:
         """
         if not runner.service.depends_on:
             return self._may_start(runner)
+        verdict: bool | None = None
+
+        def decided() -> bool:
+            # Under the lock: the verdict is kept as read here, once, as the
+            # blocking wait reads it under the hold its wait returns with
+            nonlocal verdict
+            verdict = self._deps_ready(runner)
+            return verdict is not None
+
         wake = _token_of(runner)._on_stop(self._changed)
         try:
-            await self._cond.await_for(lambda: self._deps_ready(runner) is not None)
-            with self._cond:
-                return bool(self._deps_ready(runner))
+            await self._cond.await_for(decided)
+            return bool(verdict)
         finally:
             wake()
 
@@ -519,8 +527,9 @@ class Runtime:
 
     def _leave(self, runner: Runner, state: State) -> None:
         """*runner* leaves the runtime in *state*: out of it and of its
-        parent's children, and in its final state, at once, so that what a
-        caller then reads shows it gone and ended. Its hooks are told after."""
+        parent's children, its token out of the runtime's tree, and in its
+        final state, at once, so that what a caller then reads shows it gone
+        and ended. Its hooks are told after."""
         with self._cond:
             if self._services.get(runner.name) is runner:
                 del self._services[runner.name]
@@ -528,6 +537,9 @@ class Runtime:
             parent = runner._parent
             if parent is not None and runner in (parent._children or ()):
                 parent._children.remove(runner)  # type: ignore[union-attr]
+            # Its run has ended: no stop needs to reach it, and a token left
+            # in the tree would stay until the runtime stops
+            _token_of(runner).detach()
             listener = self._listeners.pop(runner, None)
             self._relays.pop(runner, None)
             runner._task = None

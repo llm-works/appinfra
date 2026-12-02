@@ -157,10 +157,10 @@ class Restarter:
         if new == State.RUNNING:
             self._attempts = None
         elif new in (State.DONE, State.STOPPED):
-            self._done.set()
+            self._finish()
         elif new == State.FAILED and not self._restarts(old):
             self._attempts = None
-            self._done.set()
+            self._finish()
         elif new == State.FAILED:
             self._restart(service, isolate, hooks)
 
@@ -214,11 +214,18 @@ class Restarter:
             self._call_off()
         except Exception as e:  # refused: its name taken meanwhile, a cycle
             self._refused = e
-            self._done.set()
+            self._finish()
 
     def _call_off(self) -> None:
         """A stop came before the restart: none follows."""
         self._called_off = True
+        self._finish()
+
+    def _finish(self) -> None:
+        """Supervision is over, no restart to follow: the token leaves the
+        tree it was made in, which would keep it until that tree stops, and
+        wait() returns. Every end comes through here."""
+        self._token.detach()
         self._done.set()
 
     def _delay(self, attempts: int) -> float:

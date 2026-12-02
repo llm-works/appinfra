@@ -207,11 +207,13 @@ class Server:
         """
         if self.is_subprocess_mode:
             self.start_subprocess()
-            restarter = self._restarter
-            assert restarter is not None
             try:
-                with contextlib.suppress(StoppedError):  # a stop() ended it
-                    restarter.wait()
+                # None: a stop() from another thread came in between, and
+                # ended the server already
+                restarter = self._restarter
+                if restarter is not None:
+                    with contextlib.suppress(StoppedError):  # a stop() ended it
+                        restarter.wait()
             finally:  # Ctrl-C included; a runtime of its own stops too
                 self.stop()
         else:

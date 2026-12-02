@@ -245,6 +245,25 @@ class TestStop:
         starter.join(30.0)  # the timeout is the failure path
         assert not starter.is_alive(), "start() still blocks"
 
+    def test_a_stop_as_the_blocking_start_hands_off_ends_it_cleanly(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """stop() lands right after start_subprocess() returns, before start()
+        waits on the server's supervision: start() returns, as after any
+        stop()."""
+        server = _build_server(rt).build()
+        start_subprocess = server.start_subprocess
+
+        def then_stopped() -> None:
+            start_subprocess()
+            server.stop(timeout=5.0)  # as another thread's, at the handoff
+
+        monkeypatch.setattr(server, "start_subprocess", then_stopped)
+        server.start()  # returns: the timeout of the suite is the failure path
+
+        assert not server.is_running
+        assert f"uvicorn-{NAME}" not in rt.services
+
     def test_a_stop_during_start_leaves_no_child(self, rt: Runtime) -> None:
         """stop() from another thread while start_subprocess() waits for the
         server: the start fails and no child is left running."""

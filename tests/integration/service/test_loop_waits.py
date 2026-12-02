@@ -210,6 +210,32 @@ class TestLoopWaits:
         assert svc.torn_down.is_set()
         assert runner.state == State.FAILED
 
+    def test_the_dependency_verdict_is_read_once(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its dependency runs when the wait ends, and moves on right after:
+        the wait's verdict stands, as the blocking wait's does. Private: the
+        move is made inside the verdict's own check, at the window's start."""
+        db = rt.spawn(Parked("db"))
+        rt.ready(db, timeout=DUE)
+        verdict = rt._deps_ready
+        moved: list[bool] = []
+
+        def then_db_moves(runner: Runner) -> bool | None:
+            ready = verdict(runner)
+            if ready and runner.name == "waiter" and not moved:
+                moved.append(db._move_if((State.RUNNING,), State.STOPPING))
+            return ready
+
+        monkeypatch.setattr(rt, "_deps_ready", then_db_moves)
+        waiter = rt.spawn(Parked("waiter", ("db",)))
+        rt.ready(waiter, timeout=DUE)
+        assert moved == [True]
+        # STOPPING by hand, db's run was never cancelled: cancel it here
+        assert db.task is not None
+        db.task.stop(DUE)
+        assert wait_until(lambda: not db.is_alive(), DUE)
+
     def test_a_waiter_never_sets_up_once_the_runtime_stops(self) -> None:
         """Its dependency comes up after stop() has begun: it is stopped first,
         never set up. Private: closing is set as stop() sets it first."""
