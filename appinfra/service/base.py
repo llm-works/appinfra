@@ -11,41 +11,27 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from ..log import Logger
 from ..runtime import StopToken
-from .state import RestartPolicy
 
-if TYPE_CHECKING:  # runtime/runner.py imports this module: a plain import cycles
-    from .runtime.runner import Runner
+if TYPE_CHECKING:  # runner.py imports this module: a plain import cycles
+    from .runner import Runner
 
 
 class _ChildSpawner(Protocol):
-    """What the runtime gives each service it admitted, for its run to spawn
+    """What the runtime gives each service it runs, for its run to spawn
     children through: one for all of them, told which service spawns."""
 
-    def spawn(
-        self,
-        parent: Service,
-        child: Service,
-        policy: RestartPolicy | None,
-        isolate: bool,
-    ) -> Runner:
+    def spawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
         """Spawn *child* as a child of *parent*'s run."""
         ...
 
-    async def aspawn(
-        self,
-        parent: Service,
-        child: Service,
-        policy: RestartPolicy | None,
-        isolate: bool,
-    ) -> Runner:
+    async def aspawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
         """spawn(), awaited on the event loop."""
         ...
 
 
-# The runtime's spawn handle: set once, in the context of the runtime's own
-# task (Owner.serve()), which every task it spawns for a service's step copies.
-# A run reads it at no cost per service or per task; a plain thread the run
-# starts, or a process of its own, has none
+# The runtime's spawn handle: set once, in the context its services' tasks are
+# spawned in and copy, as the tasks their runs spawn copy theirs; at no cost
+# per task. A plain thread the run starts, or a process of its own, has none
 _SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
     "appinfra_service_spawner"
 )
@@ -55,8 +41,8 @@ class Service(ABC):
     """Base class for service definitions.
 
     A Service defines WHAT to run: configuration and behavior. The Runtime
-    runs it, each step as an appinfra.runtime task, and keeps its state in a
-    Runner.
+    runs it as one appinfra.runtime task, setup(), run() and teardown() in
+    turn, and keeps its state in a Runner.
 
     A plain Service implements run(), which holds its thread, or process, until
     the service is stopped. Two subclasses work differently:
@@ -115,47 +101,33 @@ class Service(ABC):
     the loop it shares: stopping it cancels its task, and it uses the token to
     derive tokens for what it starts."""
 
-    def spawn(
-        self,
-        child: Service,
-        policy: RestartPolicy | None = None,
-        *,
-        isolate: bool = False,
-    ) -> Runner:
+    def spawn(self, child: Service, *, isolate: bool = False) -> Runner:
         """Spawn *child* as a child of this service's current run, as
         Runtime.spawn() spawns a service: returns its runner. The child's
         ``stopping`` derives from this run's, and it never outlives the run:
-        a stop of this service stops its children first, last started first,
-        and a run that ends by itself stops them before its teardown. A
-        restart starts with no children: its run spawns them again.
+        a stop of this service stops its children with it, and the run, once
+        ended, waits for them before its teardown.
 
         Raises:
             StoppedError: Once this service's run is told to stop, as its
                 other waits raise then.
             RuntimeError: Outside the runtime's tasks: never spawned, in a
                 process of its own, or on a plain thread the run started
-                (its tasks, this_task().spawn()'s included, can spawn);
-                on the event loop (await aspawn() there); in setup(),
-                before the run; or if the tree would be deeper than
-                runtime.owner.MAX_DEPTH (32) levels.
+                (its tasks, this_task().spawn()'s included, can spawn); on
+                the event loop (await aspawn() there); or in setup(), before
+                the run.
             And as Runtime.spawn() raises.
         """
-        return self._children_spawner().spawn(self, child, policy, isolate)
+        return self._children_spawner().spawn(self, child, isolate)
 
-    async def aspawn(
-        self,
-        child: Service,
-        policy: RestartPolicy | None = None,
-        *,
-        isolate: bool = False,
-    ) -> Runner:
+    async def aspawn(self, child: Service, *, isolate: bool = False) -> Runner:
         """spawn(), for an AsyncService's run: awaits the runtime instead of
         blocking the event loop it shares.
 
         Raises:
             As spawn().
         """
-        return await self._children_spawner().aspawn(self, child, policy, isolate)
+        return await self._children_spawner().aspawn(self, child, isolate)
 
     def _children_spawner(self) -> _ChildSpawner:
         """The handle spawn() goes through: the runtime's whose task calls.
@@ -197,12 +169,11 @@ class Service(ABC):
         """Do the service's work, blocking until it is stopped, or until the
         work is done.
 
-        The runtime calls it once, and it returns once ``self.stopping`` is set.
-        In the runtime's process, a stop also calls teardown() while run()
-        still runs, so a run() blocked elsewhere can be released there; in a
-        process of its own, teardown() runs there after run() returns. A run
-        that returns by itself ends the service DONE, and what it returned is
-        its result (Runner.result()); one told to stop has none.
+        The runtime calls it once, and it returns once ``self.stopping`` is set;
+        teardown() follows it. A run blocked on something else than the token
+        releases itself when the token is stopped. A run that returns by
+        itself ends the service DONE, and what it returned is its result
+        (Runner.result()); one told to stop has none.
         """
         ...
 
@@ -218,18 +189,12 @@ class Service(ABC):
         """
 
     def teardown(self) -> None:
-        """Cleanup the service, once the run is told to stop.
+        """Cleanup the service, once its run has ended, and its children have.
 
-        run() returns on ``self.stopping``; teardown() releases resources. It
-        runs on a thread of its own, or in the service's process when it has
-        one. For a scheduled service, it runs once the loop has ended (stopped
-        or failed), so it never overlaps tick(). For an async service, it runs
-        after run() has ended, off the event loop: it must not touch objects
-        bound to the loop. For a service with its own run(), a stop calls it
-        once the token is set, while run() may still be running, so it can also
-        release a run() blocked on something other than the token; in a process
-        of its own, it runs there after run() has returned. Default does
-        nothing.
+        It runs on the service's task after run() returns, however run()
+        ended: on its thread, in its process, or, for an async service, on a
+        thread off the event loop, so it must not touch objects bound to the
+        loop. Default does nothing.
         """
 
     def is_healthy(self) -> bool:
@@ -251,8 +216,8 @@ class AsyncService(Service):
     The runtime runs it as a task on its event loop, alongside many others:
     while run() waits on an await, the service holds no thread. It stays on
     that loop for its lifetime. Stopping it cancels the task, raising
-    CancelledError at the await it is parked on. A process of its own is
-    refused for an AsyncService.
+    CancelledError at the await it is parked on. Isolated, it runs on the
+    loop of its own process.
 
     run() must not call anything that blocks without awaiting: that stalls
     every service on the loop. Run blocking code through asyncio.to_thread().
@@ -274,8 +239,8 @@ class AsyncService(Service):
                     await reply.asend(value * 2)
     """
 
-    # A coroutine, unlike Service.run(): the runtime runs it on its event loop,
-    # and never in a process of its own
+    # A coroutine, unlike Service.run(): it runs on an event loop, the
+    # runtime's or, isolated, its process's
     @abstractmethod
     async def run(self) -> Any:
         """Do the service's work until it returns or is cancelled; what it

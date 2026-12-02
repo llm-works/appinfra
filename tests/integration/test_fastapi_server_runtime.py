@@ -110,15 +110,22 @@ class TestSupervision:
         server = _build_server(rt, restart_delay=0.1).build()
         server.start_subprocess()
         try:
-            runner = rt.services[f"uvicorn-{NAME}"]
-            restarted = _on_state(runner, State.RUNNING)
+            name = f"uvicorn-{NAME}"
+            runner = rt.services[name]
             first = server.pid
             process = server.process
             assert process is not None
 
             process.kill()
 
-            assert restarted.wait(30.0)
+            # A restart is a new runner; the deadline is the failure path
+            assert _until(
+                lambda: (
+                    rt.services.get(name) not in (None, runner)
+                    and rt.services[name].state == State.RUNNING
+                ),
+                30.0,
+            )
             assert server.pid not in (None, first)
             _wait_ready(server)
         finally:
@@ -142,6 +149,28 @@ class TestSupervision:
 
             assert failed.wait(30.0)
             assert server.port == 0, "the dead child's port is not the server's"
+        finally:
+            server.stop(timeout=5.0)
+
+    def test_a_start_in_a_restart_backoff_is_refused(self, rt: Runtime) -> None:
+        """Crashed and waiting out its restart's backoff, the server is still
+        supervised: another start is refused, and works again once stopped."""
+        server = _build_server(rt, restart_delay=60.0).build()
+        server.start_subprocess()
+        try:
+            name = f"uvicorn-{NAME}"
+            runner = rt.services[name]
+            process = server.process
+            assert process is not None
+            process.kill()
+            assert _until(lambda: name not in rt.services)  # in the backoff
+
+            with pytest.raises(RuntimeError, match="already running"):
+                server.start_subprocess()
+
+            server.stop(timeout=5.0)  # ends the backoff
+            server.start_subprocess()
+            assert rt.services[name] is not runner
         finally:
             server.stop(timeout=5.0)
 
@@ -216,15 +245,35 @@ class TestStop:
         starter.join(30.0)  # the timeout is the failure path
         assert not starter.is_alive(), "start() still blocks"
 
+    def test_a_stop_as_the_blocking_start_hands_off_ends_it_cleanly(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """stop() lands right after start_subprocess() returns, before start()
+        waits on the server's supervision: start() returns, as after any
+        stop()."""
+        server = _build_server(rt).build()
+        start_subprocess = server.start_subprocess
+
+        def then_stopped() -> None:
+            start_subprocess()
+            server.stop(timeout=5.0)  # as another thread's, at the handoff
+
+        monkeypatch.setattr(server, "start_subprocess", then_stopped)
+        server.start()  # returns: the timeout of the suite is the failure path
+
+        assert not server.is_running
+        assert f"uvicorn-{NAME}" not in rt.services
+
     def test_a_stop_during_start_leaves_no_child(self, rt: Runtime) -> None:
         """stop() from another thread while start_subprocess() waits for the
         server: the start fails and no child is left running."""
         server = _build_server(rt).build()
         runner_seen = threading.Event()
-        original_spawn = rt.spawn
+        # Its Restarter runs the runner it made through _run()
+        original_run = rt._run
 
-        def spawn(*args: Any, **kwargs: Any) -> Runner:
-            runner = original_spawn(*args, **kwargs)
+        def run(*args: Any, **kwargs: Any) -> Runner:
+            runner = original_run(*args, **kwargs)
             runner_seen.set()
             return runner
 
@@ -233,11 +282,11 @@ class TestStop:
         )
         stopper.start()
         try:
-            rt.spawn = spawn  # type: ignore[method-assign]
+            rt._run = run  # type: ignore[method-assign]
             with pytest.raises(Exception):  # noqa: B017  # whichever ready() raises
                 server.start_subprocess()
         finally:
-            rt.spawn = original_spawn  # type: ignore[method-assign]
+            rt._run = original_run  # type: ignore[method-assign]
             stopper.join(30.0)
 
         assert not server.is_running

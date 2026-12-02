@@ -215,15 +215,18 @@ class TestRuns:
         server = _start(rt, restart_delay=0.1)
         serving = _Serving(server.requests, _echo)
         try:
-            runner = rt.services[f"uvicorn-{NAME}"]
-            restarted = threading.Event()
-            runner.on_state_change(
-                lambda _n, _o, new: new == State.RUNNING and restarted.set()
-            )
+            name = f"uvicorn-{NAME}"
+            runner = rt.services[name]
             process = server.process
             assert process is not None
             process.kill()
-            assert restarted.wait(DUE * 3)
+            # A restart is a new runner, RUNNING once it serves
+            assert _until(
+                lambda: (
+                    rt.services.get(name) not in (None, runner)
+                    and rt.services[name].state == State.RUNNING
+                )
+            )
             wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=DUE)
             assert _get(server, "/echo/again").json() == {"result": "processed:again"}
         finally:

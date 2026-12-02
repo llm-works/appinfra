@@ -4,6 +4,7 @@
 """Tests for Server runtime."""
 
 import sys
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.runtime import Chan, StoppedError
+from appinfra.service import RestartPolicy
 
 
 class TestServer:
@@ -109,18 +111,46 @@ class TestServer:
 @pytest.fixture
 def runtime_deps():
     """FastAPI, the service Runtime and UvicornService, mocked where Server
-    uses them: no process, queue or shared value is made."""
+    uses them: no process, queue or shared value is made. The Restarter is a
+    stand-in spawning once, through the mocked runtime."""
     with (
         patch("appinfra.app.fastapi.runtime.server.FASTAPI_AVAILABLE", True),
         patch("appinfra.app.fastapi.runtime.server.FastAPI"),
         patch("appinfra.app.fastapi.runtime.server.ServiceRuntime") as runtime_cls,
         patch("appinfra.app.fastapi.runtime.server.UvicornService") as service_cls,
+        patch("appinfra.app.fastapi.runtime.server.Restarter", _SpawnsOnce),
     ):
         yield {
             "runtime_cls": runtime_cls,
             "runtime": runtime_cls.return_value,
             "service_cls": service_cls,
         }
+
+
+class _SpawnsOnce:
+    """A Restarter that spawns through *rt* and restarts nothing: its wait is
+    the runner's result()."""
+
+    def __init__(self, rt: Any, policy: RestartPolicy) -> None:
+        self.rt = rt
+        self.policy = policy
+        self.runner: Any = None
+
+    def spawn(self, service: Any, *, isolate: bool = False, hooks: tuple = ()) -> Any:
+        self.runner = self.rt.spawn(service, isolate=isolate)
+        for hook in hooks:
+            self.runner.on_state_change(hook)
+        return self.runner
+
+    def wait(self, timeout: float | None = None) -> Any:
+        return self.runner.result()
+
+    @property
+    def active(self) -> bool:
+        return False  # supervision is the real Restarter's, tested with it
+
+    def stop_restarts(self) -> None:
+        pass
 
 
 def _subprocess_server(config: ApiConfig | None = None, **kwargs):
@@ -189,7 +219,7 @@ class TestServerSubprocessMode:
         runtime = runtime_deps["runtime"]
         runtime.start.assert_called_once()
         service = runtime_deps["service_cls"].return_value
-        (spawned, _policy), kwargs = runtime.spawn.call_args
+        (spawned,), kwargs = runtime.spawn.call_args
         assert spawned is service and kwargs == {"isolate": True}
         runtime.ready.assert_called_once_with(
             runtime.spawn.return_value, timeout=pytest.approx(30.0)
@@ -232,8 +262,7 @@ class TestServerSubprocessMode:
         server = _subprocess_server(ApiConfig(max_restarts=max_restarts))
         server.start_subprocess()
 
-        (_service, policy), _ = runtime_deps["runtime"].spawn.call_args
-        assert policy.max_retries == max_retries
+        assert server._restarter.policy.max_retries == max_retries
 
     @pytest.mark.parametrize("auto_restart", [True, False])
     def test_auto_restart_is_the_policys_restart_on_failure(
@@ -242,8 +271,7 @@ class TestServerSubprocessMode:
         server = _subprocess_server(ApiConfig(auto_restart=auto_restart))
         server.start_subprocess()
 
-        (_service, policy), _ = runtime_deps["runtime"].spawn.call_args
-        assert policy.restart_on_failure is auto_restart
+        assert server._restarter.policy.restart_on_failure is auto_restart
 
     def test_start_subprocess_sets_default_ipc_config(self, runtime_deps):
         config = ApiConfig()
@@ -304,7 +332,7 @@ class TestServerSubprocessMode:
         given = MagicMock()
         spawned = MagicMock()
 
-        def spawn(service, _policy, *, isolate):
+        def spawn(service, *, isolate):
             spawned.service = service
             given.services = {service.name: spawned}
             raise KeyboardInterrupt
@@ -321,7 +349,7 @@ class TestServerSubprocessMode:
         """Another service of the same name is not the server's to stop."""
         given = MagicMock()
 
-        def spawn(service, _policy, *, isolate):
+        def spawn(service, *, isolate):
             given.services = {service.name: MagicMock()}
             raise ValueError("a service of the same name is in the runtime")
 
@@ -343,7 +371,7 @@ class TestServerSubprocessMode:
         spawned = MagicMock()
         server = _subprocess_server(runtime=given)
 
-        def spawn(_service, _policy, *, isolate):
+        def spawn(_service, *, isolate):
             server.stop()
             return spawned
 

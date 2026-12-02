@@ -5,11 +5,11 @@
 
 - Service: WHAT to run (definition, config, behavior)
 - Runtime: the entry point. spawn() takes services in any order and from any
-  thread, runs each as appinfra.runtime tasks (a thread, the event loop, or a
-  process of its own, from the service's kind), starts each once its
-  ``depends_on`` run, restarts a failed one per its policy, and stops them in
-  reverse start order
-- Runner: a service's state in the Runtime, its restart policy and hooks
+  thread and runs each as one appinfra.runtime task (a thread, the event
+  loop, or a process of its own, from the service's kind), once its
+  ``depends_on`` run; stop() stops them in reverse start order
+- Runner: a service's state in the Runtime, and the hooks told of it
+- Restarter: spawns a service again after it fails, per a RestartPolicy
 
 A Service implements run(), which returns once ``self.stopping`` is set. Two
 subclasses work differently:
@@ -18,7 +18,7 @@ subclasses work differently:
   loop, shared by every async service
 
 Usage:
-    from appinfra.service import RestartPolicy, Runtime, Service
+    from appinfra.service import Restarter, RestartPolicy, Runtime, Service
 
     class MyService(Service):
         def __init__(self, lg: Logger) -> None:
@@ -37,7 +37,7 @@ Usage:
 
     with Runtime(lg) as rt:
         svc = rt.spawn(MyService(lg))   # starts once "database" runs
-        rt.spawn(Database(lg, cfg), policy=RestartPolicy(max_retries=5))
+        Restarter(rt, RestartPolicy(max_retries=5)).spawn(Database(lg, cfg))
         rt.spawn(Indexer(lg), isolate=True)  # a process of its own
         rt.ready(svc)
         run_application()
@@ -49,9 +49,7 @@ observes its transitions.
 from ..runtime import StopToken
 from .base import AsyncService, ScheduledService, Service
 from .errors import (
-    ChildFailedError,
     CycleError,
-    DependencyFailedError,
     DependencyNotRunningError,
     Error,
     HealthTimeoutError,
@@ -59,7 +57,9 @@ from .errors import (
     RunError,
     SetupError,
 )
-from .runtime import Runner, Runtime
+from .restarter import Restarter
+from .runner import Runner
+from .runtime import Runtime
 from .state import RestartPolicy, State, StateHook
 
 __all__ = [
@@ -69,6 +69,7 @@ __all__ = [
     "AsyncService",
     "Runner",
     "Runtime",
+    "Restarter",
     # State management
     "State",
     "RestartPolicy",
@@ -80,8 +81,6 @@ __all__ = [
     "SetupError",
     "RunError",
     "HealthTimeoutError",
-    "DependencyFailedError",
     "DependencyNotRunningError",
-    "ChildFailedError",
     "InvalidTransitionError",
 ]

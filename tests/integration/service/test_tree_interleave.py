@@ -5,8 +5,8 @@
 being stopped and the runtime stopping.
 
 Every round checks: no child leaves the runtime after its parent; the parent
-fails at most once, and only with ChildFailedError, naming a child that
-failed; every actor ends, and nothing is left behind."""
+ends once, never failed by its children; every actor ends, and nothing is
+left behind."""
 
 from __future__ import annotations
 
@@ -14,21 +14,13 @@ import threading
 from unittest.mock import MagicMock
 
 from appinfra.runtime import Chan, ChanClosedError, StoppedError
-from appinfra.service import (
-    ChildFailedError,
-    RestartPolicy,
-    Runner,
-    Runtime,
-    Service,
-    State,
-)
+from appinfra.service import Runner, Runtime, Service, State
 from tests.helpers.interleave import DUE, Round, rounds
 
 KIDS = 3
 # Rounds: raise them for a soak run
 ROUNDS = 40
 
-NO_RESTART = RestartPolicy(restart_on_failure=False)
 ENDS = (State.STOPPED, State.FAILED, State.DONE)
 
 
@@ -66,25 +58,34 @@ class Parent(Service):
         return "parent"
 
     def run(self) -> None:
-        self.runners.extend(self.spawn(kid, NO_RESTART) for kid in self._kids)
+        self.runners.extend(self.spawn(kid) for kid in self._kids)
         self.spawned.set()
         self.stopping.wait()
 
 
 class Ends:
-    """The order in which the tree's services reach an end state."""
+    """The end states the tree's services reach, and whether every child had
+    ended when the parent did: read off the runners at the parent's end, as a
+    runner is final before its hooks are told."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.order: list[tuple[str, State]] = []
+        self.children: list[Runner] = []
+        self.children_final_at_parent_end: bool | None = None
 
     def watch(self, runner: Runner) -> None:
         runner.on_state_change(self._on_change)
 
     def _on_change(self, name: str, _old: State, new: State) -> None:
-        if new in ENDS:
-            with self._lock:
-                self.order.append((name, new))
+        if new not in ENDS:
+            return
+        with self._lock:
+            self.order.append((name, new))
+            if name == "parent":
+                self.children_final_at_parent_end = not any(
+                    child.is_alive() for child in self.children
+                )
 
 
 def tree_round(r: Round) -> None:
@@ -96,10 +97,11 @@ def tree_round(r: Round) -> None:
     rt = Runtime(MagicMock(), name="tree")  # no isolated service: no logger carried
     rt.start()
     try:
-        runner = rt.spawn(parent, NO_RESTART)
+        runner = rt.spawn(parent)
         ends.watch(runner)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
+        ends.children = list(parent.runners)
         for child in parent.runners:
             ends.watch(child)
         _actors(r, rt, runner, kids)
@@ -127,19 +129,14 @@ def _actors(r: Round, rt: Runtime, runner: Runner, kids: list[Kid]) -> None:
 
 
 def _check(ends: Ends, runner: Runner) -> None:
-    """No child ends after its parent; the parent fails at most once, and
-    only for a child that failed."""
+    """Every child ends once, and had ended when its parent did; the parent
+    ends once, stopped: its children failing does not fail it."""
     names = [name for name, _ in ends.order]
-    assert "parent" in names, f"the parent never ended: {ends.order}"
-    parent_at = names.index("parent")
-    for name in names[parent_at + 1 :]:
-        assert name == "parent", f"{name} ended after its parent: {ends.order}"
-    failed = [state for name, state in ends.order if name == "parent"]
-    assert failed.count(State.FAILED) <= 1, ends.order
-    if runner.state == State.FAILED:
-        error = runner.exception
-        assert isinstance(error, ChildFailedError), repr(error)
-        assert (error.child, State.FAILED) in ends.order, ends.order
+    for child in ends.children:
+        assert names.count(child.name) == 1, f"{child.name}: {ends.order}"
+    assert ends.children_final_at_parent_end, f"a child outlived it: {ends.order}"
+    assert [s for n, s in ends.order if n == "parent"] == [State.STOPPED], ends.order
+    assert runner.exception is None, repr(runner.exception)
 
 
 class TestTreeInterleaved:

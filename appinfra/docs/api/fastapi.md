@@ -210,11 +210,12 @@ server = (
 #### The runtime the server runs in
 
 In subprocess mode the server runs uvicorn as an isolated service of a service `Runtime`
-(see [service](service.md)): its process starts with the `spawn` method, the runtime restarts it
-after a crash under the restart settings above, and `stop(timeout)` terminates, then kills, a
-process still running at the timeout. Without `with_runtime()`, `start_subprocess()` starts a
-runtime of the server's own, which `stop()` stops; with one, the server is one service among the
-application's and `stop()` leaves the runtime running.
+(see [service](service.md)): its process starts with the `spawn` method, a `Restarter` spawns it
+again after a crash under the restart settings above, and `stop(timeout)` calls off a restart not
+made yet and terminates, then kills, a process still running at the timeout. Without
+`with_runtime()`, `start_subprocess()` starts a runtime of the server's own, which `stop()`
+stops; with one, the server is one service among the application's and `stop()` leaves the
+runtime running.
 
 `spawn` imports the main module again in the server's process, so a script builds and starts the
 server under `if __name__ == "__main__":`; its handlers stay at module scope, where that import
