@@ -319,8 +319,10 @@ class Api(Service):
 
 - **Any order.** `spawn()` takes services in any order, from any thread, before or after others
   start. A service's task waits, its runner `CREATED`, until each of its dependencies is
-  `RUNNING`, then sets up and runs. A service with no `is_healthy()` of its own is `RUNNING` once
-  its `run()` starts; one with its own is checked until it reports healthy.
+  `RUNNING`, then sets up and runs. An async or isolated service waits on the event loop and
+  holds no thread, so any number of them may wait. Once `stop()` has begun, a service still
+  waiting never starts. A service with no `is_healthy()` of its own is `RUNNING` once its `run()`
+  starts; one with its own is checked until it reports healthy.
 - **`ready(*runners, timeout=30.0)`** waits until each is healthy, *timeout* in all, and raises how
   a start failed: `SetupError` if `setup()` failed, `RunError` if the run raised or was stopped
   while starting, `HealthTimeoutError` if it is not healthy in time. A run that returns by itself

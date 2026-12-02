@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from collections.abc import Callable
 from types import TracebackType
@@ -23,8 +24,55 @@ UP = (State.RUNNING, State.IDLE, State.DONE)
 # A run's result when it did not end by itself: it was told to stop, or raised
 UNSET: Any = object()
 
+
+class Condition(threading.Condition):
+    """A Condition whose waits can also be awaited on an event loop, holding
+    no thread: notify_all() wakes them as it wakes the threads waiting. The
+    runtime's, one for all its runners; every wake goes through notify_all()."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._awaited: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+
+    def notify_all(self) -> None:
+        """Wake every wait, threads' and loops' alike. Called with the lock held."""
+        super().notify_all()
+        awaited, self._awaited = self._awaited, []
+        for loop, woken in awaited:
+            with contextlib.suppress(RuntimeError):  # its loop has closed
+                loop.call_soon_threadsafe(_wake, woken)
+
+    async def await_for(
+        self, done: Callable[[], bool], token: StopToken | None = None
+    ) -> bool:
+        """Await until *done*(), checked under the lock, which the loop's thread
+        holds only to check; False if *token* is stopped first. Cancelled, it
+        leaves nothing behind."""
+        loop = asyncio.get_running_loop()
+        while True:
+            with self:
+                if done():
+                    return True
+                if token is not None and token.is_set():
+                    return False
+                woken: asyncio.Future[None] = loop.create_future()
+                self._awaited.append((loop, woken))
+            try:
+                await woken
+            except asyncio.CancelledError:
+                with self, contextlib.suppress(ValueError):  # woken already
+                    self._awaited.remove((loop, woken))
+                raise
+
+
+def _wake(woken: asyncio.Future[None]) -> None:
+    """On its loop: resolve *woken*, unless its await was cancelled."""
+    if not woken.done():
+        woken.set_result(None)
+
+
 # The condition of a runner no runtime admitted yet: its runtime's replaces it
-_UNADMITTED = threading.Condition()
+_UNADMITTED = Condition()
 
 
 class Runner:
@@ -134,12 +182,10 @@ class Runner:
             TimeoutError: If it has not left in time.
             RuntimeError: If it was never spawned.
         """
-        if self._runtime is None:
-            raise RuntimeError(f"service '{self.name}' was never spawned")
-        token = _current_token()
+        token = self._result_token()
         wake = None if token is None else token._on_stop(self._notify)
         try:
-            gone = self._wait(lambda: self._ended or self._abandoned, timeout, token)
+            gone = self._wait(self._gone, timeout, token)
         finally:
             if wake is not None:
                 wake()
@@ -148,12 +194,39 @@ class Runner:
         return self._outcome()
 
     async def aresult(self, timeout: float | None = None) -> Any:
-        """result(), awaited on the event loop.
+        """result(), awaited on the event loop: the wait holds no thread, and
+        a cancelled one leaves nothing behind.
 
         Raises:
             As result().
         """
-        return await asyncio.to_thread(self.result, timeout)
+        token = self._result_token()
+        wake = None if token is None else token._on_stop(self._notify)
+        try:
+            async with asyncio.timeout(timeout):
+                gone = await self._cond.await_for(self._gone, token)
+        except TimeoutError:
+            raise TimeoutError(f"service '{self.name}' has not ended") from None
+        finally:
+            if wake is not None:
+                wake()
+        if not gone:
+            raise StoppedError()
+        return self._outcome()
+
+    def _result_token(self) -> StopToken | None:
+        """The token of the task a wait for the result runs in, which ends it.
+
+        Raises:
+            RuntimeError: If the service was never spawned.
+        """
+        if self._runtime is None:
+            raise RuntimeError(f"service '{self.name}' was never spawned")
+        return _current_token()
+
+    def _gone(self) -> bool:
+        """True once the service has left, or was left behind."""
+        return self._ended or self._abandoned
 
     # -- the runtime's side ---------------------------------------------------------
 

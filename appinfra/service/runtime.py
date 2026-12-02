@@ -11,7 +11,6 @@ import atexit
 import contextvars
 import copy
 import functools
-import threading
 import time
 from multiprocessing.context import BaseContext
 from types import TracebackType
@@ -26,7 +25,7 @@ from ..runtime.config import DEFAULT_CONFIG
 from .base import _SPAWNER, AsyncService, Service
 from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
 from .main import isolated_main, relay, run_loop, run_thread
-from .runner import UP, Runner
+from .runner import UP, Condition, Runner
 from .state import State, StateHook
 
 # States of a service whose run is under way
@@ -66,7 +65,7 @@ class Runtime:
         self.name = name
         self._tasks = Tasks(lg, config)
         self._root = StopToken()
-        self._cond = threading.Condition()  # guards everything below
+        self._cond = Condition()  # guards everything below
         self._services: dict[str, Runner] = {}
         self._order: list[Runner] = []  # started, in start order
         self._listeners: dict[Runner, LogQueueListener] = {}
@@ -366,28 +365,52 @@ class Runtime:
     # -- what a service's task calls ----------------------------------------------------
 
     def _await_deps(self, runner: Runner) -> bool:
-        """Wait until every dependency of *runner* is RUNNING.
+        """Wait until every dependency of *runner* is RUNNING, on this thread.
 
         Returns:
-            False if *runner* was stopped first.
+            False if *runner* was stopped, or the runtime began to stop, first.
         """
-        token = runner.service.stopping
         if not runner.service.depends_on:  # nothing to wait for, nor to wake
-            return not token.is_set()
-        wake = token._on_stop(self._changed)
+            return self._may_start(runner)
+        wake = runner.service.stopping._on_stop(self._changed)
         try:
             with self._cond:
-                while not token.is_set():
-                    runner._waiting_on = next(
-                        (d for d in runner.service.depends_on if not self._runs(d)),
-                        None,
-                    )
-                    if runner._waiting_on is None:
-                        return True
-                    self._cond.wait()
-                return False
+                self._cond.wait_for(lambda: self._deps_ready(runner) is not None)
+                return bool(self._deps_ready(runner))
         finally:
             wake()
+
+    async def _await_deps_on_loop(self, runner: Runner) -> bool:
+        """_await_deps(), awaited on the event loop: it holds no thread, so
+        however many services wait, the ones they wait for start.
+
+        Returns:
+            As _await_deps().
+        """
+        if not runner.service.depends_on:
+            return self._may_start(runner)
+        wake = runner.service.stopping._on_stop(self._changed)
+        try:
+            await self._cond.await_for(lambda: self._deps_ready(runner) is not None)
+            with self._cond:
+                return bool(self._deps_ready(runner))
+        finally:
+            wake()
+
+    def _may_start(self, runner: Runner) -> bool:
+        """True unless *runner* was stopped, or the runtime began to stop: a
+        service not started by then never starts."""
+        return not (runner.service.stopping.is_set() or self._closing)
+
+    def _deps_ready(self, runner: Runner) -> bool | None:
+        """Under the lock: True once every dependency of *runner* runs, False
+        once it may not start; None while it waits, noting what for."""
+        if not self._may_start(runner):
+            return False
+        runner._waiting_on = next(
+            (d for d in runner.service.depends_on if not self._runs(d)), None
+        )
+        return True if runner._waiting_on is None else None
 
     def _runs(self, name: str) -> bool:
         """True if the service *name* is in the runtime and RUNNING."""
@@ -430,13 +453,13 @@ class Runtime:
         for child in runner.children:
             self._halt(child, timeout)
 
-    def _stop_children(self, runner: Runner) -> None:
-        """*runner*'s run has ended: stop its children and wait for them."""
+    def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
+        """*runner*'s run has ended: tell its children to stop. Returns them,
+        for its lifecycle to wait until they have left."""
         children = runner.children
         for child in children:
             self._halt(child, self._tasks.config.stop_timeout)
-        for child in children:
-            child._wait(child._left, None)
+        return children
 
     def _leave(self, runner: Runner, state: State) -> None:
         """*runner* leaves the runtime in *state*: out of it and of its

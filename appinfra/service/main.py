@@ -36,6 +36,10 @@ class Host(Protocol):
         """Wait for *runner*'s dependencies to run; False if stopped first."""
         ...
 
+    async def _await_deps_on_loop(self, runner: Runner) -> bool:
+        """_await_deps(), awaited on the event loop, holding no thread."""
+        ...
+
     def _started(self, runner: Runner) -> None:
         """*runner* begins its setup."""
         ...
@@ -44,8 +48,8 @@ class Host(Protocol):
         """End *runner*'s run as failed with *error*."""
         ...
 
-    def _stop_children(self, runner: Runner) -> None:
-        """Stop *runner*'s children and wait for them."""
+    def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
+        """Tell *runner*'s children to stop; returns them, to wait for."""
         ...
 
     def _leave(self, runner: Runner, state: State) -> None:
@@ -54,7 +58,10 @@ class Host(Protocol):
 
 
 def run_thread(host: Host, runner: Runner) -> None:
-    """The task of a plain or scheduled service."""
+    """The task of a plain or scheduled service: its waits on its thread."""
+    if not host._await_deps(runner):
+        _stopped_first(host, runner)
+        return
     if not _start(host, runner):
         return
     result, error = UNSET, None
@@ -66,11 +73,15 @@ def run_thread(host: Host, runner: Runner) -> None:
 
 
 async def run_loop(host: Host, runner: Runner) -> None:
-    """The task of an AsyncService: its run() on the loop, the rest on
-    threads. A stop cancels it: the run's cancel is its stop. One that lands
-    while a step runs off the loop waits for that step, which the stop's
-    token tells what to do; one between setup() and the run ends it as
-    stopped, the run never begun."""
+    """The task of an AsyncService: its run() and its waits on the loop,
+    setup() and teardown() on the loop's executor, which a wait never holds:
+    any number of services may wait. A stop cancels it: the run's cancel is
+    its stop. One that lands while a step runs off the loop waits for that
+    step, which the stop's token tells what to do; one between setup() and
+    the run ends it as stopped, the run never begun."""
+    if not await host._await_deps_on_loop(runner):
+        await _off_loop(_stopped_first, host, runner)
+        return
     if not await _off_loop(_start, host, runner):
         return
     result: Any = UNSET
@@ -82,9 +93,12 @@ async def run_loop(host: Host, runner: Runner) -> None:
             result = await runner.service.run()
         except asyncio.CancelledError:
             error = StoppedError()
-        except Exception as e:
+        except BaseException as e:  # as run_thread: nothing skips the end
             error = e
-    await _off_loop(_finish, host, runner, result, error)
+    told, children = await _off_loop(_end_run, host, runner, result, error)
+    for child in children:
+        await child._cond.await_for(child._left)
+    await _off_loop(_close, host, runner, told)
 
 
 async def _off_loop(fn: Any, *args: Any) -> Any:
@@ -103,15 +117,12 @@ async def _off_loop(fn: Any, *args: Any) -> Any:
 
 
 def _start(host: Host, runner: Runner) -> bool:
-    """Wait for the dependencies, set up, move to STARTING and watch health.
+    """Its dependencies running: set up, move to STARTING and watch health.
 
     Returns:
         True if the run is to follow; False if the service has ended.
     """
     service = runner.service
-    if not host._await_deps(runner):
-        _stopped_first(host, runner)
-        return False
     host._started(runner)
     try:
         if _overrides(service, "setup"):
@@ -172,15 +183,35 @@ def _poll_health(host: Host, runner: Runner) -> None:
 def _finish(
     host: Host, runner: Runner, result: Any, error: BaseException | None
 ) -> None:
-    """The run has ended: record how, stop the token, wait for the children,
-    tear down, then leave in the state the end gives."""
+    """The run has ended: record how, stop the token and the children, wait
+    for them on this thread, tear down, then leave in the state the end
+    gives."""
+    told, children = _end_run(host, runner, result, error)
+    for child in children:
+        child._wait(child._left, None)
+    _close(host, runner, told)
+
+
+def _end_run(
+    host: Host, runner: Runner, result: Any, error: BaseException | None
+) -> tuple[bool, tuple[Runner, ...]]:
+    """Record how the run ended, stop its token and its children.
+
+    Returns:
+        Whether it was told to stop, and the children to wait for.
+    """
     service = runner.service
     told = service.stopping.is_set()
     _record(runner, result, error, told)
     if told and runner._err is None:  # its parent's end stopped it, say
         runner._move_if(_LIVE, State.STOPPING)
     service.stopping.stop()
-    host._stop_children(runner)
+    return told, host._halt_children(runner)
+
+
+def _close(host: Host, runner: Runner, told: bool) -> None:
+    """Its children gone: tear down, then leave in the state the end gives."""
+    service = runner.service
     if _overrides(service, "teardown"):
         try:
             service.teardown()
@@ -227,7 +258,7 @@ async def relay(host: Host, runner: Runner, launch: Any) -> None:
     """The parent's side of an isolated service, on the loop: wait for the
     dependencies, start its process with *launch*(reports), and move the
     runner as the process reports, until its task ends."""
-    if not await asyncio.to_thread(host._await_deps, runner):
+    if not await host._await_deps_on_loop(runner):
         await asyncio.to_thread(_stopped_first, host, runner)
         return
     host._started(runner)
@@ -325,6 +356,10 @@ class _ChildHost:
         """Waited for already, by the runtime."""
         return True
 
+    async def _await_deps_on_loop(self, runner: Runner) -> bool:
+        """Waited for already, by the runtime."""
+        return True
+
     def _started(self, runner: Runner) -> None:
         """Told already, by the runtime."""
 
@@ -335,8 +370,9 @@ class _ChildHost:
             runner._err = error
         runner.service.stopping.stop()
 
-    def _stop_children(self, runner: Runner) -> None:
+    def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
         """None: an isolated service spawns no children."""
+        return ()
 
     def _leave(self, runner: Runner, state: State) -> None:
         """End in *state*: the outcome the parent leaves by."""
