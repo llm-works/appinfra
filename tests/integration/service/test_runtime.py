@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import multiprocessing as mp
 import os
 import random
 import signal
 import threading
+import weakref
 from collections.abc import Iterator
 from unittest.mock import MagicMock
 
@@ -825,7 +827,7 @@ class TestSupervision:
         svc.release()
 
         assert _wait_until(lambda: _restarted(restarter, first) is not None)
-        assert svc.runs == 2
+        assert _wait_until(lambda: svc.runs == 2)  # RUNNING comes before run()
         assert first.state == State.FAILED
         assert rt.services == {"fails": restarter.runner}
 
@@ -852,7 +854,8 @@ class TestSupervision:
         assert svc.parked.wait(5.0)
 
         svc.release()
-        assert _wait_until(lambda: first.state == State.FAILED)
+        # Private: the restart decided, its backoff under way
+        assert _wait_until(lambda: restarter._attempts == 1)
         restarter.stop_restarts()
 
         with pytest.raises(StoppedError, match="called off"):
@@ -872,7 +875,8 @@ class TestSupervision:
         rt.ready(first)
         assert svc.parked.wait(5.0)
         svc.release()
-        assert _wait_until(lambda: first.state == State.FAILED)
+        # Private: the restart decided, its backoff under way
+        assert _wait_until(lambda: restarter._attempts == 1)
 
         rt.stop(timeout=5.0)
 
@@ -930,12 +934,76 @@ class TestSupervision:
         svc.go.set()
 
         # A process starts in seconds; the deadline is the failure path
-        with pytest.raises(Exception):  # noqa: B017  # what its process raised
+        with pytest.raises(SetupError, match="no second setup"):
             restarter.wait(30.0)
         assert "fails-in-process" not in rt.services
         last = restarter.runner
         assert last is not None and last.state == State.FAILED
         assert svc.setups.value == 2  # restarted once
+
+    def test_a_restart_refused_at_admission_ends_the_supervision(self, rt):
+        """Another service takes the name before the restart is made: the
+        restart is refused, wait() raises why, and the other runs on."""
+        svc = FailsOnRelease(fails=1)
+        taken: list[Runner] = []
+
+        def takes_the_name(name: str, _old: State, new: State) -> None:
+            if new == State.FAILED:  # left: its name is free
+                taken.append(rt.spawn(Parked(name)))
+
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        rt.ready(restarter.spawn(svc, hooks=(takes_the_name,)))
+        assert svc.parked.wait(5.0)
+        svc.release()
+
+        with pytest.raises(ValueError, match="in the runtime already"):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert not restarter.active
+        rt.ready(taken[0], timeout=5.0)
+        assert taken[0].state == State.RUNNING
+
+    def test_a_stop_before_the_backoff_task_begins_calls_the_restart_off(
+        self, rt, monkeypatch
+    ):
+        """The restarter is stopped as its backoff task is spawned, so that
+        task never runs: the restart is called off all the same."""
+        spawn = rt._tasks.spawn
+
+        def spawns(fn, *args, **kwargs):
+            if kwargs.get("name") == "fails/restart":
+                restarter.stop_restarts()
+            return spawn(fn, *args, **kwargs)
+
+        monkeypatch.setattr(rt._tasks, "spawn", spawns)
+        svc = FailsOnRelease(fails=1)
+        restarter = Restarter(rt, RestartPolicy(backoff=30.0))
+        rt.ready(restarter.spawn(svc))
+        assert svc.parked.wait(5.0)
+        svc.release()
+
+        with pytest.raises(StoppedError, match="called off"):
+            restarter.wait(5.0)  # the timeout is the failure path
+        assert not restarter.active
+
+    def test_each_runner_is_published_before_it_can_move(self, rt, monkeypatch):
+        """Its hooks may fire as soon as its task starts: by then the
+        restarter's runner is that one, on the first spawn and a restart."""
+        published: list[bool] = []
+        launch = rt._launch
+
+        def launches(runner: Runner, isolate: bool) -> None:
+            published.append(restarter.runner is runner)
+            launch(runner, isolate)
+
+        monkeypatch.setattr(rt, "_launch", launches)
+        svc = FailsOnRelease(fails=1)
+        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
+        first = restarter.spawn(svc)
+        rt.ready(first)
+        assert svc.parked.wait(5.0)
+        svc.release()
+        assert _wait_until(lambda: _restarted(restarter, first) is not None)
+        assert published == [True, True]
 
     def test_a_service_failing_to_start_is_not_restarted(self, rt):
         class FailsSetup(Parked):
@@ -1141,7 +1209,7 @@ class TestRestartNeedsItsDependencies:
 
         rt.spawn(Parked("db"))
         rt.ready(restart, timeout=5.0)
-        assert api_svc.runs == 2
+        assert _wait_until(lambda: api_svc.runs == 2, 5.0)  # RUNNING comes before run()
 
 
 class TestStopDuringRestart:
@@ -1175,6 +1243,124 @@ class TestStopDuringRestart:
             restarter.wait(5.0)  # the timeout is the failure path
         assert svc.setups == 2
         assert "fails-then-fails-setup" not in rt.services
+
+
+class TestLeaving:
+    def test_the_runtime_keeps_nothing_of_a_service_that_left(self, rt):
+        """Once stopped and left, its runner and service are freed with the
+        caller's references: churn does not grow a long-lived runtime. Its
+        task, unwinding after the stop returned, lets go of it a moment
+        later."""
+        runner = rt.spawn(Parked("brief"))
+        rt.ready(runner, timeout=5.0)
+        rt.stop_service(runner, timeout=5.0)
+        left = weakref.ref(runner), weakref.ref(runner.service)
+        del runner
+
+        def freed() -> bool:
+            gc.collect()
+            return all(ref() is None for ref in left)
+
+        assert _wait_until(freed, 5.0)  # the deadline is the failure path
+
+    def test_a_late_stop_of_a_runner_that_left_spares_its_services_next_run(self, rt):
+        """The same service object runs again, as a restart does: a stop of the
+        runner that left reaches only that runner, not the new run."""
+        svc = Parked("again")
+        first = rt.spawn(svc)
+        rt.ready(first, timeout=5.0)
+        rt.stop_service(first, timeout=5.0)
+        second = rt.spawn(svc)
+        rt.ready(second, timeout=5.0)
+
+        rt.stop_service(first, timeout=5.0)
+
+        assert not svc.stopping.is_set()
+        assert second.state == State.RUNNING
+
+
+class LateHealth(Service):
+    """Its run returns 1 once its health check has begun; the check holds
+    until *release*, then raises: after the run has ended."""
+
+    def __init__(self) -> None:
+        self._lg = MagicMock()
+        self.checking = threading.Event()
+        self.release = threading.Event()
+
+    @property
+    def name(self) -> str:
+        return "late-health"
+
+    def run(self) -> int:
+        assert self.checking.wait(5.0)
+        return 1
+
+    def is_healthy(self) -> bool:
+        self.checking.set()
+        assert self.release.wait(5.0)
+        raise RuntimeError("too late")
+
+
+class TestLateHealth:
+    def test_a_health_error_after_the_run_ended_changes_nothing(self):
+        """The run has ended DONE: a health check raising then neither marks
+        it failed nor logs a failure."""
+        svc = LateHealth()
+        rt = Runtime(MagicMock())
+        rt.start()
+        try:
+            runner = rt.spawn(svc)
+            assert runner.result(timeout=5.0) == 1
+            svc.release.set()
+        finally:
+            svc.release.set()
+            rt.stop(timeout=5.0)  # waits for the health check's task
+        assert runner.state == State.DONE
+        assert runner.exception is None
+        warned = [c.args[0] for c in svc._lg.warning.call_args_list]
+        assert "service health check failed" not in warned
+
+
+class TestIsolatedHooks:
+    def test_a_hook_may_stop_its_own_isolated_service(self, rt):
+        """As for any kind: the hook's stop asks and returns, and the service
+        stops; the relay applying its moves is not held by the hook."""
+        errors: list[BaseException] = []
+        stopped = threading.Event()
+
+        def stops(name: str, _old: State, new: State) -> None:
+            if new == State.RUNNING:
+                try:
+                    rt.stop_service(rt.services[name], timeout=0.2)
+                except BaseException as e:
+                    errors.append(e)
+            elif new == State.STOPPED:
+                stopped.set()
+
+        rt._spawn(InProcess(), True, None, None, (stops,))
+
+        assert stopped.wait(30.0)  # a process starts in seconds: the failure path
+        assert errors == []
+
+
+class TestFailedLaunch:
+    def test_a_spawn_whose_task_cannot_start_leaves_nothing(self, rt, monkeypatch):
+        """The task runtime refuses the service's task: the spawn raises, and
+        the name is free again."""
+        refused = RuntimeError("no task")
+
+        def refuse(*_args, **_kwargs):
+            raise refused
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rt._tasks, "spawn", refuse)
+            with pytest.raises(RuntimeError, match="no task"):
+                rt.spawn(Parked("unlaunched"))
+        assert rt.services == {}
+
+        runner = rt.spawn(Parked("unlaunched"))
+        rt.ready(runner, timeout=5.0)
 
 
 class TestForeignRunners:

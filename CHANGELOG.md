@@ -78,8 +78,9 @@ For API stability guarantees and deprecation policy, see
   `thread` and `process` modules are gone. Imports from `appinfra.service` are unchanged.
 - **Breaking:** `RestartPolicy` is frozen: a `Restarter`'s runners share one policy. Derive a
   variant with `dataclasses.replace()`.
-- **Breaking:** `Service.execute()` is renamed `run()`. `ScheduledService.run()` is its tick loop:
-  an override replaces the loop. `teardown()` runs after the loop ends, on the service's task.
+- **Breaking:** `Service.execute()` is renamed `run()`. `ScheduledService.run()` is its tick loop,
+  and overriding it is refused with `TypeError`: override `tick()`, and `setup()` / `teardown()`
+  for what goes around the loop. `teardown()` runs after the loop ends, on the service's task.
 - **Breaking:** `Runner` is a service's record in a `Runtime` (`state`, `exception`, `task`,
   `on_state_change()`) and runs nothing: `start()`, `stop()`, `wait_healthy()` and `check()` are
   gone. `Runtime.ready()` and `Runtime.stop_service()` take their place.

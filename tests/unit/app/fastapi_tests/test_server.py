@@ -145,6 +145,10 @@ class _SpawnsOnce:
     def wait(self, timeout: float | None = None) -> Any:
         return self.runner.result()
 
+    @property
+    def active(self) -> bool:
+        return False  # supervision is the real Restarter's, tested with it
+
     def stop_restarts(self) -> None:
         pass
 

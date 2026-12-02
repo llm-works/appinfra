@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from ..runtime import StoppedError, StopToken, this_task
@@ -18,6 +19,10 @@ from .state import RestartPolicy, State, StateHook
 
 # The states of a run that had come up before it failed
 _RAN = (State.RUNNING, State.IDLE)
+
+
+def _nothing() -> None:
+    """No call-off registered."""
 
 
 class Restarter:
@@ -63,11 +68,20 @@ class Restarter:
         self._runner: Runner | None = None
         self._done = threading.Event()  # the service ended, no restart to follow
         self._called_off = False  # a stop ended a restart's backoff
+        self._refused: Exception | None = None  # why the runtime refused a restart
+        # Unregisters the call-off a stop makes while a restart waits its backoff
+        self._backoff_off: Callable[[], None] = _nothing
 
     @property
     def runner(self) -> Runner | None:
         """The latest runner of the service; None before spawn()."""
         return self._runner
+
+    @property
+    def active(self) -> bool:
+        """True from spawn() until the service has ended with no restart to
+        follow: while it runs, and while a restart waits out its backoff."""
+        return self._runner is not None and not self._done.is_set()
 
     def wait(self, timeout: float | None = None) -> Any:
         """Wait until the service has ended with no restart to follow, and
@@ -76,12 +90,16 @@ class Restarter:
         Raises:
             TimeoutError: If it has not in time.
             StoppedError: If a stop called off the restart that was to follow.
+            Exception: What the runtime refused the restart that was to
+                follow with (a name taken meanwhile: ValueError, ...).
             As Runner.result() of the last runner.
         """
         if not self._done.wait(timeout):
             raise TimeoutError("the service has not ended for good")
         if self._called_off:
             raise StoppedError("its restart was called off by a stop")
+        if self._refused is not None:
+            raise self._refused
         assert self._runner is not None, "done follows a spawn"
         return self._runner.result(0)
 
@@ -102,10 +120,19 @@ class Restarter:
         """
         if self._token.is_set():
             raise StoppedError("the restarter is stopped")
-        watch = functools.partial(self._on_state, service, isolate, hooks)
-        runner = self._rt._spawn(service, isolate, self._parent, None, (*hooks, watch))
-        self._runner = runner
-        return runner
+        runner = Runner(service)
+        for hook in hooks:
+            runner.on_state_change(hook)
+        runner.on_state_change(
+            functools.partial(self._on_state, runner, service, isolate, hooks)
+        )
+        # Published before it can move: its hooks judge the current attempt
+        previous, self._runner = self._runner, runner
+        try:
+            return self._rt._run(runner, isolate, self._parent, None)
+        except BaseException:
+            self._runner = previous  # refused: it never ran
+            raise
 
     def stop_restarts(self) -> None:
         """Restart no more: a restart waiting out its backoff is not made. The
@@ -114,6 +141,7 @@ class Restarter:
 
     def _on_state(
         self,
+        runner: Runner,
         service: Service,
         isolate: bool,
         hooks: tuple[StateHook, ...],
@@ -122,7 +150,10 @@ class Restarter:
         new: State,
     ) -> None:
         """The hook on each runner: RUNNING starts the count over; an end
-        with no restart to follow is the end; a failure restarts."""
+        with no restart to follow is the end; a failure restarts. Only the
+        current attempt's moves count: an earlier one's are past."""
+        if runner is not self._runner:
+            return
         if new == State.RUNNING:
             self._attempts = None
         elif new in (State.DONE, State.STOPPED):
@@ -139,7 +170,7 @@ class Restarter:
         if not self._policy.restart_on_failure or self._token.is_set():
             return False
         if self._runner is not None and self._runner._stop_asked:
-            return False
+            return False  # the current attempt's: _on_state checked it is
         if self._attempts is None and old not in _RAN:
             return False  # its first start failed
         return (self._attempts or 0) < self._policy.max_retries
@@ -147,18 +178,24 @@ class Restarter:
     def _restart(
         self, service: Service, isolate: bool, hooks: tuple[StateHook, ...]
     ) -> None:
-        """Spawn *service* again once its backoff has passed."""
+        """Spawn *service* again once its backoff has passed. A stop from now
+        on calls the restart off, even one that keeps its task from starting:
+        a task whose token is stopped before it begins is never called."""
         attempts = self._attempts or 0
         self._attempts = attempts + 1
-        self._rt._tasks.spawn(
-            self._later,
-            service,
-            isolate,
-            hooks,
-            self._delay(attempts),
-            name=f"{service.name}/restart",
-            token=self._token,
-        )
+        self._backoff_off = self._token._on_stop(self._call_off)
+        try:
+            self._rt._tasks.spawn(
+                self._later,
+                service,
+                isolate,
+                hooks,
+                self._delay(attempts),
+                name=f"{service.name}/restart",
+                token=self._token,
+            )
+        except RuntimeError:  # the runtime's tasks are stopping
+            self._call_off()
 
     def _later(
         self,
@@ -169,12 +206,15 @@ class Restarter:
     ) -> None:
         """Wait out the backoff, then spawn again, unless stopped first."""
         if this_task().token.wait(delay):
-            self._call_off()
-            return
+            return  # called off by the stop already
+        self._backoff_off()  # the backoff is over: the spawn answers a stop
         try:
             self.spawn(service, isolate=isolate, hooks=hooks)
         except (RuntimeError, StoppedError):  # the runtime or the run stopping
             self._call_off()
+        except Exception as e:  # refused: its name taken meanwhile, a cycle
+            self._refused = e
+            self._done.set()
 
     def _call_off(self) -> None:
         """A stop came before the restart: none follows."""

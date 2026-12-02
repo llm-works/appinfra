@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from appinfra.runtime import this_task
 from appinfra.service import (
     HealthTimeoutError,
     Restarter,
@@ -159,6 +160,25 @@ class HeldInSetup(SimpleService):
         assert self.release.wait(5.0)  # the timeout is the failure path
 
 
+class GatedSetup(Service):
+    """setup() waits until released; no health check, so the run's own task
+    makes the move to RUNNING."""
+
+    def __init__(self) -> None:
+        self._lg = MagicMock()
+        self.release = threading.Event()
+
+    @property
+    def name(self) -> str:
+        return "gated-setup"
+
+    def setup(self) -> None:
+        assert self.release.wait(5.0)  # the timeout is the failure path
+
+    def run(self) -> None:
+        self.stopping.wait()
+
+
 class TestLifecycle:
     def test_a_service_runs_once_healthy_and_stops(self, rt: Runtime) -> None:
         moves: list[tuple[State, State]] = []
@@ -220,9 +240,10 @@ class TestLifecycle:
         """ready() gives up on it and raises; the service goes on starting,
         what follows being the caller's."""
         runner = rt.spawn(NeverHealthy(blocks=True))
+        assert wait_until(lambda: runner.state == State.STARTING, 5.0)
 
         with pytest.raises(HealthTimeoutError):
-            rt.ready(runner, timeout=0.1)
+            rt.ready(runner, timeout=0)
 
         assert runner.state == State.STARTING
         assert rt.services == {"never-healthy": runner}
@@ -283,18 +304,26 @@ class TestLifecycle:
         """A hook runs on the thread making the transition, the service's own
         here: its stop_service() of that service asks the stop and returns,
         and the service stops as from anywhere else."""
-        svc = SimpleService()
+        svc = GatedSetup()
         stopped = threading.Event()
+        alive_after_stop: list[bool] = []
 
         def stops(_name: str, _old: State, new: State) -> None:
             if new == State.RUNNING:
-                rt.stop_service(runner)
+                task = runner.task
+                own = task is not None and this_task().id == task.id
+                rt.stop_service(runner)  # waiting for its leaving: TimeoutError
+                alive_after_stop.append(own and runner.is_alive())
             elif new == State.STOPPED:
                 stopped.set()
 
-        runner = rt._spawn(svc, False, None, None, (stops,))
+        runner = rt.spawn(svc)
+        runner.on_state_change(stops)
+        svc.release.set()
 
         assert stopped.wait(5.0)  # the timeout is the failure path
+        # On its own task, and still there: asked, not waited for
+        assert alive_after_stop == [True]
         assert runner.state == State.STOPPED
 
     def test_a_service_spawned_again_whose_setup_fails_fails(self, rt: Runtime) -> None:

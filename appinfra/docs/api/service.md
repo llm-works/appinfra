@@ -240,10 +240,14 @@ runner.on_state_change(on_change)
 ```
 
 `spawn()` starts the service at once, so a hook sees the transitions from the moment it is
-registered. A hook runs on the thread making the transition, mostly the service's own task, and
-holds that task while it runs: it is quick. It may call the runtime: `stop_service()` of its own
-service asks the stop and returns, the service stopping as from anywhere else. A hook that raises
-is logged; the transition stands.
+registered. A hook runs on the thread making the transition, and holds that thread while it runs:
+it is quick. That is the service's own thread for a thread service, a worker thread for an async
+or isolated one (an isolated service's moves are made in this process, as its child reports
+them), and the caller's thread for a move a call makes, such as `stop_service()`'s to STOPPING.
+Moves made on different threads are told in no set order between them; each call names its own
+`old` and `new`. A hook may call the runtime: `stop_service()` of its own service asks the stop
+and returns, the service stopping as from anywhere else. A hook that raises is logged; the
+transition stands.
 
 ## Runtime
 

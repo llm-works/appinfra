@@ -44,8 +44,9 @@ class Host(Protocol):
         """*runner* begins its setup."""
         ...
 
-    def _fail(self, runner: Runner, error: BaseException) -> None:
-        """End *runner*'s run as failed with *error*."""
+    def _fail(self, runner: Runner, error: BaseException) -> bool:
+        """End *runner*'s run as failed with *error*, unless it is ending or
+        has ended; True if it failed the run."""
         ...
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
@@ -168,11 +169,11 @@ def _poll_health(host: Host, runner: Runner) -> None:
         try:
             healthy = runner.service.is_healthy()
         except Exception as e:
-            runner.service.lg.warning(
-                "service health check failed",
-                extra={"service": runner.name, "exception": e},
-            )
-            host._fail(runner, e)
+            if host._fail(runner, e):  # not once the run has ended meanwhile
+                runner.service.lg.warning(
+                    "service health check failed",
+                    extra={"service": runner.name, "exception": e},
+                )
             return
         if healthy:
             runner._move_if((State.STARTING,), State.RUNNING)
@@ -276,14 +277,15 @@ async def relay(host: Host, runner: Runner, launch: Any) -> None:
 async def _relay_reports(host: Host, runner: Runner, reports: Chan[Any]) -> None:
     """Make each move the process's runner made, until the process task's
     end. A move from a state the runner has left is not made: a stop moved
-    it to STOPPING meanwhile, as a stop does a runner in this process."""
+    it to STOPPING meanwhile, as a stop does a runner in this process. The
+    moves run their hooks off the loop, which a slow hook would stall."""
     async for report in reports:
         if isinstance(report, TaskDone):
             reports.close()
             await asyncio.to_thread(_ended, host, runner, report)
         else:
             old, new = report
-            runner._move_if((old,), new)
+            await asyncio.to_thread(runner._move_if, (old,), new)
 
 
 def _ended(host: Host, runner: Runner, end: TaskDone) -> None:
@@ -363,12 +365,17 @@ class _ChildHost:
     def _started(self, runner: Runner) -> None:
         """Told already, by the runtime."""
 
-    def _fail(self, runner: Runner, error: BaseException) -> None:
-        """Fail the run with *error*: its token, whose stop cancels an async
-        run (isolated_main())."""
-        if runner._err is None:
-            runner._err = error
-        runner.service.stopping.stop()
+    def _fail(self, runner: Runner, error: BaseException) -> bool:
+        """Fail the run with *error*, unless it is ending or has ended: its
+        token, whose stop cancels an async run (isolated_main())."""
+        token = runner.service.stopping
+        with runner._cond:
+            if runner._ended or token.is_set():
+                return False
+            if runner._err is None:
+                runner._err = error
+        token.stop()
+        return True
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
         """None: an isolated service spawns no children."""

@@ -231,6 +231,7 @@ class TestSameRulesForEveryKind:
             rt.ready(p.runner, timeout=0)
         p.go.send(True, timeout=DUE)
         rt.ready(p.runner, timeout=DUE)
+        p.ends_with(UP)  # hooks are told after the move: before the stop's
         rt.stop_service(p.runner, timeout=DUE)
         with pytest.raises(StoppedError):
             p.runner.result(timeout=DUE)

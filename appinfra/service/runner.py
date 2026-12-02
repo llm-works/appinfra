@@ -90,6 +90,7 @@ class Runner:
         "_cond",
         "_hooks",
         "_task",
+        "_token",
         "_err",
         "_err_tb",
         "_result",
@@ -118,6 +119,9 @@ class Runner:
         # Created by the first on_state_change(): most runners have no hooks
         self._hooks: list[StateHook] | None = None
         self._task: Task | None = None
+        # Its run's token, as service.stopping at its admission: a later run
+        # of the same service has a token of its own
+        self._token: StopToken | None = None
         self._err: BaseException | None = None
         self._err_tb: TracebackType | None = None  # _err's, as it ended
         self._result: Any = UNSET

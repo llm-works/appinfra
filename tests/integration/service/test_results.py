@@ -23,6 +23,7 @@ from appinfra.service import (
     Service,
     State,
 )
+from tests.helpers.service.runner import counts_waits, wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -105,6 +106,18 @@ class Blocks(Service):
 
     def run(self) -> None:
         self.stopping.wait()
+
+
+class BlocksAfterSetup(Blocks):
+    """Runs until stopped, its setup() held until *go* is set: a hook
+    registered after spawn() sees every move."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.go = threading.Event()
+
+    def setup(self) -> None:
+        assert self.go.wait(DUE)  # the deadline is the failure path
 
 
 class Stubborn(Service):
@@ -265,19 +278,21 @@ class TestResult:
         with pytest.raises(TimeoutError):
             runner.result(timeout=0)
 
-    def test_a_timeout_holds_while_the_runtime_is_busy(self, rt: Runtime) -> None:
-        """The runtime's task is held in a state hook: a result() with no time
-        to wait still times out at once, not once the hook returns."""
+    def test_a_timeout_holds_while_a_hook_is_held(self, rt: Runtime) -> None:
+        """A hook holds up the thread that moved its service: a result() of
+        another with no time to wait still times out at once, not once the
+        hook returns. Hooks are told outside the runtime's lock."""
         runner = rt.spawn(Blocks("polled"))
         rt.ready(runner)
         entered, hold, done = (threading.Event() for _ in range(3))
-        busy = rt.spawn(Blocks("busy"))
+        svc = BlocksAfterSetup("busy")
+        busy = rt.spawn(svc)
 
         def holds(name: str, old: State, new: State) -> None:
             if new == State.RUNNING:
                 entered.set()
-                # Only the finally below releases it: the runtime stays busy for
-                # as long as the assertion waits
+                # Only the finally below releases it: held for as long as the
+                # assertion waits
                 hold.wait()
 
         def poll() -> None:
@@ -287,12 +302,10 @@ class TestResult:
 
         busy.on_state_change(holds)
         try:
-            # ready() starts the health check; the move to RUNNING then holds
-            # the runtime's task in the hook, and ready() with it
-            threading.Thread(target=rt.ready, args=(busy,), daemon=True).start()
+            svc.go.set()  # the move to RUNNING then holds its thread in the hook
             assert entered.wait(DUE)
             threading.Thread(target=poll, daemon=True).start()
-            assert done.wait(DUE), "result(timeout=0) waited on the busy runtime"
+            assert done.wait(DUE), "result(timeout=0) waited on the held hook"
         finally:
             hold.set()
 
@@ -305,7 +318,7 @@ class TestResult:
         assert runner.result(timeout=0) == "kept"
 
     def test_a_wait_on_a_service_the_stop_gave_up_on_is_answered(
-        self, rt: Runtime
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The wait was asked before the runtime stopped; the service never
         left, yet the wait ends as one asked after the stop does."""
@@ -322,7 +335,9 @@ class TestResult:
         waiter = threading.Thread(target=wait, daemon=True)
         try:
             rt.ready(runner)
+            waits = counts_waits(monkeypatch, runner, runner._gone)
             waiter.start()  # the wait, asked ahead of the stop
+            assert wait_until(lambda: len(waits) == 1, DUE)  # begun, not just started
             rt.stop(timeout=0)
             waiter.join(DUE)  # the deadline is the failure path
             assert len(outcome) == 1

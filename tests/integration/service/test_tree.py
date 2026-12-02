@@ -7,6 +7,7 @@ and the lifetime of a child within its parent's run."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import signal
 import threading
 from unittest.mock import MagicMock
@@ -26,7 +27,7 @@ from appinfra.service import (
     SetupError,
     State,
 )
-from tests.helpers.service.runner import wait_until
+from tests.helpers.service.runner import counts_waits, wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -377,11 +378,37 @@ class IsolatesItsKids(Parent):
         self.stopping.wait()
 
 
-def stopping_in_background(rt: Runtime, runner: Runner) -> threading.Thread:
-    """stop_service(*runner*) on a thread of its own, which the test joins."""
-    thread = threading.Thread(target=rt.stop_service, args=(runner, DUE))
-    thread.start()
-    return thread
+class Stopping(threading.Thread):
+    """stop_service(*runner*) on a thread of its own; result() answers how
+    it ended."""
+
+    def __init__(self, rt: Runtime, runner: Runner, timeout: float) -> None:
+        super().__init__(daemon=True)
+        self._call = functools.partial(rt.stop_service, runner, timeout)
+        self._error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self._call()
+        except BaseException as e:
+            self._error = e
+
+    def result(self) -> None:
+        """Join it: raises what the stop raised, or if it has not returned
+        within DUE."""
+        self.join(DUE)
+        assert not self.is_alive(), "the stop has not returned"
+        if self._error is not None:
+            raise self._error
+
+
+def stopping_in_background(
+    rt: Runtime, runner: Runner, timeout: float = DUE
+) -> Stopping:
+    """stop_service(*runner*, *timeout*) on a thread of its own, started."""
+    stopping = Stopping(rt, runner, timeout)
+    stopping.start()
+    return stopping
 
 
 class FailsFirstRun(Leaf):
@@ -644,7 +671,7 @@ class TestLifetime:
         assert runner.state == State.FAILED
 
     def test_a_second_stop_of_a_parent_waits_on_the_same_children(
-        self, rt: Runtime
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A stop while its children leave already: both stops are answered
         once the parent has stopped after them."""
@@ -652,13 +679,15 @@ class TestLifetime:
         last = GatedLeaf("last", log)
         parent = Parent("parent", log, kids=(Leaf("first", log), last))
         runner = started(rt, parent)
+        waits = counts_waits(monkeypatch, runner, runner._left)
         first = stopping_in_background(rt, runner)
         assert last.tearing.wait(DUE)
         second = stopping_in_background(rt, runner)
+        # Both stops wait on the parent's leaving, which last still holds up
+        assert wait_until(lambda: len(waits) == 2, DUE)
         last.release.set()
-        for stop in (first, second):
-            stop.join(DUE)
-            assert not stop.is_alive()
+        first.result()
+        second.result()
         assert sorted(log[:2]) == ["first", "last"] and log[2:] == ["parent"]
         assert runner.state == State.STOPPED
 
@@ -677,13 +706,11 @@ class TestLifetime:
         kid.on_state_change(
             lambda _name, _old, new: new == State.STOPPING and stopping.set()
         )
-        first = threading.Thread(target=rt.stop_service, args=(runner, 60.0))
-        first.start()
+        first = stopping_in_background(rt, runner, 60.0)
         assert stopping.wait(DUE)
 
         rt.stop_service(runner, timeout=0.2)
-        first.join(DUE)
-        assert not first.is_alive()
+        first.result()
         assert task.process.detail().exitcode == -signal.SIGTERM
         assert runner.state == State.STOPPED
 
@@ -720,8 +747,9 @@ class TestLifetime:
         with Runtime(MagicMock()) as rt:
             started(rt, parent)
             try:
-                rt.stop(timeout=0.0)
-                assert log == ["first"]
+                rt.stop(timeout=0.0)  # asks every stop, waits for none
+                assert wait_until(lambda: "first" in log, DUE)  # not held by last
+                assert "parent" not in log  # held by last
             finally:
                 last.release.set()
             assert wait_until(lambda: log == ["first", "last", "parent"], DUE)
@@ -812,11 +840,10 @@ class TestFailure:
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
         rt.ready(*parent.runners)  # the child runs: it is the one ignoring the stop
-        stopping = threading.Thread(target=rt.stop_service, args=(runner,))
-        stopping.start()
+        stopping = stopping_in_background(rt, runner, 5.0)
         assert wait_until(lambda: runner.state == State.STOPPING, DUE)
         kid.fail.set()
-        stopping.join(DUE)
+        stopping.result()
         assert runner.state == State.STOPPED
         assert runner.exception is None
 
@@ -856,7 +883,7 @@ class TestChildRestart:
         assert restart.parent is runner
         assert runner.children == (restart,)
         assert runner.state == State.RUNNING
-        assert kid.runs == 2
+        assert wait_until(lambda: kid.runs == 2, DUE)  # RUNNING comes before run()
 
     def test_stopping_the_parent_calls_off_its_childs_restart(
         self, rt: Runtime
@@ -870,7 +897,8 @@ class TestChildRestart:
         assert restarter is not None
         first = parent.runners[0]
         kid.fail.set()
-        assert wait_until(lambda: first.state == State.FAILED, DUE)
+        # Private: the child's restart decided, its backoff under way
+        assert wait_until(lambda: restarter._attempts == 1, DUE)
         rt.stop_service(runner)
         with pytest.raises(StoppedError):
             restarter.wait(DUE)

@@ -225,7 +225,10 @@ class Server:
                 "Configure IPC with .subprocess.with_ipc() first."
             )
         runner = self._current()
-        if runner is not None and self._in_runtime(runner):
+        restarter = self._restarter
+        # Supervised: running, or waiting out a restart's backoff with no runner
+        supervised = restarter is not None and restarter.active
+        if supervised or (runner is not None and self._in_runtime(runner)):
             raise RuntimeError("Server subprocess is already running")
 
     def _current(self) -> Runner | None:
@@ -344,6 +347,7 @@ class Server:
         current = self._current()
         runner = current if current is not None else self._spawned(runtime)
         self._runner = None
+        self._restarter = None  # supervision ends here; its backoff, at once
         own, self._own_runtime = self._own_runtime, None
         try:
             # No runtime: a stop() during the start stopped the server's own,

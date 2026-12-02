@@ -64,19 +64,28 @@ class Parent(Service):
 
 
 class Ends:
-    """The order in which the tree's services reach an end state."""
+    """The end states the tree's services reach, and whether every child had
+    ended when the parent did: read off the runners at the parent's end, as a
+    runner is final before its hooks are told."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.order: list[tuple[str, State]] = []
+        self.children: list[Runner] = []
+        self.children_final_at_parent_end: bool | None = None
 
     def watch(self, runner: Runner) -> None:
         runner.on_state_change(self._on_change)
 
     def _on_change(self, name: str, _old: State, new: State) -> None:
-        if new in ENDS:
-            with self._lock:
-                self.order.append((name, new))
+        if new not in ENDS:
+            return
+        with self._lock:
+            self.order.append((name, new))
+            if name == "parent":
+                self.children_final_at_parent_end = not any(
+                    child.is_alive() for child in self.children
+                )
 
 
 def tree_round(r: Round) -> None:
@@ -92,6 +101,7 @@ def tree_round(r: Round) -> None:
         ends.watch(runner)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
+        ends.children = list(parent.runners)
         for child in parent.runners:
             ends.watch(child)
         _actors(r, rt, runner, kids)
@@ -119,13 +129,12 @@ def _actors(r: Round, rt: Runtime, runner: Runner, kids: list[Kid]) -> None:
 
 
 def _check(ends: Ends, runner: Runner) -> None:
-    """No child ends after its parent; the parent ends once, stopped: its
-    children failing does not fail it."""
+    """Every child ends once, and had ended when its parent did; the parent
+    ends once, stopped: its children failing does not fail it."""
     names = [name for name, _ in ends.order]
-    assert "parent" in names, f"the parent never ended: {ends.order}"
-    parent_at = names.index("parent")
-    for name in names[parent_at + 1 :]:
-        assert name == "parent", f"{name} ended after its parent: {ends.order}"
+    for child in ends.children:
+        assert names.count(child.name) == 1, f"{child.name}: {ends.order}"
+    assert ends.children_final_at_parent_end, f"a child outlived it: {ends.order}"
     assert [s for n, s in ends.order if n == "parent"] == [State.STOPPED], ends.order
     assert runner.exception is None, repr(runner.exception)
 

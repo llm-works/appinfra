@@ -18,7 +18,7 @@ from typing import Any
 
 from ..log import Logger
 from ..log.mp import LogQueueListener
-from ..runtime import Chan, StoppedError, StopToken, this_task
+from ..runtime import Chan, StoppedError, StopToken, Task, this_task
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
@@ -67,8 +67,11 @@ class Runtime:
         self._root = StopToken()
         self._cond = Condition()  # guards everything below
         self._services: dict[str, Runner] = {}
-        self._order: list[Runner] = []  # started, in start order
+        # Started and not left, in start order: a dict for O(1) removal
+        self._order: dict[Runner, None] = {}
         self._listeners: dict[Runner, LogQueueListener] = {}
+        # An isolated service's relay, the task its hooks run under
+        self._relays: dict[Runner, Task] = {}
         self._children = _Children(self)
         # What its services' tasks are spawned in, and copy: the handle their
         # runs spawn children through, set once (Service.spawn())
@@ -130,8 +133,9 @@ class Runtime:
             self._check_own(runner)
             left = max(0.0, deadline - time.monotonic())
             if not runner._wait(functools.partial(_came_up_or_left, runner), left):
-                if runner._waiting_on is not None:
-                    raise DependencyNotRunningError(runner.name, runner._waiting_on)
+                waiting = runner._waiting_on  # once: its waiter rewrites it
+                if waiting is not None:
+                    raise DependencyNotRunningError(runner.name, waiting)
                 raise HealthTimeoutError(runner.name, timeout)
             if runner.state not in UP:
                 raise runner._startup_error()
@@ -149,11 +153,21 @@ class Runtime:
         _check_timeout(timeout)
         self._check_own(runner)
         self._halt(runner, timeout)
-        if _runs_on(runner):  # its own hook: the stop it asked follows this
+        if self._runs_on(runner):  # its own hook: the stop it asked follows this
             return
         span = timeout + self._forcing(runner)
         if not runner._wait(runner._left, span):
             raise TimeoutError(f"service '{runner.name}' did not stop in {timeout}s")
+
+    def _runs_on(self, runner: Runner) -> bool:
+        """True if the caller runs in *runner*'s own task, or in the relay of
+        an isolated one: where its hooks run."""
+        try:
+            current = this_task().id
+        except RuntimeError:  # not in a task at all
+            return False
+        tasks = (runner._task, self._relays.get(runner))
+        return any(task is not None and task.id == current for task in tasks)
 
     def _forcing(self, runner: Runner) -> float:
         """Seconds past a stop's timeout until *runner* is seen gone: for a
@@ -251,9 +265,24 @@ class Runtime:
         runner = Runner(service)
         for hook in hooks:
             runner.on_state_change(hook)
+        return self._run(runner, isolate, parent, caller)
+
+    def _run(
+        self,
+        runner: Runner,
+        isolate: bool,
+        parent: Service | None,
+        caller: StopToken | None,
+    ) -> Runner:
+        """Admit *runner*, made and hooked by the caller, and start its task:
+        a caller that must know the runner before it can move makes it."""
         with self._cond:
             self._admit(runner, parent, caller)
-            self._launch(runner, isolate)
+            try:
+                self._launch(runner, isolate)
+            except BaseException:  # its task never started: it never was here
+                self._unadmit(runner)
+                raise
         return runner
 
     def _admit(
@@ -274,7 +303,7 @@ class Runtime:
         if cycle is not None:
             raise CycleError(cycle)
         token = self._root if up is None else up.service.stopping
-        service.stopping = token.child()
+        runner._token = service.stopping = token.child()
         runner._runtime = self
         runner._cond = self._cond
         runner._parent = up
@@ -283,6 +312,18 @@ class Runtime:
                 up._children = []
             up._children.append(runner)
         self._services[runner.name] = runner  # the name read once, by Runner
+
+    def _unadmit(self, runner: Runner) -> None:
+        """Undo _admit() for *runner*, whose task did not start, under the
+        lock: its name, its place among its parent's children, its token in
+        the runtime's tree. It is as never spawned."""
+        del self._services[runner.name]
+        parent = runner._parent
+        if parent is not None and parent._children is not None:
+            parent._children.remove(runner)
+        _token_of(runner).detach()
+        runner._runtime = None
+        runner._parent = None
 
     def _parent_of(self, parent: Service, caller: StopToken | None) -> Runner:
         """The runner of *parent*, whose run spawns a child from the task
@@ -314,7 +355,9 @@ class Runtime:
         service, name = runner.service, runner.name
         if isolate:
             launch = self._process_launcher(runner)
-            self._tasks.spawn(relay, self, runner, launch, name=name, token=self._root)
+            self._relays[runner] = self._tasks.spawn(
+                relay, self, runner, launch, name=name, token=self._root
+            )
         else:
             # Under the lock (_spawn()): the context is entered by one at a time
             run = run_loop if isinstance(service, AsyncService) else run_thread
@@ -372,7 +415,7 @@ class Runtime:
         """
         if not runner.service.depends_on:  # nothing to wait for, nor to wake
             return self._may_start(runner)
-        wake = runner.service.stopping._on_stop(self._changed)
+        wake = _token_of(runner)._on_stop(self._changed)
         try:
             with self._cond:
                 self._cond.wait_for(lambda: self._deps_ready(runner) is not None)
@@ -389,7 +432,7 @@ class Runtime:
         """
         if not runner.service.depends_on:
             return self._may_start(runner)
-        wake = runner.service.stopping._on_stop(self._changed)
+        wake = _token_of(runner)._on_stop(self._changed)
         try:
             await self._cond.await_for(lambda: self._deps_ready(runner) is not None)
             with self._cond:
@@ -400,7 +443,7 @@ class Runtime:
     def _may_start(self, runner: Runner) -> bool:
         """True unless *runner* was stopped, or the runtime began to stop: a
         service not started by then never starts."""
-        return not (runner.service.stopping.is_set() or self._closing)
+        return not (_token_of(runner).is_set() or self._closing)
 
     def _deps_ready(self, runner: Runner) -> bool | None:
         """Under the lock: True once every dependency of *runner* runs, False
@@ -420,38 +463,51 @@ class Runtime:
     def _started(self, runner: Runner) -> None:
         """*runner* begins its setup: it stops in this order's reverse."""
         with self._cond:
-            self._order.append(runner)
+            self._order[runner] = None
 
     def _changed(self) -> None:
         """A service moved: wake the dependency waits."""
         with self._cond:
             self._cond.notify_all()
 
-    def _fail(self, runner: Runner, error: BaseException) -> None:
+    def _fail(self, runner: Runner, error: BaseException) -> bool:
         """End *runner*'s run as failed with *error* (unless failed already),
         without a stop's STOPPING: its token, and its task, which an async run
-        is cancelled through and a process must end within the stop
-        timeout."""
-        if runner._err is None:
-            runner._err = error
-        runner.service.stopping.stop()
+        is cancelled through and a process must end within the stop timeout.
+        A run already ending, or ended, is left as its end says.
+
+        Returns:
+            True if it failed the run.
+        """
+        token = _token_of(runner)
+        with self._cond:
+            if runner._ended or token.is_set():
+                return False
+            if runner._err is None:
+                runner._err = error
+        token.stop()
         task = runner._task
         if task is not None:
             task.stop(self._tasks.config.stop_timeout)
+        return True
 
     def _halt(self, runner: Runner, timeout: float) -> None:
         """Tell *runner* and its children to stop: STOPPING, their tokens, and
         their tasks, which a process must end within *timeout*. A second stop
         of an async run cancels it no more: that would interrupt its
-        cleanup; a process is forced within the second's timeout too."""
-        runner._stop_asked = True
-        first = runner._move_if(_LIVE, State.STOPPING)
-        runner.service.stopping.stop()
-        task = runner._task
-        if task is not None and (first or task.process is not None):
-            task.stop(timeout)
-        for child in runner.children:
-            self._halt(child, timeout)
+        cleanup; a process is forced within the second's timeout too. Its own
+        token: one that has left stops nothing of a later run. A worklist, as
+        StopToken.stop() walks its tree: no depth stops it partway."""
+        pending = [runner]
+        while pending:
+            each = pending.pop()
+            each._stop_asked = True
+            first = each._move_if(_LIVE, State.STOPPING)
+            _token_of(each).stop()
+            task = each._task
+            if task is not None and (first or task.process is not None):
+                task.stop(timeout)
+            pending.extend(each.children)
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
         """*runner*'s run has ended: tell its children to stop. Returns them,
@@ -468,10 +524,12 @@ class Runtime:
         with self._cond:
             if self._services.get(runner.name) is runner:
                 del self._services[runner.name]
+            self._order.pop(runner, None)
             parent = runner._parent
             if parent is not None and runner in (parent._children or ()):
                 parent._children.remove(runner)  # type: ignore[union-attr]
             listener = self._listeners.pop(runner, None)
+            self._relays.pop(runner, None)
             runner._task = None
             old = runner._set(state, final=True)
             self._cond.notify_all()
@@ -512,18 +570,17 @@ class _Children:
         )
 
 
+def _token_of(runner: Runner) -> StopToken:
+    """*runner*'s own token, set at its admission: its service's stopping
+    then, not necessarily now."""
+    token = runner._token
+    assert token is not None, "an admitted runner has its token"
+    return token
+
+
 def _came_up_or_left(runner: Runner) -> bool:
     """True once *runner* has come up, or will not: what ready() waits for."""
     return runner.state in UP or runner._ended or runner._abandoned
-
-
-def _runs_on(runner: Runner) -> bool:
-    """True if the caller runs in *runner*'s own task, as its hooks may."""
-    task = runner._task
-    try:
-        return task is not None and this_task().id == task.id
-    except RuntimeError:  # not in a task at all
-        return False
 
 
 def _cycle(service: Service, services: dict[str, Runner]) -> list[str] | None:
