@@ -1034,9 +1034,13 @@ class TestSupervision:
         svc = FailsOnRelease(fails=1)
         restarter = Restarter(rt, RestartPolicy(backoff=0.0))
         call_off = restarter._call_off
+        # Holds the backoff task's call-off until wait() has answered: what
+        # wait() reports is then the outcome spawn() set, nothing later
+        observed = threading.Event()
 
         def after_the_end() -> None:  # Private: the backoff task's call-off
             assert _wait_until(restarter._done.is_set)  # the halted run ended it
+            observed.wait(5.0)
             call_off()
 
         restarter._call_off = after_the_end  # type: ignore[method-assign]
@@ -1045,9 +1049,12 @@ class TestSupervision:
         assert svc.parked.wait(5.0)
         svc.release()
 
-        with pytest.raises(StoppedError, match="called off"):
-            restarter.wait(5.0)  # the timeout is the failure path
-        assert len(admitted) == 2
+        try:
+            with pytest.raises(StoppedError, match="called off"):
+                restarter.wait(5.0)  # the timeout is the failure path
+            assert len(admitted) == 2
+        finally:
+            observed.set()
 
     def test_each_runner_is_published_before_it_can_move(self, rt, monkeypatch):
         """Its hooks may fire as soon as its task starts: by then the
