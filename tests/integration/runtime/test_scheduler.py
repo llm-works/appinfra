@@ -35,6 +35,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.scheduler.scheduler import _Job, _Worker
+from appinfra.runtime.scheduler.worker import work
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -235,6 +236,152 @@ class TestPlacement:
         assert second.wait(DUE) == first.wait(DUE)
 
 
+def dedicated(sched: Scheduler) -> list[Any]:
+    """The workers of process=True jobs, as the scheduler's load shows them."""
+    return [w for w in sched.load().workers if w.dedicated]
+
+
+def dedicated_alive(sched: Scheduler) -> list[Any]:
+    """The workers of process=True jobs whose process task has not ended yet:
+    a retiring one is gone from the load at once, but stays until it exits."""
+    # Private: the load omits retiring workers. Copied in one call, as the
+    # runtime loop may pop a worker while this thread reads them
+    workers = list(sched._workers.values())
+    return [w for w in workers if w.dedicated_job is not None]
+
+
+def gated_work(*args: Any) -> None:
+    """A worker that starts serving only once the scheduler has closed it: its
+    ready comes after anything done to it while it starts."""
+    control = args[2]
+    for _ in control:  # until closed
+        pass
+    work(*args)
+
+
+class GatedWorkers(Scheduler):
+    """Workers ready only once closed, for a cancel that lands before ready."""
+
+    _worker = staticmethod(gated_work)  # Private: the call each worker runs
+
+
+def dedicated_exits(*args: Any) -> None:
+    """A worker that exits before it is ready if it is a process=True job's,
+    whose slots leave one lane empty, and serves as any other if shared."""
+    if 0 in args[4]:
+        os._exit(3)
+    work(*args)
+
+
+class DedicatedWorkersExit(Scheduler):
+    """Shared workers start as usual; every dedicated one dies before ready."""
+
+    _worker = staticmethod(dedicated_exits)  # Private: the call each worker runs
+
+
+class RetiresEveryWorker(SchedulerPolicy):
+    """A policy of one's own that names every worker to retire, dedicated
+    ones included, and asks again every 10 ms: the scheduler retires while a
+    process=True job's worker still starts, which takes far longer."""
+
+    def retire(self, load: SchedulerLoad) -> list[int]:
+        return [w.id for w in load.workers]
+
+    def next_check(self, load: SchedulerLoad) -> float | None:
+        return 0.01
+
+
+class TestProcessJobs:
+    """spawn(process=True): a worker process of the job's own, as
+    Runtime.spawn(process=True) gives a task one, outside max_workers."""
+
+    def test_it_starts_beyond_max_workers(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        shared = sched.spawn(held, report, gate)
+        (shared_pid,) = drain(report, 1)
+        own = sched.spawn(pid, process=True).wait(DUE)
+        assert own not in (shared_pid, os.getpid())
+        gate.close()
+        assert shared.wait(DUE) == shared_pid
+
+    def test_no_other_job_is_placed_on_its_worker(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=2)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        own = sched.spawn(held, report, gate, process=True)
+        (own_pid,) = drain(report, 1)
+        others = [sched.spawn(aheld, report, gate) for _ in range(3)]
+        assert own_pid not in drain(report, 3)
+        (worker,) = dedicated(sched)
+        assert [worker.free(lane) for lane in SchedulerLane] == [0, 0]
+        gate.close()
+        for t in [own, *others]:
+            t.wait(DUE)
+
+    def test_its_worker_exits_once_its_job_ends(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        assert sched.spawn(apid, process=True).wait(DUE) != os.getpid()
+        until(lambda: not dedicated_alive(sched))
+
+    def test_cancelled_running_its_worker_goes_with_it(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=True)
+        drain(report, 1)
+        task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        until(lambda: not dedicated_alive(sched))
+
+    def test_cancelled_before_ready_its_worker_ends_and_it_never_runs(
+        self, rt: Runtime
+    ) -> None:
+        sched = GatedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=0))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=True)
+        until(lambda: bool(dedicated(sched)))
+        task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        until(lambda: not sched._workers)  # Private: its process task has ended
+        assert len(report) == 0
+
+    def test_a_policy_cannot_retire_its_worker(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, RetiresEveryWorker(max_workers=1, min_workers=0))
+        assert sched.spawn(pid, process=True).wait(DUE) != os.getpid()
+
+    def test_its_worker_dead_before_ready_fails_it(self, rt: Runtime) -> None:
+        """Never sent, the job is in no worker's jobs: it fails all the same."""
+        sched = NoWorkerStarts(rt, SchedulerPolicy(max_workers=1, min_workers=0))
+        with pytest.raises(ProcessExitError):
+            sched.spawn(pid, process=True).wait(DUE)
+
+    def test_dedicated_deaths_before_ready_leave_the_scheduler_running(
+        self, rt: Runtime
+    ) -> None:
+        """The limit on workers ending before ready is the shared workers':
+        a dedicated one's death fails its job alone, however many in a row."""
+        sched = DedicatedWorkersExit(rt, SchedulerPolicy(max_workers=1))
+        until(lambda: any(w.ready for w in sched.load().workers))
+        for _ in range(3):
+            with pytest.raises(ProcessExitError):
+                sched.spawn(pid, process=True).wait(DUE)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+
+    def test_its_death_fails_only_its_job(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        shared = sched.spawn(held, report, gate)
+        (shared_pid,) = drain(report, 1)
+        with pytest.raises(ProcessExitError):
+            sched.spawn(dies, process=True).wait(DUE)
+        gate.close()
+        assert shared.wait(DUE) == shared_pid
+
+
 class TestScaling:
     def test_min_workers_start_with_the_scheduler(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=4, min_workers=2)
@@ -367,9 +514,9 @@ class NoWorkerStarts(Scheduler):
         self.started = 0
         super().__init__(rt, policy)
 
-    def _start_worker(self) -> None:
+    def _start_worker(self, dedicated_job: _Job | None = None) -> None:
         self.started += 1
-        super()._start_worker()
+        super()._start_worker(dedicated_job)
 
 
 class TestCancel:
@@ -504,10 +651,11 @@ class TestRefused:
         sched = scheduler(rt, max_workers=1)
         lane: Chan[Any] = Chan(1)
         worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
         )
         items = [1, 2]
-        sched._send(_Job(1, identity, (items,), SchedulerLane.SYNC), worker)  # Private
+        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False)  # Private
+        sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, _, (sent,) = lane.recv(timeout=0)
         assert sent == [1, 2]
@@ -521,11 +669,11 @@ class TestRefused:
         sched = scheduler(rt, max_workers=1)
         lane: Chan[Any] = Chan(1)
         worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        sched._send(_Job(1, fn, (), SchedulerLane.SYNC), worker)  # Private
+        sched._send(_Job(1, fn, (), SchedulerLane.SYNC, False), worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, sent, _ = lane.recv(timeout=0)
         assert sent.args == ([1, 2],)

@@ -668,9 +668,13 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None)` returns a `Task` at once, a task of the scheduling
-  runtime: `wait()`, `await`, `done=` as any. Its `cancel()` takes a queued job out of the queue,
-  or tells the worker to stop a running one, and ends the `Task` at once
+- `spawn(fn, *args, name=None, done=None, process=False)` returns a `Task` at once, a task of the
+  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` takes a queued job out of
+  the queue, or tells the worker to stop a running one, and ends the `Task` at once
+- `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
+  a task one: started for it at once, outside `max_workers`, given no other job, and retired as
+  the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
+  `dedicated` set and no free slot
 - in its worker, a job is a task on the worker's runtime: a plain function on a thread there, a
   coroutine function on its loop. Its error comes back with the worker's traceback as a note
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
@@ -697,6 +701,9 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `start(load)` | up to `min_workers` (1), then one worker per job queued that no slot will take, up to `max_workers` (every core but one) |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no job coming or ending |
+
+The counts are of the shared workers, `SchedulerLoad.shared`: a `process=True` job's worker is
+the scheduler's to start and retire, and the default answers leave it out.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once: it runs on the

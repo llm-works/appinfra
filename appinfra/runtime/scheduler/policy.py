@@ -34,10 +34,16 @@ class WorkerLoad:
     slots: Mapping[Lane, int]  # jobs it runs at once, per lane
     running: Mapping[Lane, int]  # jobs it runs now, per lane
     idle_since: float | None  # when it last ran no job; None while it runs one
+    # Started for one spawn(process=True) job, which alone runs on it: outside
+    # max_workers, never placed on, retired as its job ends
+    dedicated: bool = False
 
     def free(self, lane: Lane) -> int:
-        """Slots of *lane* it can take a job in now: none until it is ready."""
-        return self.slots[lane] - self.running[lane] if self.ready else 0
+        """Slots of *lane* it can take a job in now: none until it is ready,
+        and none ever on a dedicated worker."""
+        if not self.ready or self.dedicated:
+            return 0
+        return self.slots[lane] - self.running[lane]
 
     @property
     def busy(self) -> int:
@@ -59,6 +65,11 @@ class Load:
         """Workers started whose process is not ready yet."""
         return sum(1 for w in self.workers if not w.ready)
 
+    @property
+    def shared(self) -> tuple[WorkerLoad, ...]:
+        """The workers jobs are placed on: every one but the dedicated."""
+        return tuple(w for w in self.workers if not w.dedicated)
+
 
 def _cores_but_one() -> int:
     """Every core this process may run on but one, which the scheduling
@@ -77,7 +88,9 @@ class Policy:
     slot; a worker starts for each job no slot takes, up to *max_workers*;
     *min_workers* always run; a worker idle for *idle_timeout* seconds beyond
     those retires, the newest first. A sync job takes one of *sync_slots* per
-    worker, an async job one of *async_slots*.
+    worker, an async job one of *async_slots*. The counts are of the shared
+    workers (Load.shared): a spawn(process=True) job's worker is its own,
+    started and retired by the scheduler, outside them.
 
     The Scheduler calls these methods on its runtime's event loop thread, but
     lane() on the thread that spawns: each answers from its arguments at once,
@@ -118,7 +131,7 @@ class Policy:
         """The worker the first job waiting in *lane* goes to: the least busy
         ready one with a free slot, the oldest of equals; None keeps it
         waiting. Asked while it returns a worker and jobs wait."""
-        free = [w for w in load.workers if w.free(lane) > 0]
+        free = [w for w in load.shared if w.free(lane) > 0]
         if not free:
             return None
         return min(free, key=lambda w: (w.busy, w.id)).id
@@ -127,20 +140,23 @@ class Policy:
         """How many workers to start now: up to *min_workers*, then one for
         each job waiting that no slot will take, counting the slots of the
         workers starting, up to *max_workers*."""
-        live = len(load.workers)
+        shared = load.shared
+        live = len(shared)
         if live < self.min_workers:
             return self.min_workers - live
+        starting = sum(1 for w in shared if not w.ready)
         need = 0
         for lane, slots in self.slots().items():
-            waiting = load.queued[lane] - load.starting * slots
+            waiting = load.queued[lane] - starting * slots
             need = max(need, math.ceil(waiting / slots))
         return max(0, min(self.max_workers - live, need))
 
     def retire(self, load: Load) -> list[int]:
         """The workers to retire now: idle for *idle_timeout* seconds, beyond
         *min_workers*, the newest first, so the oldest keep running."""
-        extra = len(load.workers) - self.min_workers
-        idle = [w for w in load.workers if self._expired(w, load.now)]
+        shared = load.shared
+        extra = len(shared) - self.min_workers
+        idle = [w for w in shared if self._expired(w, load.now)]
         idle.sort(key=lambda w: w.id, reverse=True)
         return [w.id for w in idle[: max(0, extra)]]
 
@@ -148,11 +164,12 @@ class Policy:
         """Seconds until retire() may answer otherwise with no job coming or
         ending: the soonest an idle worker beyond *min_workers* times out;
         None while none could."""
-        if len(load.workers) <= self.min_workers:
+        shared = load.shared
+        if len(shared) <= self.min_workers:
             return None
         ends = [
             w.idle_since + self.idle_timeout - load.now
-            for w in load.workers
+            for w in shared
             if w.ready and w.idle_since is not None
         ]
         return max(0.0, min(ends)) if ends else None
