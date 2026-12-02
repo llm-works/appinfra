@@ -3,7 +3,8 @@
 
 """Scheduler: jobs run in worker processes, so the process that schedules them
 only coordinates. The home of every channel its workers use, and every
-child's link, are served there; work that held its GIL would slow every worker down.
+child's link, are served there; work that held its GIL would slow every
+worker down.
 
 Its state lives on the runtime's event loop thread: the task serving the
 workers' events and each job's task both run there, so no lock guards it."""

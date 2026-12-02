@@ -166,7 +166,7 @@ class TestCrossing:
     def test_a_childs_runtime_reports_its_task_ends_on_a_chan_of_the_parent(
         self, rt: Runtime
     ) -> None:
-        """done= takes the child's proxy of a process Chan: a loop task's end
+        """done= takes the child's proxy of the parent's Chan: a loop task's end
         is sent from the loop, where a proxy cannot send without waiting."""
         done: Chan[TaskDone] = Chan(2)
         quit_: Chan[bool] = Chan(1)
@@ -298,13 +298,6 @@ class TestEnds:
             t.wait(timeout=DUE)
 
 
-def ask_plain(requests: Chan[tuple[str, Chan[str]]]) -> str:
-    """As ask(), its reply Chan made with no arguments."""
-    reply: Chan[str] = Chan(1)
-    requests.send(("ping", reply), timeout=DUE)
-    return reply.recv(timeout=DUE)
-
-
 def receive_error(inbox: Chan[Any]) -> str:
     """The name of the error this child's receive raised; '' if none."""
     try:
@@ -314,24 +307,9 @@ def receive_error(inbox: Chan[Any]) -> str:
     return ""
 
 
-class TestByDefault:
-    """A Chan made with no arguments crosses; its values are copied only as
-    they cross."""
-
-    def test_a_chan_crosses_to_a_child(self, rt: Runtime) -> None:
-        out: Chan[str] = Chan(1)
-        t = rt.spawn(greet, out, process=True)
-        assert out.recv(timeout=DUE) == "hello"
-        t.wait(timeout=DUE)
-
-    def test_a_reply_chan_of_the_child_is_answered_by_the_parent(
-        self, rt: Runtime
-    ) -> None:
-        requests: Chan[tuple[str, Chan[str]]] = Chan(1)
-        t = rt.spawn(ask_plain, requests, process=True)
-        message, reply = requests.recv(timeout=DUE)
-        reply.send(message + "-pong", timeout=DUE)
-        assert t.wait(timeout=DUE) == "ping-pong"
+class TestCopies:
+    """A value is copied only as it crosses; one that cannot cross fails
+    where it does."""
 
     @pytest.mark.parametrize(
         "value",

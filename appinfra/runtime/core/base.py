@@ -121,8 +121,8 @@ class _Runtime:
                 module level, and process creation goes under ``if __name__ ==
                 "__main__":``. Its result or exception comes back pickled; an
                 exception carries the child's traceback as a note, which a
-                done channel in another process keeps. The child starts with a fresh
-                context: it does not see the spawner's contextvars;
+                done channel in another process keeps. The child starts with
+                a fresh context: it does not see the spawner's contextvars;
                 this_task() works there, as the child sets it up itself. The
                 child's token stops with the task's, or once the parent is
                 gone. A child that exits without an outcome fails the task

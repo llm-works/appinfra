@@ -8,10 +8,10 @@
 A ``Chan(n)`` lives in the process that made it, its home; handed to a process
 task, it arrives in the child as the same Chan, and the child uses it as the
 parent does. A value is copied only as it crosses: a receiver in the home gets
-the value itself, one in a child a copy. Each example is a function, from a child sending to a
-child's own tasks reporting their ends; main() runs them in order. A child's
-function is defined at module level, as the child finds it in this module by
-name.
+the value itself, one in a child a copy. Each example is a function, from a
+child sending to a child's own tasks reporting their ends; main() runs them in
+order. A child's function is defined at module level, as the child finds it in
+this module by name.
 """
 
 import math

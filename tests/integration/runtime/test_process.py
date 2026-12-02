@@ -185,11 +185,9 @@ class TestOutcome:
             t.wait(timeout=30.0)
         assert any("in fails" in note for note in caught.value.__notes__)
 
-    def test_the_childs_traceback_survives_a_done_process_chan(
-        self, rt: Runtime
-    ) -> None:
-        """A process Chan pickles the end again: the traceback, a note on the
-        error, comes along."""
+    def test_the_childs_traceback_reaches_a_done_chan(self, rt: Runtime) -> None:
+        """The outcome comes back from the child pickled: the traceback, a
+        note on the error, comes along to the end on the done Chan."""
         done: Chan[TaskDone] = Chan(1)
         rt.spawn(fails, "no", done=done, process=True)
         end = done.recv(timeout=30.0)
@@ -241,11 +239,11 @@ class TestOutcome:
         finally:
             gc.enable()
 
-    def test_an_exit_without_an_outcome_reaches_a_done_process_chan_as_itself(
+    def test_an_exit_without_an_outcome_reaches_a_done_chan_as_itself(
         self, rt: Runtime
     ) -> None:
-        """On a process Chan the end is pickled again: the receiver gets the
-        same ProcessExitError, with its exit code, as a waiter would."""
+        """The receiver of the end gets the same ProcessExitError, with its
+        exit code, as a waiter would."""
         done: Chan[TaskDone] = Chan(1)
         rt.spawn(exits_hard, 3, done=done, process=True)
         end = done.recv(timeout=30.0)
