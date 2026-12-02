@@ -285,13 +285,13 @@ class Scheduler:
 
     def _send(self, job: _Job, w: _Worker) -> None:
         """Hand *job* to *w*: its lane has room, as it has a slot free. Its
-        arguments go as a copy made here: one that does not pickle, or does
-        not unpickle, fails the job here, not in the worker's receive, where
-        the job would be lost with them; and a caller changing them later
-        changes nothing sent."""
+        function and arguments go as a copy made here: one that does not
+        pickle, or does not unpickle, fails the job here, not in the worker's
+        receive, where the job would be lost with them; and a caller changing
+        them later, a partial's bound list say, changes nothing sent."""
         try:
-            args = _copied(job.args)
-            w.lanes[job.lane].send((job.id, job.fn, args), timeout=0)
+            fn, args = _copied((job.fn, job.args))
+            w.lanes[job.lane].send((job.id, fn, args), timeout=0)
         except TimeoutError:
             raise
         except Exception as e:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import threading
 import time
@@ -484,6 +485,24 @@ class TestRefused:
         _, _, (sent,) = lane.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
+
+    def test_a_function_changed_after_dispatch_is_not_what_is_sent(
+        self, rt: Runtime
+    ) -> None:
+        """As the arguments: a callable that carries state, a partial over a
+        list here, goes as a copy made at dispatch too."""
+        sched = scheduler(rt, max_workers=1)
+        lane: Chan[Any] = Chan(1)
+        worker = _Worker(  # Private: a worker whose lane nobody takes from
+            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}
+        )
+        items = [1, 2]
+        fn = functools.partial(identity, items)
+        sched._send(_Job(1, fn, (), SchedulerLane.SYNC), worker)  # Private
+        items.append(threading.Lock())  # after dispatch: it would not pickle
+        _, sent, _ = lane.recv(timeout=0)
+        assert sent.args == ([1, 2],)
+        assert sent.args[0] is not items
 
 
 class FirstWorkerOnly(SchedulerPolicy):
