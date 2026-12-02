@@ -13,7 +13,7 @@ from typing import Any
 from ..runtime import StoppedError, StopToken, this_task
 from .base import Service
 from .runner import Runner
-from .runtime import Runtime
+from .runtime import Runtime, _Children
 from .state import RestartPolicy, State, StateHook
 
 # The states of a run that had come up before it failed
@@ -26,18 +26,38 @@ class Restarter:
     attempt that fails in turn, up to max_retries; an attempt reaching
     RUNNING starts the count over. A failed first start is not restarted.
 
+    Made on a Runtime, it spawns a service of the runtime; made in a run on
+    its service, it spawns a child of that run, and the run's end calls off a
+    restart still to come.
+
     Example:
         restarter = Restarter(rt, RestartPolicy(max_retries=5))
         restarter.spawn(Database(lg, cfg))
         ...
         restarter.stop()  # no restart from now on
+
+        def run(self) -> None:  # in a service: its child, restarted
+            Restarter(self, RestartPolicy()).spawn(Fetcher(self.lg, site))
     """
 
-    def __init__(self, rt: Runtime, policy: RestartPolicy) -> None:
-        self._rt = rt
+    def __init__(self, where: Runtime | Service, policy: RestartPolicy) -> None:
+        """A restarter spawning into *where*, the runtime or the run of a
+        service.
+
+        Raises:
+            RuntimeError: If *where* is a service not in a runtime here, as
+                Service.spawn() raises.
+        """
+        if isinstance(where, Runtime):
+            self._rt, self._parent, scope = where, None, where._root
+        else:
+            spawner = where._children_spawner()
+            assert isinstance(spawner, _Children)
+            self._rt, self._parent, scope = spawner._runtime, where, where.stopping
         self._policy = policy
-        # Stopped, by stop() or the runtime's: no more restarts
-        self._token: StopToken = rt._root.child()
+        # Stopped by stop(), the runtime's, or the end of the run spawned in:
+        # no more restarts
+        self._token: StopToken = scope.child()
         self._attempts: int | None = None  # in an episode: attempts made
         self._runner: Runner | None = None
         self._done = threading.Event()  # the service ended, no restart to follow
@@ -71,14 +91,18 @@ class Restarter:
         isolate: bool = False,
         hooks: tuple[StateHook, ...] = (),
     ) -> Runner:
-        """Spawn *service* in the runtime, *hooks* on this runner and on each
-        restart's.
+        """Spawn *service* where this restarter spawns, *hooks* on this runner
+        and on each restart's.
 
         Raises:
-            As Runtime.spawn().
+            StoppedError: Once the restarter is stopped, or the run it spawns
+                in has ended.
+            As Runtime.spawn(), or as Service.spawn() in a run.
         """
+        if self._token.is_set():
+            raise StoppedError("the restarter is stopped")
         watch = functools.partial(self._on_state, service, isolate, hooks)
-        runner = self._rt._spawn(service, isolate, None, None, (*hooks, watch))
+        runner = self._rt._spawn(service, isolate, self._parent, None, (*hooks, watch))
         self._runner = runner
         return runner
 
@@ -147,7 +171,7 @@ class Restarter:
             return
         try:
             self.spawn(service, isolate=isolate, hooks=hooks)
-        except RuntimeError:  # the runtime stopped meanwhile
+        except (RuntimeError, StoppedError):  # the runtime or the run stopping
             self._call_off()
 
     def _call_off(self) -> None:

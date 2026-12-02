@@ -17,7 +17,6 @@ from appinfra.log import Logger
 from appinfra.runtime import StoppedError
 from appinfra.service import (
     AsyncService,
-    ChildFailedError,
     RunError,
     Runner,
     Runtime,
@@ -296,22 +295,6 @@ class TestResult:
             assert done.wait(DUE), "result(timeout=0) waited on the busy runtime"
         finally:
             hold.set()
-
-    def test_a_parent_failed_by_a_child_raises_child_failed(self, rt: Runtime) -> None:
-        class FailsItsChild(Service):
-            _lg = MagicMock()
-
-            @property
-            def name(self) -> str:
-                return "parent"
-
-            def run(self) -> None:
-                self.spawn(Fails())
-                self.stopping.wait()
-
-        runner = rt.spawn(FailsItsChild())
-        with pytest.raises(ChildFailedError):
-            runner.result(timeout=DUE)
 
     def test_the_result_outlives_the_runtime(self) -> None:
         """Collected after the runtime stopped: every service has left, and

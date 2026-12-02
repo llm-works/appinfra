@@ -17,13 +17,13 @@ from appinfra.log import Logger
 from appinfra.runtime import StoppedError, this_task
 from appinfra.service import (
     AsyncService,
-    ChildFailedError,
     Restarter,
     RestartPolicy,
     RunError,
     Runner,
     Runtime,
     Service,
+    SetupError,
     State,
 )
 from tests.helpers.service.runner import wait_until
@@ -734,81 +734,53 @@ class TestLifetime:
         assert runner.state == State.RUNNING
 
 
-def failed_states(runner: Runner) -> list[State]:
-    """The FAILED states *runner* moves to from now on, recorded as they come."""
-    seen: list[State] = []
-    runner.on_state_change(
-        lambda _name, _old, new: seen.append(new) if new == State.FAILED else None
-    )
-    return seen
-
-
 class TestFailure:
-    """A child that fails fails its parent's run, with ChildFailedError; what
-    follows for the parent is its own: a Restarter, or nothing."""
+    """A child's failure is its own, as any service's: it leaves FAILED, and
+    its parent runs on unless its run acts on it."""
 
-    def test_a_child_failing_for_good_fails_its_parent(self, rt: Runtime) -> None:
+    def test_a_failing_child_leaves_its_parent_running(self, rt: Runtime) -> None:
         kid = FailsWhenTold("kid", [])
         parent = SpawnsOnFirstRun("parent", (kid,))
-        runner = rt.spawn(parent)
-        rt.ready(runner)
-        assert parent.spawned.wait(DUE)
+        runner = started(rt, parent)
+        child = parent.runners[0]
         kid.fail.set()
-        assert wait_until(lambda: runner.state == State.FAILED, DUE)
-        error = runner.exception
-        assert isinstance(error, ChildFailedError)
-        assert error.child == "kid"
-        assert isinstance(error.error, RuntimeError)
-        assert "told to fail" in str(error)
-        assert wait_until(lambda: rt.services == {}, DUE)
+        with pytest.raises(RuntimeError, match="told to fail"):
+            child.result(timeout=DUE)
+        assert child.state == State.FAILED
+        assert runner.state == State.RUNNING
+        assert runner.exception is None
+        assert runner.children == ()
 
-    def test_a_parent_its_restarter_restarts_comes_back_without_children(
+    def test_a_child_whose_start_fails_leaves_its_parent_running(
         self, rt: Runtime
     ) -> None:
-        kid = FailsWhenTold("kid", [])
-        parent = SpawnsOnFirstRun("parent", (kid,))
-        restarter = Restarter(rt, RestartPolicy(backoff=0.0))
-        first = restarter.spawn(parent)
-        rt.ready(first)
-        assert parent.spawned.wait(DUE)
-        kid.fail.set()
-        assert wait_until(lambda: parent.runs == 2, DUE)
-        restart = restarter.runner
-        assert restart is not None and restart is not first
-        rt.ready(restart)
-        assert restart.children == ()
-        assert "kid" not in rt.services
-
-    def test_a_child_whose_start_fails_fails_its_parent(self, rt: Runtime) -> None:
         parent = SpawnsOnFirstRun("parent", (FailsSetup("kid", []),))
         runner = rt.spawn(parent)
-        assert wait_until(lambda: runner.state == State.FAILED, DUE)
-        error = runner.exception
-        assert isinstance(error, ChildFailedError)
-        assert error.child == "kid"
-
-    def test_children_failing_together_fail_their_parent_once(
-        self, rt: Runtime
-    ) -> None:
-        first, second = FailsWhenTold("first", []), FailsWhenTold("second", [])
-        second.fail = first.fail  # one event releases both
-        parent = SpawnsOnFirstRun("parent", (first, second))
-        runner = rt.spawn(parent)
         rt.ready(runner)
         assert parent.spawned.wait(DUE)
-        seen = failed_states(runner)
-        first.fail.set()
-        assert wait_until(lambda: rt.services == {}, DUE)
-        assert seen == [State.FAILED]
-        error = runner.exception
-        assert isinstance(error, ChildFailedError)
-        assert error.child in ("first", "second")
+        with pytest.raises(SetupError):
+            parent.runners[0].result(timeout=DUE)
+        assert runner.state == State.RUNNING
 
-    def test_a_parent_waiting_on_its_child_still_fails_with_child_failed(
+    def test_a_failed_run_is_logged(self, rt: Runtime) -> None:
+        kid = FailsWhenTold("kid", [])
+        parent = SpawnsOnFirstRun("parent", (kid,))
+        started(rt, parent)
+        child = parent.runners[0]
+        kid.fail.set()
+        assert wait_until(lambda: child.state == State.FAILED, DUE)
+        logged = [
+            c.kwargs["extra"]
+            for c in kid.lg.warning.call_args_list
+            if c.args == ("service failed",)
+        ]
+        assert logged == [{"service": "kid", "exception": child.exception}]
+
+    def test_a_parent_waiting_on_its_child_fails_with_the_childs_error(
         self, rt: Runtime
     ) -> None:
         """The parent's run waits on the child's result, which raises the
-        child's error out of it: the run fails as the child failed it."""
+        child's error out of it: the run fails with it, as it chose to."""
         kid = FailsWhenTold("kid", [])
 
         class Waits(Service):
@@ -826,14 +798,14 @@ class TestFailure:
         kid.fail.set()
         assert wait_until(lambda: runner.state == State.FAILED, DUE)
         error = runner.exception
-        assert isinstance(error, ChildFailedError), repr(error)
-        assert error.child == "kid"
+        assert isinstance(error, RuntimeError), repr(error)
+        assert "told to fail" in str(error)
 
     def test_a_child_failing_as_its_parent_stops_leaves_it_stopped(
         self, rt: Runtime
     ) -> None:
-        """The child ignores its stop and fails during it: the parent was
-        being stopped, so its stop, not the child, decides how it ends."""
+        """The child ignores its stop and fails during it: the parent ends as
+        its stop says."""
         kid = FailsWhenTold("kid", [])
         parent = SpawnsOnFirstRun("parent", (kid,))
         runner = rt.spawn(parent)
@@ -846,4 +818,61 @@ class TestFailure:
         kid.fail.set()
         stopping.join(DUE)
         assert runner.state == State.STOPPED
-        assert not isinstance(runner.exception, ChildFailedError)
+        assert runner.exception is None
+
+
+class RestartsItsKid(Parent):
+    """Spawns *kid* through a Restarter of its run, then blocks until
+    stopped."""
+
+    def __init__(self, kid: Service, policy: RestartPolicy) -> None:
+        super().__init__("parent", [])
+        self._kid = kid
+        self._policy = policy
+        self.restarter: Restarter | None = None
+
+    def run(self) -> None:
+        self.restarter = Restarter(self, self._policy)
+        self.runners.append(self.restarter.spawn(self._kid))
+        self.spawned.set()
+        self.stopping.wait()
+
+
+class TestChildRestart:
+    """A Restarter made in a run restarts a child of that run, under it."""
+
+    def test_a_failed_child_comes_back_under_its_parent(self, rt: Runtime) -> None:
+        kid = FailsFirstRun("kid", [])
+        parent = RestartsItsKid(kid, RestartPolicy(backoff=0.0))
+        runner = started(rt, parent)
+        restarter = parent.restarter
+        assert restarter is not None
+        first = parent.runners[0]
+        kid.fail.set()
+        assert wait_until(lambda: restarter.runner is not first, DUE)
+        restart = restarter.runner
+        assert restart is not None
+        rt.ready(restart)
+        assert restart.parent is runner
+        assert runner.children == (restart,)
+        assert runner.state == State.RUNNING
+        assert kid.runs == 2
+
+    def test_stopping_the_parent_calls_off_its_childs_restart(
+        self, rt: Runtime
+    ) -> None:
+        """The restart waits out a long backoff: the parent's stop ends the
+        wait, and no restart is made."""
+        kid = FailsFirstRun("kid", [])
+        parent = RestartsItsKid(kid, RestartPolicy(backoff=60.0))
+        runner = started(rt, parent)
+        restarter = parent.restarter
+        assert restarter is not None
+        first = parent.runners[0]
+        kid.fail.set()
+        assert wait_until(lambda: first.state == State.FAILED, DUE)
+        rt.stop_service(runner)
+        with pytest.raises(StoppedError):
+            restarter.wait(DUE)
+        assert kid.runs == 1
+        assert rt.services == {}

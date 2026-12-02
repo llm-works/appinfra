@@ -5,8 +5,8 @@
 being stopped and the runtime stopping.
 
 Every round checks: no child leaves the runtime after its parent; the parent
-fails at most once, and only with ChildFailedError, naming a child that
-failed; every actor ends, and nothing is left behind."""
+ends once, never failed by its children; every actor ends, and nothing is
+left behind."""
 
 from __future__ import annotations
 
@@ -14,13 +14,7 @@ import threading
 from unittest.mock import MagicMock
 
 from appinfra.runtime import Chan, ChanClosedError, StoppedError
-from appinfra.service import (
-    ChildFailedError,
-    Runner,
-    Runtime,
-    Service,
-    State,
-)
+from appinfra.service import Runner, Runtime, Service, State
 from tests.helpers.interleave import DUE, Round, rounds
 
 KIDS = 3
@@ -125,19 +119,15 @@ def _actors(r: Round, rt: Runtime, runner: Runner, kids: list[Kid]) -> None:
 
 
 def _check(ends: Ends, runner: Runner) -> None:
-    """No child ends after its parent; the parent fails at most once, and
-    only for a child that failed."""
+    """No child ends after its parent; the parent ends once, stopped: its
+    children failing does not fail it."""
     names = [name for name, _ in ends.order]
     assert "parent" in names, f"the parent never ended: {ends.order}"
     parent_at = names.index("parent")
     for name in names[parent_at + 1 :]:
         assert name == "parent", f"{name} ended after its parent: {ends.order}"
-    failed = [state for name, state in ends.order if name == "parent"]
-    assert failed.count(State.FAILED) <= 1, ends.order
-    if runner.state == State.FAILED:
-        error = runner.exception
-        assert isinstance(error, ChildFailedError), repr(error)
-        assert (error.child, State.FAILED) in ends.order, ends.order
+    assert [s for n, s in ends.order if n == "parent"] == [State.STOPPED], ends.order
+    assert runner.exception is None, repr(runner.exception)
 
 
 class TestTreeInterleaved:

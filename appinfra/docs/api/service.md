@@ -273,7 +273,7 @@ down; it then leaves the runtime.
 `runner.result(timeout=None)`, or `await runner.aresult(timeout=None)`, waits until the service
 has left the runtime and returns what its run returned: a run that returns by itself ends the
 service `DONE`, before or after its health check passed. A service that failed raises its error
-(the run's, `SetupError`, `ChildFailedError`, ...), one that was stopped `StoppedError`, and one
+(the run's, `SetupError`, ...), one that was stopped `StoppedError`, and one
 still in the runtime at the timeout `TimeoutError`. Called in a run, the wait also ends with
 `StoppedError` once that run is told to stop. The result stays on the runner the caller holds;
 the runtime keeps nothing of a service once it has left. An isolated service's result comes back
@@ -359,13 +359,22 @@ class Crawler(Service):
   child outlives that run: a stop of the parent reaches all its children at once, and the
   parent's run, once ended however it ended, stops the children still running and waits for every
   one before its `teardown()`. A child that does not stop keeps its parent `STOPPING`.
-- **A child that fails fails its parent.** The parent's run fails with `ChildFailedError` (`child`
-  names it, `error` is what it raised), and its other children stop. The first such child
-  decides; a parent already stopping, or the runtime stopping, ends as the stop says. A parent a
-  `Restarter` spawned is restarted with no children: its run spawns them again.
-- **No restart of a child alone.** A child has no restart policy, and its parent cannot outlive
-  its failure. A child that should survive its own errors retries inside its `run()`; otherwise
-  the parent runs under a `Restarter`, and a failing child restarts the whole parent.
+- **A child's failure is its own.** A child that fails leaves `FAILED`, logged, as any service
+  does; its parent and siblings run on. A parent that cares acts on it: `child.result()` raises
+  the child's error into its run, or a hook on the child's runner sees it fail.
+- **A child restarted.** `Restarter(self, policy)`, made in the run, spawns a child of that run
+  and spawns it again after it fails, as the policy says, each time a child of the same run. The
+  run's end calls off a restart still to come. A parent a `Restarter` spawned is restarted with
+  no children: its run spawns them again.
+
+```python
+class Crawler(Service):
+    def run(self) -> None:
+        policy = RestartPolicy(max_retries=3)
+        for site in self._sites:  # one Restarter per child: it keeps one service
+            Restarter(self, policy).spawn(Fetcher(self.lg, site))
+        self.stopping.wait()
+```
 - **Who may spawn.** Only a run under way: `spawn()` in `setup()` raises `RuntimeError`, and a run
   told to stop gets `StoppedError`, as from its other waits. The runtime is found through the
   run's task context, so the run itself, its asyncio tasks and tasks from `this_task().spawn()`
@@ -432,6 +441,9 @@ restarter.stop()  # no restart from now on
   returns what its last run returned, as `Runner.result()`; `StoppedError` if a stop called off
   the restart that was to follow.
 - A restart whose dependency is down waits for it, as any start does.
+- `Restarter(self, policy)` in a run spawns children of that run instead; the run's end calls
+  off its restarts (see [Children](#children)). Once stopped, or once that run has ended,
+  `restarter.spawn()` raises `StoppedError`.
 
 `RestartPolicy` is frozen; derive a variant with `dataclasses.replace()`.
 
@@ -445,7 +457,6 @@ restarter.stop()  # no restart from now on
 | `InvalidTransitionError` | Invalid state transition attempted |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
 | `DependencyNotRunningError` | `ready()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
-| `ChildFailedError` | A child failed, failing its parent's run; `Runner.exception` of the parent |
 
 ## Talking to a Service
 

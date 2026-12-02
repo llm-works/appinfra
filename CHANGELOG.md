@@ -33,9 +33,9 @@ For API stability guarantees and deprecation policy, see
   Each service is one task running `setup()`, `run()` and `teardown()` in turn. What a run
   returns by itself is its result, `Runner.result()` / `aresult()` once it has left. A running
   service spawns children (`Service.spawn()`, `aspawn()`) that never outlive its run, stopped
-  with it; a child that fails fails its parent with `ChildFailedError`.
+  with it; a child's failure is its own. A failed run is logged.
 - `Restarter`: spawns a failed service again, per a `RestartPolicy`; the `Runtime` restarts
-  nothing itself.
+  nothing itself. `Restarter(self, policy)` in a run restarts a child of that run.
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a

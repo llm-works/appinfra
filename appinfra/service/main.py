@@ -200,12 +200,15 @@ def _finish(
 def _record(
     runner: Runner, result: Any, error: BaseException | None, told: bool
 ) -> None:
-    """Keep the run's error, unless one failed it first (a health check, a
-    child), and a StoppedError of a run *told* to stop is none; the result
+    """Keep the run's error, logged, unless a failed health check failed it
+    first, and a StoppedError of a run *told* to stop is none; the result
     only of a run that ended by itself."""
     stopped = isinstance(error, StoppedError) and told
     if error is not None and not stopped and runner._err is None:
         runner._err = error
+        runner.service.lg.warning(
+            "service failed", extra={"service": runner.name, "exception": error}
+        )
     if error is None and not told:
         runner._result = result
 

@@ -14,6 +14,7 @@ from appinfra.service import (
     Restarter,
     RestartPolicy,
     Runner,
+    Runtime,
     ScheduledService,
     State,
 )
@@ -131,12 +132,12 @@ class TestRunner:
 class TestRestarterBackoff:
     def test_each_attempt_waits_longer_up_to_the_cap(self):
         policy = RestartPolicy(backoff=1.0, backoff_multiplier=2.0, max_backoff=5.0)
-        restarter = Restarter(MagicMock(), policy)
+        restarter = Restarter(MagicMock(spec=Runtime, _root=MagicMock()), policy)
         assert [restarter._delay(n) for n in range(4)] == [1.0, 2.0, 4.0, 5.0]
 
     def test_a_wait_past_float_range_is_the_cap(self):
         """With many attempts allowed, the multiplied wait overflows: the cap
         holds instead."""
         policy = RestartPolicy(backoff_multiplier=10.0, max_backoff=60.0)
-        restarter = Restarter(MagicMock(), policy)
+        restarter = Restarter(MagicMock(spec=Runtime, _root=MagicMock()), policy)
         assert restarter._delay(10_000) == 60.0

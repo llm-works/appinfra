@@ -24,12 +24,7 @@ from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
 from .base import _SPAWNER, AsyncService, Service
-from .errors import (
-    ChildFailedError,
-    CycleError,
-    DependencyNotRunningError,
-    HealthTimeoutError,
-)
+from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
 from .main import isolated_main, relay, run_loop, run_thread
 from .runner import UP, Runner
 from .state import State, StateHook
@@ -48,8 +43,8 @@ class Runtime:
     A service waits for its ``depends_on`` to be RUNNING before its setup().
     A running service spawns children (Service.spawn()), whose tokens derive
     from its own: its stop stops them, and its run, once ended, waits for
-    them before its teardown(). A child that fails fails its parent's run
-    with ChildFailedError. stop() stops services in reverse start order:
+    them before its teardown(). A child that fails leaves, as any service
+    does: its parent runs on. stop() stops services in reverse start order:
     children before parents, dependents before what they depend on.
 
     Example:
@@ -401,19 +396,16 @@ class Runtime:
             self._cond.notify_all()
 
     def _fail(self, runner: Runner, error: BaseException) -> None:
-        """End *runner*'s run as failed with *error* (unless failed already):
-        its token, and the task an async run is cancelled through."""
+        """End *runner*'s run as failed with *error* (unless failed already),
+        without a stop's STOPPING: its token, and its task, which an async run
+        is cancelled through and a process must end within the stop
+        timeout."""
         if runner._err is None:
             runner._err = error
-        self._signal(runner, self._tasks.config.stop_timeout)
-
-    def _signal(self, runner: Runner, timeout: float) -> None:
-        """End *runner*'s run without a stop's STOPPING: its token, and its
-        task, which a process must end within *timeout*."""
         runner.service.stopping.stop()
         task = runner._task
         if task is not None:
-            task.stop(timeout)
+            task.stop(self._tasks.config.stop_timeout)
 
     def _halt(self, runner: Runner, timeout: float) -> None:
         """Tell *runner* and its children to stop: STOPPING, their tokens, and
@@ -440,8 +432,7 @@ class Runtime:
     def _leave(self, runner: Runner, state: State) -> None:
         """*runner* leaves the runtime in *state*: out of it and of its
         parent's children, and in its final state, at once, so that what a
-        caller then reads shows it gone and ended. Its hooks are told after.
-        A child failing fails its parent's run."""
+        caller then reads shows it gone and ended. Its hooks are told after."""
         with self._cond:
             if self._services.get(runner.name) is runner:
                 del self._services[runner.name]
@@ -456,21 +447,6 @@ class Runtime:
             listener.stop()
         if state != old:
             runner._tell(old, state)
-        if state == State.FAILED and parent is not None:
-            self._child_failed(parent, runner)
-
-    def _child_failed(self, parent: Runner, child: Runner) -> None:
-        """Fail *parent*'s run with ChildFailedError, unless it is ending
-        already: stopped, failed by another child, or the runtime stopping."""
-        ending = parent.service.stopping.is_set() or parent.state not in _LIVE
-        if self._closing or ending:
-            return
-        self._lg.warning(
-            "service failed: a child failed",
-            extra={"service": parent.name, "child": child.name},
-        )
-        parent._err = ChildFailedError(parent.name, child.name, child._err)
-        self._signal(parent, self._tasks.config.stop_timeout)
 
 
 class _Children:
