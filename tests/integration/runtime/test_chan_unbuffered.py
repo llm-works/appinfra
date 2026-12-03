@@ -13,7 +13,6 @@ no send is left pending in the runtime."""
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import random
 import threading
@@ -29,7 +28,6 @@ from appinfra.runtime import (
     ChanClosedError,
     ChanRecv,
     ChanSend,
-    Pool,
     Runtime,
     StoppedError,
     Task,
@@ -659,93 +657,6 @@ class TestTaskEnds:
         assert not stopper.is_alive(), "stop() did not return"
         assert not rt._sending  # Private
         assert _parked(done)
-
-
-# -- Pool with no queue ------------------------------------------------------
-
-
-class PoolRound:
-    """One round on a Pool(queue=0): its jobs, the ones that ran, and the
-    actors racing them."""
-
-    def __init__(self, r: Round, rt: Runtime) -> None:
-        self._r = r
-        self.pool = Pool(rt, workers=2, queue=0)
-        self._lock = threading.Lock()
-        self.ran: list[int] = []
-        self.jobs: list[tuple[int, Any]] = []
-
-    def _work(self, i: int) -> int:
-        with self._lock:
-            self.ran.append(i)
-        return i * 2
-
-    def submitter(self, base: int) -> Callable[[], None]:
-        """Submit PER_SENDER jobs, until the pool takes no more."""
-
-        def submit() -> None:
-            for i in range(base, base + PER_SENDER):
-                self._r.jitter()
-                try:
-                    job = self.pool.submit(self._work, i)
-                except RuntimeError:
-                    return  # closed or stopped
-                with self._lock:
-                    self.jobs.append((i, job))
-
-        return submit
-
-    def canceller(self) -> None:
-        """Cancel jobs submitted so far, picked at random."""
-        for _ in range(PER_SENDER):
-            self._r.jitter()
-            with self._lock:
-                some = list(self.jobs)
-            if some:
-                self._r.rng.choice(some)[1].cancel()
-
-    def ender(self, ending: str) -> Callable[[], None]:
-        """close() or stop() the pool at a random point."""
-
-        def end() -> None:
-            for _ in range(self._r.rng.randrange(2 * PER_SENDER)):
-                self._r.jitter()
-            self.pool.close() if ending == "close" else self.pool.stop()
-
-        return end
-
-    def check(self) -> None:
-        """Each job ran at most once: it ran and returned its result, or never
-        ran and raises StoppedError."""
-        self.pool.wait(DUE)
-        counts = collections.Counter(self.ran).values()
-        assert all(n == 1 for n in counts), "a job ran twice"
-        for i, job in self.jobs:
-            try:
-                assert job.result(DUE) == i * 2
-                assert i in self.ran
-            except StoppedError:
-                assert i not in self.ran, f"job {i} ran, yet ended stopped"
-            assert job.done()
-
-
-class TestPoolWithoutQueue:
-    @pytest.mark.parametrize("ending", ["close", "stop"])
-    def test_submits_racing_cancels_and_the_end(self, rt: Runtime, ending: str) -> None:
-        """Pool(queue=0): each submit() hands its job to a worker. Every job
-        ends exactly once: it ran and returned, or never ran and raises
-        StoppedError."""
-
-        def scenario(r: Round) -> None:
-            p = PoolRound(r, rt)
-            r.actor(p.submitter(0))
-            r.actor(p.submitter(100))
-            r.actor(p.canceller)
-            r.actor(p.ender(ending))
-            r.run()
-            p.check()
-
-        rounds(scenario, ROUNDS)
 
 
 # -- across processes --------------------------------------------------------

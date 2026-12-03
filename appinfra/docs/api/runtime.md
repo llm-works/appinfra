@@ -14,7 +14,8 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
   operations and completes one; a `Chan` handed to a process task crosses into it
 - **Groups and pools**, built on the above: a `Group` waits for tasks spawned together, at most
-  so many at once; a `Pool` keeps workers that run submitted jobs from a bounded queue
+  so many at once; a `Pool` is a gate in front of anything that spawns, letting so many of its
+  tasks run at once
 - **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 
@@ -621,41 +622,32 @@ task to close another. The slots are a `Chan(limit)`: a send takes one, a receiv
 
 ## Pool
 
-`Pool(spawner, workers, *, queue=0, name=None)` keeps `workers` tasks, each taking jobs from a
-shared queue of `queue` jobs and running them one at a time on its thread. Where a
-task per job starts a thread each, a worker's thread runs job after job.
+`Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`
+or a `Scheduler`. At most `limit` of the tasks spawned through it run at once. It runs nothing
+itself: each task is the spawner's own, returned unchanged.
 
 ```python
 from appinfra.runtime import Pool, this_task
 
-pool = Pool(this_task(), workers=4, queue=16)
-jobs = [pool.submit(fetch, url) for url in urls]
-pages = [job.result(timeout=30.0) for job in jobs]
-pool.close()
-pool.wait(timeout=30.0)
+pool = Pool(this_task(), limit=8)
+tasks = [pool.spawn(fetch, url) for url in urls]  # waits while 8 run
+pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
-- `submit(fn, *args)` queues a job and returns its `Job` at once, waiting while the queue is
-  full: the queue's size is the backpressure. `try_submit()` returns `None` instead; with
-  `queue=0`, `submit()` waits for a worker to take the job
-- `job.result(timeout=None)` waits for what the job returned, or raises its error;
-  `job.done()` tells whether it has ended
-- `job.cancel()` stops the job's token and returns at once: a job no worker has reached never
-  runs, and ends with `StoppedError` as a worker reaches it; a running job sees its token stop.
-  In a job, `this_task()` is its worker's, with the job's token: its Chan waits end on its cancel,
-  and the worker goes on with the next job
-- `close()` takes no more jobs and lets the workers run the queue to its end; `stop()` cancels
-  the jobs queued and running, and the workers end once they have ended them; `wait(timeout=None)`
-  waits for the workers to end. A stop of the pool's caller stops the pool the same way
-- a job that raises, `SystemExit` included, ends with that error; its worker goes on
-- `Pool()` returns once every worker runs: if one cannot start, it ends those that did and raises
-  that error, so no pool takes jobs that no worker would run
-- workers are thread tasks: a coroutine function submitted is not awaited
+- `spawn(fn, *args, name=None, done=None, process=False)` has the spawner spawn the task, as
+  its own `spawn()` does; while `limit` tasks run, it waits for one to end first, which is the
+  backpressure. On an event loop's thread it raises `RuntimeError`: the wait would block the loop
+- `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
+- `try_spawn(...)` never waits: it returns `None` at once if `limit` tasks run, and may be
+  called from any thread
+- the function may be a plain one, a coroutine function, or run in a process of its own,
+  whatever the spawner takes
+- a task holds its slot until it has ended, however it ends. The slot comes back as the runtime
+  sees the end, not through code in the task: a process that was killed frees its slot as well
+- the pool has no stop, close or wait of its own. A task is waited for, cancelled and stopped
+  as any task of its spawner's is, and a stop of the spawner stops it
 
-The pool holds no lock either. A job has one owner at a time, and the queue hands it over: the
-worker that receives a job alone writes its outcome, then closes the job's done channel, which
-`result()` waits on. `cancel()` and `stop()` only stop tokens; while a job runs, its worker's
-stop is linked to the job's token.
+The slots are a `Chan(limit)`, as a `Group`'s are: a send takes one, a receive gives it back.
 
 ## Scheduler
 
@@ -774,7 +766,7 @@ scheduler's decisions alone.
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
-| `Pool`, `Job` | workers running submitted jobs: `submit`, `try_submit`, `close`, `stop`, `wait`; a job's `result`, `cancel`, `done` |
+| `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
 | `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 

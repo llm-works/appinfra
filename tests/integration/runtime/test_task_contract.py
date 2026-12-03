@@ -17,6 +17,7 @@ import pytest
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Chan,
+    Pool,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -147,6 +148,16 @@ class Ways:
         if self.way == "scheduler":
             return self.sched.spawn(fn, *args, done=done)
         return self.sched.spawn(fn, *args, done=done, process=True)
+
+    def gated(self, pool: Pool, what: str, *args: Any) -> Task | None:
+        """As spawn(), through *pool*, which is in front of what the way
+        spawns on (spawner()): None if it has no slot free."""
+        fn = FUNCTIONS[what][self.flavor]
+        return pool.try_spawn(fn, *args, process=self.way.endswith("-process"))
+
+    def spawner(self) -> Runtime | Scheduler:
+        """What the way spawns on: the runtime, or its scheduler."""
+        return self.rt if self.way.startswith("runtime") else self.sched
 
 
 @pytest.fixture
@@ -316,3 +327,27 @@ class TestEndHook:
         process.kill()
         assert next_on(report) == "ended"
         assert task.join(DUE) is True
+
+
+class TestPool:
+    """A Pool in front of each way: its slot is held as long as the function
+    runs, whatever runs it."""
+
+    def test_a_slot_comes_back_once_the_function_has_ended(self, ways: Ways) -> None:
+        """Held while the function runs, its stop included. Back by the time
+        a hook registered after the pool's own is called, which is after the
+        function's last act."""
+        pool = Pool(ways.spawner(), 1)
+        report: Chan[Any] = Chan(None)
+        task = ways.gated(pool, "cooperative", report)
+        assert task is not None
+        assert next_on(report) == "running"
+        assert ways.gated(pool, "cooperative", report) is None
+        task._when_ended(lambda: report.send("ended", timeout=0))
+        task.cancel()
+        assert next_on(report) == "stopping"
+        assert next_on(report) == "ended"
+        again = ways.gated(pool, "cooperative", report)
+        assert again is not None
+        assert next_on(report) == "running"
+        assert again.cancel().join(DUE) is True
