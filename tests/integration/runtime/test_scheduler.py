@@ -284,9 +284,10 @@ def dedicated_alive(sched: Scheduler) -> list[Any]:
 
 def gated_work(*args: Any) -> None:
     """A worker that starts serving only once the scheduler has closed it: its
-    ready comes after anything done to it while it starts."""
-    control = args[2]
-    for _ in control:  # until closed
+    ready comes after anything done to it while it starts. A lane carries no
+    job before the worker is ready, so it waits on one until it is closed."""
+    sync_lane = args[1][0]
+    for _ in sync_lane:  # until closed
         pass
     work(*args)
 
@@ -578,6 +579,32 @@ class TestCancel:
         # It saw its stop and returned: its result, as any task's
         assert running.wait(DUE) is True
         assert sched.spawn(pid).wait(DUE) > 0  # its slot was freed
+
+    def test_a_cancel_reaches_a_job_on_a_retiring_worker(self, rt: Runtime) -> None:
+        """A worker retired while it runs a job goes on running it: a cancel
+        of that job still reaches its function."""
+        retire = threading.Event()
+
+        class RetiresOnDemand(SchedulerPolicy):
+            """Retires every worker, busy or not, once told to."""
+
+            def retire(self, load: SchedulerLoad) -> list[int]:
+                return [w.id for w in load.workers] if retire.is_set() else []
+
+            def next_check(self, load: SchedulerLoad) -> float | None:
+                return 0.01
+
+        sched = Scheduler(rt, RetiresOnDemand(max_workers=1))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report)
+        drain(report, 1)
+        (worker,) = sched._workers.values()  # Private
+        retire.set()
+        until(lambda: worker.retiring)
+        task.cancel()
+        # until_stopped() returns whether its token stopped: True only if the
+        # cancel reached it, False once its own wait has run out
+        assert task.wait(DUE * 2) is True
 
     def test_a_cancelled_task_whose_worker_dies_ends_with_the_worker(
         self, rt: Runtime

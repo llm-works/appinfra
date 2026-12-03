@@ -107,10 +107,11 @@ class _Worker:
         )
 
     def close(self) -> None:
-        """Close its lanes and control: it drains them, then exits."""
-        chans: list[Chan[Any]] = [*self.lanes.values(), self.control]
-        for chan in chans:
-            chan.close()
+        """Close its lanes: it takes no more jobs, drains those it has, then
+        exits. Its control stays open: a job it still runs can be cancelled
+        until it has ended."""
+        for lane in self.lanes.values():
+            lane.close()
 
 
 # -- in the worker process ----------------------------------------------------
@@ -266,7 +267,8 @@ def _cancelling() -> bool:
 
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
-    """Cancel the jobs the scheduler asks to, until it closes *control*."""
+    """Cancel the jobs the scheduler asks to, until the worker ends: its stop
+    ends the wait on *control*, which the scheduler never closes."""
     for kind, jid in control:
         if kind == CANCEL:
             running.cancel(jid)

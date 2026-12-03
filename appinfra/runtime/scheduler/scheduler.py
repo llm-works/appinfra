@@ -22,7 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
-from ..chan import Chan, ClosedError
+from ..chan import Chan
 from ..chan.chan import _copied
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
@@ -506,8 +506,7 @@ class Scheduler:
             return
         w = self._workers.get(job.worker)
         if w is not None:
-            with contextlib.suppress(ClosedError):  # retiring: the job ends anyway
-                w.control.send((CANCEL, job.id), timeout=0)
+            w.control.send((CANCEL, job.id), timeout=0)
             self._lg.trace("job cancelled", extra={"job": job.id, "worker": w.id})
 
     def _finish(self, job: _Job, result: Any, error: BaseException | None) -> None:
