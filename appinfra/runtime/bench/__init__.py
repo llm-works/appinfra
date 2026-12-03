@@ -3,8 +3,7 @@
 
 """
 Measure what a runtime task costs, for each kind of task: on the event loop
-(loop), on a thread of its own, and in a process of its own; and what a job
-on a Pool of thread workers costs.
+(loop), on a thread of its own, and in a process of its own.
 
 scripts/runtime_bench.py prints these numbers next to appinfra.service.bench's, which
 measures services the same way; the performance tests assert on them.
@@ -26,7 +25,6 @@ from .measure import (
     cancel_all,
     check_count,
 )
-from .pool import pool_cost, pool_rates, pool_round_trip_rate
 from .process import (
     ProcessCost,
     process_cost,
@@ -55,9 +53,6 @@ __all__ = [
     "loop_round_trip_rate",
     "loop_runtime_rates",
     "parked",
-    "pool_cost",
-    "pool_rates",
-    "pool_round_trip_rate",
     "process_cost",
     "process_rates",
     "process_round_trip_rate",

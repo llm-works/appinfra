@@ -238,6 +238,12 @@ class _TaskOps(Protocol):
 
     def _await(self, t: _Task) -> Coroutine[Any, Any, Any]: ...
 
+    def _join(self, t: _Task, timeout: float | None) -> bool: ...
+
+    def _ajoin(self, t: _Task, timeout: float | None) -> Coroutine[Any, Any, bool]: ...
+
+    def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]: ...
+
     def _detach(self, t: _Task) -> None: ...
 
     def _stop(self, t: _Task, timeout: float) -> None: ...
@@ -283,7 +289,8 @@ class Task:
         return self._t.name
 
     def wait(self, timeout: float | None = None) -> Any:
-        """Wait up to *timeout* seconds for the task to end.
+        """Wait up to *timeout* seconds for the task to end. A *timeout* of 0
+        waits for nothing, and is allowed on the runtime's loop.
 
         Returns:
             What the task's function returned.
@@ -306,10 +313,40 @@ class Task:
         blocking: the loop runs on."""
         return self._rt._await(self._t).__await__()
 
-    def cancel(self) -> None:
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for the task to end, whatever its
+        outcome: that is wait()'s to give. A detached task is joined as any.
+        A *timeout* of 0 answers at once, and is allowed on the runtime's
+        loop.
+
+        Returns:
+            True once the task has ended, False if it is still running after
+            *timeout*.
+
+        Raises:
+            RuntimeError: If the wait would block the runtime's loop or the
+                task's own thread.
+        """
+        return self._rt._join(self._t, timeout)
+
+    async def ajoin(self, timeout: float | None = None) -> bool:
+        """join(), on any event loop, which runs meanwhile. With a *timeout*
+        of 0 it answers at once. Cancelled, it leaves nothing behind.
+
+        Raises:
+            RuntimeError: If the task awaits its own end.
+        """
+        return await self._rt._ajoin(self._t, timeout)
+
+    def cancel(self) -> Task:
         """Stop the task's token and, on the loop, cancel it; returns at once.
-        A task on a thread sees its token and returns."""
+        A task on a thread sees its token and returns.
+
+        Returns:
+            The task, to wait for what was cancelled: ``task.cancel().join(5)``.
+        """
         self._t.cancel()
+        return self
 
     def stop(self, timeout: float) -> None:
         """cancel(), and for a process task, an end within *timeout* seconds:
@@ -345,6 +382,25 @@ class Task:
         """Give up waiting for the task: its failure is logged, as nobody
         else sees it; now, if it has ended already."""
         self._rt._detach(self._t)
+
+    def _when_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Call *fn* once the task has ended; at once, on the caller's
+        thread, if it has ended already. For the runtime's own, which acts
+        on an end where it happens (an await's wake): user code waits with
+        join(), or takes the end from a done Chan.
+
+        *fn* runs on the thread the task ends on: its own, the loop's, or
+        the runtime's I/O thread for a process task; before join(), wait()
+        and alive() report the end, and before it is sent on a done Chan. It
+        must be short, and neither block nor raise: an
+        error it raises as the task ends is logged, and the functions
+        registered after it and that send still follow.
+
+        Returns:
+            A function that unregisters *fn*. It does nothing once *fn* was
+            called, and calling it twice is harmless.
+        """
+        return self._rt._when_ended(self._t, fn)
 
     def __repr__(self) -> str:
         """``<Task 7 running>``, or ``<Task 7 db running>`` with its name."""
@@ -495,8 +551,9 @@ class _Task(ABC):
         # The runtime's
         self.ended = False  # the call has ended
         self.detached = False  # nobody waits: a failure is logged or sent
-        # Wakes the awaits waiting for the end; created by the first, as
-        # most tasks are not awaited
+        # What is called as the task ends: its end hooks, before it is marked
+        # ended, and the wakes of the awaits waiting for it, after; created
+        # by the first, as most tasks have none
         self.wakes: list[Callable[[], None]] | None = None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None

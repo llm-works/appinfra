@@ -9,8 +9,7 @@ side: a task of each kind on appinfra.runtime (on the event loop, on a thread of
 own, in a process of its own), and a service under the service layer. For each, the
 net memory cost (and for loop tasks, threads and services, the part without appinfra
 and appinfra's), the rate they start and stop, alone and by one stop() of a runtime of
-their own, and the request/reply rate between two of them over Chans. A last column
-gives the same for a job on a Pool of thread workers, where they apply. See
+their own, and the request/reply rate between two of them over Chans. See
 appinfra.runtime.bench and appinfra.service.bench.
 """
 
@@ -41,9 +40,6 @@ from appinfra.runtime.bench import (  # noqa: E402
     loop_rates,
     loop_round_trip_rate,
     loop_runtime_rates,
-    pool_cost,
-    pool_rates,
-    pool_round_trip_rate,
     process_cost,
     process_rates,
     process_round_trip_rate,
@@ -53,7 +49,6 @@ from appinfra.runtime.bench import (  # noqa: E402
     thread_round_trip_rate,
     thread_runtime_rates,
 )
-from appinfra.runtime.bench.pool import WORKERS as POOL_WORKERS  # noqa: E402
 from appinfra.service import Runtime as ServiceRuntime  # noqa: E402
 from appinfra.service.bench import (  # noqa: E402
     parked_maker,
@@ -69,8 +64,7 @@ from appinfra.service.bench import (  # noqa: E402
 class _Column:
     """The numbers of one column: bytes per item, then rates per second. A
     number a column has no measurement for is None, printed as a dash: a
-    process has no part without appinfra to tell apart, a pool job no
-    runtime of its own."""
+    process has no part without appinfra to tell apart."""
 
     count: int
     net: float
@@ -94,12 +88,9 @@ _NOTES = [
     ("Runtime spawn", "spawn() into a runtime of its own, until each runs"),
     ("Runtime stop", "one stop() of that runtime"),
     ("request/reply", "round trips over Chans between two tasks, or two services"),
-    ("pool job", "a do-nothing job: net cost queued; start: submit() until each"),
-    ("", f"has run on {POOL_WORKERS} thread workers; stop: cancel() of each queued"),
-    ("", "job, then result(); request/reply: submit() then result(), one worker"),
 ]
 # The columns, in the order printed
-_HEADS = ["process task", "thread task", "loop task", "service", "pool job"]
+_HEADS = ["process task", "thread task", "loop task", "service"]
 
 
 def _positive(value: str) -> int:
@@ -145,7 +136,6 @@ class Bench(App):
         a = self.args
         sizes = {"process": (a.processes, a.count), "thread": (a.threads, a.count)}
         sizes |= {"loop": (a.count, a.count), "service": (a.count, a.count)}
-        sizes |= {"pool": (a.count, a.count)}
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
         self.lg.info(
             "measuring",
@@ -251,14 +241,9 @@ _JOBS: dict[str, Job] = {
         "trips": _on_runtime(lg, thread_round_trip_rate, t)
     },
     "loop trips": lambda lg, _, t: {"trips": _on_runtime(lg, loop_round_trip_rate, t)},
-    "pool rates": lambda lg, n, _: _pair(
-        "start", "stop", _on_runtime(lg, pool_rates, n)
-    ),
-    "pool memory": lambda lg, n, _: {"net": _on_runtime(lg, pool_cost, n)},
-    "pool trips": lambda lg, _, t: {"trips": _on_runtime(lg, pool_round_trip_rate, t)},
 }
 # The kinds, by column, in the order printed
-_KINDS = ["process", "thread", "loop", "service", "pool"]
+_KINDS = ["process", "thread", "loop", "service"]
 
 
 def _job(name: str, count: int, trips: int) -> JobResult:

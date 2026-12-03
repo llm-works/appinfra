@@ -44,11 +44,12 @@ For API stability guarantees and deprecation policy, see
   shared event loop, a thread of its own or a child process; `this_task()`, `StopToken`, `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
-  transport, `Group` (tasks waited for together, at most so many at once), `Pool` (workers
-  running submitted jobs from a bounded queue), `Scheduler` (jobs in worker processes, one core
-  each, placed and scaled by a `SchedulerPolicy`, open to subclassing; `spawn(process=True)` gives
-  a job a worker of its own, outside `max_workers`), and `Config`. A runtime from
-  `Factory` logs as `runtime`; `Factory(lg).create()` needs no config. See `docs/api/runtime.md`.
+  transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in
+  front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
+  worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
+  subclassing; `spawn(process=True)` gives a job a worker of its own, outside `max_workers`),
+  and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
+  config. See `docs/api/runtime.md`.
 
 ### Changed
 - The log listener's thread is named `appinfra-lg-listen` (was unnamed), the config watcher's

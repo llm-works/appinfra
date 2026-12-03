@@ -361,7 +361,11 @@ def _on_the_loop(host: Host, runner: Runner) -> None:
     one, cancelled once this one's token is stopped, as the parent's stop
     cancels it in the runtime's process."""
     task = this_task().spawn(run_loop, host, runner, name=runner.name)
-    cancel = this_task().token._on_stop(task.cancel)
+
+    def cancel_task() -> None:  # cancel() returns the task, a callback nothing
+        task.cancel()
+
+    cancel = this_task().token._on_stop(cancel_task)
     try:
         task.wait()
     except StoppedError:  # stopped before its lifecycle began

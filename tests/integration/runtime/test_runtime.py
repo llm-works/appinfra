@@ -29,6 +29,7 @@ from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
+from tests.helpers.loop_clock import hold_clock, record_settles, settled
 
 # Where stop() reads the clock: its budget, its waits, and rt-io's share
 STOP_CLOCKS = [
@@ -554,6 +555,8 @@ class TestHandle:
             "id",
             "name",
             "wait",
+            "join",
+            "ajoin",
             "cancel",
             "alive",
             "detach",
@@ -1419,6 +1422,146 @@ class TestAwait:
         spawned.set()
         with pytest.raises(RuntimeError, match="itself"):
             me[0].wait(timeout=10.0)
+
+
+class TestJoin:
+    """join() and ajoin(): a wait for a task's end, refused where wait() and
+    ``await task`` are. Their results are the Task contract's."""
+
+    def test_join_on_the_loop_is_refused(self, rt):
+        """Joining on the loop thread would block every task on it."""
+        target = rt.spawn(Parked().run)
+
+        async def joins() -> None:
+            target.join(2.0)
+
+        with pytest.raises(RuntimeError, match="block"):
+            rt.spawn(joins).wait(timeout=5.0)
+
+    def test_an_ended_task_is_joined_on_the_loop(self, rt):
+        """Nothing is waited for: the loop is not blocked."""
+        ended = rt.spawn(abs, -42)
+        assert ended.wait(timeout=5.0) == 42
+
+        async def joins() -> bool:
+            return ended.join(0)
+
+        assert rt.spawn(joins).wait(timeout=5.0) is True
+
+    def test_a_running_task_is_polled_on_the_loop(self, rt):
+        """A timeout of 0 waits for nothing, so the loop is not blocked:
+        join() answers that the task still runs, and wait() that its time
+        is up."""
+        fn = WaitsForStop()
+        target = rt.spawn(fn)
+        assert fn.entered.wait(5.0)
+
+        async def polls() -> bool:
+            with pytest.raises(TimeoutError, match="still running"):
+                target.wait(0)
+            return target.join(0)
+
+        assert rt.spawn(polls).wait(timeout=5.0) is False
+        assert target.cancel().join(5.0)
+
+    def test_a_task_joining_itself_is_refused(self, rt):
+        me: list[Task] = []
+        spawned = threading.Event()
+
+        def joins_itself() -> None:
+            assert spawned.wait(5.0)
+            me[0].join(1.0)
+
+        me.append(rt.spawn(joins_itself))
+        spawned.set()
+        with pytest.raises(RuntimeError, match="itself"):
+            me[0].wait(timeout=5.0)
+
+    def test_a_task_awaiting_its_own_end_is_refused(self, rt):
+        me: list[Task] = []
+        spawned = threading.Event()
+
+        async def joins_itself() -> None:
+            assert spawned.wait(5.0)
+            await me[0].ajoin(5.0)  # the timeout is the failure path
+
+        me.append(rt.spawn(joins_itself))
+        spawned.set()
+        with pytest.raises(RuntimeError, match="itself"):
+            me[0].wait(timeout=10.0)
+
+    @pytest.mark.asyncio
+    async def test_a_coroutine_on_another_loop_joins_a_task(self, rt):
+        fn = WaitsForStop()
+        t = rt.spawn(fn)
+        assert fn.entered.wait(5.0)
+        assert await t.ajoin(0) is False
+        assert await t.cancel().ajoin(5.0) is True
+        assert await t.ajoin() is True  # as often as wanted
+
+    @pytest.mark.asyncio
+    async def test_an_ajoin_whose_time_is_up_leaves_the_task_and_no_wake(
+        self, rt, monkeypatch: pytest.MonkeyPatch
+    ):
+        advance = hold_clock(monkeypatch)
+        fn = WaitsForStop()
+        t = rt.spawn(fn)
+        assert fn.entered.wait(5.0)
+        joining = asyncio.ensure_future(t.ajoin(1.0))
+        for _ in range(3):
+            await asyncio.sleep(0)  # the join is waiting by now
+        assert t._t.wakes  # Private: the wakes of the waits still waiting
+        advance(1.0)
+        assert await settled(joining) is False
+        assert not t._t.wakes
+        assert t.cancel().wait(timeout=5.0).is_set()
+
+    @pytest.mark.asyncio
+    async def test_an_end_as_the_ajoin_time_runs_out_answers_true(
+        self, rt, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The task's end and the join's timer come due in one pass of the
+        loop, the end first: its wake is queued for the next pass, so the
+        timer ends the wait, which still answers for the task as it stands."""
+        advance = hold_clock(monkeypatch)
+        settles = record_settles(monkeypatch)
+        fn = WaitsForStop()
+        t = rt.spawn(fn)
+        assert fn.entered.wait(5.0)
+        ended: list[bool] = []
+
+        def ends() -> None:
+            # Private: the task's thread is joined, not the task. The thread
+            # exits once the join's wake is queued; Task.join() answers as
+            # soon as the task is marked ended, which comes before that
+            ended.append(t.cancel()._t.join(5.0))
+
+        # Due before the join's timer, and in the same pass: one advance
+        # passes both deadlines
+        asyncio.get_running_loop().call_later(0.5, ends)
+        joining = asyncio.ensure_future(t.ajoin(1.0))
+        for _ in range(3):
+            await asyncio.sleep(0)  # the join is waiting by now
+        assert t._t.wakes  # Private: the wakes of the waits still waiting
+        advance(1.0)
+        assert await settled(joining) is True
+        assert ended == [True]
+        assert settles == [False, True]  # the timer first, the end's wake after
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_ajoin_leaves_the_task_and_no_wake(self, rt):
+        fn = WaitsForStop()
+        t = rt.spawn(fn)
+        assert fn.entered.wait(5.0)
+        joining = asyncio.ensure_future(t.ajoin())
+        for _ in range(3):
+            await asyncio.sleep(0)  # the join is waiting by now
+        assert t._t.wakes  # Private: the wakes of the waits still waiting
+        joining.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await joining
+        assert not t._t.wakes
+        assert t.cancel().wait(timeout=5.0).is_set()
 
 
 class TestStop:

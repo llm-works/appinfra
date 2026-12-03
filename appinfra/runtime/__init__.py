@@ -30,7 +30,7 @@ from .errors import ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
 from .lazy import Lazy
-from .pool import Job, Pool
+from .pool import Pool
 from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
@@ -47,7 +47,6 @@ __all__ = [
     "Correlator",
     "Factory",
     "Group",
-    "Job",
     "Lazy",
     "Pool",
     "ProcessConfig",

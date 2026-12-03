@@ -11,6 +11,8 @@ import sys
 import threading
 from collections.abc import Callable, Iterable
 
+from .until import _until
+
 # Guards every token's children and wait event. One lock for all tokens, not one
 # each: a lock costs more than a token, and these sections are short and rare
 # (deriving, stopping, the first wait).
@@ -42,10 +44,11 @@ class StopToken:
     """A one-way stop signal: once stopped, it stays stopped.
 
     A runner gives each run of a service its own token; the service checks it
-    (``is_set()``) or blocks on it (``wait()``) to learn when to return. Tokens
-    form a tree, like Go's context: ``child()`` derives a token that is stopped
-    when its parent is, so stopping one token stops everything derived from it.
-    A derived token that is no longer needed leaves the tree with ``detach()``.
+    (``is_set()``), blocks on it (``wait()``) or, in a coroutine, awaits it
+    (``stopped()``) to learn when to return. Tokens form a tree, like Go's
+    context: ``child()`` derives a token that is stopped when its parent is,
+    so stopping one token stops everything derived from it. A derived token
+    that is no longer needed leaves the tree with ``detach()``.
 
     An async service needs no token to learn of a stop: stopping it cancels its
     task. It uses the token to derive tokens for what it starts.
@@ -124,6 +127,17 @@ class StopToken:
                     self._event.set()
             event = self._event
         return event.wait(timeout)
+
+    async def stopped(self, timeout: float | None = None) -> bool:
+        """wait() for a coroutine, on any event loop, which runs meanwhile:
+        until the token is stopped or *timeout* seconds pass. With a *timeout*
+        of 0 it answers at once, as is_set() does. Cancelled, it leaves
+        nothing behind.
+
+        Returns:
+            True if the token is stopped.
+        """
+        return await _until(self._on_stop, lambda: self._stopped, timeout)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Call *fn* once when the token is stopped; at once if it is already.

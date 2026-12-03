@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Pool: long-lived workers running submitted jobs from a shared queue. A
-job's handle gives its result, and cancels it queued or running; the queue's
-capacity is the backpressure."""
+"""Pool: a gate in front of something that spawns. At most *limit* of the
+tasks spawned through it run at once; the task is the spawner's own, and its
+slot comes back when it has ended."""
 
 from __future__ import annotations
 
-import contextlib
-import sys
+import asyncio
+import os
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -16,20 +16,20 @@ from typing import Any
 import pytest
 
 from appinfra.runtime import (
+    Chan,
     Pool,
     Runtime,
     StoppedError,
-    StopToken,
     Task,
-    TaskContext,
+    TaskDone,
+    TaskKind,
     this_task,
 )
 from tests.helpers.lg import quiet_lg
+from tests.helpers.service.runner import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
-# Rounds a race test runs, each trying the interleaving anew
-ROUNDS = 200
 
 
 @pytest.fixture
@@ -40,358 +40,291 @@ def rt() -> Iterator[Runtime]:
     runtime.stop()
 
 
-@pytest.fixture
-def pool(rt: Runtime) -> Iterator[Pool]:
-    p = Pool(rt, workers=2, queue=4)
-    yield p
-    p.stop()
-    p.wait(timeout=DUE)
-
-
 def double(n: int) -> int:
     return n * 2
 
 
-def fails() -> None:
-    raise ValueError("boom")
+def parks(report: Chan[int]) -> None:
+    """Reports its pid, then waits for its stop. Module level: a process
+    imports it."""
+    report.send(os.getpid())
+    this_task().token.wait()
 
 
-def until_stopped() -> bool:
-    """Wait on the job's token; True once it was stopped."""
-    return this_task().token.wait(DUE)
-
-
-def stopped_context(rt: Runtime) -> TaskContext:
-    """this_task() of a task that was cancelled: what it spawns starts with
-    its token stopped, so the runtime skips the call."""
-    held: list[TaskContext] = []
-    got = threading.Event()
-
-    def hold() -> None:
-        held.append(this_task())
-        got.set()
-        this_task().token.wait(DUE)
-
-    task = rt.spawn(hold)
-    assert got.wait(DUE)
-    task.cancel()
-    with contextlib.suppress(StoppedError):
-        task.wait(timeout=DUE)
-    return held[0]
-
-
-class RefusingWorkers:
-    """A spawner that starts *allowed* of a pool's workers on *rt*, then
-    refuses the rest, as a runtime out of threads would."""
-
-    def __init__(self, rt: Runtime, allowed: int = 0) -> None:
-        self._rt = rt
-        self._allowed = allowed
-
-    def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
-        if getattr(fn, "__name__", "") == "_work":
-            if self._allowed == 0:
-                raise ValueError("refused")
-            self._allowed -= 1
-        return self._rt.spawn(fn, *args, **kwargs)
-
-
-class HeldWorkers:
-    """A spawner on *context* that holds each pool worker until *go* is
-    set, says when one is held, and sets *done* when one ends."""
-
-    def __init__(self, context: TaskContext) -> None:
-        self._context = context
-        self.held = threading.Event()
-        self.go = threading.Event()
-        self.done = threading.Event()
-
-    def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
-        if getattr(fn, "__name__", "") == "_work":
-            work = fn
-
-            def held(*inner: Any) -> Any:
-                self.held.set()
-                self.go.wait(DUE)
-                try:
-                    return work(*inner)
-                finally:
-                    self.done.set()
-
-            fn = held
-        return self._context.spawn(fn, *args, **kwargs)
-
-
-class Blocker:
-    """A job that says it started, then waits to be released."""
+class Held:
+    """A function that runs until its stop, and notes that it has begun."""
 
     def __init__(self) -> None:
-        self.started = threading.Event()
-        self.release = threading.Event()
+        self.entered = threading.Event()
 
-    def __call__(self) -> str:
-        self.started.set()
-        assert self.release.wait(DUE)
-        return "released"
+    def __call__(self) -> bool:
+        self.entered.set()
+        return this_task().token.wait(DUE)
 
 
-class TestJobs:
-    def test_a_job_gives_its_result(self, pool: Pool) -> None:
-        job = pool.submit(double, 21)
-        assert job.result(timeout=DUE) == 42
-        assert job.done()
-
-    def test_the_result_can_be_asked_again(self, pool: Pool) -> None:
-        job = pool.submit(double, 4)
-        assert job.result(timeout=DUE) == 8
-        assert job.result(timeout=0) == 8
-
-    def test_a_failing_job_raises_and_the_pool_goes_on(self, pool: Pool) -> None:
-        with pytest.raises(ValueError, match="boom"):
-            pool.submit(fails).result(timeout=DUE)
-        assert pool.submit(double, 1).result(timeout=DUE) == 2
-
-    def test_a_job_ending_in_systemexit_raises_it_and_the_pool_goes_on(
-        self, pool: Pool
-    ) -> None:
-        """An error beyond Exception ends the job, as it ends a task: it is
-        the job's outcome, and the worker goes on."""
-        with pytest.raises(SystemExit):
-            pool.submit(sys.exit, 3).result(timeout=DUE)
-        assert pool.submit(double, 1).result(timeout=DUE) == 2
-
-    def test_the_workers_take_the_pool_name(self, rt: Runtime) -> None:
-        pool = Pool(rt, workers=1, name="fetchers")
-        try:
-            # A job runs as its worker: this_task() names the worker
-            job = pool.submit(lambda: this_task().name)
-            assert job.result(timeout=DUE) == "fetchers"
-        finally:
-            pool.stop()
-            pool.wait(timeout=DUE)
-
-    def test_a_job_runs_as_its_worker_with_a_token_of_its_own(
-        self, rt: Runtime
-    ) -> None:
-        """this_task() in a job is its worker's: same id, and it spawns on
-        the worker's runtime; only the token is the job's."""
-
-        def identity() -> tuple[int, StopToken, int]:
-            task = this_task()
-            return task.id, task.token, task.spawn(double, 2).wait(timeout=DUE)
-
-        pool = Pool(rt, workers=1)
-        try:
-            first = pool.submit(identity).result(timeout=DUE)
-            second = pool.submit(identity).result(timeout=DUE)
-        finally:
-            pool.stop()
-            pool.wait(timeout=DUE)
-        assert first[0] == second[0]
-        assert first[1] is not second[1]
-        assert first[2] == second[2] == 4
-
-    def test_jobs_run_on_the_workers_not_a_thread_each(self, pool: Pool) -> None:
-        jobs = [pool.submit(threading.get_ident) for _ in range(50)]
-        threads = {job.result(timeout=DUE) for job in jobs}
-        assert len(threads) <= 2
-
-    def test_result_times_out_while_the_job_runs(self, pool: Pool) -> None:
-        blocker = Blocker()
-        job = pool.submit(blocker)
-        try:
-            with pytest.raises(TimeoutError):
-                job.result(timeout=0)
-            assert not job.done()
-        finally:
-            blocker.release.set()
-        assert job.result(timeout=DUE) == "released"
+def hold(pool: Pool) -> Task:
+    """A task spawned through *pool*, which has a slot free, running until
+    cancelled: it holds that slot. By try_spawn(), which an async test may
+    call as well."""
+    held = Held()
+    task = pool.try_spawn(held)
+    assert task is not None
+    assert held.entered.wait(DUE)
+    return task
 
 
-class TestQueue:
-    def test_a_full_queue_refuses_try_submit(self, rt: Runtime) -> None:
-        pool = Pool(rt, workers=1, queue=1)
-        blocker = Blocker()
-        try:
-            running = pool.submit(blocker)
-            assert blocker.started.wait(DUE)
-            queued = pool.try_submit(double, 1)
-            assert queued is not None
-            assert pool.try_submit(double, 2) is None
-            blocker.release.set()
-            assert running.result(timeout=DUE) == "released"
-            assert queued.result(timeout=DUE) == 2
-        finally:
-            blocker.release.set()
-            pool.stop()
-            pool.wait(timeout=DUE)
+def freed(task: Task) -> None:
+    """Wait until the slot of *task* is back: the pool's own hook on its end,
+    registered first, has run by the time this one does."""
+    ended = threading.Event()
+    task._when_ended(ended.set)  # Private: the runtime's hook on a task's end
+    assert ended.wait(DUE)
 
 
-class TestCancel:
-    def test_a_queued_job_cancelled_never_runs(self, rt: Runtime) -> None:
-        pool = Pool(rt, workers=1, queue=2)
-        blocker = Blocker()
-        ran = threading.Event()
-        try:
-            pool.submit(blocker)
-            assert blocker.started.wait(DUE)
-            queued = pool.submit(ran.set)
-            queued.cancel()
-            blocker.release.set()
-            # It ends as the worker reaches it, which ends it instead of running it
-            with pytest.raises(StoppedError):
-                queued.result(timeout=DUE)
-            assert queued.done()
-            # A later job runs after it
-            assert pool.submit(double, 3).result(timeout=DUE) == 6
-            assert not ran.is_set()
-        finally:
-            blocker.release.set()
-            pool.stop()
-            pool.wait(timeout=DUE)
-
-    def test_a_running_job_cancelled_sees_its_token_stop(self, pool: Pool) -> None:
-        started = threading.Event()
-
-        def until_cancelled() -> bool:
-            started.set()
-            return until_stopped()
-
-        job = pool.submit(until_cancelled)
-        assert started.wait(DUE)
-        job.cancel()
-        assert job.result(timeout=DUE) is True
-        # Only the job's token was stopped: its worker runs the next one
-        assert pool.submit(double, 5).result(timeout=DUE) == 10
-
-    def test_cancels_racing_the_workers_leave_the_pool_working(
-        self, rt: Runtime
-    ) -> None:
-        """A job cancelled as a worker takes it either ran or ended with
-        StoppedError; the worker lives on either way."""
-        # Room for every round: no submit waits on a worker that has died
-        pool = Pool(rt, workers=2, queue=ROUNDS + 1)
-        try:
-            for n in range(ROUNDS):
-                job = pool.submit(double, n)
-                job.cancel()
-                with contextlib.suppress(StoppedError):
-                    assert job.result(timeout=DUE) == n * 2
-            assert pool.submit(double, 1).result(timeout=DUE) == 2
-        finally:
-            pool.stop()
-            pool.wait(timeout=DUE)
+def waiting(pool: Pool, spawners: int = 1) -> bool:
+    """Wait until *spawners* calls wait for a slot of *pool*; nothing signals
+    that, so it is polled for."""
+    return wait_until(lambda: len(pool._slots._receivers) == spawners, DUE)  # Private
 
 
-class TestLifecycle:
-    def test_a_pool_whose_workers_cannot_start_raises(self, rt: Runtime) -> None:
-        """No pool exists without its workers: one taking jobs no worker
-        runs would hang every submit() and result()."""
-        with pytest.raises(ValueError, match="refused"):
-            Pool(RefusingWorkers(rt), workers=2, queue=4)
+class Refusing:
+    """A spawner whose spawn() fails."""
 
-    def test_a_pool_on_a_stopped_spawner_raises(self, rt: Runtime) -> None:
-        """On a spawner already stopped, no worker runs: Pool() raises
-        StoppedError instead of waiting for them."""
-        context = stopped_context(rt)
-        raised: list[BaseException] = []
+    def spawn(self, fn: Callable[..., Any], *args: Any, **options: Any) -> Task:
+        raise RuntimeError("refused to spawn")
 
-        def make() -> None:
-            try:
-                Pool(context, workers=2)
-            except BaseException as e:
-                raised.append(e)
 
-        # A daemon: a Pool() that never returns must not hold the process
-        thread = threading.Thread(target=make, daemon=True)
-        thread.start()
-        thread.join(DUE)
-        assert [type(e) for e in raised] == [StoppedError]
+class TestLimit:
+    def test_a_limit_below_one_is_refused(self, rt: Runtime) -> None:
+        with pytest.raises(ValueError, match="limit"):
+            Pool(rt, 0)
 
-    def test_a_pool_interrupted_at_start_ends_its_workers(self, rt: Runtime) -> None:
-        """Pool() stopped while it waits for its workers, which another
-        task's context spawned: it stops the pool before it raises, so the
-        workers end instead of waiting on the queue for good."""
-        contexts: list[TaskContext] = []
-        got = threading.Event()
-        let_go = threading.Event()
+    def test_at_most_limit_tasks_run_at_once(self, rt: Runtime) -> None:
+        pool = Pool(rt, 2)
+        first, second = hold(pool), hold(pool)
+        assert pool.try_spawn(double, 21) is None
+        first.cancel()
+        freed(first)
+        third = pool.try_spawn(double, 21)
+        assert third is not None
+        assert third.wait(DUE) == 42
+        second.cancel()
 
-        def hold() -> None:
-            contexts.append(this_task())
-            got.set()
-            let_go.wait()  # alive until the end of the test, below
+    def test_a_refused_try_spawn_takes_no_slot(self, rt: Runtime) -> None:
+        """Refused twice, a pool of one slot still has its one once the task
+        holding it has ended: and no more than one."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        assert pool.try_spawn(double, 1) is None
+        assert pool.try_spawn(double, 1) is None
+        first.cancel()
+        freed(first)
+        second = hold(pool)
+        assert pool.try_spawn(double, 1) is None
+        second.cancel()
 
-        holder = rt.spawn(hold)
-        spawner: HeldWorkers | None = None
-        try:
-            assert got.wait(DUE)
-            spawner = HeldWorkers(contexts[0])
-            raised: list[BaseException] = []
+    def test_no_more_than_limit_ever_run_at_once(self, rt: Runtime) -> None:
+        """Many short tasks through a small pool: each spawn() waits for a
+        slot, which comes back as a task ends."""
+        pool = Pool(rt, 3)
+        lock = threading.Lock()
+        running, most = 0, 0
 
-            def make() -> None:
-                try:
-                    Pool(spawner, workers=1)
-                except BaseException as e:
-                    raised.append(e)
+        def counted(n: int) -> int:
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+            with lock:
+                running -= 1
+            return n * 2
 
-            maker = rt.spawn(make)
-            assert spawner.held.wait(DUE)  # Pool() now waits for it
-            maker.cancel()
-            with contextlib.suppress(StoppedError):
-                maker.wait(timeout=DUE)
-            assert [type(e) for e in raised] == [StoppedError]
-            spawner.go.set()
-            assert spawner.done.wait(DUE)
-        finally:
-            if spawner is not None:
-                spawner.go.set()
-            let_go.set()
-            holder.cancel()
+        tasks = [pool.spawn(counted, n) for n in range(100)]
+        assert [task.wait(DUE) for task in tasks] == [n * 2 for n in range(100)]
+        assert 1 <= most <= 3
 
-    def test_a_worker_that_cannot_start_ends_those_that_did(self, rt: Runtime) -> None:
-        """Pool() raises once the workers that did start have ended."""
-        with pytest.raises(ValueError, match="refused"):
-            Pool(RefusingWorkers(rt, allowed=1), workers=2, queue=4)
 
-    def test_close_lets_the_workers_drain_the_queue(self, rt: Runtime) -> None:
-        pool = Pool(rt, workers=1, queue=8)
-        jobs = [pool.submit(double, n) for n in range(8)]
-        pool.close()
-        pool.wait(timeout=DUE)
-        assert [job.result(timeout=0) for job in jobs] == [n * 2 for n in range(8)]
+class TestSpawn:
+    def test_it_waits_for_a_slot(self, rt: Runtime) -> None:
+        """The slot is the first task's: spawn() returns once that gives it
+        back, as it ends."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
 
-    def test_a_closed_pool_refuses_jobs(self, rt: Runtime) -> None:
-        pool = Pool(rt, workers=1)
-        pool.close()
-        pool.wait(timeout=DUE)
-        with pytest.raises(RuntimeError, match="closed"):
-            pool.submit(double, 1)
-        with pytest.raises(RuntimeError, match="closed"):
-            pool.try_submit(double, 1)
+        def spawns() -> tuple[bool, int]:
+            task = pool.spawn(double, 21)
+            # The slot comes back just before the task is seen as ended
+            first.join(DUE)
+            return first.alive(), task.wait(DUE)
 
-    def test_stop_cancels_the_queued_jobs_and_stops_the_running(
-        self, rt: Runtime
-    ) -> None:
-        pool = Pool(rt, workers=1, queue=2)
-        started = threading.Event()
+        spawner = rt.spawn(spawns)
+        assert waiting(pool)
+        first.cancel()
+        assert spawner.wait(DUE) == (False, 42)
 
-        def until_cancelled() -> bool:
-            started.set()
-            return until_stopped()
-
-        running = pool.submit(until_cancelled)
-        assert started.wait(DUE)
-        queued = pool.submit(double, 1)
-        pool.stop()
-        pool.wait(timeout=DUE)
-        assert running.result(timeout=0) is True
+    def test_waiting_ends_when_its_caller_is_stopped(self, rt: Runtime) -> None:
+        """And it took no slot: the pool has its one, and no more."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        spawner = rt.spawn(pool.spawn, double, 21)
+        assert waiting(pool)
+        spawner.cancel()
         with pytest.raises(StoppedError):
-            queued.result(timeout=0)
+            spawner.wait(DUE)
+        first.cancel()
+        freed(first)
+        second = hold(pool)
+        assert pool.try_spawn(double, 1) is None
+        second.cancel()
 
-    def test_workers_below_one_or_a_negative_queue_are_refused(
+    def test_on_the_loop_it_is_refused(self, rt: Runtime) -> None:
+        """It may wait, which would block every task on the loop; nothing is
+        taken for the refusal."""
+        pool = Pool(rt, 1)
+
+        async def spawns() -> None:
+            pool.spawn(double, 21)
+
+        with pytest.raises(RuntimeError, match="aspawn"):
+            rt.spawn(spawns).wait(DUE)
+        task = pool.try_spawn(double, 21)
+        assert task is not None
+        assert task.wait(DUE) == 42
+
+    def test_a_spawner_that_fails_gives_the_slot_back(self) -> None:
+        """One slot, and each call reaches the spawner: none was kept for a
+        task that never began."""
+        pool = Pool(Refusing(), 1)
+        with pytest.raises(RuntimeError, match="refused to spawn"):
+            pool.spawn(double, 1)
+        with pytest.raises(RuntimeError, match="refused to spawn"):
+            pool.try_spawn(double, 1)
+        with pytest.raises(RuntimeError, match="refused to spawn"):
+            pool.spawn(double, 1)
+
+
+class TestTrySpawn:
+    def test_on_the_loop_it_spawns(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1)
+
+        async def spawns() -> int:
+            task = pool.try_spawn(double, 21)
+            assert task is not None
+            return await task
+
+        assert rt.spawn(spawns).wait(DUE) == 42
+
+
+class TestAspawn:
+    def test_it_waits_for_a_slot_on_the_loop(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1)
+        first = hold(pool)
+
+        async def spawns() -> tuple[bool, int]:
+            task = await pool.aspawn(double, 21)
+            # The slot comes back just before the task is seen as ended
+            await first.ajoin(DUE)
+            return first.alive(), await task
+
+        spawner = rt.spawn(spawns)
+        assert waiting(pool)
+        first.cancel()
+        assert spawner.wait(DUE) == (False, 42)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_it_takes_no_slot(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        spawning = asyncio.ensure_future(pool.aspawn(double, 21))
+        for _ in range(3):
+            await asyncio.sleep(0)  # the aspawn is waiting by now
+        assert len(pool._slots._receivers) == 1  # Private
+        spawning.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await spawning
+        first.cancel()
+        freed(first)
+        second = hold(pool)
+        assert pool.try_spawn(double, 1) is None
+        second.cancel()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_with_a_slot_handed_over_it_gives_it_back(
         self, rt: Runtime
     ) -> None:
-        with pytest.raises(ValueError, match="workers"):
-            Pool(rt, workers=0)
-        with pytest.raises(ValueError, match="queue"):
-            Pool(rt, workers=1, queue=-1)
+        """The slot came to the waiting aspawn(), which is cancelled before
+        its loop resumed it: no task was spawned for the slot, so it is free."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        spawning = asyncio.ensure_future(pool.aspawn(double, 21))
+        for _ in range(3):
+            await asyncio.sleep(0)  # the aspawn is waiting by now
+        assert waiting(pool)
+        first.cancel()
+        # Polled without yielding to this loop: the slot is handed over, and
+        # the wake of the aspawn stays queued behind the cancel
+        assert waiting(pool, 0)
+        spawning.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await spawning
+        task = pool.try_spawn(double, 21)
+        assert task is not None
+        assert await task == 42
+
+    @pytest.mark.asyncio
+    async def test_a_spawner_that_fails_gives_the_slot_back(self) -> None:
+        pool = Pool(Refusing(), 1)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="refused to spawn"):
+                # Bounded: a slot kept by the first would have the second
+                # wait for one that no task gives back
+                await asyncio.wait_for(pool.aspawn(double, 1), DUE)
+
+
+class TestTheTask:
+    """What spawn() returns is the spawner's Task, as its own spawn() gives it."""
+
+    def test_its_name_and_done_chan_reach_the_spawner(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1)
+        done: Chan[TaskDone] = Chan(None)
+        task = pool.spawn(double, 21, name="fetch", done=done)
+        assert task.name == "fetch"
+        end = done.recv(timeout=DUE)
+        assert (end.task_id, end.name, end.result) == (task.id, "fetch", 42)
+
+    def test_a_process_task_is_spawned_as_one(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1)
+        task = pool.spawn(os.getpid, process=True)
+        assert task.kind is TaskKind.PROCESS
+        assert task.wait(DUE) != os.getpid()
+
+    def test_a_killed_process_gives_its_slot_back(self, rt: Runtime) -> None:
+        """No code of the function's runs as it is killed: the runtime sees
+        the end, and the slot comes back through it."""
+        pool = Pool(rt, 1)
+        report: Chan[int] = Chan(None)
+        task = pool.spawn(parks, report, process=True)
+        assert report.recv(timeout=DUE) != os.getpid()
+        assert pool.try_spawn(double, 1) is None
+        process = task.process
+        assert process is not None
+        process.kill()
+        freed(task)
+        second = pool.try_spawn(double, 21)
+        assert second is not None
+        assert second.wait(DUE) == 42
+
+    def test_in_front_of_this_task_its_tasks_stop_with_the_caller(
+        self, rt: Runtime
+    ) -> None:
+        """They derive from the calling task's token, as this_task().spawn()
+        derives them: the caller's end stops them."""
+        held = Held()
+
+        def parent() -> Task:
+            child = Pool(this_task(), 2).spawn(held)
+            assert held.entered.wait(DUE)
+            return child
+
+        child = rt.spawn(parent).wait(DUE)
+        assert child.wait(DUE) is True
