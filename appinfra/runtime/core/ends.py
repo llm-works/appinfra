@@ -24,6 +24,10 @@ def _resolve(future: asyncio.Future[bool], ended: bool) -> None:
         future.set_result(ended)
 
 
+def _noop() -> None:
+    """What unregisters a function a task's end has called already."""
+
+
 def _outcome(t: _Task) -> Any:
     """What *t*, ended, returned; or raise its error. What its call raised is
     raised from the task's own traceback each time, as asyncio.Future does:

@@ -242,6 +242,8 @@ class _TaskOps(Protocol):
 
     def _ajoin(self, t: _Task, timeout: float | None) -> Coroutine[Any, Any, bool]: ...
 
+    def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]: ...
+
     def _detach(self, t: _Task) -> None: ...
 
     def _stop(self, t: _Task, timeout: float) -> None: ...
@@ -377,6 +379,23 @@ class Task:
         """Give up waiting for the task: its failure is logged, as nobody
         else sees it; now, if it has ended already."""
         self._rt._detach(self._t)
+
+    def _when_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Call *fn* once the task has ended; at once, on the caller's
+        thread, if it has ended already. For the runtime's own, which acts
+        on an end where it happens (an await's wake): user code waits with
+        join(), or takes the end from a done Chan.
+
+        *fn* runs on the thread the task ends on: its own, the loop's, or
+        the runtime's I/O thread for a process task; before the end is sent
+        on a done Chan. It must be short, and neither block nor raise: an
+        error would skip the functions registered after it, and that send.
+
+        Returns:
+            A function that unregisters *fn*. It does nothing once *fn* was
+            called, and calling it twice is harmless.
+        """
+        return self._rt._when_ended(self._t, fn)
 
     def __repr__(self) -> str:
         """``<Task 7 running>``, or ``<Task 7 db running>`` with its name."""
@@ -527,8 +546,8 @@ class _Task(ABC):
         # The runtime's
         self.ended = False  # the call has ended
         self.detached = False  # nobody waits: a failure is logged or sent
-        # Wakes the awaits waiting for the end; created by the first, as
-        # most tasks are not awaited
+        # What is called as the task ends, the wakes of the awaits waiting
+        # for it among them; created by the first, as most tasks have none
         self.wakes: list[Callable[[], None]] | None = None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None

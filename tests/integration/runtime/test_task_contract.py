@@ -215,3 +215,104 @@ class TestCancel:
         task.cancel()
         with pytest.raises(ValueError, match="failed while stopping"):
             task.wait(DUE)
+
+    def test_cancel_returns_the_task(self, ways: Ways) -> None:
+        """For chaining: cancel it, then wait for its end."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("returns_stopped", report)
+        assert next_on(report) == "running"
+        assert task.cancel() is task
+        assert task.wait(DUE) == "finished"
+
+
+class TestJoin:
+    def test_join_is_true_only_once_the_function_has_ended(self, ways: Ways) -> None:
+        """False while the function runs. True only after its last act, which
+        is on the Chan by then: nothing is left to wait for."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("cooperative", report)
+        assert next_on(report) == "running"
+        assert task.join(0) is False
+        task.cancel()
+        assert task.join(DUE) is True
+        assert report.recv(timeout=0) == "stopping"
+        assert not task.alive()
+
+    def test_join_never_raises_the_outcome(self, ways: Ways) -> None:
+        """The task failed: join() says it has ended, wait() raises why."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("fails_stopping", report)
+        assert next_on(report) == "running"
+        task.cancel()
+        assert task.join(DUE) is True
+        with pytest.raises(ValueError, match="failed while stopping"):
+            task.wait(DUE)
+
+    def test_a_task_whose_end_goes_to_a_done_chan_is_joined(self, ways: Ways) -> None:
+        """wait() refuses such a task, its outcome being the Chan's; join()
+        gives no outcome, and waits for it as for any."""
+        report: Chan[Any] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        task = ways.spawn("cooperative", report, done=done)
+        assert next_on(report) == "running"
+        assert task.cancel().join(DUE) is True
+        assert isinstance(next_on(done), TaskDone)
+
+    def test_a_coroutine_joins_a_task(self, ways: Ways) -> None:
+        """ajoin(), from a task on the runtime's loop: False at once while
+        the function runs, True once it has ended, its outcome not raised."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("fails_stopping", report)
+        assert next_on(report) == "running"
+
+        async def joins() -> tuple[bool, bool]:
+            running = await task.ajoin(0)
+            task.cancel()
+            return running, await task.ajoin(DUE)
+
+        assert ways.rt.spawn(joins).wait(DUE) == (False, True)
+
+
+class TestEndHook:
+    """Task._when_ended(), private: the runtime's own hook on a task's end,
+    which ``await task`` and a Pool's slot rest on."""
+
+    def test_it_is_called_once_after_the_functions_last_act(self, ways: Ways) -> None:
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("cooperative", report)
+        assert next_on(report) == "running"
+        task._when_ended(lambda: report.send("ended", timeout=0))
+        task.cancel()
+        assert next_on(report) == "stopping"
+        assert next_on(report) == "ended"
+        # Once: a hook on the ended task runs at once, on this thread, and
+        # nothing came between the first call and its message
+        assert task.join(DUE) is True
+        task._when_ended(lambda: report.send("at once", timeout=0))
+        assert report.recv(timeout=0) == "at once"
+
+    def test_an_unregistered_hook_is_not_called(self, ways: Ways) -> None:
+        """Hooks are called in the order they were registered: the one
+        unregistered would have sent before the one after it."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("cooperative", report)
+        assert next_on(report) == "running"
+        forget = task._when_ended(lambda: report.send("forgotten", timeout=0))
+        task._when_ended(lambda: report.send("ended", timeout=0))
+        forget()
+        forget()  # twice is harmless
+        task.cancel()
+        assert next_on(report) == "stopping"
+        assert next_on(report) == "ended"
+
+    def test_it_is_called_for_a_process_that_was_killed(self, rt: Runtime) -> None:
+        """No code of the function's runs then: the runtime sees the end."""
+        report: Chan[Any] = Chan(None)
+        task = rt.spawn(cooperative, report, process=True)
+        assert next_on(report) == "running"
+        task._when_ended(lambda: report.send("ended", timeout=0))
+        process = task.process
+        assert process is not None
+        process.kill()
+        assert next_on(report) == "ended"
+        assert task.join(DUE) is True

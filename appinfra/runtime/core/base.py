@@ -31,7 +31,7 @@ from .args import (
     _makes_coroutine,
     _task_name,
 )
-from .ends import _asend, _error, _outcome, _resolve, _snapshot
+from .ends import _asend, _error, _noop, _outcome, _resolve, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _still_running, _terminate_late
 from .task import Task, TaskDone, _in_task, _Task
@@ -292,14 +292,13 @@ class _Runtime:
             with contextlib.suppress(RuntimeError):  # the loop has closed
                 loop.call_soon_threadsafe(_resolve, ended, True)
 
-        with self._lock:
-            if t.ended:
-                return True
-            if timeout is not None and timeout <= 0:
-                return False
-            if t.wakes is None:
-                t.wakes = []
-            t.wakes.append(wake)
+        # Read without the lock: set once, under it, and never cleared. One
+        # that ends right after is caught by _when_ended(), which wakes at once
+        if t.ended:
+            return True
+        if timeout is not None and timeout <= 0:
+            return False
+        forget = self._when_ended(t, wake)
         timer = None
         if timeout is not None:
             timer = loop.call_later(timeout, _resolve, ended, False)
@@ -308,9 +307,30 @@ class _Runtime:
         finally:
             if timer is not None:
                 timer.cancel()
-            with self._lock:
-                if t.wakes is not None and wake in t.wakes:
-                    t.wakes.remove(wake)
+            forget()
+
+    def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
+        """Task._when_ended(): call *fn* once *t* has ended, from _on_end();
+        at once, on the caller's thread, if it has ended already.
+
+        Returns:
+            A function that unregisters *fn*; it does nothing once *fn* was
+            called, and calling it twice is harmless.
+        """
+        with self._lock:
+            if not t.ended:
+                if t.wakes is None:
+                    t.wakes = []
+                t.wakes.append(fn)
+                return functools.partial(self._forget_wake, t, fn)
+        fn()
+        return _noop
+
+    def _forget_wake(self, t: _Task, fn: Callable[[], None]) -> None:
+        """Unregister *fn* from *t*'s end, if it is still registered."""
+        with self._lock:
+            if t.wakes is not None and fn in t.wakes:
+                t.wakes.remove(fn)
 
     def _detach(self, t: _Task) -> None:
         """Task.detach(): nobody waits for *t*; its failure is logged, now if
@@ -342,9 +362,10 @@ class _Runtime:
     # -- a task's end -------------------------------------------------------
 
     def _on_end(self, t: _Task) -> None:
-        """Once *t*'s call has ended: forget it, wake the awaits waiting for
-        it, then, if it is detached, send its end on its *done*, or log its
-        failure if it has none."""
+        """Once *t*'s call has ended: forget it, call what was registered
+        for its end (_when_ended(): the awaits waiting for it), in the order
+        registered, then, if it is detached, send its end on its *done*, or
+        log its failure if it has none."""
         with self._lock:
             t.ended = True
             self._tasks.pop(t.id, None)
