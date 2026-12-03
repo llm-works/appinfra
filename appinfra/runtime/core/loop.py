@@ -229,8 +229,10 @@ class _LoopTask(_Task):
         asyncio task on the loop. Called once, as a token stops once, so the
         function's handling of the cancel is not itself cancelled by a
         second stop."""
-        # RuntimeError: the host stopped, and its shutdown ended the task;
-        # or this is a forked child, where the loop's thread does not exist
+        # RuntimeError: LoopHost.loop raises it while the loop's thread is
+        # not alive. That is a host that stopped, whose shutdown ended the
+        # task, and a forked child, where only the forking thread exists:
+        # nothing is scheduled there, and nothing reaches the parent's loop
         with contextlib.suppress(RuntimeError):
             self._host.loop.call_soon_threadsafe(self._cancel)
 
@@ -298,8 +300,11 @@ class _LoopTask(_Task):
         """Stop the task's token, which cancels it on the loop
         (_token_stopped()) unless its function is @uninterrupted. A task not
         begun yet sees the token and skips the call. The stop schedules the
-        cancel as it tells the token's listeners, so Ctrl-C during it is as
-        StopToken.stop() says: raised once all of them have run."""
+        cancel as it tells the token's listeners: a Ctrl-C raised while it
+        does is raised once all of them have run (StopToken.stop()). One
+        that lands before that, as the stop walks the token's tree, reaches
+        the caller at once: the token is stopped and the task not cancelled,
+        until the runtime's stop."""
         self.token.stop()
 
     def _cancel(self) -> None:
