@@ -22,6 +22,7 @@ from appinfra.runtime import (
     aselect,
     select,
     this_task,
+    uninterrupted,
 )
 from appinfra.runtime import ChanRecv as Recv
 from appinfra.runtime import ChanSend as Send
@@ -400,10 +401,12 @@ class TestStop:
         assert _waiting(ch)
 
     def test_a_waiting_loop_task_ends_cleanly_when_its_token_stops(self, rt: Runtime):
-        """Its parent ends, which stops its token without cancelling it."""
+        """Its parent ends, which stops its token: @uninterrupted, it is not
+        cancelled, and the wait itself ends."""
         ch = Chan[int](0)
         stopped = threading.Event()
 
+        @uninterrupted
         async def consume() -> None:
             try:
                 await ch.arecv()

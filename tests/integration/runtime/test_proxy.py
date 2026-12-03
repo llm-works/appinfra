@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Chan, Runtime, StoppedError, this_task
+from appinfra.runtime import Chan, Runtime, StoppedError, this_task, uninterrupted
 from appinfra.runtime.chan import ClosedError, Recv, Send
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
@@ -322,10 +322,12 @@ class TestStop:
     def test_a_loop_task_whose_token_stops_still_drains(
         self, homed: Callable[[int | None], Homed], rt: Runtime
     ) -> None:
-        """Its token only: a loop task cancelled leaves its calls instead."""
+        """@uninterrupted, it has its token only: a loop task cancelled
+        leaves its calls instead."""
         h = homed(1)
         h.chan.send("a")
 
+        @uninterrupted
         async def drain() -> list[str]:
             this_task().token.stop()
             got = [await h.proxy.arecv()]

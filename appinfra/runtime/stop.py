@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Iterable
+from typing import Protocol
 
 from .until import _until
 
@@ -40,6 +41,13 @@ if hasattr(os, "register_at_fork"):  # POSIX only; nothing forks elsewhere
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
+class _Watcher(Protocol):
+    """What a token tells of its stop without a callback (StopToken._watch())."""
+
+    def _token_stopped(self) -> None:
+        """The token was stopped: on the thread that stopped it, once."""
+
+
 class StopToken:
     """A one-way stop signal: once stopped, it stays stopped.
 
@@ -54,11 +62,21 @@ class StopToken:
     task. It uses the token to derive tokens for what it starts.
     """
 
-    __slots__ = ("_stopped", "_event", "_children", "_callbacks", "_parent")
+    __slots__ = (
+        "_stopped",
+        "_event",
+        "_children",
+        "_callbacks",
+        "_parent",
+        "_watcher",
+    )
 
     def __init__(self) -> None:
         """A token not yet stopped, with no parent."""
         self._stopped = False
+        # The one object told of the stop with no callback registered for it
+        # (_watch()): a callback costs a dict per token, this a slot
+        self._watcher: _Watcher | None = None
         # Created by the first wait(): most tokens are only checked or never read
         self._event: threading.Event | None = None
         self._children: set[StopToken] | None = None
@@ -104,6 +122,9 @@ class StopToken:
                     continue
                 token._stopped = True
                 event, children = token._event, token._children
+                watcher, token._watcher = token._watcher, None
+                if watcher is not None:
+                    callbacks.append(watcher._token_stopped)
                 callbacks.extend(token._take_callbacks())
                 token._children = None
             if event is not None:
@@ -165,6 +186,25 @@ class StopToken:
                 return functools.partial(self._remove_callback, key)
         fn()
         return _noop
+
+    def _watch(self, watcher: _Watcher) -> None:
+        """Have *watcher* told once when the token is stopped, as a callback
+        of _on_stop() is, and under its rules; at once if it is stopped
+        already. One per token, for the task whose own token it is: a second
+        replaces the first. It holds no container, where _on_stop() makes a
+        dict: every loop task has one. Unlike a callback, it is also told in
+        a forked child, which copied it: what it does there is its own to
+        guard."""
+        with _lock:
+            if not self._stopped:
+                self._watcher = watcher
+                return
+        watcher._token_stopped()
+
+    def _unwatch(self) -> None:
+        """Forget the watcher: it is not told of a stop after this. One a
+        stop has taken already is still told."""
+        self._watcher = None
 
     def _remove_callback(self, key: object) -> None:
         """Unregister the callback registered as *key*, if it is still there."""

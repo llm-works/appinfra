@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Tests for @uninterrupted: what it accepts, and what it leaves of the
+function."""
+
+import functools
+import inspect
+from collections.abc import AsyncIterator
+
+import pytest
+
+from appinfra.runtime import uninterrupted
+from appinfra.runtime.core.uninterrupted import is_uninterrupted
+
+
+async def plain() -> str:
+    return "ran"
+
+
+@uninterrupted
+async def marked() -> str:
+    return "ran"
+
+
+class Service:
+    @uninterrupted
+    async def run(self) -> str:
+        return "ran"
+
+    async def other(self) -> str:
+        return "ran"
+
+
+class TestUninterrupted:
+    def test_it_returns_the_function_itself(self) -> None:
+        """Not a wrapper: a process imports the function by its name, and
+        finds the one that was marked."""
+
+        async def fn() -> None: ...
+
+        assert uninterrupted(fn) is fn
+        assert inspect.iscoroutinefunction(fn)
+
+    def test_a_marked_function_is_told_apart(self) -> None:
+        assert is_uninterrupted(marked)
+        assert not is_uninterrupted(plain)
+
+    def test_a_marked_method_is_told_apart_bound(self) -> None:
+        service = Service()
+        assert is_uninterrupted(service.run)
+        assert not is_uninterrupted(service.other)
+
+    def test_a_partial_of_a_marked_function_is_not_marked(self) -> None:
+        """The mark is the function's: what wraps it is another callable."""
+        assert not is_uninterrupted(functools.partial(marked))
+
+    def test_it_refuses_a_plain_function(self) -> None:
+        """Nothing interrupts one: it has only its flag already."""
+
+        def fn() -> None: ...
+
+        with pytest.raises(TypeError, match="async function"):
+            uninterrupted(fn)  # type: ignore[type-var]
+
+    def test_it_refuses_an_async_generator_function(self) -> None:
+        """spawn() refuses one as well: its call gives no result."""
+
+        async def fn() -> AsyncIterator[int]:
+            yield 1
+
+        with pytest.raises(TypeError, match="async function"):
+            uninterrupted(fn)  # type: ignore[type-var]
+
+    def test_it_refuses_what_is_not_a_function(self) -> None:
+        with pytest.raises(TypeError, match="async function"):
+            uninterrupted(42)  # type: ignore[type-var]

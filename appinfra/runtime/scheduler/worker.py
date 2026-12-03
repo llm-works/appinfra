@@ -21,6 +21,7 @@ from typing import Any
 
 from ..chan import Chan
 from ..core.task import Task, TaskDone, this_task
+from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopToken
 from .policy import Lane, WorkerLoad
@@ -248,8 +249,11 @@ def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
         _report(events, jid, result, error)
 
 
+@uninterrupted
 async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
-    """An async runner, on the worker's loop: as _run_sync(), awaiting."""
+    """An async runner, on the worker's loop: as _run_sync(), awaiting. Not
+    interrupted by the worker's stop, as a thread is not: it waits for the
+    job it runs and sends its outcome, and ends at its wait on *lane*."""
     async for job in lane:
         jid = job[0]
         try:
