@@ -37,6 +37,10 @@ from .worker import CANCEL, DONE, READY, Job, work
 # dedicated worker is not counted: its death fails its own job, none waits on it
 _UNSTARTED_LIMIT = 3
 
+# What a cancelled job ends with when its stop itself ended it: neither a
+# result nor an error of its own
+_STOPS = (asyncio.CancelledError, StoppedError)
+
 
 class _WorkersNeverReadyError(Exception):
     """Ends the serving task: workers keep ending before they are ready."""
@@ -49,7 +53,16 @@ class _WorkersNeverReadyError(Exception):
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
 
-    __slots__ = ("id", "fn", "args", "lane", "process", "future", "worker")
+    __slots__ = (
+        "id",
+        "fn",
+        "args",
+        "lane",
+        "process",
+        "future",
+        "worker",
+        "outcome",
+    )
 
     def __init__(
         self,
@@ -67,6 +80,9 @@ class _Job:
         # (result, error), set on the loop; made there by the job's task
         self.future: asyncio.Future[tuple[Any, BaseException | None]] | None = None
         self.worker: int | None = None
+        # (result, error) once it has ended, kept apart from the future: a
+        # cancel cancels the future its Task awaits, not what the job ended with
+        self.outcome: tuple[Any, BaseException | None] | None = None
 
 
 class _Worker:
@@ -180,8 +196,10 @@ class Scheduler:
     ) -> Task:
         """Run *fn*(*args*) as a job in a worker. Returns its Task, a task of
         the scheduling runtime's: its *name*, its *done* channel, its
-        cancel(), which tells the worker to stop the job and ends the Task at
-        once. Its outcome is the job's.
+        cancel(), which tells the worker to stop the job; the Task ends once
+        the job has, or at once if no worker had it yet. Its outcome is the
+        job's, cancelled or not: what the function returned or raised, or
+        StoppedError if its stop ended it.
 
         With *process*, the job runs on a worker process of its own, as
         Runtime.spawn(process=True) gives a task one: started for it at once,
@@ -249,17 +267,43 @@ class Scheduler:
             self._shut_down(StoppedError("the scheduler is stopped"))
 
     async def _run(self, job: _Job) -> Any:
-        """A job's Task: queue it, then wait for its outcome."""
+        """A job's Task: queue it, then wait for its outcome. Cancelled, it
+        ends once the job has, with what the job did (_cancelled()): its
+        result, its error, or as stopped."""
         job.future = asyncio.get_running_loop().create_future()
         self._submit(job)
         try:
             result, error = await job.future
         except asyncio.CancelledError:
-            self._cancel(job)
-            raise
+            outcome = await self._cancelled(job)
+            if outcome is None:
+                raise
+            result, error = outcome
         if error is not None:
             raise error
         return result
+
+    async def _cancelled(self, job: _Job) -> tuple[Any, BaseException | None] | None:
+        """*job*'s Task was cancelled: tell its worker to stop it, and wait
+        until it has ended there, as any task ends with its call; a job not
+        sent to a worker yet never runs, and is not waited for.
+
+        Returns:
+            What the job did once told to stop, as any task's outcome: its
+            (result, error) if it returned or raised an error of its own.
+            None if the stop itself ended it, or it never ran: the Task ends
+            as stopped.
+        """
+        self._cancel(job)
+        if job.id in self._jobs:  # Sent: its worker reports its end
+            # The cancel cancelled the future awaited: a new one for the
+            # end, which _finish() sets on this same loop
+            job.future = asyncio.get_running_loop().create_future()
+            await _ended(job.future)
+        outcome = job.outcome
+        if outcome is None or isinstance(outcome[1], _STOPS):
+            return None
+        return outcome
 
     def _submit(self, job: _Job) -> None:
         """Queue *job*, or start its own worker for a process=True one, and
@@ -400,8 +444,8 @@ class Scheduler:
             self._close(w)
 
     def _job_done(self, jid: int, result: Any, error: BaseException | None) -> None:
-        """A job ended in its worker: its slot is free, its Task gets the
-        outcome, unless it was cancelled. A dedicated worker goes with it."""
+        """A job ended in its worker: its slot is free, and its Task ends with
+        the outcome, cancelled or not. A dedicated worker goes with it."""
         job = self._jobs.get(jid)
         if job is None:
             return
@@ -490,6 +534,8 @@ class Scheduler:
 
     def _finish(self, job: _Job, result: Any, error: BaseException | None) -> None:
         self._jobs.pop(job.id, None)
+        if job.outcome is None:
+            job.outcome = (result, error)
         if job.future is not None and not job.future.done():
             job.future.set_result((result, error))
 
@@ -523,6 +569,17 @@ class Scheduler:
         workers = tuple(w.load() for w in self._workers.values() if not w.retiring)
         queued = {lane: len(queue) for lane, queue in self._queued.items()}
         return Load(time.monotonic(), queued, workers)
+
+
+async def _ended(future: asyncio.Future[Any]) -> None:
+    """Await until *future* is set, through any further cancel: the job was
+    told to stop already, and its Task ends only with it. Shielded, as a
+    cancel would otherwise cancel *future* itself."""
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            continue
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

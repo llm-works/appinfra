@@ -669,8 +669,11 @@ if __name__ == "__main__":
 ```
 
 - `spawn(fn, *args, name=None, done=None, process=False)` returns a `Task` at once, a task of the
-  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` takes a queued job out of
-  the queue, or tells the worker to stop a running one, and ends the `Task` at once
+  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` ends the `Task` at once if
+  no worker has the job yet (queued, or `process=True` with its worker still starting): it never
+  runs. Otherwise it tells the worker to stop the job, and the `Task` ends once the job has, as
+  any task ends with its call, and with what the function did: its result, its error, or
+  `StoppedError` if its stop ended it
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with

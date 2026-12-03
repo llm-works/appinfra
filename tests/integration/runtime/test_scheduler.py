@@ -331,8 +331,8 @@ class TestProcessJobs:
         task = sched.spawn(until_stopped, report, process=True)
         drain(report, 1)
         task.cancel()
-        with pytest.raises(StoppedError):
-            task.wait(DUE)
+        # It saw its stop and returned: its result, as any task's
+        assert task.wait(DUE) is True
         until(lambda: not dedicated_alive(sched))
 
     def test_cancelled_before_ready_its_worker_ends_and_it_never_runs(
@@ -543,8 +543,8 @@ class TestCancel:
         running = sched.spawn(until_stopped, report)
         drain(report, 1)
         running.cancel()
-        with pytest.raises(StoppedError):
-            running.wait(DUE)
+        # It saw its stop and returned: its result, as any task's
+        assert running.wait(DUE) is True
         assert sched.spawn(pid).wait(DUE) > 0  # its slot was freed
 
 
