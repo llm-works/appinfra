@@ -669,8 +669,13 @@ if __name__ == "__main__":
 ```
 
 - `spawn(fn, *args, name=None, done=None, process=False)` returns a `Task` at once, a task of the
-  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` takes a queued job out of
-  the queue, or tells the worker to stop a running one, and ends the `Task` at once
+  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` ends the `Task` at once if
+  no worker has the job yet (queued, or `process=True` with its worker still starting): it never
+  runs. Otherwise it tells the worker to stop the job, and the `Task` ends once the job has, as
+  any task ends with its call, and with what the function did: its result, its error, or
+  `StoppedError` if its stop ended it. Its `stop(timeout)` is its `cancel()`: the `Task` runs on
+  the scheduling runtime's loop, not as a process task, so no job is ended by force, a
+  `process=True` one included
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
@@ -679,8 +684,14 @@ if __name__ == "__main__":
   coroutine function on its loop. Its error comes back with the worker's traceback as a note
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
   another as jobs need one
-- `stop()` stops the workers and fails the jobs not ended with `StoppedError`; the runtime's
-  stop does the same, and a scheduler made in a task stops with it
+- a scheduler has no stop of its own: it stops with its runtime (`Runtime.stop()`), or, made in
+  a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
+  job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
+  by its worker: a coroutine function is cancelled, a plain function sees its token stop. Its
+  `Task` ends once its function has, with what the function did after being told: its result,
+  its error, or `StoppedError` if the stop ended it. The scheduler ends no worker by force: one
+  whose function ignores the stop runs until `Runtime.stop()` ends it, past its timeout, and
+  that job's `Task` ends then, with `StoppedError`
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`
@@ -752,7 +763,7 @@ scheduler's decisions alone.
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
 | `Pool`, `Job` | workers running submitted jobs: `submit`, `try_submit`, `close`, `stop`, `wait`; a job's `result`, `cancel`, `done` |
-| `Scheduler` | jobs in worker processes: `spawn`, `load`, `stop` |
+| `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 
 ## See Also

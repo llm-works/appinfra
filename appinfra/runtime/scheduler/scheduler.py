@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import itertools
 import pickle
 import time
@@ -21,21 +22,25 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
-from ..chan import Chan, ClosedError
+from ..chan import Chan
 from ..chan.chan import _copied
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..current import _current_token
 from ..errors import StoppedError
 from ..stop import StopToken
-from .policy import DEFAULT_POLICY, Lane, Load, Policy, WorkerLoad
-from .worker import CANCEL, DONE, READY, Job, work
+from .policy import DEFAULT_POLICY, Lane, Load, Policy
+from .worker import CANCEL, DONE, READY, Job, _Job, _Worker, work
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
 # jobs waiting would wait for good while one worker after another starts. A
 # dedicated worker is not counted: its death fails its own job, none waits on it
 _UNSTARTED_LIMIT = 3
+
+# What a cancelled job ends with when its stop itself ended it: neither a
+# result nor an error of its own
+_STOPS = (asyncio.CancelledError, StoppedError)
 
 
 class _WorkersNeverReadyError(Exception):
@@ -44,72 +49,6 @@ class _WorkersNeverReadyError(Exception):
     def __init__(self, cause: BaseException) -> None:
         super().__init__(f"{_UNSTARTED_LIMIT} workers ended before they were ready")
         self.cause = cause  # what ended the last of them
-
-
-class _Job:
-    """A job, from spawn() to its outcome: its worker once placed."""
-
-    __slots__ = ("id", "fn", "args", "lane", "process", "future", "worker")
-
-    def __init__(
-        self,
-        jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        lane: Lane,
-        process: bool,
-    ) -> None:
-        self.id = jid
-        self.fn = fn
-        self.args = args
-        self.lane = lane
-        self.process = process  # on a worker of its own, started for it
-        # (result, error), set on the loop; made there by the job's task
-        self.future: asyncio.Future[tuple[Any, BaseException | None]] | None = None
-        self.worker: int | None = None
-
-
-class _Worker:
-    """A worker process as the scheduler holds it: its task, its lanes and
-    control channel, and the jobs it was sent."""
-
-    def __init__(
-        self,
-        wid: int,
-        task: Task,
-        lanes: dict[Lane, Chan[Job]],
-        control: Chan[tuple[str, int]],
-        slots: dict[Lane, int],
-        dedicated_job: _Job | None,
-    ) -> None:
-        self.id = wid
-        self.task = task
-        self.lanes = lanes
-        self.control = control
-        self.slots = slots
-        # The process=True job it was started for, which alone runs on it
-        self.dedicated_job = dedicated_job
-        self.running = dict.fromkeys(Lane, 0)
-        self.jobs: set[int] = set()
-        self.ready = False
-        self.retiring = False
-        self.idle_since: float | None = None
-
-    def load(self) -> WorkerLoad:
-        return WorkerLoad(
-            self.id,
-            self.ready,
-            dict(self.slots),
-            dict(self.running),
-            self.idle_since,
-            dedicated=self.dedicated_job is not None,
-        )
-
-    def close(self) -> None:
-        """Close its lanes and control: it drains them, then exits."""
-        chans: list[Chan[Any]] = [*self.lanes.values(), self.control]
-        for chan in chans:
-            chan.close()
 
 
 class Scheduler:
@@ -123,8 +62,11 @@ class Scheduler:
     a key or a Lazy loads its data in the worker; one given the data has it
     pickled through the scheduling process, which serves every worker.
 
-    stop() stops the workers and fails the jobs not ended; the runtime's stop
-    does the same.
+    It has no stop of its own: it stops with its runtime, or with the task
+    that made it. Its workers are told to stop then: a job no worker has yet
+    fails, and a running one ends its Task once its function has, with what
+    the function did after being told. Nothing here ends a worker by force:
+    the runtime's stop does, for one whose job ignores its stop.
 
     It logs under its runtime's logger: its decisions on <runtime>/<name>, at
     trace level, each job queued, placed and ended, each worker started,
@@ -159,8 +101,10 @@ class Scheduler:
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
         self._unstarted = 0  # workers in a row that ended before ready
-        self._closed = False  # spawn() refuses: stop() was called, or shut down
-        self._down = False  # shut down: workers stopped, jobs failed
+        # What it shut down with, None until then (_down): what a job ends
+        # with that its stop ended
+        self._down_error: BaseException | None = None
+        self._drained = False  # shut down, and every worker has ended
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
         # What the serving task and every worker derive from, given
         # explicitly: a worker started from a job's task would otherwise derive
@@ -180,8 +124,10 @@ class Scheduler:
     ) -> Task:
         """Run *fn*(*args*) as a job in a worker. Returns its Task, a task of
         the scheduling runtime's: its *name*, its *done* channel, its
-        cancel(), which tells the worker to stop the job and ends the Task at
-        once. Its outcome is the job's.
+        cancel(), which tells the worker to stop the job; the Task ends once
+        the job has, or at once if no worker had it yet. Its outcome is the
+        job's, cancelled or not: what the function returned or raised, or
+        StoppedError if its stop ended it.
 
         With *process*, the job runs on a worker process of its own, as
         Runtime.spawn(process=True) gives a task one: started for it at once,
@@ -202,31 +148,32 @@ class Scheduler:
         """The jobs waiting and the live workers, as last seen on the loop."""
         return self._snapshot
 
-    def stop(self) -> None:
-        """Stop the workers and fail the jobs not ended with StoppedError;
-        spawn() refuses from now on. A worker still running the runtime's
-        stop_timeout on, its job ignoring its token, is ended by force, as
-        the runtime's stop() ends a process task. Returns at once."""
-        self._closed = True
-        self._serving.cancel()
-
     def _stopped(self) -> bool:
-        """True once stop() was called, the scheduler shut down, or its token
-        was stopped: also before its loop task ever ran, which a loop task
-        whose token is stopped by then never does."""
-        return self._closed or self._token.is_set()
+        """True once the scheduler shut down, or its token was stopped: also
+        before its loop task ever ran, which a loop task whose token is
+        stopped by then never does."""
+        return self._down or self._token.is_set()
+
+    @property
+    def _down(self) -> bool:
+        """True once it shut down: its workers told to stop, nothing placed
+        any more, and spawn() refuses."""
+        return self._down_error is not None
 
     # -- on the loop --------------------------------------------------------
 
     async def _serve(self) -> None:
         """The workers' events, until stopped: each updates the state and
         dispatches. Between events, waits no longer than the policy's next
-        check. Workers that keep ending before they are ready stop it too,
-        the jobs not ended failing with what ended the last of them; so does
-        an error here, a policy's or a worker's spawn, the jobs failing with
-        it. Either is logged: nothing waits for this task. This task stopped,
+        check. Workers that keep ending before they are ready shut it down
+        too, with what ended the last of them; so does an error here, a
+        policy's or a worker's spawn, with that error (_shut_down()): the
+        jobs no worker has fail with it, and so does a job its stop ends.
+        Either is logged: nothing waits for this task. This task stopped,
         the wait for an event may raise StoppedError ahead of the loop's
-        cancel: a stop, not a failure."""
+        cancel: a stop, not a failure. However it ends, it ends once every
+        worker has (_until_drained()): a job's Task ends with its job, not
+        before."""
         try:
             self._dispatch()
             while True:
@@ -247,25 +194,92 @@ class Scheduler:
             self._fail(e, "scheduler failed")
         finally:
             self._shut_down(StoppedError("the scheduler is stopped"))
+            await self._until_drained()
+
+    async def _until_drained(self) -> None:
+        """Shut down, wait until every worker has ended (_drain()). The drain
+        runs as an asyncio task in an empty context: this task's token is
+        stopped, which would end its wait for an event at once. Waited for
+        through any further cancel of this task, as a job's Task waits for
+        its job's end. The loop's stop cancels every task on it: a drain it
+        cancels before its first step never ran, and is started again."""
+        loop = asyncio.get_running_loop()
+        while not self._drained:
+            draining = loop.create_task(self._drain(), context=contextvars.Context())
+            await _until_ended(draining)
+
+    async def _drain(self) -> None:
+        """The workers' events once shut down, until every worker has ended:
+        a job its stopped worker still reports ends with that outcome, and
+        one whose worker ends first, with what the scheduler shut down with.
+        Nothing is placed or started any more. A cancel, the loop's as it
+        stops, ends no wait here: the jobs' Tasks wait on this. A job left
+        when it ends, an error here, fails as the scheduler did: none waits
+        for good. The error is logged here: nothing waits for the serving
+        task, to see it there."""
+        try:
+            while self._workers:
+                try:
+                    event = await self._events.arecv()
+                except asyncio.CancelledError:
+                    continue
+                self._on(event)
+                self._snapshot = self._loaded()
+        except Exception as e:
+            self._lg.warning(
+                "scheduler drain failed",
+                extra={"exception": e, "jobs": sorted(self._jobs)},
+            )
+        finally:
+            for job in list(self._jobs.values()):
+                self._finish(job, None, self._down_error)
+            self._events.close()
+            self._snapshot = self._loaded()
+            self._drained = True
 
     async def _run(self, job: _Job) -> Any:
-        """A job's Task: queue it, then wait for its outcome."""
-        job.future = asyncio.get_running_loop().create_future()
+        """A job's Task: queue it, then wait for its outcome. Cancelled, it
+        ends once the job has, with what the job did (_job_cancelled()): its
+        result, its error, or as stopped."""
+        job.ended = asyncio.get_running_loop().create_future()
         self._submit(job)
         try:
-            result, error = await job.future
+            await job.ended
         except asyncio.CancelledError:
-            self._cancel(job)
-            raise
+            if not await self._job_cancelled(job):
+                raise
+        assert job.outcome is not None  # set as the job ended (_finish())
+        result, error = job.outcome
         if error is not None:
             raise error
         return result
 
+    async def _job_cancelled(self, job: _Job) -> bool:
+        """*job*'s Task was cancelled: tell its worker to stop it, and wait
+        until it has ended there, as any task ends with its call; a job not
+        sent to a worker yet never runs, and is not waited for.
+
+        Returns:
+            True if the job did something of its own once told to stop: it
+            returned, or raised an error of its own, and its Task ends with
+            that outcome. False if the stop itself ended it, or it never
+            ran: the Task ends as stopped.
+        """
+        self._cancel(job)
+        if job.id in self._jobs:  # Sent: its worker reports its end
+            # The cancel cancelled the future awaited: a new one for the
+            # end, which _finish() sets on this same loop
+            job.ended = asyncio.get_running_loop().create_future()
+            await _until_ended(job.ended)
+        outcome = job.outcome
+        return outcome is not None and not isinstance(outcome[1], _STOPS)
+
     def _submit(self, job: _Job) -> None:
         """Queue *job*, or start its own worker for a process=True one, and
-        dispatch. An error dispatching stops the scheduler as one on the
-        serving task does, *job* and every other job not ended failing with
-        it: none is left queued, to be placed later all the same."""
+        dispatch. An error dispatching shuts the scheduler down as one on the
+        serving task does: the jobs no worker has fail with it, *job* among
+        them unless it was placed already, and none is left queued, to be
+        placed later all the same."""
         if self._stopped():
             self._finish(job, None, StoppedError("the scheduler is stopped"))
             return
@@ -372,7 +386,8 @@ class Scheduler:
         )
 
     def _on(self, event: Any) -> None:
-        """A worker's event: ready, a job's end, or its own end."""
+        """A worker's event: ready, a job's end, or its own end. Shut down,
+        nothing is dispatched on it."""
         if isinstance(event, TaskDone):
             self._worker_ended(event)
         elif event[0] == READY:
@@ -380,7 +395,8 @@ class Scheduler:
         elif event[0] == DONE:
             _, jid, result, error = event
             self._job_done(jid, result, error)
-        self._dispatch()
+        if not self._down:
+            self._dispatch()
 
     def _worker_ready(self, wid: int) -> None:
         """Worker *wid* takes jobs: a dedicated one gets its job now, or, the
@@ -400,11 +416,15 @@ class Scheduler:
             self._close(w)
 
     def _job_done(self, jid: int, result: Any, error: BaseException | None) -> None:
-        """A job ended in its worker: its slot is free, its Task gets the
-        outcome, unless it was cancelled. A dedicated worker goes with it."""
+        """A job ended in its worker: its slot is free, and its Task ends with
+        the outcome, cancelled or not. A dedicated worker goes with it. Shut
+        down, a job its stop ended ends with what the scheduler shut down
+        with: its failure, if it failed."""
         job = self._jobs.get(jid)
         if job is None:
             return
+        if self._down_error is not None and isinstance(error, _STOPS):
+            error = self._down_error
         w = self._workers.get(job.worker) if job.worker is not None else None
         if w is not None:
             w.jobs.discard(jid)
@@ -425,7 +445,8 @@ class Scheduler:
 
     def _worker_ended(self, end: TaskDone) -> None:
         """A worker's process task ended: retired, stopped, or dead. Its jobs
-        not ended fail with what ended it.
+        not ended fail with what ended it; shut down, with what the scheduler
+        shut down with.
 
         Raises:
             _WorkersNeverReadyError: If it is the last of _UNSTARTED_LIMIT shared
@@ -436,6 +457,8 @@ class Scheduler:
         if w is None:
             return
         error = end.error or RuntimeError(f"worker {wid} exited")
+        if self._down_error is not None:
+            error = self._down_error
         self._lg.trace(
             "worker ended",
             extra={"worker": wid, "jobs": sorted(w.jobs), "error": end.error},
@@ -447,6 +470,8 @@ class Scheduler:
             job = self._jobs.get(jid)
             if job is not None:
                 self._finish(job, None, error)
+        if self._down:
+            return  # stopped before it was ready: not one that cannot start
         if dedicated is None and not w.ready and not w.retiring:
             self._unstarted += 1
             if self._unstarted >= _UNSTARTED_LIMIT:
@@ -484,45 +509,59 @@ class Scheduler:
             return
         w = self._workers.get(job.worker)
         if w is not None:
-            with contextlib.suppress(ClosedError):  # retiring: the job ends anyway
-                w.control.send((CANCEL, job.id), timeout=0)
+            w.control.send((CANCEL, job.id), timeout=0)
             self._lg.trace("job cancelled", extra={"job": job.id, "worker": w.id})
 
     def _finish(self, job: _Job, result: Any, error: BaseException | None) -> None:
         self._jobs.pop(job.id, None)
-        if job.future is not None and not job.future.done():
-            job.future.set_result((result, error))
+        if job.outcome is None:
+            job.outcome = (result, error)
+        if job.ended is not None and not job.ended.done():
+            job.ended.set_result(None)
 
     def _fail(self, error: BaseException, message: str) -> None:
-        """The scheduler cannot go on: log *error*, then shut down, the jobs
-        not ended failing with it. Shut down already, what failed since is
-        what the shutdown left behind, a closed channel: not logged."""
+        """The scheduler cannot go on: log *error*, then shut down with it
+        (_shut_down()): the jobs no worker has fail with it, and so does a
+        job its stop ends. Shut down already, nothing is logged: what fails
+        then follows from the shutdown."""
         if self._down:
             return
         self._lg.warning(message, extra={"exception": error})
         self._shut_down(error)
 
     def _shut_down(self, error: BaseException) -> None:
-        """Stop every worker, ending by force one still running the runtime's
-        stop_timeout on, and fail every job not ended with *error*; once; a
-        shutdown after the first finds nothing left."""
+        """Tell every worker to stop, and fail with *error* every job no worker
+        has: it never runs. A job a worker has ends with it there, which the
+        serving task waits for (_drain()). No worker is ended by force here:
+        one whose job ignores its stop runs until the runtime's stop ends it.
+        Once; a shutdown after the first finds nothing left."""
         if self._down:
             return
-        self._down = True
-        self._closed = True
-        for w in self._workers.values():
-            w.task.stop(self._rt.config.stop_timeout)
+        self._down_error = error
         for job in list(self._jobs.values()):
-            self._finish(job, None, error)
+            if job.worker is None:
+                self._finish(job, None, error)
         for queue in self._queued.values():
             queue.clear()
-        self._events.close()
+        for w in self._workers.values():
+            w.task.cancel()
         self._snapshot = self._loaded()
 
     def _loaded(self) -> Load:
         workers = tuple(w.load() for w in self._workers.values() if not w.retiring)
         queued = {lane: len(queue) for lane, queue in self._queued.items()}
         return Load(time.monotonic(), queued, workers)
+
+
+async def _until_ended(future: asyncio.Future[Any]) -> None:
+    """Await until *future* is set, through any further cancel: the job was
+    told to stop already, and its Task ends only with it. Shielded, as a
+    cancel would otherwise cancel *future* itself."""
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            continue
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

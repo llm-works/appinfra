@@ -1,22 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler's worker: a process task taking jobs from its own lanes, each
-job a task on the worker's own runtime, its outcome sent back to the
-scheduling process. Runs in the child; nothing here touches the scheduler's
-state."""
+"""A Scheduler's worker, from both sides.
+
+In the scheduling process: _Job and _Worker, a job and a worker process as
+the Scheduler holds them, on its runtime's loop.
+
+In the worker process: work(), a process task taking jobs from its own lanes,
+each job a task on the worker's own runtime, its outcome sent back to the
+scheduling process. Nothing from work() down touches the scheduler's state."""
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import traceback
 from collections.abc import Callable
 from typing import Any
 
 from ..chan import Chan
-from ..core.task import Task, this_task
+from ..core.task import Task, TaskDone, this_task
 from ..errors import StoppedError
+from ..stop import StopToken
+from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function and its arguments
 Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
@@ -25,6 +32,91 @@ Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
 READY = "ready"  # (READY, worker id): it takes jobs from now on
 DONE = "done"  # (DONE, job id, result, error)
 CANCEL = "cancel"  # on its control Chan: (CANCEL, job id)
+
+
+# -- in the scheduling process ------------------------------------------------
+
+
+class _Job:
+    """A job, from spawn() to its outcome: its worker once placed."""
+
+    __slots__ = (
+        "id",
+        "fn",
+        "args",
+        "lane",
+        "process",
+        "ended",
+        "worker",
+        "outcome",
+    )
+
+    def __init__(
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        lane: Lane,
+        process: bool,
+    ) -> None:
+        self.id = jid
+        self.fn = fn
+        self.args = args
+        self.lane = lane
+        self.process = process  # on a worker of its own, started for it
+        # Set on the loop as the job ends, to wake its Task, which made it
+        # there; and makes another after a cancel, which cancels this one
+        self.ended: asyncio.Future[None] | None = None
+        self.worker: int | None = None
+        # (result, error) once it has ended: what its Task ends with
+        self.outcome: tuple[Any, BaseException | None] | None = None
+
+
+class _Worker:
+    """A worker process as the scheduler holds it: its task, its lanes and
+    control channel, and the jobs it was sent."""
+
+    def __init__(
+        self,
+        wid: int,
+        task: Task,
+        lanes: dict[Lane, Chan[Job]],
+        control: Chan[tuple[str, int]],
+        slots: dict[Lane, int],
+        dedicated_job: _Job | None,
+    ) -> None:
+        self.id = wid
+        self.task = task
+        self.lanes = lanes
+        self.control = control
+        self.slots = slots
+        # The process=True job it was started for, which alone runs on it
+        self.dedicated_job = dedicated_job
+        self.running = dict.fromkeys(Lane, 0)
+        self.jobs: set[int] = set()
+        self.ready = False
+        self.retiring = False
+        self.idle_since: float | None = None
+
+    def load(self) -> WorkerLoad:
+        return WorkerLoad(
+            self.id,
+            self.ready,
+            dict(self.slots),
+            dict(self.running),
+            self.idle_since,
+            dedicated=self.dedicated_job is not None,
+        )
+
+    def close(self) -> None:
+        """Close its lanes: it takes no more jobs, drains those it has, then
+        exits. Its control stays open: a job it still runs can be cancelled
+        until it has ended."""
+        for lane in self.lanes.values():
+            lane.close()
+
+
+# -- in the worker process ----------------------------------------------------
 
 
 class _Running:
@@ -65,6 +157,15 @@ class _Running:
                 return
         task.cancel()
 
+    def cancel_all(self) -> None:
+        """Cancel every job running: the worker was told to stop. A function
+        on the loop gets its cancel, which any await of its sees; one on a
+        thread has its token, stopped with the worker's."""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+
 
 def work(
     wid: int,
@@ -76,18 +177,52 @@ def work(
     """The worker process's call: *slots* runners per lane (sync, async), each
     taking one job at a time from that lane, and a control loop; then ready.
     Returns once the scheduler has closed both lanes and their runners have
-    drained them."""
+    drained them. Stopped, its control loop cancels its running jobs, and it
+    ends once every runner has: each job has ended by then, and its outcome
+    is sent. A runner that fails ends it at once, with that error."""
     me = this_task()
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
-    runners = [me.spawn(_run_sync, sync_lane, events, running) for _ in range(slots[0])]
-    runners += [
-        me.spawn(_run_async, async_lane, events, running) for _ in range(slots[1])
-    ]
+    ended: Chan[TaskDone] = Chan(None, process=False)  # each runner's end
+    for _ in range(slots[0]):
+        me.spawn(_run_sync, sync_lane, events, running, done=ended)
+    for _ in range(slots[1]):
+        me.spawn(_run_async, async_lane, events, running, done=ended)
     me.spawn(_control, control, running)
     events.send((READY, wid))
-    for runner in runners:
-        runner.wait()
+    _wait_for(ended, sum(slots), me.token)
+
+
+def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
+    """Wait for the *runners* runners, each sending its end on *ended*:
+    until one fails, or every one has ended. *token* is the worker's.
+
+    A runner that fails, in its receive say, reported nothing for the job it
+    lost: its error ends the worker, whose end fails that job. A runner the
+    worker's stop ended is waited past: a stopped worker's idle runners end
+    at once, and leaving with the first of them would end the worker, and
+    its runtime's stop the jobs still running, before their outcomes are
+    sent. For the same reason the worker's stop does not end this wait.
+
+    A runner's StoppedError is the worker's stop only once *token* is
+    stopped. While it runs, the error is the runner's own, a failure as
+    any: nothing stopped the other runners, which idle never end.
+
+    Raises:
+        Exception: What a runner failed with; else, once every runner has
+            ended, the StoppedError of the first the worker's stop ended.
+    """
+    stopped: StoppedError | None = None
+    for _ in range(runners):
+        # Received in an empty context, no task's: in this task's, its stop
+        # would end the receive
+        error = contextvars.Context().run(ended.recv).error
+        if isinstance(error, StoppedError) and token.is_set():
+            stopped = stopped or error
+        elif error is not None:
+            raise error
+    if stopped is not None:
+        raise stopped
 
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
@@ -147,10 +282,18 @@ def _cancelling() -> bool:
 
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
-    """Cancel the jobs the scheduler asks to, until it closes *control*."""
-    for kind, jid in control:
-        if kind == CANCEL:
-            running.cancel(jid)
+    """Cancel the jobs the scheduler asks to, until the worker ends: its stop
+    ends the wait on *control*, which the scheduler never closes. Stopped,
+    it cancels every job running, here and not from the token's stop: that
+    runs where the worker's link is served, which must not wait for the
+    jobs' lock, held while a job is spawned."""
+    try:
+        for kind, jid in control:
+            if kind == CANCEL:
+                running.cancel(jid)
+    except StoppedError:
+        running.cancel_all()
+        raise
 
 
 def _report(
