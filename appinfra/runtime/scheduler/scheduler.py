@@ -62,9 +62,11 @@ class Scheduler:
     a key or a Lazy loads its data in the worker; one given the data has it
     pickled through the scheduling process, which serves every worker.
 
-    stop() tells the workers to stop: a job no worker has yet fails, and a
-    running one ends its Task once its function has, with what the function
-    did after being told to stop; the runtime's stop does the same.
+    It has no stop of its own: it stops with its runtime, or with the task
+    that made it. Its workers are told to stop then: a job no worker has yet
+    fails, and a running one ends its Task once its function has, with what
+    the function did after being told. Nothing here ends a worker by force:
+    the runtime's stop does, for one whose job ignores its stop.
 
     It logs under its runtime's logger: its decisions on <runtime>/<name>, at
     trace level, each job queued, placed and ended, each worker started,
@@ -99,7 +101,7 @@ class Scheduler:
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
         self._unstarted = 0  # workers in a row that ended before ready
-        self._closed = False  # spawn() refuses: stop() was called, or shut down
+        self._closed = False  # spawn() refuses: shut down
         self._down = False  # shut down: workers told to stop, nothing placed
         # What it shut down with: what a job ends with that its stop ended
         self._down_error: BaseException | None = None
@@ -147,22 +149,10 @@ class Scheduler:
         """The jobs waiting and the live workers, as last seen on the loop."""
         return self._snapshot
 
-    def stop(self) -> None:
-        """Tell every worker to stop, and return without waiting for them;
-        spawn() refuses from now on. A job no worker has yet fails with
-        StoppedError: it never runs. A running job's Task ends once its
-        function has, with what the function did after being told to stop:
-        its result, its error, or StoppedError if the stop ended it. A worker
-        whose function ignores the stop is killed after the runtime's
-        stop_timeout, as the runtime's stop() ends a process task: that
-        job's Task ends then, with StoppedError."""
-        self._closed = True
-        self._serving.cancel()
-
     def _stopped(self) -> bool:
-        """True once stop() was called, the scheduler shut down, or its token
-        was stopped: also before its loop task ever ran, which a loop task
-        whose token is stopped by then never does."""
+        """True once the scheduler shut down, or its token was stopped: also
+        before its loop task ever ran, which a loop task whose token is
+        stopped by then never does."""
         return self._closed or self._token.is_set()
 
     # -- on the loop --------------------------------------------------------
@@ -526,11 +516,11 @@ class Scheduler:
         self._shut_down(error)
 
     def _shut_down(self, error: BaseException) -> None:
-        """Stop every worker, ending by force one still running the runtime's
-        stop_timeout on, and fail with *error* every job no worker has: it
-        never runs. A job a worker has ends with it there, which the serving
-        task waits for (_drain()). Once; a shutdown after the first finds
-        nothing left."""
+        """Tell every worker to stop, and fail with *error* every job no worker
+        has: it never runs. A job a worker has ends with it there, which the
+        serving task waits for (_drain()). No worker is ended by force here:
+        one whose job ignores its stop runs until the runtime's stop ends it.
+        Once; a shutdown after the first finds nothing left."""
         if self._down:
             return
         self._down = True
@@ -542,7 +532,7 @@ class Scheduler:
         for queue in self._queued.values():
             queue.clear()
         for w in self._workers.values():
-            w.task.stop(self._rt.config.stop_timeout)
+            w.task.cancel()
         self._snapshot = self._loaded()
 
     def _loaded(self) -> Load:
