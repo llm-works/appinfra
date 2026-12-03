@@ -34,8 +34,7 @@ from appinfra.runtime import (
     TaskDone,
     this_task,
 )
-from appinfra.runtime.scheduler.scheduler import _Job, _Worker
-from appinfra.runtime.scheduler.worker import work
+from appinfra.runtime.scheduler.worker import _Job, _Worker, work
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0

@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler's worker: a process task taking jobs from its own lanes, each
-job a task on the worker's own runtime, its outcome sent back to the
-scheduling process. Runs in the child; nothing here touches the scheduler's
-state."""
+"""A Scheduler's worker, from both sides.
+
+In the scheduling process: _Job and _Worker, a job and a worker process as
+the Scheduler holds them, on its runtime's loop.
+
+In the worker process: work(), a process task taking jobs from its own lanes,
+each job a task on the worker's own runtime, its outcome sent back to the
+scheduling process. Nothing from work() down touches the scheduler's state."""
 
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ from typing import Any
 from ..chan import Chan
 from ..core.task import Task, this_task
 from ..errors import StoppedError
+from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function and its arguments
 Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
@@ -25,6 +30,90 @@ Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
 READY = "ready"  # (READY, worker id): it takes jobs from now on
 DONE = "done"  # (DONE, job id, result, error)
 CANCEL = "cancel"  # on its control Chan: (CANCEL, job id)
+
+
+# -- in the scheduling process ------------------------------------------------
+
+
+class _Job:
+    """A job, from spawn() to its outcome: its worker once placed."""
+
+    __slots__ = (
+        "id",
+        "fn",
+        "args",
+        "lane",
+        "process",
+        "future",
+        "worker",
+        "outcome",
+    )
+
+    def __init__(
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        lane: Lane,
+        process: bool,
+    ) -> None:
+        self.id = jid
+        self.fn = fn
+        self.args = args
+        self.lane = lane
+        self.process = process  # on a worker of its own, started for it
+        # (result, error), set on the loop; made there by the job's task
+        self.future: asyncio.Future[tuple[Any, BaseException | None]] | None = None
+        self.worker: int | None = None
+        # (result, error) once it has ended, kept apart from the future: a
+        # cancel cancels the future its Task awaits, not what the job ended with
+        self.outcome: tuple[Any, BaseException | None] | None = None
+
+
+class _Worker:
+    """A worker process as the scheduler holds it: its task, its lanes and
+    control channel, and the jobs it was sent."""
+
+    def __init__(
+        self,
+        wid: int,
+        task: Task,
+        lanes: dict[Lane, Chan[Job]],
+        control: Chan[tuple[str, int]],
+        slots: dict[Lane, int],
+        dedicated_job: _Job | None,
+    ) -> None:
+        self.id = wid
+        self.task = task
+        self.lanes = lanes
+        self.control = control
+        self.slots = slots
+        # The process=True job it was started for, which alone runs on it
+        self.dedicated_job = dedicated_job
+        self.running = dict.fromkeys(Lane, 0)
+        self.jobs: set[int] = set()
+        self.ready = False
+        self.retiring = False
+        self.idle_since: float | None = None
+
+    def load(self) -> WorkerLoad:
+        return WorkerLoad(
+            self.id,
+            self.ready,
+            dict(self.slots),
+            dict(self.running),
+            self.idle_since,
+            dedicated=self.dedicated_job is not None,
+        )
+
+    def close(self) -> None:
+        """Close its lanes and control: it drains them, then exits."""
+        chans: list[Chan[Any]] = [*self.lanes.values(), self.control]
+        for chan in chans:
+            chan.close()
+
+
+# -- in the worker process ----------------------------------------------------
 
 
 class _Running:

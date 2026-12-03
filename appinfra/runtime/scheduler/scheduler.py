@@ -29,8 +29,8 @@ from ..core.task import Task, TaskDone
 from ..current import _current_token
 from ..errors import StoppedError
 from ..stop import StopToken
-from .policy import DEFAULT_POLICY, Lane, Load, Policy, WorkerLoad
-from .worker import CANCEL, DONE, READY, Job, work
+from .policy import DEFAULT_POLICY, Lane, Load, Policy
+from .worker import CANCEL, DONE, READY, Job, _Job, _Worker, work
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
@@ -49,84 +49,6 @@ class _WorkersNeverReadyError(Exception):
     def __init__(self, cause: BaseException) -> None:
         super().__init__(f"{_UNSTARTED_LIMIT} workers ended before they were ready")
         self.cause = cause  # what ended the last of them
-
-
-class _Job:
-    """A job, from spawn() to its outcome: its worker once placed."""
-
-    __slots__ = (
-        "id",
-        "fn",
-        "args",
-        "lane",
-        "process",
-        "future",
-        "worker",
-        "outcome",
-    )
-
-    def __init__(
-        self,
-        jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        lane: Lane,
-        process: bool,
-    ) -> None:
-        self.id = jid
-        self.fn = fn
-        self.args = args
-        self.lane = lane
-        self.process = process  # on a worker of its own, started for it
-        # (result, error), set on the loop; made there by the job's task
-        self.future: asyncio.Future[tuple[Any, BaseException | None]] | None = None
-        self.worker: int | None = None
-        # (result, error) once it has ended, kept apart from the future: a
-        # cancel cancels the future its Task awaits, not what the job ended with
-        self.outcome: tuple[Any, BaseException | None] | None = None
-
-
-class _Worker:
-    """A worker process as the scheduler holds it: its task, its lanes and
-    control channel, and the jobs it was sent."""
-
-    def __init__(
-        self,
-        wid: int,
-        task: Task,
-        lanes: dict[Lane, Chan[Job]],
-        control: Chan[tuple[str, int]],
-        slots: dict[Lane, int],
-        dedicated_job: _Job | None,
-    ) -> None:
-        self.id = wid
-        self.task = task
-        self.lanes = lanes
-        self.control = control
-        self.slots = slots
-        # The process=True job it was started for, which alone runs on it
-        self.dedicated_job = dedicated_job
-        self.running = dict.fromkeys(Lane, 0)
-        self.jobs: set[int] = set()
-        self.ready = False
-        self.retiring = False
-        self.idle_since: float | None = None
-
-    def load(self) -> WorkerLoad:
-        return WorkerLoad(
-            self.id,
-            self.ready,
-            dict(self.slots),
-            dict(self.running),
-            self.idle_since,
-            dedicated=self.dedicated_job is not None,
-        )
-
-    def close(self) -> None:
-        """Close its lanes and control: it drains them, then exits."""
-        chans: list[Chan[Any]] = [*self.lanes.values(), self.control]
-        for chan in chans:
-            chan.close()
 
 
 class Scheduler:
