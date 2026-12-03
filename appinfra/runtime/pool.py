@@ -40,7 +40,9 @@ class Pool:
 
     A task holds its slot until it has ended, however it ends: the slot comes
     back as the runtime sees the end, not through code in the task, so a
-    process that was killed frees its slot as well.
+    process that was killed frees its slot as well. It is back by the time
+    join(), wait() or alive() report the end; a spawn that takes it may still
+    see the task alive for a moment.
 
     Example:
         pool = Pool(this_task(), limit=8)

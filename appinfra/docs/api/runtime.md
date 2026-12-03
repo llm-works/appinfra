@@ -643,7 +643,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 - the function may be a plain one, a coroutine function, or run in a process of its own,
   whatever the spawner takes
 - a task holds its slot until it has ended, however it ends. The slot comes back as the runtime
-  sees the end, not through code in the task: a process that was killed frees its slot as well
+  sees the end, not through code in the task: a process that was killed frees its slot as well.
+  It is back by the time `join()`, `wait()` or `alive()` report the end; a spawn that takes it
+  may still see the task alive for a moment
 - the pool has no stop, close or wait of its own. A task is waited for, cancelled and stopped
   as any task of its spawner's is, and a stop of the spawner stops it
 

@@ -146,12 +146,15 @@ class TestLimit:
 
 class TestSpawn:
     def test_it_waits_for_a_slot(self, rt: Runtime) -> None:
-        """The slot is the first task's: spawn() returns once that has ended."""
+        """The slot is the first task's: spawn() returns once that gives it
+        back, as it ends."""
         pool = Pool(rt, 1)
         first = hold(pool)
 
         def spawns() -> tuple[bool, int]:
             task = pool.spawn(double, 21)
+            # The slot comes back just before the task is seen as ended
+            first.join(DUE)
             return first.alive(), task.wait(DUE)
 
         spawner = rt.spawn(spawns)
@@ -219,6 +222,8 @@ class TestAspawn:
 
         async def spawns() -> tuple[bool, int]:
             task = await pool.aspawn(double, 21)
+            # The slot comes back just before the task is seen as ended
+            await first.ajoin(DUE)
             return first.alive(), await task
 
         spawner = rt.spawn(spawns)

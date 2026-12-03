@@ -1531,9 +1531,10 @@ class TestJoin:
         ended: list[bool] = []
 
         def ends() -> None:
-            # Joined on this loop, which is not the runtime's: by its return
-            # the task has ended and the join's wake is queued
-            ended.append(t.cancel().join(5.0))
+            # Private: the task's thread is joined, not the task. The thread
+            # exits once the join's wake is queued; Task.join() answers as
+            # soon as the task is marked ended, which comes before that
+            ended.append(t.cancel()._t.join(5.0))
 
         # Due before the join's timer, and in the same pass: one advance
         # passes both deadlines
