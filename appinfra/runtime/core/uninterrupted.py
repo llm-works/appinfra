@@ -53,8 +53,10 @@ def is_uninterrupted(fn: Callable[..., Any]) -> bool:
     it, or an object whose __call__ is marked. A mark counts only on the
     function it was set on: one a wrapper copied from the function it wraps
     names that function, not the wrapper."""
+    # A classmethod __call__ is a method bound to the class
+    call = getattr(type(fn), "__call__", None)
     return _own_mark(getattr(fn, "__func__", fn)) or _own_mark(
-        getattr(type(fn), "__call__", None)
+        getattr(call, "__func__", call)
     )
 
 

@@ -80,6 +80,20 @@ class TestUninterrupted:
         assert is_uninterrupted(Marked())
         assert not is_uninterrupted(Plain())
 
+    def test_an_object_whose_call_is_a_marked_classmethod_is_told_apart(
+        self,
+    ) -> None:
+        """The type's __call__ is then a method bound to the class: the mark
+        is read on its function, as for any bound method."""
+
+        class Marked:
+            @classmethod
+            @uninterrupted
+            async def __call__(cls) -> str:
+                return "ran"
+
+        assert is_uninterrupted(Marked())
+
     def test_the_mark_does_not_keep_the_function(self) -> None:
         """The mark names its function without holding it: one made per call
         is freed with its last reference, not by the cycle collector."""
