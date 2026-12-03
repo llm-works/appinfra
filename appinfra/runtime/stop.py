@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import functools
 import os
 import sys
@@ -42,10 +44,11 @@ class StopToken:
     """A one-way stop signal: once stopped, it stays stopped.
 
     A runner gives each run of a service its own token; the service checks it
-    (``is_set()``) or blocks on it (``wait()``) to learn when to return. Tokens
-    form a tree, like Go's context: ``child()`` derives a token that is stopped
-    when its parent is, so stopping one token stops everything derived from it.
-    A derived token that is no longer needed leaves the tree with ``detach()``.
+    (``is_set()``), blocks on it (``wait()``) or, in a coroutine, awaits it
+    (``stopped()``) to learn when to return. Tokens form a tree, like Go's
+    context: ``child()`` derives a token that is stopped when its parent is,
+    so stopping one token stops everything derived from it. A derived token
+    that is no longer needed leaves the tree with ``detach()``.
 
     An async service needs no token to learn of a stop: stopping it cancels its
     task. It uses the token to derive tokens for what it starts.
@@ -124,6 +127,39 @@ class StopToken:
                     self._event.set()
             event = self._event
         return event.wait(timeout)
+
+    async def stopped(self, timeout: float | None = None) -> bool:
+        """wait() for a coroutine, on any event loop, which runs meanwhile:
+        until the token is stopped or *timeout* seconds pass. With a *timeout*
+        of 0 it answers at once, as is_set() does. Cancelled, it leaves
+        nothing behind.
+
+        Returns:
+            True if the token is stopped.
+        """
+        if self._stopped:
+            return True
+        if timeout is not None and timeout <= 0:
+            return False
+        loop = asyncio.get_running_loop()
+        stopped: asyncio.Future[bool] = loop.create_future()
+
+        def wake() -> None:
+            # On the thread that stops the token, which may not be the loop's
+            with contextlib.suppress(RuntimeError):  # the loop has closed
+                loop.call_soon_threadsafe(_settle, stopped, True)
+
+        remove = self._on_stop(wake)
+        # A timer on the loop, not wait_for(): nothing is cancelled to end it
+        timer = None
+        if timeout is not None:
+            timer = loop.call_later(timeout, _settle, stopped, False)
+        try:
+            return await stopped
+        finally:
+            remove()
+            if timer is not None:
+                timer.cancel()
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Call *fn* once when the token is stopped; at once if it is already.
@@ -225,6 +261,14 @@ def _report(error: BaseException) -> None:
         )
     except Exception as hook_error:
         sys.excepthook(type(hook_error), hook_error, hook_error.__traceback__)
+
+
+def _settle(future: asyncio.Future[bool], stopped: bool) -> None:
+    """On its loop: end a stopped() wait, whose *future* this is, with whether
+    the token is *stopped* or its time is up; unless it has ended already, or
+    a cancel ended it."""
+    if not future.done():
+        future.set_result(stopped)
 
 
 def _noop() -> None:
