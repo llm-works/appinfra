@@ -98,6 +98,14 @@ def until_stopped(report: Chan[int]) -> bool:
     return this_task().token.wait(DUE)
 
 
+def dies_once_stopped(report: Chan[int]) -> None:
+    """Report this worker's pid, wait for its stop, then take the worker down
+    with it: no end of the job is ever reported, only the worker's."""
+    report.send(os.getpid(), timeout=DUE)
+    this_task().token.wait(DUE)
+    os._exit(3)
+
+
 def spins(report: Chan[int]) -> None:
     """Report this worker's pid, then hold its core without ever looking at
     its token; for DUE seconds at most, the failure path."""
@@ -546,6 +554,48 @@ class TestCancel:
         # It saw its stop and returned: its result, as any task's
         assert running.wait(DUE) is True
         assert sched.spawn(pid).wait(DUE) > 0  # its slot was freed
+
+    def test_a_cancelled_task_whose_worker_dies_ends_with_the_worker(
+        self, rt: Runtime
+    ) -> None:
+        """The Task waits for its function's end: here only the worker's death
+        tells of it, and is the outcome. The scheduler goes on, on a new
+        worker."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(dies_once_stopped, report)
+        (dead,) = drain(report, 1)
+        task.cancel()
+        with pytest.raises(ProcessExitError):
+            task.wait(DUE)
+        assert sched.spawn(pid).wait(DUE) not in (dead, os.getpid())
+
+    def test_a_function_ending_as_its_task_is_cancelled_ends_the_task(
+        self, rt: Runtime
+    ) -> None:
+        """The cancel is delivered, then the function's end is handled, both
+        before the Task resumes: it has nothing left to wait for, and ends with
+        what the function returned.
+
+        On the held loop's queue, in order: the serving task's wake (the end
+        has arrived), then the cancel. Run, the wake queues the serving task's
+        step; the cancel cancels the future the Task awaits and queues the
+        Task's resume behind that step: the end is handled first."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        task = sched.spawn(held, report, gate)
+        (worker,) = drain(report, 1)
+        release = hold_loop(rt)  # what is scheduled from here runs after, in order
+        try:
+            gate.close()  # the function returns in its worker
+            # Private: its end was handed to the serving task, whose wake is
+            # queued on the loop
+            until(lambda: not sched._events._receivers)
+            task.cancel()  # queued behind that wake
+        finally:
+            release.set()
+        assert task.wait(DUE) == worker  # held() returns its worker's pid
 
 
 class TestStop:
