@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -336,6 +337,33 @@ class TestEndHook:
         assert next_on(report) == "stopping"
         assert next_on(report) == "ended"
         assert isinstance(next_on(done), TaskDone)
+
+    def test_the_task_has_not_ended_until_its_hooks_have_run(self, ways: Ways) -> None:
+        """While a hook runs, join() answers that the task still runs, and a
+        hook registered then comes after it: whoever sees the end sees what
+        the hooks did, a Pool's slot given back among it."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("cooperative", report)
+        assert next_on(report) == "running"
+        running, release = threading.Event(), threading.Event()
+        order: list[str] = []
+
+        def parks() -> None:  # Breaks the rule not to block: holds the end open
+            running.set()
+            release.wait(DUE)
+            order.append("first")
+
+        task._when_ended(parks)
+        task.cancel()
+        assert running.wait(DUE)
+        try:
+            assert task.join(0) is False
+            task._when_ended(lambda: order.append("second"))
+            assert order == []
+        finally:
+            release.set()
+        assert task.join(DUE) is True
+        assert order == ["first", "second"]
 
     def test_it_is_called_for_a_process_that_was_killed(self, rt: Runtime) -> None:
         """No code of the function's runs then: the runtime sees the end."""

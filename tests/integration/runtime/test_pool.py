@@ -271,7 +271,9 @@ class TestAspawn:
         pool = Pool(Refusing(), 1)
         for _ in range(2):
             with pytest.raises(RuntimeError, match="refused to spawn"):
-                await pool.aspawn(double, 1)
+                # Bounded: a slot kept by the first would have the second
+                # wait for one that no task gives back
+                await asyncio.wait_for(pool.aspawn(double, 1), DUE)
 
 
 class TestTheTask:

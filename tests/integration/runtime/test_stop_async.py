@@ -11,7 +11,7 @@ import threading
 import pytest
 
 from appinfra.runtime import StopToken
-from tests.helpers.loop_clock import hold_clock
+from tests.helpers.loop_clock import hold_clock, record_settles, settled
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -90,7 +90,7 @@ class TestStopped:
         token = StopToken()
         waiting = await waiting_on(token, 1.0)
         advance(1.0)
-        assert await waiting is False
+        assert await settled(waiting) is False
         assert not token.is_set()
         assert callbacks(token) == 0
 
@@ -102,11 +102,15 @@ class TestStopped:
         the stop first: its wake is queued for the next pass, so the timer
         ends the wait, which still answers for the token as it stands."""
         advance = hold_clock(monkeypatch)
+        settles = record_settles(monkeypatch)
         token = StopToken()
-        asyncio.get_running_loop().call_later(1.0, token.stop)
+        # Due before the wait's timer, and in the same pass: one advance
+        # passes both deadlines
+        asyncio.get_running_loop().call_later(0.5, token.stop)
         waiting = await waiting_on(token, 1.0)
         advance(1.0)
-        assert await waiting is True
+        assert await settled(waiting) is True
+        assert settles == [False, True]  # the timer first, the stop's wake after
 
     @pytest.mark.asyncio
     async def test_a_cancelled_wait_leaves_no_callback(self) -> None:

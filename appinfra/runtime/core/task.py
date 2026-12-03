@@ -390,8 +390,9 @@ class Task:
         join(), or takes the end from a done Chan.
 
         *fn* runs on the thread the task ends on: its own, the loop's, or
-        the runtime's I/O thread for a process task; before the end is sent
-        on a done Chan. It must be short, and neither block nor raise: an
+        the runtime's I/O thread for a process task; before join(), wait()
+        and alive() report the end, and before it is sent on a done Chan. It
+        must be short, and neither block nor raise: an
         error it raises as the task ends is logged, and the functions
         registered after it and that send still follow.
 
@@ -550,8 +551,9 @@ class _Task(ABC):
         # The runtime's
         self.ended = False  # the call has ended
         self.detached = False  # nobody waits: a failure is logged or sent
-        # What is called as the task ends, the wakes of the awaits waiting
-        # for it among them; created by the first, as most tasks have none
+        # What is called as the task ends: its end hooks, before it is marked
+        # ended, and the wakes of the awaits waiting for it, after; created
+        # by the first, as most tasks have none
         self.wakes: list[Callable[[], None]] | None = None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None

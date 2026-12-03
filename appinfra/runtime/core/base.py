@@ -39,6 +39,22 @@ from .task import Task, TaskDone, _in_task, _Task
 from .thread import _ThreadTask
 
 
+class _Wake:
+    """The wake of a wait for a task's end (``await task``, ajoin()), kept
+    with the task's end hooks and told apart from them by its type: a hook is
+    called before the task is marked ended, a wake after."""
+
+    __slots__ = ("_fn",)
+
+    def __init__(self, fn: Callable[[], None]) -> None:
+        """The wake calling *fn*."""
+        self._fn = fn
+
+    def __call__(self) -> None:
+        """Wake the wait."""
+        self._fn()
+
+
 class _Runtime:
     """A runtime, as the root's and a child's share it. What differs is in
     the overrides: where a task's id comes from (_reserved_id()), whether
@@ -289,19 +305,33 @@ class _Runtime:
         Cancelled, it leaves no wake behind."""
         # t.ended is read without the lock: set once, under it, and never
         # cleared. One that ends right after the first read is caught by
-        # _when_ended(), which wakes at once
+        # _wake_when_ended(), which wakes at once
         return await _until(
-            functools.partial(self._when_ended, t), lambda: t.ended, timeout
+            functools.partial(self._wake_when_ended, t), lambda: t.ended, timeout
         )
 
+    def _wake_when_ended(
+        self, t: _Task, wake: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Call *wake*, a wait's, once *t* is marked ended: after the hooks
+        of _when_ended(), so that a wait resumes to all they did. At once if
+        it has ended already. Returns what unregisters it."""
+        return self._at_end(t, _Wake(wake))
+
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
-        """Task._when_ended(): call *fn* once *t* has ended, from _on_end();
-        at once, on the caller's thread, if it has ended already.
+        """Task._when_ended(): call *fn* as *t* ends, from _on_end(), before
+        it is marked ended; at once, on the caller's thread, if it has ended
+        already. One registered while the hooks are called comes after them.
 
         Returns:
             A function that unregisters *fn*; it does nothing once *fn* was
             called, and calling it twice is harmless.
         """
+        return self._at_end(t, fn)
+
+    def _at_end(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
+        """Register *fn*, a hook or a _Wake, for *t*'s end; called at once if
+        *t* has ended. Returns what unregisters it."""
         with self._lock:
             if not t.ended:
                 if t.wakes is None:
@@ -347,16 +377,14 @@ class _Runtime:
     # -- a task's end -------------------------------------------------------
 
     def _on_end(self, t: _Task) -> None:
-        """Once *t*'s call has ended: forget it, call what was registered
-        for its end (_when_ended(): the awaits waiting for it), in the order
-        registered, then, if it is detached, send its end on its *done*, or
-        log its failure if it has none."""
+        """Once *t*'s call has ended: forget it, call the hooks registered
+        for its end (_when_ended()) in the order registered, mark it ended,
+        wake the waits for it, then, if it is detached, send its end on its
+        *done*, or log its failure if it has none."""
         with self._lock:
-            t.ended = True
             self._tasks.pop(t.id, None)
-            wakes, t.wakes = t.wakes, None
-            detached = t.detached
-        for wake in wakes or ():
+        wakes, detached = self._end_after_hooks(t)
+        for wake in wakes:
             self._call_end_hook(t, wake)
         if not detached:
             return
@@ -364,6 +392,30 @@ class _Runtime:
             self._log_failure(t)
             return
         self._send_done(t.done_chan, TaskDone(t.id, t.name, t.result, _error(t)))
+
+    def _end_after_hooks(self, t: _Task) -> tuple[list[_Wake], bool]:
+        """Call *t*'s hooks, then mark it ended: join(), wait() and alive()
+        report the end only once the hooks have run, so whoever sees it sees
+        what they did (a Pool's slot given back). A hook registered meanwhile
+        is called here too, after those before it; the flag is set under the
+        lock that found none left.
+
+        Returns:
+            The wakes of the waits for *t*, to call now that it is marked
+            ended, and whether it is detached.
+        """
+        wakes: list[_Wake] = []
+        while True:
+            with self._lock:
+                entries, t.wakes = t.wakes, None
+                if not entries:
+                    t.ended = True
+                    return wakes, t.detached
+            for entry in entries:
+                if isinstance(entry, _Wake):
+                    wakes.append(entry)
+                else:
+                    self._call_end_hook(t, entry)
 
     def _call_end_hook(self, t: _Task, fn: Callable[[], None]) -> None:
         """Call *fn*, registered for *t*'s end. It must not raise; one that

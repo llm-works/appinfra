@@ -29,7 +29,7 @@ from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
-from tests.helpers.loop_clock import hold_clock
+from tests.helpers.loop_clock import hold_clock, record_settles, settled
 
 # Where stop() reads the clock: its budget, its waits, and rt-io's share
 STOP_CLOCKS = [
@@ -1512,7 +1512,7 @@ class TestJoin:
             await asyncio.sleep(0)  # the join is waiting by now
         assert t._t.wakes  # Private: the wakes of the waits still waiting
         advance(1.0)
-        assert await joining is False
+        assert await settled(joining) is False
         assert not t._t.wakes
         assert t.cancel().wait(timeout=5.0).is_set()
 
@@ -1524,24 +1524,28 @@ class TestJoin:
         loop, the end first: its wake is queued for the next pass, so the
         timer ends the wait, which still answers for the task as it stands."""
         advance = hold_clock(monkeypatch)
+        settles = record_settles(monkeypatch)
         fn = WaitsForStop()
         t = rt.spawn(fn)
         assert fn.entered.wait(5.0)
-        ended = threading.Event()
+        ended: list[bool] = []
 
         def ends() -> None:
-            # Private. Registered after the join's wake: set once that is queued
-            t._when_ended(ended.set)
-            t.cancel()
-            ended.wait(5.0)
+            # Joined on this loop, which is not the runtime's: by its return
+            # the task has ended and the join's wake is queued
+            ended.append(t.cancel().join(5.0))
 
-        asyncio.get_running_loop().call_later(1.0, ends)
+        # Due before the join's timer, and in the same pass: one advance
+        # passes both deadlines
+        asyncio.get_running_loop().call_later(0.5, ends)
         joining = asyncio.ensure_future(t.ajoin(1.0))
         for _ in range(3):
             await asyncio.sleep(0)  # the join is waiting by now
         assert t._t.wakes  # Private: the wakes of the waits still waiting
         advance(1.0)
-        assert await joining is True
+        assert await settled(joining) is True
+        assert ended == [True]
+        assert settles == [False, True]  # the timer first, the end's wake after
 
     @pytest.mark.asyncio
     async def test_a_cancelled_ajoin_leaves_the_task_and_no_wake(self, rt):
