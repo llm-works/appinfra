@@ -184,19 +184,22 @@ class _RestoresWithAnError:
         return (int, ("not-an-int",))
 
 
-def _restore_where_made(pid: int) -> _RestoresWhereMade:
+def _restore_where_made(pid: int, error: type[Exception]) -> _RestoresWhereMade:
     if os.getpid() != pid:
-        raise ValueError("restored in another process")
-    return _RestoresWhereMade()
+        raise error("restored in another process")
+    return _RestoresWhereMade(error)
 
 
 class _RestoresWhereMade:
     """Pickles, and restores in the process that pickled it: the copy made as
-    its job is sent. In a worker, restoring it raises ValueError in the
+    its job is sent. In a worker, restoring it raises *error* in the
     runner's receive, where no job is known yet to report."""
 
+    def __init__(self, error: type[Exception]) -> None:
+        self.error = error
+
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_restore_where_made, (os.getpid(),))
+        return (_restore_where_made, (os.getpid(), self.error))
 
 
 def _time_out() -> None:
@@ -498,16 +501,20 @@ class TestEnds:
             sched.spawn(dies).wait(DUE)
         assert sched.spawn(pid).wait(DUE) > 0
 
+    @pytest.mark.parametrize(
+        "error", [ValueError, StoppedError], ids=["error", "stopped-error"]
+    )
     @pytest.mark.parametrize("fn", [identity, aidentity], ids=["sync", "async"])
     def test_a_runner_dying_ends_its_worker_and_fails_its_job(
-        self, rt: Runtime, fn: Callable[..., Any]
+        self, rt: Runtime, fn: Callable[..., Any], error: type[Exception]
     ) -> None:
         """A job its runner cannot restore is lost in the worker's receive,
         no end of it reported: the runner's error ends the worker, whose end
-        fails the job, and another worker starts."""
+        fails the job, and another worker starts. A StoppedError is a
+        failure as any: the worker was not stopped."""
         sched = scheduler(rt, max_workers=1)
-        with pytest.raises(ValueError, match="restored in another process"):
-            sched.spawn(fn, _RestoresWhereMade()).wait(DUE)
+        with pytest.raises(error, match="restored in another process"):
+            sched.spawn(fn, _RestoresWhereMade(error)).wait(DUE)
         assert sched.spawn(pid).wait(DUE) > 0
 
     def test_workers_that_never_get_ready_stop_the_scheduler(self, rt: Runtime) -> None:

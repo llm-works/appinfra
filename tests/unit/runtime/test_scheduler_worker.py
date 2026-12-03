@@ -12,13 +12,25 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import StoppedError, TaskDone
+from appinfra.runtime import StoppedError, StopToken, TaskDone
 from appinfra.runtime.scheduler.worker import CANCEL, _control, _wait_for
 
 
 def end(error: BaseException | None = None) -> TaskDone:
     """A runner's end as it comes on the channel, with *error* or none."""
     return TaskDone(task_id=1, name=None, result=None, error=error)
+
+
+def running() -> StopToken:
+    """The token of a worker nothing has stopped."""
+    return StopToken()
+
+
+def stopped() -> StopToken:
+    """The token of a worker told to stop."""
+    token = StopToken()
+    token.stop()
+    return token
 
 
 def ended(*ends: TaskDone) -> MagicMock:
@@ -36,7 +48,7 @@ class TestWaitFor:
         end."""
         chan = ended(end(ValueError("runner failed")))
         with pytest.raises(ValueError, match="runner failed"):
-            _wait_for(chan, 3)
+            _wait_for(chan, 3, running())
         assert chan.recv.call_count == 1
 
     def test_a_runner_ending_as_stopped_does_not_end_the_wait(self) -> None:
@@ -49,8 +61,16 @@ class TestWaitFor:
             end(StoppedError("the last runner was stopped")),
         )
         with pytest.raises(StoppedError, match="the first runner was stopped"):
-            _wait_for(chan, 3)
+            _wait_for(chan, 3, stopped())
         assert chan.recv.call_count == 3
+
+    def test_a_stopped_error_of_a_runners_own_ends_the_wait(self) -> None:
+        """A runner ending with StoppedError while the worker runs was not
+        stopped by it: a failure as any, the other runners not waited for."""
+        chan = ended(end(StoppedError("raised in the runner's receive")))
+        with pytest.raises(StoppedError, match="raised in the runner's receive"):
+            _wait_for(chan, 3, running())
+        assert chan.recv.call_count == 1
 
     def test_a_runner_failing_after_one_was_stopped_gives_its_error(self) -> None:
         chan = ended(
@@ -58,11 +78,11 @@ class TestWaitFor:
             end(ValueError("runner failed")),
         )
         with pytest.raises(ValueError, match="runner failed"):
-            _wait_for(chan, 3)
+            _wait_for(chan, 3, stopped())
 
     def test_runners_that_all_return_raise_nothing(self) -> None:
         chan = ended(end(), end())
-        _wait_for(chan, 2)
+        _wait_for(chan, 2, running())
         assert chan.recv.call_count == 2
 
 

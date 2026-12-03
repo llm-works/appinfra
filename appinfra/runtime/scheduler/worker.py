@@ -22,6 +22,7 @@ from typing import Any
 from ..chan import Chan
 from ..core.task import Task, TaskDone, this_task
 from ..errors import StoppedError
+from ..stop import StopToken
 from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function and its arguments
@@ -189,12 +190,12 @@ def work(
         me.spawn(_run_async, async_lane, events, running, done=ended)
     me.spawn(_control, control, running)
     events.send((READY, wid))
-    _wait_for(ended, sum(slots))
+    _wait_for(ended, sum(slots), me.token)
 
 
-def _wait_for(ended: Chan[TaskDone], runners: int) -> None:
+def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
     """Wait for the *runners* runners, each sending its end on *ended*:
-    until one fails, or every one has ended.
+    until one fails, or every one has ended. *token* is the worker's.
 
     A runner that fails, in its receive say, reported nothing for the job it
     lost: its error ends the worker, whose end fails that job. A runner the
@@ -202,6 +203,10 @@ def _wait_for(ended: Chan[TaskDone], runners: int) -> None:
     at once, and leaving with the first of them would end the worker, and
     its runtime's stop the jobs still running, before their outcomes are
     sent. For the same reason the worker's stop does not end this wait.
+
+    A runner's StoppedError is the worker's stop only once *token* is
+    stopped. While it runs, the error is the runner's own, a failure as
+    any: nothing stopped the other runners, which idle never end.
 
     Raises:
         Exception: What a runner failed with; else, once every runner has
@@ -212,7 +217,7 @@ def _wait_for(ended: Chan[TaskDone], runners: int) -> None:
         # Received in an empty context, no task's: in this task's, its stop
         # would end the receive
         error = contextvars.Context().run(ended.recv).error
-        if isinstance(error, StoppedError):
+        if isinstance(error, StoppedError) and token.is_set():
             stopped = stopped or error
         elif error is not None:
             raise error
