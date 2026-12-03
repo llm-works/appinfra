@@ -55,6 +55,30 @@ class TestUninterrupted:
         """The mark is the function's: what wraps it is another callable."""
         assert not is_uninterrupted(functools.partial(marked))
 
+    def test_a_wrapper_of_a_marked_function_is_not_marked(self) -> None:
+        """functools.wraps() copies the function's attributes, the mark with
+        them: a mark is its own function's, not one that came along."""
+
+        @functools.wraps(marked)
+        async def wrapper() -> str:
+            return await marked()
+
+        assert not is_uninterrupted(wrapper)
+        assert is_uninterrupted(marked)
+
+    def test_an_object_whose_call_is_marked_is_told_apart(self) -> None:
+        class Marked:
+            @uninterrupted
+            async def __call__(self) -> str:
+                return "ran"
+
+        class Plain:
+            async def __call__(self) -> str:
+                return "ran"
+
+        assert is_uninterrupted(Marked())
+        assert not is_uninterrupted(Plain())
+
     def test_it_refuses_a_plain_function(self) -> None:
         """Nothing interrupts one: it has only its token already."""
 

@@ -159,7 +159,14 @@ class _LoopTask(_Task):
     on, once: a stop is a cancel. An @uninterrupted function is not
     cancelled: it has its token alone."""
 
-    __slots__ = ("_host", "_aio", "_finished", "_waiters", "_token_only")
+    __slots__ = (
+        "_host",
+        "_aio",
+        "_finished",
+        "_waiters",
+        "_token_only",
+        "_cancel_sent",
+    )
 
     stop_signals = (asyncio.CancelledError, StoppedError)
 
@@ -181,6 +188,8 @@ class _LoopTask(_Task):
         self._host = host
         # Read here: the function is let go of as it is called
         self._token_only = is_uninterrupted(fn)
+        # Set on the loop by the one cancel the asyncio task gets (_cancel())
+        self._cancel_sent = False
         # Held here: the loop keeps only a weak reference to a task
         self._aio: asyncio.Task[None] | None = None
         self._finished = False
@@ -226,9 +235,7 @@ class _LoopTask(_Task):
 
     def _token_stopped(self) -> None:
         """The token was stopped, on the thread that stopped it: cancel the
-        asyncio task on the loop. Called once, as a token stops once, so the
-        function's handling of the cancel is not itself cancelled by a
-        second stop."""
+        asyncio task on the loop (_cancel(), which does so once)."""
         # RuntimeError: LoopHost.loop raises it while the loop's thread is
         # not alive. That is a host that stopped, whose shutdown ended the
         # task, and a forked child, where only the forking thread exists:
@@ -299,17 +306,25 @@ class _LoopTask(_Task):
     def cancel(self) -> None:
         """Stop the task's token, which cancels it on the loop
         (_token_stopped()) unless its function is @uninterrupted. A task not
-        begun yet sees the token and skips the call. The stop schedules the
-        cancel as it tells the token's listeners: a Ctrl-C raised while it
-        does is raised once all of them have run (StopToken.stop()). One
-        that lands before that, as the stop walks the token's tree, reaches
-        the caller at once: the token is stopped and the task not cancelled,
-        until the runtime's stop."""
-        self.token.stop()
+        begun yet sees the token and skips the call. The cancel is scheduled
+        here as well as by the stop, so Ctrl-C during the stop reaches the
+        caller once the cancel is scheduled, wherever in the stop it lands.
+        A stop through the token this one derives from has no such second
+        path: an interrupt that cuts it short leaves the task to the
+        runtime's stop."""
+        try:
+            self.token.stop()
+        finally:
+            if not self._token_only:
+                self._token_stopped()
 
     def _cancel(self) -> None:
-        """On the loop: cancel the asyncio task, if it is still running."""
-        if self._aio is not None:
+        """On the loop: cancel the asyncio task, if it is still running, the
+        first time only. A task is asked more than once, by cancel() and by
+        its token's stop: the function's handling of the cancel is not
+        itself cancelled by the second."""
+        if self._aio is not None and not self._cancel_sent:
+            self._cancel_sent = True
             self._aio.cancel()
 
     def join(self, timeout: float | None = None) -> bool:

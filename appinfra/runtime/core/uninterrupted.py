@@ -11,7 +11,9 @@ from typing import Any, TypeVar
 
 F = TypeVar("F", bound=Callable[..., Coroutine[Any, Any, Any]])
 
-# Set on the function itself: a bound method reads it through to its function
+# Set on the function, with the function as its value: a bound method reads
+# it through to its function, and a wrapper that copied the function's
+# attributes (functools.wraps()) holds a mark that is not its own
 _MARK = "_appinfra_uninterrupted"
 
 
@@ -28,7 +30,8 @@ def uninterrupted(fn: F) -> F:
 
     The mark is the function's: *fn* is returned as it is, not wrapped, so a
     process that imports it by name finds it marked. A callable made from it
-    (``functools.partial``, another decorator's wrapper) is not marked.
+    (``functools.partial``, another decorator's wrapper, also one made with
+    ``functools.wraps``) is not marked: a stop cancels it as any other.
 
     Raises:
         TypeError: If *fn* is not an async function. Nothing interrupts a
@@ -39,16 +42,23 @@ def uninterrupted(fn: F) -> F:
             f"@uninterrupted is for an async function, not {_described(fn)}: "
             "nothing interrupts any other"
         )
-    setattr(fn, _MARK, True)
+    setattr(fn, _MARK, fn)
     return fn
 
 
 def is_uninterrupted(fn: Callable[..., Any]) -> bool:
     """True if *fn* is marked @uninterrupted: the function, a method bound to
-    it, or an object whose __call__ is marked."""
-    if getattr(fn, _MARK, False) is True:
-        return True
-    return getattr(getattr(type(fn), "__call__", None), _MARK, False) is True
+    it, or an object whose __call__ is marked. A mark counts only on the
+    function it was set on: one a wrapper copied from the function it wraps
+    names that function, not the wrapper."""
+    return _own_mark(getattr(fn, "__func__", fn)) or _own_mark(
+        getattr(type(fn), "__call__", None)
+    )
+
+
+def _own_mark(fn: object) -> bool:
+    """True if *fn* carries the mark, and the mark is its own."""
+    return fn is not None and getattr(fn, _MARK, None) is fn
 
 
 def _described(fn: object) -> str:

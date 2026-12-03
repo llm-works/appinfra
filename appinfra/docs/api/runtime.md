@@ -346,7 +346,8 @@ async def writer(batches: Chan[Batch]) -> None:
 - it must look at its token often enough to return within the time its stop is given: `is_set()`,
   `await token.stopped()`, or a channel wait
 - the mark belongs to the function, which the decorator returns unwrapped. A callable made from it
-  (`functools.partial`, another decorator's wrapper) is not marked
+  (`functools.partial`, another decorator's wrapper, also one made with `functools.wraps`) is not
+  marked: a stop cancels it. For a decorated function, `@uninterrupted` goes outermost
 - a function that has not begun when its token is stopped is not called, marked or not
 - it is for async functions only, and raises `TypeError` for any other: nothing interrupts a plain
   function
