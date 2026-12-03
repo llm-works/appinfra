@@ -13,13 +13,14 @@ scheduling process. Nothing from work() down touches the scheduler's state."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import traceback
 from collections.abc import Callable
 from typing import Any
 
 from ..chan import Chan
-from ..core.task import Task, this_task
+from ..core.task import Task, TaskDone, this_task
 from ..errors import StoppedError
 from .policy import Lane, WorkerLoad
 
@@ -44,7 +45,7 @@ class _Job:
         "args",
         "lane",
         "process",
-        "future",
+        "ended",
         "worker",
         "outcome",
     )
@@ -62,11 +63,11 @@ class _Job:
         self.args = args
         self.lane = lane
         self.process = process  # on a worker of its own, started for it
-        # (result, error), set on the loop; made there by the job's task
-        self.future: asyncio.Future[tuple[Any, BaseException | None]] | None = None
+        # Set on the loop as the job ends, to wake its Task, which made it
+        # there; and makes another after a cancel, which cancels this one
+        self.ended: asyncio.Future[None] | None = None
         self.worker: int | None = None
-        # (result, error) once it has ended, kept apart from the future: a
-        # cancel cancels the future its Task awaits, not what the job ended with
+        # (result, error) once it has ended: what its Task ends with
         self.outcome: tuple[Any, BaseException | None] | None = None
 
 
@@ -175,39 +176,48 @@ def work(
     """The worker process's call: *slots* runners per lane (sync, async), each
     taking one job at a time from that lane, and a control loop; then ready.
     Returns once the scheduler has closed both lanes and their runners have
-    drained them. Stopped, it cancels its running jobs, and ends once every
-    runner has: each job has ended by then, and its outcome is sent."""
+    drained them. Stopped, its control loop cancels its running jobs, and it
+    ends once every runner has: each job has ended by then, and its outcome
+    is sent. A runner that fails ends it at once, with that error."""
     me = this_task()
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
-    runners = [me.spawn(_run_sync, sync_lane, events, running) for _ in range(slots[0])]
-    runners += [
-        me.spawn(_run_async, async_lane, events, running) for _ in range(slots[1])
-    ]
+    ended: Chan[TaskDone] = Chan(None, process=False)  # each runner's end
+    for _ in range(slots[0]):
+        me.spawn(_run_sync, sync_lane, events, running, done=ended)
+    for _ in range(slots[1]):
+        me.spawn(_run_async, async_lane, events, running, done=ended)
     me.spawn(_control, control, running)
-    me.token._on_stop(running.cancel_all)
     events.send((READY, wid))
-    _wait_for(runners)
+    _wait_for(ended, sum(slots))
 
 
-def _wait_for(runners: list[Task]) -> None:
-    """Wait for every runner, whatever each ends with. A stopped worker's idle
-    runners end at once; leaving with the first of them would end the worker,
-    and its runtime's stop the jobs still running, before their outcomes are
-    sent.
+def _wait_for(ended: Chan[TaskDone], runners: int) -> None:
+    """Wait for the *runners* runners, each sending its end on *ended*:
+    until one fails, or every one has ended.
+
+    A runner that fails, in its receive say, reported nothing for the job it
+    lost: its error ends the worker, whose end fails that job. A runner the
+    worker's stop ended is waited past: a stopped worker's idle runners end
+    at once, and leaving with the first of them would end the worker, and
+    its runtime's stop the jobs still running, before their outcomes are
+    sent. For the same reason the worker's stop does not end this wait.
 
     Raises:
-        Exception: What the first runner to fail ended with, StoppedError for
-            one the worker's stop ended.
+        Exception: What a runner failed with; else, once every runner has
+            ended, the StoppedError of the first the worker's stop ended.
     """
-    errors: list[Exception] = []
-    for runner in runners:
-        try:
-            runner.wait()
-        except Exception as e:
-            errors.append(e)
-    if errors:
-        raise errors[0]
+    stopped: StoppedError | None = None
+    for _ in range(runners):
+        # Received in an empty context, no task's: in this task's, its stop
+        # would end the receive
+        error = contextvars.Context().run(ended.recv).error
+        if isinstance(error, StoppedError):
+            stopped = stopped or error
+        elif error is not None:
+            raise error
+    if stopped is not None:
+        raise stopped
 
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
@@ -268,10 +278,17 @@ def _cancelling() -> bool:
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
     """Cancel the jobs the scheduler asks to, until the worker ends: its stop
-    ends the wait on *control*, which the scheduler never closes."""
-    for kind, jid in control:
-        if kind == CANCEL:
-            running.cancel(jid)
+    ends the wait on *control*, which the scheduler never closes. Stopped,
+    it cancels every job running, here and not from the token's stop: that
+    runs where the worker's link is served, which must not wait for the
+    jobs' lock, held while a job is spawned."""
+    try:
+        for kind, jid in control:
+            if kind == CANCEL:
+                running.cancel(jid)
+    except StoppedError:
+        running.cancel_all()
+        raise
 
 
 def _report(
