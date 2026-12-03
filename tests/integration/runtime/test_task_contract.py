@@ -44,6 +44,10 @@ WAYS = [
 
 
 # -- what the tasks run: module level, so a process imports them -------------
+#
+# Each reports "running", which its test waits for before it cancels. An async
+# one may still be in that send as the cancel reaches it: the send is inside
+# what handles the cancel, so it does the same wherever the cancel lands.
 
 
 def cooperative(report: Chan[Any]) -> None:
@@ -55,8 +59,8 @@ def cooperative(report: Chan[Any]) -> None:
 
 async def acooperative(report: Chan[Any]) -> None:
     """Parks until cancelled, then reports it is stopping, its last act."""
-    await report.asend("running")
     try:
+        await report.asend("running")
         await asyncio.Event().wait()
     except asyncio.CancelledError:
         await report.asend("stopping")
@@ -72,8 +76,8 @@ def returns_stopped(report: Chan[Any]) -> str:
 
 async def areturns_stopped(report: Chan[Any]) -> str:
     """Parks until cancelled, catches the cancel and returns a value."""
-    await report.asend("running")
     with contextlib.suppress(asyncio.CancelledError):
+        await report.asend("running")
         await asyncio.Event().wait()
     return "finished"
 
@@ -100,8 +104,8 @@ def fails_stopping(report: Chan[Any]) -> None:
 
 async def afails_stopping(report: Chan[Any]) -> None:
     """Parks until cancelled, then fails with an error of its own."""
-    await report.asend("running")
     try:
+        await report.asend("running")
         await asyncio.Event().wait()
     except asyncio.CancelledError:
         raise ValueError("failed while stopping") from None
