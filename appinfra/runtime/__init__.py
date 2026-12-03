@@ -26,6 +26,7 @@ from .core.task import (
     TaskProcess,
     this_task,
 )
+from .core.uninterrupted import uninterrupted
 from .errors import ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
@@ -70,4 +71,5 @@ __all__ = [
     "process_context",
     "select",
     "this_task",
+    "uninterrupted",
 ]

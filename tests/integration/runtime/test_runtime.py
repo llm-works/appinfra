@@ -1051,6 +1051,91 @@ class TestFailingStopCallback:
         assert parked.cancelled  # the loop's stop ran all the same
         assert not loop_task.alive()
 
+    def test_ctrl_c_before_the_stop_tells_anyone_still_cancels_the_task(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An interrupt can land in the token's stop once the token is marked
+        and before its listeners are told: cancel() schedules the cancel
+        all the same."""
+        real_stop = StopToken.stop
+
+        def interrupted(token: StopToken) -> None:
+            """The stop, cut off as an interrupt in its walk leaves it."""
+            monkeypatch.setattr(StopToken, "stop", real_stop)  # this call only
+            token._stopped = True
+            token._watcher = None
+            raise KeyboardInterrupt
+
+        parked = Parked()
+        t = rt.spawn(parked.run)
+        assert parked.entered.wait(5.0)
+        monkeypatch.setattr(StopToken, "stop", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            t.cancel()
+        with pytest.raises(StoppedError):
+            t.wait(timeout=5.0)
+        assert parked.cancelled
+
+    def test_ctrl_c_before_the_token_is_stopped_leaves_the_task_running(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An interrupt that lands before the token is marked stopped nothing:
+        the task is not cancelled, which with its token running would be
+        recorded as a failure. A second cancel() ends it as a stop."""
+        real_stop = StopToken.stop
+
+        def interrupted(token: StopToken) -> None:
+            """The stop, cut off before it has marked the token."""
+            monkeypatch.setattr(StopToken, "stop", real_stop)  # this call only
+            raise KeyboardInterrupt
+
+        async def noop() -> None:
+            return None
+
+        parked = Parked()
+        t = rt.spawn(parked.run)
+        assert parked.entered.wait(5.0)
+        monkeypatch.setattr(StopToken, "stop", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            t.cancel()
+        # Behind anything that cancel() scheduled on the loop
+        rt.spawn(noop).wait(timeout=5.0)
+        assert not parked.cancelled
+        t.cancel()
+        with pytest.raises(StoppedError):
+            t.wait(timeout=5.0)
+
+    def test_a_second_cancel_leaves_the_handling_of_the_first_alone(
+        self, rt: Runtime
+    ) -> None:
+        """One cancel reaches the function, however often it is asked for:
+        what it awaits while it handles that one is not cancelled in turn."""
+        entered, handling = threading.Event(), threading.Event()
+        gate: Chan[str] = Chan(1, process=False)
+
+        async def handles_its_cancel() -> str:
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                handling.set()
+                # In an empty context: in the task's, its stopped token would
+                # end this wait
+                loop = asyncio.get_running_loop()
+                return await loop.create_task(
+                    gate.arecv(), context=contextvars.Context()
+                )
+            return "not cancelled"
+
+        t = rt.spawn(handles_its_cancel)
+        assert entered.wait(5.0)
+        t.cancel()
+        assert handling.wait(5.0)
+        t.cancel()
+        t.cancel()
+        gate.send("handled")
+        assert t.wait(timeout=5.0) == "handled"
+
 
 class TestSpawn:
     def test_spawn_needs_a_running_runtime(self):

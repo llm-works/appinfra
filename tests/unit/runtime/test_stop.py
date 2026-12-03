@@ -292,3 +292,77 @@ class TestOnStop:
         token = StopToken()
         token._on_stop(lambda: None)
         assert pickle.loads(pickle.dumps(token))._callbacks is None
+
+
+class Watcher:
+    """Counts the stops it is told of."""
+
+    def __init__(self) -> None:
+        self.told = 0
+
+    def _token_stopped(self) -> None:
+        self.told += 1
+
+
+class TestWatch:
+    def test_stop_tells_the_watcher_once(self):
+        token, watcher = StopToken(), Watcher()
+        token._watch(watcher)
+        token.stop()
+        token.stop()
+        assert watcher.told == 1
+
+    def test_on_a_stopped_token_it_is_told_at_once(self):
+        token, watcher = StopToken(), Watcher()
+        token.stop()
+        token._watch(watcher)
+        assert watcher.told == 1
+
+    def test_stopping_a_parent_tells_a_descendants_watcher(self):
+        root, watcher = StopToken(), Watcher()
+        root.child().child()._watch(watcher)
+        root.stop()
+        assert watcher.told == 1
+
+    def test_a_forgotten_watcher_is_not_told(self):
+        token, watcher = StopToken(), Watcher()
+        token._watch(watcher)
+        token._unwatch(watcher)
+        token._unwatch(watcher)  # twice is harmless
+        token.stop()
+        assert watcher.told == 0
+
+    def test_a_second_watcher_is_refused_and_the_first_still_told(self):
+        token, first = StopToken(), Watcher()
+        token._watch(first)
+        with pytest.raises(RuntimeError, match="watcher"):
+            token._watch(Watcher())
+        token._watch(first)  # the same again is harmless
+        token.stop()
+        assert first.told == 1
+
+    def test_forgetting_another_watcher_leaves_the_one_registered(self):
+        token, watcher = StopToken(), Watcher()
+        token._watch(watcher)
+        token._unwatch(Watcher())
+        token.stop()
+        assert watcher.told == 1
+
+    def test_stop_lets_go_of_the_watcher(self):
+        token = StopToken()
+        token._watch(Watcher())
+        token.stop()
+        assert token._watcher is None
+
+    def test_it_is_told_beside_the_callbacks(self):
+        token, watcher = StopToken(), Watcher()
+        calls = []
+        token._on_stop(lambda: calls.append("callback"))
+        token._watch(watcher)
+        token.stop()
+        assert (watcher.told, calls) == (1, ["callback"])
+
+    def test_a_pickled_token_carries_no_watcher(self):
+        token = StopToken()
+        token._watch(Watcher())
+        assert pickle.loads(pickle.dumps(token))._watcher is None

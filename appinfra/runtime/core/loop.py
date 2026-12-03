@@ -16,6 +16,7 @@ from ...log import Logger
 from ..errors import StoppedError
 from ..stop import StopToken
 from .task import TaskKind, _label, _past_own_frames, _Task
+from .uninterrupted import is_uninterrupted
 
 # Prefixed, as the stdlib names the threads it creates: a thread dump shows whose it is
 THREAD_NAME = "appinfra-rt-loop"
@@ -153,10 +154,19 @@ def _resumed(run: Callable[[], object], before_resume: Callable[[], None]) -> No
 
 class _LoopTask(_Task):
     """Runs an async function as a task on a LoopHost's loop, so one waiting on
-    an await holds no thread. cancel() raises CancelledError at the await it is
-    parked on; a cancel is a stop."""
+    an await holds no thread. A stop of its token, from cancel() or from the
+    token it derives from, raises CancelledError at the await it is parked
+    on, once: a stop is a cancel. An @uninterrupted function is not
+    cancelled: it has its token alone."""
 
-    __slots__ = ("_host", "_aio", "_finished", "_waiters")
+    __slots__ = (
+        "_host",
+        "_aio",
+        "_finished",
+        "_waiters",
+        "_token_only",
+        "_cancel_sent",
+    )
 
     stop_signals = (asyncio.CancelledError, StoppedError)
 
@@ -176,6 +186,10 @@ class _LoopTask(_Task):
         """Initialize task on *host*'s loop; see _Task for the rest."""
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._host = host
+        # Read here: the function is let go of as it is called
+        self._token_only = is_uninterrupted(fn)
+        # Set on the loop by the one cancel the asyncio task gets (_cancel())
+        self._cancel_sent = False
         # Held here: the loop keeps only a weak reference to a task
         self._aio: asyncio.Task[None] | None = None
         self._finished = False
@@ -216,12 +230,25 @@ class _LoopTask(_Task):
         # In the task's context: without one, asyncio copies the loop's for it
         aio.add_done_callback(self._finish, context=self._context)
         self._aio = aio
+        if not self._token_only:
+            self.token._watch(self)
+
+    def _token_stopped(self) -> None:
+        """The token was stopped, on the thread that stopped it: cancel the
+        asyncio task on the loop (_cancel(), which does so once)."""
+        # RuntimeError: LoopHost.loop raises it while the loop's thread is
+        # not alive. That is a host that stopped, whose shutdown ended the
+        # task, and a forked child, where only the forking thread exists:
+        # nothing is scheduled there, and nothing reaches the parent's loop
+        with contextlib.suppress(RuntimeError):
+            self._host.loop.call_soon_threadsafe(self._cancel)
 
     def _check_start(self) -> None:
         """On the loop, right before the task's first step: cancel the task if
         its token was stopped since _spawn(), as a parent that returns right
         after spawning stops it. A task cancelled before its first step never
-        calls its function, and is recorded as a stop."""
+        calls its function, and is recorded as a stop. An @uninterrupted
+        function is skipped the same way: it has not begun anything."""
         if self.token.is_set() and self._aio is not None:
             self._aio.cancel()
 
@@ -235,6 +262,7 @@ class _LoopTask(_Task):
         """On the loop, once the asyncio task has ended: record how the call
         ended, end the task and wake the join() calls waiting for it."""
         self._aio = None
+        self.token._unwatch(self)  # Before the end stops the token itself
         self._record(aio)
         self._ended_on_loop()
 
@@ -276,19 +304,30 @@ class _LoopTask(_Task):
             waiter.set()
 
     def cancel(self) -> None:
-        """Stop the task's token and cancel it on the loop. A task not begun
-        yet sees the token and skips the call. Ctrl-C during the stop reaches
-        the caller once the cancel is scheduled."""
+        """Stop the task's token, which cancels it on the loop
+        (_token_stopped()) unless its function is @uninterrupted. A task not
+        begun yet sees the token and skips the call. The cancel is scheduled
+        here as well as by the stop: Ctrl-C that lands in the stop once the
+        token is stopped reaches the caller after the cancel is scheduled.
+        One that lands before has stopped nothing, and the task runs on
+        until it is cancelled again. A stop through the token this one
+        derives from has no such second path: an interrupt that cuts it
+        short leaves the task to the runtime's stop."""
         try:
             self.token.stop()
         finally:
-            # RuntimeError: the host stopped, and its shutdown ended the task
-            with contextlib.suppress(RuntimeError):
-                self._host.loop.call_soon_threadsafe(self._cancel)
+            # Only once the token is stopped: a cancel on a running token is
+            # recorded as the function's own CancelledError (_record())
+            if not self._token_only and self.token.is_set():
+                self._token_stopped()
 
     def _cancel(self) -> None:
-        """On the loop: cancel the asyncio task, if it is still running."""
-        if self._aio is not None:
+        """On the loop: cancel the asyncio task, if it is still running, the
+        first time only. A task is asked more than once, by cancel() and by
+        its token's stop: the function's handling of the cancel is not
+        itself cancelled by the second."""
+        if self._aio is not None and not self._cancel_sent:
+            self._cancel_sent = True
             self._aio.cancel()
 
     def join(self, timeout: float | None = None) -> bool:

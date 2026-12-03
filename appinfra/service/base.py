@@ -216,8 +216,9 @@ class AsyncService(Service):
     The runtime runs it as a task on its event loop, alongside many others:
     while run() waits on an await, the service holds no thread. It stays on
     that loop for its lifetime. Stopping it cancels the task, raising
-    CancelledError at the await it is parked on. Isolated, it runs on the
-    loop of its own process.
+    CancelledError at the await it is parked on: run() cannot be
+    @uninterrupted, and a service whose run() is marked so is refused when
+    spawned. Isolated, it runs on the loop of its own process.
 
     run() must not call anything that blocks without awaiting: that stalls
     every service on the loop. Run blocking code through asyncio.to_thread().

@@ -203,7 +203,7 @@ if __name__ == "__main__":
 | `await t` | the same in a coroutine, on any event loop |
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
-| `t.cancel()` | stop the task's token; a loop task is also cancelled; returns the task |
+| `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
 | `t.stop(timeout)` | `cancel()`, and a process task's child still running *timeout* seconds on gets SIGTERM, then SIGKILL; returns at once |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
@@ -314,8 +314,46 @@ sets stays its own. A process task's child starts with a fresh context (see Proc
 | `detach()` | leave the parent's tree |
 
 A thread task cannot be interrupted: it checks its token or waits on it. A loop task is also
-cancelled, with `CancelledError` at the `await` it is parked on. Every channel wait ends with
-`StoppedError` when the waiting task's token is stopped.
+cancelled, with `CancelledError` at the `await` it is parked on, once, however its token was
+stopped: by its own `cancel()`, or through the token it derives from, as its parent ends or is
+cancelled. Every channel wait ends with `StoppedError` when the waiting task's token is stopped.
+
+`@uninterrupted` marks an async function that a stop does not cancel. It is told as a plain
+function is, by its token alone, and returns at a point it chooses, so a step it has begun is
+finished:
+
+```python
+from appinfra.runtime import Chan, StoppedError, this_task, uninterrupted
+
+Batch = list[bytes]
+
+
+async def store(batch: Batch) -> None:  # one step: all of a batch, or none
+    ...
+
+
+@uninterrupted
+async def writer(batches: Chan[Batch]) -> None:
+    token = this_task().token
+    while not token.is_set():
+        try:
+            batch = await batches.arecv()  # a channel wait ends with the stop
+        except StoppedError:
+            return
+        await store(batch)  # not cut off partway
+```
+
+- it must look at its token often enough to return within the time its stop is given: `is_set()`,
+  `await token.stopped()`, or a channel wait
+- the mark belongs to the function, which the decorator returns unwrapped. A callable made from it
+  (`functools.partial`, another decorator's wrapper, also one made with `functools.wraps`) is not
+  marked: a stop cancels it. For a decorated function, `@uninterrupted` goes outermost
+- a function that has not begun when its token is stopped is not called, marked or not
+- it is for async functions only, and raises `TypeError` for any other: nothing interrupts a plain
+  function
+- `Runtime.stop()` still cancels it: stopping the loop cancels every task on it
+- it is for a function spawned as a task. An `AsyncService`'s `run()` is not one: a stop cancels
+  it, and a service whose `run()` is marked is refused when spawned, with `TypeError`
 
 ### Spawn options
 
@@ -676,14 +714,16 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, process=False)` returns a `Task` at once, a task of the
-  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` ends the `Task` at once if
-  no worker has the job yet (queued, or `process=True` with its worker still starting): it never
-  runs. Otherwise it tells the worker to stop the job, and the `Task` ends once the job has, as
-  any task ends with its call, and with what the function did: its result, its error, or
-  `StoppedError` if its stop ended it. Its `stop(timeout)` is its `cancel()`: the `Task` runs on
-  the scheduling runtime's loop, not as a process task, so no job is ended by force, a
-  `process=True` one included
+- `spawn(fn, *args, name=None, token=None, done=None, process=False)` returns a `Task` at once, a
+  task of the scheduling runtime: `wait()`, `await`, `done=` as any. As any task, a job spawned
+  in a task stops with it, when that task ends or is stopped; `token=` is the token the job's
+  derives from instead, as for `Runtime.spawn()`, for a job to run on past the task that spawned
+  it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
+  `process=True` with its worker still starting): it never runs. Otherwise it tells the worker to
+  stop the job, and the `Task` ends once the job has, as any task ends with its call, and with
+  what the function did: its result, its error, or `StoppedError` if its stop ended it. Its
+  `stop(timeout)` is its `cancel()`: the `Task` runs on the scheduling runtime's loop, not as a
+  process task, so no job is ended by force, a `process=True` one included
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
@@ -695,11 +735,12 @@ if __name__ == "__main__":
 - a scheduler has no stop of its own: it stops with its runtime (`Runtime.stop()`), or, made in
   a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
   job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
-  by its worker: a coroutine function is cancelled, a plain function sees its token stop. Its
-  `Task` ends once its function has, with what the function did after being told: its result,
-  its error, or `StoppedError` if the stop ended it. The scheduler ends no worker by force: one
-  whose function ignores the stop runs until `Runtime.stop()` ends it, past its timeout, and
-  that job's `Task` ends then, with `StoppedError`
+  by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
+  function sees its token stop. Its `Task` ends once its function has, with what the function
+  did after being told: its result, its error, or `StoppedError` if the stop ended it. The
+  scheduler ends no worker by force: one whose function ignores the stop runs until
+  `Runtime.stop()` ends it, past its timeout, and that job's `Task` ends then, with
+  `StoppedError`
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`
