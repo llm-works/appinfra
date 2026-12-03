@@ -16,10 +16,12 @@ from ..errors import StoppedError
 from .task import TaskDone, _Task
 
 
-def _resolve(future: asyncio.Future[None]) -> None:
-    """On its loop: resolve *future*, unless a cancel or timeout ended it."""
+def _resolve(future: asyncio.Future[bool], ended: bool) -> None:
+    """On its loop: resolve *future*, a wait for a task, with whether the
+    task has *ended* or the wait's time is up; unless it is resolved already,
+    or a cancel ended it."""
     if not future.done():
-        future.set_result(None)
+        future.set_result(ended)
 
 
 def _outcome(t: _Task) -> Any:

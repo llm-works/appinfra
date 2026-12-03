@@ -233,53 +233,84 @@ class _Runtime:
     # -- a task's waits: Task.wait(), await task, Task.detach() --------------
 
     def _wait(self, t: _Task, timeout: float | None) -> Any:
-        """Task.wait(): block until *t* has ended, then its outcome. Refused in
-        *t*'s own context: its own thread, or a worker it handed its context
-        to (asyncio.to_thread()), which *t* waits for in turn."""
-        if _in_task(t):
-            raise RuntimeError(f"task {t.id} cannot wait for itself")
-        with self._lock:
-            if t.detached:
-                raise RuntimeError(f"task {t.id} is detached")
-            # Its outcome is settled once the end is recorded, though its
-            # thread may not have run its last line yet: no wait for it then
-            ended = t.ended
-        # For both kinds: joining a thread blocks the loop as much as an
-        # Event.wait() on it does. An ended task can still be collected
-        if not ended and self._host.on_loop_thread():
-            raise RuntimeError(f"waiting for task {t.id} on the loop would block it")
-        if not ended and not t.join(timeout):
+        """Task.wait(): block until *t* has ended, then its outcome."""
+        if not self._block(t, self._check_wait(t, outcome=True), timeout):
             raise TimeoutError(f"task {t.id} is still running")
         return _outcome(t)
 
-    async def _await(self, t: _Task) -> Any:
-        """``await task``: as _wait(), on the caller's loop, which a wake from
-        _on_end() resumes. Cancelled, it leaves no wake behind."""
+    def _join(self, t: _Task, timeout: float | None) -> bool:
+        """Task.join(): block until *t* has ended; False if it is still
+        running after *timeout*. Its outcome is not looked at."""
+        return self._block(t, self._check_wait(t, outcome=False), timeout)
+
+    def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
+        """Whether *t* has ended, for a wait about to begin. Refused in *t*'s
+        own context: its own thread, or a worker it handed its context to
+        (asyncio.to_thread()), which *t* waits for in turn. A wait for its
+        *outcome* is refused once *t* is detached: that went to its done Chan
+        or the log."""
         if _in_task(t):
             raise RuntimeError(f"task {t.id} cannot wait for itself")
+        with self._lock:
+            if outcome and t.detached:
+                raise RuntimeError(f"task {t.id} is detached")
+            # Its outcome is settled once the end is recorded, though its
+            # thread may not have run its last line yet: no wait for it then
+            return t.ended
+
+    def _block(self, t: _Task, ended: bool, timeout: float | None) -> bool:
+        """Block up to *timeout* seconds until *t* has ended, unless it has
+        *ended* already; False if it is still running then."""
+        if ended:
+            return True
+        # For both kinds: joining a thread blocks the loop as much as an
+        # Event.wait() on it does. An ended task can still be collected
+        if self._host.on_loop_thread():
+            raise RuntimeError(f"waiting for task {t.id} on the loop would block it")
+        return t.join(timeout)
+
+    async def _await(self, t: _Task) -> Any:
+        """``await task``: as _wait(), on the caller's loop."""
+        self._check_wait(t, outcome=True)
+        await self._until_ended(t, None)
+        return _outcome(t)
+
+    async def _ajoin(self, t: _Task, timeout: float | None) -> bool:
+        """``await task.ajoin()``: as _join(), on the caller's loop."""
+        self._check_wait(t, outcome=False)
+        return await self._until_ended(t, timeout)
+
+    async def _until_ended(self, t: _Task, timeout: float | None) -> bool:
+        """Await on the caller's loop until *t* has ended, which a wake from
+        _on_end() resumes, or *timeout* seconds have passed; False then. The
+        timeout is a timer on the loop, not wait_for(): nothing is cancelled
+        to end the wait. Cancelled, it leaves no wake behind."""
         loop = asyncio.get_running_loop()
-        ended: asyncio.Future[None] = loop.create_future()
+        ended: asyncio.Future[bool] = loop.create_future()
 
         def wake() -> None:
             with contextlib.suppress(RuntimeError):  # the loop has closed
-                loop.call_soon_threadsafe(_resolve, ended)
+                loop.call_soon_threadsafe(_resolve, ended, True)
 
         with self._lock:
-            if t.detached:
-                raise RuntimeError(f"task {t.id} is detached")
             if t.ended:
-                ended.set_result(None)
-            else:
-                if t.wakes is None:
-                    t.wakes = []
-                t.wakes.append(wake)
+                return True
+            if timeout is not None and timeout <= 0:
+                return False
+            if t.wakes is None:
+                t.wakes = []
+            t.wakes.append(wake)
+        timer = None
+        if timeout is not None:
+            timer = loop.call_later(timeout, _resolve, ended, False)
         try:
-            await ended
+            return await ended
         finally:
+            if timer is not None:
+                timer.cancel()
             with self._lock:
                 if t.wakes is not None and wake in t.wakes:
                     t.wakes.remove(wake)
-        return _outcome(t)
 
     def _detach(self, t: _Task) -> None:
         """Task.detach(): nobody waits for *t*; its failure is logged, now if

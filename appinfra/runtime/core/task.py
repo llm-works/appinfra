@@ -238,6 +238,10 @@ class _TaskOps(Protocol):
 
     def _await(self, t: _Task) -> Coroutine[Any, Any, Any]: ...
 
+    def _join(self, t: _Task, timeout: float | None) -> bool: ...
+
+    def _ajoin(self, t: _Task, timeout: float | None) -> Coroutine[Any, Any, bool]: ...
+
     def _detach(self, t: _Task) -> None: ...
 
     def _stop(self, t: _Task, timeout: float) -> None: ...
@@ -306,10 +310,38 @@ class Task:
         blocking: the loop runs on."""
         return self._rt._await(self._t).__await__()
 
-    def cancel(self) -> None:
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for the task to end, whatever its
+        outcome: that is wait()'s to give. A detached task is joined as any.
+
+        Returns:
+            True once the task has ended, False if it is still running after
+            *timeout*.
+
+        Raises:
+            RuntimeError: If the wait would block the runtime's loop or the
+                task's own thread.
+        """
+        return self._rt._join(self._t, timeout)
+
+    async def ajoin(self, timeout: float | None = None) -> bool:
+        """join(), on any event loop, which runs meanwhile. With a *timeout*
+        of 0 it answers at once. Cancelled, it leaves nothing behind.
+
+        Raises:
+            RuntimeError: If the task awaits its own end.
+        """
+        return await self._rt._ajoin(self._t, timeout)
+
+    def cancel(self) -> Task:
         """Stop the task's token and, on the loop, cancel it; returns at once.
-        A task on a thread sees its token and returns."""
+        A task on a thread sees its token and returns.
+
+        Returns:
+            The task, to wait for what was cancelled: ``task.cancel().join(5)``.
+        """
         self._t.cancel()
+        return self
 
     def stop(self, timeout: float) -> None:
         """cancel(), and for a process task, an end within *timeout* seconds:

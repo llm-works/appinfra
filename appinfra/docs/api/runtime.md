@@ -200,7 +200,9 @@ if __name__ == "__main__":
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.cancel()` | stop the task's token; a loop task is also cancelled |
+| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome |
+| `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
+| `t.cancel()` | stop the task's token; a loop task is also cancelled; returns the task |
 | `t.stop(timeout)` | `cancel()`, and a process task's child still running *timeout* seconds on gets SIGTERM, then SIGKILL; returns at once |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
@@ -226,6 +228,15 @@ How a wait ends:
 | raised | raises that exception |
 | was stopped before it returned | raises `StoppedError` |
 | is still running after `timeout` | raises `TimeoutError` (`asyncio.wait_for` bounds an `await`) |
+
+`join()` and `ajoin()` wait for the end alone and say whether it came, which makes a deadline of
+them. They also wait for a detached task, one spawned with `done=` included, which `wait()` and
+`await` refuse:
+
+```python
+if not t.cancel().join(5.0):
+    ...  # told to stop 5 s ago, and still running
+```
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.
@@ -297,6 +308,7 @@ sets stays its own. A process task's child starts with a fresh context (see Proc
 | `is_set()` | `True` once stopped |
 | `stop()` | stop it and every token derived from it |
 | `wait(timeout=None)` | block until stopped; `False` on timeout |
+| `await stopped(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `child()` | a token stopped with this one |
 | `detach()` | leave the parent's tree |
 
