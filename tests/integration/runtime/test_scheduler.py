@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import inspect
 import os
 import threading
 import time
@@ -789,6 +790,58 @@ class TestStop:
             with pytest.raises(StoppedError):
                 task.wait(DUE)
             assert not worker.task.alive()  # its function went with its worker
+
+    def test_a_drain_cancelled_before_it_runs_is_started_again(
+        self, rt: Runtime
+    ) -> None:
+        """The loop's stop cancels every task on it, and one cancelled before
+        its first step never runs: the drain that keeps a stopped scheduler's
+        Tasks waiting for their jobs can end that way. The serving task starts
+        another, or those Tasks would wait for good."""
+        sched, owner = owned(rt)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report)
+        drain(report, 1)
+        loop = rt._host.loop  # Private: the loop the scheduler's tasks run on
+        cancelled = threading.Event()
+
+        def cancel_unstarted_drain() -> None:
+            """On the loop, once per pass until done: it is queued ahead of
+            the first step of any task made in the pass before."""
+            for each in asyncio.all_tasks(loop):
+                coro = each.get_coro()
+                if (
+                    getattr(coro, "__qualname__", "") == "Scheduler._drain"
+                    and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED
+                ):
+                    each.cancel()
+                    cancelled.set()
+                    return
+            if not sched._drained_out:
+                loop.call_soon(cancel_unstarted_drain)
+
+        loop.call_soon_threadsafe(cancel_unstarted_drain)
+        owner.cancel()
+        assert task.wait(DUE) is True  # its Task ended, with its function's result
+        assert cancelled.is_set()  # and a drain was cancelled before it ran
+
+    def test_an_error_draining_leaves_no_task_waiting(self, rt: Runtime) -> None:
+        """A failure while a stopped scheduler waits for its workers ends the
+        jobs left, as stopped: none waits on an end nobody will report."""
+
+        class FailsDraining(Scheduler):
+            def _on(self, event: Any) -> None:  # Private: each worker event
+                if self._down:
+                    raise ValueError("drain failed")
+                super()._on(event)
+
+        sched = FailsDraining(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report)
+        drain(report, 1)
+        rt.stop(timeout=DUE)
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
 
     def test_a_stop_of_its_token_is_no_failure(
         self, rt: Runtime, caplog: pytest.LogCaptureFixture
