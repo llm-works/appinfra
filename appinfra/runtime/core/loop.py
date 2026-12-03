@@ -307,15 +307,18 @@ class _LoopTask(_Task):
         """Stop the task's token, which cancels it on the loop
         (_token_stopped()) unless its function is @uninterrupted. A task not
         begun yet sees the token and skips the call. The cancel is scheduled
-        here as well as by the stop, so Ctrl-C during the stop reaches the
-        caller once the cancel is scheduled, wherever in the stop it lands.
-        A stop through the token this one derives from has no such second
-        path: an interrupt that cuts it short leaves the task to the
-        runtime's stop."""
+        here as well as by the stop: Ctrl-C that lands in the stop once the
+        token is stopped reaches the caller after the cancel is scheduled.
+        One that lands before has stopped nothing, and the task runs on
+        until it is cancelled again. A stop through the token this one
+        derives from has no such second path: an interrupt that cuts it
+        short leaves the task to the runtime's stop."""
         try:
             self.token.stop()
         finally:
-            if not self._token_only:
+            # Only once the token is stopped: a cancel on a running token is
+            # recorded as the function's own CancelledError (_record())
+            if not self._token_only and self.token.is_set():
                 self._token_stopped()
 
     def _cancel(self) -> None:

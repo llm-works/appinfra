@@ -1076,6 +1076,35 @@ class TestFailingStopCallback:
             t.wait(timeout=5.0)
         assert parked.cancelled
 
+    def test_ctrl_c_before_the_token_is_stopped_leaves_the_task_running(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An interrupt that lands before the token is marked stopped nothing:
+        the task is not cancelled, which with its token running would be
+        recorded as a failure. A second cancel() ends it as a stop."""
+        real_stop = StopToken.stop
+
+        def interrupted(token: StopToken) -> None:
+            """The stop, cut off before it has marked the token."""
+            monkeypatch.setattr(StopToken, "stop", real_stop)  # this call only
+            raise KeyboardInterrupt
+
+        async def noop() -> None:
+            return None
+
+        parked = Parked()
+        t = rt.spawn(parked.run)
+        assert parked.entered.wait(5.0)
+        monkeypatch.setattr(StopToken, "stop", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            t.cancel()
+        # Behind anything that cancel() scheduled on the loop
+        rt.spawn(noop).wait(timeout=5.0)
+        assert not parked.cancelled
+        t.cancel()
+        with pytest.raises(StoppedError):
+            t.wait(timeout=5.0)
+
     def test_a_second_cancel_leaves_the_handling_of_the_first_alone(
         self, rt: Runtime
     ) -> None:

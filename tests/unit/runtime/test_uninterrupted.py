@@ -6,6 +6,7 @@ function."""
 
 import functools
 import inspect
+import weakref
 from collections.abc import AsyncIterator
 
 import pytest
@@ -78,6 +79,17 @@ class TestUninterrupted:
 
         assert is_uninterrupted(Marked())
         assert not is_uninterrupted(Plain())
+
+    def test_the_mark_does_not_keep_the_function(self) -> None:
+        """The mark names its function without holding it: one made per call
+        is freed with its last reference, not by the cycle collector."""
+
+        @uninterrupted
+        async def fn() -> None: ...
+
+        gone = weakref.ref(fn)
+        del fn
+        assert gone() is None
 
     def test_it_refuses_a_plain_function(self) -> None:
         """Nothing interrupts one: it has only its token already."""

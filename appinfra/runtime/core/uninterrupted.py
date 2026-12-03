@@ -6,14 +6,16 @@
 from __future__ import annotations
 
 import inspect
+import weakref
 from collections.abc import Callable, Coroutine
 from typing import Any, TypeVar
 
 F = TypeVar("F", bound=Callable[..., Coroutine[Any, Any, Any]])
 
-# Set on the function, with the function as its value: a bound method reads
-# it through to its function, and a wrapper that copied the function's
-# attributes (functools.wraps()) holds a mark that is not its own
+# Set on the function, naming the function: a bound method reads it through
+# to its function, and a wrapper that copied the function's attributes
+# (functools.wraps()) holds a mark that is not its own. A weak reference: a
+# function that held itself would be freed only by the cycle collector
 _MARK = "_appinfra_uninterrupted"
 
 
@@ -42,7 +44,7 @@ def uninterrupted(fn: F) -> F:
             f"@uninterrupted is for an async function, not {_described(fn)}: "
             "nothing interrupts any other"
         )
-    setattr(fn, _MARK, fn)
+    setattr(fn, _MARK, weakref.ref(fn))
     return fn
 
 
@@ -58,7 +60,8 @@ def is_uninterrupted(fn: Callable[..., Any]) -> bool:
 
 def _own_mark(fn: object) -> bool:
     """True if *fn* carries the mark, and the mark is its own."""
-    return fn is not None and getattr(fn, _MARK, None) is fn
+    mark = getattr(fn, _MARK, None)
+    return isinstance(mark, weakref.ref) and mark() is fn
 
 
 def _described(fn: object) -> str:
