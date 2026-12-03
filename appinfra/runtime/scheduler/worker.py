@@ -65,6 +65,15 @@ class _Running:
                 return
         task.cancel()
 
+    def cancel_all(self) -> None:
+        """Cancel every job running: the worker was told to stop. A function
+        on the loop gets its cancel, which any await of its sees; one on a
+        thread has its token, stopped with the worker's."""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+
 
 def work(
     wid: int,
@@ -76,7 +85,8 @@ def work(
     """The worker process's call: *slots* runners per lane (sync, async), each
     taking one job at a time from that lane, and a control loop; then ready.
     Returns once the scheduler has closed both lanes and their runners have
-    drained them."""
+    drained them. Stopped, it cancels its running jobs, and ends once every
+    runner has: each job has ended by then, and its outcome is sent."""
     me = this_task()
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
@@ -85,9 +95,29 @@ def work(
         me.spawn(_run_async, async_lane, events, running) for _ in range(slots[1])
     ]
     me.spawn(_control, control, running)
+    me.token._on_stop(running.cancel_all)
     events.send((READY, wid))
+    _wait_for(runners)
+
+
+def _wait_for(runners: list[Task]) -> None:
+    """Wait for every runner, whatever each ends with. A stopped worker's idle
+    runners end at once; leaving with the first of them would end the worker,
+    and its runtime's stop the jobs still running, before their outcomes are
+    sent.
+
+    Raises:
+        Exception: What the first runner to fail ended with, StoppedError for
+            one the worker's stop ended.
+    """
+    errors: list[Exception] = []
     for runner in runners:
-        runner.wait()
+        try:
+            runner.wait()
+        except Exception as e:
+            errors.append(e)
+    if errors:
+        raise errors[0]
 
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:

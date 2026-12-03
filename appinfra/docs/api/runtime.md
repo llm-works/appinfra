@@ -682,8 +682,14 @@ if __name__ == "__main__":
   coroutine function on its loop. Its error comes back with the worker's traceback as a note
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
   another as jobs need one
-- `stop()` stops the workers and fails the jobs not ended with `StoppedError`; the runtime's
-  stop does the same, and a scheduler made in a task stops with it
+- `Scheduler.stop()` tells every worker to stop and returns without waiting for them; `spawn()`
+  refuses from then on. A job no worker has yet fails with `StoppedError`: it never runs. A
+  running job is told to stop by its worker: a coroutine function is cancelled, a plain function
+  sees its token stop. Its `Task` ends once its function has, with what the function did after
+  being told: its result, its error, or `StoppedError` if the stop ended it. A worker whose function
+  ignores the stop is killed after the runtime's `stop_timeout`, and that job's `Task` ends then,
+  with `StoppedError`. `Runtime.stop()` does the same to a scheduler, and a scheduler made in a
+  task stops with that task
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`

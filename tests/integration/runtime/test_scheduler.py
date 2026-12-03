@@ -106,6 +106,31 @@ def dies_once_stopped(report: Chan[int]) -> None:
     os._exit(3)
 
 
+def reports_its_stop(report: Chan[Any]) -> None:
+    """Report it runs, wait for its stop, then report it is stopping, its
+    last act."""
+    report.send("running")
+    this_task().token.wait(DUE)
+    report.send("stopping")  # unbounded: a send never waits, stopped or not
+
+
+async def areturns_once_stopped(report: Chan[int]) -> str:
+    """Report this worker's pid, park until cancelled, then return. The
+    report is inside what handles the cancel, which may reach it there."""
+    with contextlib.suppress(asyncio.CancelledError):
+        await report.asend(os.getpid(), timeout=DUE)
+        await asyncio.Event().wait()
+    return "finished"
+
+
+def fails_once_stopped(report: Chan[int]) -> None:
+    """Report this worker's pid, wait for its stop, then fail with an error
+    of its own."""
+    report.send(os.getpid(), timeout=DUE)
+    this_task().token.wait(DUE)
+    raise ValueError("failed while stopping")
+
+
 def spins(report: Chan[int]) -> None:
     """Report this worker's pid, then hold its core without ever looking at
     its token; for DUE seconds at most, the failure path."""
@@ -606,11 +631,128 @@ class TestStop:
         drain(report, 1)
         queued = sched.spawn(pid)
         sched.stop()
-        for t in (running, queued):
-            with pytest.raises(StoppedError):
-                t.wait(DUE)
+        assert running.wait(DUE) is True  # it ran: see the tests below
+        with pytest.raises(StoppedError):  # no worker had it: it never ran
+            queued.wait(DUE)
         with pytest.raises(RuntimeError, match="stopped"):
             sched.spawn(pid)
+
+    @pytest.mark.parametrize("cancelled", [False, True], ids=["running", "cancelled"])
+    def test_stop_ends_a_task_once_its_function_has(
+        self, rt: Runtime, cancelled: bool
+    ) -> None:
+        """The function's last act, reported on the Chan its Task's end goes
+        to, comes before that end: the Task does not end while its function
+        still runs. Also for a Task cancelled as the stop lands."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[Any] = Chan(None)
+        task = sched.spawn(reports_its_stop, report, done=report)
+        assert report.recv(timeout=DUE) == "running"
+        if cancelled:
+            release = hold_loop(rt)  # the cancel and the stop run in one pass
+            try:
+                task.cancel()
+                sched.stop()
+            finally:
+                release.set()
+        else:
+            sched.stop()
+        assert report.recv(timeout=DUE) == "stopping"
+        assert isinstance(report.recv(timeout=DUE), TaskDone)
+
+    # A stopped scheduler's running job ends its Task with what its function
+    # did, if it ends within the stop's timeout: the cases below
+
+    @pytest.mark.parametrize("process", [False, True], ids=["shared", "dedicated"])
+    def test_stop_gives_the_result_of_a_function_returning_in_time(
+        self, rt: Runtime, process: bool
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=process)
+        drain(report, 1)
+        sched.stop()
+        assert task.wait(DUE) is True  # until_stopped() returns its token's wait
+
+    def test_stop_gives_the_result_of_an_async_function_returning_in_time(
+        self, rt: Runtime
+    ) -> None:
+        """A function on the loop is told to stop by its cancel."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(areturns_once_stopped, report)
+        drain(report, 1)
+        sched.stop()
+        assert task.wait(DUE) == "finished"
+
+    def test_the_runtimes_stop_ends_a_task_once_its_function_has(
+        self, rt: Runtime
+    ) -> None:
+        """As the scheduler's own stop: the function's last act comes before
+        its Task's end."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[Any] = Chan(None)
+        sched.spawn(reports_its_stop, report, done=report)
+        assert report.recv(timeout=DUE) == "running"
+        rt.stop(timeout=DUE)
+        assert report.recv(timeout=DUE) == "stopping"
+        assert isinstance(report.recv(timeout=DUE), TaskDone)
+
+    def test_a_failure_ends_a_running_job_as_its_function_does(
+        self, rt: Runtime
+    ) -> None:
+        """The scheduler failing, its workers are stopped as by stop(): a job
+        whose function returns in time gives its result; one its stop ended
+        fails with the scheduler's error, not with a stop that hides it."""
+        failing = threading.Event()
+
+        class PlaceFails(SchedulerPolicy):
+            def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+                if failing.is_set():
+                    raise ValueError("place failed")
+                return super().place(lane, load)
+
+        sched = Scheduler(rt, PlaceFails(max_workers=2))
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        returning = sched.spawn(until_stopped, report)
+        stopped = sched.spawn(held, report, gate)  # its stop ends its wait
+        drain(report, 2)
+        failing.set()
+        with pytest.raises(ValueError, match="place failed"):
+            sched.spawn(pid).wait(DUE)
+        assert returning.wait(DUE) is True
+        with pytest.raises(ValueError, match="place failed"):
+            stopped.wait(DUE)
+
+    def test_stop_an_error_raised_while_stopping_is_the_outcome(
+        self, rt: Runtime
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(fails_once_stopped, report)
+        drain(report, 1)
+        sched.stop()
+        with pytest.raises(ValueError, match="failed while stopping"):
+            task.wait(DUE)
+
+    def test_stop_ends_the_task_of_a_function_ignoring_it_with_its_worker(
+        self,
+    ) -> None:
+        """Past the runtime's stop_timeout its worker is ended by force: the
+        Task ends then, not before, as stopped."""
+        config = Config(stop_timeout=0.2, process=ProcessConfig(grace=0.2))
+        lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        with Runtime(lg, config) as quick:
+            sched = scheduler(quick, max_workers=1)
+            report: Chan[int] = Chan(None)
+            task = sched.spawn(spins, report)
+            drain(report, 1)
+            (worker,) = sched._workers.values()
+            sched.stop()
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+            assert not worker.task.alive()  # its function went with its worker
 
     def test_a_stop_of_its_token_is_no_failure(
         self, rt: Runtime, caplog: pytest.LogCaptureFixture
