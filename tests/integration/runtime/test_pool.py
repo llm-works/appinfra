@@ -84,7 +84,7 @@ def freed(task: Task) -> None:
 def waiting(pool: Pool, spawners: int = 1) -> bool:
     """Wait until *spawners* calls wait for a slot of *pool*; nothing signals
     that, so it is polled for."""
-    return wait_until(lambda: len(pool._slots._senders) == spawners, DUE)  # Private
+    return wait_until(lambda: len(pool._slots._receivers) == spawners, DUE)  # Private
 
 
 class Refusing:
@@ -233,7 +233,7 @@ class TestAspawn:
         spawning = asyncio.ensure_future(pool.aspawn(double, 21))
         for _ in range(3):
             await asyncio.sleep(0)  # the aspawn is waiting by now
-        assert len(pool._slots._senders) == 1  # Private
+        assert len(pool._slots._receivers) == 1  # Private
         spawning.cancel()
         with pytest.raises(asyncio.CancelledError):
             await spawning
@@ -242,6 +242,29 @@ class TestAspawn:
         second = hold(pool)
         assert pool.try_spawn(double, 1) is None
         second.cancel()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_with_a_slot_handed_over_it_gives_it_back(
+        self, rt: Runtime
+    ) -> None:
+        """The slot came to the waiting aspawn(), which is cancelled before
+        its loop resumed it: no task was spawned for the slot, so it is free."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        spawning = asyncio.ensure_future(pool.aspawn(double, 21))
+        for _ in range(3):
+            await asyncio.sleep(0)  # the aspawn is waiting by now
+        assert waiting(pool)
+        first.cancel()
+        # Polled without yielding to this loop: the slot is handed over, and
+        # the wake of the aspawn stays queued behind the cancel
+        assert waiting(pool, 0)
+        spawning.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await spawning
+        task = pool.try_spawn(double, 21)
+        assert task is not None
+        assert await task == 42
 
     @pytest.mark.asyncio
     async def test_a_spawner_that_fails_gives_the_slot_back(self) -> None:

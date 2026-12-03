@@ -57,9 +57,14 @@ class Pool:
         if limit < 1:
             raise ValueError(f"limit must be 1 or more, not {limit}")
         self._spawner = spawner
-        # One value for each task running: a send takes a slot, and waits
-        # while limit are taken; a receive gives one back
+        # One value for each free slot: a receive takes a slot, and waits
+        # while none is free; a send gives one back. Taken by receiving, a
+        # slot handed to a caller that left its wait (a cancel, an interrupt)
+        # goes back by itself: a channel returns such a value, while a value
+        # sent stays delivered
         self._slots: Chan[None] = Chan(limit, process=False)
+        for _ in range(limit):
+            self._slots.send(None, timeout=0)
 
     def spawn(
         self,
@@ -82,7 +87,7 @@ class Pool:
             raise RuntimeError(
                 "spawn() may block the event loop; await aspawn(), or use try_spawn()"
             )
-        self._slots.send(None)
+        self._slots.recv()
         return self._spawn(fn, args, name, done, process)
 
     async def aspawn(
@@ -100,7 +105,7 @@ class Pool:
             StoppedError: If the calling task is told to stop while waiting.
             BaseException: Whatever the spawner's spawn() raises.
         """
-        await self._slots.asend(None)
+        await self._slots.arecv()
         return self._spawn(fn, args, name, done, process)
 
     def try_spawn(
@@ -121,7 +126,7 @@ class Pool:
             BaseException: Whatever the spawner's spawn() raises.
         """
         try:
-            self._slots.send(None, timeout=0)
+            self._slots.recv(timeout=0)
         except TimeoutError:
             return None
         return self._spawn(fn, args, name, done, process)
@@ -146,5 +151,6 @@ class Pool:
 
     def _free(self) -> None:
         """Give a slot back; on whichever thread the task ended on. It
-        neither waits nor raises: the slot it gives back is in the channel."""
-        self._slots.recv(timeout=0)
+        neither waits nor raises: the channel has room for the slot it gives
+        back, which was taken from it."""
+        self._slots.send(None, timeout=0)

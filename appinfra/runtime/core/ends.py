@@ -6,7 +6,6 @@ and the TaskDone sent on its done channel."""
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from typing import Any
 
@@ -14,14 +13,6 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
 from ..errors import StoppedError
 from .task import TaskDone, _Task
-
-
-def _resolve(future: asyncio.Future[bool], ended: bool) -> None:
-    """On its loop: resolve *future*, a wait for a task, with whether the
-    task has *ended* or the wait's time is up; unless it is resolved already,
-    or a cancel ended it."""
-    if not future.done():
-        future.set_result(ended)
 
 
 def _noop() -> None:

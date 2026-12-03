@@ -24,6 +24,7 @@ from ..current import _current_token
 from ..io import IO
 from ..relay import relay
 from ..stop import StopToken
+from ..until import _until
 from .args import (
     _async_callable,
     _lg_suffix,
@@ -31,7 +32,7 @@ from .args import (
     _makes_coroutine,
     _task_name,
 )
-from .ends import _asend, _error, _noop, _outcome, _resolve, _snapshot
+from .ends import _asend, _error, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _still_running, _terminate_late
 from .task import Task, TaskDone, _in_task, _Task
@@ -263,6 +264,8 @@ class _Runtime:
         *ended* already; False if it is still running then."""
         if ended:
             return True
+        if timeout == 0:
+            return False  # Nothing to wait for: allowed on the loop as well
         # For both kinds: joining a thread blocks the loop as much as an
         # Event.wait() on it does. An ended task can still be collected
         if self._host.on_loop_thread():
@@ -282,32 +285,14 @@ class _Runtime:
 
     async def _until_ended(self, t: _Task, timeout: float | None) -> bool:
         """Await on the caller's loop until *t* has ended, which a wake from
-        _on_end() resumes, or *timeout* seconds have passed; False then. The
-        timeout is a timer on the loop, not wait_for(): nothing is cancelled
-        to end the wait. Cancelled, it leaves no wake behind."""
-        loop = asyncio.get_running_loop()
-        ended: asyncio.Future[bool] = loop.create_future()
-
-        def wake() -> None:
-            with contextlib.suppress(RuntimeError):  # the loop has closed
-                loop.call_soon_threadsafe(_resolve, ended, True)
-
-        # Read without the lock: set once, under it, and never cleared. One
-        # that ends right after is caught by _when_ended(), which wakes at once
-        if t.ended:
-            return True
-        if timeout is not None and timeout <= 0:
-            return False
-        forget = self._when_ended(t, wake)
-        timer = None
-        if timeout is not None:
-            timer = loop.call_later(timeout, _resolve, ended, False)
-        try:
-            return await ended
-        finally:
-            if timer is not None:
-                timer.cancel()
-            forget()
+        _on_end() resumes, or *timeout* seconds have passed; False then.
+        Cancelled, it leaves no wake behind."""
+        # t.ended is read without the lock: set once, under it, and never
+        # cleared. One that ends right after the first read is caught by
+        # _when_ended(), which wakes at once
+        return await _until(
+            functools.partial(self._when_ended, t), lambda: t.ended, timeout
+        )
 
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
         """Task._when_ended(): call *fn* once *t* has ended, from _on_end();
@@ -372,13 +357,25 @@ class _Runtime:
             wakes, t.wakes = t.wakes, None
             detached = t.detached
         for wake in wakes or ():
-            wake()
+            self._call_end_hook(t, wake)
         if not detached:
             return
         if t.done_chan is None:
             self._log_failure(t)
             return
         self._send_done(t.done_chan, TaskDone(t.id, t.name, t.result, _error(t)))
+
+    def _call_end_hook(self, t: _Task, fn: Callable[[], None]) -> None:
+        """Call *fn*, registered for *t*'s end. It must not raise; one that
+        does is logged, so the end still reaches the functions after it and
+        the done Chan."""
+        try:
+            fn()
+        except Exception as e:
+            self._lg.warning(
+                "task end hook failed",
+                extra={"task_id": t.id, "task_name": t.name, "exception": e},
+            )
 
     def _send_done(self, chan: Chan[TaskDone], end: TaskDone) -> None:
         """Send *end* without waiting, on the ending task's thread or the

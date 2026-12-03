@@ -11,6 +11,7 @@ import threading
 import pytest
 
 from appinfra.runtime import StopToken
+from tests.helpers.loop_clock import hold_clock
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -83,14 +84,29 @@ class TestStopped:
 
     @pytest.mark.asyncio
     async def test_the_time_running_out_answers_false_and_leaves_no_callback(
-        self,
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The time running out is what is under test: nothing stops the
-        token, so however late the timer fires, the answer holds."""
+        advance = hold_clock(monkeypatch)
         token = StopToken()
-        assert await token.stopped(0.01) is False
+        waiting = await waiting_on(token, 1.0)
+        advance(1.0)
+        assert await waiting is False
         assert not token.is_set()
         assert callbacks(token) == 0
+
+    @pytest.mark.asyncio
+    async def test_a_stop_as_the_time_runs_out_answers_true(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The stop and the wait's timer come due in one pass of the loop,
+        the stop first: its wake is queued for the next pass, so the timer
+        ends the wait, which still answers for the token as it stands."""
+        advance = hold_clock(monkeypatch)
+        token = StopToken()
+        asyncio.get_running_loop().call_later(1.0, token.stop)
+        waiting = await waiting_on(token, 1.0)
+        advance(1.0)
+        assert await waiting is True
 
     @pytest.mark.asyncio
     async def test_a_cancelled_wait_leaves_no_callback(self) -> None:

@@ -5,13 +5,13 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import functools
 import os
 import sys
 import threading
 from collections.abc import Callable, Iterable
+
+from .until import _until
 
 # Guards every token's children and wait event. One lock for all tokens, not one
 # each: a lock costs more than a token, and these sections are short and rare
@@ -137,29 +137,7 @@ class StopToken:
         Returns:
             True if the token is stopped.
         """
-        if self._stopped:
-            return True
-        if timeout is not None and timeout <= 0:
-            return False
-        loop = asyncio.get_running_loop()
-        stopped: asyncio.Future[bool] = loop.create_future()
-
-        def wake() -> None:
-            # On the thread that stops the token, which may not be the loop's
-            with contextlib.suppress(RuntimeError):  # the loop has closed
-                loop.call_soon_threadsafe(_settle, stopped, True)
-
-        remove = self._on_stop(wake)
-        # A timer on the loop, not wait_for(): nothing is cancelled to end it
-        timer = None
-        if timeout is not None:
-            timer = loop.call_later(timeout, _settle, stopped, False)
-        try:
-            return await stopped
-        finally:
-            remove()
-            if timer is not None:
-                timer.cancel()
+        return await _until(self._on_stop, lambda: self._stopped, timeout)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Call *fn* once when the token is stopped; at once if it is already.
@@ -261,14 +239,6 @@ def _report(error: BaseException) -> None:
         )
     except Exception as hook_error:
         sys.excepthook(type(hook_error), hook_error, hook_error.__traceback__)
-
-
-def _settle(future: asyncio.Future[bool], stopped: bool) -> None:
-    """On its loop: end a stopped() wait, whose *future* this is, with whether
-    the token is *stopped* or its time is up; unless it has ended already, or
-    a cancel ended it."""
-    if not future.done():
-        future.set_result(stopped)
 
 
 def _noop() -> None:

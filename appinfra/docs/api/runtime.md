@@ -201,7 +201,7 @@ if __name__ == "__main__":
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome |
+| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token; a loop task is also cancelled; returns the task |
 | `t.stop(timeout)` | `cancel()`, and a process task's child still running *timeout* seconds on gets SIGTERM, then SIGKILL; returns at once |
@@ -647,7 +647,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 - the pool has no stop, close or wait of its own. A task is waited for, cancelled and stopped
   as any task of its spawner's is, and a stop of the spawner stops it
 
-The slots are a `Chan(limit)`, as a `Group`'s are: a send takes one, a receive gives it back.
+The slots are a `Chan(limit)` holding one value for each free slot: a receive takes one, a send
+gives it back. A slot handed to an `aspawn()` that was cancelled before it resumed is free again:
+a channel returns a value its receiver left without.
 
 ## Scheduler
 

@@ -180,6 +180,11 @@ def next_on(chan: Chan[Any]) -> Any:
     return chan.recv(timeout=DUE)
 
 
+def hook_fails() -> None:
+    """A hook on a task's end that breaks its rule not to raise."""
+    raise ValueError("hook failed")
+
+
 # -- the contract --------------------------------------------------------------
 
 
@@ -315,6 +320,22 @@ class TestEndHook:
         task.cancel()
         assert next_on(report) == "stopping"
         assert next_on(report) == "ended"
+
+    def test_a_hook_that_raises_stops_neither_the_next_nor_the_done_send(
+        self, ways: Ways
+    ) -> None:
+        """A hook must not raise; one that does is logged, and the task's
+        end still reaches the hooks after it and its done Chan."""
+        report: Chan[Any] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        task = ways.spawn("cooperative", report, done=done)
+        assert next_on(report) == "running"
+        task._when_ended(hook_fails)
+        task._when_ended(lambda: report.send("ended", timeout=0))
+        task.cancel()
+        assert next_on(report) == "stopping"
+        assert next_on(report) == "ended"
+        assert isinstance(next_on(done), TaskDone)
 
     def test_it_is_called_for_a_process_that_was_killed(self, rt: Runtime) -> None:
         """No code of the function's runs then: the runtime sees the end."""

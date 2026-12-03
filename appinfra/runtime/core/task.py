@@ -289,7 +289,8 @@ class Task:
         return self._t.name
 
     def wait(self, timeout: float | None = None) -> Any:
-        """Wait up to *timeout* seconds for the task to end.
+        """Wait up to *timeout* seconds for the task to end. A *timeout* of 0
+        waits for nothing, and is allowed on the runtime's loop.
 
         Returns:
             What the task's function returned.
@@ -315,6 +316,8 @@ class Task:
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the task to end, whatever its
         outcome: that is wait()'s to give. A detached task is joined as any.
+        A *timeout* of 0 answers at once, and is allowed on the runtime's
+        loop.
 
         Returns:
             True once the task has ended, False if it is still running after
@@ -389,7 +392,8 @@ class Task:
         *fn* runs on the thread the task ends on: its own, the loop's, or
         the runtime's I/O thread for a process task; before the end is sent
         on a done Chan. It must be short, and neither block nor raise: an
-        error would skip the functions registered after it, and that send.
+        error it raises as the task ends is logged, and the functions
+        registered after it and that send still follow.
 
         Returns:
             A function that unregisters *fn*. It does nothing once *fn* was
