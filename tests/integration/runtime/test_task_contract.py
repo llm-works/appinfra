@@ -23,6 +23,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     StoppedError,
+    StopToken,
     Task,
     TaskDone,
     this_task,
@@ -116,7 +117,7 @@ async def afails_stopping(report: Chan[Any]) -> None:
 
 @uninterrupted
 async def afinishes_its_step(report: Chan[Any]) -> str:
-    """Told to stop by its flag alone: waits for it on an await a cancel
+    """Told to stop by its token alone: waits for it on an await a cancel
     would end, awaits on after it, and returns a value."""
     token = this_task().token
     await report.asend("running")
@@ -520,7 +521,7 @@ class TestParentStop:
         with pytest.raises(StoppedError):
             child.wait(DUE)
 
-    def test_an_uninterrupted_child_has_its_flag_alone_when_its_parent_ends(
+    def test_an_uninterrupted_child_has_its_token_alone_when_its_parent_ends(
         self, rt: Runtime, parent: str
     ) -> None:
         report: Chan[Any] = Chan(None)
@@ -528,7 +529,7 @@ class TestParentStop:
         assert next_on(report) == "stopping"
         assert child.wait(DUE) == "finished"
 
-    def test_an_uninterrupted_child_has_its_flag_alone_when_its_parent_is_cancelled(
+    def test_an_uninterrupted_child_has_its_token_alone_when_its_parent_is_cancelled(
         self, rt: Runtime, parent: str
     ) -> None:
         report: Chan[Any] = Chan(None)
@@ -539,3 +540,60 @@ class TestParentStop:
         task.cancel()
         assert next_on(report) == "stopping"
         assert child.wait(DUE) == "finished"
+
+
+# -- a Scheduler job and the task that spawned it ------------------------------
+#
+# A job is a task as any other: its token derives from the spawning task's,
+# or from the token given to spawn().
+
+
+def returns_what_it_gets(report: Chan[Any], gate: Chan[str]) -> str:
+    """Waits for a value on *gate* and returns it; stopped first, the wait
+    ends with StoppedError."""
+    report.send("running")
+    return gate.recv(timeout=DUE)
+
+
+def returns_its_job(
+    sched: Scheduler,
+    token: StopToken | None,
+    fn: Callable[..., Any],
+    report: Chan[Any],
+    *args: Any,
+) -> Task:
+    """Ends once its job runs."""
+    job = sched.spawn(fn, report, *args, token=token)
+    assert report.recv(timeout=DUE) == "running"
+    return job
+
+
+class TestSchedulerJobParent:
+    def test_a_job_stops_when_the_task_that_spawned_it_ends(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[Any] = Chan(None)
+        job = rt.spawn(returns_its_job, sched, None, cooperative, report).wait(DUE)
+        assert next_on(report) == "stopping"
+        job.wait(DUE)
+
+    def test_a_job_given_a_token_runs_on_when_the_task_that_spawned_it_ends(
+        self, rt: Runtime
+    ) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[Any] = Chan(None)
+        gate: Chan[str] = Chan(None)
+        job = rt.spawn(
+            returns_its_job, sched, StopToken(), returns_what_it_gets, report, gate
+        ).wait(DUE)
+        gate.send("go")
+        assert job.wait(DUE) == "go"
+
+    def test_a_job_given_a_token_stops_with_that_token(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[Any] = Chan(None)
+        token = StopToken()
+        job = sched.spawn(cooperative, report, token=token)
+        assert next_on(report) == "running"
+        token.stop()
+        assert next_on(report) == "stopping"
+        job.wait(DUE)

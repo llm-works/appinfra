@@ -327,10 +327,26 @@ class TestWatch:
     def test_a_forgotten_watcher_is_not_told(self):
         token, watcher = StopToken(), Watcher()
         token._watch(watcher)
-        token._unwatch()
-        token._unwatch()  # twice is harmless
+        token._unwatch(watcher)
+        token._unwatch(watcher)  # twice is harmless
         token.stop()
         assert watcher.told == 0
+
+    def test_a_second_watcher_is_refused_and_the_first_still_told(self):
+        token, first = StopToken(), Watcher()
+        token._watch(first)
+        with pytest.raises(RuntimeError, match="watcher"):
+            token._watch(Watcher())
+        token._watch(first)  # the same again is harmless
+        token.stop()
+        assert first.told == 1
+
+    def test_forgetting_another_watcher_leaves_the_one_registered(self):
+        token, watcher = StopToken(), Watcher()
+        token._watch(watcher)
+        token._unwatch(Watcher())
+        token.stop()
+        assert watcher.told == 1
 
     def test_stop_lets_go_of_the_watcher(self):
         token = StopToken()

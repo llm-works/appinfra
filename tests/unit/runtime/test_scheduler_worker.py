@@ -8,12 +8,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
 from appinfra.runtime import StoppedError, StopToken, TaskDone
-from appinfra.runtime.scheduler.worker import CANCEL, _control, _wait_for
+from appinfra.runtime.scheduler.worker import CANCEL, _control, _Running, _wait_for
 
 
 def end(error: BaseException | None = None) -> TaskDone:
@@ -94,13 +94,13 @@ def stopped_after(*messages: tuple[str, int]) -> Iterator[Any]:
 
 
 class TestControl:
-    def test_the_workers_stop_cancels_every_running_job(self) -> None:
-        """The control loop cancels the jobs running as its wait ends with
-        the worker's stop: on its own thread, not on the one that stops the
-        worker's token, which must not wait for the jobs' lock."""
-        control, running = MagicMock(), MagicMock()
+    def test_it_cancels_the_jobs_asked_for_until_the_workers_stop(self) -> None:
+        """The control loop cancels each job it is told to, and the worker's
+        stop ends it: the jobs running then stop with the worker's token,
+        not through the control loop."""
+        control = MagicMock()
+        running = MagicMock(spec=_Running)
         control.__iter__.return_value = stopped_after((CANCEL, 7))
         with pytest.raises(StoppedError, match="task stopped"):
             _control(control, running)
-        running.cancel.assert_called_once_with(7)
-        running.cancel_all.assert_called_once_with()
+        assert running.mock_calls == [call.cancel(7)]

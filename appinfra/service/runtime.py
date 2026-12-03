@@ -23,6 +23,7 @@ from ..runtime import Chan, StoppedError, StopToken, Task, this_task
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
+from ..runtime.core.uninterrupted import is_uninterrupted
 from .base import _SPAWNER, AsyncService, Service
 from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
 from .main import isolated_main, relay, run_loop, run_thread
@@ -112,7 +113,8 @@ class Runtime:
 
         Raises:
             RuntimeError: If the runtime is not running.
-            TypeError: If *service* is not a Service.
+            TypeError: If *service* is not a Service, or is an AsyncService
+                whose run() is @uninterrupted.
             ValueError: If a service of the same name is in the runtime.
             CycleError: If its dependencies lead back to it.
         """
@@ -298,6 +300,11 @@ class Runtime:
             raise RuntimeError(f"runtime '{self.name}' is not running")
         up = None if parent is None else self._parent_of(parent, caller)
         service = runner.service
+        if isinstance(service, AsyncService) and is_uninterrupted(service.run):
+            raise TypeError(
+                f"service '{service.name}': run() is @uninterrupted, which an "
+                "async service's run cannot be: its stop cancels it"
+            )
         if runner.name in self._services:
             raise ValueError(f"service '{service.name}' is in the runtime already")
         cycle = _cycle(service, self._services)

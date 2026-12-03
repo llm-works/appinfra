@@ -323,7 +323,13 @@ function is, by its token alone, and returns at a point it chooses, so a step it
 finished:
 
 ```python
-from appinfra.runtime import this_task, uninterrupted
+from appinfra.runtime import Chan, StoppedError, this_task, uninterrupted
+
+Batch = list[bytes]
+
+
+async def store(batch: Batch) -> None:  # one step: all of a batch, or none
+    ...
 
 
 @uninterrupted
@@ -345,6 +351,8 @@ async def writer(batches: Chan[Batch]) -> None:
 - it is for async functions only, and raises `TypeError` for any other: nothing interrupts a plain
   function
 - `Runtime.stop()` still cancels it: stopping the loop cancels every task on it
+- it is for a function spawned as a task. An `AsyncService`'s `run()` is not one: a stop cancels
+  it, and a service whose `run()` is marked is refused when spawned, with `TypeError`
 
 ### Spawn options
 
@@ -705,14 +713,16 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, process=False)` returns a `Task` at once, a task of the
-  scheduling runtime: `wait()`, `await`, `done=` as any. Its `cancel()` ends the `Task` at once if
-  no worker has the job yet (queued, or `process=True` with its worker still starting): it never
-  runs. Otherwise it tells the worker to stop the job, and the `Task` ends once the job has, as
-  any task ends with its call, and with what the function did: its result, its error, or
-  `StoppedError` if its stop ended it. Its `stop(timeout)` is its `cancel()`: the `Task` runs on
-  the scheduling runtime's loop, not as a process task, so no job is ended by force, a
-  `process=True` one included
+- `spawn(fn, *args, name=None, token=None, done=None, process=False)` returns a `Task` at once, a
+  task of the scheduling runtime: `wait()`, `await`, `done=` as any. As any task, a job spawned
+  in a task stops with it, when that task ends or is stopped; `token=` is the token the job's
+  derives from instead, as for `Runtime.spawn()`, for a job to run on past the task that spawned
+  it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
+  `process=True` with its worker still starting): it never runs. Otherwise it tells the worker to
+  stop the job, and the `Task` ends once the job has, as any task ends with its call, and with
+  what the function did: its result, its error, or `StoppedError` if its stop ended it. Its
+  `stop(timeout)` is its `cancel()`: the `Task` runs on the scheduling runtime's loop, not as a
+  process task, so no job is ended by force, a `process=True` one included
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
@@ -725,11 +735,11 @@ if __name__ == "__main__":
   a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
   job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
   by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
-  function sees its token stop. Its
-  `Task` ends once its function has, with what the function did after being told: its result,
-  its error, or `StoppedError` if the stop ended it. The scheduler ends no worker by force: one
-  whose function ignores the stop runs until `Runtime.stop()` ends it, past its timeout, and
-  that job's `Task` ends then, with `StoppedError`
+  function sees its token stop. Its `Task` ends once its function has, with what the function
+  did after being told: its result, its error, or `StoppedError` if the stop ended it. The
+  scheduler ends no worker by force: one whose function ignores the stop runs until
+  `Runtime.stop()` ends it, past its timeout, and that job's `Task` ends then, with
+  `StoppedError`
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`

@@ -56,7 +56,7 @@ class TestUninterrupted:
         assert not is_uninterrupted(functools.partial(marked))
 
     def test_it_refuses_a_plain_function(self) -> None:
-        """Nothing interrupts one: it has only its flag already."""
+        """Nothing interrupts one: it has only its token already."""
 
         def fn() -> None: ...
 

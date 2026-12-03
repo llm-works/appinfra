@@ -158,15 +158,6 @@ class _Running:
                 return
         task.cancel()
 
-    def cancel_all(self) -> None:
-        """Cancel every job running: the worker was told to stop. A function
-        on the loop gets its cancel, which any await of its sees; one on a
-        thread has its token, stopped with the worker's."""
-        with self._lock:
-            tasks = list(self._tasks.values())
-        for task in tasks:
-            task.cancel()
-
 
 def work(
     wid: int,
@@ -178,9 +169,10 @@ def work(
     """The worker process's call: *slots* runners per lane (sync, async), each
     taking one job at a time from that lane, and a control loop; then ready.
     Returns once the scheduler has closed both lanes and their runners have
-    drained them. Stopped, its control loop cancels its running jobs, and it
-    ends once every runner has: each job has ended by then, and its outcome
-    is sent. A runner that fails ends it at once, with that error."""
+    drained them. Stopped, its running jobs are stopped with it, their tokens
+    deriving from its own, and it ends once every runner has: each job has
+    ended by then, and its outcome is sent. A runner that fails ends it at
+    once, with that error."""
     me = this_task()
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
@@ -287,17 +279,12 @@ def _cancelling() -> bool:
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
     """Cancel the jobs the scheduler asks to, until the worker ends: its stop
-    ends the wait on *control*, which the scheduler never closes. Stopped,
-    it cancels every job running, here and not from the token's stop: that
-    runs where the worker's link is served, which must not wait for the
-    jobs' lock, held while a job is spawned."""
-    try:
-        for kind, jid in control:
-            if kind == CANCEL:
-                running.cancel(jid)
-    except StoppedError:
-        running.cancel_all()
-        raise
+    ends the wait on *control*, which the scheduler never closes. That stop
+    needs nothing done here: every job's token derives from the worker's,
+    and is stopped with it."""
+    for kind, jid in control:
+        if kind == CANCEL:
+            running.cancel(jid)
 
 
 def _report(

@@ -21,7 +21,7 @@ import pytest
 
 from appinfra.log import Logger
 from appinfra.runtime import Config as TasksConfig
-from appinfra.runtime import ProcessConfig, StoppedError, TaskKind
+from appinfra.runtime import ProcessConfig, StoppedError, TaskKind, uninterrupted
 from appinfra.service import (
     AsyncService,
     CycleError,
@@ -540,6 +540,20 @@ class TestSpawn:
         rt.spawn(Parked("same"))
         with pytest.raises(ValueError, match="already"):
             rt.spawn(Parked("same"))
+
+    @pytest.mark.parametrize("isolate", [False, True])
+    def test_an_uninterrupted_run_is_refused(self, rt, isolate):
+        """A stop cancels an async service's run: a mark that would do
+        nothing is an error, not a silent one."""
+
+        class Marked(Parked):
+            @uninterrupted
+            async def run(self) -> None:
+                await asyncio.Event().wait()
+
+        with pytest.raises(TypeError, match="@uninterrupted"):
+            rt.spawn(Marked("marked"), isolate=isolate)
+        assert rt.services == {}
 
     def test_a_refused_spawn_leaves_the_running_instance_stoppable(self, rt):
         """The same instance spawned again is refused, and its run keeps the

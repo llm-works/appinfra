@@ -159,7 +159,7 @@ class _LoopTask(_Task):
     on, once: a stop is a cancel. An @uninterrupted function is not
     cancelled: it has its token alone."""
 
-    __slots__ = ("_host", "_aio", "_finished", "_waiters", "_flag_only")
+    __slots__ = ("_host", "_aio", "_finished", "_waiters", "_token_only")
 
     stop_signals = (asyncio.CancelledError, StoppedError)
 
@@ -180,7 +180,7 @@ class _LoopTask(_Task):
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._host = host
         # Read here: the function is let go of as it is called
-        self._flag_only = is_uninterrupted(fn)
+        self._token_only = is_uninterrupted(fn)
         # Held here: the loop keeps only a weak reference to a task
         self._aio: asyncio.Task[None] | None = None
         self._finished = False
@@ -221,7 +221,7 @@ class _LoopTask(_Task):
         # In the task's context: without one, asyncio copies the loop's for it
         aio.add_done_callback(self._finish, context=self._context)
         self._aio = aio
-        if not self._flag_only:
+        if not self._token_only:
             self.token._watch(self)
 
     def _token_stopped(self) -> None:
@@ -253,7 +253,7 @@ class _LoopTask(_Task):
         """On the loop, once the asyncio task has ended: record how the call
         ended, end the task and wake the join() calls waiting for it."""
         self._aio = None
-        self.token._unwatch()  # Before the end stops the token itself
+        self.token._unwatch(self)  # Before the end stops the token itself
         self._record(aio)
         self._ended_on_loop()
 
@@ -297,8 +297,9 @@ class _LoopTask(_Task):
     def cancel(self) -> None:
         """Stop the task's token, which cancels it on the loop
         (_token_stopped()) unless its function is @uninterrupted. A task not
-        begun yet sees the token and skips the call. Ctrl-C during the stop
-        reaches the caller once the cancel is scheduled."""
+        begun yet sees the token and skips the call. The stop schedules the
+        cancel as it tells the token's listeners, so Ctrl-C during it is as
+        StopToken.stop() says: raised once all of them have run."""
         self.token.stop()
 
     def _cancel(self) -> None:

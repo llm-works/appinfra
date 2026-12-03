@@ -933,6 +933,18 @@ class TestStop:
             r.getMessage() for r in caplog.records if r.levelname == "WARNING"
         ] == []
 
+    def test_a_stop_of_its_token_ends_its_serving_task_returned(
+        self, rt: Runtime
+    ) -> None:
+        """The serving task learns of its stop from its wait for an event,
+        and returns: no cancel ends it at an await of its shutdown."""
+        made: Chan[Scheduler] = Chan(1)
+        task = rt.spawn(makes_a_scheduler, rt, made)
+        sched = made.recv(timeout=DUE)
+        until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
+        task.cancel()
+        assert sched._serving.wait(DUE) is None
+
     def test_stopped_before_it_serves_it_refuses_jobs(self, rt: Runtime) -> None:
         """Its token stopped before its loop task ever runs, which then never
         does: no job is taken, to wait for a scheduler that is not there."""

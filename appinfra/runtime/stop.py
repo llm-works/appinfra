@@ -59,7 +59,9 @@ class StopToken:
     that is no longer needed leaves the tree with ``detach()``.
 
     An async service needs no token to learn of a stop: stopping it cancels its
-    task. It uses the token to derive tokens for what it starts.
+    task. It uses the token to derive tokens for what it starts. An async
+    function spawned as a task is cancelled the same way, unless it is
+    @uninterrupted: that one is told by its token alone, as a plain function.
     """
 
     __slots__ = (
@@ -190,21 +192,29 @@ class StopToken:
     def _watch(self, watcher: _Watcher) -> None:
         """Have *watcher* told once when the token is stopped, as a callback
         of _on_stop() is, and under its rules; at once if it is stopped
-        already. One per token, for the task whose own token it is: a second
-        replaces the first. It holds no container, where _on_stop() makes a
-        dict: every loop task has one. Unlike a callback, it is also told in
-        a forked child, which copied it: what it does there is its own to
-        guard."""
+        already. One per token, for the task whose own token it is. It holds
+        no container, where _on_stop() makes a dict: every loop task has
+        one. Unlike a callback, it is also told in a forked child, which
+        copied it: what it does there is its own to guard.
+
+        Raises:
+            RuntimeError: If the token has another watcher: a second would
+                leave the first never told.
+        """
         with _lock:
             if not self._stopped:
+                if self._watcher is not None and self._watcher is not watcher:
+                    raise RuntimeError("the token has a watcher already")
                 self._watcher = watcher
                 return
         watcher._token_stopped()
 
-    def _unwatch(self) -> None:
-        """Forget the watcher: it is not told of a stop after this. One a
-        stop has taken already is still told."""
-        self._watcher = None
+    def _unwatch(self, watcher: _Watcher) -> None:
+        """Forget *watcher*, if it is the token's: it is not told of a stop
+        after this. One a stop has taken already is still told."""
+        with _lock:
+            if self._watcher is watcher:
+                self._watcher = None
 
     def _remove_callback(self, key: object) -> None:
         """Unregister the callback registered as *key*, if it is still there."""

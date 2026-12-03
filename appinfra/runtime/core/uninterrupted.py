@@ -23,7 +23,8 @@ def uninterrupted(fn: F) -> F:
     gets the token alone, as a plain function does: it awaits
     ``this_task().token.stopped()`` or checks ``is_set()``, and returns at a
     point it chooses, so a step it has begun is finished. It must look at
-    its token often enough to return within the time its stop is given.
+    its token often enough to return within the time its stop is given. One
+    whose token is stopped before it has begun is not called, as any task.
 
     The mark is the function's: *fn* is returned as it is, not wrapped, so a
     process that imports it by name finds it marked. A callable made from it

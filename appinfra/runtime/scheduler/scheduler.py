@@ -26,6 +26,7 @@ from ..chan import Chan
 from ..chan.chan import _copied
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
+from ..core.uninterrupted import uninterrupted
 from ..current import _current_token
 from ..errors import StoppedError
 from ..stop import StopToken
@@ -119,6 +120,7 @@ class Scheduler:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
+        token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
     ) -> Task:
@@ -128,6 +130,11 @@ class Scheduler:
         the job has, or at once if no worker had it yet. Its outcome is the
         job's, cancelled or not: what the function returned or raised, or
         StoppedError if its stop ended it.
+
+        As any task, the job stops with the task that spawned it, when that
+        task ends or is stopped. *token* is the token the job's derives from
+        instead, as for Runtime.spawn(): the job then stops with that token.
+        The scheduler's stop ends the job either way.
 
         With *process*, the job runs on a worker process of its own, as
         Runtime.spawn(process=True) gives a task one: started for it at once,
@@ -142,7 +149,7 @@ class Scheduler:
             raise RuntimeError("the scheduler is stopped")
         _check_picklable(fn)
         job = _Job(next(self._job_ids), fn, args, self._policy.lane(fn), process)
-        return self._rt.spawn(self._run, job, name=name, done=done)
+        return self._rt.spawn(self._run, job, name=name, token=token, done=done)
 
     def load(self) -> Load:
         """The jobs waiting and the live workers, as last seen on the loop."""
@@ -162,6 +169,9 @@ class Scheduler:
 
     # -- on the loop --------------------------------------------------------
 
+    # Its stop reaches it through its token, as StoppedError from its wait
+    # for an event: a cancel would end it at an await of its shutdown
+    @uninterrupted
     async def _serve(self) -> None:
         """The workers' events, until stopped: each updates the state and
         dispatches. Between events, waits no longer than the policy's next
