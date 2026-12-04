@@ -504,7 +504,16 @@ class _Runtime:
             raise ValueError(f"timeout must not be negative: {timeout}")
         with self._lock:
             told = [t for t in self._tasks.values() if t.token.is_set()]
-        late = _unjoined(told, time.monotonic() + timeout)
+        self._raise_for(self._flush(told, time.monotonic() + timeout))
+
+    def _flush(self, told: list[_Task], deadline: float) -> list[_Task]:
+        """Wait until *deadline* for *told*, tasks told to stop, hard-stop
+        those still running and log each that ended on it.
+
+        Returns:
+            The tasks still running KILL_SETTLE seconds after their hard stop.
+        """
+        late = _unjoined(told, deadline)
         for t in late:
             t.hard_stop()
         left = _unjoined(late, time.monotonic() + KILL_SETTLE)
@@ -514,8 +523,84 @@ class _Runtime:
                     "task ended by its hard stop",
                     extra={"task_id": t.id, "task_name": t.name},
                 )
+        return left
+
+    def _raise_for(self, left: list[_Task]) -> None:
+        """Raise TaskStopError for *left*, tasks their hard stop did not end,
+        if there are any."""
         if left:
             raise TaskStopError(tuple(Task._of(self, t) for t in left))
+
+    # -- shutdown -----------------------------------------------------------
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        """Tell every task to stop, flush them as flush(*timeout*) does, and
+        close the runtime: its loop, then rt-io. A process task still running
+        at the timeout is sent SIGKILL at once. The runtime is closed whatever
+        the tasks did; a second shutdown() returns at once. The tasks keep
+        their outcomes, to be waited for.
+
+        Raises:
+            TaskStopError: Naming the tasks their hard stop did not end.
+            ValueError: If *timeout* is negative.
+            RuntimeError: If called on the runtime's loop thread.
+            BaseException: On the main thread, a KeyboardInterrupt or exit a
+                token's stop callback raised, once the shutdown is done.
+        """
+        self._raise_for(self._shutdown(timeout))
+
+    def _shutdown(self, timeout: float | None) -> list[_Task]:
+        """shutdown(), returning the tasks their hard stop did not end
+        instead of raising for them."""
+        if self._host.on_loop_thread():
+            raise RuntimeError("Runtime.shutdown() on the loop thread would block it")
+        if timeout is None:
+            timeout = self._config.stop_timeout
+        if timeout < 0:
+            raise ValueError(f"timeout must not be negative: {timeout}")
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            if not self._started_runtime or self._closing:
+                return []
+            self._closing = True
+            running = list(self._tasks.values())
+        self._on_close()
+        interrupt: BaseException | None = None
+        left: list[_Task] = []
+        try:
+            interrupt = self._stop_tokens(running)
+            left = self._flush(running, deadline)
+        finally:
+            # A second shutdown() returns at once: the runtime is closed
+            # whatever the stops and the flush raised
+            self._close(deadline)
+        if interrupt is not None:
+            try:
+                raise interrupt
+            finally:
+                del interrupt  # its traceback holds this frame
+        return left
+
+    def _close(self, deadline: float) -> None:
+        """Stop the loop, then rt-io (_stop_io()), then the relay, which gets
+        what is left of the budget until *deadline*, at least IO_STOP_FLOOR,
+        for the children's records rt-io delivered. Each is stopped however
+        the one before it ended."""
+        try:
+            self._host.stop(max(0.0, deadline - time.monotonic()))
+        finally:
+            try:
+                self._stop_io(deadline)
+            finally:
+                self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
+
+    def _shutdown_logging(self) -> None:
+        """shutdown() where another error is on its way out and must stay
+        the one raised: a task its hard stop did not end is logged."""
+        for t in self._shutdown(None):
+            self._lg.warning(
+                "task did not stop", extra={"task_id": t.id, "task_name": t.name}
+            )
 
     # -- stop ---------------------------------------------------------------
 

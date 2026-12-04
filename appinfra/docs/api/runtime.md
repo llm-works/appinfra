@@ -395,14 +395,20 @@ tasks' ends this way on a Chan of the parent.
 
 ### Stopping
 
+`Runtime.shutdown(timeout=None)` tells every task to stop, waits up to `timeout` for them (the
+config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as `Task.kill()`
+does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
+once. A task its hard stop did not end is raised for, with `TaskStopError`, once the runtime is
+closed. Leaving a `with Runtime(lg) as rt:` block calls it; left by an error, that error is the
+one raised, and such a task is logged instead.
+
 `Runtime.stop(timeout=None)` stops every task's token, cancels the loop tasks and waits for the
 thread and process tasks, all within `timeout`, the config's `stop_timeout` (5 seconds) when
 `None`. A thread task still running then is logged and left: a thread cannot be killed. Process
 tasks still running then are ended by force, on top of `timeout`: every such child is sent SIGTERM
 and given the config's `process.grace` (2 seconds), then every survivor SIGKILL and the grace
-again, so a stop with late children takes up to `timeout` plus twice the grace. Leaving a
-`with Runtime(lg) as rt:` block calls it, and a runtime left running is stopped at interpreter
-exit.
+again, so a stop with late children takes up to `timeout` plus twice the grace. A runtime left
+running is stopped at interpreter exit.
 
 `Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
 keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then

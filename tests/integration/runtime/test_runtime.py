@@ -21,6 +21,7 @@ import pytest
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
+    Config,
     Runtime,
     StoppedError,
     StopToken,
@@ -1775,6 +1776,80 @@ class TestFlush:
 
         with pytest.raises(RuntimeError, match="would block it"):
             rt.spawn(flushes).wait(timeout=5.0)
+
+
+# A runtime whose shutdown, called without a timeout, hard-stops at once
+_SHORT_STOP = Config(stop_timeout=0.01)
+
+
+class TestShutdown:
+    """shutdown() tells every task to stop, flushes them, and closes the
+    runtime."""
+
+    def test_it_tells_every_task_and_waits_for_them(self, rt: Runtime) -> None:
+        t = rt.spawn(_returns_on_its_stop)
+        rt.shutdown(30.0)
+        assert t.wait(0) == "finished"
+        rt.lg.warning.assert_not_called()
+        with pytest.raises(RuntimeError, match="runtime is not running"):
+            rt.spawn(_returns_on_its_stop)
+
+    def test_a_task_that_ignores_its_stop_is_hard_stopped(self, rt: Runtime) -> None:
+        entered = threading.Event()
+        t = rt.spawn(_ignores_its_stop, entered, name="busy")
+        assert entered.wait(5.0)
+        rt.shutdown(0)
+        with pytest.raises(StoppedError):
+            t.wait(0)
+        rt.lg.warning.assert_called_once_with(
+            "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
+        )
+
+    def test_a_task_its_hard_stop_did_not_end_is_raised_for(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Once the runtime is closed all the same."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        swallows = Swallows()
+        t = rt.spawn(swallows.run, name="deaf")
+        assert swallows.entered.wait(5.0)
+        with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
+            rt.shutdown(0)
+        with pytest.raises(RuntimeError, match="runtime is not running"):
+            rt.spawn(_returns_on_its_stop)
+
+    def test_a_second_one_returns_at_once(self, rt: Runtime) -> None:
+        rt.shutdown(0)
+        rt.shutdown(0)
+
+    def test_leaving_the_with_block_shuts_down(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """And raises for a task that did not stop, as shutdown() does."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        swallows = Swallows()
+        with pytest.raises(TaskStopError), Runtime(MagicMock(), _SHORT_STOP) as rt:
+            rt.spawn(swallows.run)
+            assert swallows.entered.wait(5.0)
+
+    def test_an_error_leaving_the_with_block_goes_through(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The block's own error is the one raised: a task that did not stop
+        is only logged."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        swallows = Swallows()
+        lg = MagicMock()
+        with (
+            pytest.raises(ValueError, match="the block's"),
+            Runtime(lg, _SHORT_STOP) as rt,
+        ):
+            t = rt.spawn(swallows.run, name="deaf")
+            assert swallows.entered.wait(5.0)
+            raise ValueError("the block's")
+        lg.warning.assert_called_once_with(
+            "task did not stop", extra={"task_id": t.id, "task_name": "deaf"}
+        )
 
 
 class TestStop:

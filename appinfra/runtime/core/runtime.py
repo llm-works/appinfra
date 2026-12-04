@@ -180,8 +180,13 @@ class Runtime(_Runtime):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Stop the runtime."""
-        self.stop()
+        """Shut the runtime down, as shutdown() does. Left by an error, that
+        error is the one raised: a task its hard stop did not end is logged
+        instead of raised for."""
+        if exc is None:
+            self.shutdown()
+        else:
+            self._shutdown_logging()
 
 
 def process_context() -> BaseContext:

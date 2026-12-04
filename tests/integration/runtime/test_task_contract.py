@@ -409,6 +409,21 @@ class TestKill:
             task.wait(DUE)
 
 
+class TestShutdown:
+    def test_it_hard_stops_a_function_that_ignores_its_stop(
+        self, runtime_ways: Ways
+    ) -> None:
+        """Whatever it runs as: a process is killed at once, with no signal
+        before it and no grace."""
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("ignores_stop", report)
+        assert next_on(report) == "running"
+        runtime_ways.rt.shutdown(0)
+        assert not task.alive()
+        with pytest.raises(StoppedError):
+            task.wait(0)
+
+
 class TestJoin:
     def test_join_is_true_only_once_the_function_has_ended(self, ways: Ways) -> None:
         """False while the function runs. True only after its last act, which
