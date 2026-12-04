@@ -3,10 +3,7 @@
 
 """A service's lifecycle, run by its one task: wait for its dependencies,
 setup(), run(), then wait for its children and teardown(), moving its runner
-at each step. The same for every kind: a thread runs it for a plain or
-scheduled service, the event loop for an AsyncService (setup() and
-teardown() off the loop). An isolated service's process runs it too, on a
-runner of its own whose moves its parent's relay applies to the real one."""
+at each step."""
 
 from __future__ import annotations
 
@@ -38,7 +35,7 @@ class Host(Protocol):
         ...
 
     async def _await_deps_on_loop(self, runner: Runner) -> bool:
-        """_await_deps(), awaited on the event loop, holding no thread."""
+        """_await_deps(), awaited on the event loop."""
         ...
 
     def _started(self, runner: Runner) -> None:
@@ -48,12 +45,12 @@ class Host(Protocol):
     def _fail(
         self, runner: Runner, error: BaseException, failing: Callable[[], None]
     ) -> None:
-        """End *runner*'s run as failed with *error*, unless it is ending or
-        has ended; *failing* is called first, once the failure is the run's."""
+        """Fail *runner*'s run with *error*, unless it is ending or has ended;
+        *failing* is called before the run is stopped."""
         ...
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
-        """Tell *runner*'s children to stop; returns them, to wait for."""
+        """Tell *runner*'s children to stop, and return them."""
         ...
 
     def _leave(self, runner: Runner, state: State) -> None:
@@ -62,7 +59,7 @@ class Host(Protocol):
 
 
 def run_thread(host: Host, runner: Runner) -> None:
-    """The task of a plain or scheduled service: its waits on its thread."""
+    """The task of a plain or scheduled service: its lifecycle, on a thread."""
     if not host._await_deps(runner):
         _stopped_first(host, runner)
         return
@@ -77,12 +74,7 @@ def run_thread(host: Host, runner: Runner) -> None:
 
 
 async def run_loop(host: Host, runner: Runner) -> None:
-    """The task of an AsyncService: its run() and its waits on the loop,
-    setup() and teardown() on the loop's executor, which a wait never holds:
-    any number of services may wait. A stop cancels it: the run's cancel is
-    its stop. One that lands while a step runs off the loop waits for that
-    step, which the stop's token tells what to do; one between setup() and
-    the run ends it as stopped, the run never begun."""
+    """The task of an AsyncService: its lifecycle, on the event loop."""
     if not await host._await_deps_on_loop(runner):
         await _off_loop(_stopped_first, host, runner)
         return
@@ -105,9 +97,7 @@ async def run_loop(host: Host, runner: Runner) -> None:
 
 
 async def _children_left(children: tuple[Runner, ...]) -> None:
-    """Await until each of *children* has left. A stop cancelling the task
-    meanwhile is absorbed, as _off_loop() absorbs it: the children are told
-    to stop already, and the end must reach teardown and the leave."""
+    """Await until each of *children* has left, absorbing a cancel meanwhile."""
     for child in children:
         while True:
             try:
@@ -118,10 +108,7 @@ async def _children_left(children: tuple[Runner, ...]) -> None:
 
 
 async def _off_loop(fn: Any, *args: Any) -> Any:
-    """*fn*(*args*) on a thread, in this task's context, awaited to its end
-    even if this task is cancelled meanwhile: a step of the lifecycle is
-    never left half done. A plain future, not a task: an idle service keeps
-    nothing of it."""
+    """*fn*(*args*) on a thread, awaited to its end even if this task is cancelled."""
     call = functools.partial(contextvars.copy_context().run, fn, *args)
     step = asyncio.get_running_loop().run_in_executor(None, call)
     while True:
@@ -133,11 +120,7 @@ async def _off_loop(fn: Any, *args: Any) -> Any:
 
 
 def _start(host: Host, runner: Runner) -> bool:
-    """Its dependencies running: set up, move to STARTING and watch health.
-
-    Returns:
-        True if the run is to follow; False if the service has ended.
-    """
+    """Set up, move to STARTING and watch health; False if the service has ended."""
     service = runner.service
     host._started(runner)
     try:
@@ -162,14 +145,13 @@ def _start(host: Host, runner: Runner) -> bool:
 
 
 def _stopped_first(host: Host, runner: Runner) -> None:
-    """Stopped before it started: STOPPED, a ready() on it told why."""
+    """Leave as STOPPED: *runner* was stopped before it started."""
     runner._err = RunError(runner.name, "the runtime stopped first")
     host._leave(runner, State.STOPPED)
 
 
 def _watch_health(host: Host, runner: Runner) -> None:
-    """RUNNING at once, or once is_healthy() says so if the service has one:
-    checked on a subtask, which ends with this task."""
+    """Move to RUNNING at once, or once an overridden is_healthy() says so."""
     if _overrides(runner.service, "is_healthy"):
         this_task().spawn(_poll_health, host, runner, name="health")
     else:
@@ -177,8 +159,7 @@ def _watch_health(host: Host, runner: Runner) -> None:
 
 
 def _poll_health(host: Host, runner: Runner) -> None:
-    """Ask is_healthy() every HEALTH_INTERVAL seconds until it says so, while
-    the service starts; one that raises fails the run."""
+    """Poll is_healthy() while the service starts; one that raises fails the run."""
     token = runner.service.stopping
     while not token.is_set() and runner.state == State.STARTING:
         try:
@@ -205,9 +186,7 @@ def _health_failed(runner: Runner, error: Exception) -> None:
 def _finish(
     host: Host, runner: Runner, result: Any, error: BaseException | None
 ) -> None:
-    """The run has ended: record how, stop the token and the children, wait
-    for them on this thread, tear down, then leave in the state the end
-    gives."""
+    """End the run: record how, stop and await the children, tear down, leave."""
     told, children = _end_run(host, runner, result, error)
     for child in children:
         child._wait(child._left, None)
@@ -217,11 +196,8 @@ def _finish(
 def _end_run(
     host: Host, runner: Runner, result: Any, error: BaseException | None
 ) -> tuple[bool, tuple[Runner, ...]]:
-    """Record how the run ended, stop its token and its children.
-
-    Returns:
-        Whether it was told to stop, and the children to wait for.
-    """
+    """Record how the run ended and stop its children; return whether it was
+    told to stop, and the children."""
     service = runner.service
     told = service.stopping.is_set()
     _record(runner, result, error, told)
@@ -232,7 +208,7 @@ def _end_run(
 
 
 def _close(host: Host, runner: Runner, told: bool) -> None:
-    """Its children gone: tear down, then leave in the state the end gives."""
+    """Tear down, then leave in the state the run's end gives."""
     service = runner.service
     if _overrides(service, "teardown"):
         try:
@@ -247,9 +223,7 @@ def _close(host: Host, runner: Runner, told: bool) -> None:
 def _record(
     runner: Runner, result: Any, error: BaseException | None, told: bool
 ) -> None:
-    """Keep the run's error, logged, unless a failed health check failed it
-    first, and a StoppedError of a run *told* to stop is none; the result
-    only of a run that ended by itself."""
+    """Keep the run's error, logged, or the result of a run that ended by itself."""
     stopped = isinstance(error, StoppedError) and told
     if error is not None and not stopped and runner._err is None:
         runner._err = error
@@ -261,8 +235,7 @@ def _record(
 
 
 def _final(runner: Runner, told: bool) -> State:
-    """The state a run's end leaves the service in: STOPPED if *told* to stop
-    and nothing failed it."""
+    """The state a run's end leaves the service in."""
     state, failed = runner.state, runner._err is not None
     if state == State.STOPPING or (told and not failed):
         return State.STOPPED
@@ -277,9 +250,8 @@ def _final(runner: Runner, told: bool) -> State:
 
 
 async def relay(host: Host, runner: Runner, launch: Any) -> None:
-    """The parent's side of an isolated service, on the loop: wait for the
-    dependencies, start its process with *launch*(reports), and move the
-    runner as the process reports, until its task ends."""
+    """The parent's side of an isolated service: start its process with
+    *launch*(reports), and move the runner as the process reports."""
     if not await host._await_deps_on_loop(runner):
         await asyncio.to_thread(_stopped_first, host, runner)
         return
@@ -296,10 +268,7 @@ async def relay(host: Host, runner: Runner, launch: Any) -> None:
 
 
 async def _relay_reports(host: Host, runner: Runner, reports: Chan[Any]) -> None:
-    """Make each move the process's runner made, until the process task's
-    end. A move from a state the runner has left is not made: a stop moved
-    it to STOPPING meanwhile, as a stop does a runner in this process. The
-    moves run their hooks off the loop, which a slow hook would stall."""
+    """Make each move the process's runner made, until the process task's end."""
     async for report in reports:
         if isinstance(report, TaskDone):
             reports.close()
@@ -310,9 +279,7 @@ async def _relay_reports(host: Host, runner: Runner, reports: Chan[Any]) -> None
 
 
 def _ended(host: Host, runner: Runner, end: TaskDone) -> None:
-    """The isolated service's process has ended: leave as its lifecycle
-    ended, STOPPED if a stop moved it to STOPPING, as _final() says; or, if
-    the process died or its outcome did not cross, as that ends a run."""
+    """Leave in the state the isolated service's process ended with."""
     if end.error is None:
         state, runner._err, result = end.result
         if state == State.DONE:
@@ -332,14 +299,8 @@ def _ended(host: Host, runner: Runner, end: TaskDone) -> None:
 def isolated_main(
     service: Service, reports: Chan[Any], log_config: dict[str, Any]
 ) -> tuple[State, BaseException | None, Any]:
-    """An isolated service's lifecycle, in its process: the one every service
-    runs, on a runner of its own whose moves go to the parent on *reports*.
-    Its logger forwards to the parent's (*log_config*, a queue config); its
-    token is this task's, whose stop cancels an async run, as in the parent.
-
-    Returns:
-        How it ended: its state, its error and its result.
-    """
+    """An isolated service's lifecycle, in its process, its moves sent on
+    *reports*; returns its final state, its error and its result."""
     token = this_task().token
     lg = Logger.from_queue_config(log_config, name=f"svc/{service.name}")
     if hasattr(service, "_lg"):
@@ -357,9 +318,7 @@ def isolated_main(
 
 
 def _on_the_loop(host: Host, runner: Runner) -> None:
-    """An async service's lifecycle on the child's loop, as a task of this
-    one, cancelled once this one's token is stopped, as the parent's stop
-    cancels it in the runtime's process."""
+    """An async service's lifecycle on the child's loop, cancelled on a stop."""
     task = this_task().spawn(run_loop, host, runner, name=runner.name)
 
     def cancel_task() -> None:  # cancel() returns the task, a callback nothing
@@ -375,9 +334,7 @@ def _on_the_loop(host: Host, runner: Runner) -> None:
 
 
 class _ChildHost:
-    """The host of an isolated service's lifecycle, in its process: the
-    runtime waited for its dependencies and started it there; it spawns no
-    children; it ends as the process task's outcome."""
+    """The host of an isolated service's lifecycle, in its process."""
 
     def _await_deps(self, runner: Runner) -> bool:
         """Waited for already, by the runtime."""
@@ -393,9 +350,7 @@ class _ChildHost:
     def _fail(
         self, runner: Runner, error: BaseException, failing: Callable[[], None]
     ) -> None:
-        """Fail the run with *error*, unless it is ending or has ended: its
-        token, whose stop cancels an async run (isolated_main()); *failing*
-        is called first, once the failure is the run's."""
+        """Fail the run with *error*, unless it is ending or has ended."""
         token = runner.service.stopping
         with runner._cond:
             if runner._ended or token.is_set():

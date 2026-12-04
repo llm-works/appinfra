@@ -20,9 +20,7 @@ def _noop() -> None:
 
 
 def _outcome(t: _Task) -> Any:
-    """What *t*, ended, returned; or raise its error. What its call raised is
-    raised from the task's own traceback each time, as asyncio.Future does:
-    raised again as is, it would collect every wait's frames."""
+    """What *t*, ended, returned; or raise its error."""
     if t.exception is not None:
         raise t.exception.with_traceback(t.exception_tb)
     error = _error(t)
@@ -32,8 +30,7 @@ def _outcome(t: _Task) -> Any:
 
 
 def _error(t: _Task) -> BaseException | None:
-    """How *t* ended, as an error: what its call raised, StoppedError if its
-    stop ended it without a result, None if it returned."""
+    """*t*'s end as an error: what it raised, StoppedError if stopped, else None."""
     if t.exception is not None:
         return t.exception
     if t.stopped:
@@ -42,11 +39,8 @@ def _error(t: _Task) -> BaseException | None:
 
 
 def _snapshot(end: TaskDone) -> TaskDone:
-    """A copy of *end*, as it crosses to another process: pickled and
-    unpickled now, so what is sent later is the result as it was. One that
-    cannot be is a TaskDone with a RuntimeError naming why, in place of its
-    result and error: the runtime sends it, so there is no caller to raise to,
-    and the end would never arrive. Costs a round trip, once per task."""
+    """A pickled and unpickled copy of *end*; if it cannot be copied, a TaskDone
+    whose error is a RuntimeError naming why."""
     try:
         copy: TaskDone = _copied(end)
     except Exception as e:

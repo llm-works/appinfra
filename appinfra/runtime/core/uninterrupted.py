@@ -22,15 +22,10 @@ _MARK = "_appinfra_uninterrupted"
 def uninterrupted(fn: F) -> F:
     """Mark the async function *fn* as one a stop does not interrupt.
 
-    Its stop does not raise CancelledError in it: it gets its token alone,
-    as a plain function does, and returns at a point it chooses
-    (``await this_task().token.stopped()``, or ``is_set()``).
-
-    *fn* is returned as it is, not wrapped. A callable made from it
-    (``functools.partial``, another decorator's wrapper) is not marked.
-
-    Raises:
-        TypeError: If *fn* is not an async function.
+    Its stop raises no CancelledError in it: it sees its token alone
+    (``this_task().token``) and returns at a point it chooses. *fn* is
+    returned as it is; a callable made from it (``functools.partial``,
+    another decorator's wrapper) is not marked.
     """
     if not inspect.iscoroutinefunction(fn):
         raise TypeError(
@@ -43,9 +38,7 @@ def uninterrupted(fn: F) -> F:
 
 def is_uninterrupted(fn: Callable[..., Any]) -> bool:
     """True if *fn* is marked @uninterrupted: the function, a method bound to
-    it, or an object whose __call__ is marked. A mark counts only on the
-    function it was set on: one a wrapper copied from the function it wraps
-    names that function, not the wrapper."""
+    it, or an object whose __call__ is marked."""
     # A classmethod __call__ is a method bound to the class
     call = getattr(type(fn), "__call__", None)
     return _own_mark(getattr(fn, "__func__", fn)) or _own_mark(

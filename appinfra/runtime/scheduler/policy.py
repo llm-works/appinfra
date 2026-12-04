@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Scheduler decides, apart from how it carries it out: which lane a job
-takes, which worker it goes to, when workers start and when they retire. Each
-decision reads a Load, a snapshot of the queues and the workers, and returns
-an answer; subclass Policy to change any of them."""
+"""A Scheduler's decisions: which lane a job takes, which worker it goes to,
+when workers start and when they retire. Each reads a Load, a snapshot of the
+queues and the workers; subclass Policy to change any of them."""
 
 from __future__ import annotations
 
@@ -39,8 +38,7 @@ class WorkerLoad:
     dedicated: bool = False
 
     def free(self, lane: Lane) -> int:
-        """Slots of *lane* it can take a job in now: none until it is ready,
-        and none ever on a dedicated worker."""
+        """Free *lane* slots now: 0 until ready, and always 0 if dedicated."""
         if not self.ready or self.dedicated:
             return 0
         return self.slots[lane] - self.running[lane]
@@ -53,8 +51,8 @@ class WorkerLoad:
 
 @dataclass(frozen=True)
 class Load:
-    """The scheduler at one moment: the jobs waiting for a slot, per lane, and
-    the live workers, ready or starting. A retiring worker is not among them."""
+    """The scheduler at one moment: the jobs waiting, per lane, and the live
+    workers, ready or starting; retiring workers are left out."""
 
     now: float  # time.monotonic()
     queued: Mapping[Lane, int]
@@ -72,9 +70,7 @@ class Load:
 
 
 def _cores_but_one() -> int:
-    """Every core this process may run on but one, which the scheduling
-    process keeps: its CPU affinity where the platform has one (Linux; a
-    cpuset or taskset limits it), else every core of the machine."""
+    """The cores this process may run on, less one; at least 1."""
     if hasattr(os, "sched_getaffinity"):
         cores = len(os.sched_getaffinity(0))
     else:
@@ -84,16 +80,14 @@ def _cores_but_one() -> int:
 
 @dataclass(frozen=True)
 class Policy:
-    """The default decisions: jobs go to the least busy worker with a free
-    slot; a worker starts for each job no slot takes, up to *max_workers*;
-    *min_workers* always run; a worker idle for *idle_timeout* seconds beyond
-    those retires, the newest first. A sync job takes one of *sync_slots* per
-    worker, an async job one of *async_slots*. The counts are of the shared
-    workers: a spawn(process=True) job's worker is outside them. The methods
-    answer at once, without blocking.
+    """The default decisions; subclass to change any.
 
-    Raises:
-        ValueError: If a count or the timeout is out of range.
+    Jobs go to the least busy worker with a free slot; a worker starts for
+    each job no slot takes, up to *max_workers*; *min_workers* always run; a
+    worker idle for *idle_timeout* seconds beyond those retires. A sync job
+    takes one of *sync_slots* per worker, an async job one of *async_slots*.
+    The counts are of the shared workers: a spawn(process=True) job's worker
+    is outside them. The methods must answer at once, without blocking.
     """
 
     max_workers: int = field(default_factory=_cores_but_one)
@@ -124,18 +118,15 @@ class Policy:
         return {Lane.SYNC: self.sync_slots, Lane.ASYNC: self.async_slots}
 
     def place(self, lane: Lane, load: Load) -> int | None:
-        """The worker the first job waiting in *lane* goes to: the least busy
-        ready one with a free slot, the oldest of equals; None keeps it
-        waiting. Asked while it returns a worker and jobs wait."""
+        """The id of the worker the first job waiting in *lane* goes to, which
+        must have a free *lane* slot; None keeps the job waiting."""
         free = [w for w in load.shared if w.free(lane) > 0]
         if not free:
             return None
         return min(free, key=lambda w: (w.busy, w.id)).id
 
     def start(self, load: Load) -> int:
-        """How many workers to start now: up to *min_workers*, then one for
-        each job waiting that no slot will take, counting the slots of the
-        workers starting, up to *max_workers*."""
+        """How many workers to start now."""
         shared = load.shared
         live = len(shared)
         if live < self.min_workers:
@@ -148,8 +139,7 @@ class Policy:
         return max(0, min(self.max_workers - live, need))
 
     def retire(self, load: Load) -> list[int]:
-        """The workers to retire now: idle for *idle_timeout* seconds, beyond
-        *min_workers*, the newest first, so the oldest keep running."""
+        """The ids of the workers to retire now; dedicated ones are ignored."""
         shared = load.shared
         extra = len(shared) - self.min_workers
         idle = [w for w in shared if self._expired(w, load.now)]
@@ -158,8 +148,7 @@ class Policy:
 
     def next_check(self, load: Load) -> float | None:
         """Seconds until retire() may answer otherwise with no job coming or
-        ending: the soonest an idle worker beyond *min_workers* times out;
-        None while none could."""
+        ending; None while it could not."""
         shared = load.shared
         if len(shared) <= self.min_workers:
             return None

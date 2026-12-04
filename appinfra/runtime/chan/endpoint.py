@@ -4,15 +4,8 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-The endpoint has no thread: rt-io (runtime/io.py) handles each frame from the
-other side as it comes, in order, and puts this side's frames on the link
-from one outbox that never blocks, in the order posted. Each caller encodes
-its own payload, so a value that cannot cross fails there. Payload code runs
-on rt-io, which every link and timer of the process shares.
-
-A caller that leaves before its Result (its task stopped, a cancel) posts a
-Cancel; a value that still comes goes back to the home as a Return, to be
-received again in its send order. A caller that keeps a value posts a Taken."""
+The endpoint has no thread: rt-io (runtime/io.py) handles the other side's
+frames in order, and sends this side's in the order posted."""
 
 from __future__ import annotations
 
@@ -56,24 +49,19 @@ _END = object()
 
 
 class Controls(Protocol):
-    """The side of a process task's run that the link's control frames (Stop,
-    Report, Log, Ask, Answer) are for. Both calls run on rt-io: what waits
-    in them holds every link of the process."""
+    """The receiver of a link's control frames; both calls run on rt-io."""
 
     def control(self, frame: Control) -> None:
         """A control frame from the other side."""
 
     def link_ended(self) -> None:
-        """The link ended: the other side's frames are all handled, or this
-        side closed it."""
+        """The link ended: the other side's frames handled, or this side closed."""
 
 
 @dataclass(frozen=True, slots=True)
 class _Answer:
-    """A Result, decoded on the reader: the *value* received, or the *error*
-    its caller raises; *received* when a value was, numbered *seq*; *lost*
-    when one was but could not be decoded; *cancelled* when the home ended
-    the call on a Cancel."""
+    """A decoded Result: the *value* received, or the *error* its caller raises;
+    *lost* when a value could not be decoded."""
 
     value: Any = None
     error: BaseException | None = None
@@ -84,14 +72,12 @@ class _Answer:
 
 
 class _Pending:
-    """A call waiting for its Result: where it goes, how its caller waits,
-    and what to do with a value if its caller left."""
+    """A call waiting for its Result, and the waiter of its caller."""
 
     __slots__ = ("object_id", "op", "waiter", "answer", "stopped", "abandoned")
 
     def __init__(self, object_id: int, op: str, waiter: Waiter) -> None:
-        """A call of *op* on *object_id*, its caller woken through *waiter*,
-        which watches no stop token: a stop is handled by the endpoint."""
+        """A call of *op* on *object_id*, its caller woken through *waiter*."""
         self.object_id = object_id
         self.op = op
         self.waiter = waiter
@@ -102,17 +88,10 @@ class _Pending:
 
 class Endpoint:
     """This process's end of one link: the Home of the objects it hands
-    across, and the calls on objects homed on the other side. Made per link
-    and process, from the end of the link this process uses."""
+    across, and the calls on objects homed on the other side."""
 
     def __init__(self, lg: Logger, io: IO, end: LinkEnd, controls: Controls) -> None:
-        """Open *end* on *io*, which then serves this side of the link; its
-        control frames, and its end, go to *controls*.
-
-        Raises:
-            ClosedError: If *io* is stopped; *end* is closed then.
-            RuntimeError: If *end* was opened or released here already.
-        """
+        """Open *end* on *io*; ClosedError, and *end* closed, if *io* is stopped."""
         self._lg = lg
         self._io = io
         self._controls = controls
@@ -143,21 +122,17 @@ class Endpoint:
             raise
 
     def proxy(self, object_id: int) -> Any:
-        """The proxy of *object_id*, homed on the other side and handed over
-        once more, as a message carrying it would make it: the same proxy
-        while it lives, its handings over released once it is gone."""
+        """The proxy of *object_id*, homed on the other side: one per object."""
         return self._codec._proxy(object_id)
 
     def call(
         self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
     ) -> Any:
-        """Run *op* with *args* on the object *object_id* homed on the other
-        side, and return its value; the *timeout* is kept at the home. A stop
-        of the caller's task cancels the call there and waits for its answer.
+        """Run *op* with *args* on *object_id* at its home, and return its value.
 
         Raises:
             ClosedError: If the link is closed, or the call raised it there.
-            StoppedError: If the home ended the call on the stop's Cancel.
+            StoppedError: If the caller's task stopped while the call waited.
             Exception: As *op* raised it at the home, or the codec's.
         """
         waiter = ThreadWaiter()
@@ -191,9 +166,7 @@ class Endpoint:
         return self._kept(call_id, pending)  # no await before: no cancel between
 
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
-        """call() without waiting: the Result is dropped. Posted in order
-        with this side's calls. Nothing once the link is closed. Raises as
-        the codec does for arguments that cannot be encoded."""
+        """call() without waiting for the Result; nothing once the link is closed."""
         data = self._codec.encode(args)
         with self._lock:
             if self._closed:
@@ -202,39 +175,26 @@ class Endpoint:
         self._post(Call(call_id, object_id, op, data, None))
 
     def send_control(self, frame: Control) -> None:
-        """Post *frame* to the other side, behind every frame posted before
-        it: a Report the child posts last comes after all its proxies posted.
-        Never waits, takes no lock; nothing once the link is closed. A stop
-        callback calls this from the stopping thread."""
+        """Post *frame* to the other side, in order; never waits, takes no lock."""
         self._post(frame)
 
     def release(self, object_id: int, count: int) -> None:
-        """Post a Release of *count* handings over of *object_id*, homed on
-        the other side: its proxy here is gone. Called by the proxy's
-        finalizer, at any point of any thread: takes no lock, and once the
-        link is closed the frame goes nowhere."""
+        """Post a Release of *count* handings over of *object_id*; takes no lock."""
         self._post(Release(object_id, count))
 
     def finish(self) -> None:
-        """End this side once the other side has ended: wait until its end
-        of the link is read, every frame it sent before handled (rt-io then
-        closes this side), and close. For a side whose peer is gone or
-        ending, as a process task's child once reaped: nothing else is
-        waited for."""
+        """Wait until the other side's end is read, its frames handled; then close."""
         self._link_ended.wait()
         self.close()
 
     def close(self) -> None:
-        """End this side of the link: the waiting calls raise ClosedError,
-        the home drops its objects, and the frames posted so far go out
-        first; idempotent. Off rt-io, returns once the link is closed."""
+        """End this side: waiting calls raise ClosedError; idempotent."""
         self._end()
         if not self._io.on_thread():
             self._conn.closed.wait()
 
     def _end(self) -> None:
-        """Fail the waiting calls, close the home, and queue the link's
-        close behind the frames posted so far; once."""
+        """Fail the waiting calls, close the home, and queue the link's close."""
         with self._lock:
             if self._closed:
                 return
@@ -257,12 +217,7 @@ class Endpoint:
         timeout: float | None,
         waiter: Waiter,
     ) -> tuple[int, _Pending]:
-        """Post the Call; its id, and the pending call its Result goes to,
-        its caller woken through *waiter*.
-
-        Raises:
-            ClosedError: If the link is closed.
-        """
+        """Post the Call; its id and its pending call. ClosedError if closed."""
         data = self._codec.encode(args)  # here: what cannot cross fails here
         pending = _Pending(object_id, op, waiter)
         with self._lock:
@@ -274,10 +229,7 @@ class Endpoint:
         return call_id, pending
 
     def _stop(self, call_id: int, pending: _Pending) -> None:
-        """The token of *call_id*'s caller stopped: cancel the call at the
-        home, whose answer the caller waits for. On the stopping thread, or
-        the caller's for a token stopped already: posted after the Call, the
-        Cancel ends only a call that parked."""
+        """The caller's token stopped: post a Cancel of *call_id*, once."""
         with self._lock:
             if self._pending.get(call_id) is not pending or pending.stopped:
                 return
@@ -285,8 +237,7 @@ class Endpoint:
         self._post(Cancel(call_id))
 
     def _abandon(self, call_id: int, pending: _Pending) -> None:
-        """The caller of *call_id* left: cancel the call if its Result has
-        not come, else give back the value the Result holds."""
+        """The caller of *call_id* left: cancel the call, or give its value back."""
         with self._lock:
             waiting = self._pending.get(call_id) is pending
             if waiting:
@@ -297,22 +248,14 @@ class Endpoint:
             self._post(Cancel(call_id))
 
     def _kept(self, call_id: int, pending: _Pending) -> Any:
-        """The outcome of *call_id* for its caller, who keeps it: a value a
-        receive carried, or one lost decoding it, is out of flight at the
-        home (Taken).
-
-        Raises:
-            As _outcome().
-        """
+        """The outcome of *call_id* for its caller, as _outcome()."""
         answer = pending.answer
         if pending.op == "recv" and (answer.received or answer.lost):
             self._post(Taken(call_id))
         return _outcome(answer)
 
     def _decoded(self, result: Result) -> _Answer:
-        """Reader: *result* decoded, in the order frames come, so a Chan it
-        refers to is resolved before a Release behind it is read. A payload
-        that cannot be decoded is its caller's error."""
+        """*result* decoded; a payload that cannot be is its caller's error."""
         if result.cancelled:
             return _Answer(cancelled=True)
         if result.error is not None:
@@ -331,9 +274,7 @@ class Endpoint:
         return _Answer(value, received=True, seq=result.seq)
 
     def _settle(self, result: Result) -> None:
-        """Reader: hand *result*, decoded, to its caller; give back its value
-        if the caller left. Under the lock, so an abandon sees it delivered
-        or not."""
+        """Hand *result* to its caller, or give its value back if the caller left."""
         answer = self._decoded(result)
         with self._lock:
             pending = self._pending.pop(result.call_id, None)
@@ -346,11 +287,7 @@ class Endpoint:
         self._give_back(result.call_id, pending, answer)
 
     def _give_back(self, call_id: int, pending: _Pending, answer: _Answer) -> None:
-        """Return the value *answer* received for the caller of *call_id*,
-        who left, to be received again at the home in its send order: encoded
-        anew, its Chans as this side holds them. One that could not be
-        decoded here, or decoded but cannot be encoded again, is lost, and
-        logged: Taken, so the home no longer waits for it."""
+        """Return a received value to the home; one that cannot cross is logged."""
         if pending.op != "recv":
             return
         if answer.lost:
@@ -374,15 +311,7 @@ class Endpoint:
         self._post(Return(pending.object_id, data, answer.seq, call_id))
 
     def _post(self, frame: Frame) -> None:
-        """Queue *frame* for rt-io; never waits, never raises, and takes no
-        lock. Once the outbox is ended the frame goes nowhere (a plain read
-        of the flag: one posted as it ends lands behind _END, and is dropped
-        with the queue).
-
-        One drain is queued for any number of frames posted before it runs:
-        a drain clears _draining before it takes a frame, so a frame put
-        after it took the last one finds _draining clear, or set by a post
-        that queued another drain, which runs after it."""
+        """Queue *frame* for rt-io; never waits, never raises, takes no lock."""
         if self._ended:
             return
         self._outbox.put(frame)
@@ -391,10 +320,7 @@ class Endpoint:
             self._io.call_soon(self._drain)
 
     def _drain(self) -> None:
-        """rt-io: put the frames in the outbox as it starts onto the link, up
-        to _END, which closes it. A frame posted meanwhile goes in a later
-        drain, so posts never hold rt-io. A frame that fails to go is lost
-        and logged; the frames behind it get a drain of their own."""
+        """rt-io: send the frames queued so far, up to _END, which closes the link."""
         self._draining = False
         try:
             for _ in range(self._outbox.qsize()):
@@ -411,20 +337,14 @@ class Endpoint:
             raise
 
     def _send(self, frame: Frame) -> None:
-        """rt-io: put *frame* on the link, a Result made ready by the home;
-        with the link gone (the other side, or this one closing), the frame
-        goes with it. No frame is longer than the link carries: its payload
-        is at most the codec's MAX_PAYLOAD, which fails its encoding past
-        that."""
+        """rt-io: put *frame* on the link; dropped if the link is gone."""
         if isinstance(frame, Result):
             frame = self.home.ready(frame)
         with contextlib.suppress(ClosedError):
             self._conn.send(pickle.dumps(frame, pickle.HIGHEST_PROTOCOL))
 
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
-        """rt-io: a frame from the other side to its caller or the home. It
-        can come before the endpoint is made: the connection is kept from
-        it, for the frames this side answers with."""
+        """rt-io: route a frame to its caller, the controls, or the home."""
         self._conn = conn
         frame = pickle.loads(payload)
         if isinstance(frame, Result):
@@ -435,11 +355,7 @@ class Endpoint:
             self.home.handle(frame)
 
     def _on_close(self, conn: Conn) -> None:
-        """rt-io: the link ended, the other side's frames all handled, or
-        this side's close is done: this side closes, if it has not, without
-        waiting for rt-io, which runs it, and its controls are told. It can
-        come before the endpoint is made (an end the other side closed at
-        once): the connection is kept from it, as in _on_frame()."""
+        """rt-io: the link ended: close this side and tell its controls."""
         self._conn = conn
         self._end()
         self._link_ended.set()
@@ -447,13 +363,7 @@ class Endpoint:
 
 
 def _outcome(answer: _Answer) -> Any:
-    """The value of *answer*.
-
-    Raises:
-        StoppedError: If the home ended the call on a stop's Cancel.
-        Exception: The error the call raised at the home, or the codec's for
-            a payload that cannot be decoded here.
-    """
+    """The value of *answer*; raises its error, or StoppedError if cancelled."""
     if answer.error is not None:
         raise answer.error
     if answer.cancelled:

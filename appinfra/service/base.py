@@ -17,8 +17,7 @@ if TYPE_CHECKING:  # runner.py imports this module: a plain import cycles
 
 
 class _ChildSpawner(Protocol):
-    """What the runtime gives each service it runs, for its run to spawn
-    children through: one for all of them, told which service spawns."""
+    """What the runtime gives a service's run to spawn children through."""
 
     def spawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
         """Spawn *child* as a child of *parent*'s run."""
@@ -38,29 +37,23 @@ _SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
 
 
 class Service(ABC):
-    """Base class for service definitions: what to run. The Runtime runs it
-    as one appinfra.runtime task, setup(), run() and teardown() in turn, and
-    keeps its state in a Runner.
+    """Base class for service definitions: what to run.
 
-    run() holds its thread, or process, until ``self.stopping`` is set.
-    is_healthy() says whether it is ready to serve. See the package
-    docstring for an example, and docs/api/service.md.
+    The Runtime runs setup(), run() and teardown() in turn, as one
+    appinfra.runtime task, and keeps the service's state in a Runner.
     """
 
     _lg: Logger
-    """Logger instance. Set by subclass __init__, and in a process of its own by
-    the runtime."""
+    """Logger instance, set by the subclass's __init__."""
 
     stopping: StopToken
-    """Set when this run of the service is to stop; a new token for each
-    start, set by the runtime before setup(). A synchronous run() checks it
-    or blocks on it; an AsyncService's run() is cancelled instead, and never
-    calls ``wait()``. ``stopping.child()`` derives a token stopped with it."""
+    """Set when this run of the service is to stop; a new token for each start."""
 
     def spawn(self, child: Service, *, isolate: bool = False) -> Runner:
-        """Spawn *child* as a child of this service's current run, and return
-        its runner. The child never outlives the run: it stops with this
-        service, and the run waits for it before its teardown.
+        """Spawn *child* as a child of this service's current run.
+
+        The child stops with this service, and the run waits for it before
+        its teardown.
 
         Raises:
             StoppedError: Once this service's run is told to stop.
@@ -71,20 +64,11 @@ class Service(ABC):
         return self._children_spawner().spawn(self, child, isolate)
 
     async def aspawn(self, child: Service, *, isolate: bool = False) -> Runner:
-        """spawn(), for an AsyncService's run: awaits the runtime instead of
-        blocking the event loop it shares.
-
-        Raises:
-            As spawn().
-        """
+        """spawn(), awaited on the event loop; raises as spawn()."""
         return await self._children_spawner().aspawn(self, child, isolate)
 
     def _children_spawner(self) -> _ChildSpawner:
-        """The handle spawn() goes through: the runtime's whose task calls.
-
-        Raises:
-            RuntimeError: If there is none: the call is not in a runtime here.
-        """
+        """The runtime's spawn handle; RuntimeError outside a runtime's tasks."""
         spawner = _SPAWNER.get(None)
         if spawner is None:
             raise RuntimeError(
@@ -107,62 +91,49 @@ class Service(ABC):
 
     @property
     def depends_on(self) -> list[str]:
-        """Names of services this depends on.
-
-        Override to declare dependencies. Dependencies are started first
-        and guaranteed to be healthy before this service starts.
-        """
+        """Names of the services that must be running before this one starts."""
         return []
 
     @abstractmethod
     def run(self) -> Any:
-        """Do the service's work, returning once ``self.stopping`` is set, or
-        when the work is done: the service then ends DONE, with what run()
-        returned as its result (Runner.result())."""
+        """Do the service's work, returning once ``self.stopping`` is set.
+
+        Returning before that ends the service DONE, with the return value
+        as its result (Runner.result()).
+        """
         ...
 
     def setup(self) -> None:
-        """Initialize the service, before run(): validate config, allocate
-        resources. Raise SetupError to abort startup."""
+        """Initialize the service before run(); raise SetupError to abort startup."""
 
     def teardown(self) -> None:
-        """Clean up, once the run and its children have ended, however run()
-        ended. For an async service it runs on a thread, off the event loop.
-        Default does nothing."""
+        """Clean up once the run and its children have ended, however run() ended."""
 
     def is_healthy(self) -> bool:
-        """True once the service is ready: the Runner reports RUNNING then.
-        Called once run() is started, for an AsyncService possibly before
-        its first step."""
+        """True once the service is ready: the Runner reports RUNNING then."""
         return True
 
 
 class AsyncService(Service):
-    """Service whose run() is a coroutine.
+    """Service whose run() is a coroutine, run as a task on an event loop.
 
-    It runs as a task on the runtime's event loop, or, isolated, on the loop
-    of its own process. Stopping it cancels the task: run() cannot be
-    @uninterrupted. run() must not block without awaiting (use
-    asyncio.to_thread()); setup() and teardown() run on threads, off the
-    loop, so clients bound to the loop are opened and closed in run().
+    Stopping it cancels the task. run() must not block without awaiting;
+    setup() and teardown() run on threads, off the loop.
     """
 
     # A coroutine, unlike Service.run(): it runs on an event loop, the
     # runtime's or, isolated, its process's
     @abstractmethod
     async def run(self) -> Any:
-        """Do the service's work until it returns or is cancelled; what it
-        returns is its result, as for Service.run()."""
+        """Do the service's work until it returns or is cancelled."""
         ...
 
 
 class ScheduledService(Service):
-    """Service that runs on a schedule.
+    """Service whose tick() is called every ``interval`` seconds until stopped.
 
-    Its run() calls tick(), then waits ``interval`` seconds, until the service
-    is stopped. An exception from tick() fails the service. A subclass
-    implements tick() and keeps run(): the Runtime refuses one that
-    overrides it.
+    An exception from tick() fails the service. A subclass implements tick()
+    and must not override run().
     """
 
     interval: float = 1.0
@@ -170,15 +141,11 @@ class ScheduledService(Service):
 
     @abstractmethod
     def tick(self) -> None:
-        """Execute one iteration of work.
-
-        Should complete quickly and not block.
-        """
+        """Execute one iteration of work; should complete quickly."""
         ...
 
     def run(self) -> None:
-        """tick(), then wait ``interval`` seconds, until ``stopping`` is set; an
-        exception from tick() ends the run with it."""
+        """Call tick(), then wait ``interval`` seconds, until stopped."""
         while not self.stopping.is_set():
             self.tick()
             self.stopping.wait(self.interval)

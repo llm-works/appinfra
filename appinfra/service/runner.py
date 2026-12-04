@@ -26,9 +26,10 @@ UNSET: Any = object()
 
 
 class Condition(threading.Condition):
-    """A Condition whose waits can also be awaited on an event loop, holding
-    no thread: notify_all() wakes them as it wakes the threads waiting. The
-    runtime's, one for all its runners; every wake goes through notify_all()."""
+    """A Condition whose waits can also be awaited on an event loop.
+
+    Only notify_all() wakes the awaited waits.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -45,9 +46,7 @@ class Condition(threading.Condition):
     async def await_for(
         self, done: Callable[[], bool], token: StopToken | None = None
     ) -> bool:
-        """Await until *done*(), checked under the lock, which the loop's thread
-        holds only to check; False if *token* is stopped first. Cancelled, it
-        leaves nothing behind."""
+        """Await until *done*(), checked under the lock; False if *token* stops."""
         loop = asyncio.get_running_loop()
         while True:
             with self:
@@ -76,12 +75,7 @@ _UNADMITTED = Condition()
 
 
 class Runner:
-    """A service in the service Runtime: its state, the hooks told of its
-    transitions, and the runtime task it runs on.
-
-    The service's own task moves it through its lifecycle; a stop moves it to
-    STOPPING. Its hooks run on the thread making the transition.
-    """
+    """A service in the service Runtime: its state, hooks, task and result."""
 
     __slots__ = (
         "service",
@@ -105,11 +99,7 @@ class Runner:
     )
 
     def __init__(self, service: object) -> None:
-        """A runner of *service*, CREATED.
-
-        Raises:
-            TypeError: If *service* is not a Service (see _check_service()).
-        """
+        """A runner of *service*, CREATED."""
         self.service: Service = _check_service(service)
         self.name: str = self.service.name
         self._state = State.CREATED
@@ -146,21 +136,17 @@ class Runner:
 
     @property
     def task(self) -> Task | None:
-        """The runtime task the service runs on: a thread, the event loop, or
-        a process (task.process); set by spawn(), for an isolated service
-        once its process starts, and None once it has left."""
+        """The runtime task the service runs on; None before it starts and once left."""
         return self._task
 
     @property
     def parent(self) -> Runner | None:
-        """The runner of the service whose run spawned this one; None for one
-        the runtime itself was given."""
+        """The runner of the service whose run spawned this one, if any."""
         return self._parent
 
     @property
     def children(self) -> tuple[Runner, ...]:
-        """The services this one's run spawned still in the runtime, in spawn
-        order."""
+        """The runners this one's run spawned, still in the runtime, in spawn order."""
         return tuple(self._children or ())
 
     def is_alive(self) -> bool:
@@ -168,21 +154,20 @@ class Runner:
         return not self._ended
 
     def on_state_change(self, hook: StateHook) -> None:
-        """Call *hook*(name, old, new) on each transition, on the thread making
-        it; register it before the service starts to see them all. A hook
-        that raises is logged."""
+        """Call *hook*(name, old, new) on each transition, on the thread making it.
+
+        A hook that raises is logged.
+        """
         if self._hooks is None:
             self._hooks = []
         self._hooks.append(hook)
 
     def result(self, timeout: float | None = None) -> Any:
-        """Wait up to *timeout* seconds until the service has left the runtime,
-        then return what its run returned. Called in a run, the wait ends with
-        StoppedError once that run is told to stop.
+        """Wait until the service has left the runtime; return what its run returned.
 
         Raises:
             Exception: What the service failed with, if it failed.
-            StoppedError: If it was stopped; also as above.
+            StoppedError: If it was stopped, or the calling run is told to stop.
             TimeoutError: If it has not left in time.
             RuntimeError: If it was never spawned.
         """
@@ -198,12 +183,7 @@ class Runner:
         return self._outcome()
 
     async def aresult(self, timeout: float | None = None) -> Any:
-        """result(), awaited on the event loop: the wait holds no thread, and
-        a cancelled one leaves nothing behind.
-
-        Raises:
-            As result().
-        """
+        """result(), awaited on the event loop; raises as result()."""
         token = self._result_token()
         wake = None if token is None else token._on_stop(self._notify)
         try:
@@ -219,11 +199,7 @@ class Runner:
         return self._outcome()
 
     def _result_token(self) -> StopToken | None:
-        """The token of the task a wait for the result runs in, which ends it.
-
-        Raises:
-            RuntimeError: If the service was never spawned.
-        """
+        """The calling task's token; RuntimeError if the service was never spawned."""
         if self._runtime is None:
             raise RuntimeError(f"service '{self.name}' was never spawned")
         return _current_token()
@@ -240,11 +216,7 @@ class Runner:
         timeout: float | None,
         token: StopToken | None = None,
     ) -> bool:
-        """Wait until *done*(), at most *timeout* seconds.
-
-        Raises:
-            StoppedError: If *token* is stopped first.
-        """
+        """Wait until *done*(), up to *timeout*; StoppedError if *token* stops first."""
         with self._cond:
             met = self._cond.wait_for(
                 lambda: done() or (token is not None and token.is_set()), timeout
@@ -263,25 +235,13 @@ class Runner:
             self._cond.notify_all()
 
     def _move(self, to: State) -> None:
-        """Move to *to*, then run the hooks.
-
-        Raises:
-            InvalidTransitionError: If TRANSITIONS has no move to *to*.
-        """
+        """Move to *to*, then run the hooks; InvalidTransitionError if not allowed."""
         old = self._set(to, final=False)
         if to != old:
             self._tell(old, to)
 
     def _set(self, to: State, *, final: bool) -> State:
-        """Set the state to *to*, *final* marking the service gone, and wake
-        the waits on it; the hooks are the caller's to run.
-
-        Returns:
-            The state moved from.
-
-        Raises:
-            InvalidTransitionError: If TRANSITIONS has no move to *to*.
-        """
+        """Set the state to *to* without running hooks; return the state moved from."""
         with self._cond:
             old = self._state
             if to != old and to not in TRANSITIONS.get(old, set()):
@@ -296,12 +256,7 @@ class Runner:
         return old
 
     def _move_if(self, olds: tuple[State, ...], to: State) -> bool:
-        """Move to *to* if the state is one of *olds*, checked and made under
-        the lock.
-
-        Returns:
-            True if moved.
-        """
+        """Move to *to* if the state is one of *olds*; True if moved."""
         with self._cond:
             old = self._state
             if old not in olds:
@@ -312,8 +267,7 @@ class Runner:
         return True
 
     def _tell(self, old: State, new: State) -> None:
-        """Run the hooks on a move from *old* to *new*; a failing one is
-        logged."""
+        """Run the hooks on a move from *old* to *new*; a failing one is logged."""
         for hook in self._hooks or ():
             try:
                 hook(self.name, old, new)
@@ -349,13 +303,7 @@ class Runner:
 
 
 def _check_service(service: object) -> Service:
-    """Check that *service* is a Service, not both scheduled and async, and,
-    if scheduled, keeps its tick loop.
-
-    Raises:
-        TypeError: If it is not, is both, or is a ScheduledService overriding
-            run(), its tick loop.
-    """
+    """Return *service* if it is a Service the runtime can run, else TypeError."""
     if not isinstance(service, Service):
         raise TypeError(f"service must be a Service, got {type(service)}")
     if isinstance(service, ScheduledService) and isinstance(service, AsyncService):

@@ -4,11 +4,8 @@
 """A Scheduler's worker, from both sides.
 
 In the scheduling process: _Job and _Worker, a job and a worker process as
-the Scheduler holds them, on its runtime's loop.
-
-In the worker process: work(), a process task taking jobs from its own lanes,
-each job a task on the worker's own runtime, its outcome sent back to the
-scheduling process. Nothing from work() down touches the scheduler's state."""
+the Scheduler holds them. In the worker process: work(), a process task that
+runs the jobs from its lanes and sends each outcome back."""
 
 from __future__ import annotations
 
@@ -82,8 +79,7 @@ class _Job:
 
 
 class _Worker:
-    """A worker process as the scheduler holds it: its task, its lanes and
-    control channel, and the jobs it was sent."""
+    """A worker process as the scheduler holds it."""
 
     def __init__(
         self,
@@ -118,9 +114,7 @@ class _Worker:
         )
 
     def close(self) -> None:
-        """Close its lanes: it takes no more jobs, drains those it has, then
-        exits. Its control stays open: a job it still runs can be cancelled
-        until it has ended."""
+        """Close its lanes: it drains the jobs it has, then exits."""
         for lane in self.lanes.values():
             lane.close()
 
@@ -129,9 +123,7 @@ class _Worker:
 
 
 class _Running:
-    """The jobs a worker runs, by id, for its control loop to cancel; and the
-    ids cancelled before their job was taken. Shared by the worker's runner
-    threads, its loop and its control loop."""
+    """The jobs a worker runs, by id, and the ids cancelled before they ran."""
 
     def __init__(self, lg_suffix: str) -> None:
         self._lg_suffix = lg_suffix  # each job logs as its worker does
@@ -140,8 +132,7 @@ class _Running:
         self._cancelled: set[int] = set()
 
     def start(self, job: Job) -> Task | None:
-        """Spawn *job* as a task of the calling runner's, and keep it; None if
-        it was cancelled before."""
+        """Spawn *job* as a task and keep it; None if it was cancelled before."""
         jid, fn, args = job
         spawner = this_task()
         with self._lock:
@@ -167,8 +158,7 @@ class _Running:
         task.cancel()
 
     def kill(self, jid: int) -> None:
-        """Hard-stop job *jid*, as Task.kill() does a task of its kind, if
-        it runs; one not taken yet never runs, as after a cancel."""
+        """Hard-stop job *jid* if it runs; one not taken yet never runs."""
         with self._lock:
             task = self._tasks.get(jid)
             if task is None:
@@ -184,11 +174,8 @@ def work(
     events: Chan[Any],
     slots: tuple[int, int],
 ) -> None:
-    """The worker process's call: *slots* runners per lane (sync, async), each
-    taking one job at a time from that lane, and a control loop; then ready.
-    Returns once the scheduler has closed both lanes and their runners have
-    drained them. Stopped, its running jobs stop with it, and it ends once
-    every runner has. A runner that fails ends it at once, with that error."""
+    """Run a worker process: *slots* runners per lane (sync, async) take jobs
+    until both lanes are closed and drained, or the worker is stopped."""
     me = this_task()
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
@@ -203,18 +190,8 @@ def work(
 
 
 def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
-    """Wait for the *runners* runners, each sending its end on *ended*:
-    until one fails, or every one has ended. *token* is the worker's.
-
-    A runner the worker's stop ended is waited past, and the stop does not
-    end this wait: leaving early would end the jobs still running before
-    their outcomes are sent. A runner's StoppedError is the worker's stop
-    only once *token* is stopped; before, it is a failure as any.
-
-    Raises:
-        Exception: What a runner failed with; else, once every runner has
-            ended, the StoppedError of the first the worker's stop ended.
-    """
+    """Wait for *runners* ends on *ended*; raise the first failure at once, or
+    the worker's StoppedError once every runner has ended."""
     stopped: StoppedError | None = None
     for _ in range(runners):
         # Received in an empty context, no task's: in this task's, its stop
@@ -229,9 +206,7 @@ def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
 
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
-    """A sync runner, on a thread: job after job from *lane* until it is
-    closed and drained, each a task of its own, waited for here. A job the
-    worker's runtime refuses to spawn fails with why; the runner goes on."""
+    """A sync runner: run each job from *lane* as a task and report its outcome."""
     for job in lane:
         jid = job[0]
         try:
@@ -253,9 +228,7 @@ def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
 
 @uninterrupted
 async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
-    """An async runner, on the worker's loop: as _run_sync(), awaiting. Not
-    interrupted by the worker's stop, as a thread is not: it waits for the
-    job it runs and sends its outcome, and ends at its wait on *lane*."""
+    """An async runner, on the worker's loop: as _run_sync(), awaiting."""
     async for job in lane:
         jid = job[0]
         try:
@@ -281,17 +254,13 @@ async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> N
 
 
 def _cancelling() -> bool:
-    """True if the running asyncio task was asked to cancel: a CancelledError
-    it sees is its own, not one the task it awaited raised."""
+    """True if the running asyncio task was itself asked to cancel."""
     current = asyncio.current_task()
     return current is not None and current.cancelling() > 0
 
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
-    """Cancel or hard-stop the jobs the scheduler asks to, until the worker
-    ends: its stop ends the wait on *control*, which the scheduler never
-    closes. That stop needs nothing done here: every job's token derives
-    from the worker's, and is stopped with it."""
+    """Cancel or hard-stop the jobs the scheduler asks to, until the worker ends."""
     for kind, jid in control:
         if kind == CANCEL:
             running.cancel(jid)
@@ -320,8 +289,7 @@ async def _areport(
 
 
 def _noted(error: BaseException | None) -> BaseException | None:
-    """*error* with the worker's traceback as a note, which survives the trip
-    back as a pickled traceback does not."""
+    """*error* with the worker's traceback added as a note."""
     if error is not None and error.__traceback__ is not None:
         tb = "".join(traceback.format_exception(error))
         error.add_note(f"in the worker:\n{tb}")

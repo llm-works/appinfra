@@ -45,8 +45,7 @@ StateHook = Callable[[str, State, State], None]
 
 @dataclass(frozen=True)
 class RestartPolicy:
-    """How a Restarter restarts a failed service. Frozen; derive a variant
-    with dataclasses.replace().
+    """How a Restarter restarts a failed service.
 
     Attributes:
         max_retries: Restart attempts after a failure, counted again once one

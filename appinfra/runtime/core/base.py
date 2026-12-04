@@ -44,9 +44,8 @@ KILL_SETTLE = 1.0
 
 
 class _Wake:
-    """The wake of a wait for a task's end (``await task``, ajoin()), kept
-    with the task's end hooks and told apart from them by its type: a hook is
-    called before the task is marked ended, a wake after."""
+    """The wake of a wait for a task's end: called after the task is marked
+    ended, where an end hook is called before."""
 
     __slots__ = ("_fn",)
 
@@ -60,14 +59,11 @@ class _Wake:
 
 
 class _Runtime:
-    """A runtime, as the root's and a child's share it. What differs is in
-    the overrides: where a task's id comes from (_reserved_id()), whether
-    it starts process tasks (_task_for()), and what it owns besides its
-    tasks (_on_close(), _stop_io())."""
+    """A runtime, as the root's and a child's share it; they differ in the
+    overrides: _reserved_id(), _task_for(), _on_close() and _stop_io()."""
 
     def __init__(self, lg: Logger, config: Config) -> None:
-        """A runtime not yet running, configured by *config*: how its process
-        tasks start, and how long shutdown() waits."""
+        """A runtime not yet running, configured by *config*."""
         self._lg = lg
         self._config = config
         self._host = LoopHost()
@@ -97,8 +93,7 @@ class _Runtime:
 
     @property
     def lg(self) -> Logger:
-        """The runtime's logger: its tasks log through it, or through one
-        derived from it with spawn(derive_lg=...)."""
+        """The runtime's logger, which its tasks log through or derive from."""
         return self._lg
 
     # -- spawn --------------------------------------------------------------
@@ -113,28 +108,15 @@ class _Runtime:
         process: bool = False,
         derive_lg: str | None = None,
     ) -> Task:
-        """Call *fn*(*args*) as a task: on the loop if it is an async function,
-        else on a thread of its own, or in a process of its own if *process*.
-        Returns the task. Details: docs/api/runtime.md.
+        """Call *fn*(*args*) as a task: on the loop if async, else on a thread.
 
         Args:
-            fn: The function to call.
-            *args: Its arguments.
-            name: The task's name: on its handle, thread, process and logs.
-            token: The token the task's derives from, instead of the spawning
-                task's or the runtime's.
-            done: A channel the task's TaskDone is sent on as it ends. The
-                task is detached: not waited for, its failure sent, not logged.
-            process: Call *fn* in a child process: *fn* and *args* are
-                pickled, the result or exception comes back pickled. An async
-                function runs on a loop of the child's own.
-            derive_lg: Suffix of a logger of the task's own, derived from the
-                runtime's, as this_task().lg.
+            token: The token the task's derives from, if not the spawner's.
+            done: A channel the task's TaskDone is sent on; detaches the task.
+            process: Call *fn* in a child process; arguments and outcome are pickled.
+            derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
-            TypeError: If *name* or *derive_lg* is not a string, or *fn* is an
-                async generator function.
-            ValueError: If *derive_lg* is empty.
             RuntimeError: If the runtime is not running.
         """
         name = _task_name(name)
@@ -163,8 +145,8 @@ class _Runtime:
         return Task._of(self, t)
 
     def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int | None:
-        """Refuse an async generator function (TypeError); the new task's id
-        if it is taken before spawn() holds the lock, else None."""
+        """The new task's id if taken before spawn() holds the lock, else None;
+        TypeError for an async generator function."""
         if _makes_async_gen(fn):
             raise TypeError(
                 "an async generator function has no result to wait for: "
@@ -182,10 +164,7 @@ class _Runtime:
         process: bool,
         derive_lg: str | None,
     ) -> _Task:
-        """The task that calls *fn*: on the loop if its call makes a coroutine
-        (a coroutine function, or an object whose __call__ is one), else on a
-        thread. It logs through the runtime's logger, or one derived with
-        *derive_lg*. A runtime that starts processes overrides this."""
+        """The task for *fn*: on the loop if it makes a coroutine, else on a thread."""
         assert not process, "refused by _reserved_id()"
         lg = (
             self._lg if derive_lg is None else LoggerFactory.derive(self._lg, derive_lg)
@@ -197,15 +176,13 @@ class _Runtime:
         return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, token)
 
     def _take_task_id(self) -> int:
-        """The next task id, under the lock: one counter for the tasks here
-        and in every process task's child, never reused (ints do not wrap)."""
+        """The next task id, never reused; under the lock."""
         task_id = self._next_task_id
         self._next_task_id += 1
         return task_id
 
     def _launch(self, t: _Task) -> None:
-        """Launch *t*; under the lock. A task the loop refuses leaves the
-        runtime and its token the tree."""
+        """Launch *t*, under the lock; one that fails to launch leaves the runtime."""
         try:
             t.launch()
         except BaseException:
@@ -223,16 +200,12 @@ class _Runtime:
         return _outcome(t)
 
     def _join(self, t: _Task, timeout: float | None) -> bool:
-        """Task.join(): block until *t* has ended; False if it is still
-        running after *timeout*. Its outcome is not looked at."""
+        """Task.join(): block until *t* has ended; False if it runs past *timeout*."""
         return self._block(t, self._check_wait(t, outcome=False), timeout)
 
     def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
-        """Whether *t* has ended, for a wait about to begin. Refused in *t*'s
-        own context: its own thread, or a worker it handed its context to
-        (asyncio.to_thread()), which *t* waits for in turn. A wait for its
-        *outcome* is refused once *t* is detached: that went to its done Chan
-        or the log."""
+        """Whether *t* has ended, for a wait about to begin; RuntimeError for a
+        wait in *t*'s own context, or for the *outcome* of a detached task."""
         if _in_task(t):
             raise RuntimeError(f"task {t.id} cannot wait for itself")
         with self._lock:
@@ -267,9 +240,7 @@ class _Runtime:
         return await self._until_ended(t, timeout)
 
     async def _until_ended(self, t: _Task, timeout: float | None) -> bool:
-        """Await on the caller's loop until *t* has ended, which a wake from
-        _on_end() resumes, or *timeout* seconds have passed; False then.
-        Cancelled, it leaves no wake behind."""
+        """Await until *t* has ended; False if *timeout* seconds pass first."""
         # t.ended is read without the lock: set once, under it, and never
         # cleared. One that ends right after the first read is caught by
         # _wake_when_ended(), which wakes at once
@@ -280,19 +251,16 @@ class _Runtime:
     def _wake_when_ended(
         self, t: _Task, wake: Callable[[], None]
     ) -> Callable[[], None]:
-        """Call *wake*, a wait's, once *t* is marked ended: after the hooks
-        of _when_ended(), so that a wait resumes to all they did. At once if
-        it has ended already. Returns what unregisters it."""
+        """Call *wake* once *t* is marked ended; returns what unregisters it."""
         return self._at_end(t, _Wake(wake))
 
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
-        """Task._when_ended(): call *fn* as *t* ends, before it is marked
-        ended; at once if it has ended already. Returns its unregister."""
+        """Task._when_ended(): call *fn* as *t* ends, before it is marked ended."""
         return self._at_end(t, fn)
 
     def _at_end(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
-        """Register *fn*, a hook or a _Wake, for *t*'s end; called at once if
-        *t* has ended. Returns what unregisters it."""
+        """Register *fn* for *t*'s end, calling it now if *t* has ended; returns
+        what unregisters it."""
         with self._lock:
             if not t.ended:
                 if t.wakes is None:
@@ -309,8 +277,7 @@ class _Runtime:
                 t.wakes.remove(fn)
 
     def _detach(self, t: _Task) -> None:
-        """Task.detach(): nobody waits for *t*; its failure is logged, now if
-        it has ended, else by _on_end()."""
+        """Task.detach(): nobody waits for *t*; its failure is logged."""
         with self._lock:
             if t.detached:
                 return
@@ -322,10 +289,8 @@ class _Runtime:
     # -- a task's end -------------------------------------------------------
 
     def _on_end(self, t: _Task) -> None:
-        """Once *t*'s call has ended: forget it, call the hooks registered
-        for its end (_when_ended()) in the order registered, mark it ended,
-        wake the waits for it, then, if it is detached, send its end on its
-        *done*, or log its failure if it has none."""
+        """Once *t*'s call has ended: run its end hooks, mark it ended, wake its
+        waits and, if it is detached, send its TaskDone or log its failure."""
         with self._lock:
             self._tasks.pop(t.id, None)
         wakes, detached = self._end_after_hooks(t)
@@ -339,12 +304,8 @@ class _Runtime:
         self._send_done(t.done_chan, TaskDone(t.id, t.name, t.result, _error(t)))
 
     def _end_after_hooks(self, t: _Task) -> tuple[list[_Wake], bool]:
-        """Call *t*'s hooks, then mark it ended, so whoever sees the end sees
-        what the hooks did. A hook registered meanwhile is called too.
-
-        Returns:
-            The wakes of the waits for *t*, and whether it is detached.
-        """
+        """Call *t*'s hooks, then mark it ended; returns the wakes of its waits
+        and whether it is detached."""
         wakes: list[_Wake] = []
         while True:
             with self._lock:
@@ -359,9 +320,7 @@ class _Runtime:
                     self._call_end_hook(t, entry)
 
     def _call_end_hook(self, t: _Task, fn: Callable[[], None]) -> None:
-        """Call *fn*, registered for *t*'s end. It must not raise; one that
-        does is logged, so the end still reaches the functions after it and
-        the done Chan."""
+        """Call *fn*, registered for *t*'s end; an exception is logged."""
         try:
             fn()
         except Exception as e:
@@ -371,10 +330,7 @@ class _Runtime:
             )
 
     def _send_done(self, chan: Chan[TaskDone], end: TaskDone) -> None:
-        """Send *end* without waiting: a full channel gets it from the loop,
-        once it has room. A proxy gets a snapshot taken now, sent from the
-        loop: its send is a call to the channel's home, which must not block
-        the ending thread."""
+        """Send *end* without waiting: a full channel gets it from the loop."""
         if isinstance(chan, _ChanProxy):
             self._send_on_loop(chan, _snapshot(end))
             return
@@ -415,13 +371,13 @@ class _Runtime:
     # -- flush --------------------------------------------------------------
 
     def flush(self, timeout: float | None = None) -> None:
-        """Wait up to *timeout* seconds (the config's stop_timeout if None)
-        for the tasks told to stop, then hard-stop those still running, as
-        Task.kill() does, and log each. Tasks not told to stop are left alone.
+        """Wait for the tasks told to stop, then hard-stop those still running.
+
+        Waits up to *timeout* seconds, the config's stop_timeout if None. Tasks
+        not told to stop are left alone.
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
-            ValueError: If *timeout* is negative.
             RuntimeError: If called on the runtime's loop thread.
         """
         if self._host.on_loop_thread():
@@ -435,12 +391,8 @@ class _Runtime:
         self._raise_for(self._flush(told, time.monotonic() + timeout))
 
     def _flush(self, told: list[_Task], deadline: float) -> list[_Task]:
-        """Wait until *deadline* for *told*, tasks told to stop, hard-stop
-        those still running and log each that ended on it.
-
-        Returns:
-            The tasks still running KILL_SETTLE seconds after their hard stop.
-        """
+        """Wait until *deadline* for *told*, hard-stop those still running, and
+        return the ones still running KILL_SETTLE seconds later."""
         late = _unjoined(told, deadline)
         for t in late:
             t.hard_stop()
@@ -454,30 +406,26 @@ class _Runtime:
         return left
 
     def _raise_for(self, left: list[_Task]) -> None:
-        """Raise TaskStopError for *left*, tasks their hard stop did not end,
-        if there are any."""
+        """Raise TaskStopError for *left*, if there are any."""
         if left:
             raise TaskStopError(tuple(Task._of(self, t) for t in left))
 
     # -- shutdown -----------------------------------------------------------
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Tell every task to stop, flush them as flush(*timeout*) does, and
-        close the runtime, whatever the tasks did. A second call returns at
+        """Tell every task to stop, flush(*timeout*), and close the runtime.
+
+        The runtime is closed whatever the tasks did. A second call returns at
         once.
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
-            ValueError: If *timeout* is negative.
             RuntimeError: If called on the runtime's loop thread.
-            BaseException: A KeyboardInterrupt or exit from a stop callback,
-                once the shutdown is done.
         """
         self._raise_for(self._shutdown(timeout))
 
     def _shutdown(self, timeout: float | None) -> list[_Task]:
-        """shutdown(), returning the tasks their hard stop did not end
-        instead of raising for them."""
+        """shutdown(), returning the tasks left running instead of raising."""
         if self._host.on_loop_thread():
             raise RuntimeError("Runtime.shutdown() on the loop thread would block it")
         if timeout is None:
@@ -508,10 +456,7 @@ class _Runtime:
         return left
 
     def _close(self, deadline: float) -> None:
-        """Stop the loop, then rt-io (_stop_io()), then the relay, which gets
-        what is left of the budget until *deadline*, at least IO_STOP_FLOOR,
-        for the children's records rt-io delivered. Each is stopped however
-        the one before it ended."""
+        """Stop the loop, then rt-io, then the relay, each however the last ended."""
         try:
             self._host.stop(max(0.0, deadline - time.monotonic()))
         finally:
@@ -521,23 +466,18 @@ class _Runtime:
                 self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
     def _shutdown_logging(self) -> None:
-        """shutdown() where another error is on its way out and must stay
-        the one raised: a task its hard stop did not end is logged."""
+        """shutdown() that logs the tasks left running instead of raising for them."""
         for t in self._shutdown(None):
             self._lg.warning(
                 "task did not stop", extra={"task_id": t.id, "task_name": t.name}
             )
 
     def _on_close(self) -> None:
-        """shutdown() has begun, once: what the runtime holds besides its
-        tasks lets go of it. Nothing here."""
+        """Called once as shutdown() begins. Nothing here."""
 
     def _stop_tokens(self, running: list[_Task]) -> BaseException | None:
-        """Stop the root's token, then each of *running*'s own: a task spawned
-        by another runtime's task derives from that task's token, outside the
-        root's tree. Ctrl-C out of one stop (a callback's, on the main thread)
-        skips none of the others; the first is returned, for shutdown() to
-        raise once it is done."""
+        """Stop the root's token and each of *running*'s; returns the first
+        exception a stop raised, None if none did."""
         interrupt: BaseException | None = None
         for token in [self._root, *(t.token for t in running)]:
             try:
@@ -547,6 +487,4 @@ class _Runtime:
         return interrupt
 
     def _stop_io(self, deadline: float) -> None:
-        """Stop rt-io, if this runtime owns it, in what is left of the budget
-        until *deadline*. A child's runtime leaves rt-io to the child, which
-        sends its outcome there after: nothing here."""
+        """Stop rt-io by *deadline*, if this runtime owns it. Nothing here."""

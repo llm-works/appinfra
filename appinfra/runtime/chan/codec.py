@@ -1,19 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The link codec: an endpoint's payloads, with the Chans in them crossing
-as references to their homes, so the side that decodes gets the same Chan,
-not a copy.
+"""The link codec: pickles an endpoint's payloads, the Chans in them crossing
+as references to their homes.
 
-A Chan homed on the side that encodes crosses as ("h", id) and arrives as a
-proxy, one per id; a proxy of this link crosses as ("b", id) and arrives as
-the Chan itself. A proxy of another link, and a Chan made with
-process=False, are refused.
-
-Each ("h", id) is a handing over the home counts (Home.register()); the
-decoding side counts what it received per proxy, and once the proxy is gone
-a Release of that many lets the home drop the Chan. Frames are posted and
-decoded in order, so a Release never overtakes a reference."""
+A Chan homed on the encoding side arrives as a proxy, one per Chan; a proxy
+of this link arrives back as the Chan itself. A proxy of another link, and a
+Chan made with process=False, are refused."""
 
 from __future__ import annotations
 
@@ -38,15 +31,12 @@ _BACK = "b"  # going back to its home, the side that decodes it
 
 
 class Side(Caller, Protocol):
-    """This process's end of the link, as the codec uses it: its calls, for
-    the proxies it makes, its home, for the Chans it hands across, and the
-    release of a proxy gone."""
+    """This process's end of the link, as the codec uses it."""
 
     home: Home
 
     def release(self, object_id: int, count: int) -> None:
-        """Post a Release of *count* handings over of *object_id*. Called by
-        a finalizer, at any point of any thread: it must take no lock."""
+        """Post a Release of *count* handings over of *object_id*; takes no lock."""
 
 
 class _Imported:
@@ -60,12 +50,10 @@ class _Imported:
 
 
 class LinkCodec(Codec):
-    """The codec of one endpoint, *side*: references for the Chans in its
-    payloads, both ways."""
+    """The codec of one endpoint: the Chans in its payloads as references."""
 
     def __init__(self, side: Side) -> None:
-        """The codec of *side*; its home is read as it encodes, so it may be
-        made after the codec."""
+        """The codec of *side*, whose home may be set after the codec is made."""
         self._side = side
         self._lock = threading.Lock()  # guards _proxies and _imported
         # The proxy of each object while it lives, and what it received: an
@@ -80,8 +68,7 @@ class LinkCodec(Codec):
         )
 
     def encode(self, value: Any) -> bytes:
-        """*value* as bytes, its Chans as references. An encoding that
-        fails hands nothing over: the Chans it registered are counted back.
+        """*value* as bytes, its Chans as references.
 
         Raises:
             TypeError: If *value* holds a Chan made with process=False, or a
@@ -102,8 +89,7 @@ class LinkCodec(Codec):
         return buffer.getvalue()
 
     def decode(self, data: bytes) -> Any:
-        """The value *data* encodes, from the other side; each Chan homed
-        there counted as a handing over its proxy received.
+        """The value *data*, from the other side, encodes.
 
         Raises:
             ClosedError: If a Chan coming back is no longer held at its home.
@@ -112,9 +98,7 @@ class LinkCodec(Codec):
         return _Unpickler(io.BytesIO(data), self).load()
 
     def _proxy(self, object_id: int) -> _ChanProxy[Any]:
-        """The proxy of the object *object_id* homed on the other side, one
-        handing over more received: the same proxy while it lives, else a new
-        one, whose finalizer releases what it received."""
+        """The proxy of *object_id*, one per object, one more handing over counted."""
         with self._lock:
             proxy = self._proxies.get(object_id)
             if proxy is not None:
@@ -129,11 +113,7 @@ class LinkCodec(Codec):
         return proxy
 
     def _homed(self, object_id: int) -> Chan[Any]:
-        """The Chan *object_id* homed here.
-
-        Raises:
-            ClosedError: If it is no longer held: released, or the link ended.
-        """
+        """The Chan *object_id* homed here; ClosedError if no longer held."""
         chan = self._side.home.exported(object_id)
         if chan is None:
             raise ClosedError("channel released or closed")
@@ -141,8 +121,7 @@ class LinkCodec(Codec):
 
 
 class _Pickler(pickle.Pickler):
-    """Keeps each Chan in the value as a reference, and the ids it handed
-    over, to count them back if the encoding fails."""
+    """Pickles each Chan as a reference, recording the ids it handed over."""
 
     def __init__(self, file: io.BytesIO, codec: LinkCodec) -> None:
         """Pickle into *file* for *codec*."""
@@ -151,12 +130,7 @@ class _Pickler(pickle.Pickler):
         self.handed: list[int] = []
 
     def persistent_id(self, obj: Any) -> tuple[str, int] | None:
-        """A Chan's reference; None for anything else, pickled as usual.
-
-        Raises:
-            TypeError: For a Chan made with process=False, or a proxy of
-                another link.
-        """
+        """A Chan's reference; None for anything else, pickled as usual."""
         if not isinstance(obj, Chan):
             return None
         if isinstance(obj, _ChanProxy):
@@ -182,12 +156,7 @@ class _Unpickler(pickle.Unpickler):
         self._codec = codec
 
     def persistent_load(self, pid: Any) -> Chan[Any]:
-        """The Chan *pid* refers to.
-
-        Raises:
-            ClosedError: If a Chan homed here is no longer held.
-            pickle.UnpicklingError: For a reference of no known kind.
-        """
+        """The Chan *pid* refers to."""
         kind, object_id = pid
         if kind == _HOMED:
             return self._codec._proxy(object_id)
@@ -197,6 +166,5 @@ class _Unpickler(pickle.Unpickler):
 
 
 def _release(side: Side, object_id: int, imported: _Imported) -> None:
-    """Finalizer of a proxy: release the handings over it received. Runs
-    wherever the proxy is collected; Side.release() takes no lock."""
+    """Finalizer of a proxy: release the handings over it received."""
     side.release(object_id, imported.count)

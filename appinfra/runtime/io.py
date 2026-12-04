@@ -3,15 +3,9 @@
 
 """rt-io: one thread that serves a process's runtime communication.
 
-A selector waits on its connections, on descriptors watched until readable
-(a child's sentinel), and on timers. A connection (Conn) carries frames, a
-4-byte big-endian length and a payload, over a non-blocking AF_UNIX socket.
-Frames and a connection's end go to callbacks on the thread, which must not
-block: a callback that waits holds every connection.
-
-Any thread may send, close and set timers: the work is handed to the thread
-through a queue and a wake socket. A sender off the thread waits while its
-connection holds more than HIGH_WATER unwritten bytes. Internal."""
+It serves framed connections (Conn), descriptors watched until readable, and
+timers. Callbacks run on the thread and must not block; any thread may send,
+close and set timers. Internal."""
 
 from __future__ import annotations
 
@@ -85,9 +79,7 @@ class Timer:
     )
 
     def cancel(self) -> bool:
-        """Stop the callback from running; from any thread. True if it will
-        not run, and the callback is let go at once, with what it holds;
-        False if the thread had already claimed it to run (or it ran)."""
+        """Stop the callback from running; False if the thread already claimed it."""
         with self._lock:
             if self._claimed:
                 return False
@@ -106,10 +98,8 @@ class Timer:
 
 @dataclass(eq=False)
 class Watch:
-    """A file descriptor watched until it is readable, as a child process's
-    sentinel is once it exits; from IO.watch(). One of its callbacks runs,
-    once, on the thread: *on_ready* when it is readable, *on_shut* if the
-    thread ends first."""
+    """A file descriptor watched until it is readable; from IO.watch(). One of
+    its callbacks runs, once, on the thread."""
 
     fd: int
     on_ready: Callable[[], None]
@@ -117,9 +107,8 @@ class Watch:
 
 
 class IO:
-    """The thread and its selector: the connections it serves, the
-    descriptors it watches, its timers, and the callbacks other threads hand
-    it. start() it before use."""
+    """The rt-io thread: its connections, watches, timers and handed-in
+    callbacks. start() it before use."""
 
     def __init__(self, lg: Logger) -> None:
         """A thread not yet started, logging a callback's failure on *lg*."""
@@ -155,12 +144,7 @@ class IO:
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        """End the thread: every connection closes at once, its unwritten
-        frames dropped, and timers not yet claimed to run do not run (one the
-        thread claimed before this call may). Off the thread, waits
-        up to *timeout* seconds for it to end; on it (from a callback), the
-        thread ends once the callback returns. open() after it raises
-        ClosedError."""
+        """End the thread, closing every connection; wait *timeout* seconds at most."""
         with self._lock:
             self._stopped = True
             self.call_soon(self._stop)
@@ -172,9 +156,8 @@ class IO:
         return threading.current_thread() is self._thread
 
     def call_soon(self, fn: Callable[[], None]) -> None:
-        """Run *fn* on the thread, after the callbacks handed it before; from
-        any thread, without waiting. Once the thread has ended, *fn* is
-        dropped: nothing would run it."""
+        """Run *fn* on the thread, from any thread, without waiting; dropped once
+        the thread has ended."""
         if self._ended:
             return
         self._calls.put(fn)
@@ -188,18 +171,14 @@ class IO:
             self._wake_w.send(b"\0")
 
     def call_at(self, when: float, fn: Callable[[], None]) -> Timer:
-        """Run *fn* on the thread once time.monotonic() reaches *when*; from
-        any thread. Timers due together run in the order they were set: every
-        timer reaches the heap through the call queue, set on the thread or
-        not."""
+        """Run *fn* on the thread once time.monotonic() reaches *when*."""
         timer = Timer(when, next(self._seq), fn)
         self.call_soon(lambda: self._push(timer))
         return timer
 
     def at_shut(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Run *fn* once the thread ends, on it, after every connection and
-        watch is shut; now, on the caller's thread, if it has ended. Returns
-        a function that unregisters *fn*."""
+        """Run *fn* once the thread ends, or now if it has; returns a function
+        that unregisters *fn*."""
         key = object()
         with self._lock:
             if self._at_shut is not None:
@@ -209,10 +188,7 @@ class IO:
         return _nothing
 
     def _run_at_shut(self) -> None:
-        """Thread, at its end: run the at_shut() callbacks in the order given,
-        each claimed under _lock as it runs, so one unregistered meanwhile,
-        by a callback before it or another thread, does not run. Once none
-        is left, at_shut() runs its callback at once."""
+        """Thread, at its end: run the at_shut() callbacks in the order given."""
         while True:
             with self._lock:
                 if not self._at_shut:
@@ -229,12 +205,7 @@ class IO:
                 self._at_shut.pop(key, None)
 
     def _push(self, timer: Timer) -> None:
-        """Thread: put *timer* on the heap. Once the heap has doubled since
-        it was last rebuilt, it is rebuilt without the cancelled timers: a
-        cancelled one behind a live one due sooner is otherwise kept until
-        its own time, and timers cancelled long before they are due (calls
-        that settle) would pile up. Amortized: at most twice the timers
-        live, or _COMPACT_MIN."""
+        """Thread: put *timer* on the heap, dropping cancelled timers as it grows."""
         heapq.heappush(self._timers, timer)
         if len(self._timers) >= self._compact_at:
             # A cancel racing this read is seen at the next rebuild, or as
@@ -244,13 +215,8 @@ class IO:
             self._compact_at = max(_COMPACT_MIN, 2 * len(self._timers))
 
     def open(self, sock: socket.socket, on_frame: OnFrame, on_close: OnClose) -> Conn:
-        """Serve *sock*, a stream socket: each frame read goes to *on_frame*,
-        and its end, once, to *on_close*, both on the thread and given the
-        Conn returned here. The first frame can come before this returns.
-
-        Raises:
-            ClosedError: If stop() was called; *sock* stays the caller's.
-        """
+        """Serve *sock*: each frame goes to *on_frame* and its end, once, to
+        *on_close*; ClosedError if stop() was called."""
         with self._lock:
             if self._stopped:
                 raise ClosedError("rt-io stopped")
@@ -260,9 +226,7 @@ class IO:
         return conn
 
     def _register(self, conn: Conn) -> None:
-        """Thread: start reading *conn*, unless it closed meanwhile. One the
-        selector refuses (epoll's watch limit, say) closes at once: it is
-        never in _conns, so nothing unregisters it."""
+        """Thread: start reading *conn*, unless it closed meanwhile."""
         with self._lock:
             self._pending.discard(conn)
         if conn._state is _CLOSED:
@@ -278,14 +242,8 @@ class IO:
     def watch(
         self, fd: int, on_ready: Callable[[], None], on_shut: Callable[[], None]
     ) -> None:
-        """Watch *fd* until it is readable, then stop: *on_ready* runs then,
-        or *on_shut* if the thread ends first, or the selector refuses *fd*;
-        one of them, once, on the thread. *fd* stays the caller's, open until
-        one has run.
-
-        Raises:
-            ClosedError: If stop() was called.
-        """
+        """Watch *fd* until readable: *on_ready* runs then, or *on_shut* if the
+        thread ends first; ClosedError if stop() was called."""
         with self._lock:
             if self._stopped:
                 raise ClosedError("rt-io stopped")
@@ -294,9 +252,7 @@ class IO:
             self.call_soon(lambda: self._register_watch(watch))
 
     def _register_watch(self, watch: Watch) -> None:
-        """Thread: start watching *watch*'s descriptor; one the selector
-        refuses (closed, already held, or epoll's limit) is shut at once,
-        and what it already held goes on."""
+        """Thread: start watching *watch*'s descriptor; shut at once if refused."""
         with self._lock:
             self._pending_watches.discard(watch)
         try:
@@ -308,8 +264,7 @@ class IO:
         self._watches.add(watch)
 
     def _ready(self, watch: Watch) -> None:
-        """Thread: *watch*'s descriptor is readable: stop watching it, then
-        run its callback."""
+        """Thread: stop watching *watch*'s readable descriptor, and run on_ready."""
         self._watches.discard(watch)
         self._selector.unregister(watch.fd)
         self._guarded(watch.on_ready)
@@ -329,8 +284,7 @@ class IO:
         self._stopping = True
 
     def _run(self) -> None:
-        """Thread: wait, then serve what is ready, the calls handed in, and
-        the timers due, until stopped."""
+        """Thread: serve ready sockets, calls and due timers until stopped."""
         try:
             while not self._stopping:
                 for key, events in self._selector.select(self._timeout()):
@@ -342,8 +296,7 @@ class IO:
             self._shut()
 
     def _timeout(self) -> float | None:
-        """Seconds to wait: until the next timer is due, at most _MAX_WAIT;
-        None with none."""
+        """Seconds until the next timer is due, at most _MAX_WAIT; None with none."""
         while self._timers and self._timers[0].cancelled:
             heapq.heappop(self._timers)
         if not self._timers:
@@ -371,16 +324,12 @@ class IO:
             conn._on_writable()
 
     def _run_calls(self) -> None:
-        """Thread: the callbacks handed in so far; one handed in by them
-        runs next round."""
+        """Thread: run the callbacks handed in so far."""
         for _ in range(self._calls.qsize()):
             self._guarded(self._calls.get_nowait())
 
     def _run_timers(self) -> None:
-        """Thread: the timers due, in order; none claimed once stop() was
-        called, by a timer of this pass or another thread. The stop check and
-        the claim are one step under _lock, which stop() takes to set
-        _stopped: one claimed before it may still run, none after."""
+        """Thread: run the timers due, in order; none once stop() was called."""
         now = time.monotonic()
         while self._timers and self._timers[0].when <= now:
             timer = heapq.heappop(self._timers)
@@ -402,8 +351,7 @@ class IO:
             self._lg.warning("rt-io callback failed", extra={"exception": e})
 
     def _drain_calls(self) -> None:
-        """Release the calls queued that will not run; from any thread, once
-        the thread has ended."""
+        """Release the queued calls that will not run, once the thread has ended."""
         while True:
             try:
                 self._calls.get_nowait()
@@ -411,9 +359,7 @@ class IO:
                 return
 
     def _shut(self) -> None:
-        """Thread, at its end, however it came: refuse new connections and
-        watches, then close every connection, shut every watch, run the
-        at_shut() callbacks, and close the selector."""
+        """Thread, at its end: close every connection and shut every watch."""
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
@@ -467,14 +413,8 @@ class Conn:
         self.closed = threading.Event()  # set once the connection has closed
 
     def send(self, payload: bytes) -> None:
-        """Queue a frame of *payload*; its frames reach the peer in the order
-        sent. Off the thread, waits while more than HIGH_WATER bytes are
-        queued, until they fall to LOW_WATER or the connection closes.
-
-        Raises:
-            ClosedError: If the connection is closing or closed.
-            ValueError: If *payload* is longer than MAX_FRAME.
-        """
+        """Queue a frame of *payload*, waiting off the thread while HIGH_WATER
+        bytes are queued; ClosedError if the connection is closing or closed."""
         size = len(payload)
         if size > MAX_FRAME:
             raise ValueError(f"frame of {size} bytes exceeds {MAX_FRAME}")
@@ -493,9 +433,7 @@ class Conn:
                     self._cond.wait()
 
     def close(self) -> None:
-        """Close the connection once the frames queued so far are written;
-        idempotent. A send after it raises ClosedError; the peer reads every
-        frame sent before it, then its end. closed is set once done."""
+        """Close once the frames queued so far are written; idempotent."""
         with self._cond:
             if self._state is not _OPEN:
                 return
@@ -529,8 +467,7 @@ class Conn:
         self._deliver_frames()
 
     def _deliver_frames(self) -> None:
-        """Thread: each whole frame in _in to on_frame, then drop their bytes
-        at once: one deletion per read, not one per frame."""
+        """Thread: hand each whole frame in _in to on_frame, then drop their bytes."""
         buf, start = self._in, 0
         while len(buf) - start >= _HEADER.size:
             (size,) = _HEADER.unpack_from(buf, start)
@@ -549,9 +486,7 @@ class Conn:
         del buf[:start]
 
     def _on_writable(self) -> None:
-        """Thread: write queued bytes until the socket takes no more, up to
-        _GATHER chunks per write, a frame's header with its payload. A write
-        can end anywhere in a frame: the peer's reads reassemble it."""
+        """Thread: write queued bytes until the socket takes no more."""
         written = 0
         while self._out:
             # Indexing, not iterating: send() appends from other threads
@@ -571,8 +506,7 @@ class Conn:
         self._wrote(written)
 
     def _consume(self, n: int) -> None:
-        """Thread: drop the *n* bytes just written from the front of _out; a
-        chunk written in part is resumed from _sent."""
+        """Thread: drop the *n* bytes just written from the front of _out."""
         while n:
             left = len(self._out[0]) - self._sent
             if n < left:
@@ -583,8 +517,7 @@ class Conn:
             self._sent = 0
 
     def _wrote(self, written: int) -> None:
-        """Thread: account for *written* bytes; stop writing once nothing is
-        queued, and close then if a close waits for it."""
+        """Thread: account for *written* bytes; close if a close waited for them."""
         with self._cond:
             self._buffered -= written
             if self._buffered <= LOW_WATER:
@@ -600,10 +533,7 @@ class Conn:
                 self._io._interest(self, writing=False)
 
     def _read_rest(self) -> None:
-        """Thread: a write failed, the peer most likely gone: deliver the
-        frames it sent before it went, which the socket still holds unread.
-        The selector can see the socket writable before those bytes come,
-        so the write can come first."""
+        """Thread: after a failed write, deliver the frames the socket still holds."""
         while self._state is not _CLOSED:
             try:
                 data = self._sock.recv(_CHUNK)
@@ -615,8 +545,7 @@ class Conn:
             self._deliver_frames()
 
     def _lost(self) -> None:
-        """Thread: the peer is gone or the socket failed: close now, dropping
-        what was not written."""
+        """Thread: the peer is gone or the socket failed: close now."""
         if self._state is not _CLOSED:
             self._finish()
 

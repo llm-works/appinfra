@@ -38,8 +38,7 @@ class Lazy:
     """Deferred value resolved from a module qualname + config in the subprocess.
 
     The child imports the factory and calls it, so what the factory builds
-    (closures, live resources) is made in the child, never pickled from the
-    parent: ``forkserver`` and ``spawn`` pickle a process's arguments.
+    is made in the child, never pickled from the parent.
 
     Fields:
         factory: A callable to import, as ``"pkg.mod:build_health"``.

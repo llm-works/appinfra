@@ -26,12 +26,7 @@ _generation = 0
 
 
 def _after_fork_in_child() -> None:
-    """A fork copies the parent's state as it is.
-
-    _lock, held by another thread at that moment, would stay held in the child,
-    where that thread does not exist. Callbacks registered on tokens belong to
-    the parent's waiters, which do not exist in the child either: running them
-    there could block for good on a lock the fork copied held."""
+    """Give the child a new lock, and drop the callbacks copied from its parent."""
     global _lock, _generation
     _lock = threading.Lock()
     _generation += 1
@@ -83,9 +78,8 @@ class StopToken:
     def __reduce__(
         self,
     ) -> tuple[Callable[[StopToken | None], StopToken], tuple[StopToken | None]]:
-        """Pickle as a new token, not stopped: a token signals within one
-        process. A derived token arrives derived from a new copy of its
-        parent; only the chain to the root comes along."""
+        """Pickle as a new token, not stopped: a derived one arrives derived
+        from a new copy of its parent."""
         return (_unpickle, (self._parent,))
 
     def is_set(self) -> bool:
@@ -93,12 +87,7 @@ class StopToken:
         return self._stopped
 
     def stop(self) -> None:
-        """Stop the token and every token derived from it. Idempotent.
-
-        The whole tree is stopped, by a worklist, before any callback runs.
-        A callback's error goes to threading.excepthook and the others still
-        run; on the main thread a KeyboardInterrupt or exit is raised once
-        all have."""
+        """Stop the token and every token derived from it. Idempotent."""
         callbacks: list[Callable[[], None]] = []
         pending = [self]
         while pending:
@@ -120,11 +109,7 @@ class StopToken:
         _run(callbacks)
 
     def wait(self, timeout: float | None = None) -> bool:
-        """Block until the token is stopped or *timeout* seconds pass.
-
-        Returns:
-            True if the token is stopped.
-        """
+        """Wait up to *timeout* seconds for the stop; True if the token is stopped."""
         if self._stopped:
             return True
         with _lock:
@@ -136,24 +121,12 @@ class StopToken:
         return event.wait(timeout)
 
     async def stopped(self, timeout: float | None = None) -> bool:
-        """wait() for a coroutine, on any event loop, which runs meanwhile:
-        until the token is stopped or *timeout* seconds pass. With a *timeout*
-        of 0 it answers at once, as is_set() does. Cancelled, it leaves
-        nothing behind.
-
-        Returns:
-            True if the token is stopped.
-        """
+        """wait() for a coroutine, on any event loop: True if the token is stopped."""
         return await _until(self._on_stop, lambda: self._stopped, timeout)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Call *fn* once when the token is stopped, on the thread that calls
-        stop(); at once if it is stopped already. *fn* must be short and not
-        block. For the runtime's own waits.
-
-        Returns:
-            A function that unregisters *fn*; harmless once *fn* has run.
-        """
+        """Call *fn* once when the token is stopped, at once if it is already;
+        returns a function that unregisters *fn*."""
         key = object()
         with _lock:
             if not self._stopped:
@@ -165,13 +138,7 @@ class StopToken:
         return _noop
 
     def _watch(self, watcher: _Watcher) -> None:
-        """Have *watcher* told once when the token is stopped, as a callback
-        of _on_stop() is, without a container for it: one per token, for the
-        task whose own token it is. It is also told in a forked child.
-
-        Raises:
-            RuntimeError: If the token has another watcher.
-        """
+        """Have *watcher* told once when the token is stopped; one per token."""
         with _lock:
             if not self._stopped:
                 if self._watcher is not None and self._watcher is not watcher:
@@ -181,8 +148,7 @@ class StopToken:
         watcher._token_stopped()
 
     def _unwatch(self, watcher: _Watcher) -> None:
-        """Forget *watcher*, if it is the token's: it is not told of a stop
-        after this. One a stop has taken already is still told."""
+        """Forget *watcher*, if it is the token's."""
         with _lock:
             if self._watcher is watcher:
                 self._watcher = None
@@ -194,8 +160,7 @@ class StopToken:
                 self._callbacks[1].pop(key, None)
 
     def _take_callbacks(self) -> list[Callable[[], None]]:
-        """Clear the callbacks; returns those registered in this process.
-        Called under _lock."""
+        """Clear the callbacks, returning those of this process; under _lock."""
         callbacks, self._callbacks = self._callbacks, None
         if callbacks is None or callbacks[0] != _generation:
             return []
@@ -215,9 +180,7 @@ class StopToken:
         return token
 
     def detach(self) -> None:
-        """Leave the parent's tree, so a run that has ended is not kept alive by
-        it; the token keeps its own state. A parent left with no children
-        drops its set: an empty one still costs 216 B for its lifetime."""
+        """Leave the parent's tree, which no longer stops it or keeps it alive."""
         with _lock:
             parent, self._parent = self._parent, None
             if parent is not None and parent._children is not None:
@@ -227,10 +190,7 @@ class StopToken:
 
 
 def _run(callbacks: Iterable[Callable[[], None]]) -> None:
-    """Call each of *callbacks*; one that raises does not keep the rest from
-    running: its error goes to threading.excepthook. On the main thread a
-    KeyboardInterrupt or other non-Exception error is raised once all have
-    run."""
+    """Call each of *callbacks*; one that raises does not keep the rest from running."""
     on_main = threading.current_thread() is threading.main_thread()
     interrupt: BaseException | None = None
     for fn in callbacks:
@@ -246,9 +206,7 @@ def _run(callbacks: Iterable[Callable[[], None]]) -> None:
 
 
 def _report(error: BaseException) -> None:
-    """Report a callback's *error* through threading.excepthook. A hook that
-    raises falls back to sys.excepthook with its own error, as threading does
-    for a failing hook, so the stop's other callbacks still run."""
+    """Report a callback's *error* through threading.excepthook."""
     try:
         threading.excepthook(
             threading.ExceptHookArgs(

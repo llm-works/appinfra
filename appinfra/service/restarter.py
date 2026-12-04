@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Restarter: keeps one service running, spawning it again after it fails,
-as a RestartPolicy says. The runtime itself restarts nothing."""
+"""Restarter: spawns a service again after it fails, per a RestartPolicy."""
 
 from __future__ import annotations
 
@@ -27,11 +26,11 @@ def _nothing() -> None:
 
 
 class Restarter:
-    """Spawns a service, and spawns it again, as a new runner, each time it
-    fails after it ran: after the policy's backoff, up to max_retries; an
-    attempt reaching RUNNING starts the count over. A failed first start is
-    not restarted. Made on a Runtime it spawns a service; made on a Service,
-    in its run, a child of that run.
+    """Spawns a service, and again, as a new runner, each time it fails.
+
+    Restarts follow the policy's backoff, up to max_retries; a failed first
+    start is not restarted. Made on a Runtime it spawns a service; made on a
+    Service, in its run, a child of that run.
 
     Example:
         restarter = Restarter(rt, RestartPolicy(max_retries=5))
@@ -40,13 +39,7 @@ class Restarter:
     """
 
     def __init__(self, where: Runtime | Service, policy: RestartPolicy) -> None:
-        """A restarter spawning into *where*, the runtime or the run of a
-        service.
-
-        Raises:
-            RuntimeError: If *where* is a service not in a runtime here, as
-                Service.spawn() raises.
-        """
+        """A restarter spawning into *where*, a runtime or a service's run."""
         if isinstance(where, Runtime):
             self._rt, self._parent, scope = where, None, where._root
         else:
@@ -73,20 +66,20 @@ class Restarter:
 
     @property
     def active(self) -> bool:
-        """True from spawn() until the service has ended with no restart to
-        follow: while it runs, and while a restart waits out its backoff."""
+        """True from spawn() until the service has ended with no restart to follow."""
         return self._runner is not None and not self._done.is_set()
 
     def wait(self, timeout: float | None = None) -> Any:
-        """Wait until the service has ended with no restart to follow, and
-        return what its last run returned (Runner.result()).
+        """Wait until the service has ended with no restart to follow.
+
+        Returns:
+            What its last run returned, as Runner.result().
 
         Raises:
             TimeoutError: If it has not in time.
             StoppedError: If a stop called off the restart that was to follow.
-            Exception: What the runtime refused the restart that was to
-                follow with (a name taken meanwhile: ValueError, ...).
-            As Runner.result() of the last runner.
+            Exception: What the runtime refused a restart with, or what
+                Runner.result() of the last runner raises.
         """
         if not self._done.wait(timeout):
             raise TimeoutError("the service has not ended for good")
@@ -104,8 +97,7 @@ class Restarter:
         isolate: bool = False,
         hooks: tuple[StateHook, ...] = (),
     ) -> Runner:
-        """Spawn *service* where this restarter spawns, *hooks* on this runner
-        and on each restart's.
+        """Spawn *service*, with *hooks* on its runner and on each restart's.
 
         Raises:
             StoppedError: Once the restarter is stopped, or the run it spawns
@@ -141,8 +133,7 @@ class Restarter:
         return runner
 
     def stop_restarts(self) -> None:
-        """Restart no more: a restart waiting out its backoff is not made. The
-        service itself runs on; Runtime.stop_service() stops it."""
+        """Restart no more, not even a restart pending; the service runs on."""
         self._token.stop()
 
     def _on_state(
@@ -155,9 +146,7 @@ class Restarter:
         old: State,
         new: State,
     ) -> None:
-        """The hook on each runner: RUNNING starts the count over; an end
-        with no restart to follow is the end; a failure restarts. Only the
-        current attempt's moves count: an earlier one's are past."""
+        """The hook on each runner: restart or finish on the current one's end."""
         if runner is not self._runner:
             return
         if new == State.RUNNING:
@@ -171,8 +160,7 @@ class Restarter:
             self._restart(service, isolate, hooks)
 
     def _restarts(self, old: State) -> bool:
-        """True if a failure from *old* is restarted: it ran, or an attempt
-        failed, the policy allows another, and no stop was asked of it."""
+        """True if a failure from state *old* is to be restarted."""
         if not self._policy.restart_on_failure or self._token.is_set():
             return False
         if self._runner is not None and self._runner._stop_asked:
@@ -184,9 +172,7 @@ class Restarter:
     def _restart(
         self, service: Service, isolate: bool, hooks: tuple[StateHook, ...]
     ) -> None:
-        """Spawn *service* again once its backoff has passed. A stop from now
-        on calls the restart off, even one that keeps its task from starting:
-        a task whose token is stopped before it begins is never called."""
+        """Spawn *service* again once its backoff has passed, unless stopped."""
         attempts = self._attempts or 0
         self._attempts = attempts + 1
         self._backoff_off = self._token._on_stop(self._call_off)
@@ -228,9 +214,7 @@ class Restarter:
         self._finish()
 
     def _finish(self) -> None:
-        """Supervision is over, no restart to follow: the token leaves the
-        tree it was made in, which would keep it until that tree stops, and
-        wait() returns. Every end comes through here."""
+        """End supervision: detach the token and release wait()."""
         self._token.detach()
         self._done.set()
 

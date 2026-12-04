@@ -4,12 +4,8 @@
 """The home side of a link: the objects this process hands across it, and
 the calls on them that wait.
 
-A call that cannot complete at once is parked in the object as a
-_CallWaiter, beside this process's own waiters: no thread waits for it.
-Settled under the object's lock, exactly once, it posts its Result to the
-endpoint's outbox; its deadline is an rt-io timer. A Cancel ends a pending
-call and changes nothing for a settled one: a call gets one Result, so no
-value is lost or delivered twice."""
+A call that cannot complete at once is parked in its object as a waiter, no
+thread waiting for it; every call gets exactly one Result."""
 
 from __future__ import annotations
 
@@ -32,8 +28,7 @@ from .waiter import Outcome, Waiter
 
 
 class _Export:
-    """An object handed across the link, and how many times: a release
-    counts down the handings over its proxy received."""
+    """An object handed across the link, and how many times."""
 
     __slots__ = ("chan", "count")
 
@@ -44,8 +39,7 @@ class _Export:
 
 
 class _CallWaiter(Waiter):
-    """A call parked in a Chan, waiting there as a thread's waiter would. Its
-    wake() answers the call: under the Chan's lock, so it only queues."""
+    """A call parked in a Chan; its wake() answers the call."""
 
     __slots__ = ("call_id", "chan", "queue", "receiving", "timer", "_home")
 
@@ -57,8 +51,7 @@ class _CallWaiter(Waiter):
         queue: deque[Waiter],
         value: Any = None,
     ) -> None:
-        """A pending waiter for *call* in *queue* of *chan*, carrying *value*
-        if it is a send's."""
+        """A pending waiter for *call* in *queue* of *chan*, with a send's *value*."""
         super().__init__(value)
         self.call_id = call.call_id
         self.chan = chan
@@ -77,17 +70,12 @@ class _CallWaiter(Waiter):
 
 class Home:
     """The objects this process homes for the other side of one link, and the
-    calls of that side parked in them. Made per link and process; handle()
-    takes the frames meant for the home, in the order they arrive."""
+    calls of that side parked in them; handle() takes its frames in order."""
 
     def __init__(
         self, lg: Logger, io: IO, post: Callable[[Result], None], codec: Codec
     ) -> None:
-        """The home side of a link: its Results go out through *post*, which
-        never waits nor raises, and is called under a Chan's lock; each is
-        made ready() before it is sent. The deadlines of its parked calls
-        are timers on *io*. The payloads of its frames are encoded and
-        decoded with *codec*."""
+        """Results go out through *post*, which must neither wait nor raise."""
         self._lg = lg
         self._io = io
         self._post_frame = post
@@ -107,9 +95,7 @@ class Home:
         self._closed = False
 
     def register(self, obj: Chan[Any]) -> int:
-        """Hand *obj* across the link: its id, the same each time, by which
-        the other side's proxy calls it. The home holds it until the proxy
-        has released every handing over, or the link ends."""
+        """Count one handing over of *obj*; its id, the same each time."""
         with self._lock:
             object_id = self._by_object.get(id(obj))
             if object_id is not None:
@@ -134,11 +120,7 @@ class Home:
             self._release(frame)
 
     def close(self) -> None:
-        """The link is ending: drop the objects, and end the parked calls
-        without an answer, as no one is left to read it, their deadlines
-        cancelled. The Results decided before were posted already: they go
-        out ahead of the link's end. The values they carry are out of flight:
-        with the other side gone, none comes back."""
+        """The link is ending: drop the objects, and end the parked calls unanswered."""
         with self._lock:
             self._closed = True
             self._objects.clear()
@@ -152,8 +134,7 @@ class Home:
             chan._kept()
 
     def _call(self, call: Call) -> None:
-        """Run *call* on its object: answered at once if it completes, else
-        parked until its object is ready, its deadline, or a Cancel."""
+        """Run *call* on its object: answered at once, or parked."""
         try:
             _check_valid(call.timeout)  # as the Chan's own calls, before anything
             args = self._codec.decode(call.args)
@@ -177,10 +158,7 @@ class Home:
             self._post(_error(call, e))
 
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
-        """Complete *call*, with its decoded *args*, on *chan* at once,
-        answering it, or leave a waiter for it there, with its deadline,
-        both under one hold of *chan*'s lock. ClosedError if *chan* is
-        closed (and, receiving, drained), or the home is."""
+        """Complete *call* on *chan* at once, or park it; ClosedError if closed."""
         sending = call.op == "send"
         with chan._lock:
             if sending:
@@ -217,15 +195,11 @@ class Home:
         return None if export is None else export.chan
 
     def _release(self, frame: Release) -> None:
-        """Count *frame*'s handings over as released; drop the object once
-        all are. A release counts only the handings over that reached its
-        proxy: one still on its way keeps the object."""
+        """release(), for a Release frame."""
         self.release(frame.object_id, frame.count)
 
     def release(self, object_id: int, count: int) -> None:
-        """Count *count* handings over of *object_id* as released, also for
-        ones that never reached a proxy (an encoding that failed); drop the
-        object once all are."""
+        """Release *count* handings over of *object_id*, dropped once all are."""
         with self._lock:
             export = self._objects.get(object_id)
             if export is None:
@@ -236,10 +210,7 @@ class Home:
                 del self._by_object[id(export.chan)]
 
     def _give_back(self, frame: Return) -> None:
-        """Put the value of *frame* back in its object, received again in its
-        send order. Dropped if the object was released, but decoded even
-        then, so the Chans handed over in it are released. Dropped too if it
-        cannot be decoded: raised here, the failure would end the link."""
+        """Put the value of *frame* back in its object, in its send order."""
         try:
             value = self._codec.decode(frame.value)
         except Exception as e:
@@ -259,10 +230,7 @@ class Home:
                 chan._return(value, frame.seq)
 
     def _track(self, call_id: int, chan: Chan[Any], *, counted: bool) -> None:
-        """The value of the receive *call_id* goes to the other side: in
-        flight on *chan* until a Taken or a Return for it; *counted* already
-        if a parked call was handed it. Under *chan*'s lock. With the link
-        ended, its Result goes nowhere: out of flight at once."""
+        """Mark the value of the receive *call_id* in flight on *chan*."""
         with self._lock:
             closed = self._closed
             if not closed:
@@ -274,28 +242,21 @@ class Home:
             chan._inflight += 1
 
     def _dropped(self, call_id: int) -> None:
-        """The value of the receive *call_id* is out of flight: kept by its
-        caller across the link (Taken), or lost (it could not cross, or its
-        object is gone). Nothing for a call that carried none."""
+        """The value of the receive *call_id* is out of flight: kept, or lost."""
         with self._lock:
             chan = self._handed.pop(call_id, None)
         if chan is not None:
             chan._kept()
 
     def _cancel(self, call_id: int) -> None:
-        """End the parked call *call_id* as cancelled; nothing for one settled
-        or answered already. _leave(), not _gone(): a value handed to a
-        parked receive is in its Result; the proxy gives it back, with a
-        Return, if its caller left."""
+        """End the parked call *call_id* as cancelled, unless settled already."""
         with self._lock:
             waiter = self._parked.get(call_id)
         if waiter is not None:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
 
     def _answer(self, waiter: _CallWaiter) -> None:
-        """Queue the Result of a settled waiter, its deadline cancelled; under
-        its Chan's lock. A cancelled timer lets go of the waiter at once, and
-        rt-io drops it from its heap (IO._push())."""
+        """Post the Result of a settled waiter, its deadline cancelled."""
         if waiter.timer is not None:
             waiter.timer.cancel()
         with self._lock:
@@ -308,16 +269,11 @@ class Home:
             self._post(_result(waiter))
 
     def _post(self, result: Result) -> None:
-        """Post *result* as it is; never waits and never raises: a waker
-        calls this under its Chan's lock, where an error would fail an
-        unrelated call."""
+        """Post *result* as it is; never waits and never raises."""
         self._post_frame(result)
 
     def ready(self, result: Result) -> Result:
-        """*result*, posted by this home, with its payload encoded: as it goes
-        out, outside every lock. A failure fails its call alone. The caller
-        holds *result* until the encoded one is sent, so the Release of a
-        proxy in it is posted after it."""
+        """*result* with its payload encoded; a failure becomes its call's error."""
         try:
             return self._encoded(result)
         except Exception as e:
@@ -326,11 +282,7 @@ class Home:
             return Result(result.call_id, error=self._codec.encode(error))
 
     def _encoded(self, result: Result) -> Result:
-        """*result* with its value or its error encoded. A value that cannot
-        be pickled fails its call in its place, so the results after it still
-        go; the value is lost: the call took it, and it could never cross the
-        link. An error that cannot be pickled crosses as a RuntimeError
-        naming it."""
+        """*result* with its value or error encoded, or an error naming what failed."""
         if result.error is not None:
             try:
                 return replace(result, error=self._codec.encode(result.error))

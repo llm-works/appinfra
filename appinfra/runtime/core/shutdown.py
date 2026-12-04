@@ -16,9 +16,7 @@ IO_STOP_FLOOR = 0.1
 
 
 def _unjoined(tasks: list[_Task], deadline: float) -> list[_Task]:
-    """The *tasks* still running at *deadline*, each waited for until then,
-    on a running loop as well. A task flushing the runtime does not wait for
-    itself."""
+    """The *tasks* still running at *deadline*, each waited for until then."""
     return [
         t
         for t in tasks

@@ -4,11 +4,6 @@
 """
 Measure what async services on one event loop cost: memory per service, the rate a
 Runtime spawns and stops them, and the request/reply rate between two of them.
-
-The memory figure is the net cost of an idle service holding nothing of its own:
-the same services run once as plain asyncio tasks and once spawned into a Runtime,
-and the difference is the framework's. scripts/runtime_bench.py prints the numbers;
-the performance tests assert on them.
 """
 
 from __future__ import annotations
@@ -91,17 +86,12 @@ class Cost:
 
 
 def minimal_maker(lg: Logger) -> ServiceMaker:
-    """A maker of Minimal services sharing one event: for memory, as they then
-    hold nothing of their own."""
+    """A maker of Minimal services sharing one event: for memory measurements."""
     return functools.partial(Minimal, lg, shared=asyncio.Event())
 
 
 def parked_maker(lg: Logger) -> ServiceMaker:
-    """A maker of Minimal services each parked on an event of its own: for rates.
-    Cancelling a waiter of an asyncio.Event removes it from the event's waiters
-    by a linear scan; a stop in reverse start order, as a Runtime's, scans all
-    of one shared event's waiters each time, which would time asyncio, not the
-    framework."""
+    """A maker of Minimal services each parked on an event of its own: for rates."""
 
     def make(i: int, arrivals: Arrivals) -> AsyncService:
         return Minimal(lg, i, arrivals, asyncio.Event())
@@ -112,13 +102,8 @@ def parked_maker(lg: Logger) -> ServiceMaker:
 def spawn_services(
     rt: Runtime, make: ServiceMaker, count: int
 ) -> tuple[list[Runner], float]:
-    """Spawn *count* services made by *make* into *rt* and wait until each run()
-    has started.
-
-    Returns:
-        The runners, and how many services per second were spawned and ran,
-        timed until each run() has started.
-    """
+    """Spawn *count* services into *rt* and wait until each run() has started;
+    returns the runners, and the services started per second."""
     arrivals = Arrivals(count)
     services = [make(i, arrivals) for i in range(count)]
     began = time.perf_counter()
@@ -129,8 +114,7 @@ def spawn_services(
 
 
 def stop_services(rt: Runtime, runners: list[Runner]) -> float:
-    """Stop *runners* in *rt*, one stop_service() each; returns how many per
-    second that took."""
+    """Stop *runners* in *rt* one by one; returns the services stopped per second."""
     began = time.perf_counter()
     for runner in runners:
         rt.stop_service(runner)
@@ -138,13 +122,7 @@ def stop_services(rt: Runtime, runners: list[Runner]) -> float:
 
 
 def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, float]:
-    """spawn() and stop() rates of a Runtime of its own over *count* services
-    made by *make*, independent of each other.
-
-    Returns:
-        Services per second spawned and running, and services stopped per
-        second by one stop(). ValueError if *count* is less than 1.
-    """
+    """Services per second a Runtime of its own spawns, and stops in one stop()."""
     arrivals = Arrivals(count)
     with Runtime(lg) as rt:
         began = time.perf_counter()
@@ -162,8 +140,7 @@ def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, fl
 def start_plain(
     tasks: Tasks, make: ServiceMaker, count: int
 ) -> list[asyncio.Task[None]]:
-    """Run the run() of *count* services made by *make* as plain asyncio tasks on
-    the loop of *tasks*, with no runner, and wait until each has started."""
+    """Run *count* services' run() as plain asyncio tasks on the loop of *tasks*."""
     arrivals = Arrivals(count)
     services = [make(i, arrivals) for i in range(count)]
 
@@ -177,8 +154,7 @@ def start_plain(
 
 
 def end_plain(tasks: Tasks, plain: list[asyncio.Task[None]]) -> None:
-    """Cancel the asyncio tasks *plain* on the loop of *tasks* and wait until they
-    have ended."""
+    """Cancel the asyncio tasks *plain* on the loop of *tasks*, and await their end."""
 
     async def end() -> None:
         for task in plain:
@@ -189,12 +165,7 @@ def end_plain(tasks: Tasks, plain: list[asyncio.Task[None]]) -> None:
 
 
 def _check_idle(runners: list[Runner]) -> None:
-    """Refuse a measurement of services that ended: what a failed one holds
-    (its error and traceback) is not what an idle one costs.
-
-    Raises:
-        RuntimeError: If one of *runners* has failed.
-    """
+    """Raise RuntimeError if one of the measured *runners* has failed."""
     failed = [r for r in runners if r.exception is not None]
     if failed:
         raise RuntimeError(
@@ -204,10 +175,8 @@ def _check_idle(runners: list[Runner]) -> None:
 
 
 def service_cost(tasks: Tasks, rt: Runtime, lg: Logger, count: int) -> Cost:
-    """The net cost of an idle service, over *count* Minimal services run once as
-    plain asyncio tasks on the loop of *tasks* and once spawned into *rt*, each
-    measured warmed (bytes_per_warmed()). Each run has a maker of its own: the
-    event its services share binds to the loop that first waits on it."""
+    """The cost of an idle service, over *count* run as plain asyncio tasks on
+    the loop of *tasks* and again spawned into *rt*."""
     make = minimal_maker(lg)
     plain, aio = bytes_per_warmed(
         lambda: start_plain(tasks, make, count),
@@ -228,8 +197,7 @@ def service_cost(tasks: Tasks, rt: Runtime, lg: Logger, count: int) -> Cost:
 
 
 class _Caller(AsyncService):
-    """Submits *count* requests to a Doubler on the same loop, one at a time,
-    and reports the round trips per second in *rate*."""
+    """Sends *count* requests to a Doubler; reports round trips per second in *rate*."""
 
     def __init__(
         self, lg: Logger, requests: Requests, count: int, rate: Future[float]
@@ -264,12 +232,7 @@ class _Caller(AsyncService):
 
 
 def round_trip_rate(lg: Logger, count: int) -> float:
-    """Round trips per second, *count* of them, from a caller service to a
-    Doubler and back, both on the loop of a Runtime of their own.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """Round trips per second, over *count*, from a caller service to a Doubler."""
     check_count(count)
     requests: Requests = Chan(1)
     rate: Future[float] = Future()

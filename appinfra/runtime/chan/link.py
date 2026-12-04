@@ -1,37 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A link: the duplex channel of frames between two processes that the
-runtime makes for each run of a process task. Objects a process hands across
-it (a Chan made with process=True) stay in that process, their home; the
-other side holds proxies, whose operations reach the home as calls and come
-back as results.
+"""A link: the duplex channel of frames between the two processes of a
+process task's run. A Chan handed across it stays in its process, its home;
+the other side holds a proxy, whose operations reach the home as calls.
 
 Frames:
     Call     proxy -> home   an operation on an object, with its timeout
     Result   home -> proxy   how a call ended: a value, an error, or cancelled
-    Cancel   proxy -> home   the caller gave up: the home answers with the
-                             result already decided, or cancelled, never both
+    Cancel   proxy -> home   the caller gave up waiting
     Return   proxy -> home   a value received for a caller that left, given
                              back to be received again in its send order
-    Taken    proxy -> home   a value received was kept (or dropped): every
-                             receive's value is answered by a Taken or a
-                             Return, and in flight at its home until then
+    Taken    proxy -> home   a value received was kept, or dropped
     Release  proxy -> home   a proxy is gone, with the times its object was
-                             handed to it: dropped there once every handing
-                             over is released
+                             handed to it
     Stop     parent -> child the process task's token stopped
     Report   child -> parent how the task ended, the child's last frame
     Log      child -> parent a record the child logged
-    Ask      child -> parent a request to the parent's runtime: an op, and
-                             its argument (the next task id, say)
-    Answer   parent -> child the answer to the Ask of the same seq: a value,
-                             or why there is none
-
-A frame's payload crosses as bytes, encoded by the sender's Codec: one that
-cannot be decoded fails its own call, while the frame, of plain fields only,
-still arrives. The link is an AF_UNIX socketpair served by each process's
-rt-io (runtime/io.py). Internal: callers use the objects, never the link."""
+    Ask      child -> parent a request to the parent's runtime
+    Answer   parent -> child the answer to the Ask of the same seq
+"""
 
 from __future__ import annotations
 
@@ -45,10 +33,7 @@ from ..io import IO, Conn, OnClose, OnFrame
 
 @dataclass(frozen=True, slots=True)
 class Call:
-    """An operation *op* on the object *object_id*, homed on the other side,
-    with *args*, the encoded tuple of its arguments. *timeout*, relative,
-    becomes a deadline as the home receives the call: the wait is kept
-    there, so a call that timed out took nothing."""
+    """An operation *op* on *object_id* with encoded *args*, waited at the home."""
 
     call_id: int
     object_id: int
@@ -59,10 +44,7 @@ class Call:
 
 @dataclass(frozen=True, slots=True)
 class Result:
-    """How the call *call_id* ended: its *value*, the *error* it raised, or
-    *cancelled* after a Cancel came before any outcome; value and error are
-    encoded once on the link. A value received carries its *seq*, its number
-    in the send order, for a Return."""
+    """How the call *call_id* ended: a *value*, an *error*, or *cancelled*."""
 
     call_id: int
     value: Any = None
@@ -73,10 +55,7 @@ class Result:
 
 @dataclass(frozen=True, slots=True)
 class Return:
-    """*value*, encoded, number *seq* in the send order of the object
-    *object_id*, received by the call *call_id* for a caller that left:
-    received again in its place. Encoded anew by the side giving it back,
-    which decoded it, its Chans with it, as it does every Result."""
+    """An encoded *value* that call *call_id* received, given back at *seq*."""
 
     object_id: int
     value: bytes
@@ -86,9 +65,7 @@ class Return:
 
 @dataclass(frozen=True, slots=True)
 class Taken:
-    """The value the Result of the receive *call_id* carried is kept by its
-    caller, or dropped on the side that received it: no longer in flight at
-    its home, which a Return would otherwise give it back to."""
+    """The value the receive *call_id* carried was kept, or dropped."""
 
     call_id: int
 
@@ -102,8 +79,7 @@ class Cancel:
 
 @dataclass(frozen=True, slots=True)
 class Release:
-    """The proxy of *object_id* on the sending side is gone, the object
-    handed to it *count* times."""
+    """The proxy of *object_id* is gone, the object handed to it *count* times."""
 
     object_id: int
     count: int
@@ -116,24 +92,21 @@ class Stop:
 
 @dataclass(frozen=True, slots=True)
 class Report:
-    """Child -> parent: how the task ended, pickled (*payload*). The child's
-    last frame: everything its proxies posted comes before it."""
+    """Child -> parent: how the task ended, pickled; the child's last frame."""
 
     payload: bytes
 
 
 @dataclass(frozen=True, slots=True)
 class Log:
-    """Child -> parent: a record the child logged, pickled (*payload*), as
-    MPQueueHandler prepared it."""
+    """Child -> parent: a record the child logged, pickled."""
 
     payload: bytes
 
 
 @dataclass(frozen=True, slots=True)
 class Ask:
-    """Child -> parent: a request *op* to the parent's runtime, with its
-    argument pickled (*payload*); answered by the Answer of the same *seq*."""
+    """Child -> parent: a request *op* to the parent's runtime, numbered *seq*."""
 
     seq: int
     op: str
@@ -142,8 +115,7 @@ class Ask:
 
 @dataclass(frozen=True, slots=True)
 class Answer:
-    """Parent -> child: the answer to the Ask *seq*: its value pickled
-    (*payload*), or *error*, why the parent has none."""
+    """Parent -> child: the answer to the Ask *seq*: a pickled value, or *error*."""
 
     seq: int
     payload: bytes = b""
@@ -169,32 +141,19 @@ Frame = (
 
 
 class Codec:
-    """Encodes the payloads of frames, and decodes them: plain pickle here,
-    which refuses any Chan in a payload. An endpoint's link codec turns the
-    Chans in a payload into references to their homes."""
+    """Encodes and decodes frame payloads: plain pickle, which refuses a Chan."""
 
     def encode(self, value: Any) -> bytes:
-        """*value* as bytes for a frame.
-
-        Raises:
-            Exception: As pickle.dumps(), for a value that cannot be encoded.
-        """
+        """*value* as bytes for a frame; raises as pickle.dumps()."""
         return pickle.dumps(value, pickle.HIGHEST_PROTOCOL)
 
     def decode(self, data: bytes) -> Any:
-        """The value *data* encodes.
-
-        Raises:
-            Exception: As pickle.loads(), for bytes that cannot be decoded
-                here (a class this process cannot import).
-        """
+        """The value *data* encodes; raises as pickle.loads()."""
         return pickle.loads(data)
 
 
 def describe(error: BaseException) -> str:
-    """*error* as "Type: message", or its type alone when it has no message
-    or str() of it raises: its code may be a payload's, run on a side that
-    must not fail for it."""
+    """*error* as "Type: message", or its type alone; never raises."""
     name = type(error).__name__
     try:
         message = str(error)
@@ -204,26 +163,19 @@ def describe(error: BaseException) -> str:
 
 
 def link() -> tuple[LinkEnd, LinkEnd]:
-    """A link between two processes: ``near, far = link()``. Each end goes to
-    the process that uses it, which open()s it there; a process that hands
-    an end to another release()s its own copy once the other has it."""
+    """The two ends of a new link; each process open()s the end it uses."""
     near, far = socket.socketpair()
     return LinkEnd._of(near), LinkEnd._of(far)
 
 
 class LinkEnd:
-    """One end of a link, not opened yet: picklable while a child process
-    starts, as multiprocessing hands its socket over then. Opened or
-    released once in each process that holds it. Made by link()."""
+    """One end of a link, made by link(): opened or released once in each
+    process that holds it. Picklable while a child process starts."""
 
     _sock: socket.socket | None
 
     def __init__(self) -> None:
-        """Refused: a link end comes from link().
-
-        Raises:
-            TypeError: Always.
-        """
+        """Raise TypeError: a link end comes from link()."""
         raise TypeError("a link end comes from link()")
 
     @classmethod
@@ -234,14 +186,7 @@ class LinkEnd:
         return end
 
     def open(self, io: IO, on_frame: OnFrame, on_close: OnClose) -> Conn:
-        """Start using the link from this process, served by *io*: each
-        frame from the other side goes to *on_frame*, the link's end to
-        *on_close*, on *io*'s thread (IO.open()).
-
-        Raises:
-            RuntimeError: If the end was opened or released here already.
-            ClosedError: If *io* is stopped; the end is closed then.
-        """
+        """Serve this end on *io*: frames to *on_frame*, its end to *on_close*."""
         sock = self._claim()
         try:
             return io.open(sock, on_frame, on_close)
@@ -250,20 +195,11 @@ class LinkEnd:
             raise
 
     def release(self) -> None:
-        """Close this process's copy of the end, leaving the link to the
-        process that uses it.
-
-        Raises:
-            RuntimeError: If the end was opened or released here already.
-        """
+        """Close this process's copy of the end; RuntimeError if taken already."""
         self._claim().close()
 
     def _claim(self) -> socket.socket:
-        """The end's socket, taken: once.
-
-        Raises:
-            RuntimeError: If it was taken already.
-        """
+        """The end's socket, taken once; RuntimeError if taken already."""
         sock, self._sock = self._sock, None
         if sock is None:
             raise RuntimeError("link end already opened or released")

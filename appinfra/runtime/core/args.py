@@ -11,21 +11,17 @@ from typing import Any
 
 
 def _async_callable(fn: Callable[..., Any]) -> bool:
-    """True if calling *fn* makes something only a loop can run: a coroutine
-    function or an async generator function, or an object whose __call__ is
-    one."""
+    """True if calling *fn* makes a coroutine or an async generator."""
     return _makes_coroutine(fn) or _makes_async_gen(fn)
 
 
 def _makes_coroutine(fn: Callable[..., Any]) -> bool:
-    """True if calling *fn* makes a coroutine: a coroutine function, or an
-    object whose __call__ is one."""
+    """True if calling *fn* makes a coroutine."""
     return _is_or_calls(fn, inspect.iscoroutinefunction)
 
 
 def _makes_async_gen(fn: Callable[..., Any]) -> bool:
-    """True if calling *fn* makes an async generator: an async generator
-    function, or an object whose __call__ is one."""
+    """True if calling *fn* makes an async generator."""
     return _is_or_calls(fn, inspect.isasyncgenfunction)
 
 
@@ -38,9 +34,7 @@ def _is_or_calls(fn: Callable[..., Any], test: Callable[[object], bool]) -> bool
 
 
 def _task_name(name: object) -> str | None:
-    """spawn()'s *name* as a plain str, bypassing a subclass's own __str__,
-    which could fail where the caller never sees it. TypeError if *name* is
-    not a string or None."""
+    """spawn()'s *name* as a plain str; TypeError if not a string or None."""
     if name is None:
         return None
     if not isinstance(name, str):
@@ -49,8 +43,7 @@ def _task_name(name: object) -> str | None:
 
 
 def _lg_suffix(suffix: object) -> str | None:
-    """spawn()'s *derive_lg* as a plain str, as *name* is (_task_name()).
-    TypeError if *suffix* is not a string or None, ValueError if empty."""
+    """spawn()'s *derive_lg* as a plain str; TypeError or ValueError if invalid."""
     if suffix is None:
         return None
     if not isinstance(suffix, str):

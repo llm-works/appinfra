@@ -28,11 +28,9 @@ _take_back = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p)(
 
 
 class _ThreadTask(_Task):
-    """Calls a function on a daemon thread of its own. A thread is not
-    interrupted by its stop: the function sees its token
-    (``this_task().token``) and returns. Its hard stop raises TaskKilled in
-    it, and only while the function runs: never in what this task does once
-    the function has returned (_call())."""
+    """Calls a function on a daemon thread of its own. Its stop does not
+    interrupt it: the function sees its token and returns. Its hard stop
+    raises TaskKilled in the function while it runs."""
 
     __slots__ = ("_thread", "_finished", "_kill_lock", "_killed", "_calling")
 
@@ -75,8 +73,7 @@ class _ThreadTask(_Task):
         self._thread.start()
 
     def _run(self) -> None:
-        """Thread target, in the task's context: call the function, unless
-        its token was stopped before the thread got here, as on the loop."""
+        """Thread target: call the function, unless its token is stopped already."""
         try:
             if self.token.is_set():
                 self.stopped = True
@@ -92,8 +89,7 @@ class _ThreadTask(_Task):
             del self
 
     def _begin(self) -> bool:
-        """Open the function's call to a hard stop: False if one came
-        already, and the function is not called."""
+        """Open the function's call to a hard stop; False if one came already."""
         with self._kill_lock:
             if self._killed:
                 return False
@@ -101,12 +97,7 @@ class _ThreadTask(_Task):
             return True
 
     def _call(self) -> None:
-        """Call the function and record its outcome, unless a hard stop came
-        first. A hard stop raises TaskKilled anywhere in here, once, from the
-        moment the call is open to it (_begin()): in the function, which is
-        the outcome it ends with, or around it, before it is called or past
-        its return. It is over before this returns: the call is closed to it
-        (_close()), and one sent and not raised yet is taken back."""
+        """Call the function and record its outcome, unless a hard stop came first."""
         settled = False
         fn: Callable[..., Any] | None = None
         args: tuple[Any, ...] = ()
@@ -138,8 +129,7 @@ class _ThreadTask(_Task):
             del self, fn, args
 
     def _close(self) -> None:
-        """Close the function's call to a hard stop, and take back one that
-        was sent and has not been raised yet."""
+        """Close the call to a hard stop, taking back one not yet raised."""
         ident = self._calling
         with self._kill_lock:
             self._calling = 0
@@ -152,10 +142,7 @@ class _ThreadTask(_Task):
         self.token.stop()
 
     def hard_stop(self) -> None:
-        """Stop the task's token and raise TaskKilled in the function, if it
-        is running; one not begun yet is not called. Once: a second hard
-        stop has nothing left to do. Sent whatever the token's stop raises: a
-        callback's Ctrl-C, on the main thread."""
+        """Stop the task's token and raise TaskKilled in the function, if running."""
         try:
             self.token.stop()
         finally:
@@ -173,12 +160,7 @@ class _ThreadTask(_Task):
                 _raise_in(self._calling, TaskKilled)
 
     def join(self, timeout: float | None = None) -> bool:
-        """Join the task's thread for up to *timeout* seconds.
-
-        Raises:
-            RuntimeError: If called on the task's own thread, which would wait
-                for itself.
-        """
+        """Join the task's thread up to *timeout* seconds; False if still running."""
         thread = self._thread
         if thread is threading.current_thread():
             raise RuntimeError(f"task {self.id} cannot wait for itself")

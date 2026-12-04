@@ -24,10 +24,8 @@ THREAD_NAME = "appinfra-rt-loop"
 
 class LoopHost:
     """The runtime's event loop, on a thread of its own, shared by every async
-    task. The thread starts with the first callback scheduled. Once stop()
-    begins, the host takes no new tasks; it cancels the tasks still running
-    and lets them finish before the loop closes.
-    """
+    task. The thread starts with the first callback scheduled; once stop()
+    begins, the host takes no new tasks."""
 
     def __init__(self) -> None:
         """A host not yet started."""
@@ -40,11 +38,7 @@ class LoopHost:
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
-        """The running loop.
-
-        Raises:
-            RuntimeError: Before start() or after stop().
-        """
+        """The running loop; RuntimeError before start() or after stop()."""
         if self._loop is None or self._thread is None or not self._thread.is_alive():
             raise RuntimeError("runtime loop is not running")
         return self._loop
@@ -54,12 +48,8 @@ class LoopHost:
         return self._thread is not None and threading.current_thread() is self._thread
 
     def _schedule(self, callback: Callable[[], object]) -> None:
-        """Run *callback* on the loop soon, starting the loop's thread if this
-        is the first.
-
-        Raises:
-            RuntimeError: If stop() has begun.
-        """
+        """Run *callback* on the loop soon, starting its thread if needed;
+        RuntimeError once stop() has begun."""
         with self._lock:
             if self._closing:
                 raise RuntimeError("runtime loop is stopping")
@@ -68,8 +58,7 @@ class LoopHost:
             self.loop.call_soon_threadsafe(callback)
 
     def start(self) -> None:
-        """Start the loop on its own thread; once. _schedule() calls it for the
-        first callback."""
+        """Start the loop on its own thread; once."""
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._serve, args=(self._loop,), name=THREAD_NAME, daemon=True
@@ -77,13 +66,10 @@ class LoopHost:
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        """Stop the loop: cancel the tasks still running, let them finish, and
-        wait up to *timeout* seconds for the thread to end. If it is still
-        ending then, the host stays closed to new tasks, and a later stop()
-        waits for it again.
+        """Stop the loop: cancel its tasks and wait up to *timeout* seconds for them.
 
-        Raises:
-            RuntimeError: If called from the loop's own thread.
+        A later stop() waits again for a loop still ending. RuntimeError if
+        called from the loop's own thread.
         """
         # Under the lock: _schedule() starts the thread under it, so a first
         # callback is either seen here, and its loop stopped, or refused
@@ -106,8 +92,7 @@ class LoopHost:
         self._loop = None
 
     def _serve(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Thread target: run *loop* until stop(), then end its tasks, as
-        asyncio.run() does, and close it."""
+        """Thread target: run *loop* until stop(), then end its tasks and close it."""
         asyncio.set_event_loop(loop)
         try:
             _resumed(loop.run_forever, lambda: self._after_exit(loop))
@@ -123,11 +108,7 @@ class LoopHost:
             loop.close()
 
     def _after_exit(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Before the run of *loop* resumes after an exit, which leaves an
-        iteration partway: run_forever() forgets a stop run in it. Once
-        stop() has begun, the loop is stopped again, so the resumed run ends
-        after one iteration. Read under the lock stop() queues its stop
-        under."""
+        """Stop *loop* again before its run resumes after an exit, if stop() began."""
         with self._lock:
             closing = self._closing
         if closing:
@@ -135,11 +116,8 @@ class LoopHost:
 
 
 def _resumed(run: Callable[[], object], before_resume: Callable[[], None]) -> None:
-    """*run*, a run of the loop, resumed when a task's SystemExit or
-    KeyboardInterrupt comes out of it, after *before_resume*(). asyncio
-    records the exit as that task's outcome, then re-raises it from the
-    loop, which would end every other task with it; the task's own end is
-    already scheduled on the loop."""
+    """Call *run*, a run of the loop, again after *before_resume*() each time a
+    task's SystemExit or KeyboardInterrupt comes out of it."""
     while True:
         try:
             run()
@@ -149,11 +127,9 @@ def _resumed(run: Callable[[], object], before_resume: Callable[[], None]) -> No
 
 
 class _LoopTask(_Task):
-    """Runs an async function as a task on a LoopHost's loop, so one waiting on
-    an await holds no thread. A stop of its token, from cancel() or from the
-    token it derives from, raises CancelledError at the await it is parked
-    on, once: a stop is a cancel. An @uninterrupted function is not
-    cancelled: it has its token alone."""
+    """Runs an async function as a task on a LoopHost's loop. A stop of its
+    token raises CancelledError at the await it is parked on, once; an
+    @uninterrupted function is not cancelled."""
 
     __slots__ = (
         "_host",
@@ -195,20 +171,12 @@ class _LoopTask(_Task):
         self._waiters: list[threading.Event] | None = None
 
     def launch(self) -> None:
-        """Schedule the task's creation on the loop.
-
-        Raises:
-            RuntimeError: If the host is not running, or is stopping.
-        """
+        """Schedule the task's creation on the loop; RuntimeError if it is stopping."""
         self._host._schedule(self._spawn)
 
     def _spawn(self) -> None:
-        """Make the call's coroutine the asyncio task, in the task's context;
-        called on the loop. A task whose token is stopped by then skips the
-        call. _finish() runs when the asyncio task ends, however it ends: also
-        when cancelled before its first step, when the call never runs. No
-        coroutine of the runtime's wraps the call: a parked task holds the
-        call's frame alone."""
+        """On the loop: start the call's coroutine as the asyncio task, unless the
+        token is stopped already."""
         if self.token.is_set():
             self.stopped = True
             self._ended_on_loop()
@@ -232,8 +200,7 @@ class _LoopTask(_Task):
             self.token._watch(self)
 
     def _token_stopped(self) -> None:
-        """The token was stopped, on the thread that stopped it: cancel the
-        asyncio task on the loop (_cancel(), which does so once)."""
+        """The token was stopped: cancel the asyncio task on the loop, once."""
         # RuntimeError: LoopHost.loop raises it while the loop's thread is
         # not alive. That is a host that stopped, whose shutdown ended the
         # task, and a forked child, where only the forking thread exists:
@@ -242,34 +209,25 @@ class _LoopTask(_Task):
             self._host.loop.call_soon_threadsafe(self._cancel)
 
     def _check_start(self) -> None:
-        """On the loop, right before the task's first step: cancel the task if
-        its token was stopped since _spawn(), as a parent that returns right
-        after spawning stops it. A task cancelled before its first step never
-        calls its function, and is recorded as a stop. An @uninterrupted
-        function is skipped the same way: it has not begun anything."""
+        """Before the task's first step: cancel it if its token is stopped."""
         if self.token.is_set() and self._aio is not None:
             self._aio.cancel()
 
     def _coroutine(self) -> Any:
-        """The call's coroutine; its frame holds the function's arguments,
-        and this one's frame, gone once it returns, the function and them."""
+        """The call's coroutine."""
         fn, args = self._take_call()
         return fn(*args)
 
     def _finish(self, aio: asyncio.Task[Any]) -> None:
-        """On the loop, once the asyncio task has ended: record how the call
-        ended, end the task and wake the join() calls waiting for it."""
+        """On the loop: record the ended asyncio task's outcome and end the task."""
         self._aio = None
         self.token._unwatch(self)  # Before the end stops the token itself
         self._record(aio)
         self._ended_on_loop()
 
     def _record(self, aio: asyncio.Task[Any]) -> None:
-        """Record the outcome of *aio*, as _raised() does for a call that
-        raised. A task asked to cancel is a stop; one whose call raised
-        CancelledError on its own is a failure, told apart by asyncio's
-        record of the cancel, not by the token, which may be stopped since.
-        A StoppedError is read against the token as this runs."""
+        """Record the outcome of *aio*: a cancel it was asked for is a stop, a
+        CancelledError the call raised on its own a failure."""
         if aio.cancelled():
             if aio.cancelling() and self.token.is_set():
                 self.stopped = True
@@ -286,8 +244,7 @@ class _LoopTask(_Task):
             self._raised(error)
 
     def _ended_on_loop(self) -> None:
-        """On the loop, once the call has ended or was skipped: end the task
-        and wake the join() calls waiting for it."""
+        """On the loop: end the task and wake the join() calls waiting for it."""
         waiters, self._waiters = self._waiters, None
         self._end()
         # Last, so the outcome is settled before is_running() reports the end
@@ -296,10 +253,7 @@ class _LoopTask(_Task):
             waiter.set()
 
     def cancel(self) -> None:
-        """Stop the task's token, which cancels it on the loop
-        (_token_stopped()) unless its function is @uninterrupted. A task not
-        begun yet skips the call. The cancel is scheduled here as well as by
-        the stop, so an interrupt landing in the stop does not lose it."""
+        """Stop the task's token, cancelling it on the loop unless @uninterrupted."""
         try:
             self.token.stop()
         finally:
@@ -309,19 +263,13 @@ class _LoopTask(_Task):
                 self._token_stopped()
 
     def _cancel(self) -> None:
-        """On the loop: cancel the asyncio task, if it is still running, the
-        first time only. A task is asked more than once, by cancel() and by
-        its token's stop: the function's handling of the cancel is not
-        itself cancelled by the second."""
+        """On the loop: cancel the asyncio task, once, if it is still running."""
         if self._aio is not None and not self._cancel_sent:
             self._cancel_sent = True
             self._aio.cancel()
 
     def hard_stop(self) -> None:
-        """Stop the task's token and cancel the asyncio task on the loop,
-        whatever its function is marked as and whether it was cancelled
-        before: the interruption lands where it awaits now. *killed* says so
-        from then on (was_killed()), to a function that passes its stop on."""
+        """Stop the task's token and cancel the asyncio task, @uninterrupted or not."""
         self.killed = True
         try:
             self.token.stop()
@@ -336,12 +284,7 @@ class _LoopTask(_Task):
             self._aio.cancel()
 
     def join(self, timeout: float | None = None) -> bool:
-        """Block up to *timeout* seconds for the task to end.
-
-        Raises:
-            RuntimeError: If called on the loop thread while the task runs,
-                which the wait would block.
-        """
+        """Block up to *timeout* seconds for the task to end; False if it has not."""
         if not self.is_running():
             return True
         if self._host.on_loop_thread():
@@ -368,8 +311,7 @@ class _LoopTask(_Task):
         self._waiters.append(ended)
 
     def _unwatch(self, ended: threading.Event) -> None:
-        """On the loop: forget *ended*, whose wait timed out; once the task has
-        ended, _finish() has cleared the list already."""
+        """On the loop: forget *ended*, whose wait timed out."""
         if self._waiters is not None and ended in self._waiters:
             self._waiters.remove(ended)
 
@@ -380,9 +322,7 @@ class _LoopTask(_Task):
 
 def was_killed() -> bool:
     """True if the loop task the caller runs in was hard-stopped: the
-    interruption it sees is a kill's, not a cancel's. For a function that
-    passes its stop on to what it stands for, as a Scheduler job's Task does
-    to its worker."""
+    interruption it sees is a kill's, not a cancel's."""
     running = _running()
     task = None if running is None else running.task()
     return isinstance(task, _LoopTask) and task.killed

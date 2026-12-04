@@ -2,18 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """What crosses to a process task's child as the runtime starts it: the run's
-link, the runtime's logger, and the Chans in its arguments. The function
-and its arguments go to the child as always, pickled by multiprocessing.
+link, the runtime's logger, and the Chans in its arguments.
 
-Every run has a link, made as it starts: Stop goes to the child; its log
-records and, last, its Report come back, beside the frames of the Chans in
-the arguments. Such a Chan pickles, during the start only, as a reference
-at the link's home, and is rebuilt in the child as a proxy. The logger
-crosses as the config of one whose records go back over the link (relay.py).
-
-The first reference multiprocessing rebuilds in the child starts its rt-io
-and opens its end of the link; else the child's main does. Internal: the
-process task uses it."""
+Crossing is the parent's side of one run; the module functions are the
+child's side. A Chan in the arguments is rebuilt in the child as a proxy."""
 
 from __future__ import annotations
 
@@ -53,14 +45,10 @@ Linked = tuple[LinkEnd, dict[str, Any], str]
 
 
 class Crossing:
-    """The parent's side of one run: the run's link with its endpoint here,
-    made with the crossing. Closed when the run ends."""
+    """The parent's side of one run: its link, and the endpoint of it here."""
 
     def __init__(self, lg: Logger, io: IO, relay: Relay, controls: Controls) -> None:
-        """A crossing for the runtime's *lg*: its link served by the
-        runtime's *io*, its control frames for *controls*, the child's
-        records for the runtime's *relay*. Both ends are closed again if the
-        link cannot be opened here."""
+        """Open the run's link on *io*, its control frames going to *controls*."""
         self._io = io
         self._relay = relay
         # The logger as the child rebuilds it; its queue is the child's own
@@ -72,8 +60,7 @@ class Crossing:
 
     @contextlib.contextmanager
     def starting(self) -> Iterator[None]:
-        """While the child starts on this thread: a Chan pickled in
-        its arguments is referenced through this crossing."""
+        """Context of the child's start: a Chan pickled in it crosses here."""
         _starting.reference = self._reference
         try:
             yield
@@ -81,34 +68,26 @@ class Crossing:
             del _starting.reference
 
     def carried(self) -> Carried:
-        """The runtime's logger, as the child rebuilds it: the config of a
-        logger whose records the runtime's logger's handlers get here, and
-        its name."""
+        """The config and name of the runtime's logger, as the child rebuilds it."""
         return self._carried
 
     def handed(self) -> None:
-        """The child started: it has its end, so this process's copy goes,
-        and the child's end closing is seen here as the link ending."""
+        """The child started: release this process's copy of the child's end."""
         if self._far is not None:
             far, self._far = self._far, None
             far.release()
 
     def stop_child(self) -> None:
-        """The task's token stopped: tell the child. A stop callback, on the
-        stopping thread: posts, never waits."""
+        """Tell the child that the task's token stopped; never waits."""
         self.endpoint.send_control(Stop())
 
     def finish(self) -> None:
-        """Wait until the child's end of the link closes, as the child ends,
-        every frame it sent handled: its Report among them, last."""
+        """Wait until the child's end closes, every frame it sent handled."""
         self.handed()  # a child that never started: its end goes too
         self.endpoint.finish()
 
     def close(self) -> None:
-        """End the run's link once the child has ended, every frame it sent
-        handled; then wait for the records it logged to be handled, for
-        _DRAIN_WAIT at most. For a child that never started: the run's
-        thread waits."""
+        """finish(), then wait up to _DRAIN_WAIT for the child's records."""
         try:
             self.finish()
         finally:
@@ -117,11 +96,7 @@ class Crossing:
             drained.wait(_DRAIN_WAIT)
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn*, once, when the records the child logged are handled:
-        on the relay's thread, or here; or on rt-io once _DRAIN_WAIT has
-        passed, or rt-io ends, whichever comes first. None is dropped however
-        long their handling takes: past the wait, the relay goes on with
-        them. Never waits."""
+        """Call *fn* once the child's records are handled, or after _DRAIN_WAIT."""
         once = _once(fn)
         unshut = self._io.at_shut(once)
 
@@ -139,21 +114,14 @@ class Crossing:
         self._relay.after_drained(drained)
 
     def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
-        """The reduction of *chan*: its id at the run's home, with the
-        child's end of the link.
-
-        Raises:
-            TypeError: For a proxy, which would need relaying through here.
-        """
+        """The reduction of *chan* for the child; TypeError for a proxy."""
         if isinstance(chan, _ChanProxy):
             raise TypeError(_RELAYED)
         return (_arrived, (self.endpoint.home.register(chan), self.linked))
 
 
 def _once(fn: Callable[[], None]) -> Callable[[], None]:
-    """*fn*, run by the first of the threads that call it; the others
-    return at once. Let go of once taken: a caller that comes later, long
-    after (a relay stuck on a record), holds nothing of *fn*'s."""
+    """A callable that runs *fn* on its first call only, from any thread."""
     lock = threading.Lock()
     held: Callable[[], None] | None = fn
 
@@ -168,8 +136,7 @@ def _once(fn: Callable[[], None]) -> Callable[[], None]:
 
 
 def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
-    """A link: its near end opened on *io*, and the far end, the child's.
-    Both are closed again if the near one cannot be opened."""
+    """A new link: the endpoint of its near end on *io*, and its far end."""
     near, far = link()
     try:
         return Endpoint(lg, io, near, controls), far
@@ -181,10 +148,7 @@ def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
 
 
 class _Child:
-    """The child's side: the logger carried to it and the sink of its
-    records, once made; its end of the run's link, the rt-io serving it, and
-    its task's token, once its first Chan arrives or its main opens them.
-    One of each per child, as a child runs one call."""
+    """The child's side of its run: logger, sink, rt-io, endpoint, token, controls."""
 
     lg: Logger | None = None
     sink: _Sink | None = None
@@ -195,11 +159,8 @@ class _Child:
 
 
 class _Sink:
-    """The queue of the child's logger (MPQueueHandler's): each record,
-    prepared by the handler, pickled in the thread that logs and sent as a
-    Log frame on the run's link; held until the link opens (rt-io's own
-    records can come first). A record that cannot be pickled raises here,
-    reported by the handler as any record it fails to emit."""
+    """The queue of the child's logger: each record goes out as a Log frame,
+    held until the link opens."""
 
     def __init__(self) -> None:
         # Guards _held and the order of the sends: held records go first
@@ -218,8 +179,7 @@ class _Sink:
                 self._endpoint.send_control(Log(payload))
 
     def opened(self, endpoint: Endpoint) -> None:
-        """The link opened: send what was held, then each record as it
-        comes."""
+        """The link opened: send what was held, then each record as it comes."""
         with self._lock:
             held, self._held = self._held or [], None
             for payload in held:
@@ -228,15 +188,14 @@ class _Sink:
 
 
 class Asked:
-    """An Ask sent to the parent's runtime, its Answer to come: wait() for
-    the value it carries."""
+    """An Ask sent to the parent's runtime: wait() gives its Answer's value."""
 
     def __init__(self) -> None:
         self._done = threading.Event()
         self._answer: Answer | None = None  # None if the link ended first
 
     def settle(self, answer: Answer | None) -> None:
-        """rt-io: the Answer came, or the link ended first (None)."""
+        """Set the Answer, or None if the link ended first; called on rt-io."""
         self._answer = answer
         self._done.set()
 
@@ -257,9 +216,8 @@ class Asked:
 
 
 class _ChildControls:
-    """The child's controls: a Stop, or the link ending (the parent gone),
-    stops its task's token; an Answer settles the Ask of its seq. On rt-io:
-    the token's callbacks run there."""
+    """The child's controls: a Stop, or the link ending, stops its task's
+    token; an Answer settles the Ask of its seq."""
 
     def __init__(self, token: StopToken) -> None:
         self._token = token
@@ -279,8 +237,7 @@ class _ChildControls:
                 asked.settle(frame)
 
     def link_ended(self) -> None:
-        """The parent is gone, or the child closed its end: the Asks still
-        waiting get no answer, and the token stops."""
+        """Settle the waiting Asks with no answer, and stop the token."""
         with self._lock:
             self._ended = True
             asks, self._asks = self._asks, {}
@@ -289,13 +246,7 @@ class _ChildControls:
         self._token.stop()
 
     def ask(self, endpoint: Endpoint, op: str, value: Any) -> Asked:
-        """Send an Ask of *op* with *value* on *endpoint*, its Answer to come.
-        Registered before it is sent, so the link's end settles it however
-        late it comes.
-
-        Raises:
-            ClosedError: If the link has ended.
-        """
+        """Send an Ask of *op* with *value*; ClosedError if the link has ended."""
         asked = Asked()
         with self._lock:
             if self._ended:
@@ -309,9 +260,7 @@ class _ChildControls:
 
 
 def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
-    """In the child: the runtime's logger as carried over, made from
-    *log_config* on the first call, and named *lg_name*; its records go to
-    the child's sink, sent on the run's link once it opens."""
+    """In the child: the runtime's logger as carried over, made on first call."""
     if _Child.lg is None:
         _Child.sink = _Sink()
         config = {**log_config, "queue": _Child.sink}
@@ -320,18 +269,14 @@ def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
 
 
 def _arrived(object_id: int, linked: Linked) -> _ChanProxy[Any]:
-    """In the child: the proxy of the Chan *object_id* homed at the parent,
-    the link opened on the first."""
+    """In the child: the proxy of the Chan *object_id* homed at the parent."""
     endpoint, _ = open_child(linked)
     proxy: _ChanProxy[Any] = endpoint.proxy(object_id)
     return proxy
 
 
 def open_child(linked: Linked) -> tuple[Endpoint, StopToken]:
-    """In the child: its end of the run's link, opened on an rt-io started
-    for it, with the logger carried over, and its task's token; on the first
-    call, the same after. The rt-io is stopped again if the end cannot be
-    opened."""
+    """In the child: its endpoint and its task's token, opened on first call."""
     if _Child.endpoint is None:
         end, log_config, lg_name = linked
         lg = child_lg(log_config, lg_name)
@@ -353,20 +298,18 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopToken]:
 
 
 def ask(op: str, value: Any = None) -> Any:
-    """In the child: ask the parent's runtime *op* with *value* over the run's
-    link, and wait for its answer: the value the parent gives.
+    """In the child: ask the parent's runtime *op* with *value*; its answer.
 
     Raises:
         RuntimeError: Before the link opens, or with the error the parent
-            answered (an op it does not serve, or one that failed there).
+            answered.
         ClosedError: If the link ends first.
     """
     return ask_soon(op, value).wait()
 
 
 def ask_soon(op: str, value: Any = None) -> Asked:
-    """In the child: send the parent's runtime the Ask *op* with *value*, not
-    waiting for its answer: Asked.wait() does.
+    """In the child: ask() without waiting; Asked.wait() gives the answer.
 
     Raises:
         RuntimeError: Before the link opens.
@@ -386,10 +329,7 @@ def child_io() -> IO:
 
 
 def read_sent() -> None:
-    """In the child, its link open: return once rt-io has read what the
-    parent sent so far, so a Stop sent before the child started has stopped
-    the token. Two rounds of rt-io: the first registers the link's
-    connection, the second reads what the socket holds."""
+    """In the child: return once rt-io has read what the parent sent so far."""
     io = _Child.io
     assert io is not None  # open_child() made it
     read = threading.Event()
@@ -398,8 +338,7 @@ def read_sent() -> None:
 
 
 def report_child(payload: bytes) -> None:
-    """In the child: send the task's report, pickled, last on the link; then
-    close the link, once its frames are written, and stop rt-io."""
+    """In the child: send the pickled report, close the link, and stop rt-io."""
     endpoint, io = _Child.endpoint, _Child.io
     assert endpoint is not None and io is not None  # open_child() made them
     endpoint.send_control(Report(payload))

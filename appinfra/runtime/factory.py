@@ -33,15 +33,12 @@ class Factory:
     """
 
     def __init__(self, lg: Logger, runtimes: Mapping[str, Any] = _NO_CONFIG) -> None:
-        """Runtimes logging to *lg*, configured from *runtimes*, a runtime
-        section: any mapping of names to runtime configs, a plain dict or an
-        app config's section."""
+        """Runtimes logging to *lg*, configured from the section *runtimes*."""
         self._lg = lg
         self._section: Mapping[str, Any] = runtimes
 
     def config(self, name: str = DEFAULT) -> Config:
-        """The config of the runtime named *name*, as a service runtime takes
-        it too: Config's defaults for the default one the section leaves out.
+        """The config of the runtime named *name*.
 
         Raises:
             KeyError: If the section has no runtime of that name, other than
@@ -56,8 +53,9 @@ class Factory:
         return Config.from_config(self._section[name] or {})
 
     def create(self, name: str = DEFAULT) -> Runtime:
-        """A runtime, not started, configured as the one named *name*,
-        logging as runtime, or runtime/<name>. Raises as config()."""
+        """A runtime, not started, configured as the one named *name*.
+
+        It logs as runtime, or runtime/<name>. Raises as config()."""
         config = self.config(name)
         tags = ["runtime"] if name == DEFAULT else ["runtime", name]
         return Runtime(LoggerFactory.derive(self._lg, tags), config)

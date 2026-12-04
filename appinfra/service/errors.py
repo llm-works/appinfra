@@ -11,20 +11,14 @@ from appinfra.errors import InfraError
 
 
 class Error(InfraError):
-    """Base error for service operations.
-
-    It pickles whole, as an isolated service's process sends its errors to
-    the parent: unpickling does not call a subclass's __init__, whose
-    arguments are not those Exception keeps (its args hold the message), but
-    restores the message and the attributes as they were."""
+    """Base error for service operations; pickles with its attributes."""
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (_restore, (type(self), self.args, self.__dict__))
 
 
 def _restore(cls: type[Error], args: tuple[Any, ...], state: dict[str, Any]) -> Error:
-    """An Error of type *cls* with *args* and the attributes *state*, as it
-    was pickled; see Error.__reduce__()."""
+    """Rebuild a pickled Error of type *cls* from its *args* and *state*."""
     error = cls.__new__(cls)
     Exception.__init__(error, *args)
     error.__dict__.update(state)
@@ -49,8 +43,7 @@ class SetupError(Error):
 
     @classmethod
     def of(cls, name: str, error: Exception) -> SetupError:
-        """*error*, which service *name*'s setup() raised, as a SetupError:
-        itself if it is one, else a new one caused by it."""
+        """Return *error* if it is a SetupError, else one for *name* caused by it."""
         if isinstance(error, SetupError):
             return error
         wrapped = cls(name, str(error))

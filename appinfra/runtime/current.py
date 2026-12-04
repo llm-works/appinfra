@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The task the code runs in, as its context holds it. Apart from task.py,
-which sets it: chan reads its token to end a wait when the task is stopped,
-and task.py imports chan, for the Chan a task's end is sent on. One variable
-for both, typed here by what chan reads: each task's context holds one entry
-of the runtime's."""
+"""The task the calling code runs in, as a context variable: set by task.py,
+read by chan."""
 
 from __future__ import annotations
 

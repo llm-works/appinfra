@@ -35,11 +35,7 @@ class Recv:
     chan: Chan[Any]
 
     def __post_init__(self) -> None:
-        """Refuse a case the select cannot decide here.
-
-        Raises:
-            TypeError: If *chan* is a proxy of a Chan homed elsewhere.
-        """
+        """Raise TypeError if *chan* is a proxy of a Chan homed elsewhere."""
         _check_local(self.chan)
 
 
@@ -51,21 +47,12 @@ class Send:
     value: Any
 
     def __post_init__(self) -> None:
-        """Refuse a case the select cannot decide here.
-
-        Raises:
-            TypeError: If *chan* is a proxy of a Chan homed elsewhere.
-        """
+        """Raise TypeError if *chan* is a proxy of a Chan homed elsewhere."""
         _check_local(self.chan)
 
 
 def _check_local(chan: Any) -> None:
-    """Refuse a case on a proxy: its operations are decided at the Chan's
-    home, in another process, where this select cannot take exactly one.
-
-    Raises:
-        TypeError: If *chan* is a proxy.
-    """
+    """Raise TypeError if *chan* is a proxy: a select cannot wait on one."""
     if isinstance(chan, _ChanProxy):
         raise TypeError(
             "select() cannot wait on a Chan from a process other than its home"
@@ -73,21 +60,17 @@ def _check_local(chan: Any) -> None:
 
 
 def select(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]:
-    """Wait until one of *cases* can complete, complete it alone, and return
-    its position and the value received (None for a send). Among cases ready
-    at once one is chosen at random, so none starves the others.
+    """Complete exactly one of *cases*, waiting until one can.
 
-    *timeout* bounds the wait as for Chan.recv(); 0 means do not wait, as
-    Go's default case. On an event loop's thread, only timeout=0 is accepted.
+    Returns the case's position and the value received (None for a send);
+    among cases ready at once one is chosen at random. *timeout* 0 means do
+    not wait, the only one accepted on an event loop's thread.
 
     Raises:
         ClosedError: If the chosen case's channel is closed (drained, for a
             receive); its index names the case.
         StoppedError: If the task's token is stopped while waiting.
         TimeoutError: If no case can complete within *timeout*.
-        ValueError: If there is no case, or *timeout* is negative.
-        RuntimeError: If called on an event loop's thread with a timeout
-            other than 0.
     """
     _check_off_loop(timeout, "select")
     sel = _Select(ThreadWaiter(), cases)
@@ -96,7 +79,7 @@ def select(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]
 
 
 async def aselect(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]:
-    """select(), awaiting on the loop. Raises as select(), except RuntimeError."""
+    """select(), awaiting on the loop, where any *timeout* is accepted."""
     _check_valid(timeout)
     sel = _Select(LoopWaiter(asyncio.get_running_loop()), cases)
     done = sel.start(timeout)
@@ -104,8 +87,7 @@ async def aselect(*cases: Recv | Send, timeout: float | None = None) -> tuple[in
 
 
 class _Entry(Waiter):
-    """A case of a waiting select, queued in its channel. All of a select's
-    entries share its waiter; the first channel to claim one completes it."""
+    """A case of a waiting select, queued in its channel."""
 
     __slots__ = ("select", "index", "chan", "queue")
 
@@ -153,10 +135,7 @@ class _Select:
             return True
 
     def start(self, timeout: float | None) -> tuple[int, Any] | None:
-        """Complete a ready case, chosen at random, or queue an entry for each
-        case. All the channels are locked meanwhile, in one order for every
-        select, so no value slips past between the check and the queueing,
-        and no entry of this select is queued while it checks."""
+        """Complete a ready case, or queue an entry for each and return None."""
         chans = {id(case.chan): case.chan for case in self.cases}
         with contextlib.ExitStack() as locks:
             for key in sorted(chans):
@@ -192,8 +171,7 @@ class _Select:
         return self.result()
 
     async def wait(self, timeout: float | None) -> tuple[int, Any]:
-        """Await until a case completes or the wait ends; the timeout is a
-        timer on the loop, as for Chan.arecv()."""
+        """Await until a case completes or the wait ends."""
         waiter = cast(LoopWaiter, self.waiter)
         try:
             remove = _on_stop(lambda: self.leave(Outcome.STOPPED))
@@ -219,9 +197,7 @@ class _Select:
             self.waiter.wake()
 
     def gone(self) -> None:
-        """The waiting side left with an exception (a cancel, an interrupt).
-        A case completed meanwhile stands, except that a value received is
-        passed on, as Chan.arecv() does, so none is lost."""
+        """The waiting side left on an exception: a value received goes back."""
         if self.claim(Outcome.GONE):
             return
         fired = self.fired
@@ -231,15 +207,13 @@ class _Select:
                     fired.chan._return(fired.value, fired.seq)
 
     def unqueue(self) -> None:
-        """Take every entry still queued out of its channel: a select in a
-        loop over an idle channel leaves nothing behind."""
+        """Take every entry still queued out of its channel."""
         for entry in self.entries:
             with entry.chan._lock, contextlib.suppress(ValueError):
                 entry.queue.remove(entry)
 
     def result(self) -> tuple[int, Any]:
-        """The completed case's position and value, or the error of how the
-        wait ended."""
+        """The completed case's position and value; raises how the wait ended."""
         fired = self.fired
         if fired is Outcome.STOPPED:
             raise StoppedError("task stopped")
@@ -260,8 +234,7 @@ class _Select:
 
 
 def _try(case: Recv | Send, index: int) -> tuple[bool, Any]:
-    """Complete *case*, case *index* of a select, if it can be at once; under
-    its channel's lock."""
+    """Complete *case*, case *index* of a select, if it can be at once."""
     try:
         if isinstance(case, Recv):
             ready, value, _ = case.chan._take()

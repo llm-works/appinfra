@@ -39,12 +39,7 @@ class ProcessConfig:
     task_ids: int = 1024
 
     def __post_init__(self) -> None:
-        """Refuse a method the runtime cannot start children with, unknown
-        logs, and task_ids that are not a positive int.
-
-        Raises:
-            ValueError: If any is invalid.
-        """
+        """Validate the fields; ValueError if any is invalid."""
         if self.method == "fork":
             raise ValueError(
                 "method 'fork' is not supported: a running runtime has threads, "
@@ -72,19 +67,18 @@ class Config:
     stop_timeout: float = 5.0
 
     def __post_init__(self) -> None:
-        """Refuse a stop_timeout that is not a positive number of seconds.
-
-        Raises:
-            ValueError: If it is not.
-        """
+        """Validate stop_timeout; ValueError unless a positive number of seconds."""
         _check_positive("stop_timeout", self.stop_timeout)
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:
-        """The config a section gives, a key left out keeping its default:
-        process.method, process.logs, process.task_ids and stop_timeout, a
-        duration as seconds or a string such as "500ms", "2s" or "1m30s".
-        ValueError if a key is unknown, or a value invalid."""
+        """The config a section gives, a key left out keeping its default.
+
+        stop_timeout is seconds, or a duration string such as "500ms" or "1m30s".
+
+        Raises:
+            ValueError: If a key is unknown, or a value invalid.
+        """
         _check_keys("runtime", section, {f.name for f in fields(cls)})
         process = section.get("process") or {}
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})
@@ -95,9 +89,7 @@ class Config:
 
 
 def _check_positive(name: str, value: float) -> None:
-    """Refuse *value*, the field *name*, unless it is a positive, finite
-    number: a bool is not one, and nothing waits forever, as a wait that
-    long overflows the platform's time."""
+    """Raise ValueError unless *value* is a positive, finite number."""
     if isinstance(value, bool) or not 0 < value < math.inf:
         raise ValueError(
             f"{name} must be a positive, finite number of seconds, not {value!r}"
@@ -105,8 +97,7 @@ def _check_positive(name: str, value: float) -> None:
 
 
 def _check_keys(where: str, section: Mapping[str, Any], known: set[str]) -> None:
-    """Refuse a key of *section* outside *known*: a misspelt one would
-    otherwise leave its default in place without a word."""
+    """Raise ValueError for a key of *section* outside *known*."""
     unknown = sorted(set(section) - known)
     if unknown:
         raise ValueError(f"unknown {where} keys {unknown}; known: {sorted(known)}")
