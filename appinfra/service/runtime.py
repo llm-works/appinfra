@@ -48,7 +48,7 @@ class Runtime:
     """Runs services, each as one task: on a thread, the event loop or a process.
 
     A service waits for its ``depends_on`` to be RUNNING before its setup().
-    stop() stops services in reverse start order.
+    shutdown() stops services in reverse start order.
 
     Example:
         with Runtime(lg) as rt:
@@ -217,7 +217,13 @@ class Runtime:
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
+            RuntimeError: In a coroutine, before anything is stopped:
+                ashutdown() is for there.
         """
+        if _on_a_loop():
+            raise RuntimeError(
+                "Runtime.shutdown() would block the event loop; await ashutdown()"
+            )
         _check_timeout(timeout)
         with self._cond:
             if not self._started_runtime or self._closing:
@@ -237,9 +243,27 @@ class Runtime:
                 runner._abandoned = True
                 runner._notify()
 
+    async def ashutdown(self, timeout: float = 5.0) -> None:
+        """shutdown(), on any event loop, which runs meanwhile."""
+        await asyncio.to_thread(self.shutdown, timeout)
+
     def __enter__(self) -> Runtime:
         self.start()
         return self
+
+    async def __aenter__(self) -> Runtime:
+        """Start the runtime."""
+        self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """As __exit__(), in a coroutine: the event loop runs meanwhile."""
+        await asyncio.to_thread(self.__exit__, exc_type, exc, tb)
 
     def __exit__(
         self,
@@ -265,7 +289,7 @@ class Runtime:
             self._lg.warning("runtime stop at exit failed", extra={"exception": e})
 
     def _stop_one(self, runner: Runner, timeout: float) -> None:
-        """stop()'s stop of one service: one not ending in time is logged."""
+        """shutdown()'s stop of one service: one not ending in time is logged."""
         if runner._ended:
             return
         try:

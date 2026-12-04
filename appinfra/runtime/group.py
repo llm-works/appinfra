@@ -23,7 +23,8 @@ class Group:
     and the wait raises its error once all have ended.
 
     Each task is the spawner's own, returned by spawn(): on this_task(), a
-    stop of the calling task stops them.
+    stop of the calling task stops them. A group keeps its tasks until it is
+    dropped: it is for a batch; a Pool, which keeps nothing, for a stream.
 
     Example:
         g = Group(this_task(), limit=8)
@@ -38,11 +39,13 @@ class Group:
         """A group on *spawner* (a Runtime, this_task() or a Scheduler);
         *limit* None is no limit, *name* the default name of its tasks."""
         self._spawner = spawner
-        self._pool = None if limit is None else Pool(spawner, limit)
+        # Checked once the slot is taken: a spawn() that waited for one while
+        # a task failed is refused, and the pool takes the slot back
+        self._pool = None if limit is None else Pool(_Checked(self), limit)
         self._name = name
         self._lock = threading.Lock()  # guards the two below
         self._tasks: list[Task] = []
-        self._error: BaseException | None = None  # the first task's to fail
+        self._failed: Task | None = None  # the first task to fail
 
     def spawn(
         self,
@@ -57,6 +60,8 @@ class Group:
         Raises:
             RuntimeError: Once a task of the group has failed; and, with a
                 limit, on an event loop's thread: aspawn() is for there.
+            StoppedError: With a limit, if the calling task is told to stop
+                while waiting for a slot.
         """
         self._check()
         gate = self._spawner if self._pool is None else self._pool
@@ -78,7 +83,13 @@ class Group:
         process: bool = False,
         derive_lg: str | None = None,
     ) -> Task:
-        """spawn() for a coroutine, on any event loop."""
+        """spawn() for a coroutine, on any event loop.
+
+        Raises:
+            RuntimeError: Once a task of the group has failed.
+            StoppedError: With a limit, if the calling task is told to stop
+                while waiting for a slot.
+        """
         self._check()
         name = name or self._name
         if self._pool is None:
@@ -114,7 +125,9 @@ class Group:
         return None if task is None else self._add(task)
 
     def wait(self, timeout: float | None = None) -> list[Any]:
-        """Wait up to *timeout* seconds for every task to end.
+        """Wait up to *timeout* seconds for every task to end. As Task.wait(),
+        it does not watch the caller's stop: on this_task() that stop reaches
+        the tasks, and the wait gives what they end with.
 
         Returns:
             Each task's result, in spawn order.
@@ -130,6 +143,11 @@ class Group:
         while True:
             tasks = self._snapshot()
             if joined == len(tasks):  # none spawned meanwhile
+                failed = self._first_failed()
+                if failed is not None:
+                    # Raises its error. Seen from its end hook, it is marked
+                    # ended right after: the wait is that short
+                    failed.wait()
                 return self._results(tasks)
             for task in tasks[joined:]:
                 rest = None if deadline is None else deadline - time.monotonic()
@@ -147,6 +165,9 @@ class Group:
         while True:
             tasks = self._snapshot()
             if joined == len(tasks):
+                failed = self._first_failed()
+                if failed is not None:
+                    await failed  # raises its error, as wait() does
                 return self._results(tasks)
             for task in tasks[joined:]:
                 await task.ajoin()
@@ -154,10 +175,13 @@ class Group:
 
     def _check(self) -> None:
         """Refuse a spawn once a task has failed."""
-        with self._lock:
-            error = self._error
-        if error is not None:
+        if self._first_failed() is not None:
             raise RuntimeError("the group has failed: it takes no more tasks")
+
+    def _first_failed(self) -> Task | None:
+        """The first task of the group to fail, None while none has."""
+        with self._lock:
+            return self._failed
 
     def _add(self, task: Task) -> Task:
         """Take *task* into the group; cancelled if the group failed meanwhile."""
@@ -165,20 +189,17 @@ class Group:
             self._tasks.append(task)
         # At once, if it has ended; a failure from now on cancels this one too
         task._when_ended(functools.partial(self._ended, task))
-        with self._lock:
-            failed = self._error is not None
-        if failed:
+        if self._first_failed() is not None:
             task.cancel()
         return task
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: its failure cancels the others; neither blocks nor raises."""
-        error = task._t.exception  # Private: what it raised, None if it did not
-        if error is None:
+        if not task._failed():
             return
         with self._lock:
-            if self._error is None:
-                self._error = error
+            if self._failed is None:
+                self._failed = task
             others = [each for each in self._tasks if each is not task]
         for each in others:
             each.cancel()
@@ -189,9 +210,19 @@ class Group:
             return list(self._tasks)
 
     def _results(self, tasks: list[Task]) -> list[Any]:
-        """The results of *tasks*, all ended; or raise the group's first error."""
-        with self._lock:
-            error = self._error
-        if error is not None:
-            raise error
+        """The results of *tasks*, all ended and none failed."""
         return [task.wait(0) for task in tasks]
+
+
+class _Checked:
+    """A group's spawner as its Pool sees it: refuses once the group has failed."""
+
+    __slots__ = ("_group",)
+
+    def __init__(self, group: Group) -> None:
+        self._group = group
+
+    def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
+        """The spawner's spawn(), unless a task of the group has failed."""
+        self._group._check()
+        return self._group._spawner.spawn(fn, *args, **kwargs)

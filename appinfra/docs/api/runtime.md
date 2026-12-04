@@ -672,15 +672,23 @@ def versions_of(names: list[str]) -> list[str]:
   `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
   instead of waiting, and `await aspawn()` is `spawn()` in a coroutine
 - `wait(timeout=None)` waits for every task and returns their results in spawn order; `await g`
-  is the same in a coroutine. A task spawned while it waits is waited for too, and a group that
-  was waited for takes more tasks: a later wait gives every result again
+  is the same in a coroutine, and `await asyncio.wait_for(g, timeout)` bounds it there: at the
+  timeout it raises `TimeoutError`, and the tasks run on. A task spawned while it waits is
+  waited for too, and a group that was waited for takes more tasks: a later wait gives every
+  result again
+- the wait joins the tasks, as `Task.wait()` does: a stop of the caller does not end it. On
+  `this_task()` that stop reaches the tasks, and the wait gives what they end with: a task that
+  returns on its stop gives its result
 - the first task to fail cancels the others as it ends, not at `wait()`, which raises its error
   once all have ended; `spawn()` raises `RuntimeError` from then on. A task that was stopped is
   no failure: the wait raises its `StoppedError` if nothing failed
 - a task the spawner refuses to start fails that `spawn()`, not the group
 
-The group runs no task of its own: the limit is a [`Pool`](#pool) in front of the spawner, the
-wait joins each task, and the failure is seen in each task's end.
+A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
+is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps nothing.
+
+The group runs no task of its own: the limit is a `Pool` in front of the spawner, the wait joins
+each task, and the failure is seen in each task's end.
 
 ## Pool
 
@@ -697,7 +705,8 @@ tasks = [pool.spawn(fetch, url) for url in urls]  # waits while 8 run
 pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, process=False)` has the spawner spawn the task, as
+- `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` has the spawner spawn
+  the task, as
   its own `spawn()` does; while `limit` tasks run, it waits for one to end first, which is the
   backpressure. On an event loop's thread it raises `RuntimeError`: the wait would block the loop
 - `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
@@ -739,9 +748,10 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)`, as
-  `Runtime.spawn()`, returns a `Task` at once, a task of the scheduling runtime: `wait()`,
-  `await`, `done=` as any. As any task, a job spawned
+- `spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)` takes
+  `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling runtime:
+  `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
+  `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job spawned
   in a task stops with it, when that task ends or is stopped; `token=` is the token the job's
   derives from instead, as for `Runtime.spawn()`, for a job to run on past the task that spawned
   it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
@@ -758,7 +768,8 @@ if __name__ == "__main__":
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
   another as jobs need one
 - a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in
-  a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
+  a task, with that task. `spawn()` raises `NotRunningError` from then on, and its workers are
+  told to stop. A
   job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
   by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
   function sees its token stop. Its `Task` ends once its function has, with what the function

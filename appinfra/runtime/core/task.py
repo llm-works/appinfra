@@ -346,6 +346,10 @@ class Task:
         waits see the end, or at once if it has ended; returns its unregister."""
         return self._rt._when_ended(self._t, fn)
 
+    def _failed(self) -> bool:
+        """True if the task raised; answered from an end hook, before wait() can."""
+        return self._t.exception is not None
+
     def _kill_after(self, timeout: float) -> None:
         """kill() the task if it is still running *timeout* seconds on; returns at once."""
         self._rt._kill_after(self._t, timeout)

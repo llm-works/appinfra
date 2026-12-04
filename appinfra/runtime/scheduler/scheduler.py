@@ -126,10 +126,10 @@ class Scheduler:
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
-            RuntimeError: If the scheduler is stopped.
+            NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
         if self._stopped():
-            raise RuntimeError("the scheduler is stopped")
+            raise NotRunningError("the scheduler is stopped")
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         job = _Job(next(self._job_ids), fn, args, lane, process, suffix)

@@ -3,6 +3,7 @@
 
 """Tests for Server runtime."""
 
+import asyncio
 import sys
 from typing import Any
 from unittest.mock import MagicMock, call, patch
@@ -457,6 +458,33 @@ class TestServerSubprocessMode:
         ]
         assert server._runner is None
         given.shutdown.assert_not_called()
+
+    def test_stop_in_a_coroutine_is_refused_and_stops_nothing(self, runtime_deps):
+        """It would block the event loop: refused before the service or the
+        runtime is asked to stop, naming the way off the loop."""
+        runtime = runtime_deps["runtime"]
+        server = _subprocess_server()
+        server.start_subprocess()
+
+        async def stops() -> None:
+            server.stop()
+
+        with pytest.raises(RuntimeError, match="to_thread"):
+            asyncio.run(stops())
+        runtime.stop_service.assert_not_called()
+        runtime.shutdown.assert_not_called()
+        assert server._runner is runtime.spawn.return_value
+
+    def test_start_in_a_coroutine_is_refused_and_starts_nothing(self, runtime_deps):
+        """Its wait for the server to come up would block the event loop."""
+        server = _subprocess_server()
+
+        async def starts() -> None:
+            server.start_subprocess()
+
+        with pytest.raises(RuntimeError, match="to_thread"):
+            asyncio.run(starts())
+        runtime_deps["runtime_cls"].assert_not_called()
 
     @pytest.mark.parametrize("given", [True, False])
     def test_a_negative_stop_timeout_changes_nothing(self, runtime_deps, given):

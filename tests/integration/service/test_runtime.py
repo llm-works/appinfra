@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError, TaskKind, uninterrupted
+from appinfra.runtime import NotRunningError, StoppedError, TaskKind, uninterrupted
 from appinfra.service import (
     AsyncService,
     CycleError,
@@ -863,6 +863,41 @@ class TestStop:
         rt.stop_service(runner)
         assert runner.state == State.STOPPED
         assert "one" not in rt.services
+
+    def test_shutdown_in_a_coroutine_is_refused_before_anything_stops(self, rt):
+        """It would block the event loop: refused, naming ashutdown(), with
+        every service still running, and a shutdown off the loop still works."""
+        runner = rt.spawn(Parked("one"))
+        rt.ready(runner)
+
+        async def shuts_down() -> None:
+            rt.shutdown()
+
+        with pytest.raises(RuntimeError, match=r"await ashutdown\(\)"):
+            asyncio.run(shuts_down())
+        assert runner.state == State.RUNNING
+        rt.ready(rt.spawn(Parked("two")))  # it still takes services
+        rt.shutdown()
+        assert runner.state == State.STOPPED
+        assert rt._tasks._closing  # Private: the task runtime is shut down too
+
+    @pytest.mark.asyncio
+    async def test_an_async_with_block_starts_and_shuts_down(self):
+        async with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(Parked("one"))
+            assert await asyncio.to_thread(runner.service.entered.wait, 5.0)
+        assert runner.state == State.STOPPED
+        assert rt._tasks._closing  # Private: the task runtime is shut down too
+        with pytest.raises(NotRunningError):
+            rt.spawn(Parked("late"))
+
+    @pytest.mark.asyncio
+    async def test_an_error_leaving_the_async_with_block_goes_through(self):
+        """As the with block's: the error is the one raised."""
+        with pytest.raises(ValueError, match="the block's"):
+            async with Runtime(MagicMock()) as rt:
+                raise ValueError("the block's")
+        assert rt._tasks._closing  # Private: shut down all the same
 
 
 def _restarted(restarter: Restarter, first: Runner) -> Runner | None:

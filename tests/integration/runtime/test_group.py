@@ -7,6 +7,7 @@ the rest."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -15,6 +16,7 @@ import pytest
 
 from appinfra.runtime import Group, Runtime, StoppedError, Task, this_task
 from tests.helpers.lg import quiet_lg
+from tests.helpers.service.runner import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -180,9 +182,31 @@ class TestFailure:
         with pytest.raises(ValueError, match="boom"):
             g.wait(timeout=DUE)
 
+    def test_each_wait_raises_the_error_as_the_task_ended_with_it(
+        self, rt: Runtime
+    ) -> None:
+        """Waited for again, a failed group raises the same error with the
+        same traceback: one raise does not pile onto the last."""
+
+        def frames(e: BaseException) -> int:
+            tb, count = e.__traceback__, 0
+            while tb is not None:
+                tb, count = tb.tb_next, count + 1
+            return count
+
+        g = Group(rt)
+        g.spawn(fails)
+        with pytest.raises(ValueError) as first:
+            g.wait(timeout=DUE)
+        depth = frames(first.value)
+        with pytest.raises(ValueError) as second:
+            g.wait(timeout=DUE)
+        assert second.value is first.value
+        assert frames(second.value) == depth
+
     def test_a_failed_group_refuses_new_tasks(self, rt: Runtime) -> None:
         g = Group(rt)
-        g.spawn(fails).join(DUE)
+        assert g.spawn(fails).join(DUE)
         with pytest.raises(RuntimeError, match="failed"):
             g.spawn(double, 1)
 
@@ -192,10 +216,45 @@ class TestFailure:
         """The failure lands between spawn()'s check and the task joining the
         group: it is cancelled as the tasks already running were."""
         g = Group(rt)
-        g.spawn(fails).join(DUE)
+        assert g.spawn(fails).join(DUE)
         monkeypatch.setattr(g, "_check", lambda: None)  # Private: as the race has it
         late = g.spawn(until_stopped)
         assert late.wait(DUE) is True
+
+    def test_a_spawn_waiting_for_a_slot_is_refused_once_the_group_fails(
+        self, rt: Runtime
+    ) -> None:
+        """The slot frees as the failing task ends: the waiting spawn() takes
+        it, sees the failure, gives the slot back, and starts nothing."""
+        release = threading.Event()
+        ran: list[int] = []
+
+        def fails_on_release() -> None:
+            assert release.wait(DUE)
+            raise ValueError("boom")
+
+        g = Group(rt, limit=1)
+        g.spawn(fails_on_release)
+        raised: list[BaseException] = []
+
+        def spawns() -> None:
+            try:
+                g.spawn(ran.append, 1)
+            except BaseException as e:
+                raised.append(e)
+
+        waiter = threading.Thread(target=spawns)
+        waiter.start()
+        try:
+            # Private: the spawn() waits for the pool's slot
+            assert wait_until(lambda: len(g._pool._slots._receivers) == 1, DUE)
+        finally:
+            release.set()
+        waiter.join(DUE)
+        assert not waiter.is_alive()
+        assert [type(e) for e in raised] == [RuntimeError]
+        assert ran == []
+        assert len(g._pool._slots) == 1  # Private: the slot went back
 
     def test_a_task_the_spawner_refuses_fails_the_spawn(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="refused"):
@@ -203,7 +262,8 @@ class TestFailure:
 
     def test_a_stopped_caller_stops_the_group(self, rt: Runtime) -> None:
         """The tasks derive from the spawning task's token: a stop of the
-        caller reaches them, and its wait() ends with StoppedError."""
+        caller reaches them. The wait gives what they end with: here a
+        member's own StoppedError."""
         started = threading.Event()
         raised: list[BaseException] = []
 
@@ -226,6 +286,27 @@ class TestFailure:
         task.wait(timeout=DUE)
         assert len(raised) == 1 and isinstance(raised[0], StoppedError)
 
+    def test_a_stopped_callers_wait_gives_what_the_members_return(
+        self, rt: Runtime
+    ) -> None:
+        """wait() joins the tasks, as Task.wait() does: the caller's stop
+        does not end it. A member that returns on that stop is a result."""
+        started = threading.Event()
+
+        def returns_on_stop() -> str:
+            started.set()
+            assert this_task().token.wait(DUE)
+            return "stopped"
+
+        def caller() -> list[str]:
+            g = Group(this_task())
+            g.spawn(returns_on_stop)
+            return g.wait(timeout=DUE)
+
+        task = rt.spawn(caller)
+        assert started.wait(DUE)
+        assert task.cancel().wait(timeout=DUE) == ["stopped"]
+
 
 class TestInACoroutine:
     def test_aspawn_and_await_give_the_results(self, rt: Runtime) -> None:
@@ -236,6 +317,24 @@ class TestInACoroutine:
             return await g
 
         assert rt.spawn(caller).wait(DUE) == [0, 2, 4, 6, 8, 10]
+
+    def test_asyncio_wait_for_bounds_an_await_and_the_group_runs_on(
+        self, rt: Runtime
+    ) -> None:
+        release = threading.Event()
+
+        async def caller() -> list[bool]:
+            g = Group(this_task())
+            g.spawn(release.wait, DUE)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(g, 0)
+            release.set()
+            return await g
+
+        try:
+            assert rt.spawn(caller).wait(DUE) == [True]
+        finally:
+            release.set()
 
     def test_an_awaited_group_raises_its_first_error(self, rt: Runtime) -> None:
         async def caller() -> None:
@@ -282,5 +381,7 @@ class TestConcurrentCallers:
             first = g.wait(timeout=DUE)
             for thread in threads:
                 thread.join(DUE)
-            assert set(first) <= {0, 2, 4, 6}
-            assert sorted(g.wait(timeout=DUE)) == [0, 2, 4, 6]
+            final = g.wait(timeout=DUE)
+            assert sorted(final) == [0, 2, 4, 6]
+            # Both in spawn order: the first wait gave the first tasks, none skipped
+            assert first == final[: len(first)]

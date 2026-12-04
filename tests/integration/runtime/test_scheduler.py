@@ -580,7 +580,7 @@ class TestEnds:
         with pytest.raises(ProcessExitError):
             sched.spawn(pid).wait(DUE)
         assert sched.started == 3
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     def test_an_error_serving_fails_the_jobs_with_it(self, rt: Runtime) -> None:
@@ -589,7 +589,7 @@ class TestEnds:
         sched = Scheduler(rt, FailingRetire(max_workers=1))
         with pytest.raises(ValueError, match="retire failed"):
             sched.spawn(pid).wait(DUE)
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     def test_an_error_dispatching_from_spawn_stops_the_scheduler(
@@ -611,7 +611,7 @@ class TestEnds:
         sched = Scheduler(rt, PlaceFailsOnce(max_workers=1))
         with pytest.raises(ValueError, match="place failed"):
             sched.spawn(pid).wait(DUE)
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     def test_a_timeout_serving_is_an_error_not_a_quiet_wait(self, rt: Runtime) -> None:
@@ -848,7 +848,7 @@ class TestStop:
         assert running.wait(DUE) is True  # it ran: see the tests below
         with pytest.raises(StoppedError):  # no worker had it: it never ran
             queued.wait(DUE)
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     @pytest.mark.parametrize("cancelled", [False, True], ids=["running", "cancelled"])
@@ -1083,7 +1083,7 @@ class TestStop:
         finally:
             release.set()
         until(lambda: not sched._serving.alive())
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
 

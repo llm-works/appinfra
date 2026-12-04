@@ -31,7 +31,8 @@ For API stability guarantees and deprecation policy, see
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
   `ready()` waits for health, `stop_service()` stops one; `shutdown()` goes in reverse start order
-  and raises `TaskStopError` for a task its hard stop did not end. A service on a thread still
+  and raises `TaskStopError` for a task its hard stop did not end (`ashutdown()` and `async with`
+  in a coroutine). A service on a thread still
   running after its stop's timeout ends `LOST`: logged, left to itself, and never restarted.
   Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same
   rules whether on a thread, the loop or in a process. What a run
@@ -63,6 +64,9 @@ For API stability guarantees and deprecation policy, see
   config. See `docs/api/runtime.md`.
 
 ### Changed
+- The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise
+  `RuntimeError` in a coroutine, before they start or stop anything; they block, so run them
+  with `asyncio.to_thread()` there.
 - The log listener's thread is named `appinfra-lg-listen` (was unnamed), the config watcher's
   stop thread `appinfra-cfg-stop` (was `config-watcher-stop`), after the `appinfra-<pkg>-<role>`
   convention appinfra's threads follow.

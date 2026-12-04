@@ -277,8 +277,10 @@ with Runtime(lg) as rt:
 `Runtime(lg)` is started by `start()` or by entering the `with` block, once; `shutdown()` or leaving
 the block stops it. `spawn()` returns the service's `Runner`, its record in the runtime: `state`,
 `exception`, `on_state_change()`, and `task`, the runtime `Task` the service runs on: set by
-`spawn()`, for an isolated service once its process starts, and `None` once it has left.
-`rt.services` maps the names of the services in the runtime to their runners.
+`spawn()`, for an isolated service once its process starts, and `None` once it has left. On a
+runtime not started, or shutting down, `spawn()` raises `NotRunningError` (a `RuntimeError`,
+the same type `appinfra.runtime` raises). `rt.services` maps the names of the services in the
+runtime to their runners.
 `stop_service(runner, timeout=5.0)` stops one service and waits until it has ended and been torn
 down; it then leaves the runtime.
 
@@ -351,11 +353,13 @@ class Api(Service):
 - `shutdown(timeout=5.0)` stops the services still waiting for their dependencies, which never
   start, then the started ones in reverse start order, each within *timeout*: children before
   their parents, dependents before what they depend on. A service that does not end in time is
-  logged
-  and the rest stop regardless. `ready()` on a service stopped before it started raises `RunError`.
-  The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`): an async
-  one still running after *timeout* is hard-stopped, and `shutdown()` raises `TaskStopError` for
-  those that did not end.
+  logged and the rest stop regardless. `ready()` on a service stopped before it started raises
+  `RunError`. The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`):
+  an async one still running after *timeout* is hard-stopped, and `shutdown()` raises
+  `TaskStopError` for those that did not end.
+- `shutdown()` blocks its caller, so in a coroutine it raises `RuntimeError` before anything is
+  stopped. There, `await rt.ashutdown(timeout)` does the same while the loop runs on, and
+  `async with Runtime(lg) as rt:` is the block to use.
 - An isolated service's process still running when its stop's *timeout* runs out gets SIGKILL,
   and `stop_service()` and `shutdown()` wait through that. A stop the runtime makes on its own (a
   failed health check, the children of a run that ended) gives the runtime's `stop_timeout`

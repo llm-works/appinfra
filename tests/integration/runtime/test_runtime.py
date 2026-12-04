@@ -2152,13 +2152,16 @@ class TestStop:
         meanwhile, and the runtime is closed once it returns."""
         rt = Runtime(MagicMock())
         rt.start()
-        fn = WaitsForStop()
-        t = rt.spawn(fn)
-        assert fn.entered.wait(5.0)
-        await rt.ashutdown(5.0)
-        assert (await t).is_set()
-        with pytest.raises(RuntimeError, match="runtime is not running"):
-            rt.spawn(lambda: None)
+        try:
+            fn = WaitsForStop()
+            t = rt.spawn(fn)
+            assert fn.entered.wait(5.0)
+            await rt.ashutdown(5.0)
+            assert (await t).is_set()
+            with pytest.raises(RuntimeError, match="runtime is not running"):
+                rt.spawn(lambda: None)
+        finally:
+            await rt.ashutdown(5.0)  # nothing left when an assertion fails
 
     @pytest.mark.asyncio
     async def test_a_coroutine_flushes_a_runtime(self, rt):

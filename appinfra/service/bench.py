@@ -122,7 +122,7 @@ def stop_services(rt: Runtime, runners: list[Runner]) -> float:
 
 
 def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, float]:
-    """Services per second a Runtime of its own spawns, and stops in one stop()."""
+    """Services per second a Runtime of its own spawns, and stops in one shutdown()."""
     arrivals = Arrivals(count)
     with Runtime(lg) as rt:
         began = time.perf_counter()

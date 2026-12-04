@@ -17,7 +17,7 @@ Usage:
         run_application()
 """
 
-from ..runtime import StopToken
+from ..runtime import NotRunningError, StopToken
 from .base import AsyncService, ScheduledService, Service
 from .errors import (
     CycleError,
@@ -54,4 +54,5 @@ __all__ = [
     "HealthTimeoutError",
     "DependencyNotRunningError",
     "InvalidTransitionError",
+    "NotRunningError",
 ]
