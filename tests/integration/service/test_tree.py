@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError, this_task
+from appinfra.runtime import StoppedError, TaskStopError, this_task
 from appinfra.service import (
     AsyncService,
     Restarter,
@@ -826,17 +826,20 @@ class TestLifetime:
         assert runner.state == State.STOPPED
 
     def test_the_runtime_stop_gives_up_on_a_child_not_stopping_in_time(
-        self,
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """stop() gives up on the child as on any service, and so on its
-        parent, which waits for it: both leave once it does."""
+        parent, which waits for it, and raises for both: they leave once it
+        does."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
         log: list[str] = []
         last = HeldLeaf("last", log)
         parent = Parent("parent", log, kids=(Leaf("first", log), last))
         with Runtime(MagicMock()) as rt:
             started(rt, parent)
             try:
-                rt.stop(timeout=0.0)  # asks every stop, waits for none
+                with pytest.raises(TaskStopError, match="parent.*last"):
+                    rt.stop(timeout=0.0)  # asks every stop, waits for none
                 assert wait_until(lambda: "first" in log, DUE)  # not held by last
                 assert "parent" not in log  # held by last
             finally:

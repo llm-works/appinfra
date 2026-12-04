@@ -44,9 +44,9 @@ class Runtime(_Runtime):
     from the runtime's. Inside the task, ``this_task()`` says who it is: its
     id, name, token and logger. A task on a thread or the loop runs in a copy
     of the spawner's contextvars, as asyncio's create_task() and to_thread()
-    do; a process task's child starts with a fresh context. stop() stops
-    every task's token, cancels the tasks on the loop, and waits for the ones
-    on threads.
+    do; a process task's child starts with a fresh context. shutdown()
+    stops every task's token, waits for the tasks, and hard-stops those still
+    running at its timeout.
 
     A task its stop ended has no result: wait() raises StoppedError for it,
     and a detached one is not logged as failed. A function that sees the stop
@@ -67,7 +67,7 @@ class Runtime(_Runtime):
 
     def __init__(self, lg: Logger, config: Config = DEFAULT_CONFIG) -> None:
         """A runtime not yet started, configured by *config*: how its process
-        tasks start and are forced to end, and how long stop() waits."""
+        tasks start and are forced to end, and how long shutdown() waits."""
         super().__init__(lg, config)
         # What a process task's child may ask this runtime, by op
         self._asked: dict[str, Callable[[Any], Any]] = {"task_id": self._ask_task_id}
@@ -92,11 +92,11 @@ class Runtime(_Runtime):
         atexit.register(self._atexit_stop)
 
     def _atexit_stop(self) -> None:
-        """At interpreter exit: stop a runtime nothing stopped."""
+        """At interpreter exit: shut down a runtime nothing shut down."""
         try:
-            self.stop()
+            self._shutdown_logging()
         except Exception as e:
-            self._lg.warning("runtime stop at exit failed", extra={"exception": e})
+            self._lg.warning("runtime shutdown at exit failed", extra={"exception": e})
 
     @property
     def process_context(self) -> BaseContext:
@@ -160,7 +160,7 @@ class Runtime(_Runtime):
             return first
 
     def _on_close(self) -> None:
-        """stop() has begun: nothing is left for the exit to stop."""
+        """shutdown() has begun: nothing is left for the exit to shut down."""
         atexit.unregister(self._atexit_stop)
 
     def _stop_io(self, deadline: float) -> None:

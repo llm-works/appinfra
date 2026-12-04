@@ -28,7 +28,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 # The children run these by name: module level, as the spawn method needs

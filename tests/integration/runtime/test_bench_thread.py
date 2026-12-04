@@ -26,7 +26,7 @@ def rt() -> Iterator[Runtime]:
     rt = Runtime(MagicMock())
     rt.start()
     yield rt
-    rt.stop(timeout=DUE)
+    rt.shutdown(timeout=DUE)
 
 
 def _timed_out(*_: object) -> None:

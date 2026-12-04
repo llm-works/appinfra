@@ -40,7 +40,7 @@ def tasks() -> Iterator[Tasks]:
     tasks = Tasks(LG)
     tasks.start()
     yield tasks
-    tasks.stop(timeout=60.0)
+    tasks.shutdown(timeout=60.0)
 
 
 @pytest.fixture

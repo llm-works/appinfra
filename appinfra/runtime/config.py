@@ -73,8 +73,8 @@ class Config:
 
     Attributes:
         process: How its process tasks start and are made to end.
-        stop_timeout: Seconds stop() waits for the tasks when called without
-            a timeout.
+        stop_timeout: Seconds shutdown() and flush() wait for the tasks when
+            called without a timeout.
     """
 
     process: ProcessConfig = field(default_factory=ProcessConfig)

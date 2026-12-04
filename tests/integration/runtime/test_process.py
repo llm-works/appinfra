@@ -35,6 +35,7 @@ from appinfra.runtime import (
     StopToken,
     TaskDone,
     TaskKind,
+    TaskStopError,
     this_task,
 )
 from appinfra.runtime.chan import ClosedError
@@ -156,7 +157,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg())
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 def _until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -567,7 +568,7 @@ class TestStop:
         started = mp.get_context("spawn").Event()
         t = rt.spawn(ignores_everything, started, process=True)
         assert started.wait(30.0)  # the timeout is the failure path
-        rt.stop(timeout=0.5)
+        rt.shutdown(timeout=0.5)
         assert not t.alive()
         with pytest.raises(StoppedError):
             t.wait(timeout=0)
@@ -599,7 +600,8 @@ class TestStop:
             t = rt.spawn(ignores_everything, started, process=True)
             assert held.wait(30.0)  # the timeouts are the failure path
             assert started.wait(30.0)  # in its call, ignoring stop and SIGTERM
-            rt.stop(timeout=0.1)  # forces the task before it is published
+            with pytest.raises(TaskStopError):  # not published: nothing to kill yet
+                rt.shutdown(timeout=0.1)  # forces the task before it is published
             release.set()
             with pytest.raises(StoppedError):
                 t.wait(timeout=10.0)
@@ -620,7 +622,8 @@ class TestStop:
         try:
             t = rt.spawn(holds_its_argument, slow, process=True)
             assert slow.entered.wait(30.0)  # the timeout is the failure path
-            rt.stop(timeout=0.1)  # gives up while start() still pickles
+            with pytest.raises(TaskStopError):  # not started: nothing to kill yet
+                rt.shutdown(timeout=0.1)  # gives up while start() still pickles
             slow.release.set()
             with pytest.raises(StoppedError):
                 t.wait(timeout=30.0)

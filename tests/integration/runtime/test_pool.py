@@ -37,7 +37,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg())
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 def double(n: int) -> int:

@@ -118,8 +118,8 @@ if __name__ == "__main__":
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
   that way raises `StoppedError` instead
-- `Runtime.stop()` terminates, then kills, a child still running after its timeout;
-  `t.stop(timeout)` does the same for one task
+- `Runtime.shutdown()` kills a child still running after its timeout; `t.stop(timeout)`
+  terminates, then kills, one task's
 - a queue, event or value shared with the child comes from `rt.process_context`, or
   `process_context()` before any runtime exists: one from the `fork` context, e.g. a default
   `mp.Queue()` on Linux before Python 3.14, fails in the child
@@ -359,7 +359,8 @@ async def writer(batches: Chan[Batch]) -> None:
 - a function that has not begun when its token is stopped is not called, marked or not
 - it is for async functions only, and raises `TypeError` for any other: nothing interrupts a plain
   function
-- `Runtime.stop()` still cancels it: stopping the loop cancels every task on it
+- `Runtime.shutdown()` still ends it: one that has not returned by the timeout is interrupted,
+  as by `kill()`
 - it is for a function spawned as a task. An `AsyncService`'s `run()` is not one: a stop cancels
   it, and a service whose `run()` is marked is refused when spawned, with `TypeError`
 
@@ -369,7 +370,7 @@ async def writer(batches: Chan[Batch]) -> None:
 the `task_name` field of its log records, and its `TaskDone`.
 
 **`token=`** derives the task's token from the given one instead of the spawner's. A layer that
-runs its own units as tasks stops them with its own tokens; `Runtime.stop()` still stops them.
+runs its own units as tasks stops them with its own tokens; `Runtime.shutdown()` still stops them.
 
 **`done=`** takes a `Chan`, local or process. The task is detached, and its end is sent there as
 a `TaskDone`, so one receiver learns of the ends of many tasks:
@@ -400,15 +401,8 @@ config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running
 does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
 once. A task its hard stop did not end is raised for, with `TaskStopError`, once the runtime is
 closed. Leaving a `with Runtime(lg) as rt:` block calls it; left by an error, that error is the
-one raised, and such a task is logged instead.
-
-`Runtime.stop(timeout=None)` stops every task's token, cancels the loop tasks and waits for the
-thread and process tasks, all within `timeout`, the config's `stop_timeout` (5 seconds) when
-`None`. A thread task still running then is logged and left: a thread cannot be killed. Process
-tasks still running then are ended by force, on top of `timeout`: every such child is sent SIGTERM
-and given the config's `process.grace` (2 seconds), then every survivor SIGKILL and the grace
-again, so a stop with late children takes up to `timeout` plus twice the grace. A runtime left
-running is stopped at interpreter exit.
+one raised, and such a task is logged instead. A runtime left running is shut down at
+interpreter exit, the same way.
 
 `Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
 keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then
@@ -759,14 +753,14 @@ if __name__ == "__main__":
   coroutine function on its loop. Its error comes back with the worker's traceback as a note
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
   another as jobs need one
-- a scheduler has no stop of its own: it stops with its runtime (`Runtime.stop()`), or, made in
+- a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in
   a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
   job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
   by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
   function sees its token stop. Its `Task` ends once its function has, with what the function
   did after being told: its result, its error, or `StoppedError` if the stop ended it. The
   scheduler ends no worker by force: one whose function ignores the stop runs until
-  `Runtime.stop()` ends it, past its timeout, and that job's `Task` ends then, with
+  `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 

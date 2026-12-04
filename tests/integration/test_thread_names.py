@@ -34,7 +34,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg())
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 def current_name() -> str:

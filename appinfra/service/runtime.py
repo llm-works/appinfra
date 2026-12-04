@@ -190,10 +190,13 @@ class Runtime:
         """Stop every service, last started first, each given up to *timeout*
         seconds; one still running then is logged and the rest stop
         regardless. A service still waiting for its dependencies never
-        starts. Then stop the runtime's tasks (appinfra.runtime.Runtime.stop).
+        starts. Then shut the runtime's tasks down
+        (appinfra.runtime.Runtime.shutdown): one still running after
+        *timeout* is hard-stopped.
 
         Raises:
             ValueError: If *timeout* is negative.
+            TaskStopError: Naming the tasks their hard stop did not end.
         """
         _check_timeout(timeout)
         with self._cond:
@@ -206,10 +209,12 @@ class Runtime:
         for runner in [*waiting, *reversed(started)]:
             self._stop_one(runner, timeout)
         self._root.stop()
-        self._tasks.stop(timeout)
-        for runner in self.services.values():  # left behind: result() answers
-            runner._abandoned = True
-            runner._notify()
+        try:
+            self._tasks.shutdown(timeout)
+        finally:
+            for runner in self.services.values():  # left behind: result() answers
+                runner._abandoned = True
+                runner._notify()
 
     def __enter__(self) -> Runtime:
         self.start()

@@ -154,8 +154,8 @@ def spawn_and_stop_rates(
     lg: Logger, count: int, spawn_parked: SpawnParked, timeout: float
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
-    parks on a runtime of its own, and tasks per second its one stop(), given
-    *timeout*, then ends.
+    parks on a runtime of its own, and tasks per second its one shutdown(),
+    given *timeout*, then ends.
 
     Raises:
         ValueError: If *count* is less than 1.
@@ -163,7 +163,7 @@ def spawn_and_stop_rates(
     with Runtime(lg) as rt:
         _, spawn = spawn_parked(rt, count)
         began = time.perf_counter()
-        rt.stop(timeout=timeout)
+        rt.shutdown(timeout=timeout)
         stop = count / (time.perf_counter() - began)
     return spawn, stop
 

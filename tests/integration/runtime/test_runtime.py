@@ -30,6 +30,7 @@ from appinfra.runtime import (
     TaskStopError,
     this_task,
 )
+from appinfra.runtime.core.base import KILL_SETTLE
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.thread import _ThreadTask
@@ -190,7 +191,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(MagicMock())
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -1031,7 +1032,7 @@ class TestFailingStopCallback:
 
         thread_task = rt.spawn(waits)
         assert entered.wait(5.0)
-        rt.stop()
+        rt.shutdown()
         assert parked.cancelled  # the loop's stop cancelled it
         assert not loop_task.alive()
         assert not thread_task.alive()  # waited for
@@ -1087,7 +1088,7 @@ class TestFailingStopCallback:
         rt.spawn(parks)
         assert entered.wait(5.0)
         with pytest.raises(KeyboardInterrupt):
-            rt.stop()
+            rt.shutdown()
         assert parked.cancelled  # the loop's stop ran all the same
         assert not loop_task.alive()
 
@@ -1183,7 +1184,7 @@ class TestSpawn:
         with pytest.raises(RuntimeError, match="not running"):
             runtime.spawn(_waits_for_stop)
         runtime.start()
-        runtime.stop()
+        runtime.shutdown()
         with pytest.raises(RuntimeError, match="not running"):
             runtime.spawn(_waits_for_stop)
 
@@ -1193,7 +1194,7 @@ class TestSpawn:
         rt.start()
         with pytest.raises(RuntimeError, match="started already"):
             rt.start()
-        rt.stop()
+        rt.shutdown()
         with pytest.raises(RuntimeError, match="started already"):
             rt.start()
 
@@ -1254,7 +1255,7 @@ class TestSpawn:
         for thread in threads:
             thread.start()
         start.wait(5.0)
-        rt.stop(timeout=5.0)
+        rt.shutdown(timeout=5.0)
         for thread in threads:
             thread.join(10.0)
         assert all(not t.alive() for t in spawned)
@@ -1412,18 +1413,20 @@ class TestSpawnHooks:
     ):
         """Scheduled past the host's gate, its send would start after the loop
         took the tasks to cancel, and outlive the loop. The loop is held, so
-        stop() is under way when the task ends; the send is never scheduled."""
+        its stop is under way when the task ends, one the shutdown gave up
+        on; the send is never scheduled."""
         sends: list[tuple] = []
         monkeypatch.setattr(Runtime, "_send_later", lambda _, *a: sends.append(a))
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
         rt, done, finish = Runtime(MagicMock()), Chan[TaskDone](1), threading.Event()
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         t = rt.spawn(finish.wait, 10.0, done=done)  # ends when told, not on stop
         release = _hold_loop(rt)
-        stopper = threading.Thread(target=rt.stop)
+        stopper = threading.Thread(target=rt._shutdown, args=(0,))
         stopper.start()
         try:
-            assert _wait_until(lambda: rt._host._closing)  # Private: stop() begun
+            assert _wait_until(lambda: rt._host._closing)  # Private: its stop begun
             finish.set()
             assert _wait_until(lambda: not t._t.is_running())  # Private: its end sent
         finally:
@@ -1868,7 +1871,7 @@ class TestStop:
 
         monkeypatch.setattr(rt._host, "stop", interrupted)
         with pytest.raises(KeyboardInterrupt):
-            rt.stop(timeout=5.0)
+            rt.shutdown(timeout=5.0)
         io_thread.join(5.0)
         assert not io_thread.is_alive()
 
@@ -1887,7 +1890,7 @@ class TestStop:
             io_stop(wait)
 
         monkeypatch.setattr(rt._io, "stop", recorded)
-        rt.stop(timeout=timeout)
+        rt.shutdown(timeout=timeout)
         if timeout == 0.0:
             assert given == [IO_STOP_FLOOR]
         else:
@@ -1914,12 +1917,12 @@ class TestStop:
         t = rt.spawn(fn.run)
         assert fn.entered.wait(timeout=5.0)
         try:
-            rt.stop(timeout=5.0)  # the deadline is the failure path
+            rt.shutdown(timeout=5.0)  # the deadline is the failure path
             assert not t.alive()
         finally:
             if fn.work is not None:
                 fn.work.stop()  # release the worker if the test failed
-            rt.stop()
+            rt.shutdown()
 
     def test_stop_releases_work_derived_from_the_token(self):
         """The thread waiting on a child of the task's token holds the loop's
@@ -1930,7 +1933,7 @@ class TestStop:
         t = rt.spawn(fn.run)
         assert fn.entered.wait(timeout=5.0)
         try:
-            rt.stop(timeout=5.0)  # the deadline is the failure path
+            rt.shutdown(timeout=5.0)  # the deadline is the failure path
             assert fn.work is not None and fn.work.is_set()
             assert not t.alive()
         finally:
@@ -1945,7 +1948,7 @@ class TestStop:
         release = _hold_loop(rt)
         fn = Parked()
         t = rt.spawn(fn.run)  # its creation is queued behind the hold
-        stopper = threading.Thread(target=rt.stop)
+        stopper = threading.Thread(target=rt.shutdown)
         stopper.start()
         assert _wait_until(lambda: rt._closing)  # Private: stop() has begun
 
@@ -1960,7 +1963,7 @@ class TestStop:
         rt = Runtime(MagicMock())
         rt.start()
         release = _hold_loop(rt)
-        stopper = threading.Thread(target=rt.stop)
+        stopper = threading.Thread(target=rt.shutdown)
         stopper.start()
         # Private: the window in which stop() has begun but the loop still runs
         assert _wait_until(lambda: rt._closing)
@@ -1972,21 +1975,22 @@ class TestStop:
             release.set()
             stopper.join(timeout=5.0)
 
-    def test_a_task_that_ignores_its_token_is_logged_and_left(self):
-        """A thread cannot be killed: stop() reports it and returns."""
-        lg = MagicMock()
+    def test_a_thread_in_a_blocking_call_is_raised_for(self, monkeypatch):
+        """Its hard stop lands when the call returns: shutdown() names it,
+        and it ends as stopped then."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
         fn = IgnoresItsToken()
-        rt = Runtime(lg)
+        rt = Runtime(MagicMock())
         rt.start()
         t = rt.spawn(fn)
         assert fn.entered.wait(5.0)
         try:
-            rt.stop(timeout=0)
-            lg.warning.assert_called_once()
-            assert lg.warning.call_args.args[0] == "task did not end in time"
+            with pytest.raises(TaskStopError, match=f"1 task did not stop: {t.id}"):
+                rt.shutdown(timeout=0)
         finally:
             fn.release.set()
-        assert t.wait(timeout=5.0) is True
+        with pytest.raises(StoppedError):
+            t.wait(timeout=5.0)
 
     def test_the_loop_gets_what_is_left_of_the_budget(self, monkeypatch):
         """Time stop() spends before the loop's stop counts against the one
@@ -2009,15 +2013,15 @@ class TestStop:
             monkeypatch.setattr(StopToken, "stop", slow_token_stop)
             monkeypatch.setattr(LoopHost, "stop", recording_host_stop)
             try:
-                rt.stop(timeout=1.0)
+                rt.shutdown(timeout=1.0)
             finally:
                 monkeypatch.undo()
         assert loop_timeouts and loop_timeouts[0] < 1.0
 
     def test_stop_shares_one_timeout_across_the_tasks_it_waits_for(self, monkeypatch):
-        """Thread tasks that ignore their tokens get what is left of one budget,
-        not the full timeout each; a loop task is not waited for again once the
-        loop has stopped."""
+        """Tasks that ignore their tokens get what is left of one budget, not
+        the full timeout each, a loop task included; hard-stopped, they share
+        one KILL_SETTLE the same way."""
         fns = [IgnoresItsToken() for _ in range(3)]
         rt = Runtime(MagicMock())
         rt.start()
@@ -2040,15 +2044,17 @@ class TestStop:
             monkeypatch.setattr(_ThreadTask, "join", thread_join)
             monkeypatch.setattr(_LoopTask, "join", loop_join)
             try:
-                rt.stop(timeout=1.0)
+                with pytest.raises(TaskStopError, match="3 tasks did not stop"):
+                    rt.shutdown(timeout=1.0)
             finally:
                 monkeypatch.undo()
                 for fn in fns:
                     fn.release.set()
-        assert thread_waits == [1.0, 0.0, 0.0]
-        assert loop_waits == []
+        assert thread_waits == [1.0, 0.0, 0.0, KILL_SETTLE, 0.0, 0.0]
+        assert loop_waits == [0.0]
         for t in hung:
-            t.wait(timeout=5.0)
+            with pytest.raises(StoppedError):
+                t.wait(timeout=5.0)
 
     def test_stop_reaches_a_task_spawned_from_another_runtime(self):
         """A task spawned by another runtime's task derives its token from that
@@ -2071,13 +2077,13 @@ class TestStop:
             # The child can enter before spawn() returns to its spawner: both
             assert spawned.wait(5.0)
             assert child.entered.wait(5.0)
-            rt_b.stop(timeout=5.0)  # the deadline is the failure path
+            rt_b.shutdown(timeout=5.0)  # the deadline is the failure path
             lg.warning.assert_not_called()
             assert onto_b[0].wait(timeout=0).is_set()
         finally:
             release.set()
-            rt_a.stop()
-            rt_b.stop()
+            rt_a.shutdown()
+            rt_b.shutdown()
 
     def test_an_interrupt_from_the_root_stop_still_stops_every_task(self):
         """Ctrl-C out of the root's stop (a callback raising it on the main
@@ -2106,17 +2112,17 @@ class TestStop:
             assert child.entered.wait(5.0)
             rt_b._root._on_stop(interrupt)
             with pytest.raises(KeyboardInterrupt):
-                rt_b.stop(timeout=5.0)  # the deadline is the failure path
+                rt_b.shutdown(timeout=5.0)  # the deadline is the failure path
             lg.warning.assert_not_called()
             assert onto_b[0].wait(timeout=0).is_set()
         finally:
             release.set()
-            rt_a.stop()
-            rt_b.stop()
+            rt_a.shutdown()
+            rt_b.shutdown()
 
     def test_stop_on_the_loop_thread_is_refused(self, rt):
         async def stops() -> None:
-            rt.stop()
+            rt.shutdown()
 
         with pytest.raises(RuntimeError, match="loop thread"):
             rt.spawn(stops).wait(timeout=5.0)
@@ -2124,7 +2130,7 @@ class TestStop:
     def test_a_task_stopping_the_runtime_does_not_wait_for_itself(self):
         rt = Runtime(MagicMock())
         rt.start()
-        t = rt.spawn(rt.stop, 5.0)
+        t = rt.spawn(rt.shutdown, 5.0)
         assert t.wait(timeout=10.0) is None
         assert rt._closing  # Private: the runtime stopped
 

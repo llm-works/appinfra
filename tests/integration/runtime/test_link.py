@@ -216,7 +216,7 @@ class TestLink:
                 assert frames.empty()
             finally:
                 conn.close()
-                rt.stop()
+                rt.shutdown()
 
 
 def _ack(conn: Conn) -> None:

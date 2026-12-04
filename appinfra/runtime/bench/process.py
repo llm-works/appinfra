@@ -157,8 +157,8 @@ def process_rates(tasks: Runtime, count: int) -> tuple[float, float]:
 
 def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on a
-    runtime of its own, and tasks per second its one stop() then ends: it stops
-    every task's token and waits for each child to exit.
+    runtime of its own, and tasks per second its one shutdown() then ends: it
+    stops every task's token and waits for each child to exit.
 
     Raises:
         ValueError: If *count* is less than 1.

@@ -34,7 +34,7 @@ from .args import (
 )
 from .ends import _asend, _error, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
-from .shutdown import IO_STOP_FLOOR, _still_running, _terminate_late, _unjoined
+from .shutdown import IO_STOP_FLOOR, _terminate_late, _unjoined
 from .task import Task, TaskDone, TaskStopError, _in_task, _Task
 from .thread import _ThreadTask
 
@@ -68,7 +68,7 @@ class _Runtime:
 
     def __init__(self, lg: Logger, config: Config) -> None:
         """A runtime not yet running, configured by *config*: how its process
-        tasks start and are forced to end, and how long stop() waits."""
+        tasks start and are forced to end, and how long shutdown() waits."""
         self._lg = lg
         self._config = config
         self._host = LoopHost()
@@ -80,7 +80,7 @@ class _Runtime:
         self._relay = relay(lg, config.process.logs)
         self._root = StopToken()
         self._lock = threading.Lock()  # guards everything below
-        # The tasks still running, for stop(); a task keeps its own outcome
+        # The tasks still running, for shutdown(); a task keeps its own outcome
         self._tasks: dict[int, _Task] = {}
         self._next_task_id = 1
         self._started_runtime = False
@@ -125,7 +125,8 @@ class _Runtime:
             name: Who the task is: on its handle, its thread or asyncio task,
                 its process, its log records and its TaskDone.
             token: The token the task's derives from, instead of the spawning
-                task's or the runtime's. stop() stops the task all the same.
+                task's or the runtime's. shutdown() stops the task all the
+                same.
             done: A channel the task's TaskDone is sent on as it ends; one
                 channel can take the ends of many tasks. The task is detached:
                 not waited for, its failure sent, not logged. The ending task
@@ -148,7 +149,7 @@ class _Runtime:
                 this_task() works there, as the child sets it up itself. The
                 child's token stops with the task's, or once the parent is
                 gone. A child that exits without an outcome fails the task
-                with ProcessExitError. stop() kills one still running past its
+                with ProcessExitError. shutdown() kills one still running past its
                 timeout.
             derive_lg: A logger of the task's own, derived from the runtime's
                 with this suffix (``<runtime lg>/<suffix>``), as
@@ -187,7 +188,7 @@ class _Runtime:
             t.done_chan = done
             t.detached = done is not None
             self._tasks[task_id] = t
-            # Under the lock, so stop() never finds a task here not launched
+            # Under the lock, so shutdown() never finds a task here not launched
             self._launch(t)
         return Task._of(self, t)
 
@@ -367,7 +368,7 @@ class _Runtime:
         """Task.stop(): cancel *t*; a killable one still running *timeout*
         seconds on is terminated, then killed the config's grace later, on
         rt-io's timers, which a held loop does not delay. Once rt-io has
-        stopped, they are dropped: stop() escalates instead."""
+        stopped, they are dropped: shutdown() kills it instead."""
         t.cancel()
         if not t.killable or t.ended:
             return
@@ -602,61 +603,16 @@ class _Runtime:
                 "task did not stop", extra={"task_id": t.id, "task_name": t.name}
             )
 
-    # -- stop ---------------------------------------------------------------
-
-    def stop(self, timeout: float | None = None) -> None:
-        """Stop every task's token, then the loop, which cancels the tasks on
-        it; then wait for the tasks on threads and in processes. All of it
-        takes at most *timeout* seconds, the config's stop_timeout if None:
-        the loop, the thread and the process tasks share the one budget. A
-        thread task still running then is logged and left, as a thread cannot
-        be killed. Process tasks still running then are ended by force, on top
-        of *timeout*: every child is sent SIGTERM and given the config's grace,
-        then every survivor SIGKILL and the grace again; one still running
-        after that is logged. rt-io stops last, in what is left of the
-        budget, or IO_STOP_FLOOR seconds once it is spent. The tasks keep
-        their outcomes, to be waited for.
-
-        Raises:
-            RuntimeError: If called on the runtime's loop thread.
-            BaseException: On the main thread, a KeyboardInterrupt or exit a
-                token's stop callback raised, once every token is stopped and
-                the shutdown is done.
-        """
-        if self._host.on_loop_thread():
-            raise RuntimeError("Runtime.stop() on the loop thread would block it")
-        if timeout is None:
-            timeout = self._config.stop_timeout
-        deadline = time.monotonic() + timeout
-        with self._lock:
-            if not self._started_runtime or self._closing:
-                return
-            self._closing = True
-            running = list(self._tasks.values())
-        self._on_close()
-        interrupt: BaseException | None = None
-        try:
-            interrupt = self._stop_tokens(running)
-        finally:
-            # A second stop() returns at once: the shutdown runs whatever
-            # the stops raised
-            self._shut_down(running, deadline, timeout)
-        if interrupt is not None:
-            try:
-                raise interrupt
-            finally:
-                del interrupt  # its traceback holds this frame
-
     def _on_close(self) -> None:
-        """stop() has begun, once: what the runtime holds besides its tasks
-        lets go of it. Nothing here."""
+        """shutdown() has begun, once: what the runtime holds besides its
+        tasks lets go of it. Nothing here."""
 
     def _stop_tokens(self, running: list[_Task]) -> BaseException | None:
         """Stop the root's token, then each of *running*'s own: a task spawned
         by another runtime's task derives from that task's token, outside the
         root's tree. Ctrl-C out of one stop (a callback's, on the main thread)
-        skips none of the others; the first is returned, for stop() to raise
-        once the shutdown is done."""
+        skips none of the others; the first is returned, for shutdown() to
+        raise once it is done."""
         interrupt: BaseException | None = None
         for token in [self._root, *(t.token for t in running)]:
             try:
@@ -664,28 +620,6 @@ class _Runtime:
             except BaseException as e:
                 interrupt = interrupt or e
         return interrupt
-
-    def _shut_down(self, running: list[_Task], deadline: float, timeout: float) -> None:
-        """Stop the loop, wait for the *running* tasks until *deadline*, log
-        those still running, and stop rt-io last (_stop_io()): a process
-        task's run ends its link there, its child gone; one still running has
-        its link closed under it. rt-io is stopped however the waits end: a
-        second stop() returns at once, so nothing else would. The relay gets
-        what is left of the budget after it, at least IO_STOP_FLOOR, for the
-        children's records rt-io delivered."""
-        try:
-            self._host.stop(max(0.0, deadline - time.monotonic()))
-            grace = self._config.process.grace
-            for t in _still_running(running, deadline, grace):
-                self._lg.warning(
-                    "task did not end in time",
-                    extra={"task_id": t.id, "task_name": t.name, "timeout": timeout},
-                )
-        finally:
-            try:
-                self._stop_io(deadline)
-            finally:
-                self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
     def _stop_io(self, deadline: float) -> None:
         """Stop rt-io, if this runtime owns it, in what is left of the budget

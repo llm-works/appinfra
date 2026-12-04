@@ -110,10 +110,12 @@ class _ChildRuntime:
             return self._runtime
 
     def stop(self) -> None:
-        """At the end of the child's call: stop its runtime, if one was made,
-        and wait for its tasks, the config's stop_timeout at most."""
+        """At the end of the child's call: shut its runtime down, if one was
+        made, which waits for its tasks, the config's stop_timeout at most,
+        and hard-stops those still running. One that did not end is logged:
+        the child exits, which ends it."""
         with self._lock:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
-            runtime.stop()
+            runtime._shutdown_logging()

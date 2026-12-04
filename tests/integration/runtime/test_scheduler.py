@@ -49,7 +49,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
     runtime.start()
     yield runtime
-    runtime.stop(timeout=DUE)
+    runtime.shutdown(timeout=DUE)
 
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
@@ -782,7 +782,7 @@ class TestStop:
         report: Chan[Any] = Chan(None)
         sched.spawn(reports_its_stop, report, done=report)
         assert report.recv(timeout=DUE) == "running"
-        rt.stop(timeout=DUE)
+        rt.shutdown(timeout=DUE)
         assert report.recv(timeout=DUE) == "stopping"
         assert isinstance(report.recv(timeout=DUE), TaskDone)
 
@@ -827,8 +827,8 @@ class TestStop:
     def test_stop_ends_the_task_of_a_function_ignoring_it_with_its_worker(
         self,
     ) -> None:
-        """The runtime's stop ends its worker by force, past its stop_timeout:
-        the Task ends then, not before, as stopped."""
+        """The runtime's shutdown ends its worker by force, past its
+        stop_timeout: the Task ends then, not before, as stopped."""
         config = Config(stop_timeout=0.2, process=ProcessConfig(grace=0.2))
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
@@ -837,7 +837,7 @@ class TestStop:
             task = sched.spawn(spins, report)
             drain(report, 1)
             (worker,) = sched._workers.values()
-            quick.stop()
+            quick.shutdown()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
             assert not worker.task.alive()  # its function went with its worker
@@ -910,7 +910,7 @@ class TestStop:
         report: Chan[int] = Chan(None)
         task = sched.spawn(until_stopped, report)
         drain(report, 1)
-        rt.stop(timeout=DUE)
+        rt.shutdown(timeout=DUE)
         with pytest.raises(StoppedError):
             task.wait(DUE)
         assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [

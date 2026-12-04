@@ -178,8 +178,8 @@ def loop_rates(tasks: Runtime, count: int) -> tuple[float, float]:
 
 def loop_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on a
-    runtime of its own, and tasks per second its one stop() then ends: it
-    stops every task's token, cancels the tasks and shuts the loop down.
+    runtime of its own, and tasks per second its one shutdown() then ends:
+    it stops every task's token, which cancels the tasks, and stops the loop.
 
     Raises:
         ValueError: If *count* is less than 1.
