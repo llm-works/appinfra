@@ -4,6 +4,7 @@
 """Tests for the Runtime and its tasks: on the loop, on threads, ids, and stop."""
 
 import asyncio
+import contextlib
 import contextvars
 import gc
 import random
@@ -25,6 +26,7 @@ from appinfra.runtime import (
     StopToken,
     Task,
     TaskDone,
+    TaskStopError,
     this_task,
 )
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
@@ -1684,6 +1686,95 @@ class TestJoin:
             await joining
         assert not t._t.wakes
         assert t.cancel().wait(timeout=5.0).is_set()
+
+
+def _returns_on_its_stop() -> str:
+    this_task().token.wait()
+    return "finished"
+
+
+def _ignores_its_stop(entered: threading.Event) -> None:
+    entered.set()
+    while True:
+        pass
+
+
+class Swallows:
+    """An async function that swallows every interruption until released."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = False
+
+    async def run(self) -> None:
+        self.entered.set()
+        while not self.release:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+
+
+class TestFlush:
+    """flush() waits for the tasks told to stop, hard-stops those still
+    running, and raises for those the hard stop did not end."""
+
+    def test_a_task_that_complies_is_waited_for(self, rt: Runtime) -> None:
+        t = rt.spawn(_returns_on_its_stop)
+        t.cancel()
+        rt.flush(30.0)
+        assert not t.alive()
+        assert t.wait(0) == "finished"
+        rt.lg.warning.assert_not_called()
+
+    def test_a_task_still_running_is_hard_stopped(self, rt: Runtime) -> None:
+        """And logged: it needed the hard stop, and ended on it."""
+        entered = threading.Event()
+        t = rt.spawn(_ignores_its_stop, entered, name="busy")
+        assert entered.wait(5.0)
+        t.cancel()
+        rt.flush(0)
+        assert not t.alive()
+        with pytest.raises(StoppedError):
+            t.wait(0)
+        rt.lg.warning.assert_called_once_with(
+            "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
+        )
+
+    def test_a_task_not_told_to_stop_is_left_alone(self, rt: Runtime) -> None:
+        parked = Parked()
+        t = rt.spawn(parked.run)
+        assert parked.entered.wait(5.0)
+        rt.flush(0)
+        assert t.alive()
+        assert not parked.cancelled
+
+    def test_a_task_the_hard_stop_did_not_end_is_raised_for(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TaskStopError carries the tasks and names them."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        swallows = Swallows()
+        t = rt.spawn(swallows.run, name="deaf")
+        assert swallows.entered.wait(5.0)
+        t.cancel()
+        with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
+            rt.flush(0)
+        try:
+            rt.flush(0)
+        except TaskStopError as e:
+            assert [task.id for task in e.tasks] == [t.id]
+        swallows.release = True
+        assert t.kill().join(5.0)
+
+    def test_it_refuses_a_negative_timeout(self, rt: Runtime) -> None:
+        with pytest.raises(ValueError, match="timeout must not be negative"):
+            rt.flush(-1)
+
+    def test_it_refuses_the_loop_thread(self, rt: Runtime) -> None:
+        async def flushes() -> None:
+            rt.flush(0)
+
+        with pytest.raises(RuntimeError, match="would block it"):
+            rt.spawn(flushes).wait(timeout=5.0)
 
 
 class TestStop:

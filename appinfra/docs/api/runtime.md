@@ -404,6 +404,19 @@ again, so a stop with late children takes up to `timeout` plus twice the grace. 
 `with Runtime(lg) as rt:` block calls it, and a runtime left running is stopped at interpreter
 exit.
 
+`Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
+keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then
+hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at once. A task that
+ended on its hard stop is logged as a warning. One still running a second after it is raised for:
+`TaskStopError` carries those tasks (`.tasks`) and names them. Tasks not told to stop are left
+alone.
+
+```python
+for t in batch:
+    t.cancel()
+rt.flush(5.0)  # every one of them has ended, or TaskStopError says which did not
+```
+
 ### Configuration
 
 Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides them in code, and

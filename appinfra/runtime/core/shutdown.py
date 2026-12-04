@@ -28,6 +28,17 @@ def _still_running(tasks: list[_Task], deadline: float, grace: float) -> list[_T
     return [t for t in late if not t.killable] + killable
 
 
+def _unjoined(tasks: list[_Task], deadline: float) -> list[_Task]:
+    """The *tasks* still running at *deadline*, each waited for until then,
+    on a running loop as well. A task flushing the runtime does not wait for
+    itself."""
+    return [
+        t
+        for t in tasks
+        if not _in_task(t) and not t.join(max(0.0, deadline - time.monotonic()))
+    ]
+
+
 def _overdue(tasks: list[_Task], deadline: float) -> list[_Task]:
     """The *tasks* still running at *deadline*. A thread or process task is
     waited for until then; a loop task only checked, as the loop's stop had

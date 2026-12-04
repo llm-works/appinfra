@@ -34,9 +34,14 @@ from .args import (
 )
 from .ends import _asend, _error, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
-from .shutdown import IO_STOP_FLOOR, _still_running, _terminate_late
-from .task import Task, TaskDone, _in_task, _Task
+from .shutdown import IO_STOP_FLOOR, _still_running, _terminate_late, _unjoined
+from .task import Task, TaskDone, TaskStopError, _in_task, _Task
 from .thread import _ThreadTask
+
+# Seconds flush() gives a hard-stopped task to end: a killed process is reaped,
+# an interruption or TaskKilled lands, well within it. One still running then
+# intercepted its hard stop, or sits in a blocking call
+KILL_SETTLE = 1.0
 
 
 class _Wake:
@@ -474,6 +479,43 @@ class _Runtime:
                 "task failed",
                 extra={"task_id": t.id, "task_name": t.name, "exception": t.exception},
             )
+
+    # -- flush --------------------------------------------------------------
+
+    def flush(self, timeout: float | None = None) -> None:
+        """Wait up to *timeout* seconds, the config's stop_timeout if None,
+        for the tasks that were told to stop (their token is stopped), then
+        hard-stop those still running, as Task.kill() does. The timeout
+        counts from the call; with 0 they are hard-stopped at once. A task
+        that ended on its hard stop is logged as a warning. One still running
+        KILL_SETTLE seconds after it is raised for. Tasks not told to stop
+        are left alone.
+
+        Raises:
+            TaskStopError: Naming the tasks their hard stop did not end.
+            ValueError: If *timeout* is negative.
+            RuntimeError: If called on the runtime's loop thread.
+        """
+        if self._host.on_loop_thread():
+            raise RuntimeError("Runtime.flush() on the loop thread would block it")
+        if timeout is None:
+            timeout = self._config.stop_timeout
+        if timeout < 0:
+            raise ValueError(f"timeout must not be negative: {timeout}")
+        with self._lock:
+            told = [t for t in self._tasks.values() if t.token.is_set()]
+        late = _unjoined(told, time.monotonic() + timeout)
+        for t in late:
+            t.hard_stop()
+        left = _unjoined(late, time.monotonic() + KILL_SETTLE)
+        for t in late:
+            if t not in left:
+                self._lg.warning(
+                    "task ended by its hard stop",
+                    extra={"task_id": t.id, "task_name": t.name},
+                )
+        if left:
+            raise TaskStopError(tuple(Task._of(self, t) for t in left))
 
     # -- stop ---------------------------------------------------------------
 

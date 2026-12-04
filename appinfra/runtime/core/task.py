@@ -423,6 +423,23 @@ class Task:
         return f"<Task {who} {'running' if self.alive() else 'ended'}>"
 
 
+class TaskStopError(Exception):
+    """Tasks still running after their hard stop, as Runtime.flush() found
+    them: *tasks* holds them, and the message names each by id and name."""
+
+    def __init__(self, tasks: tuple[Task, ...]) -> None:
+        super().__init__(tasks)
+        self.tasks = tasks
+
+    def __str__(self) -> str:
+        """``2 tasks did not stop: 7 db, 9``."""
+        names = ", ".join(
+            str(t.id) if t.name is None else f"{t.id} {t.name}" for t in self.tasks
+        )
+        noun = "task" if len(self.tasks) == 1 else "tasks"
+        return f"{len(self.tasks)} {noun} did not stop: {names}"
+
+
 @final
 class TaskProcess:
     """A process task's child, as Task.process gives it: what it is, and the

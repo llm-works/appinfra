@@ -24,6 +24,7 @@ from .core.task import (
     TaskDone,
     TaskKind,
     TaskProcess,
+    TaskStopError,
     this_task,
 )
 from .core.uninterrupted import uninterrupted
@@ -68,6 +69,7 @@ __all__ = [
     "TaskKilled",
     "TaskKind",
     "TaskProcess",
+    "TaskStopError",
     "aselect",
     "process_context",
     "select",
