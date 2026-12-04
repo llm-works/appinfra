@@ -141,8 +141,8 @@ def spawn_and_stop_rates(
 
 
 def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
-    """Bytes allocated per item while *start* starts *count* of them, and what
-    *start* returned."""
+    """Bytes per item that *start* keeps allocated, starting *count* of them, and
+    what *start* returned."""
     check_count(count)
     gc.collect()
     # A session the caller started stays theirs: stopping it would discard its traces
@@ -152,6 +152,9 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
     try:
         before = tracemalloc.take_snapshot()
         started = start()
+        # A full collection also empties CPython's free lists: what start() freed
+        # onto them is still allocated to tracemalloc, by however much the gc left
+        gc.collect()
         after = tracemalloc.take_snapshot()
     finally:
         if owned:

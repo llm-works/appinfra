@@ -29,8 +29,8 @@ SERVICES = 100_000 if os.environ.get("APPINFRA_SERVICE_BENCH") == "full" else 1_
 # task it runs as (bounded at 1 KiB by test_runtime_bench.py), its runner, token and
 # names, its share of the tables holding them, and the coroutine of its lifecycle
 # (main.run_loop, about 256 B), which runs setup(), run() and teardown() as one task.
-# About 1,600 B on Linux, measured alone; the rest for macOS and the tables other
-# tests in this process have grown
+# About 1,450 B on Linux, measured alone (runs vary by about 250 B); the rest for
+# macOS and the tables other tests in this process have grown
 CEILING = 2048
 LG = MagicMock()
 
