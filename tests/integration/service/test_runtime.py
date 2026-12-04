@@ -407,12 +407,20 @@ class TestStopEscalation:
         with Runtime(MagicMock()) as rt:
             runner = rt.spawn(svc)
             rt.ready(runner, timeout=30.0)
-            stopper = threading.Thread(target=rt.stop_service, args=(runner, 0.0))
+            raised: list[TimeoutError] = []
+
+            def stop() -> None:
+                try:
+                    rt.stop_service(runner, timeout=0.0)
+                except TimeoutError as e:
+                    raised.append(e)
+
+            stopper = threading.Thread(target=stop)
             stopper.start()
             try:
                 stopper.join(30.0)
                 assert not stopper.is_alive(), "the stop waited for a kill"
-                assert runner.state == State.LOST
+                assert len(raised) == 1 and runner.state == State.LOST
             finally:
                 svc.release.set()
 
@@ -447,6 +455,24 @@ class TestStopEscalation:
         rt.stop_service(runner, timeout=0.2)
         assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.task is None
+
+    def test_the_kill_is_timed_without_a_task_of_its_own(self, rt, monkeypatch):
+        """The kill of a run that outlived its stop is a timer: the stop
+        spawns no task to wait for it."""
+        runner = rt.spawn(IgnoresItsStop(), isolate=True)
+        rt.ready(runner, timeout=30.0)
+        task = runner.task
+        spawned: list[object] = []
+        spawn = rt._tasks.spawn  # Private: the task runtime
+
+        def records(fn, *args, **kwargs):
+            spawned.append(fn)
+            return spawn(fn, *args, **kwargs)
+
+        monkeypatch.setattr(rt._tasks, "spawn", records)
+        rt.stop_service(runner, timeout=0.2)
+        assert task.process.detail().exitcode == -signal.SIGKILL
+        assert spawned == []
 
     def test_a_held_loop_does_not_hold_the_kill(self, rt):
         """A coroutine blocking the runtime's loop thread does not delay the

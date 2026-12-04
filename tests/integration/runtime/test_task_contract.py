@@ -410,9 +410,11 @@ class TestKill:
 
         task = rt.spawn(deaf)
         assert entered.wait(DUE)
-        task.kill()
-        assert task.join(0) is False
-        release.set()
+        try:
+            task.kill()
+            assert task.join(0) is False
+        finally:
+            release.set()
         assert task.wait(DUE) == "finished"
 
     def test_it_interrupts_the_handling_of_a_cancel(self, async_ways: Ways) -> None:

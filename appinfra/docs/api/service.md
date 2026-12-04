@@ -344,8 +344,8 @@ class Api(Service):
 - `stop_service(runner, timeout=5.0)` sets the service's token, cancels an async run, and waits
   until the service has left. A service on a thread that has not left in time is `LOST`, and so
   is each of its children on a thread: logged as `service lost`, left to itself, out of the
-  runtime, and `result()` raises `RunError`. An async or isolated one raises `TimeoutError`
-  instead: it stays `STOPPING` until it leaves.
+  runtime, and `result()` raises `RunError`. An async or isolated one stays `STOPPING` until it
+  leaves. Either way `stop_service()` raises `TimeoutError`.
 - `stop(timeout=5.0)` stops the services still waiting for their dependencies, which never start,
   then the started ones in reverse start order, each within *timeout*: children before their
   parents, dependents before what they depend on. A service that does not end in time is logged
@@ -358,8 +358,9 @@ class Api(Service):
   failed health check, the children of a run that ended) gives the runtime's `stop_timeout`
   (appinfra.runtime `Config`). A second stop of a service already stopping kills a process
   within its own timeout.
-- `stop_service()` does not force a thread or an async service: one that does not return is
-  given up on, and ends when its run does, or with the runtime's `stop()`.
+- `stop_service()` forces neither a thread nor an async service. A thread service that does not
+  return is `LOST`, as above. An async one is given up on, and ends when its run does, or
+  hard-stopped by the runtime's `stop()`.
 - A negative timeout is refused with `ValueError`, before anything is stopped.
 
 ### Children

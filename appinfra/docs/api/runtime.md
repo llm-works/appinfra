@@ -410,7 +410,7 @@ timeout is lost instead. Tasks not told to stop are left alone.
 ```python
 for t in batch:
     t.cancel()
-rt.flush(5.0)  # every one of them has ended, or TaskStopError says which did not
+rt.flush(5.0)  # each has ended, is lost (a thread), or is named by TaskStopError
 ```
 
 ### Configuration

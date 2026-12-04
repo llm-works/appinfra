@@ -15,6 +15,7 @@ from appinfra.service import (
     Restarter,
     RestartPolicy,
     RunError,
+    Runner,
     Runtime,
     ScheduledService,
     Service,
@@ -289,18 +290,60 @@ class TestLifecycle:
         runner = rt.spawn(svc)
         rt.ready(runner, timeout=5.0)
         try:
-            rt.stop_service(runner, timeout=0.05)
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.05)
             assert runner.state == State.LOST
             assert "outlives-stop" not in rt.services
         finally:
             svc.release.set()
+
+    def test_a_lost_service_tells_its_hooks_of_no_later_move(self, rt: Runtime) -> None:
+        """Its thread ends later and moves nothing: the move to LOST is the last told."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        moves: list[tuple[State, State]] = []
+        runner.on_state_change(lambda _name, old, new: moves.append((old, new)))
+        task = runner.task
+        assert task is not None
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+        finally:
+            svc.release.set()
+        assert task.join(5.0)  # its thread has ended, and made its last moves
+        assert moves[-1][1] == State.LOST
+        assert runner.state == State.LOST
+
+    def test_a_run_ending_as_it_is_given_up_on_is_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its thread leaves between the stop's timeout and the move to LOST:
+        it left first, so it is STOPPED, and no stop raises for it."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        task, leave = runner.task, rt._leave
+        assert task is not None
+
+        def leaves_first(left: Runner, state: State) -> object:
+            if state == State.LOST:
+                svc.release.set()
+                assert wait_until(lambda: left.state == State.STOPPED)
+            return leave(left, state)
+
+        monkeypatch.setattr(rt, "_leave", leaves_first)
+        rt.stop_service(runner, timeout=0.0)
+        assert runner.state == State.STOPPED
+        assert not task.lost
 
     def test_a_setup_outliving_its_stop_is_lost(self, rt: Runtime) -> None:
         svc = GatedSetup()
         runner = rt.spawn(svc)
         assert wait_until(lambda: runner.task is not None)
         try:
-            rt.stop_service(runner, timeout=0.0)
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
             assert runner.state == State.LOST
         finally:
             svc.release.set()

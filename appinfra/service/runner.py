@@ -241,11 +241,12 @@ class Runner:
             self._tell(old, to)
 
     def _set(self, to: State, *, final: bool) -> State:
-        """Set the state to *to* without running hooks; return the state moved from."""
+        """Set the state to *to* without running hooks; return the state moved
+        from, *to* itself if nothing moved."""
         with self._cond:
             old = self._state
             if old == State.LOST:  # its thread, still running, moves nothing
-                return old
+                return to
             if to != old and to not in TRANSITIONS.get(old, set()):
                 raise InvalidTransitionError(self.name, old, to)
             self._state = to

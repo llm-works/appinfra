@@ -814,7 +814,8 @@ class TestLifetime:
         runner = started(rt, parent)
         kid = parent.runners[0]
         try:
-            rt.stop_service(runner, timeout=0.0)
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
             assert (runner.state, kid.state) == (State.LOST, State.LOST)
             assert rt.services == {}
             with pytest.raises(RunError, match="lost"):

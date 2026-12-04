@@ -1727,6 +1727,14 @@ class TestFlush:
             "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
         )
 
+    def test_a_thread_that_ended_is_not_lost(self, rt: Runtime) -> None:
+        """It ended as it was given up on: it is not flagged, and nothing is logged."""
+        t = rt.spawn(lambda: None)  # a plain function: on a thread
+        assert t.join(5.0)
+        assert t._rt._lose(t._t) is False  # Private: the runtime's lose step
+        assert not t.lost
+        rt.lg.warning.assert_not_called()
+
     def test_a_thread_still_running_is_lost(self, rt: Runtime) -> None:
         """Nothing ends a thread: it is left running, leaves the runtime, and
         is logged; flush() raises for none, and a second one finds none."""

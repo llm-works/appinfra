@@ -406,14 +406,29 @@ class _Runtime:
                 )
         return left
 
+    def _kill_after(self, t: _Task, timeout: float) -> None:
+        """Task._kill_after(): hard-stop *t* if still running *timeout* seconds
+        on, on an rt-io timer, which a held loop does not delay. Dropped once
+        rt-io has stopped: shutdown() hard-stops instead."""
+        io = self._io
+        if io is None:
+            return
+        timer = io.call_at(time.monotonic() + timeout, t.hard_stop)
+
+        def forget() -> None:
+            timer.cancel()
+
+        self._at_end(t, forget)
+
     def _lose(self, t: _Task) -> bool:
         """Declare *t* lost if it runs on a thread, which nothing can end: it
         leaves the runtime, its thread left running. False for any other."""
         if t.kind is not TaskKind.THREAD:
             return False
         with self._lock:
+            if self._tasks.pop(t.id, None) is not t:  # ended meanwhile, or lost
+                return False
             t.lost = True
-            self._tasks.pop(t.id, None)
         self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
         return True
 

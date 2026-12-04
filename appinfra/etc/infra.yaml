@@ -36,7 +36,7 @@ runtime:
       method: forkserver       # start method of a process task's child: forkserver or spawn
       logs: thread             # where the children's log records are handled: thread or rt-io
       task_ids: 1024           # task ids a child takes from the root runtime at a time
-    stop_timeout: 5s           # how long Runtime.shutdown() waits for the tasks when given no timeout
+    stop_timeout: 5s           # how long Runtime.shutdown() and flush() wait for the tasks when given no timeout
 
 # Test Configuration
 # ==================

@@ -217,6 +217,8 @@ class _TaskOps(Protocol):
 
     def _lose(self, t: _Task) -> bool: ...
 
+    def _kill_after(self, t: _Task, timeout: float) -> None: ...
+
 
 @final
 class Task:
@@ -343,6 +345,10 @@ class Task:
         """Call *fn*, which must not block or raise, as the task ends, before its
         waits see the end, or at once if it has ended; returns its unregister."""
         return self._rt._when_ended(self._t, fn)
+
+    def _kill_after(self, timeout: float) -> None:
+        """kill() the task if it is still running *timeout* seconds on; returns at once."""
+        self._rt._kill_after(self._t, timeout)
 
     def _abandon(self) -> bool:
         """Declare the task lost if it runs on a thread and has not ended; True if so."""

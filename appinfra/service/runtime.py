@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import contextlib
 import contextvars
 import copy
 import functools
@@ -24,6 +23,7 @@ from ..runtime import (
     StoppedError,
     StopToken,
     Task,
+    TaskKind,
     TaskStopError,
     this_task,
 )
@@ -139,8 +139,8 @@ class Runtime:
         is logged, and so does each of its children on a thread.
 
         Raises:
-            TimeoutError: If an async or isolated service has not left in time:
-                STOPPING until it does.
+            TimeoutError: If it has not left in time: LOST if on a thread,
+                else STOPPING until it leaves.
         """
         _check_timeout(timeout)
         self._check_own(runner)
@@ -148,7 +148,10 @@ class Runtime:
         if self._runs_on(runner):  # its own hook: the stop it asked follows this
             return
         span = timeout + self._forcing(runner)
-        if not runner._wait(runner._left, span) and not self._lose_tree(runner):
+        if runner._wait(runner._left, span):
+            return
+        # Not lost and ended: it left as it was given up on
+        if self._lose_tree(runner) or not runner._ended:
             raise TimeoutError(f"service '{runner.name}' did not stop in {timeout}s")
 
     def _runs_on(self, runner: Runner) -> bool:
@@ -174,22 +177,31 @@ class Runtime:
     def _stop_task(self, task: Task, timeout: float) -> None:
         """Tell *task* to stop, without waiting; a process is killed after *timeout*."""
         task.cancel()
-        if task.process is None or not task.alive():
-            return
-        # A token of its own: the caller's may be the one being stopped
-        with contextlib.suppress(RuntimeError):  # shutting down
-            self._tasks.spawn(_kill_late, task, timeout, token=StopToken()).detach()
+        if task.process is not None:
+            task._kill_after(timeout)
 
     def _lose_tree(self, runner: Runner) -> bool:
         """Declare lost *runner* and each service under it whose thread is
         still running: nothing ends a thread. True if *runner* itself is."""
-        for child in runner.children:
-            self._lose_tree(child)
-        task = runner._task
-        if task is None or not (task.lost or task._abandon()):
+        children, task = runner.children, runner._task
+        try:
+            return self._lose(runner, task)
+        finally:  # after it: a parent ends by itself once its children are lost
+            for child in children:
+                self._lose_tree(child)
+
+    def _lose(self, runner: Runner, task: Task | None) -> bool:
+        """Declare *runner* lost if *task*, its own, is a thread still running
+        and it has not left; True if so."""
+        if task is None or task.kind is not TaskKind.THREAD:
             return False
-        self._lg.warning("service lost", extra={"service": runner.name})
+        if not (task.lost or task.alive()):
+            return False
         self._leave(runner, State.LOST)
+        if runner.state != State.LOST:  # it left by itself meanwhile
+            return False
+        task._abandon()
+        self._lg.warning("service lost", extra={"service": runner.name})
         return True
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -253,6 +265,8 @@ class Runtime:
         try:
             self.stop_service(runner, timeout)
         except TimeoutError:
+            if runner.state == State.LOST:  # logged as lost
+                return
             self._lg.warning(
                 "service did not stop in time",
                 extra={"service": runner.name, "timeout": timeout},
@@ -508,8 +522,11 @@ class Runtime:
         return children
 
     def _leave(self, runner: Runner, state: State) -> None:
-        """Remove *runner* from the runtime in its final *state*; then run its hooks."""
+        """Remove *runner* from the runtime in its final *state*; then run its
+        hooks. One that has left is not lost: LOST is then ignored."""
         with self._cond:
+            if state == State.LOST and runner._ended:
+                return
             if self._services.get(runner.name) is runner:
                 del self._services[runner.name]
             self._order.pop(runner, None)
@@ -554,17 +571,6 @@ class _Children:
         return await asyncio.to_thread(
             self._runtime._spawn, child, isolate, parent, caller
         )
-
-
-def _kill_late(task: Task, timeout: float) -> None:
-    """Kill *task*, a process told to stop, if still running *timeout* seconds on."""
-    token = this_task().token
-    forget = task._when_ended(token.stop)
-    try:
-        if not token.wait(timeout):
-            task.kill()
-    finally:
-        forget()
 
 
 def _token_of(runner: Runner) -> StopToken:
