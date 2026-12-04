@@ -654,8 +654,8 @@ c.send(answer_to(request))
 ## Group
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
-most `limit` at once. The spawner is a `Runtime` or `this_task()`; the tasks derive their tokens
-as its `spawn()` does, so a stop of the caller stops them.
+most `limit` at once. The spawner is a `Runtime`, `this_task()` or a `Scheduler`; each task is
+the spawner's own, so on `this_task()` a stop of the caller stops them.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -668,18 +668,19 @@ def versions_of(names: list[str]) -> list[str]:
     return g.wait(timeout=30.0)  # results in spawn order
 ```
 
-- `spawn(fn, *args, name=None, process=False)` adds a task and returns nothing; while `limit`
-  tasks run, it waits for one to end first. `try_spawn()` returns `False` instead of waiting
-- `wait(timeout=None)` waits for every task and returns their results in spawn order; the group
-  takes no more tasks after it, and a `spawn()` waiting for a slot is refused then
-- the first task to fail stops the others as soon as its end is seen, not at `wait()`, which
-  raises its error once all have ended; no task added after that starts. A task that fails to
-  start fails the group the same way
-- `spawn()` and `wait()` block: from a coroutine, run them off the loop
+- `spawn(fn, *args, name=None, process=False, derive_lg=None)` adds a task and returns its
+  `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
+  instead of waiting, and `await aspawn()` is `spawn()` in a coroutine
+- `wait(timeout=None)` waits for every task and returns their results in spawn order; `await g`
+  is the same in a coroutine. A task spawned while it waits is waited for too, and a group that
+  was waited for takes more tasks: a later wait gives every result again
+- the first task to fail cancels the others as it ends, not at `wait()`, which raises its error
+  once all have ended; `spawn()` raises `RuntimeError` from then on. A task that was stopped is
+  no failure: the wait raises its `StoppedError` if nothing failed
+- a task the spawner refuses to start fails that `spawn()`, not the group
 
-The group holds no lock. One task of its own owns its state, starts every task and reads their
-ends: `spawn()` sends it a request on a `Chan`, `wait()` closes that channel and waits for the
-task to close another. The slots are a `Chan(limit)`: a send takes one, a receive gives it back.
+The group runs no task of its own: the limit is a [`Pool`](#pool) in front of the spawner, the
+wait joins each task, and the failure is seen in each task's end.
 
 ## Pool
 
