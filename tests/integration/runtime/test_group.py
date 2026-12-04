@@ -53,6 +53,12 @@ def until_stopped() -> bool:
     return this_task().token.wait(DUE)
 
 
+def until_stopped_after(entered: threading.Event) -> bool:
+    """Signal *entered*, then wait for the task's stop."""
+    entered.set()
+    return this_task().token.wait(DUE)
+
+
 class Refusing:
     """A spawner that refuses to start anything."""
 
@@ -176,7 +182,10 @@ class TestFailure:
     ) -> None:
         """Whatever the failing task runs as: a thread, the loop, a process."""
         g = Group(rt)
-        other = g.spawn(until_stopped)
+        entered = threading.Event()
+        other = g.spawn(until_stopped_after, entered)
+        # Running before the failure: a thread task stopped before it starts skips its function
+        assert entered.wait(DUE)
         g.spawn(fn, process=process)
         # The other task is cancelled as the failure ends, before any wait()
         assert other.wait(DUE) is True
