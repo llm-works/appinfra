@@ -521,6 +521,37 @@ class TestJoin:
 
         assert ways.rt.spawn(joins).wait(DUE) == (False, True)
 
+    def test_a_blocking_wait_is_refused_on_any_loop(self, ways: Ways) -> None:
+        """wait() and join() on a running task, in a coroutine on a loop that
+        is not the runtime's: refused, naming the async form, as on its own."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("cooperative", report)
+        assert next_on(report) == "running"
+
+        async def blocks() -> None:
+            with pytest.raises(RuntimeError, match=r"await task\.ajoin\(\)"):
+                task.join(DUE)
+            with pytest.raises(RuntimeError, match="await task"):
+                task.wait(DUE)
+            assert task.join(0) is False  # nothing to wait for: allowed
+
+        try:
+            asyncio.run(blocks())
+        finally:
+            task.cancel().join(DUE)
+
+    def test_an_ended_task_is_collected_on_any_loop(self, ways: Ways) -> None:
+        """Nothing is waited for: join() and wait() answer on a loop too."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("returns_stopped", report)
+        assert next_on(report) == "running"
+        assert task.cancel().join(DUE) is True
+
+        async def collects() -> tuple[bool, Any]:
+            return task.join(DUE), task.wait(DUE)
+
+        assert asyncio.run(collects()) == (True, "finished")
+
 
 class TestEndHook:
     """Task._when_ended(), private: the runtime's own hook on a task's end,

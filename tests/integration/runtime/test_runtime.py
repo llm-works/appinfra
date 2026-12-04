@@ -1470,8 +1470,7 @@ class TestAwait:
         with pytest.raises(asyncio.CancelledError):
             await awaiting
         assert not t._t.wakes
-        t.cancel()
-        assert t.wait(timeout=5.0).is_set()
+        assert (await t.cancel()).is_set()
 
     @pytest.mark.asyncio
     async def test_two_awaits_both_get_the_result(self, rt):
@@ -1606,7 +1605,7 @@ class TestJoin:
         advance(1.0)
         assert await settled(joining) is False
         assert not t._t.wakes
-        assert t.cancel().wait(timeout=5.0).is_set()
+        assert (await t.cancel()).is_set()
 
     @pytest.mark.asyncio
     async def test_an_end_as_the_ajoin_time_runs_out_answers_true(
@@ -1653,7 +1652,7 @@ class TestJoin:
         with pytest.raises(asyncio.CancelledError):
             await joining
         assert not t._t.wakes
-        assert t.cancel().wait(timeout=5.0).is_set()
+        assert (await t.cancel()).is_set()
 
 
 def _returns_on_its_stop(entered: threading.Event) -> str:
@@ -1788,7 +1787,7 @@ class TestFlush:
         async def flushes() -> None:
             rt.flush(0)
 
-        with pytest.raises(RuntimeError, match="would block it"):
+        with pytest.raises(RuntimeError, match="would block the event loop"):
             rt.spawn(flushes).wait(timeout=5.0)
 
 
@@ -2132,7 +2131,66 @@ class TestStop:
         async def stops() -> None:
             rt.shutdown()
 
-        with pytest.raises(RuntimeError, match="loop thread"):
+        with pytest.raises(RuntimeError, match="would block the event loop"):
+            rt.spawn(stops).wait(timeout=5.0)
+
+    @pytest.mark.parametrize("call", ["shutdown", "flush"])
+    def test_stopping_on_another_loop_is_refused(self, rt, call):
+        """shutdown() and flush() block their caller: refused in a coroutine
+        on any loop, which names the way off it. The runtime runs on."""
+
+        async def stops() -> None:
+            getattr(rt, call)(5.0)
+
+        with pytest.raises(RuntimeError, match=f"await a{call}"):
+            asyncio.run(stops())
+        assert rt.spawn(lambda: "runs on").wait(timeout=5.0) == "runs on"
+
+    @pytest.mark.asyncio
+    async def test_a_coroutine_shuts_a_runtime_down(self):
+        """ashutdown(), on a loop that is not the runtime's: it runs on
+        meanwhile, and the runtime is closed once it returns."""
+        rt = Runtime(MagicMock())
+        rt.start()
+        fn = WaitsForStop()
+        t = rt.spawn(fn)
+        assert fn.entered.wait(5.0)
+        await rt.ashutdown(5.0)
+        assert (await t).is_set()
+        with pytest.raises(RuntimeError, match="runtime is not running"):
+            rt.spawn(lambda: None)
+
+    @pytest.mark.asyncio
+    async def test_a_coroutine_flushes_a_runtime(self, rt):
+        """aflush(): the tasks told to stop have ended, and the runtime runs on."""
+        fn = WaitsForStop()
+        t = rt.spawn(fn).cancel()
+        await rt.aflush(5.0)
+        assert not t.alive()
+        assert await rt.spawn(lambda: "runs on") == "runs on"
+
+    @pytest.mark.asyncio
+    async def test_an_async_with_block_starts_and_shuts_down(self):
+        async with Runtime(MagicMock()) as rt:
+            assert await rt.spawn(lambda: 42) == 42
+        with pytest.raises(RuntimeError, match="runtime is not running"):
+            rt.spawn(lambda: None)
+
+    @pytest.mark.asyncio
+    async def test_an_error_leaving_the_async_with_block_goes_through(self):
+        """As the with block's: the error is the one raised."""
+        with pytest.raises(ValueError, match="the block's"):
+            async with Runtime(MagicMock()) as rt:
+                raise ValueError("the block's")
+        assert rt._closing  # Private: shut down all the same
+
+    def test_ashutdown_on_the_runtimes_own_loop_is_refused(self, rt):
+        """A task on the loop that shutdown() stops cannot await its end."""
+
+        async def stops() -> None:
+            await rt.ashutdown()
+
+        with pytest.raises(RuntimeError, match="its own loop"):
             rt.spawn(stops).wait(timeout=5.0)
 
     def test_a_task_stopping_the_runtime_does_not_wait_for_itself(self):

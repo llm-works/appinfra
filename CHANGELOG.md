@@ -51,7 +51,8 @@ For API stability guarantees and deprecation policy, see
   `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
   `TaskStopError` for those still running; a thread still running is left to itself and
   declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,
-  closes the runtime; a `with Runtime(...)` block ends with it), `Chan`
+  closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
+  `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in

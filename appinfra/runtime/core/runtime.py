@@ -156,6 +156,23 @@ class Runtime(_Runtime):
         else:
             self._shutdown_logging()
 
+    async def __aenter__(self) -> Runtime:
+        """Start the runtime."""
+        self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """As __exit__(), in a coroutine: the event loop runs meanwhile."""
+        if exc is None:
+            await self.ashutdown()
+        else:
+            await self._ashutdown_logging()
+
 
 def process_context() -> BaseContext:
     """The multiprocessing context of the default start method, forkserver.

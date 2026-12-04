@@ -197,7 +197,7 @@ if __name__ == "__main__":
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
+| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is only told, as by `cancel()`; returns the task |
@@ -246,8 +246,11 @@ A function that sees its stop and returns ends with its result. A `StopIteration
 becomes a `RuntimeError` caused by it, as in a coroutine.
 
 Refused with `RuntimeError`:
-- `wait()` on the runtime's loop thread while the task runs: it would block every loop task
-  (`await` it instead)
+- `wait()` or `join()` in a coroutine while the task runs, on the runtime's loop or any other:
+  it would block that loop (`await t` and `await t.ajoin()` are for there). One rule for every
+  call that blocks: `Chan.send()` and `recv()`, `Pool.spawn()`, `Runtime.flush()` and
+  `shutdown()` refuse the same way, and each has an async form. A task that has ended is still
+  collected there
 - a task waiting for itself, also from a worker it handed its context to
   (`asyncio.to_thread`)
 - `wait()` or `await` on a detached task
@@ -406,6 +409,11 @@ hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at 
 ended on its hard stop is logged as a warning. One still running a second after it is raised for:
 `TaskStopError` carries those tasks (`.tasks`) and names them. A thread still running at the
 timeout is lost instead. Tasks not told to stop are left alone.
+
+Both block their caller, so both raise `RuntimeError` in a coroutine, on any event loop. There,
+`await rt.aflush(timeout)` and `await rt.ashutdown(timeout)` do the same while the loop runs on,
+and `async with Runtime(lg) as rt:` is the block to use. A task on the runtime's own loop cannot
+await `ashutdown()`: that is the loop the shutdown stops.
 
 ```python
 for t in batch:

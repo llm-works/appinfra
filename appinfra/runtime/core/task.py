@@ -260,8 +260,8 @@ class Task:
         its function returned. A *timeout* of 0 waits for nothing.
 
         Raises:
-            RuntimeError: If the task is detached, or the wait would block the
-                runtime's loop or the task's own thread.
+            RuntimeError: If the task is detached, or the wait would block an
+                event loop (await the task there) or the task's own thread.
             TimeoutError: If the task is still running after *timeout*.
             StoppedError: If the task was stopped before it returned.
             BaseException: Whatever the task's function raised.
@@ -283,8 +283,8 @@ class Task:
         False if it is still running.
 
         Raises:
-            RuntimeError: If the wait would block the runtime's loop or the
-                task's own thread.
+            RuntimeError: If the wait would block an event loop (ajoin() is
+                for there) or the task's own thread.
         """
         return self._rt._join(self._t, timeout)
 
