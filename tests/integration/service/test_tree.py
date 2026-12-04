@@ -869,7 +869,7 @@ class TestLifetime:
         last = HeldLeaf("last", log)
         parent = Parent("parent", log, kids=(Leaf("first", log), last))
         with Runtime(MagicMock()) as rt:
-            started(rt, parent)
+            runner = started(rt, parent)
             try:
                 with pytest.raises(TaskStopError, match="parent.*last"):
                     rt.stop(timeout=0.0)  # asks every stop, waits for none
@@ -877,7 +877,10 @@ class TestLifetime:
                 assert "parent" not in log  # held by last
             finally:
                 last.release.set()
-            assert wait_until(lambda: log == ["first", "last", "parent"], DUE)
+            assert wait_until(lambda: runner.state == State.STOPPED, DUE)
+            # last's own teardown may be cut short: its hard stop lands as its
+            # wait returns, on the interpreters that raise it there
+            assert log[0] == "first" and log[-1] == "parent"
 
     def test_a_block_left_by_an_error_raises_that_error(
         self, monkeypatch: pytest.MonkeyPatch

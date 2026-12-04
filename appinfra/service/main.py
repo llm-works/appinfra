@@ -192,9 +192,11 @@ def _finish(
 ) -> None:
     """End the run: record how, stop and await the children, tear down, leave."""
     told, children = _end_run(host, runner, result, error)
-    for child in children:
-        child._wait(child._left, None)
-    _close(host, runner, told)
+    try:
+        for child in children:
+            child._wait(child._left, None)
+    finally:  # a hard stop during the wait included: it tears down and leaves
+        _close(host, runner, told)
 
 
 def _end_run(
