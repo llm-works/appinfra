@@ -24,6 +24,7 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Config,
+    NotRunningError,
     ProcessExitError,
     Runtime,
     Scheduler,
@@ -753,6 +754,47 @@ class TestCancel:
 
 
 class TestStop:
+    def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """shutdown() has closed the runtime to new tasks and stopped no token
+        yet: a queued job's worker cannot start. That is the stop, not a
+        failure of the scheduler: the job ends as stopped, and nothing is logged."""
+        sched = scheduler(rt, max_workers=1)
+        warned: list[str] = []
+        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        report: Chan[int] = Chan(None)
+        first = sched.spawn(dies_once_stopped, report)
+        drain(report, 1)
+        queued = sched.spawn(pid)
+        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
+        monkeypatch.setattr(rt, "_closing", True)  # Private: as shutdown() begins
+        try:
+            first.cancel()  # its worker dies with it: the queued job needs another
+            with pytest.raises(ProcessExitError):
+                first.wait(DUE)
+            with pytest.raises(StoppedError):
+                queued.wait(DUE)
+            assert "scheduler failed" not in warned
+        finally:
+            monkeypatch.undo()
+
+    def test_a_job_submitted_as_the_runtime_shuts_down_ends_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its worker is refused as the job is submitted: the same stop."""
+        sched = scheduler(rt, max_workers=1)
+        warned: list[str] = []
+        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+
+        def refused(*_: Any, **__: Any) -> None:
+            raise NotRunningError("runtime is not running")
+
+        monkeypatch.setattr(sched, "_start_worker", refused)  # Private: as it would
+        with pytest.raises(StoppedError):
+            sched.spawn(pid).wait(DUE)
+        assert "scheduler failed" not in warned
+
     def test_stop_fails_only_the_jobs_no_worker_has(self, rt: Runtime) -> None:
         sched, owner = owned(rt)
         report: Chan[int] = Chan(None)

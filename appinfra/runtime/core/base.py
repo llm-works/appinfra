@@ -21,6 +21,7 @@ from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
 from ..config import Config
 from ..current import _current_token
+from ..errors import NotRunningError
 from ..io import IO
 from ..relay import relay
 from ..stop import StopToken
@@ -125,7 +126,7 @@ class _Runtime:
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
-            RuntimeError: If the runtime is not running.
+            NotRunningError: If the runtime is not running; a RuntimeError.
         """
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
@@ -137,7 +138,7 @@ class _Runtime:
         with self._lock:
             if not self._started_runtime or self._closing:
                 token.detach()
-                raise RuntimeError("runtime is not running")
+                raise NotRunningError("runtime is not running")
             task_id = self._take_task_id() if reserved is None else reserved
             try:
                 t = self._task_for(task_id, name, fn, args, token, process, derive_lg)

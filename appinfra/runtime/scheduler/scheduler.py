@@ -23,7 +23,7 @@ from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..core.uninterrupted import uninterrupted
 from ..current import _current_token
-from ..errors import StoppedError
+from ..errors import NotRunningError, StoppedError
 from ..stop import StopToken
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
@@ -167,6 +167,10 @@ class Scheduler:
                 self._snapshot = self._loaded()
         except _WorkersNeverReadyError as e:
             self._fail(e.cause, str(e))
+        except NotRunningError:
+            # A worker wanted as the runtime shuts down, this task's token
+            # not stopped yet: the stop, which the finally below carries out
+            pass
         except Exception as e:  # The scheduler cannot go on: its jobs fail with it
             self._fail(e, "scheduler failed")
         finally:
@@ -252,6 +256,8 @@ class Scheduler:
             if job.process:
                 self._start_worker(dedicated_job=job)
             self._dispatch()
+        except NotRunningError:  # the runtime is shutting down: as in _serve()
+            self._serving.cancel()
         except Exception as e:
             self._fail(e, "scheduler failed")
             self._serving.cancel()

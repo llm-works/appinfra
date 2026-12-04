@@ -64,9 +64,9 @@ t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_
 | any other callable | a daemon thread of its own |
 | any callable, `process=True` | a child process of its own; an `async def` runs on an event loop of the child's |
 
-`spawn()` raises `RuntimeError` once the runtime is not running. `derive_lg` gives the task a
-logger of its own (see [Inside a task](#inside-a-task)); a suffix that is not a string raises
-`TypeError`, an empty one `ValueError`.
+`spawn()` raises `NotRunningError`, a `RuntimeError`, once the runtime is not running.
+`derive_lg` gives the task a logger of its own (see [Inside a task](#inside-a-task)); a suffix
+that is not a string raises `TypeError`, an empty one `ValueError`.
 
 ### Processes
 
