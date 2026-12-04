@@ -736,9 +736,8 @@ if __name__ == "__main__":
   it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
   `process=True` with its worker still starting): it never runs. Otherwise it tells the worker to
   stop the job, and the `Task` ends once the job has, as any task ends with its call, and with
-  what the function did: its result, its error, or `StoppedError` if its stop ended it. Its
-  `stop(timeout)` is its `cancel()`: the `Task` runs on the scheduling runtime's loop, not as a
-  process task, so no job is ended by force, a `process=True` one included
+  what the function did: its result, its error, or `StoppedError` if its stop ended it. A
+  `cancel()` ends no job by force, a `process=True` one included; `kill()`, below, does
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with

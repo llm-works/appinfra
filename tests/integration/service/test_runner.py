@@ -167,6 +167,7 @@ class GatedSetup(Service):
 
     def __init__(self) -> None:
         self._lg = MagicMock()
+        self.entered = threading.Event()
         self.release = threading.Event()
 
     @property
@@ -174,6 +175,7 @@ class GatedSetup(Service):
         return "gated-setup"
 
     def setup(self) -> None:
+        self.entered.set()
         assert self.release.wait(5.0)  # the timeout is the failure path
 
     def run(self) -> None:
@@ -297,6 +299,31 @@ class TestLifecycle:
         finally:
             svc.release.set()
 
+    def test_a_lost_service_is_not_spawned_again_while_its_thread_runs(
+        self, rt: Runtime
+    ) -> None:
+        """Two runs of one object would share its token: it is refused until
+        the lost run's thread has ended, then taken again."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        task = runner.task
+        assert task is not None
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+            with pytest.raises(ValueError, match="lost, and still runs"):
+                rt.spawn(svc)
+        finally:
+            svc.release.set()
+        assert task.join(5.0)
+        svc.release.clear()
+        again = rt.spawn(svc)
+        try:
+            rt.ready(again, timeout=5.0)
+        finally:
+            svc.release.set()
+
     def test_a_lost_service_tells_its_hooks_of_no_later_move(self, rt: Runtime) -> None:
         """Its thread ends later and moves nothing: the move to LOST is the last told."""
         svc = OutlivesStop()
@@ -340,7 +367,7 @@ class TestLifecycle:
     def test_a_setup_outliving_its_stop_is_lost(self, rt: Runtime) -> None:
         svc = GatedSetup()
         runner = rt.spawn(svc)
-        assert wait_until(lambda: runner.task is not None)
+        assert svc.entered.wait(5.0)  # in its setup(): a stop before it is no loss
         try:
             with pytest.raises(TimeoutError):
                 rt.stop_service(runner, timeout=0.0)

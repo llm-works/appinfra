@@ -213,7 +213,8 @@ CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED
 
 `STOPPED`, `FAILED`, `DONE` and `LOST` are final: a runner that reaches one moves no more, and a
 restart is a new runner. A `Restarter` does not restart a `LOST` service: its thread may still
-run.
+run. While it does, `spawn()` refuses that service object with `ValueError`; another object may
+take its name.
 
 | State | Description |
 |-------|-------------|
@@ -344,8 +345,9 @@ class Api(Service):
 - `stop_service(runner, timeout=5.0)` sets the service's token, cancels an async run, and waits
   until the service has left. A service on a thread that has not left in time is `LOST`, and so
   is each of its children on a thread: logged as `service lost`, left to itself, out of the
-  runtime, and `result()` raises `RunError`. An async or isolated one stays `STOPPING` until it
-  leaves. Either way `stop_service()` raises `TimeoutError`.
+  runtime, and `result()` raises `RunError`. An async one stays `STOPPING` until it leaves. For
+  both, `stop_service()` raises `TimeoutError`. An isolated one is killed at the timeout, and
+  the call raises only if it has not left a second later.
 - `stop(timeout=5.0)` stops the services still waiting for their dependencies, which never start,
   then the started ones in reverse start order, each within *timeout*: children before their
   parents, dependents before what they depend on. A service that does not end in time is logged
@@ -382,8 +384,9 @@ class Crawler(Service):
 - **Its lifetime is the run's.** The child's `stopping` derives from its parent run's, and no
   child outlives that run: a stop of the parent reaches all its children at once, and the
   parent's run, once ended however it ended, stops the children still running and waits for every
-  one before its `teardown()`. An async or isolated child that does not stop keeps its parent
-  `STOPPING`; a thread child that does not is `LOST`, and a parent on a thread with it.
+  one before its `teardown()`. A child that does not stop keeps its parent waiting, `STOPPING`.
+  A stop of the parent that then times out finds it as any service (see [Stop](#stop)): `LOST`
+  if it runs on a thread, with its children on threads.
 - **A child's failure is its own.** A child that fails leaves `FAILED`, logged, as any service
   does; its parent and siblings run on. A parent that cares acts on it: `child.result()` raises
   the child's error into its run, or a hook on the child's runner sees it fail.

@@ -11,6 +11,7 @@ import contextvars
 import copy
 import functools
 import time
+import weakref
 from collections.abc import Callable
 from multiprocessing.context import BaseContext
 from types import TracebackType
@@ -71,6 +72,10 @@ class Runtime:
         self._listeners: dict[Runner, LogQueueListener] = {}
         # An isolated service's relay, the task its hooks run under
         self._relays: dict[Runner, Task] = {}
+        # A lost service's task: not spawned again while its thread runs
+        self._lost: weakref.WeakKeyDictionary[Service, Task] = (
+            weakref.WeakKeyDictionary()
+        )
         self._children = _Children(self)
         # What its services' tasks are spawned in, and copy: the handle their
         # runs spawn children through, set once (Service.spawn())
@@ -200,6 +205,8 @@ class Runtime:
         if not self._leave(runner, State.LOST):
             # It left by itself meanwhile, or another stop lost it
             return runner.state == State.LOST
+        with self._cond:
+            self._lost[runner.service] = task
         task._abandon()
         self._lg.warning("service lost", extra={"service": runner.name})
         return True
@@ -327,6 +334,10 @@ class Runtime:
             )
         if runner.name in self._services:
             raise ValueError(f"service '{service.name}' is in the runtime already")
+        lost = self._lost.get(service)
+        if lost is not None and lost.alive():
+            # Two runs of one object would share its token and its state
+            raise ValueError(f"service '{service.name}' was lost, and still runs")
         cycle = _cycle(service, self._services)
         if cycle is not None:
             raise CycleError(cycle)
