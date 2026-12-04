@@ -40,7 +40,9 @@ class Group:
         *limit* None is no limit, *name* the default name of its tasks."""
         self._spawner = spawner
         # Checked once the slot is taken: a spawn() that waited for one while
-        # a task failed is refused, and the pool takes the slot back
+        # a task failed is refused, and the pool takes the slot back. The task
+        # joins the group there, so its end records a failure before the pool
+        # frees its slot and wakes the next spawn()
         self._pool = None if limit is None else Pool(_Checked(self), limit)
         self._name = name
         self._lock = threading.Lock()  # guards the two below
@@ -64,15 +66,15 @@ class Group:
                 while waiting for a slot.
         """
         self._check()
-        gate = self._spawner if self._pool is None else self._pool
-        return self._add(
-            gate.spawn(
-                fn,
-                *args,
-                name=name or self._name,
-                process=process,
-                derive_lg=derive_lg,
+        name = name or self._name
+        if self._pool is None:
+            return self._add(
+                self._spawner.spawn(
+                    fn, *args, name=name, process=process, derive_lg=derive_lg
+                )
             )
+        return self._pool.spawn(  # joins the group in _Checked
+            fn, *args, name=name, process=process, derive_lg=derive_lg
         )
 
     async def aspawn(
@@ -93,14 +95,14 @@ class Group:
         self._check()
         name = name or self._name
         if self._pool is None:
-            task = self._spawner.spawn(
-                fn, *args, name=name, process=process, derive_lg=derive_lg
+            return self._add(
+                self._spawner.spawn(
+                    fn, *args, name=name, process=process, derive_lg=derive_lg
+                )
             )
-        else:
-            task = await self._pool.aspawn(
-                fn, *args, name=name, process=process, derive_lg=derive_lg
-            )
-        return self._add(task)
+        return await self._pool.aspawn(  # joins the group in _Checked
+            fn, *args, name=name, process=process, derive_lg=derive_lg
+        )
 
     def try_spawn(
         self,
@@ -119,10 +121,9 @@ class Group:
                     fn, *args, name=name, process=process, derive_lg=derive_lg
                 )
             )
-        task = self._pool.try_spawn(
+        return self._pool.try_spawn(  # joins the group in _Checked
             fn, *args, name=name, process=process, derive_lg=derive_lg
         )
-        return None if task is None else self._add(task)
 
     def wait(self, timeout: float | None = None) -> list[Any]:
         """Wait up to *timeout* seconds for every task to end. As Task.wait(),
@@ -223,6 +224,7 @@ class _Checked:
         self._group = group
 
     def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
-        """The spawner's spawn(), unless a task of the group has failed."""
+        """The spawner's spawn(), unless a task of the group has failed; the
+        task joins the group before the pool sees it."""
         self._group._check()
-        return self._group._spawner.spawn(fn, *args, **kwargs)
+        return self._group._add(self._group._spawner.spawn(fn, *args, **kwargs))

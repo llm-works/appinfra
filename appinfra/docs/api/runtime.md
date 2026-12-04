@@ -706,9 +706,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
 - `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` has the spawner spawn
-  the task, as
-  its own `spawn()` does; while `limit` tasks run, it waits for one to end first, which is the
-  backpressure. On an event loop's thread it raises `RuntimeError`: the wait would block the loop
+  the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
+  which is the backpressure. On an event loop's thread it raises `RuntimeError`: the wait would
+  block the loop
 - `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
 - `try_spawn(...)` never waits: it returns `None` at once if `limit` tasks run, and may be
   called from any thread
@@ -769,12 +769,11 @@ if __name__ == "__main__":
   another as jobs need one
 - a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in
   a task, with that task. `spawn()` raises `NotRunningError` from then on, and its workers are
-  told to stop. A
-  job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
-  by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
-  function sees its token stop. Its `Task` ends once its function has, with what the function
-  did after being told: its result, its error, or `StoppedError` if the stop ended it. The
-  scheduler ends no worker by force: one whose function ignores the stop runs until
+  told to stop. A job no worker has yet fails with `StoppedError`: it never runs. A running job
+  is told to stop by its worker: a coroutine function is cancelled unless it is `@uninterrupted`,
+  a plain function sees its token stop. Its `Task` ends once its function has, with what the
+  function did after being told: its result, its error, or `StoppedError` if the stop ended it.
+  The scheduler ends no worker by force: one whose function ignores the stop runs until
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its

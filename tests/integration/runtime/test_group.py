@@ -256,6 +256,26 @@ class TestFailure:
         assert ran == []
         assert len(g._pool._slots) == 1  # Private: the slot went back
 
+    def test_a_failure_is_recorded_before_its_slot_frees(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The slot wakes a waiting spawn(), whose check must see the failure
+        already: the group's end hook runs before the pool's."""
+        g = Group(rt, limit=1)
+        pool = g._pool  # Private: the gate in front of the spawner
+        assert pool is not None
+        seen: list[Task | None] = []
+        free = pool._free  # Private: called as a task's slot goes back
+
+        def records() -> None:
+            seen.append(g._first_failed())  # Private: what the waiter's check sees
+            free()
+
+        monkeypatch.setattr(pool, "_free", records)
+        task = g.spawn(fails)
+        assert task.join(DUE)
+        assert seen == [task]
+
     def test_a_task_the_spawner_refuses_fails_the_spawn(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="refused"):
             Group(Refusing()).spawn(double, 1)  # type: ignore[arg-type]
