@@ -11,6 +11,7 @@ import contextlib
 import functools
 import inspect
 import os
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -25,12 +26,14 @@ from appinfra.runtime import (
     ChanClosedError,
     Config,
     NotRunningError,
+    Pool,
     ProcessExitError,
     Runtime,
     Scheduler,
     SchedulerLane,
     SchedulerLoad,
     SchedulerPolicy,
+    Spawner,
     StoppedError,
     Task,
     TaskDone,
@@ -65,6 +68,14 @@ def pid() -> int:
 
 async def apid() -> int:
     return os.getpid()
+
+
+def lg_name() -> str:
+    return this_task().lg.name
+
+
+async def alg_name() -> str:
+    return this_task().lg.name
 
 
 class PidCallable:
@@ -355,6 +366,38 @@ class RetiresEveryWorker(SchedulerPolicy):
 
     def next_check(self, load: SchedulerLoad) -> float | None:
         return 0.01
+
+
+class TestDeriveLg:
+    """spawn(derive_lg=): the job's logger, below its worker's."""
+
+    @pytest.mark.parametrize("fn", [lg_name, alg_name])
+    @pytest.mark.parametrize("process", [False, True])
+    def test_a_job_logs_under_its_suffix_below_its_workers(
+        self, rt: Runtime, fn: Callable[..., Any], process: bool
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        name = sched.spawn(fn, derive_lg="fetch", process=process).wait(DUE)
+        assert re.fullmatch(r".*/worker-\d+/fetch", name), name
+
+    def test_without_one_a_job_logs_as_its_worker(self, rt: Runtime) -> None:
+        name = scheduler(rt, max_workers=1).spawn(lg_name).wait(DUE)
+        assert re.fullmatch(r".*/worker-\d+", name), name
+
+    def test_a_suffix_that_is_no_name_is_refused_at_the_spawn(
+        self, rt: Runtime
+    ) -> None:
+        """As Runtime.spawn() refuses it: by the caller, before any worker."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="derive_lg must be a string"):
+            sched.spawn(lg_name, derive_lg=3)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="derive_lg must not be empty"):
+            sched.spawn(lg_name, derive_lg="")
+
+    def test_a_scheduler_is_a_spawner(self, rt: Runtime) -> None:
+        """Typed as one: a Pool, which takes a Spawner, takes it."""
+        spawner: Spawner = scheduler(rt, max_workers=1)
+        assert Pool(spawner, 1).spawn(pid).wait(DUE) > 0
 
 
 class TestProcessJobs:
@@ -1089,10 +1132,10 @@ class TestRefused:
             0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
         )
         items = [1, 2]
-        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False)  # Private
+        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False, None)  # Private
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, _, (sent,) = lane.recv(timeout=0)
+        _, _, (sent,), _ = lane.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1108,9 +1151,10 @@ class TestRefused:
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        sched._send(_Job(1, fn, (), SchedulerLane.SYNC, False), worker)  # Private
+        job = _Job(1, fn, (), SchedulerLane.SYNC, False, None)
+        sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, sent, _ = lane.recv(timeout=0)
+        _, sent, _, _ = lane.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 

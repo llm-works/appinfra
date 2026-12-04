@@ -8,25 +8,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any
 
 from .chan import Chan
-from .core.task import Task, TaskDone
-
-
-class _Spawns(Protocol):
-    """What a Pool is put in front of: a Runtime, this_task() or a Scheduler."""
-
-    def spawn(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        name: str | None = None,
-        done: Chan[TaskDone] | None = None,
-        process: bool = False,
-    ) -> Task:
-        """Call *fn*(*args*) as a task."""
-        ...
+from .core.task import Spawner, Task, TaskDone
 
 
 class Pool:
@@ -41,8 +26,9 @@ class Pool:
         pages = [task.wait() for task in tasks]
     """
 
-    def __init__(self, spawner: _Spawns, limit: int) -> None:
-        """A pool of *limit* slots in front of *spawner*."""
+    def __init__(self, spawner: Spawner, limit: int) -> None:
+        """A pool of *limit* slots in front of *spawner*: a Runtime,
+        this_task() or a Scheduler."""
         if limit < 1:
             raise ValueError(f"limit must be 1 or more, not {limit}")
         self._spawner = spawner
@@ -62,6 +48,7 @@ class Pool:
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
+        derive_lg: str | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) on the spawner, waiting while *limit* tasks run.
 
@@ -75,7 +62,7 @@ class Pool:
                 "spawn() may block the event loop; await aspawn(), or use try_spawn()"
             )
         self._slots.recv()
-        return self._spawn(fn, args, name, done, process)
+        return self._spawn(fn, args, name, done, process, derive_lg)
 
     async def aspawn(
         self,
@@ -84,6 +71,7 @@ class Pool:
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
+        derive_lg: str | None = None,
     ) -> Task:
         """spawn() for a coroutine, on any event loop; cancelled, it takes no slot.
 
@@ -91,7 +79,7 @@ class Pool:
             StoppedError: If the calling task is told to stop while waiting.
         """
         await self._slots.arecv()
-        return self._spawn(fn, args, name, done, process)
+        return self._spawn(fn, args, name, done, process, derive_lg)
 
     def try_spawn(
         self,
@@ -100,13 +88,14 @@ class Pool:
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
+        derive_lg: str | None = None,
     ) -> Task | None:
         """spawn(), unless *limit* tasks run: then None, at once. It never waits."""
         try:
             self._slots.recv(timeout=0)
         except TimeoutError:
             return None
-        return self._spawn(fn, args, name, done, process)
+        return self._spawn(fn, args, name, done, process, derive_lg)
 
     def _spawn(
         self,
@@ -115,10 +104,13 @@ class Pool:
         name: str | None,
         done: Chan[TaskDone] | None,
         process: bool,
+        derive_lg: str | None,
     ) -> Task:
         """Spawn the task a slot was taken for; the slot goes back as it ends."""
         try:
-            task = self._spawner.spawn(fn, *args, name=name, done=done, process=process)
+            task = self._spawner.spawn(
+                fn, *args, name=name, done=done, process=process, derive_lg=derive_lg
+            )
         except BaseException:
             self._free()
             raise

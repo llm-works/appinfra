@@ -684,8 +684,9 @@ task to close another. The slots are a `Chan(limit)`: a send takes one, a receiv
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`
-or a `Scheduler`. At most `limit` of the tasks spawned through it run at once. It runs nothing
-itself: each task is the spawner's own, returned unchanged.
+or a `Scheduler`, each a `Spawner`. At most `limit` of the tasks spawned through it run at once.
+It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`, `done`,
+`process` and `derive_lg` go to the spawner as given.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -737,8 +738,9 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, token=None, done=None, process=False)` returns a `Task` at once, a
-  task of the scheduling runtime: `wait()`, `await`, `done=` as any. As any task, a job spawned
+- `spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)`, as
+  `Runtime.spawn()`, returns a `Task` at once, a task of the scheduling runtime: `wait()`,
+  `await`, `done=` as any. As any task, a job spawned
   in a task stops with it, when that task ends or is stopped; `token=` is the token the job's
   derives from instead, as for `Runtime.spawn()`, for a job to run on past the task that spawned
   it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
@@ -812,7 +814,8 @@ class OneWorker(SchedulerPolicy):
 
 The scheduler logs under its runtime's logger: its decisions on `<runtime>/sched` at trace level
 (each job queued, placed and ended, each worker started, ready, retired and ended), each worker
-and the jobs it runs on `<runtime>/worker-<id>`. A runtime from `Factory` logs as `runtime`, or
+and the jobs it runs on `<runtime>/worker-<id>`; a job spawned with `derive_lg="fetch"` on
+`<runtime>/worker-<id>/fetch`. A runtime from `Factory` logs as `runtime`, or
 `runtime/<name>` for a runtime other than the default: an app's `--log-topic` turns on the
 scheduler's decisions alone.
 

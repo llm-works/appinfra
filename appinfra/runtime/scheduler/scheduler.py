@@ -18,6 +18,7 @@ from typing import Any
 from ...log import Logger, LoggerFactory
 from ..chan import Chan
 from ..chan.chan import _copied
+from ..core.args import _lg_suffix
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
@@ -113,6 +114,7 @@ class Scheduler:
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
+        derive_lg: str | None = None,
     ) -> Task:
         """Run *fn*(*args*) as a job in a worker, and return its Task.
 
@@ -120,6 +122,7 @@ class Scheduler:
         ends with the job's outcome. *name*, *token* and *done* are as for
         Runtime.spawn(). With *process*, the job gets a worker process of
         its own, outside the policy's max_workers, which kill() kills.
+        *derive_lg* is the suffix of the job's logger below its worker's.
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
@@ -128,7 +131,8 @@ class Scheduler:
         if self._stopped():
             raise RuntimeError("the scheduler is stopped")
         _check_picklable(fn)
-        job = _Job(next(self._job_ids), fn, args, self._policy.lane(fn), process)
+        lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
+        job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
         return self._rt.spawn(self._run, job, name=name, token=token, done=done)
 
     def load(self) -> Load:
@@ -291,7 +295,7 @@ class Scheduler:
             self._finish(job, None, e)
             return
         try:
-            w.lanes[job.lane].send((job.id, fn, args), timeout=0)
+            w.lanes[job.lane].send((job.id, fn, args, job.lg_suffix), timeout=0)
         except TimeoutError:  # A full lane
             raise
         except Exception as e:

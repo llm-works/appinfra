@@ -159,7 +159,16 @@ async def areports_its_id(report: Chan[Any]) -> None:
     await report.asend(this_task().id)
 
 
+def lg_name() -> str:
+    return this_task().lg.name
+
+
+async def alg_name() -> str:
+    return this_task().lg.name
+
+
 FUNCTIONS: dict[str, dict[str, Callable[..., Any]]] = {
+    "lg_name": {"sync": lg_name, "async": alg_name},
     "reports_its_id": {"sync": reports_its_id, "async": areports_its_id},
     "ignores_stop": {"sync": ignores_stop, "async": aignores_stop},
     "holds_its_cancel": {"async": aholds_its_cancel},
@@ -663,6 +672,15 @@ class TestPool:
         assert again is not None
         assert next_on(report) == "running"
         assert again.cancel().join(DUE) is True
+
+    def test_it_passes_the_tasks_logger_suffix_on(self, ways: Ways) -> None:
+        """derive_lg reaches what the pool is in front of: the task logs
+        under it, whatever runs it."""
+        pool = Pool(ways.spawner(), 1)
+        fn = FUNCTIONS["lg_name"][ways.flavor]
+        process = ways.way.endswith("-process")
+        task = pool.spawn(fn, derive_lg="fetch", process=process)
+        assert task.wait(DUE).endswith("/fetch")
 
 
 # -- a stop through the parent -------------------------------------------------
