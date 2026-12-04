@@ -117,7 +117,7 @@ class TestService:
             assert name.startswith("appinfra-rt-") and name.endswith("-health"), name
             rt.ready(runner, timeout=DUE)
         finally:
-            rt.stop()
+            rt.shutdown()
 
 
 class TestCas:

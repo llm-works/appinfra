@@ -21,6 +21,7 @@ from ..log import Logger
 from ..log.mp import LogQueueListener
 from ..runtime import (
     Chan,
+    NotRunningError,
     StoppedError,
     StopToken,
     Task,
@@ -109,7 +110,7 @@ class Runtime:
         *isolate* runs it in a process of its own.
 
         Raises:
-            RuntimeError: If the runtime is not running.
+            NotRunningError: If the runtime is not running; a RuntimeError.
             ValueError: If a service of the same name is in the runtime.
             CycleError: If its dependencies lead back to it.
         """
@@ -209,7 +210,7 @@ class Runtime:
         self._lg.warning("service lost", extra={"service": runner.name})
         return True
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def shutdown(self, timeout: float = 5.0) -> None:
         """Stop every service, last started first, then shut the runtime down.
 
         Each service is given up to *timeout* seconds, as by stop_service().
@@ -249,17 +250,17 @@ class Runtime:
         """Stop the runtime; left by an error, a task its hard stop did not end
         is logged instead of raised for."""
         if exc is None:
-            self.stop()
+            self.shutdown()
             return
         try:
-            self.stop()
+            self.shutdown()
         except TaskStopError as e:
             self._lg.warning("tasks did not stop", extra={"exception": e})
 
     def _atexit_stop(self) -> None:
         """At interpreter exit: stop a runtime nothing stopped."""
         try:
-            self.stop()
+            self.shutdown()
         except Exception as e:
             self._lg.warning("runtime stop at exit failed", extra={"exception": e})
 
@@ -322,7 +323,7 @@ class Runtime:
     ) -> None:
         """Take *runner* into the runtime; raises as spawn() and Service.spawn()."""
         if not self._started_runtime or self._closing:
-            raise RuntimeError(f"runtime '{self.name}' is not running")
+            raise NotRunningError(f"runtime '{self.name}' is not running")
         up = None if parent is None else self._parent_of(parent, caller)
         service = runner.service
         if isinstance(service, AsyncService) and is_uninterrupted(service.run):

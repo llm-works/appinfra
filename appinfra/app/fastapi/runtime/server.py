@@ -370,7 +370,7 @@ class Server:
         """Stop the server's own runtime; after a *failed* stop of its runner,
         a task left running is logged, that failure being the one raised."""
         try:
-            own.stop(timeout=timeout)
+            own.shutdown(timeout=timeout)
         except TaskStopError as e:
             if not failed:
                 raise

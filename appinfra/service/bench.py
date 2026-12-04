@@ -132,7 +132,7 @@ def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, fl
             raise TimeoutError(f"{count:,} spawned services did not all start in 60 s")
         spawn = count / (time.perf_counter() - began)
         began = time.perf_counter()
-        rt.stop(timeout=60.0)
+        rt.shutdown(timeout=60.0)
         stop = count / (time.perf_counter() - began)
     return spawn, stop
 

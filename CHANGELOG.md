@@ -30,7 +30,7 @@ For API stability guarantees and deprecation policy, see
   With `isolate=True` it runs on the loop of a process of its own.
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
-  `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order
+  `ready()` waits for health, `stop_service()` stops one; `shutdown()` goes in reverse start order
   and raises `TaskStopError` for a task its hard stop did not end. A service on a thread still
   running after its stop's timeout ends `LOST`: logged, left to itself, and never restarted.
   Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same

@@ -48,7 +48,7 @@ def rt() -> Iterator[Runtime]:
     rt = Runtime(LG)
     rt.start()
     yield rt
-    rt.stop(timeout=60.0)
+    rt.shutdown(timeout=60.0)
 
 
 def test_memory_per_idle_service(tasks: Tasks, rt: Runtime) -> None:

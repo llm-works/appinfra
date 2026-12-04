@@ -218,7 +218,7 @@ class TestLifecycle:
 
         assert svc.torn_down.wait(5.0)  # the timeout is the failure path
         assert wait_until(lambda: "counts-teardowns" not in rt.services)
-        rt.stop()
+        rt.shutdown()
         assert svc.teardowns == 1
 
     def test_a_run_failing_while_starting_fails_its_start(self, rt: Runtime) -> None:
