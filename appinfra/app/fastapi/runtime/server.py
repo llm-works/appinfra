@@ -9,7 +9,7 @@ import contextlib
 import sys
 from typing import TYPE_CHECKING, Any
 
-from ....runtime import Chan, StoppedError, TaskProcess
+from ....runtime import Chan, StoppedError, TaskProcess, TaskStopError
 from ....service import Restarter, RestartPolicy, RunError, Runner
 from ....service import Runtime as ServiceRuntime
 from ..config.api import ApiConfig
@@ -311,7 +311,10 @@ class Server:
                 raise RunError(self._name, "stopped while starting")
             runtime.ready(self._runner, timeout=START_TIMEOUT)
         except BaseException:  # Ctrl-C included: nothing is left running
-            self.stop()
+            try:
+                self.stop()
+            except TaskStopError as e:  # the start's failure is the one raised
+                self._lg.warning("tasks did not stop", extra={"exception": e})
             raise
         self._lg.info(
             "server started in subprocess",
@@ -328,8 +331,7 @@ class Server:
         Gracefully stop the server.
 
         Stops the subprocess and waits up to ``timeout`` for it to exit; one
-        still running then is terminated, and killed if it outlives that,
-        the wait going on through both. A runtime of the server's own is
+        still running then is killed. A runtime of the server's own is
         stopped too; a given one keeps running.
 
         Args:
@@ -339,6 +341,8 @@ class Server:
             ValueError: If *timeout* is negative, before anything is stopped.
             TimeoutError: If the subprocess outlived its kill. In a given
                 runtime the server keeps it, and a later stop() tries again.
+            TaskStopError: If a task of the server's own runtime outlived
+                its hard stop.
         """
         if timeout < 0:
             raise ValueError(f"timeout must not be negative, got {timeout}")

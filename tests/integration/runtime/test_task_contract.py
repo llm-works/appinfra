@@ -164,7 +164,16 @@ async def aholds_its_cancel(report: Chan[Any]) -> None:
         await asyncio.Event().wait()
 
 
+def reports_its_id(report: Chan[Any]) -> None:
+    report.send(this_task().id)
+
+
+async def areports_its_id(report: Chan[Any]) -> None:
+    await report.asend(this_task().id)
+
+
 FUNCTIONS: dict[str, dict[str, Callable[..., Any]]] = {
+    "reports_its_id": {"sync": reports_its_id, "async": areports_its_id},
     "ignores_stop": {"sync": ignores_stop, "async": aignores_stop},
     "reports_its_kill": {"sync": reports_its_kill},
     "holds_its_cancel": {"async": aholds_its_cancel},
@@ -422,6 +431,15 @@ class TestShutdown:
         assert not task.alive()
         with pytest.raises(StoppedError):
             task.wait(0)
+
+
+class TestIdentity:
+    def test_the_function_sees_its_handles_id(self, runtime_ways: Ways) -> None:
+        """this_task().id in the function is Task.id, in a child process too."""
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("reports_its_id", report)
+        assert next_on(report) == task.id
+        task.wait(DUE)
 
 
 class TestJoin:

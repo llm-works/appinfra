@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from ..log import Logger
-from ..runtime import Chan, StoppedError, TaskDone, this_task
+from ..runtime import Chan, StoppedError, TaskDone, TaskKilled, this_task
 from .base import AsyncService, Service
 from .errors import RunError, SetupError
 from .runner import UNSET, Runner
@@ -210,21 +210,23 @@ def _end_run(
 def _close(host: Host, runner: Runner, told: bool) -> None:
     """Tear down, then leave in the state the run's end gives."""
     service = runner.service
-    if _overrides(service, "teardown"):
-        try:
-            service.teardown()
-        except Exception as e:
-            service.lg.warning(
-                "teardown failed", extra={"service": runner.name, "exception": e}
-            )
-    host._leave(runner, _final(runner, told))
+    try:
+        if _overrides(service, "teardown"):
+            try:
+                service.teardown()
+            except Exception as e:
+                service.lg.warning(
+                    "teardown failed", extra={"service": runner.name, "exception": e}
+                )
+    finally:  # a hard stop in teardown() included: the service leaves
+        host._leave(runner, _final(runner, told))
 
 
 def _record(
     runner: Runner, result: Any, error: BaseException | None, told: bool
 ) -> None:
     """Keep the run's error, logged, or the result of a run that ended by itself."""
-    stopped = isinstance(error, StoppedError) and told
+    stopped = isinstance(error, (StoppedError, TaskKilled)) and told
     if error is not None and not stopped and runner._err is None:
         runner._err = error
         runner.service.lg.warning(

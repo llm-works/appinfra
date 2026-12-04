@@ -176,6 +176,9 @@ class Scheduler:
     async def _until_drained(self) -> None:
         """Wait, through any cancel, until every worker has ended (_drain())."""
         loop = asyncio.get_running_loop()
+        # A drain cancelled before its first step never ran: start it again.
+        # An empty context: this task's token is stopped, and would end the
+        # drain's wait for an event at once
         while not self._drained:
             draining = loop.create_task(self._drain(), context=contextvars.Context())
             await _until_ended(draining)

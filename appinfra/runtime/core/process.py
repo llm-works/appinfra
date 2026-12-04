@@ -37,7 +37,15 @@ from ..io import IO
 from ..relay import Relay
 from ..stop import StopToken
 from .args import _makes_coroutine
-from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner, this_task
+from .task import (
+    ProcessDetail,
+    Task,
+    TaskKind,
+    _label,
+    _Task,
+    _TokenSpawner,
+    this_task,
+)
 from .thread import _ThreadTask
 
 
@@ -50,6 +58,18 @@ class _ChildSpawner(_TokenSpawner, Protocol):
 
     def open(self, lg: Logger, io: IO) -> None:
         """In the child, before the call: its logger and rt-io."""
+        ...
+
+    def spawn_own(
+        self,
+        task_id: int,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None,
+        token: StopToken,
+        derive_lg: str | None,
+    ) -> Task:
+        """spawn() the child's own call as a task that keeps *task_id*."""
         ...
 
     def stop(self) -> None:
@@ -320,6 +340,8 @@ class _ProcessTask(_Task):
         with self._lock:
             self._ended = ProcessDetail(process.pid, process.exitcode, alive=False)
             self._process = None
+            # Under the lock signals take: a close clears the handle before it
+            # marks itself closed, so a signal across it raises AttributeError
             process.close()
 
     def process_detail(self) -> ProcessDetail:
@@ -371,17 +393,22 @@ def _child(
     end = functools.partial(_end, spawner)
     task_id, name, fn, args = call
     if _makes_coroutine(fn):
-        fn, args = _on_loop, (lg_carry[1], fn, *args)
+        fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)
     task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, token)
     task.bind(spawner)
     task._context.run(task._run)
 
 
-def _on_loop(derive_lg: str | None, fn: Callable[..., Any], *args: Any) -> Any:
+def _on_loop(
+    spawner: _ChildSpawner, derive_lg: str | None, fn: Callable[..., Any], *args: Any
+) -> Any:
     """In the child, as its call: run the async function *fn*(*args*) as a task
-    on the child's own loop, and end as it does."""
+    on the child's own loop, under this task's id, and end as it does."""
     me = this_task()
-    return me.spawn(fn, *args, name=me.name, derive_lg=derive_lg).wait()
+    task = spawner.spawn_own(
+        me.id, fn, *args, name=me.name, token=me.token, derive_lg=derive_lg
+    )
+    return task.wait()
 
 
 def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:

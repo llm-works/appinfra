@@ -19,7 +19,7 @@ from typing import Any
 
 from ..log import Logger
 from ..log.mp import LogQueueListener
-from ..runtime import Chan, StoppedError, StopToken, Task, this_task
+from ..runtime import Chan, StoppedError, StopToken, Task, TaskStopError, this_task
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
@@ -174,7 +174,7 @@ class Runtime:
         """Stop every service, last started first, then shut the runtime down.
 
         Each service is given up to *timeout* seconds; one still running then
-        is logged, and its task hard-stopped.
+        is logged, and its task hard-stopped *timeout* seconds on.
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
@@ -207,7 +207,15 @@ class Runtime:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self.stop()
+        """Stop the runtime; left by an error, a task its hard stop did not end
+        is logged instead of raised for."""
+        if exc is None:
+            self.stop()
+            return
+        try:
+            self.stop()
+        except TaskStopError as e:
+            self._lg.warning("tasks did not stop", extra={"exception": e})
 
     def _atexit_stop(self) -> None:
         """At interpreter exit: stop a runtime nothing stopped."""

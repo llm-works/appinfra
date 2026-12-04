@@ -372,14 +372,6 @@ async def returns_on_the_loop() -> int:
     return 1
 
 
-async def holds_the_loop(entered: threading.Event, go: threading.Event) -> None:
-    """Blocks the loop's thread until *go*: no other loop callback runs. No
-    timeout: released before the task's wait gives up, the loop could run a
-    forcing still on it in time. The test sets *go* in its finally."""
-    entered.set()
-    go.wait()
-
-
 # A test that hands a process task a multiprocessing Event, and catches the
 # task's error from wait(), deletes the Event once done. The error, kept on the
 # task, has the test's frame in its traceback, and the frame holds the task:

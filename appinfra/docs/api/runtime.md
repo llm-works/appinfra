@@ -280,9 +280,9 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `token` | the task's `StopToken` |
 | `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
 
-`TaskContext` exposes only `spawn()` of its runtime, never `stop()` or `start()`: a task cannot
-stop the runtime it runs on. `Spawner` is the protocol both `Runtime` and `TaskContext` satisfy;
-code that only starts tasks takes a `Spawner`:
+`TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
+cannot shut down the runtime it runs on. `Spawner` is the protocol both `Runtime` and
+`TaskContext` satisfy; code that only starts tasks takes a `Spawner`:
 
 ```python
 from appinfra.runtime import Spawner
@@ -812,7 +812,7 @@ scheduler's decisions alone.
 
 | Name | Kind |
 |------|------|
-| `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `lg`, `process_context`, context manager |
+| `Runtime` | runs tasks: `start`, `spawn`, `flush`, `shutdown`, `config`, `lg`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
 | `Factory` | runtimes by name from a runtime section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
@@ -825,6 +825,8 @@ scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
+| `TaskKilled` | what `kill()` raises in a function on a thread, and ends the task with |
+| `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |

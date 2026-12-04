@@ -27,6 +27,7 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
+        self.own_id: int | None = None  # the next spawn's id, set by spawn_own()
 
     def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int:
         """The new task's id, from the root's ranges; refuses a process task."""
@@ -36,7 +37,8 @@ class _InChildRuntime(_Runtime):
                 "only the root runtime starts processes: a process task's child "
                 "runs thread and async tasks"
             )
-        return self._ids.take()
+        own, self.own_id = self.own_id, None
+        return self._ids.take() if own is None else own
 
 
 class _ChildRuntime:
@@ -78,6 +80,21 @@ class _ChildRuntime:
             process=process,
             derive_lg=derive_lg,
         )
+
+    def spawn_own(
+        self,
+        task_id: int,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None,
+        token: StopToken,
+        derive_lg: str | None,
+    ) -> Task:
+        """spawn() the child's own call as a task that keeps *task_id*; called
+        before the call spawns anything else."""
+        runtime = self._running()
+        runtime.own_id = task_id
+        return runtime.spawn(fn, *args, name=name, token=token, derive_lg=derive_lg)
 
     def _running(self) -> _InChildRuntime:
         """The child's runtime, made on the first call; RuntimeError once stopped."""
