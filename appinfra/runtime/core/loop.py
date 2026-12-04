@@ -338,9 +338,11 @@ class _LoopTask(_Task):
         before: the interruption lands where it awaits now. *killed* says so
         from then on (was_killed()), to a function that passes its stop on."""
         self.killed = True
-        self.token.stop()
-        with contextlib.suppress(RuntimeError):  # as in _token_stopped()
-            self._host.loop.call_soon_threadsafe(self._interrupt)
+        try:
+            self.token.stop()
+        finally:  # whatever the stop raises: a callback's Ctrl-C
+            with contextlib.suppress(RuntimeError):  # as in _token_stopped()
+                self._host.loop.call_soon_threadsafe(self._interrupt)
 
     def _interrupt(self) -> None:
         """On the loop: cancel the asyncio task, if it is still running."""

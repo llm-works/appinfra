@@ -154,8 +154,15 @@ class _ThreadTask(_Task):
     def hard_stop(self) -> None:
         """Stop the task's token and raise TaskKilled in the function, if it
         is running; one not begun yet is not called. Once: a second hard
-        stop has nothing left to do."""
-        self.token.stop()
+        stop has nothing left to do. Sent whatever the token's stop raises: a
+        callback's Ctrl-C, on the main thread."""
+        try:
+            self.token.stop()
+        finally:
+            self._kill()
+
+    def _kill(self) -> None:
+        """Raise TaskKilled in the function, if it is running, once."""
         if self._killed:  # before the lock: see _call()
             return
         with self._kill_lock:

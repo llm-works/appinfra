@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import multiprocessing as mp
@@ -454,6 +455,31 @@ class TestStopEscalation:
         rt.stop_service(runner, timeout=0.2)
         assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.task is None
+
+    def test_a_held_loop_does_not_hold_the_kill(self, rt):
+        """A coroutine blocking the runtime's loop thread does not delay the
+        kill of a run that outlived its stop."""
+        runner = rt.spawn(IgnoresItsStop(), isolate=True)
+        rt.ready(runner, timeout=30.0)
+        task = runner.task
+        entered, go = threading.Event(), threading.Event()
+
+        async def holds_the_loop() -> None:
+            entered.set()
+            go.wait()
+
+        holder = rt._tasks.spawn(holds_the_loop)  # Private: the task runtime
+        try:
+            assert entered.wait(30.0)
+            # The service's leaving may wait for the loop: only the kill is
+            # asserted, and its deadline is the failure path
+            with contextlib.suppress(TimeoutError):
+                rt.stop_service(runner, timeout=0.2)
+            assert task.join(10.0)
+            assert task.process.detail().exitcode == -signal.SIGKILL
+        finally:
+            go.set()
+        holder.wait(timeout=30.0)
 
     def test_a_second_stop_forces_within_its_own_timeout(self, rt):
         """A service already stopping under a long timeout: a second

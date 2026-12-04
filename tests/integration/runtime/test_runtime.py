@@ -29,6 +29,7 @@ from appinfra.runtime import (
     TaskDone,
     TaskStopError,
     this_task,
+    uninterrupted,
 )
 from appinfra.runtime.core.base import KILL_SETTLE
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
@@ -1714,6 +1715,30 @@ class Swallows:
         while not self.release:
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.Event().wait()
+
+
+@uninterrupted
+async def _aignores_its_stop(entered: threading.Event) -> None:
+    entered.set()
+    await asyncio.Event().wait()
+
+
+class TestKillInterrupted:
+    @pytest.mark.parametrize("fn", [_ignores_its_stop, _aignores_its_stop])
+    def test_an_interrupt_from_its_tokens_stop_still_kills_it(
+        self, rt: Runtime, fn: Callable[..., object]
+    ) -> None:
+        """Ctrl-C out of a stop callback, on the main thread: the hard stop
+        is sent all the same, and the interrupt raised after it."""
+        entered = threading.Event()
+        t = rt.spawn(fn, entered)
+        assert entered.wait(5.0)
+        t._t.token._on_stop(_interrupting_callback)  # Private: the task's own
+        with pytest.raises(KeyboardInterrupt):
+            t.kill()
+        assert t.join(5.0)
+        with pytest.raises(StoppedError):
+            t.wait(0)
 
 
 class TestFlush:

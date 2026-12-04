@@ -190,9 +190,10 @@ class Runtime:
 
     def _stop_task(self, task: Task, timeout: float) -> None:
         """Tell *task* to stop; a process still running *timeout* seconds on
-        is killed, by a task of its own that waits for it meanwhile. Returns
-        at once. Once the runtime shuts down, that task is not spawned or is
-        cancelled: the shutdown kills the process instead."""
+        is killed, by a task of its own that waits for it meanwhile, on a
+        thread: a held loop does not delay the kill. Returns at once. Once
+        the runtime shuts down, that task is not spawned or is stopped: the
+        shutdown kills the process instead."""
         task.cancel()
         if task.process is None or not task.alive():
             return
@@ -609,11 +610,17 @@ class _Children:
         )
 
 
-async def _kill_late(task: Task, timeout: float) -> None:
+def _kill_late(task: Task, timeout: float) -> None:
     """Kill *task*, a process told to stop, if it is still running *timeout*
-    seconds on."""
-    if not await task.ajoin(timeout):
-        task.kill()
+    seconds on. Waits on this task's own token, which *task*'s end stops, as
+    the runtime's shutdown does: either ends the wait with nothing to kill."""
+    token = this_task().token
+    forget = task._when_ended(token.stop)
+    try:
+        if not token.wait(timeout):
+            task.kill()
+    finally:
+        forget()
 
 
 def _token_of(runner: Runner) -> StopToken:
