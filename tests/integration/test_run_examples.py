@@ -138,6 +138,43 @@ def test_passing_example_reports_its_warnings(tmp_path: Path) -> None:
     ]
 
 
+def test_a_warning_the_test_suite_ignores_is_not_reported(tmp_path: Path) -> None:
+    """An ignore entry of the project's pytest filterwarnings holds for the examples too:
+    one exception, in one place, for both."""
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\n"
+        'filterwarnings = ["error", "ignore:old api:DeprecationWarning"]\n'
+    )
+    examples_dir = tmp_path / "examples"
+    examples_dir.mkdir()
+    (examples_dir / "oldlib.py").write_text(
+        "# ci-skip: a module the example imports\n"
+        "import warnings\n\n"
+        "def call():\n"
+        "    warnings.warn('old api', DeprecationWarning, stacklevel=1)\n"
+        "    warnings.warn('other api', DeprecationWarning, stacklevel=1)\n"
+    )
+    (examples_dir / "use_old.py").write_text("import oldlib\n\noldlib.call()\n")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONWARNINGS"}
+
+    result = subprocess.run(
+        [sys.executable, str(RUN_EXAMPLES_PY), str(examples_dir), "--jobs", "1"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    warned = [
+        line for line in result.stdout.splitlines() if line.startswith("warning:")
+    ]
+    assert warned == [
+        "warning: use_old.py: DeprecationWarning: other api (examples/oldlib.py:6)"
+    ]
+
+
 def _run_pg_example(tmp_path: Path, *flags: str, env: dict[str, str] | None = None):
     """Run one example that declares `ci-requires: pg`, with no INFRA_* overrides
     but those given."""
