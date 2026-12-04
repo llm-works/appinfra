@@ -36,8 +36,7 @@ class _InChildRuntime(_Runtime):
         holds the lock, as taking a range waits for the root.
 
         Raises:
-            TypeError: If *fn* is an async generator function, or if
-                *process* is asked for an async function.
+            TypeError: If *fn* is an async generator function.
             RuntimeError: If *process* is asked at all.
         """
         super()._reserved_id(fn, process)

@@ -15,7 +15,7 @@ from typing import Any
 from ...log import Logger
 from ..errors import StoppedError
 from ..stop import StopToken
-from .task import TaskKind, _label, _past_own_frames, _Task
+from .task import TaskKind, _label, _past_own_frames, _running, _Task
 from .uninterrupted import is_uninterrupted
 
 # Prefixed, as the stdlib names the threads it creates: a thread dump shows whose it is
@@ -166,6 +166,7 @@ class _LoopTask(_Task):
         "_waiters",
         "_token_only",
         "_cancel_sent",
+        "killed",
     )
 
     stop_signals = (asyncio.CancelledError, StoppedError)
@@ -190,6 +191,7 @@ class _LoopTask(_Task):
         self._token_only = is_uninterrupted(fn)
         # Set on the loop by the one cancel the asyncio task gets (_cancel())
         self._cancel_sent = False
+        self.killed = False  # set by hard_stop(), for was_killed()
         # Held here: the loop keeps only a weak reference to a task
         self._aio: asyncio.Task[None] | None = None
         self._finished = False
@@ -333,7 +335,9 @@ class _LoopTask(_Task):
     def hard_stop(self) -> None:
         """Stop the task's token and cancel the asyncio task on the loop,
         whatever its function is marked as and whether it was cancelled
-        before: the interruption lands where it awaits now."""
+        before: the interruption lands where it awaits now. *killed* says so
+        from then on (was_killed()), to a function that passes its stop on."""
+        self.killed = True
         self.token.stop()
         with contextlib.suppress(RuntimeError):  # as in _token_stopped()
             self._host.loop.call_soon_threadsafe(self._interrupt)
@@ -385,3 +389,13 @@ class _LoopTask(_Task):
     def is_running(self) -> bool:
         """True until the asyncio task has ended."""
         return not self._finished
+
+
+def was_killed() -> bool:
+    """True if the loop task the caller runs in was hard-stopped: the
+    interruption it sees is a kill's, not a cancel's. For a function that
+    passes its stop on to what it stands for, as a Scheduler job's Task does
+    to its worker."""
+    running = _running()
+    task = None if running is None else running.task()
+    return isinstance(task, _LoopTask) and task.killed

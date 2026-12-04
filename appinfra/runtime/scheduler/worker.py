@@ -33,6 +33,10 @@ Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
 READY = "ready"  # (READY, worker id): it takes jobs from now on
 DONE = "done"  # (DONE, job id, result, error)
 CANCEL = "cancel"  # on its control Chan: (CANCEL, job id)
+KILL = "kill"  # on its control Chan: (KILL, job id), the job's hard stop
+
+# How far a job was told to stop (_Job.told)
+TOLD_CANCEL, TOLD_KILL = 1, 2
 
 
 # -- in the scheduling process ------------------------------------------------
@@ -50,6 +54,7 @@ class _Job:
         "ended",
         "worker",
         "outcome",
+        "told",
     )
 
     def __init__(
@@ -71,6 +76,9 @@ class _Job:
         self.worker: int | None = None
         # (result, error) once it has ended: what its Task ends with
         self.outcome: tuple[Any, BaseException | None] | None = None
+        # What its worker was told last: nothing, TOLD_CANCEL or TOLD_KILL,
+        # each sent once
+        self.told = 0
 
 
 class _Worker:
@@ -157,6 +165,16 @@ class _Running:
                 self._cancelled.add(jid)
                 return
         task.cancel()
+
+    def kill(self, jid: int) -> None:
+        """Hard-stop job *jid*, as Task.kill() does a task of its kind, if
+        it runs; one not taken yet never runs, as after a cancel."""
+        with self._lock:
+            task = self._tasks.get(jid)
+            if task is None:
+                self._cancelled.add(jid)
+                return
+        task.kill()
 
 
 def work(
@@ -278,13 +296,15 @@ def _cancelling() -> bool:
 
 
 def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
-    """Cancel the jobs the scheduler asks to, until the worker ends: its stop
-    ends the wait on *control*, which the scheduler never closes. That stop
-    needs nothing done here: every job's token derives from the worker's,
-    and is stopped with it."""
+    """Cancel or hard-stop the jobs the scheduler asks to, until the worker
+    ends: its stop ends the wait on *control*, which the scheduler never
+    closes. That stop needs nothing done here: every job's token derives
+    from the worker's, and is stopped with it."""
     for kind, jid in control:
         if kind == CANCEL:
             running.cancel(jid)
+        elif kind == KILL:
+            running.kill(jid)
 
 
 def _report(

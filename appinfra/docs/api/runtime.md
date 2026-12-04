@@ -62,12 +62,11 @@ t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_
 |----------|---------|
 | `async def` | a task on the runtime's event loop, shared by every async task; its thread starts with the first |
 | any other callable | a daemon thread of its own |
-| any other callable, `process=True` | a child process of its own |
+| any callable, `process=True` | a child process of its own; an `async def` runs on an event loop of the child's |
 
-`spawn()` raises `RuntimeError` once the runtime is not running, and `TypeError` for an `async def`
-with `process=True`: a child has no event loop. `derive_lg` gives the task a logger of its own
-(see [Inside a task](#inside-a-task)); a suffix that is not a string raises `TypeError`, an empty
-one `ValueError`.
+`spawn()` raises `RuntimeError` once the runtime is not running. `derive_lg` gives the task a
+logger of its own (see [Inside a task](#inside-a-task)); a suffix that is not a string raises
+`TypeError`, an empty one `ValueError`.
 
 ### Processes
 
@@ -756,6 +755,10 @@ if __name__ == "__main__":
   scheduler ends no worker by force: one whose function ignores the stop runs until
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
+- `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
+  kind: `TaskKilled` in a plain function, an interruption for a coroutine function. A
+  `process=True` job has its worker killed. A job no worker has yet ends at once. The `Task`
+  ends once the function has, and a shared worker is never killed for one job
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`

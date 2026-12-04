@@ -17,34 +17,15 @@ from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.process import _payload, _preload, _ProcessTask
 
 
-async def parked() -> None:
-    """An async function: it runs on the loop, which a child does not have."""
-
-
 async def ticks() -> AsyncIterator[int]:
     """An async generator function: no task runs one, a process's least."""
     yield 1
 
 
-class AsyncCallable:
-    """An object whose __call__ is a coroutine function."""
-
-    async def __call__(self) -> None:
-        """Nothing to do."""
-
-
-@pytest.mark.parametrize(
-    ("fn", "why"),
-    [
-        (parked, "not in a process"),
-        (AsyncCallable(), "not in a process"),
-        (ticks, "async generator"),
-    ],
-)
-def test_an_async_callable_is_refused_a_process(fn: Any, why: str) -> None:
+def test_an_async_generator_function_is_refused_a_process() -> None:
     """Refused by spawn() itself: the runtime here is not even running."""
-    with pytest.raises(TypeError, match=why):
-        Runtime(MagicMock()).spawn(fn, process=True)
+    with pytest.raises(TypeError, match="async generator"):
+        Runtime(MagicMock()).spawn(ticks, process=True)
 
 
 class LockChecking:

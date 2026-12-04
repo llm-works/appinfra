@@ -26,7 +26,6 @@ from ..relay import relay
 from ..stop import StopToken
 from ..until import _until
 from .args import (
-    _async_callable,
     _lg_suffix,
     _makes_async_gen,
     _makes_coroutine,
@@ -146,7 +145,9 @@ class _Runtime:
                 exception carries the child's traceback as a note, which a
                 done channel in another process keeps. The child starts with
                 a fresh context: it does not see the spawner's contextvars;
-                this_task() works there, as the child sets it up itself. The
+                this_task() works there, as the child sets it up itself. An
+                async function runs on a loop of the child's own, as a task
+                with an id of its own. The
                 child's token stops with the task's, or once the parent is
                 gone. A child that exits without an outcome fails the task
                 with ProcessExitError. shutdown() kills one still running past its
@@ -162,8 +163,8 @@ class _Runtime:
                 child, from the runtime's logger as carried there.
 
         Raises:
-            TypeError: If *name* or *derive_lg* is not a string, or *process*
-                is asked for an async function: a child has no event loop.
+            TypeError: If *name* or *derive_lg* is not a string, or *fn* is an
+                async generator function.
             ValueError: If *derive_lg* is empty.
             RuntimeError: If the runtime is not running.
         """
@@ -199,16 +200,13 @@ class _Runtime:
 
         Raises:
             TypeError: If *fn* is an async generator function, whose call
-                gives no result to end with; or if *process* is asked for an
-                async function.
+                gives no result to end with.
         """
         if _makes_async_gen(fn):
             raise TypeError(
                 "an async generator function has no result to wait for: "
                 "iterate it in a coroutine function"
             )
-        if process and _async_callable(fn):
-            raise TypeError("an async function runs on the loop, not in a process")
         return None
 
     def _task_for(

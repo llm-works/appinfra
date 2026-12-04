@@ -36,7 +36,8 @@ from ..errors import ProcessExitError, StoppedError
 from ..io import IO
 from ..relay import Relay
 from ..stop import StopToken
-from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner
+from .args import _makes_coroutine
+from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner, this_task
 from .thread import _ThreadTask
 
 
@@ -428,7 +429,8 @@ def _child(
     spawner: _ChildSpawner,
 ) -> None:
     """The child's main: run the call, the task's id, name, function and
-    arguments, as a thread task, inline, and report its outcome, last, on
+    arguments, as a thread task, inline (an async function through
+    _on_loop()), and report its outcome, last, on
     the run's link (*linked*), opened here unless a Chan in the arguments
     opened it; its token stops on a Stop frame or the link's end. The task
     logs through the logger *lg_carry* carries, derived with its suffix if it
@@ -442,9 +444,22 @@ def _child(
     carried, _ = lg_carry
     spawner.open(child_lg(*carried), child_io())
     end = functools.partial(_end, spawner)
-    task = _ThreadTask(_task_lg(*lg_carry), end, *call, token)
+    task_id, name, fn, args = call
+    if _makes_coroutine(fn):
+        fn, args = _on_loop, (lg_carry[1], fn, *args)
+    task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, token)
     task.bind(spawner)
     task._context.run(task._run)
+
+
+def _on_loop(derive_lg: str | None, fn: Callable[..., Any], *args: Any) -> Any:
+    """In the child, as its call: run the async function *fn*(*args*) as a
+    task on the child's own loop, under this task's name and logger suffix,
+    and end as it does. Its token derives from this task's: a stop cancels
+    it there, unless it is @uninterrupted, and this wait lasts until it has
+    ended, with what it did after being told."""
+    me = this_task()
+    return me.spawn(fn, *args, name=me.name, derive_lg=derive_lg).wait()
 
 
 def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:

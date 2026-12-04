@@ -24,6 +24,7 @@ from typing import Any
 from ...log import Logger, LoggerFactory
 from ..chan import Chan
 from ..chan.chan import _copied
+from ..core.loop import was_killed
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..core.uninterrupted import uninterrupted
@@ -31,7 +32,18 @@ from ..current import _current_token
 from ..errors import StoppedError
 from ..stop import StopToken
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
-from .worker import CANCEL, DONE, READY, Job, _Job, _Worker, work
+from .worker import (
+    CANCEL,
+    DONE,
+    KILL,
+    READY,
+    TOLD_CANCEL,
+    TOLD_KILL,
+    Job,
+    _Job,
+    _Worker,
+    work,
+)
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
@@ -66,8 +78,9 @@ class Scheduler:
     It has no stop of its own: it stops with its runtime, or with the task
     that made it. Its workers are told to stop then: a job no worker has yet
     fails, and a running one ends its Task once its function has, with what
-    the function did after being told. Nothing here ends a worker by force:
-    the runtime's stop does, for one whose job ignores its stop.
+    the function did after being told. The scheduler's stop ends no worker
+    by force: the runtime's shutdown does, for one whose job ignores its
+    stop.
 
     It logs under its runtime's logger: its decisions on <runtime>/<name>, at
     trace level, each job queued, placed and ended, each worker started,
@@ -126,7 +139,9 @@ class Scheduler:
     ) -> Task:
         """Run *fn*(*args*) as a job in a worker. Returns its Task, a task of
         the scheduling runtime's: its *name*, its *done* channel, its
-        cancel(), which tells the worker to stop the job; the Task ends once
+        cancel(), which tells the worker to stop the job, its kill(), which
+        tells the worker to hard-stop it (the worker itself is killed for a
+        *process* job); the Task ends once
         the job has, or at once if no worker had it yet. Its outcome is the
         job's, cancelled or not: what the function returned or raised, or
         StoppedError if its stop ended it.
@@ -265,9 +280,10 @@ class Scheduler:
         return result
 
     async def _job_cancelled(self, job: _Job) -> bool:
-        """*job*'s Task was cancelled: tell its worker to stop it, and wait
-        until it has ended there, as any task ends with its call; a job not
-        sent to a worker yet never runs, and is not waited for.
+        """*job*'s Task was cancelled, or killed: tell its worker to stop it,
+        or to hard-stop it, and wait until it has ended there, as any task
+        ends with its call; a job not sent to a worker yet never runs, and is
+        not waited for. A kill that comes during the wait is passed on.
 
         Returns:
             True if the job did something of its own once told to stop: it
@@ -275,12 +291,16 @@ class Scheduler:
             that outcome. False if the stop itself ended it, or it never
             ran: the Task ends as stopped.
         """
-        self._cancel(job)
+        self._tell(job)
         if job.id in self._jobs:  # Sent: its worker reports its end
             # The cancel cancelled the future awaited: a new one for the
             # end, which _finish() sets on this same loop
-            job.ended = asyncio.get_running_loop().create_future()
-            await _until_ended(job.ended)
+            ended = job.ended = asyncio.get_running_loop().create_future()
+            while not ended.done():
+                try:
+                    await asyncio.shield(ended)
+                except asyncio.CancelledError:  # a further cancel, or a kill
+                    self._tell(job)
         outcome = job.outcome
         return outcome is not None and not isinstance(outcome[1], _STOPS)
 
@@ -504,23 +524,41 @@ class Scheduler:
         self._lg.trace("worker retired", extra={"worker": w.id})
         w.close()
 
-    def _cancel(self, job: _Job) -> None:
-        """A job's Task was cancelled: take it from its queue, or stop the
-        worker started for it, if not sent yet; else tell its worker to stop
-        it, whose DONE then frees the slot."""
+    def _tell(self, job: _Job) -> None:
+        """A job's Task, the one running this, was cancelled or killed
+        (was_killed()): take the job from its queue, or stop the worker
+        started for it, if not sent yet; else tell its worker, once each, to
+        stop it, or to hard-stop it, whose DONE then frees the slot. A kill
+        of a job with a worker of its own kills that worker: its end fails
+        the job as stopped. A shared worker is never killed for one job."""
         if job.worker is None:
-            if job.process:
-                for each in list(self._workers.values()):
-                    if each.dedicated_job is job:
-                        self._close(each)
-            with contextlib.suppress(ValueError):
-                self._queued[job.lane].remove(job)
-            self._jobs.pop(job.id, None)
+            self._unsend(job)
             return
         w = self._workers.get(job.worker)
-        if w is not None:
-            w.control.send((CANCEL, job.id), timeout=0)
-            self._lg.trace("job cancelled", extra={"job": job.id, "worker": w.id})
+        level = TOLD_KILL if was_killed() else TOLD_CANCEL
+        if w is None or job.told >= level:
+            return
+        job.told = level
+        if level == TOLD_KILL and w.dedicated_job is job:
+            w.task.kill()
+        else:
+            kind = KILL if level == TOLD_KILL else CANCEL
+            w.control.send((kind, job.id), timeout=0)
+        self._lg.trace(
+            "job told to stop",
+            extra={"job": job.id, "worker": w.id, "kill": level == TOLD_KILL},
+        )
+
+    def _unsend(self, job: _Job) -> None:
+        """Drop *job*, which no worker has: it never runs. The worker started
+        for it, if any, is retired."""
+        if job.process:
+            for each in list(self._workers.values()):
+                if each.dedicated_job is job:
+                    self._close(each)
+        with contextlib.suppress(ValueError):
+            self._queued[job.lane].remove(job)
+        self._jobs.pop(job.id, None)
 
     def _finish(self, job: _Job, result: Any, error: BaseException | None) -> None:
         self._jobs.pop(job.id, None)

@@ -35,13 +35,12 @@ from tests.helpers.crash import crash
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
 
-# The ways to get a Task: where it runs, and the kind of function it runs. An
-# async function on the runtime with process=True is not among them:
-# Runtime.spawn() refuses it
+# The ways to get a Task: where it runs, and the kind of function it runs
 WAYS = [
     ("runtime", "sync"),
     ("runtime", "async"),
     ("runtime-process", "sync"),
+    ("runtime-process", "async"),
     ("scheduler", "sync"),
     ("scheduler", "async"),
     ("scheduler-process", "sync"),
@@ -348,9 +347,9 @@ class TestKill:
     comply with its stop: a signal for a process, an interruption for an
     async function, an exception raised in a thread."""
 
-    def test_it_ends_a_function_that_ignores_its_stop(self, runtime_ways: Ways) -> None:
+    def test_it_ends_a_function_that_ignores_its_stop(self, ways: Ways) -> None:
         report: Chan[Any] = Chan(None)
-        task = runtime_ways.spawn("ignores_stop", report)
+        task = ways.spawn("ignores_stop", report)
         assert next_on(report) == "running"
         task.cancel()
         assert task.join(0) is False
@@ -358,28 +357,28 @@ class TestKill:
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
-    def test_it_tells_the_task_to_stop_as_well(self, runtime_ways: Ways) -> None:
+    def test_it_tells_the_task_to_stop_as_well(self, ways: Ways) -> None:
         """Without a cancel before it: the token is stopped by the kill, and
         the task ends as stopped."""
         report: Chan[Any] = Chan(None)
-        task = runtime_ways.spawn("ignores_stop", report)
+        task = ways.spawn("ignores_stop", report)
         assert next_on(report) == "running"
         assert task.kill() is task
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
-    def test_the_task_ends_once_its_function_has(self, runtime_ways: Ways) -> None:
+    def test_the_task_ends_once_its_function_has(self, ways: Ways) -> None:
         report: Chan[Any] = Chan(None)
-        task = runtime_ways.spawn("ignores_stop", report, done=report)
+        task = ways.spawn("ignores_stop", report, done=report)
         assert next_on(report) == "running"
         task.kill()
         done = next_on(report)
         assert isinstance(done, TaskDone)
         assert not task.alive()
 
-    def test_on_an_ended_task_it_does_nothing(self, runtime_ways: Ways) -> None:
+    def test_on_an_ended_task_it_does_nothing(self, ways: Ways) -> None:
         report: Chan[Any] = Chan(None)
-        task = runtime_ways.spawn("returns_stopped", report)
+        task = ways.spawn("returns_stopped", report)
         assert next_on(report) == "running"
         assert task.cancel().wait(DUE) == "finished"
         task.kill()
@@ -397,11 +396,11 @@ class TestKill:
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
-    def test_it_interrupts_the_handling_of_a_cancel(self, rt: Runtime) -> None:
+    def test_it_interrupts_the_handling_of_a_cancel(self, async_ways: Ways) -> None:
         """A cancel reaches an async function once; a kill interrupts it
         again, where it handles that cancel."""
         report: Chan[Any] = Chan(None)
-        task = rt.spawn(aholds_its_cancel, report)
+        task = async_ways.spawn("holds_its_cancel", report)
         assert next_on(report) == "running"
         task.cancel()
         assert next_on(report) == "stopping"
