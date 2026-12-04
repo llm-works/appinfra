@@ -64,9 +64,9 @@ t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_
 | any other callable | a daemon thread of its own |
 | any callable, `process=True` | a child process of its own; an `async def` runs on an event loop of the child's |
 
-`spawn()` raises `RuntimeError` once the runtime is not running. `derive_lg` gives the task a
-logger of its own (see [Inside a task](#inside-a-task)); a suffix that is not a string raises
-`TypeError`, an empty one `ValueError`.
+`spawn()` raises `NotRunningError`, a `RuntimeError`, once the runtime is not running.
+`derive_lg` gives the task a logger of its own (see [Inside a task](#inside-a-task)); a suffix
+that is not a string raises `TypeError`, an empty one `ValueError`.
 
 ### Processes
 
@@ -197,7 +197,7 @@ if __name__ == "__main__":
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
+| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is only told, as by `cancel()`; returns the task |
@@ -246,8 +246,11 @@ A function that sees its stop and returns ends with its result. A `StopIteration
 becomes a `RuntimeError` caused by it, as in a coroutine.
 
 Refused with `RuntimeError`:
-- `wait()` on the runtime's loop thread while the task runs: it would block every loop task
-  (`await` it instead)
+- `wait()` or `join()` in a coroutine while the task runs, on the runtime's loop or any other:
+  it would block that loop (`await t` and `await t.ajoin()` are for there). One rule for every
+  call that blocks: `Chan.send()` and `recv()`, `Pool.spawn()`, `Runtime.flush()` and
+  `shutdown()` refuse the same way, and each has an async form. A task that has ended is still
+  collected there
 - a task waiting for itself, also from a worker it handed its context to
   (`asyncio.to_thread`)
 - `wait()` or `await` on a detached task
@@ -406,6 +409,11 @@ hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at 
 ended on its hard stop is logged as a warning. One still running a second after it is raised for:
 `TaskStopError` carries those tasks (`.tasks`) and names them. A thread still running at the
 timeout is lost instead. Tasks not told to stop are left alone.
+
+Both block their caller, so both raise `RuntimeError` in a coroutine, on any event loop. There,
+`await rt.aflush(timeout)` and `await rt.ashutdown(timeout)` do the same while the loop runs on,
+and `async with Runtime(lg) as rt:` is the block to use. A task on the runtime's own loop cannot
+await `ashutdown()`: that is the loop the shutdown stops.
 
 ```python
 for t in batch:
@@ -646,8 +654,8 @@ c.send(answer_to(request))
 ## Group
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
-most `limit` at once. The spawner is a `Runtime` or `this_task()`; the tasks derive their tokens
-as its `spawn()` does, so a stop of the caller stops them.
+most `limit` at once. The spawner is a `Runtime`, `this_task()` or a `Scheduler`; each task is
+the spawner's own, so on `this_task()` a stop of the caller stops them.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -660,24 +668,34 @@ def versions_of(names: list[str]) -> list[str]:
     return g.wait(timeout=30.0)  # results in spawn order
 ```
 
-- `spawn(fn, *args, name=None, process=False)` adds a task and returns nothing; while `limit`
-  tasks run, it waits for one to end first. `try_spawn()` returns `False` instead of waiting
-- `wait(timeout=None)` waits for every task and returns their results in spawn order; the group
-  takes no more tasks after it, and a `spawn()` waiting for a slot is refused then
-- the first task to fail stops the others as soon as its end is seen, not at `wait()`, which
-  raises its error once all have ended; no task added after that starts. A task that fails to
-  start fails the group the same way
-- `spawn()` and `wait()` block: from a coroutine, run them off the loop
+- `spawn(fn, *args, name=None, process=False, derive_lg=None)` adds a task and returns its
+  `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
+  instead of waiting, and `await aspawn()` is `spawn()` in a coroutine
+- `wait(timeout=None)` waits for every task and returns their results in spawn order; `await g`
+  is the same in a coroutine, and `await asyncio.wait_for(g, timeout)` bounds it there: at the
+  timeout it raises `TimeoutError`, and the tasks run on. A task spawned while it waits is
+  waited for too, and a group that was waited for takes more tasks: a later wait gives every
+  result again
+- the wait joins the tasks, as `Task.wait()` does: a stop of the caller does not end it. On
+  `this_task()` that stop reaches the tasks, and the wait gives what they end with: a task that
+  returns on its stop gives its result
+- the first task to fail cancels the others as it ends, not at `wait()`, which raises its error
+  once all have ended; `spawn()` raises `RuntimeError` from then on. A task that was stopped is
+  no failure: the wait raises its `StoppedError` if nothing failed
+- a task the spawner refuses to start fails that `spawn()`, not the group
 
-The group holds no lock. One task of its own owns its state, starts every task and reads their
-ends: `spawn()` sends it a request on a `Chan`, `wait()` closes that channel and waits for the
-task to close another. The slots are a `Chan(limit)`: a send takes one, a receive gives it back.
+A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
+is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps nothing.
+
+The group runs no task of its own: the limit is a `Pool` in front of the spawner, the wait joins
+each task, and the failure is seen in each task's end.
 
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`
-or a `Scheduler`. At most `limit` of the tasks spawned through it run at once. It runs nothing
-itself: each task is the spawner's own, returned unchanged.
+or a `Scheduler`, each a `Spawner`. At most `limit` of the tasks spawned through it run at once.
+It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`, `done`,
+`process` and `derive_lg` go to the spawner as given.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -687,9 +705,10 @@ tasks = [pool.spawn(fetch, url) for url in urls]  # waits while 8 run
 pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, process=False)` has the spawner spawn the task, as
-  its own `spawn()` does; while `limit` tasks run, it waits for one to end first, which is the
-  backpressure. On an event loop's thread it raises `RuntimeError`: the wait would block the loop
+- `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` has the spawner spawn
+  the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
+  which is the backpressure. On an event loop's thread it raises `RuntimeError`: the wait would
+  block the loop
 - `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
 - `try_spawn(...)` never waits: it returns `None` at once if `limit` tasks run, and may be
   called from any thread
@@ -729,8 +748,10 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, token=None, done=None, process=False)` returns a `Task` at once, a
-  task of the scheduling runtime: `wait()`, `await`, `done=` as any. As any task, a job spawned
+- `spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)` takes
+  `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling runtime:
+  `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
+  `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job spawned
   in a task stops with it, when that task ends or is stopped; `token=` is the token the job's
   derives from instead, as for `Runtime.spawn()`, for a job to run on past the task that spawned
   it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
@@ -747,12 +768,12 @@ if __name__ == "__main__":
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
   another as jobs need one
 - a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in
-  a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
-  job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
-  by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
-  function sees its token stop. Its `Task` ends once its function has, with what the function
-  did after being told: its result, its error, or `StoppedError` if the stop ended it. The
-  scheduler ends no worker by force: one whose function ignores the stop runs until
+  a task, with that task. `spawn()` raises `NotRunningError` from then on, and its workers are
+  told to stop. A job no worker has yet fails with `StoppedError`: it never runs. A running job
+  is told to stop by its worker: a coroutine function is cancelled unless it is `@uninterrupted`,
+  a plain function sees its token stop. Its `Task` ends once its function has, with what the
+  function did after being told: its result, its error, or `StoppedError` if the stop ended it.
+  The scheduler ends no worker by force: one whose function ignores the stop runs until
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
@@ -804,7 +825,8 @@ class OneWorker(SchedulerPolicy):
 
 The scheduler logs under its runtime's logger: its decisions on `<runtime>/sched` at trace level
 (each job queued, placed and ended, each worker started, ready, retired and ended), each worker
-and the jobs it runs on `<runtime>/worker-<id>`. A runtime from `Factory` logs as `runtime`, or
+and the jobs it runs on `<runtime>/worker-<id>`; a job spawned with `derive_lg="fetch"` on
+`<runtime>/worker-<id>/fetch`. A runtime from `Factory` logs as `runtime`, or
 `runtime/<name>` for a runtime other than the default: an app's `--log-topic` turns on the
 scheduler's decisions alone.
 

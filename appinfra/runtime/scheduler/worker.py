@@ -23,8 +23,9 @@ from ..errors import StoppedError
 from ..stop import StopToken
 from .policy import Lane, WorkerLoad
 
-# A job as a lane carries it: its id, the function and its arguments
-Job = tuple[int, Callable[..., Any], tuple[Any, ...]]
+# A job as a lane carries it: its id, the function, its arguments, and the
+# suffix of its logger below its worker's, if it has one of its own
+Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None]
 
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
@@ -48,6 +49,7 @@ class _Job:
         "args",
         "lane",
         "process",
+        "lg_suffix",
         "ended",
         "worker",
         "outcome",
@@ -61,12 +63,14 @@ class _Job:
         args: tuple[Any, ...],
         lane: Lane,
         process: bool,
+        lg_suffix: str | None,
     ) -> None:
         self.id = jid
         self.fn = fn
         self.args = args
         self.lane = lane
         self.process = process  # on a worker of its own, started for it
+        self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         # Set on the loop as the job ends, to wake its Task, which made it
         # there; and makes another after a cancel, which cancels this one
         self.ended: asyncio.Future[None] | None = None
@@ -126,21 +130,23 @@ class _Running:
     """The jobs a worker runs, by id, and the ids cancelled before they ran."""
 
     def __init__(self, lg_suffix: str) -> None:
-        self._lg_suffix = lg_suffix  # each job logs as its worker does
+        # Each job logs as its worker does, or under its own suffix below it
+        self._lg_suffix = lg_suffix
         self._lock = threading.Lock()  # guards everything below
         self._tasks: dict[int, Task] = {}
         self._cancelled: set[int] = set()
 
     def start(self, job: Job) -> Task | None:
         """Spawn *job* as a task and keep it; None if it was cancelled before."""
-        jid, fn, args = job
+        jid, fn, args, own = job
+        suffix = self._lg_suffix if own is None else f"{self._lg_suffix}/{own}"
         spawner = this_task()
         with self._lock:
             if jid in self._cancelled:
                 self._cancelled.discard(jid)
                 return None
             task = self._tasks[jid] = spawner.spawn(
-                fn, *args, name=f"job-{jid}", derive_lg=self._lg_suffix
+                fn, *args, name=f"job-{jid}", derive_lg=suffix
             )
             return task
 

@@ -122,7 +122,7 @@ def stop_services(rt: Runtime, runners: list[Runner]) -> float:
 
 
 def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, float]:
-    """Services per second a Runtime of its own spawns, and stops in one stop()."""
+    """Services per second a Runtime of its own spawns, and stops in one shutdown()."""
     arrivals = Arrivals(count)
     with Runtime(lg) as rt:
         began = time.perf_counter()
@@ -132,7 +132,7 @@ def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, fl
             raise TimeoutError(f"{count:,} spawned services did not all start in 60 s")
         spawn = count / (time.perf_counter() - began)
         began = time.perf_counter()
-        rt.stop(timeout=60.0)
+        rt.shutdown(timeout=60.0)
         stop = count / (time.perf_counter() - began)
     return spawn, stop
 

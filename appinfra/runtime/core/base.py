@@ -21,6 +21,7 @@ from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
 from ..config import Config
 from ..current import _current_token
+from ..errors import NotRunningError
 from ..io import IO
 from ..relay import relay
 from ..stop import StopToken
@@ -41,6 +42,14 @@ from .thread import _ThreadTask
 # an interruption lands, well within it. One still running then intercepted
 # its hard stop
 KILL_SETTLE = 1.0
+
+
+def _check_off_loop(call: str) -> None:
+    """Refuse Runtime.*call*(), which blocks, in a coroutine on any event loop."""
+    if asyncio._get_running_loop() is not None:
+        raise RuntimeError(
+            f"Runtime.{call}() would block the event loop; await a{call}()"
+        )
 
 
 class _Wake:
@@ -117,7 +126,7 @@ class _Runtime:
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
-            RuntimeError: If the runtime is not running.
+            NotRunningError: If the runtime is not running; a RuntimeError.
         """
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
@@ -129,7 +138,7 @@ class _Runtime:
         with self._lock:
             if not self._started_runtime or self._closing:
                 token.detach()
-                raise RuntimeError("runtime is not running")
+                raise NotRunningError("runtime is not running")
             task_id = self._take_task_id() if reserved is None else reserved
             try:
                 t = self._task_for(task_id, name, fn, args, token, process, derive_lg)
@@ -222,10 +231,13 @@ class _Runtime:
             return True
         if timeout == 0:
             return False  # Nothing to wait for: allowed on the loop as well
-        # For both kinds: joining a thread blocks the loop as much as an
-        # Event.wait() on it does. An ended task can still be collected
-        if self._host.on_loop_thread():
-            raise RuntimeError(f"waiting for task {t.id} on the loop would block it")
+        # On any loop, as Chan and Pool.spawn() refuse: the runtime's own or a
+        # caller's. An ended task can still be collected
+        if asyncio._get_running_loop() is not None:
+            raise RuntimeError(
+                f"waiting for task {t.id} would block the event loop; "
+                "await task, or await task.ajoin()"
+            )
         return t.join(timeout)
 
     async def _await(self, t: _Task) -> Any:
@@ -378,10 +390,9 @@ class _Runtime:
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
-            RuntimeError: If called on the runtime's loop thread.
+            RuntimeError: If called in a coroutine, on any event loop.
         """
-        if self._host.on_loop_thread():
-            raise RuntimeError("Runtime.flush() on the loop thread would block it")
+        _check_off_loop("flush")
         if timeout is None:
             timeout = self._config.stop_timeout
         if timeout < 0:
@@ -389,6 +400,10 @@ class _Runtime:
         with self._lock:
             told = [t for t in self._tasks.values() if t.token.is_set()]
         self._raise_for(self._flush(told, time.monotonic() + timeout))
+
+    async def aflush(self, timeout: float | None = None) -> None:
+        """flush(), on any event loop, which runs meanwhile."""
+        await asyncio.to_thread(self.flush, timeout)
 
     def _flush(self, told: list[_Task], deadline: float) -> list[_Task]:
         """Wait until *deadline* for *told*. One on a thread still running then
@@ -447,14 +462,32 @@ class _Runtime:
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
-            RuntimeError: If called on the runtime's loop thread.
+            RuntimeError: If called in a coroutine, on any event loop.
         """
         self._raise_for(self._shutdown(timeout))
 
+    async def ashutdown(self, timeout: float | None = None) -> None:
+        """shutdown(), on an event loop other than the runtime's, which runs meanwhile.
+
+        Raises:
+            TaskStopError: Naming the tasks their hard stop did not end.
+            RuntimeError: If called by a task on the runtime's own loop.
+        """
+        await asyncio.to_thread(self._off_own_loop().shutdown, timeout)
+
+    async def _ashutdown_logging(self) -> None:
+        """_shutdown_logging(), as ashutdown() is shutdown()."""
+        await asyncio.to_thread(self._off_own_loop()._shutdown_logging)
+
+    def _off_own_loop(self) -> _Runtime:
+        """This runtime; RuntimeError on its own loop, which its shutdown stops."""
+        if self._host.on_loop_thread():
+            raise RuntimeError("a task cannot await the shutdown of its own loop")
+        return self
+
     def _shutdown(self, timeout: float | None) -> list[_Task]:
         """shutdown(), returning the tasks left running instead of raising."""
-        if self._host.on_loop_thread():
-            raise RuntimeError("Runtime.shutdown() on the loop thread would block it")
+        _check_off_loop("shutdown")
         if timeout is None:
             timeout = self._config.stop_timeout
         if timeout < 0:

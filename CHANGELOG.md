@@ -30,9 +30,10 @@ For API stability guarantees and deprecation policy, see
   With `isolate=True` it runs on the loop of a process of its own.
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
-  `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order
-  and raises `TaskStopError` for a task its hard stop did not end. A service on a thread still
-  running after its stop's timeout ends `LOST`: logged, left to itself, and never restarted.
+  `ready()` waits for health, `stop_service()` stops one; `shutdown()` goes in reverse start order
+  and raises `TaskStopError` for a task its hard stop did not end (`ashutdown()` and `async with`
+  in a coroutine). A service on a thread still running after its stop's timeout ends `LOST`:
+  logged, left to itself, and never restarted.
   Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same
   rules whether on a thread, the loop or in a process. What a run
   returns by itself is its result, `Runner.result()` / `aresult()` once it has left. A running
@@ -51,7 +52,8 @@ For API stability guarantees and deprecation policy, see
   `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
   `TaskStopError` for those still running; a thread still running is left to itself and
   declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,
-  closes the runtime; a `with Runtime(...)` block ends with it), `Chan`
+  closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
+  `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in
@@ -62,6 +64,14 @@ For API stability guarantees and deprecation policy, see
   config. See `docs/api/runtime.md`.
 
 ### Changed
+- `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
+  OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
+  FastAPI 0.142 or later.
+- `make check` runs examples with the project's pytest `filterwarnings` ignores applied: a warning
+  the test suite ignores does not fail an example.
+- The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise
+  `RuntimeError` in a coroutine, before they start or stop anything; they block, so run them
+  with `asyncio.to_thread()` there.
 - The log listener's thread is named `appinfra-lg-listen` (was unnamed), the config watcher's
   stop thread `appinfra-cfg-stop` (was `config-watcher-stop`), after the `appinfra-<pkg>-<role>`
   convention appinfra's threads follow.
@@ -142,6 +152,9 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- Requests to a FastAPI app `ServerBuilder` builds no longer fail with `TypeError` under
+  opentelemetry-api 1.46: FastAPI's OTel log records, which fail there, are off by default
+  (`ApiConfig.telemetry`).
 - `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
   the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an

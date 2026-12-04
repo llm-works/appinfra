@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError, TaskKind, uninterrupted
+from appinfra.runtime import NotRunningError, StoppedError, TaskKind, uninterrupted
 from appinfra.service import (
     AsyncService,
     CycleError,
@@ -517,7 +517,7 @@ class TestStopEscalation:
         first.join(30.0)
         assert task.process.detail().exitcode == -signal.SIGKILL
 
-    @pytest.mark.parametrize("stop", ["stop_service", "stop"])
+    @pytest.mark.parametrize("stop", ["stop_service", "shutdown"])
     def test_a_negative_timeout_is_refused(self, rt, stop):
         runner = rt.spawn(Parked("async"))
         args = (runner,) if stop == "stop_service" else ()
@@ -625,7 +625,7 @@ class TestSpawn:
         with pytest.raises(RuntimeError, match="not running"):
             runtime.spawn(Parked("early"))
         runtime.start()
-        runtime.stop()
+        runtime.shutdown()
         with pytest.raises(RuntimeError, match="not running"):
             runtime.spawn(Parked("late"))
 
@@ -636,7 +636,7 @@ class TestSpawn:
         rt.start()
         with pytest.raises(RuntimeError, match="started already"):
             rt.start()
-        rt.stop()
+        rt.shutdown()
         with pytest.raises(RuntimeError, match="started already"):
             rt.start()
         with pytest.raises(RuntimeError, match="not running"):
@@ -864,6 +864,41 @@ class TestStop:
         assert runner.state == State.STOPPED
         assert "one" not in rt.services
 
+    def test_shutdown_in_a_coroutine_is_refused_before_anything_stops(self, rt):
+        """It would block the event loop: refused, naming ashutdown(), with
+        every service still running, and a shutdown off the loop still works."""
+        runner = rt.spawn(Parked("one"))
+        rt.ready(runner)
+
+        async def shuts_down() -> None:
+            rt.shutdown()
+
+        with pytest.raises(RuntimeError, match=r"await ashutdown\(\)"):
+            asyncio.run(shuts_down())
+        assert runner.state == State.RUNNING
+        rt.ready(rt.spawn(Parked("two")))  # it still takes services
+        rt.shutdown()
+        assert runner.state == State.STOPPED
+        assert rt._tasks._closing  # Private: the task runtime is shut down too
+
+    @pytest.mark.asyncio
+    async def test_an_async_with_block_starts_and_shuts_down(self):
+        async with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(Parked("one"))
+            assert await asyncio.to_thread(runner.service.entered.wait, 5.0)
+        assert runner.state == State.STOPPED
+        assert rt._tasks._closing  # Private: the task runtime is shut down too
+        with pytest.raises(NotRunningError):
+            rt.spawn(Parked("late"))
+
+    @pytest.mark.asyncio
+    async def test_an_error_leaving_the_async_with_block_goes_through(self):
+        """As the with block's: the error is the one raised."""
+        with pytest.raises(ValueError, match="the block's"):
+            async with Runtime(MagicMock()) as rt:
+                raise ValueError("the block's")
+        assert rt._tasks._closing  # Private: shut down all the same
+
 
 def _restarted(restarter: Restarter, first: Runner) -> Runner | None:
     """The runner of *restarter*'s restart RUNNING, None before one is."""
@@ -921,7 +956,7 @@ class TestSupervision:
         assert "fails" not in rt.services
 
     def test_a_runtime_stop_ends_a_restart_backoff(self):
-        """Runtime.stop() with a restart waiting out its backoff: none
+        """Runtime.shutdown() with a restart waiting out its backoff: none
         follows, and the stop does not wait out the backoff."""
         lg = MagicMock()
         rt = Runtime(lg, name="test-runtime")
@@ -935,7 +970,7 @@ class TestSupervision:
         # Private: the restart decided, its backoff under way
         assert _wait_until(lambda: restarter._attempts == 1)
 
-        rt.stop(timeout=5.0)
+        rt.shutdown(timeout=5.0)
 
         with pytest.raises(StoppedError, match="called off"):
             restarter.wait(5.0)  # the timeout is the failure path
@@ -1155,7 +1190,7 @@ class TestRefusedAtStop:
         rt = Runtime(MagicMock(), name="refused")
         rt.start()
         waiter = rt.spawn(Parked("waiter", depends=("d",)))
-        stopper = threading.Thread(target=rt.stop)
+        stopper = threading.Thread(target=rt.shutdown)
         stopper.start()
 
         with pytest.raises(RunError, match="stopped first"):
@@ -1473,7 +1508,7 @@ class TestLateHealth:
             svc.release.set()
         finally:
             svc.release.set()
-            rt.stop(timeout=5.0)  # waits for the health check's task
+            rt.shutdown(timeout=5.0)  # waits for the health check's task
         assert runner.state == State.DONE
         assert runner.exception is None
         warned = [c.args[0] for c in svc._lg.warning.call_args_list]
@@ -1562,7 +1597,7 @@ class TestForeignRunners:
         other = Runtime(MagicMock(), name="other")
         other.start()
         yield other
-        other.stop(timeout=10.0)
+        other.shutdown(timeout=10.0)
 
     def test_ready_refuses_a_runner_of_another_runtime(self, rt, other):
         runner = other.spawn(Parked("theirs"))
@@ -1598,7 +1633,7 @@ class TestStopAndStart:
         runner = rt.spawn(GatedBlocking("late", log))
         assert in_setup.wait(5.0)
 
-        stopper = threading.Thread(target=rt.stop)
+        stopper = threading.Thread(target=rt.shutdown)
         stopper.start()
         # The stop has reached the service, so setup() ends after it
         assert _wait_until(lambda: runner.service.stopping.is_set())

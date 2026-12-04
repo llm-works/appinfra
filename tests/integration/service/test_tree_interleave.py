@@ -107,7 +107,7 @@ def tree_round(r: Round) -> None:
         _actors(r, rt, runner, kids)
         r.run()
     finally:
-        rt.stop(timeout=DUE)
+        rt.shutdown(timeout=DUE)
     _check(ends, runner)
 
 
@@ -125,7 +125,7 @@ def _actors(r: Round, rt: Runtime, runner: Runner, kids: list[Kid]) -> None:
     if r.rng.random() < 0.5:
         r.actor(lambda: (r.jitter(), rt.stop_service(runner, timeout=DUE)))
     if r.rng.random() < 0.3:
-        r.actor(lambda: (r.jitter(), rt.stop(timeout=DUE)))
+        r.actor(lambda: (r.jitter(), rt.shutdown(timeout=DUE)))
 
 
 def _check(ends: Ends, runner: Runner) -> None:

@@ -307,8 +307,15 @@ class TestFastAPIAdapter:
             redoc_url=None,
             openapi_url=None,
             lifespan=None,
+            telemetry={"logs": False},
         )
         assert app is mock_fastapi["app"]
+
+    def test_build_passes_the_telemetry_config(self, mock_fastapi):
+        config = ApiConfig(telemetry={"logs": True, "metrics": False})
+        FastAPIAdapter(config).build()
+        _, kwargs = mock_fastapi["FastAPI"].call_args
+        assert kwargs["telemetry"] == {"logs": True, "metrics": False}
 
     def test_build_adds_routes(self, mock_fastapi):
         """Test build adds routes to app."""

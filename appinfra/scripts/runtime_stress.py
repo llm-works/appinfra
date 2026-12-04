@@ -187,7 +187,7 @@ def _stop_service(
     time.sleep(delay)
     began = time.monotonic()
     try:
-        rt.stop(timeout=timeout)
+        rt.shutdown(timeout=timeout)
     except TaskStopError:
         return _GAVE_UP
     except Exception as e:

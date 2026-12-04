@@ -18,12 +18,13 @@ from typing import Any
 from ...log import Logger, LoggerFactory
 from ..chan import Chan
 from ..chan.chan import _copied
+from ..core.args import _lg_suffix
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..core.uninterrupted import uninterrupted
 from ..current import _current_token
-from ..errors import StoppedError
+from ..errors import NotRunningError, StoppedError
 from ..stop import StopToken
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
@@ -56,6 +57,10 @@ class _WorkersNeverReadyError(Exception):
     def __init__(self, cause: BaseException) -> None:
         super().__init__(f"{_UNSTARTED_LIMIT} workers ended before they were ready")
         self.cause = cause  # what ended the last of them
+
+
+class _RuntimeClosingError(Exception):
+    """The scheduler's runtime refused a worker: it is shutting down, a stop."""
 
 
 class Scheduler:
@@ -113,6 +118,7 @@ class Scheduler:
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
+        derive_lg: str | None = None,
     ) -> Task:
         """Run *fn*(*args*) as a job in a worker, and return its Task.
 
@@ -120,15 +126,17 @@ class Scheduler:
         ends with the job's outcome. *name*, *token* and *done* are as for
         Runtime.spawn(). With *process*, the job gets a worker process of
         its own, outside the policy's max_workers, which kill() kills.
+        *derive_lg* is the suffix of the job's logger below its worker's.
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
-            RuntimeError: If the scheduler is stopped.
+            NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
         if self._stopped():
-            raise RuntimeError("the scheduler is stopped")
+            raise NotRunningError("the scheduler is stopped")
         _check_picklable(fn)
-        job = _Job(next(self._job_ids), fn, args, self._policy.lane(fn), process)
+        lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
+        job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
         return self._rt.spawn(self._run, job, name=name, token=token, done=done)
 
     def load(self) -> Load:
@@ -167,6 +175,10 @@ class Scheduler:
                 self._snapshot = self._loaded()
         except _WorkersNeverReadyError as e:
             self._fail(e.cause, str(e))
+        except _RuntimeClosingError:
+            # A worker wanted as the runtime shuts down, this task's token
+            # not stopped yet: the stop, which the finally below carries out
+            pass
         except Exception as e:  # The scheduler cannot go on: its jobs fail with it
             self._fail(e, "scheduler failed")
         finally:
@@ -252,6 +264,8 @@ class Scheduler:
             if job.process:
                 self._start_worker(dedicated_job=job)
             self._dispatch()
+        except _RuntimeClosingError:  # the runtime is shutting down: as in _serve()
+            self._serving.cancel()
         except Exception as e:
             self._fail(e, "scheduler failed")
             self._serving.cancel()
@@ -285,7 +299,7 @@ class Scheduler:
             self._finish(job, None, e)
             return
         try:
-            w.lanes[job.lane].send((job.id, fn, args), timeout=0)
+            w.lanes[job.lane].send((job.id, fn, args, job.lg_suffix), timeout=0)
         except TimeoutError:  # A full lane
             raise
         except Exception as e:
@@ -309,19 +323,7 @@ class Scheduler:
             slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
         lanes: dict[Lane, Chan[Job]] = {lane: Chan(slots[lane]) for lane in Lane}
         control: Chan[tuple[str, int]] = Chan(None)
-        task = self._rt.spawn(
-            self._worker,
-            wid,
-            (lanes[Lane.SYNC], lanes[Lane.ASYNC]),
-            control,
-            self._events,
-            (slots[Lane.SYNC], slots[Lane.ASYNC]),
-            name=f"{self._name}-worker-{wid}",
-            process=True,
-            done=self._events,
-            derive_lg=f"worker-{wid}",
-            token=self._token,
-        )
+        task = self._spawn_worker(wid, lanes, control, slots)
         self._workers[wid] = _Worker(wid, task, lanes, control, slots, dedicated_job)
         self._by_task[task.id] = wid
         self._lg.trace(
@@ -332,6 +334,31 @@ class Scheduler:
                 "job": None if dedicated_job is None else dedicated_job.id,
             },
         )
+
+    def _spawn_worker(
+        self,
+        wid: int,
+        lanes: dict[Lane, Chan[Job]],
+        control: Chan[tuple[str, int]],
+        slots: dict[Lane, int],
+    ) -> Task:
+        """Spawn worker *wid*'s process task on the scheduler's runtime."""
+        try:
+            return self._rt.spawn(
+                self._worker,
+                wid,
+                (lanes[Lane.SYNC], lanes[Lane.ASYNC]),
+                control,
+                self._events,
+                (slots[Lane.SYNC], slots[Lane.ASYNC]),
+                name=f"{self._name}-worker-{wid}",
+                process=True,
+                done=self._events,
+                derive_lg=f"worker-{wid}",
+                token=self._token,
+            )
+        except NotRunningError as e:  # only this refusal is the runtime shutting down
+            raise _RuntimeClosingError from e
 
     def _on(self, event: Any) -> None:
         """Handle a worker's event: ready, a job's end, or its own end."""

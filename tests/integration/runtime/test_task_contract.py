@@ -159,7 +159,16 @@ async def areports_its_id(report: Chan[Any]) -> None:
     await report.asend(this_task().id)
 
 
+def lg_name() -> str:
+    return this_task().lg.name
+
+
+async def alg_name() -> str:
+    return this_task().lg.name
+
+
 FUNCTIONS: dict[str, dict[str, Callable[..., Any]]] = {
+    "lg_name": {"sync": lg_name, "async": alg_name},
     "reports_its_id": {"sync": reports_its_id, "async": areports_its_id},
     "ignores_stop": {"sync": ignores_stop, "async": aignores_stop},
     "holds_its_cancel": {"async": aholds_its_cancel},
@@ -521,6 +530,37 @@ class TestJoin:
 
         assert ways.rt.spawn(joins).wait(DUE) == (False, True)
 
+    def test_a_blocking_wait_is_refused_on_any_loop(self, ways: Ways) -> None:
+        """wait() and join() on a running task, in a coroutine on a loop that
+        is not the runtime's: refused, naming the async form, as on its own."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("cooperative", report)
+        assert next_on(report) == "running"
+
+        async def blocks() -> None:
+            with pytest.raises(RuntimeError, match=r"await task\.ajoin\(\)"):
+                task.join(DUE)
+            with pytest.raises(RuntimeError, match="await task"):
+                task.wait(DUE)
+            assert task.join(0) is False  # nothing to wait for: allowed
+
+        try:
+            asyncio.run(blocks())
+        finally:
+            task.cancel().join(DUE)
+
+    def test_an_ended_task_is_collected_on_any_loop(self, ways: Ways) -> None:
+        """Nothing is waited for: join() and wait() answer on a loop too."""
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("returns_stopped", report)
+        assert next_on(report) == "running"
+        assert task.cancel().join(DUE) is True
+
+        async def collects() -> tuple[bool, Any]:
+            return task.join(DUE), task.wait(DUE)
+
+        assert asyncio.run(collects()) == (True, "finished")
+
 
 class TestEndHook:
     """Task._when_ended(), private: the runtime's own hook on a task's end,
@@ -632,6 +672,15 @@ class TestPool:
         assert again is not None
         assert next_on(report) == "running"
         assert again.cancel().join(DUE) is True
+
+    def test_it_passes_the_tasks_logger_suffix_on(self, ways: Ways) -> None:
+        """derive_lg reaches what the pool is in front of: the task logs
+        under it, whatever runs it."""
+        pool = Pool(ways.spawner(), 1)
+        fn = FUNCTIONS["lg_name"][ways.flavor]
+        process = ways.way.endswith("-process")
+        task = pool.spawn(fn, derive_lg="fetch", process=process)
+        assert task.wait(DUE).endswith("/fetch")
 
 
 # -- a stop through the parent -------------------------------------------------

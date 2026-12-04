@@ -45,3 +45,26 @@ class TestDocsRoutes:
     def test_docs_routes_served_when_enabled(self, mock_lg):
         """with_docs() serves the Swagger UI, ReDoc and the schema."""
         assert self._get_all(mock_lg, docs=True) == dict.fromkeys(_DOCS_PATHS, 200)
+
+
+class TestTelemetry:
+    @pytest.mark.parametrize(
+        "telemetry", [None, {"tracing": False}], ids=["default", "other-option"]
+    )
+    def test_the_app_answers_with_fastapis_otel_logs_off(self, mock_lg, telemetry):
+        """The app answers with FastAPI's OTel log records off, other options named or not."""
+        from starlette.testclient import TestClient
+
+        from appinfra.app.fastapi import ApiConfig
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        if telemetry is not None:
+            builder.with_config(ApiConfig(telemetry=telemetry))
+        server = (
+            builder.routes.with_route("/health", lambda: {"status": "ok"})
+            .done()
+            .build()
+        )
+        with TestClient(server.app) as client:
+            assert client.get("/health").json() == {"status": "ok"}

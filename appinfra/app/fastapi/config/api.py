@@ -3,10 +3,16 @@
 
 """HTTP API server configuration."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from .ipc import IPCConfig
 from .uvicorn import UvicornConfig
+
+# FastAPI's OTel log records call opentelemetry._logs.get_logger() on every request,
+# which opentelemetry-api 1.46 no longer takes as FastAPI calls it: every request raises
+_TELEMETRY_DEFAULT: dict[str, Any] = {"logs": False}
 
 
 @dataclass
@@ -40,6 +46,10 @@ class ApiConfig:
         max_restarts: Max restarts before giving up (default: 5, 0=unlimited)
         uvicorn: Uvicorn server configuration
         ipc: IPC configuration (None = direct mode, no subprocess)
+        telemetry: FastAPI's native OpenTelemetry options (`tracing`, `metrics`,
+            `logs`, `operation_spans`), over appinfra's default (`logs` off: on
+            opentelemetry-api 1.46 FastAPI's log records fail every request),
+            then FastAPI's
     """
 
     host: str = "0.0.0.0"
@@ -58,3 +68,13 @@ class ApiConfig:
     max_restarts: int = 5
     uvicorn: UvicornConfig = field(default_factory=UvicornConfig)
     ipc: IPCConfig | None = None
+    telemetry: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Layer the given telemetry options over appinfra's default."""
+        if not isinstance(self.telemetry, Mapping):
+            raise TypeError(
+                "ApiConfig.telemetry must be a mapping (api.telemetry in the config), "
+                f"got {type(self.telemetry).__name__}"
+            )
+        self.telemetry = {**_TELEMETRY_DEFAULT, **self.telemetry}

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sys
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,15 @@ try:
 except ImportError:
     FASTAPI_AVAILABLE = False
     FastAPI = Any  # type: ignore[assignment,misc]
+
+
+def _refuse_on_a_loop(call: str) -> None:
+    """Refuse Server.*call*(), which blocks, in a coroutine on any event loop."""
+    if asyncio._get_running_loop() is not None:
+        raise RuntimeError(
+            f"Server.{call}() would block the event loop; "
+            f"run it with asyncio.to_thread(server.{call})"
+        )
 
 
 def _build_uvicorn_log_config(config: ApiConfig) -> dict[str, Any]:
@@ -294,7 +304,10 @@ class Server:
             SetupError, HealthTimeoutError: If it does not come up; the
                 server is stopped then
             RunError: If stop() was called while it started
+            RuntimeError: In a coroutine, before anything starts: run it with
+                asyncio.to_thread() there
         """
+        _refuse_on_a_loop("start_subprocess")
         self._validate_subprocess_mode()
         self._stop_asked = False
         runtime = self._start_runtime()
@@ -316,6 +329,10 @@ class Server:
             except TaskStopError as e:  # the start's failure is the one raised
                 self._lg.warning("tasks did not stop", extra={"exception": e})
             raise
+        self._log_started()
+
+    def _log_started(self) -> None:
+        """Log that the server serves in its subprocess, and where."""
         self._lg.info(
             "server started in subprocess",
             extra={
@@ -343,7 +360,10 @@ class Server:
                 runtime the server keeps it, and a later stop() tries again.
             TaskStopError: If a task of the server's own runtime outlived
                 its hard stop.
+            RuntimeError: In a coroutine, before anything is stopped: run it
+                with asyncio.to_thread() there
         """
+        _refuse_on_a_loop("stop")
         if timeout < 0:
             raise ValueError(f"timeout must not be negative, got {timeout}")
         self._stop_asked = True
@@ -370,7 +390,7 @@ class Server:
         """Stop the server's own runtime; after a *failed* stop of its runner,
         a task left running is logged, that failure being the one raised."""
         try:
-            own.stop(timeout=timeout)
+            own.shutdown(timeout=timeout)
         except TaskStopError as e:
             if not failed:
                 raise

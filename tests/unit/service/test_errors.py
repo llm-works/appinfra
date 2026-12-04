@@ -38,3 +38,13 @@ def test_an_error_survives_pickling(error: Exception) -> None:
     assert vars(copy).keys() == vars(error).keys()
     for name, value in vars(error).items():
         assert getattr(copy, name) == value
+
+
+def test_the_runtime_refusal_is_the_task_runtimes_own() -> None:
+    """spawn() on a service runtime not running raises it: caught by service
+    code without reaching into appinfra.runtime."""
+    import appinfra.runtime
+    import appinfra.service
+
+    assert appinfra.service.NotRunningError is appinfra.runtime.NotRunningError
+    assert "NotRunningError" in appinfra.service.__all__

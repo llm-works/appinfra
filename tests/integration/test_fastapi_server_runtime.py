@@ -55,7 +55,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(Logger("test-server-runtime"), name="test")
     runtime.start()
     yield runtime
-    runtime.stop(timeout=10.0)
+    runtime.shutdown(timeout=10.0)
 
 
 def _build_server(rt: Runtime, port: int = 0, **subprocess: Any) -> Any:
@@ -217,7 +217,7 @@ class TestStop:
             assert not detail.alive
             assert detail.exitcode == -signal.SIGKILL
         finally:
-            rt.stop(timeout=10.0)
+            rt.shutdown(timeout=10.0)
 
     def test_a_blocking_start_returns_when_stopped_in_a_restart_backoff(
         self, rt: Runtime

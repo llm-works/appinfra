@@ -217,6 +217,10 @@ made yet and terminates, then kills, a process still running at the timeout. Wit
 stops; with one, the server is one service among the application's and `stop()` leaves the
 runtime running.
 
+`start_subprocess()`, `start()` in subprocess mode, and `stop()` block their caller, so in a
+coroutine each raises `RuntimeError` before it starts or stops anything. There, run it with
+`await asyncio.to_thread(server.stop)`.
+
 `spawn` imports the main module again in the server's process, so a script builds and starts the
 server under `if __name__ == "__main__":`; its handlers stay at module scope, where that import
 finds them. Unguarded, the import reaches `start_subprocess()` again and multiprocessing refuses
@@ -798,8 +802,15 @@ config = ApiConfig(
     # Nested configs
     uvicorn=UvicornConfig(...),
     ipc=IPCConfig(...),  # None = direct mode
+    # FastAPI's native OpenTelemetry options, over appinfra's default
+    telemetry={"tracing": False},
 )
 ```
+
+`telemetry` is passed to `FastAPI(telemetry=...)`: `tracing`, `metrics`, `logs` and
+`operation_spans` switch FastAPI's own spans, metrics and log records. A mapping given goes over
+appinfra's default, `logs` off: on opentelemetry-api 1.46 FastAPI's log records fail every request
+with `TypeError`. An option neither names keeps FastAPI's default.
 
 ### UvicornConfig
 

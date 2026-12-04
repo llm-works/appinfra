@@ -246,7 +246,9 @@ how often it repeated:
   test check they do, from the main process and every pytest-xdist worker. A resource still
   open at exit (a file, socket or database connection held by a module global or a cache) shows
   up here. Python 3.14 drops a warning that a finalizer raises late in shutdown.
-- **Examples:** a warning in a passing example's stderr; examples run with every warning shown.
+- **Examples:** a warning in a passing example's stderr; examples run with every warning shown,
+  except those the project's pytest `filterwarnings` ignores (its plain-text `ignore:` entries
+  without a comma).
 - **Tools:** a tool's own `warning:` line, about the tool or its configuration.
 
 When the project's pytest `filterwarnings` has a bare `error` entry, which makes every warning an

@@ -49,6 +49,11 @@ except ImportError:
     CORSMiddleware = Any  # type: ignore[assignment,misc]
     APIRouter = Any  # type: ignore[assignment,misc]
 
+try:
+    from fastapi.telemetry import TelemetryConfig
+except ImportError:  # no FastAPI, or one before 0.142, below the floor
+    TelemetryConfig = Any  # type: ignore[assignment,misc]
+
 
 def _resolve_field(obj: Any, field_name: str) -> None:
     """If ``obj.<field_name>`` is a ``Lazy``, replace it with its resolved value."""
@@ -411,6 +416,8 @@ class FastAPIAdapter:
             redoc_url=self._config.redoc_url,
             openapi_url=self._config.openapi_url,
             lifespan=lifespan,
+            # The configured mapping as given: TelemetryConfig is a TypedDict
+            telemetry=cast(TelemetryConfig, self._config.telemetry),
         )
 
         self._configure_ipc(app, ipc_channel)

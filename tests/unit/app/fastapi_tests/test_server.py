@@ -3,6 +3,7 @@
 
 """Tests for Server runtime."""
 
+import asyncio
 import sys
 from typing import Any
 from unittest.mock import MagicMock, call, patch
@@ -298,7 +299,7 @@ class TestServerSubprocessMode:
         runtime.stop_service.assert_called_once_with(
             runtime.spawn.return_value, timeout=5.0
         )
-        runtime.stop.assert_called_once()
+        runtime.shutdown.assert_called_once()
         assert server._runner is None
 
     @pytest.mark.parametrize("failing", ["service", "spawn"])
@@ -323,7 +324,7 @@ class TestServerSubprocessMode:
             server.start_subprocess()
 
         assert raised.value is error  # not another failure of the same type
-        runtime.stop.assert_called_once()
+        runtime.shutdown.assert_called_once()
         assert server._own_runtime is None
 
     def test_an_interrupted_spawn_stops_the_runner_it_left(self, runtime_deps):
@@ -393,7 +394,7 @@ class TestServerSubprocessMode:
         runtime.stop_service.assert_called_once_with(
             runtime.spawn.return_value, timeout=3.0
         )
-        runtime.stop.assert_called_once_with(timeout=3.0)
+        runtime.shutdown.assert_called_once_with(timeout=3.0)
         assert server._runner is None
 
     def test_stop_leaves_a_given_runtime_running(self, runtime_deps):
@@ -404,7 +405,7 @@ class TestServerSubprocessMode:
         server.stop()
 
         given.stop_service.assert_called_once()
-        given.stop.assert_not_called()
+        given.shutdown.assert_not_called()
 
     def test_a_failed_service_stop_still_stops_its_own_runtime(self, runtime_deps):
         runtime = runtime_deps["runtime"]
@@ -415,14 +416,14 @@ class TestServerSubprocessMode:
         with pytest.raises(TimeoutError):
             server.stop()
 
-        runtime.stop.assert_called_once()
+        runtime.shutdown.assert_called_once()
         assert server._runner is None  # it went with the runtime
 
     def test_a_failed_service_stop_is_the_error_raised(self, runtime_deps):
         """Its own runtime's stop failing too does not replace it."""
         runtime = runtime_deps["runtime"]
         runtime.stop_service.side_effect = TimeoutError("outlived its kill")
-        runtime.stop.side_effect = TaskStopError(())
+        runtime.shutdown.side_effect = TaskStopError(())
         server = _subprocess_server()
         server.start_subprocess()
 
@@ -431,7 +432,7 @@ class TestServerSubprocessMode:
 
     def test_its_own_runtimes_failed_stop_is_raised(self, runtime_deps):
         runtime = runtime_deps["runtime"]
-        runtime.stop.side_effect = TaskStopError(())
+        runtime.shutdown.side_effect = TaskStopError(())
         server = _subprocess_server()
         server.start_subprocess()
 
@@ -456,7 +457,34 @@ class TestServerSubprocessMode:
             call(spawned, timeout=5.0),
         ]
         assert server._runner is None
-        given.stop.assert_not_called()
+        given.shutdown.assert_not_called()
+
+    def test_stop_in_a_coroutine_is_refused_and_stops_nothing(self, runtime_deps):
+        """It would block the event loop: refused before the service or the
+        runtime is asked to stop, naming the way off the loop."""
+        runtime = runtime_deps["runtime"]
+        server = _subprocess_server()
+        server.start_subprocess()
+
+        async def stops() -> None:
+            server.stop()
+
+        with pytest.raises(RuntimeError, match="to_thread"):
+            asyncio.run(stops())
+        runtime.stop_service.assert_not_called()
+        runtime.shutdown.assert_not_called()
+        assert server._runner is runtime.spawn.return_value
+
+    def test_start_in_a_coroutine_is_refused_and_starts_nothing(self, runtime_deps):
+        """Its wait for the server to come up would block the event loop."""
+        server = _subprocess_server()
+
+        async def starts() -> None:
+            server.start_subprocess()
+
+        with pytest.raises(RuntimeError, match="to_thread"):
+            asyncio.run(starts())
+        runtime_deps["runtime_cls"].assert_not_called()
 
     @pytest.mark.parametrize("given", [True, False])
     def test_a_negative_stop_timeout_changes_nothing(self, runtime_deps, given):
@@ -468,7 +496,7 @@ class TestServerSubprocessMode:
             server.stop(timeout=-1.0)
 
         runtime.stop_service.assert_not_called()
-        runtime.stop.assert_not_called()
+        runtime.shutdown.assert_not_called()
         assert server._runner is runtime.spawn.return_value
 
     def test_stop_does_nothing_if_not_started(self, runtime_deps):
@@ -605,7 +633,7 @@ class TestServerStart:
         with pytest.raises(RuntimeError, match="crashed"):
             server.start()
 
-        runtime.stop.assert_called_once()
+        runtime.shutdown.assert_called_once()
 
     def test_ctrl_c_while_blocking_stops_the_server(self, runtime_deps):
         server = _subprocess_server()
@@ -616,7 +644,7 @@ class TestServerStart:
             server.start()
 
         runtime.stop_service.assert_called_once()
-        runtime.stop.assert_called_once()
+        runtime.shutdown.assert_called_once()
 
     def test_start_direct_mode(self, runtime_deps):
         """Test start() in direct mode."""

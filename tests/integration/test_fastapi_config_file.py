@@ -21,3 +21,4 @@ def test_each_section_loads_into_its_config() -> None:
     api = ApiConfig(**config["api"], ipc=ipc)
     uvicorn = UvicornConfig(**config["uvicorn"])
     assert (api.port, api.ipc, uvicorn.workers) == (8000, ipc, 1)
+    assert api.telemetry == {"logs": False}

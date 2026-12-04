@@ -71,6 +71,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -359,6 +360,28 @@ def _failure_output(out: str, err: str, full_output: bool) -> str:
     )
 
 
+def _suite_ignores(pyproject: Path) -> list[str]:
+    """The ignore entries of the project's pytest filterwarnings, in -W form."""
+    # Same syntax, but a message is a regex to pytest and a literal prefix to -W: an
+    # entry in plain text means the same to both. One with a comma cannot be a single
+    # PYTHONWARNINGS item and is left out
+    if not pyproject.is_file():
+        return []
+    with pyproject.open("rb") as f:
+        options = (
+            tomllib.load(f).get("tool", {}).get("pytest", {}).get("ini_options", {})
+        )
+    return [
+        entry
+        for entry in options.get("filterwarnings", [])
+        if entry.startswith("ignore:") and "," not in entry
+    ]
+
+
+# The runner is started from the project root, as make does
+_SUITE_IGNORES = _suite_ignores(Path("pyproject.toml"))
+
+
 def _spawn(cmd: list[str], scratch: Path) -> subprocess.Popen[str]:
     """Start a case in its own session with stdin closed and output piped.
 
@@ -371,9 +394,10 @@ def _spawn(cmd: list[str], scratch: Path) -> subprocess.Popen[str]:
     env["PYTHONUNBUFFERED"] = "1"
     env["TMPDIR"] = str(scratch)
     # Every warning prints, once per location: the defaults hide a library's deprecations.
-    # Filters set by the caller come later in the list, so they still win.
+    # The test suite's ignores come later in the list, so they win over it, and the
+    # caller's filters last of all.
     env["PYTHONWARNINGS"] = ",".join(
-        p for p in ("default", env.get("PYTHONWARNINGS")) if p
+        p for p in ("default", *_SUITE_IGNORES, env.get("PYTHONWARNINGS")) if p
     )
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (os.getcwd(), env.get("PYTHONPATH")) if p

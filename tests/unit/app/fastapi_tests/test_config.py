@@ -164,3 +164,21 @@ class TestApiConfig:
         config = ApiConfig()
         assert isinstance(config.uvicorn, UvicornConfig)
         assert config.uvicorn.workers == 1
+
+    def test_fastapis_otel_logs_are_off_by_default(self):
+        """Off: they fail every request on opentelemetry-api 1.46."""
+        assert ApiConfig().telemetry == {"logs": False}
+
+    def test_a_given_telemetry_goes_over_the_default(self):
+        """Naming other options, or misspelling logs, keeps the log records off."""
+        assert ApiConfig(telemetry={"tracing": False}).telemetry == {
+            "logs": False,
+            "tracing": False,
+        }
+        assert ApiConfig(telemetry={"log": True}).telemetry["logs"] is False
+        assert ApiConfig(telemetry={"logs": True}).telemetry == {"logs": True}
+
+    def test_each_config_has_its_own_telemetry(self):
+        first = ApiConfig()
+        first.telemetry["tracing"] = False
+        assert ApiConfig().telemetry == {"logs": False}

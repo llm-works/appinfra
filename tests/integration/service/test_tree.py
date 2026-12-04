@@ -833,7 +833,7 @@ class TestLifetime:
             runner = rt.spawn(last)
             rt.ready(runner)
             try:
-                rt.stop(timeout=0.0)
+                rt.shutdown(timeout=0.0)
                 assert runner.state == State.LOST
                 task_lost = [
                     c
@@ -869,7 +869,7 @@ class TestLifetime:
         """A service not stopping in time is logged, not raised for, when the
         block is left by an error of its own."""
         monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        monkeypatch.setattr(Runtime.stop, "__defaults__", (0.0,))
+        monkeypatch.setattr(Runtime.shutdown, "__defaults__", (0.0,))
         last = HeldLeaf("last", [])
         try:
             with (

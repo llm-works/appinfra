@@ -11,6 +11,7 @@ import contextlib
 import functools
 import inspect
 import os
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -24,12 +25,15 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Config,
+    NotRunningError,
+    Pool,
     ProcessExitError,
     Runtime,
     Scheduler,
     SchedulerLane,
     SchedulerLoad,
     SchedulerPolicy,
+    Spawner,
     StoppedError,
     Task,
     TaskDone,
@@ -64,6 +68,14 @@ def pid() -> int:
 
 async def apid() -> int:
     return os.getpid()
+
+
+def lg_name() -> str:
+    return this_task().lg.name
+
+
+async def alg_name() -> str:
+    return this_task().lg.name
 
 
 class PidCallable:
@@ -356,6 +368,38 @@ class RetiresEveryWorker(SchedulerPolicy):
         return 0.01
 
 
+class TestDeriveLg:
+    """spawn(derive_lg=): the job's logger, below its worker's."""
+
+    @pytest.mark.parametrize("fn", [lg_name, alg_name])
+    @pytest.mark.parametrize("process", [False, True])
+    def test_a_job_logs_under_its_suffix_below_its_workers(
+        self, rt: Runtime, fn: Callable[..., Any], process: bool
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        name = sched.spawn(fn, derive_lg="fetch", process=process).wait(DUE)
+        assert re.fullmatch(r".*/worker-\d+/fetch", name), name
+
+    def test_without_one_a_job_logs_as_its_worker(self, rt: Runtime) -> None:
+        name = scheduler(rt, max_workers=1).spawn(lg_name).wait(DUE)
+        assert re.fullmatch(r".*/worker-\d+", name), name
+
+    def test_a_suffix_that_is_no_name_is_refused_at_the_spawn(
+        self, rt: Runtime
+    ) -> None:
+        """As Runtime.spawn() refuses it: by the caller, before any worker."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="derive_lg must be a string"):
+            sched.spawn(lg_name, derive_lg=3)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="derive_lg must not be empty"):
+            sched.spawn(lg_name, derive_lg="")
+
+    def test_a_scheduler_is_a_spawner(self, rt: Runtime) -> None:
+        """Typed as one: a Pool, which takes a Spawner, takes it."""
+        spawner: Spawner = scheduler(rt, max_workers=1)
+        assert Pool(spawner, 1).spawn(pid).wait(DUE) > 0
+
+
 class TestProcessJobs:
     """spawn(process=True): a worker process of the job's own, as
     Runtime.spawn(process=True) gives a task one, outside max_workers."""
@@ -408,6 +452,19 @@ class TestProcessJobs:
         task = sched.spawn(until_stopped, report, process=True)
         until(lambda: bool(dedicated(sched)))
         task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        until(lambda: not sched._workers)  # Private: its process task has ended
+        assert len(report) == 0
+
+    def test_killed_before_ready_its_worker_ends_and_it_never_runs(
+        self, rt: Runtime
+    ) -> None:
+        sched = GatedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=0))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=True)
+        until(lambda: bool(dedicated(sched)))
+        task.kill()
         with pytest.raises(StoppedError):
             task.wait(DUE)
         until(lambda: not sched._workers)  # Private: its process task has ended
@@ -523,7 +580,7 @@ class TestEnds:
         with pytest.raises(ProcessExitError):
             sched.spawn(pid).wait(DUE)
         assert sched.started == 3
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     def test_an_error_serving_fails_the_jobs_with_it(self, rt: Runtime) -> None:
@@ -532,7 +589,7 @@ class TestEnds:
         sched = Scheduler(rt, FailingRetire(max_workers=1))
         with pytest.raises(ValueError, match="retire failed"):
             sched.spawn(pid).wait(DUE)
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     def test_an_error_dispatching_from_spawn_stops_the_scheduler(
@@ -554,7 +611,7 @@ class TestEnds:
         sched = Scheduler(rt, PlaceFailsOnce(max_workers=1))
         with pytest.raises(ValueError, match="place failed"):
             sched.spawn(pid).wait(DUE)
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     def test_a_timeout_serving_is_an_error_not_a_quiet_wait(self, rt: Runtime) -> None:
@@ -632,6 +689,35 @@ class TestCancel:
         # It saw its stop and returned: its result, as any task's
         assert running.wait(DUE) is True
         assert sched.spawn(pid).wait(DUE) > 0  # its slot was freed
+
+    def test_a_queued_job_killed_never_runs(self, rt: Runtime) -> None:
+        """No worker has it: it ends at once, as a cancelled one does."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        first = sched.spawn(held, report, gate)
+        drain(report, 1)
+        queued = sched.spawn(held, report, gate)
+        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
+        queued.kill()
+        with pytest.raises(StoppedError):
+            queued.wait(DUE)
+        gate.close()
+        first.wait(DUE)
+        assert len(report) == 0  # the killed job never reported
+
+    def test_a_sync_job_killed_on_a_shared_worker_is_only_told(
+        self, rt: Runtime
+    ) -> None:
+        """A plain function runs on a thread in its worker: its token is
+        stopped, and the worker, shared, is not killed for it."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        running = sched.spawn(until_stopped, report)
+        worker = drain(report, 1)[0]
+        running.kill()
+        assert running.wait(DUE) is True  # it saw its stop and returned
+        assert sched.spawn(pid).wait(DUE) == worker  # the same worker lives on
 
     def test_a_cancel_reaches_a_job_on_a_retiring_worker(self, rt: Runtime) -> None:
         """A worker retired while it runs a job goes on running it: a cancel
@@ -711,6 +797,71 @@ class TestCancel:
 
 
 class TestStop:
+    def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """shutdown() has closed the runtime to new tasks and stopped no token
+        yet: a queued job's worker cannot start. That is the stop, not a
+        failure of the scheduler: the job ends as stopped, and nothing is logged."""
+        sched = scheduler(rt, max_workers=1)
+        warned: list[str] = []
+        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        report: Chan[int] = Chan(None)
+        first = sched.spawn(dies_once_stopped, report)
+        drain(report, 1)
+        queued = sched.spawn(pid)
+        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
+        monkeypatch.setattr(rt, "_closing", True)  # Private: as shutdown() begins
+        try:
+            first.cancel()  # its worker dies with it: the queued job needs another
+            with pytest.raises(ProcessExitError):
+                first.wait(DUE)
+            with pytest.raises(StoppedError):
+                queued.wait(DUE)
+            assert "scheduler failed" not in warned
+        finally:
+            monkeypatch.undo()
+
+    def test_a_job_submitted_as_the_runtime_shuts_down_ends_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its worker is refused as the job is submitted: the same stop."""
+        # No min worker: one started before the patch below would run the job
+        sched = scheduler(rt, max_workers=1, min_workers=0)
+        warned: list[str] = []
+        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+
+        spawn = rt.spawn
+
+        def refuses_workers(
+            fn: Any, *args: Any, process: bool = False, **kw: Any
+        ) -> Any:
+            if process:  # a worker: refused as a runtime shutting down does
+                raise NotRunningError("runtime is not running")
+            return spawn(fn, *args, process=process, **kw)
+
+        monkeypatch.setattr(rt, "spawn", refuses_workers)
+        with pytest.raises(StoppedError):  # its own worker: started by _submit() alone
+            sched.spawn(pid, process=True).wait(DUE)
+        assert "scheduler failed" not in warned
+
+    def test_a_policys_refusal_is_its_failure_not_a_stop(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """NotRunningError from a policy is not the runtime shutting down: the
+        jobs fail with it, and the scheduler's failure is logged."""
+
+        class PlacesElsewhere(SchedulerPolicy):
+            def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+                raise NotRunningError("another runtime")
+
+        sched = Scheduler(rt, PlacesElsewhere(max_workers=1))
+        warned: list[str] = []
+        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        with pytest.raises(NotRunningError, match="another runtime"):
+            sched.spawn(pid).wait(DUE)
+        assert "scheduler failed" in warned
+
     def test_stop_fails_only_the_jobs_no_worker_has(self, rt: Runtime) -> None:
         sched, owner = owned(rt)
         report: Chan[int] = Chan(None)
@@ -721,7 +872,7 @@ class TestStop:
         assert running.wait(DUE) is True  # it ran: see the tests below
         with pytest.raises(StoppedError):  # no worker had it: it never ran
             queued.wait(DUE)
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
     @pytest.mark.parametrize("cancelled", [False, True], ids=["running", "cancelled"])
@@ -956,7 +1107,7 @@ class TestStop:
         finally:
             release.set()
         until(lambda: not sched._serving.alive())
-        with pytest.raises(RuntimeError, match="stopped"):
+        with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
 
@@ -1005,10 +1156,10 @@ class TestRefused:
             0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
         )
         items = [1, 2]
-        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False)  # Private
+        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False, None)  # Private
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, _, (sent,) = lane.recv(timeout=0)
+        _, _, (sent,), _ = lane.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1024,9 +1175,10 @@ class TestRefused:
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        sched._send(_Job(1, fn, (), SchedulerLane.SYNC, False), worker)  # Private
+        job = _Job(1, fn, (), SchedulerLane.SYNC, False, None)
+        sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, sent, _ = lane.recv(timeout=0)
+        _, sent, _, _ = lane.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 

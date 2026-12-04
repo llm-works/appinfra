@@ -12,6 +12,7 @@ from typing import Any
 from ...log import Logger
 from ..chan import Chan
 from ..config import Config
+from ..errors import NotRunningError
 from ..io import IO
 from ..stop import StopToken
 from .base import _Runtime
@@ -100,7 +101,7 @@ class _ChildRuntime:
         """The child's runtime, made on the first call; RuntimeError once stopped."""
         with self._lock:
             if self._stopped:
-                raise RuntimeError("runtime is not running")
+                raise NotRunningError("runtime is not running")
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
                 lg, io = self._parts

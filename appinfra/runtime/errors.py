@@ -12,6 +12,10 @@ class StoppedError(Exception):
     while its token is stopped is stopped, not failed."""
 
 
+class NotRunningError(RuntimeError):
+    """spawn() on a runtime not started yet, shutting down, or shut down."""
+
+
 class ProcessExitError(Exception):
     """A task's process exited without reporting how its call ended.
 

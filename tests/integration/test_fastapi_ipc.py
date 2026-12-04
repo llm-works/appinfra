@@ -84,7 +84,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(Logger(NAME), name="test")
     runtime.start()
     yield runtime
-    runtime.stop(timeout=10.0)
+    runtime.shutdown(timeout=10.0)
 
 
 def _echo(data: str, reply: Chan[str]) -> None:

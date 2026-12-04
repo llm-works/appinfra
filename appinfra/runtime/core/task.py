@@ -260,8 +260,8 @@ class Task:
         its function returned. A *timeout* of 0 waits for nothing.
 
         Raises:
-            RuntimeError: If the task is detached, or the wait would block the
-                runtime's loop or the task's own thread.
+            RuntimeError: If the task is detached, or the wait would block an
+                event loop (await the task there) or the task's own thread.
             TimeoutError: If the task is still running after *timeout*.
             StoppedError: If the task was stopped before it returned.
             BaseException: Whatever the task's function raised.
@@ -283,8 +283,8 @@ class Task:
         False if it is still running.
 
         Raises:
-            RuntimeError: If the wait would block the runtime's loop or the
-                task's own thread.
+            RuntimeError: If the wait would block an event loop (ajoin() is
+                for there) or the task's own thread.
         """
         return self._rt._join(self._t, timeout)
 
@@ -345,6 +345,10 @@ class Task:
         """Call *fn*, which must not block or raise, as the task ends, before its
         waits see the end, or at once if it has ended; returns its unregister."""
         return self._rt._when_ended(self._t, fn)
+
+    def _failed(self) -> bool:
+        """True if the task raised; answered from an end hook, before wait() can."""
+        return self._t.exception is not None
 
     def _kill_after(self, timeout: float) -> None:
         """kill() the task if it is still running *timeout* seconds on; returns at once."""

@@ -256,4 +256,4 @@ class TestLoopWaits:
             gate.set()
             with rt._cond:
                 rt._closing = False
-            rt.stop(timeout=DUE)
+            rt.shutdown(timeout=DUE)

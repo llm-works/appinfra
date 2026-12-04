@@ -18,4 +18,4 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), name="test-runtime")
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()

@@ -339,7 +339,7 @@ class TestResult:
             waits = counts_waits(monkeypatch, runner, runner._gone)
             waiter.start()  # the wait, asked ahead of the stop
             assert wait_until(lambda: len(waits) == 1, DUE)  # begun, not just started
-            rt.stop(timeout=0)  # gives up on it: lost
+            rt.shutdown(timeout=0)  # gives up on it: lost
             waiter.join(DUE)  # the deadline is the failure path
             assert len(outcome) == 1
             assert isinstance(outcome[0], RunError)

@@ -26,7 +26,7 @@ from .core.task import (
     this_task,
 )
 from .core.uninterrupted import uninterrupted
-from .errors import ProcessExitError, StoppedError
+from .errors import NotRunningError, ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
 from .lazy import Lazy
@@ -58,6 +58,7 @@ __all__ = [
     "SchedulerPolicy",
     "StopToken",
     "WorkerLoad",
+    "NotRunningError",
     "ProcessExitError",
     "Spawner",
     "StoppedError",

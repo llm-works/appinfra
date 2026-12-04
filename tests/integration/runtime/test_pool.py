@@ -45,6 +45,10 @@ def double(n: int) -> int:
     return n * 2
 
 
+def lg_name() -> str:
+    return this_task().lg.name
+
+
 def parks(report: Chan[int]) -> None:
     """Reports its pid, then waits for its stop. Module level: a process
     imports it."""
@@ -314,6 +318,21 @@ class TestTheTask:
         second = pool.try_spawn(double, 21)
         assert second is not None
         assert second.wait(DUE) == 42
+
+    def test_each_way_to_spawn_passes_derive_lg_on(self, rt: Runtime) -> None:
+        """spawn(), try_spawn() and aspawn(), in front of this_task()."""
+
+        async def parent() -> list[str]:
+            pool = Pool(this_task(), 3)
+            tried = pool.try_spawn(lg_name, derive_lg="tried")
+            assert tried is not None
+            awaited = await pool.aspawn(lg_name, derive_lg="awaited")
+            return [await tried, await awaited]
+
+        spawned = Pool(rt, 1).spawn(lg_name, derive_lg="spawned").wait(DUE)
+        assert spawned.endswith("/spawned")
+        tried, awaited = rt.spawn(parent).wait(DUE)
+        assert tried.endswith("/tried") and awaited.endswith("/awaited")
 
     def test_in_front_of_this_task_its_tasks_stop_with_the_caller(
         self, rt: Runtime
