@@ -4,6 +4,7 @@
 """HTTP API server configuration."""
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from .ipc import IPCConfig
 from .uvicorn import UvicornConfig
@@ -40,6 +41,9 @@ class ApiConfig:
         max_restarts: Max restarts before giving up (default: 5, 0=unlimited)
         uvicorn: Uvicorn server configuration
         ipc: IPC configuration (None = direct mode, no subprocess)
+        telemetry: FastAPI's native OpenTelemetry options (`tracing`, `metrics`,
+            `logs`, `operation_spans`), over FastAPI's defaults (default: logs off,
+            appinfra logs each request itself)
     """
 
     host: str = "0.0.0.0"
@@ -58,3 +62,4 @@ class ApiConfig:
     max_restarts: int = 5
     uvicorn: UvicornConfig = field(default_factory=UvicornConfig)
     ipc: IPCConfig | None = None
+    telemetry: dict[str, Any] = field(default_factory=lambda: {"logs": False})

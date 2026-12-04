@@ -64,6 +64,9 @@ For API stability guarantees and deprecation policy, see
   config. See `docs/api/runtime.md`.
 
 ### Changed
+- `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
+  OpenTelemetry options; FastAPI's OTel log records are off by default, as appinfra logs each
+  request itself. The `fastapi` extra requires FastAPI 0.142 or later.
 - The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise
   `RuntimeError` in a coroutine, before they start or stop anything; they block, so run them
   with `asyncio.to_thread()` there.

@@ -41,6 +41,7 @@ try:
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.routing import APIRouter
+    from fastapi.telemetry import TelemetryConfig
 
     FASTAPI_AVAILABLE = True
 except ImportError:
@@ -48,6 +49,7 @@ except ImportError:
     FastAPI = Any  # type: ignore[assignment,misc]
     CORSMiddleware = Any  # type: ignore[assignment,misc]
     APIRouter = Any  # type: ignore[assignment,misc]
+    TelemetryConfig = Any  # type: ignore[assignment,misc]
 
 
 def _resolve_field(obj: Any, field_name: str) -> None:
@@ -411,6 +413,8 @@ class FastAPIAdapter:
             redoc_url=self._config.redoc_url,
             openapi_url=self._config.openapi_url,
             lifespan=lifespan,
+            # The configured mapping as given: TelemetryConfig is a TypedDict
+            telemetry=cast(TelemetryConfig, self._config.telemetry),
         )
 
         self._configure_ipc(app, ipc_channel)

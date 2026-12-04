@@ -164,3 +164,12 @@ class TestApiConfig:
         config = ApiConfig()
         assert isinstance(config.uvicorn, UvicornConfig)
         assert config.uvicorn.workers == 1
+
+    def test_fastapis_otel_logs_are_off_by_default(self):
+        """appinfra logs each request itself; FastAPI's other options keep theirs."""
+        assert ApiConfig().telemetry == {"logs": False}
+
+    def test_each_config_has_its_own_telemetry(self):
+        first = ApiConfig()
+        first.telemetry["tracing"] = False
+        assert ApiConfig().telemetry == {"logs": False}

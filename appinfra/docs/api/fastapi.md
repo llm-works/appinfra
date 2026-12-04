@@ -802,8 +802,16 @@ config = ApiConfig(
     # Nested configs
     uvicorn=UvicornConfig(...),
     ipc=IPCConfig(...),  # None = direct mode
+    # FastAPI's native OpenTelemetry options, over FastAPI's defaults
+    telemetry={"logs": False},
 )
 ```
+
+`telemetry` is passed to `FastAPI(telemetry=...)`: `tracing`, `metrics`, `logs` and
+`operation_spans` switch FastAPI's own spans, metrics and log records. The default turns its OTel
+log records off, since appinfra logs each request itself; the others keep FastAPI's defaults. A
+mapping given replaces the default whole, so one that should keep the log records off names
+`logs: False` too.
 
 ### UvicornConfig
 
