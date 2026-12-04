@@ -118,6 +118,16 @@ class Parent(Service):
         self._log.append(self._name)
 
 
+class NotesItsKids(Parent):
+    """A Parent that notes, as its teardown runs, the state of each child."""
+
+    kids_at_teardown: list[State]
+
+    def teardown(self) -> None:
+        self.kids_at_teardown = [kid.state for kid in self.runners]
+        super().teardown()
+
+
 class AsyncParent(AsyncService):
     """Spawns *kid* through aspawn(), then parks."""
 
@@ -387,6 +397,22 @@ class Spins(Leaf):
     def teardown(self) -> None:
         self.tearing.set()
         while self._in_teardown:
+            pass
+
+
+class ReturnsThenSpins(Leaf):
+    """Its run returns by itself; its teardown ends only on a hard stop."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        super().__init__(name, log)
+        self.tearing = threading.Event()
+
+    def run(self) -> int:  # type: ignore[override]
+        return 42
+
+    def teardown(self) -> None:
+        self.tearing.set()
+        while True:
             pass
 
 
@@ -882,6 +908,28 @@ class TestLifetime:
             # wait returns, on the interpreters that raise it there
             assert log[0] == "first" and log[-1] == "parent"
 
+    def test_a_hard_stopped_parent_tears_down_after_its_children_left(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its hard stop, raised as one child leaves, does not bring its
+        teardown ahead of the other's leaving."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        one, other = HeldLeaf("one", []), HeldLeaf("other", [])
+        parent = NotesItsKids("parent", [], kids=(one, other))
+        with Runtime(MagicMock()) as rt:
+            runner = started(rt, parent)
+            try:
+                with pytest.raises(TaskStopError):
+                    rt.stop(timeout=0.0)
+                one.release.set()
+                left = parent.runners[0]
+                assert wait_until(lambda: left.state == State.STOPPED, DUE)
+            finally:
+                one.release.set()
+                other.release.set()
+            assert wait_until(lambda: runner.state == State.STOPPED, DUE)
+        assert parent.kids_at_teardown == [State.STOPPED, State.STOPPED]
+
     def test_a_block_left_by_an_error_raises_that_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -917,6 +965,19 @@ class TestLifetime:
         with Runtime(MagicMock()) as rt:
             runner = rt.spawn(leaf)
             rt.ready(runner)
+            task = runner.task
+            assert task is not None
+            task.kill()
+            with pytest.raises(StoppedError):
+                runner.result(DUE)
+        assert runner.state == State.STOPPED
+
+    def test_a_service_killed_in_its_teardown_ends_stopped(self) -> None:
+        """Its run returned by itself: the hard stop is still what it ends as."""
+        leaf = ReturnsThenSpins("leaf", [])
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(leaf)
+            assert leaf.tearing.wait(DUE)
             task = runner.task
             assert task is not None
             task.kill()

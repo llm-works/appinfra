@@ -1692,7 +1692,8 @@ class TestJoin:
         assert t.cancel().wait(timeout=5.0).is_set()
 
 
-def _returns_on_its_stop() -> str:
+def _returns_on_its_stop(entered: threading.Event) -> str:
+    entered.set()
     this_task().token.wait()
     return "finished"
 
@@ -1746,7 +1747,9 @@ class TestFlush:
     running, and raises for those the hard stop did not end."""
 
     def test_a_task_that_complies_is_waited_for(self, rt: Runtime) -> None:
-        t = rt.spawn(_returns_on_its_stop)
+        entered = threading.Event()
+        t = rt.spawn(_returns_on_its_stop, entered)
+        assert entered.wait(5.0)  # stopped before its call, the call is skipped
         t.cancel()
         rt.flush(30.0)
         assert not t.alive()
@@ -1814,12 +1817,14 @@ class TestShutdown:
     runtime."""
 
     def test_it_tells_every_task_and_waits_for_them(self, rt: Runtime) -> None:
-        t = rt.spawn(_returns_on_its_stop)
+        entered = threading.Event()
+        t = rt.spawn(_returns_on_its_stop, entered)
+        assert entered.wait(5.0)  # stopped before its call, the call is skipped
         rt.shutdown(30.0)
         assert t.wait(0) == "finished"
         rt.lg.warning.assert_not_called()
         with pytest.raises(RuntimeError, match="runtime is not running"):
-            rt.spawn(_returns_on_its_stop)
+            rt.spawn(_returns_on_its_stop, entered)
 
     def test_a_task_that_ignores_its_stop_is_hard_stopped(self, rt: Runtime) -> None:
         entered = threading.Event()
@@ -1843,7 +1848,7 @@ class TestShutdown:
         with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
             rt.shutdown(0)
         with pytest.raises(RuntimeError, match="runtime is not running"):
-            rt.spawn(_returns_on_its_stop)
+            rt.spawn(_returns_on_its_stop, threading.Event())
 
     def test_a_second_one_returns_at_once(self, rt: Runtime) -> None:
         rt.shutdown(0)

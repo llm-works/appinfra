@@ -145,8 +145,8 @@ async def aignores_stop(report: Chan[Any]) -> None:
 def reports_its_kill(report: Chan[Any]) -> None:
     """Ignores its token, and reports the hard stop it sees, as cleanup code
     would."""
-    report.send("running")
     try:
+        report.send("running")  # in the try: a kill may come right after it
         while True:
             pass
     except TaskKilled:

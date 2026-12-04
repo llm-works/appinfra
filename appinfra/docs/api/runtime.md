@@ -825,7 +825,7 @@ scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
-| `TaskKilled` | what `kill()` raises in a function on a thread, and ends the task with |
+| `TaskKilled` | what `kill()` raises in a function on a thread; the task ends stopped, and `wait()` raises `StoppedError` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |

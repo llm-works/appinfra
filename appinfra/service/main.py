@@ -193,10 +193,21 @@ def _finish(
     """End the run: record how, stop and await the children, tear down, leave."""
     told, children = _end_run(host, runner, result, error)
     try:
-        for child in children:
-            child._wait(child._left, None)
+        try:
+            _await_left(children)
+        except TaskKilled:
+            # Raised once: this wait runs to its end, so the teardown still
+            # comes after the last child has left
+            _await_left(children)
+            raise
     finally:  # a hard stop during the wait included: it tears down and leaves
         _close(host, runner, told)
+
+
+def _await_left(children: tuple[Runner, ...]) -> None:
+    """Block until each of *children* has left."""
+    for child in children:
+        child._wait(child._left, None)
 
 
 def _end_run(
@@ -225,6 +236,10 @@ def _close(host: Host, runner: Runner, told: bool) -> None:
                 service.lg.warning(
                     "teardown failed", extra={"service": runner.name, "exception": e}
                 )
+    except TaskKilled:  # a hard stop is a stop, in teardown() as in run()
+        told = True
+        runner._move_if(_LIVE, State.STOPPING)
+        raise
     finally:  # a hard stop in teardown() included: the service leaves
         host._leave(runner, _final(runner, told))
 
