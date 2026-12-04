@@ -826,7 +826,8 @@ class TestStop:
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Its worker is refused as the job is submitted: the same stop."""
-        sched = scheduler(rt, max_workers=1)
+        # No min worker: one started before the patch below would run the job
+        sched = scheduler(rt, max_workers=1, min_workers=0)
         warned: list[str] = []
         monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
 
