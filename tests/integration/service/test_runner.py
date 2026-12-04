@@ -324,6 +324,31 @@ class TestLifecycle:
         finally:
             svc.release.set()
 
+    def test_a_hook_told_of_the_loss_cannot_spawn_the_service_again(
+        self, rt: Runtime
+    ) -> None:
+        """It is refused from the moment its name is free: no hook finds it
+        gone from the runtime and not yet known as lost."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        refused: list[Exception] = []
+
+        def spawns_again(_name: str, _old: State, new: State) -> None:
+            if new == State.LOST:
+                try:
+                    rt.spawn(svc)
+                except ValueError as e:
+                    refused.append(e)
+
+        runner.on_state_change(spawns_again)
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+            assert len(refused) == 1 and "lost, and still runs" in str(refused[0])
+        finally:
+            svc.release.set()
+
     def test_a_lost_service_tells_its_hooks_of_no_later_move(self, rt: Runtime) -> None:
         """Its thread ends later and moves nothing: the move to LOST is the last told."""
         svc = OutlivesStop()

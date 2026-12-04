@@ -205,8 +205,6 @@ class Runtime:
         if not self._leave(runner, State.LOST):
             # It left by itself meanwhile, or another stop lost it
             return runner.state == State.LOST
-        with self._cond:
-            self._lost[runner.service] = task
         task._abandon()
         self._lg.warning("service lost", extra={"service": runner.name})
         return True
@@ -550,6 +548,9 @@ class Runtime:
             _token_of(runner).detach()
             listener = self._listeners.pop(runner, None)
             self._relays.pop(runner, None)
+            if state == State.LOST and runner._task is not None:
+                # With its name freed: no spawn finds one without the other
+                self._lost[runner.service] = runner._task
             runner._task = None
             old = runner._set(state, final=True)
             self._cond.notify_all()
