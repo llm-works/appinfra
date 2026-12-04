@@ -6,17 +6,10 @@ Measure what a task in a process of its own costs: the resident memory of its
 child, the rate tasks spawn and end, and the round-trip rate over Chans between
 a task in the parent and one in a child.
 
-A child's memory is measured twice once it runs. Its private memory, on Linux,
-is what each more task costs: the pages it alone holds, its own objects and the
-link to the parent, while the interpreter and the modules the fork server
-imported stay shared. Its resident set, as ps reports it on Linux and macOS,
-counts those shared pages in every child, so it is more than each child adds.
-Not the child's own getrusage(): its peak resident set starts from the process
-it was forked from. The functions the children run are at module level, as the
-child imports them by name.
-
-The runtime the tasks are spawned on needs a real logger: it is carried into each
-child, which a mock cannot be.
+A child's memory is measured twice: its private memory (Linux), the pages it
+alone holds, which is what each more task costs; and its resident set, which
+counts the pages shared with the fork server in every child. The runtime needs
+a real logger: it is carried into each child, which a mock cannot be.
 """
 
 from __future__ import annotations
@@ -94,14 +87,9 @@ def _resident(spawned: list[Task]) -> float:
 
 
 def _private(spawned: list[Task]) -> float | None:
-    """The mean private memory, in bytes, of the children of *spawned*: the
-    pages each holds that no other process shares, from /proc's smaps_rollup.
-    None where this process has no such file: off Linux, or on a kernel built
-    without it.
-
-    Raises:
-        FileNotFoundError: If a child is already gone.
-    """
+    """The mean private memory, in bytes, of the children of *spawned*, from
+    /proc's smaps_rollup; None where there is no such file.
+    FileNotFoundError if a child is already gone."""
     if not os.path.exists("/proc/self/smaps_rollup"):
         return None
     details = [t.process.detail() for t in spawned if t.process is not None]
@@ -147,22 +135,14 @@ def process_cost(tasks: Runtime, count: int) -> ProcessCost:
 def process_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on
     *tasks*, and tasks per second that a cancel() of each, then a wait() of
-    each, ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    each, ends. ValueError if *count* is less than 1."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
 
 
 def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on a
-    runtime of its own, and tasks per second its one shutdown() then ends: it
-    stops every task's token and waits for each child to exit.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    runtime of its own, and tasks per second its one shutdown() then ends.
+    ValueError if *count* is less than 1."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=DUE)
 
 

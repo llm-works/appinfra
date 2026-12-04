@@ -20,14 +20,10 @@ async def _until(
     have passed. With a *timeout* of 0 it answers at once and registers
     nothing. Cancelled, it leaves nothing behind.
 
-    *register* takes the function to call as it happens, on whichever thread
-    that is (at once, if it has happened already), and returns what
-    unregisters it. *happened* is read without waiting, and stays true once
-    it is. The timeout is a timer on the loop, not wait_for(): nothing is
-    cancelled to end the wait.
-
-    Returns:
-        Whether it has happened, as things stand when the wait ends.
+    *register* takes the function to call as it happens, on any thread, and
+    returns what unregisters it. The timeout is a timer on the loop, not
+    wait_for(): nothing is cancelled to end the wait. Returns whether it has
+    happened.
     """
     if happened():
         return True

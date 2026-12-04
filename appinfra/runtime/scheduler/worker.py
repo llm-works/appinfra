@@ -187,10 +187,8 @@ def work(
     """The worker process's call: *slots* runners per lane (sync, async), each
     taking one job at a time from that lane, and a control loop; then ready.
     Returns once the scheduler has closed both lanes and their runners have
-    drained them. Stopped, its running jobs are stopped with it, their tokens
-    deriving from its own, and it ends once every runner has: each job has
-    ended by then, and its outcome is sent. A runner that fails ends it at
-    once, with that error."""
+    drained them. Stopped, its running jobs stop with it, and it ends once
+    every runner has. A runner that fails ends it at once, with that error."""
     me = this_task()
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
@@ -208,16 +206,10 @@ def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
     """Wait for the *runners* runners, each sending its end on *ended*:
     until one fails, or every one has ended. *token* is the worker's.
 
-    A runner that fails, in its receive say, reported nothing for the job it
-    lost: its error ends the worker, whose end fails that job. A runner the
-    worker's stop ended is waited past: a stopped worker's idle runners end
-    at once, and leaving with the first of them would end the worker, and
-    its runtime's stop the jobs still running, before their outcomes are
-    sent. For the same reason the worker's stop does not end this wait.
-
-    A runner's StoppedError is the worker's stop only once *token* is
-    stopped. While it runs, the error is the runner's own, a failure as
-    any: nothing stopped the other runners, which idle never end.
+    A runner the worker's stop ended is waited past, and the stop does not
+    end this wait: leaving early would end the jobs still running before
+    their outcomes are sent. A runner's StoppedError is the worker's stop
+    only once *token* is stopped; before, it is a failure as any.
 
     Raises:
         Exception: What a runner failed with; else, once every runner has

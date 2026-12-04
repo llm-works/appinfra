@@ -3,19 +3,12 @@
 
 """
 Measure what async services on one event loop cost: memory per service, the rate a
-Runtime spawns and stops them one at a time and all at once, and the request/reply rate
-between two of them: each request carries the Chan its reply comes back on. The services
-run on the service Runtime's loop.
+Runtime spawns and stops them, and the request/reply rate between two of them.
 
-The memory figure is the net cost of a service: a service holding nothing of its own,
-idle on the loop, as an idle goroutine parks on a channel. It is asyncio's part (the
-task, the coroutine, the instance, its wait) plus the framework's (the runner, the
-service's task and token, the runtime's bookkeeping); what a real service holds comes
-on top. The same services run once as plain asyncio tasks and once spawned into a
-Runtime, and the difference is the framework's.
-
-scripts/runtime_bench.py prints these numbers next to appinfra.runtime.bench's; the
-performance tests assert on them.
+The memory figure is the net cost of an idle service holding nothing of its own:
+the same services run once as plain asyncio tasks and once spawned into a Runtime,
+and the difference is the framework's. scripts/runtime_bench.py prints the numbers;
+the performance tests assert on them.
 """
 
 from __future__ import annotations
@@ -123,10 +116,8 @@ def spawn_services(
     has started.
 
     Returns:
-        The runners, and how many services per second were spawned and ran:
-        timed until each run() has started, not until the last spawn() returns,
-        as how much of the loop's share falls before that depends on how the
-        GIL switches between the threads.
+        The runners, and how many services per second were spawned and ran,
+        timed until each run() has started.
     """
     arrivals = Arrivals(count)
     services = [make(i, arrivals) for i in range(count)]
@@ -151,13 +142,8 @@ def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, fl
     made by *make*, independent of each other.
 
     Returns:
-        Services per second spawned and running (timed until each run() has
-        started, as spawn_services() is), and services stopped per second by
-        one stop(), which stops them in reverse start order and then the
-        runtime's tasks.
-
-    Raises:
-        ValueError: If *count* is less than 1.
+        Services per second spawned and running, and services stopped per
+        second by one stop(). ValueError if *count* is less than 1.
     """
     arrivals = Arrivals(count)
     with Runtime(lg) as rt:

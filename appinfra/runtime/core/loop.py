@@ -24,11 +24,9 @@ THREAD_NAME = "appinfra-rt-loop"
 
 class LoopHost:
     """The runtime's event loop, on a thread of its own, shared by every async
-    task, so one waiting on an await holds no thread. The thread starts with
-    the first callback scheduled: a runtime that runs no async task has none.
-    Once stop() begins, the host takes no new tasks; it cancels the tasks still
-    running and lets them finish before the loop closes. The runtime stops
-    every task's token first.
+    task. The thread starts with the first callback scheduled. Once stop()
+    begins, the host takes no new tasks; it cancels the tasks still running
+    and lets them finish before the loop closes.
     """
 
     def __init__(self) -> None:
@@ -125,13 +123,11 @@ class LoopHost:
             loop.close()
 
     def _after_exit(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Before the run of *loop* until stop() resumes after an exit. An exit
-        leaves an iteration partway: run_forever() forgets a stop run in it,
-        and a stop queued behind it has not run. Once stop() has begun, the
-        loop is stopped again, so the resumed run ends after one iteration,
-        which runs a stop still queued: one left for the run that waits for
-        the cancelled tasks would end it before they finish. Read under the
-        lock, which stop() queues its stop under."""
+        """Before the run of *loop* resumes after an exit, which leaves an
+        iteration partway: run_forever() forgets a stop run in it. Once
+        stop() has begun, the loop is stopped again, so the resumed run ends
+        after one iteration. Read under the lock stop() queues its stop
+        under."""
         with self._lock:
             closing = self._closing
         if closing:
@@ -270,16 +266,10 @@ class _LoopTask(_Task):
 
     def _record(self, aio: asyncio.Task[Any]) -> None:
         """Record the outcome of *aio*, as _raised() does for a call that
-        raised. It runs after the call ended, behind what was scheduled
-        before, which may stop the token: a cancelled task is told apart by
-        asyncio's record of it instead. One cancelled by cancel() or the
-        host's shutdown, asked to cancel once its token was stopped, is a
-        stop; one whose call raised CancelledError on its own, never asked
-        to, is a failure. A StoppedError the call raises is still read
-        against the token here, not when it was raised: no frame of the
-        runtime's wraps the call. The runtime raises it only on a stopped
-        token; a call raising it on a running one, with a stop landing before
-        this runs, is recorded as a stop."""
+        raised. A task asked to cancel is a stop; one whose call raised
+        CancelledError on its own is a failure, told apart by asyncio's
+        record of the cancel, not by the token, which may be stopped since.
+        A StoppedError is read against the token as this runs."""
         if aio.cancelled():
             if aio.cancelling() and self.token.is_set():
                 self.stopped = True
@@ -308,13 +298,8 @@ class _LoopTask(_Task):
     def cancel(self) -> None:
         """Stop the task's token, which cancels it on the loop
         (_token_stopped()) unless its function is @uninterrupted. A task not
-        begun yet sees the token and skips the call. The cancel is scheduled
-        here as well as by the stop: Ctrl-C that lands in the stop once the
-        token is stopped reaches the caller after the cancel is scheduled.
-        One that lands before has stopped nothing, and the task runs on
-        until it is cancelled again. A stop through the token this one
-        derives from has no such second path: an interrupt that cuts it
-        short leaves the task to the runtime's stop."""
+        begun yet skips the call. The cancel is scheduled here as well as by
+        the stop, so an interrupt landing in the stop does not lose it."""
         try:
             self.token.stop()
         finally:

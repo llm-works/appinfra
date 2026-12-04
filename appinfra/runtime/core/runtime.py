@@ -29,32 +29,14 @@ from .task import _Task
 
 @final
 class Runtime(_Runtime):
-    """Runs tasks: spawn() takes a function, calls it once, from any thread,
-    and returns its Task, whose id the runtime assigns and never reuses.
+    """Runs tasks: spawn() calls a function once and returns its Task. An
+    async function runs on the runtime's event loop, any other on a thread
+    of its own, either in a process of its own with ``process=True``.
 
-    - an async function: a task on the runtime's event loop (a LoopHost), shared
-      by every async task, so one waiting on an await holds no thread
-    - any other function: a thread of its own
-
-    A task keeps its outcome: ``task.wait()`` in blocking code, ``await task``
-    in a coroutine, as often as wanted. ``task.detach()`` gives up waiting:
-    its failure is logged then, as nobody else sees it.
-
-    Every task's token derives from the token of the task that spawned it, or
-    from the runtime's. Inside the task, ``this_task()`` says who it is: its
-    id, name, token and logger. A task on a thread or the loop runs in a copy
-    of the spawner's contextvars, as asyncio's create_task() and to_thread()
-    do; a process task's child starts with a fresh context. shutdown()
-    stops every task's token, waits for the tasks, and hard-stops those still
-    running at its timeout.
-
-    A task its stop ended has no result: wait() raises StoppedError for it,
-    and a detached one is not logged as failed. A function that sees the stop
-    and returns ends with its result.
-
-    A task spawned with ``done`` is detached, and its TaskDone is sent on that
-    channel as it ends, instead: one receiver learns of the ends of many tasks,
-    as a Go supervisor reads them from one channel.
+    A task keeps its outcome for ``task.wait()`` or ``await task``. Its token
+    derives from the spawning task's, or the runtime's; inside it,
+    ``this_task()`` gives its id, name, token and logger. shutdown() tells
+    every task to stop, waits, and hard-stops those still running.
 
     Example:
         with Runtime(lg) as rt:

@@ -4,16 +4,12 @@
 """The home side of a link: the objects this process hands across it, and
 the calls on them that wait.
 
-A call that cannot complete at once is parked in the object as one more
-waiter, a _CallWaiter, beside the threads and coroutines of this process: no
-thread waits for it. Settled under the object's lock, exactly once, it posts
-its Result as it is, to the endpoint's outbox, which never blocks, in order
-with every other frame this side sends; ready() encodes it as it goes out,
-outside every lock (the endpoint calls it on rt-io). Its deadline, made as
-the call parks, is an rt-io timer, cancelled as the call settles. A Cancel ends
-a pending call as cancelled and changes nothing for one already settled,
-whose Result is on its way: a call gets one Result, so no value is lost or
-delivered twice."""
+A call that cannot complete at once is parked in the object as a
+_CallWaiter, beside this process's own waiters: no thread waits for it.
+Settled under the object's lock, exactly once, it posts its Result to the
+endpoint's outbox; its deadline is an rt-io timer. A Cancel ends a pending
+call and changes nothing for a settled one: a call gets one Result, so no
+value is lost or delivered twice."""
 
 from __future__ import annotations
 
@@ -182,16 +178,9 @@ class Home:
 
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call*, with its decoded *args*, on *chan* at once,
-        answering it, or leave a waiter for it there, with its deadline.
-        Both under one hold of *chan*'s lock, as Chan's own send() and
-        recv(): a hand-over cannot slip between the call finding it not
-        ready and its waiter queueing, and the waiter has its timer before
-        anything can settle it.
-
-        Raises:
-            ClosedError: If *chan* is closed (and, receiving, drained), or the
-                home is, before the call would park.
-        """
+        answering it, or leave a waiter for it there, with its deadline,
+        both under one hold of *chan*'s lock. ClosedError if *chan* is
+        closed (and, receiving, drained), or the home is."""
         sending = call.op == "send"
         with chan._lock:
             if sending:
@@ -248,14 +237,9 @@ class Home:
 
     def _give_back(self, frame: Return) -> None:
         """Put the value of *frame* back in its object, received again in its
-        send order, as a local receive that left after the hand-over does.
-        Dropped with the object: released, no proxy is left to receive it.
-        Decoded even then: the Chans the other side handed over in it are
-        released by the proxies decoding makes, once the value is dropped.
-
-        Dropped too if it cannot be decoded: it can fail to be rebuilt (a
-        __reduce__ whose constructor raises), and the failure stays with it:
-        raised here, it would end the reader, and the link with it."""
+        send order. Dropped if the object was released, but decoded even
+        then, so the Chans handed over in it are released. Dropped too if it
+        cannot be decoded: raised here, the failure would end the link."""
         try:
             value = self._codec.decode(frame.value)
         except Exception as e:
@@ -331,14 +315,9 @@ class Home:
 
     def ready(self, result: Result) -> Result:
         """*result*, posted by this home, with its payload encoded: as it goes
-        out, outside every lock (encoding runs the payload's own code).
-        Whatever fails in making it ready fails its call alone: the Results
-        after it go on.
-
-        The caller holds *result*, with its value, until the encoded one is
-        sent: a proxy in it lives on at least until then, so its Release is
-        posted after it, and the other side decodes the reference before it
-        releases the Chan."""
+        out, outside every lock. A failure fails its call alone. The caller
+        holds *result* until the encoded one is sent, so the Release of a
+        proxy in it is posted after it."""
         try:
             return self._encoded(result)
         except Exception as e:

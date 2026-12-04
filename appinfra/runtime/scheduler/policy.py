@@ -89,12 +89,8 @@ class Policy:
     *min_workers* always run; a worker idle for *idle_timeout* seconds beyond
     those retires, the newest first. A sync job takes one of *sync_slots* per
     worker, an async job one of *async_slots*. The counts are of the shared
-    workers (Load.shared): a spawn(process=True) job's worker is its own,
-    started and retired by the scheduler, outside them.
-
-    The Scheduler calls these methods on its runtime's event loop thread, but
-    lane() on the thread that spawns: each answers from its arguments at once,
-    without blocking.
+    workers: a spawn(process=True) job's worker is outside them. The methods
+    answer at once, without blocking.
 
     Raises:
         ValueError: If a count or the timeout is out of range.

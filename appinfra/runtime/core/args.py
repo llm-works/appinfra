@@ -38,14 +38,9 @@ def _is_or_calls(fn: Callable[..., Any], test: Callable[[object], bool]) -> bool
 
 
 def _task_name(name: object) -> str | None:
-    """spawn()'s *name* as a plain str: bypassing a subclass's own __str__,
-    whose formatting or pickling could fail on the loop, a channel in
-    another process or in a child,
-    where the caller never sees it. A StrEnum becomes its value.
-
-    Raises:
-        TypeError: If *name* is not a string or None.
-    """
+    """spawn()'s *name* as a plain str, bypassing a subclass's own __str__,
+    which could fail where the caller never sees it. TypeError if *name* is
+    not a string or None."""
     if name is None:
         return None
     if not isinstance(name, str):
@@ -54,14 +49,8 @@ def _task_name(name: object) -> str | None:
 
 
 def _lg_suffix(suffix: object) -> str | None:
-    """spawn()'s *derive_lg* as a plain str, as *name* is (_task_name()): it
-    is pickled to a process task's child too.
-
-    Raises:
-        TypeError: If *suffix* is not a string or None.
-        ValueError: If it is empty: the derived logger would be named as the
-            runtime's, with a trailing slash.
-    """
+    """spawn()'s *derive_lg* as a plain str, as *name* is (_task_name()).
+    TypeError if *suffix* is not a string or None, ValueError if empty."""
     if suffix is None:
         return None
     if not isinstance(suffix, str):

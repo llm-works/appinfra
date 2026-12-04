@@ -34,15 +34,9 @@ class _Spawns(Protocol):
 class Pool:
     """At most *limit* of the tasks spawned through it run at once: spawn()
     waits while that many do, aspawn() awaits, try_spawn() refuses instead.
-    Each has the *spawner* spawn the task and returns that Task unchanged:
-    its wait, its cancel and its end are the spawner's, as is its stop. The
-    pool has none of its own, and nothing to close.
-
-    A task holds its slot until it has ended, however it ends: the slot comes
-    back as the runtime sees the end, not through code in the task, so a
-    process that was killed frees its slot as well. It is back by the time
-    join(), wait() or alive() report the end; a spawn that takes it may still
-    see the task alive for a moment.
+    Each has the *spawner* spawn the task and returns that Task unchanged.
+    A task holds its slot until it has ended, however it ends; the pool has
+    no stop of its own, and nothing to close.
 
     Example:
         pool = Pool(this_task(), limit=8)

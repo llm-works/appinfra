@@ -28,22 +28,15 @@ def _nothing() -> None:
 
 class Restarter:
     """Spawns a service, and spawns it again, as a new runner, each time it
-    fails after it ran: after the policy's backoff, which grows with each
-    attempt that fails in turn, up to max_retries; an attempt reaching
-    RUNNING starts the count over. A failed first start is not restarted.
-
-    Made on a Runtime, it spawns a service of the runtime; made in a run on
-    its service, it spawns a child of that run, and the run's end calls off a
-    restart still to come.
+    fails after it ran: after the policy's backoff, up to max_retries; an
+    attempt reaching RUNNING starts the count over. A failed first start is
+    not restarted. Made on a Runtime it spawns a service; made on a Service,
+    in its run, a child of that run.
 
     Example:
         restarter = Restarter(rt, RestartPolicy(max_retries=5))
         restarter.spawn(Database(lg, cfg))
-        ...
         restarter.stop_restarts()  # no restart from now on; the service runs on
-
-        def run(self) -> None:  # in a service: its child, restarted
-            Restarter(self, RestartPolicy()).spawn(Fetcher(self.lg, site))
     """
 
     def __init__(self, where: Runtime | Service, policy: RestartPolicy) -> None:

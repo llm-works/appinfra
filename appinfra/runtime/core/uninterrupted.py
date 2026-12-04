@@ -22,22 +22,15 @@ _MARK = "_appinfra_uninterrupted"
 def uninterrupted(fn: F) -> F:
     """Mark the async function *fn* as one a stop does not interrupt.
 
-    A task's stop stops its token, and for an async function it also raises
-    CancelledError at the await the function is parked on. A marked function
-    gets the token alone, as a plain function does: it awaits
-    ``this_task().token.stopped()`` or checks ``is_set()``, and returns at a
-    point it chooses, so a step it has begun is finished. It must look at
-    its token often enough to return within the time its stop is given. One
-    whose token is stopped before it has begun is not called, as any task.
+    Its stop does not raise CancelledError in it: it gets its token alone,
+    as a plain function does, and returns at a point it chooses
+    (``await this_task().token.stopped()``, or ``is_set()``).
 
-    The mark is the function's: *fn* is returned as it is, not wrapped, so a
-    process that imports it by name finds it marked. A callable made from it
-    (``functools.partial``, another decorator's wrapper, also one made with
-    ``functools.wraps``) is not marked: a stop cancels it as any other.
+    *fn* is returned as it is, not wrapped. A callable made from it
+    (``functools.partial``, another decorator's wrapper) is not marked.
 
     Raises:
-        TypeError: If *fn* is not an async function. Nothing interrupts a
-            plain function, which has only its token already.
+        TypeError: If *fn* is not an async function.
     """
     if not inspect.iscoroutinefunction(fn):
         raise TypeError(

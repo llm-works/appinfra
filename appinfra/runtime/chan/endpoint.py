@@ -4,32 +4,15 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-The link is a connection served by the process's rt-io (runtime/io.py); the
-endpoint has no thread of its own. Each frame from the other side is handled
-on rt-io as it comes: a Result goes to the caller waiting for it, the rest to
-the home. This side's frames (calls, and the cancels, returns and releases of
-its proxies) go through one outbox that never blocks, in the order posted,
-and rt-io puts them on the link: a caller is never held by the link, on a
-thread or on the loop, and a frame posted after another by one thread never
-overtakes it. The home's Results go through the same outbox, encoded by rt-io
-as they go out. Each caller encodes its own payload, so a value that cannot
-cross fails there; a Chan in it crosses as a reference to its home
-(codec.py). Every frame from the other side is decoded on rt-io, in the
-order frames come: a Chan a Result refers to is resolved before a Release
-behind it is handled.
+The endpoint has no thread: rt-io (runtime/io.py) handles each frame from the
+other side as it comes, in order, and puts this side's frames on the link
+from one outbox that never blocks, in the order posted. Each caller encodes
+its own payload, so a value that cannot cross fails there. Payload code runs
+on rt-io, which every link and timer of the process shares.
 
-Payload code (a value's pickling and unpickling) runs on rt-io, which every
-link and timer of the process shares: a payload slow to encode or decode
-holds them all until it is done.
-
-A stop of the caller's task ends only a wait, as at the Chan's home: the call
-posts a Cancel and waits on for the home's answer, the value of a call the
-home decided first, or cancelled, raised as StoppedError. A caller that
-leaves before its Result (a cancel, an interrupt) posts a Cancel too; a
-Result that still comes, with a value received, goes back to the home as a
-Return, to be received again in its send order: no value is lost. A caller
-that keeps a value received posts a Taken: until one or the other comes,
-the value is in flight at its home, whose closed Chan is not drained yet."""
+A caller that leaves before its Result (its task stopped, a cancel) posts a
+Cancel; a value that still comes goes back to the home as a Return, to be
+received again in its send order. A caller that keeps a value posts a Taken."""
 
 from __future__ import annotations
 
@@ -74,11 +57,8 @@ _END = object()
 
 class Controls(Protocol):
     """The side of a process task's run that the link's control frames (Stop,
-    Report, Log, Ask, Answer) are for: the task in the parent, or in the
-    child. Both calls
-    run on rt-io: what waits in them holds every link of the process, as a
-    record's handlers do with ProcessConfig.logs "rt-io", or a stop callback
-    in the child."""
+    Report, Log, Ask, Answer) are for. Both calls run on rt-io: what waits
+    in them holds every link of the process."""
 
     def control(self, frame: Control) -> None:
         """A control frame from the other side."""
@@ -172,18 +152,13 @@ class Endpoint:
         self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
     ) -> Any:
         """Run *op* with *args* on the object *object_id* homed on the other
-        side, and return its value, waiting for its Result; the *timeout* is
-        kept at the home. A stop of the caller's task cancels the call at
-        the home and waits on for its answer. A call left with an exception
-        (an interrupt) is abandoned, its value given back.
+        side, and return its value; the *timeout* is kept at the home. A stop
+        of the caller's task cancels the call there and waits for its answer.
 
         Raises:
             ClosedError: If the link is closed, or the call raised it there.
-            StoppedError: If the task's token is stopped and the home ended
-                the call, waiting, on its Cancel.
-            Exception: As *op* raised it at the home, and as the codec does
-                for arguments that cannot be encoded or a value that cannot
-                be decoded here.
+            StoppedError: If the home ended the call on the stop's Cancel.
+            Exception: As *op* raised it at the home, or the codec's.
         """
         waiter = ThreadWaiter()
         call_id, pending = self._start(object_id, op, args, timeout, waiter)
@@ -216,14 +191,9 @@ class Endpoint:
         return self._kept(call_id, pending)  # no await before: no cancel between
 
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
-        """Run *op* with *args* on the object *object_id* homed on the other
-        side, without waiting: its Result is dropped as it comes. Posted in
-        order with this side's calls, so a call made after it runs after it.
-        Nothing once the link is closed.
-
-        Raises:
-            Exception: As the codec does for arguments that cannot be encoded.
-        """
+        """call() without waiting: the Result is dropped. Posted in order
+        with this side's calls. Nothing once the link is closed. Raises as
+        the codec does for arguments that cannot be encoded."""
         data = self._codec.encode(args)
         with self._lock:
             if self._closed:
@@ -256,11 +226,8 @@ class Endpoint:
 
     def close(self) -> None:
         """End this side of the link: the waiting calls raise ClosedError,
-        the home drops its objects, and the frames posted so far (a proxy's
-        close(), a Release) are put on the link before it closes; idempotent.
-        Off rt-io, returns once the link is closed: those frames are written,
-        or the other side is gone. On rt-io (the link's end, read), returns
-        at once."""
+        the home drops its objects, and the frames posted so far go out
+        first; idempotent. Off rt-io, returns once the link is closed."""
         self._end()
         if not self._io.on_thread():
             self._conn.closed.wait()
@@ -424,12 +391,10 @@ class Endpoint:
             self._io.call_soon(self._drain)
 
     def _drain(self) -> None:
-        """rt-io: the frames in the outbox as it starts onto the link, or up
-        to _END, which closes the link. A frame posted meanwhile goes in a
-        later drain, which its posting queued (_post()): a stream of posts
-        never holds rt-io from its other links and timers. A frame that fails
-        to go is lost, its error raised to rt-io, which logs it; the frames
-        behind it get a drain of their own."""
+        """rt-io: put the frames in the outbox as it starts onto the link, up
+        to _END, which closes it. A frame posted meanwhile goes in a later
+        drain, so posts never hold rt-io. A frame that fails to go is lost
+        and logged; the frames behind it get a drain of their own."""
         self._draining = False
         try:
             for _ in range(self._outbox.qsize()):

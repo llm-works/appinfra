@@ -2,12 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Scheduler: jobs run in worker processes, so the process that schedules them
-only coordinates. The home of every channel its workers use, and every
-child's link, are served there; work that held its GIL would slow every
-worker down.
-
-Its state lives on the runtime's event loop thread: the task serving the
-workers' events and each job's task both run there, so no lock guards it."""
+only coordinates. Its state lives on the runtime's event loop thread, where
+the serving task and each job's task run, so no lock guards it."""
 
 from __future__ import annotations
 
@@ -66,26 +62,13 @@ class _WorkersNeverReadyError(Exception):
 
 class Scheduler:
     """Runs jobs in worker processes, placed and scaled by a Policy. spawn()
-    returns a Task at once, waited for and cancelled as any; the job runs in
-    a worker, as a task on the worker's own runtime: a plain function on a
-    thread there, a coroutine function on its loop.
-
-    A job's function and arguments are pickled to its worker: the function is
-    defined at module level, and the arguments are small. A job given a path,
-    a key or a Lazy loads its data in the worker; one given the data has it
-    pickled through the scheduling process, which serves every worker.
+    returns a Task at once; the job runs as a task on its worker's own
+    runtime. Its function and arguments are pickled to the worker.
 
     It has no stop of its own: it stops with its runtime, or with the task
-    that made it. Its workers are told to stop then: a job no worker has yet
-    fails, and a running one ends its Task once its function has, with what
-    the function did after being told. The scheduler's stop ends no worker
-    by force: the runtime's shutdown does, for one whose job ignores its
-    stop.
-
-    It logs under its runtime's logger: its decisions on <runtime>/<name>, at
-    trace level, each job queued, placed and ended, each worker started,
-    ready, retired and ended; each worker, and the jobs it runs, on
-    <runtime>/worker-<id>. A runtime from runtime.Factory logs as runtime.
+    that made it. A job no worker has yet fails then, and a running one ends
+    its Task once its function has. It logs its decisions at trace level on
+    <runtime>/<name>, each worker on <runtime>/worker-<id>.
 
     Example:
         sched = Scheduler(rt)  # or Scheduler(rt, Policy(max_workers=8))
@@ -137,24 +120,12 @@ class Scheduler:
         done: Chan[TaskDone] | None = None,
         process: bool = False,
     ) -> Task:
-        """Run *fn*(*args*) as a job in a worker. Returns its Task, a task of
-        the scheduling runtime's: its *name*, its *done* channel, its
-        cancel(), which tells the worker to stop the job, its kill(), which
-        tells the worker to hard-stop it (the worker itself is killed for a
-        *process* job); the Task ends once
-        the job has, or at once if no worker had it yet. Its outcome is the
-        job's, cancelled or not: what the function returned or raised, or
-        StoppedError if its stop ended it.
-
-        As any task, the job stops with the task that spawned it, when that
-        task ends or is stopped. *token* is the token the job's derives from
-        instead, as for Runtime.spawn(): the job then stops with that token.
-        The scheduler's stop ends the job either way.
-
-        With *process*, the job runs on a worker process of its own, as
-        Runtime.spawn(process=True) gives a task one: started for it at once,
-        outside the policy's max_workers, given no other job, and retired as
-        the job ends. Its death fails that job alone.
+        """Run *fn*(*args*) as a job in a worker, and return its Task. Its
+        cancel() tells the worker to stop the job, its kill() to hard-stop
+        it; the Task ends once the job has, with the job's outcome, or at
+        once if no worker had it yet. *name*, *token* and *done* are as for
+        Runtime.spawn(). With *process*, the job gets a worker process of
+        its own, outside the policy's max_workers, which kill() kills.
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
@@ -189,16 +160,9 @@ class Scheduler:
     @uninterrupted
     async def _serve(self) -> None:
         """The workers' events, until stopped: each updates the state and
-        dispatches. Between events, waits no longer than the policy's next
-        check. Workers that keep ending before they are ready shut it down
-        too, with what ended the last of them; so does an error here, a
-        policy's or a worker's spawn, with that error (_shut_down()): the
-        jobs no worker has fail with it, and so does a job its stop ends.
-        Either is logged: nothing waits for this task. This task stopped,
-        the wait for an event may raise StoppedError ahead of the loop's
-        cancel: a stop, not a failure. However it ends, it ends once every
-        worker has (_until_drained()): a job's Task ends with its job, not
-        before."""
+        dispatches. Workers that keep ending before they are ready, or an
+        error here, shut the scheduler down (_shut_down()), logged. However
+        it ends, it ends once every worker has (_until_drained())."""
         try:
             self._dispatch()
             while True:
@@ -235,13 +199,9 @@ class Scheduler:
 
     async def _drain(self) -> None:
         """The workers' events once shut down, until every worker has ended:
-        a job its stopped worker still reports ends with that outcome, and
-        one whose worker ends first, with what the scheduler shut down with.
-        Nothing is placed or started any more. A cancel, the loop's as it
-        stops, ends no wait here: the jobs' Tasks wait on this. A job left
-        when it ends, an error here, fails as the scheduler did: none waits
-        for good. The error is logged here: nothing waits for the serving
-        task, to see it there."""
+        a job its worker still reports ends with that outcome, any other
+        with what the scheduler shut down with. A cancel ends no wait here:
+        the jobs' Tasks wait on this. An error here is logged."""
         try:
             while self._workers:
                 try:
@@ -280,16 +240,13 @@ class Scheduler:
         return result
 
     async def _job_cancelled(self, job: _Job) -> bool:
-        """*job*'s Task was cancelled, or killed: tell its worker to stop it,
-        or to hard-stop it, and wait until it has ended there, as any task
-        ends with its call; a job not sent to a worker yet never runs, and is
-        not waited for. A kill that comes during the wait is passed on.
+        """*job*'s Task was cancelled, or killed: tell its worker, and wait
+        until the job has ended there; one not sent to a worker yet never
+        runs. A kill that comes during the wait is passed on.
 
         Returns:
-            True if the job did something of its own once told to stop: it
-            returned, or raised an error of its own, and its Task ends with
-            that outcome. False if the stop itself ended it, or it never
-            ran: the Task ends as stopped.
+            True if the job returned or raised an error of its own once
+            told; False if the stop ended it, or it never ran.
         """
         self._tell(job)
         if job.id in self._jobs:  # Sent: its worker reports its end

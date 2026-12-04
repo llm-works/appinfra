@@ -3,18 +3,15 @@
 
 """Where the records a process task's child logs are handled in the parent.
 
-A child sends each record, pickled, as a Log frame on its run's link; rt-io
-delivers it to the runtime's relay, which hands it to the runtime logger's
-handlers (handle_record()). Those handlers do I/O (a console, a file, a
-database), so where they run is a choice (ProcessConfig.logs):
+A child sends each record as a Log frame on its run's link; rt-io delivers
+it to the relay, which hands it to the runtime logger's handlers. Where
+those run is ProcessConfig.logs:
 
-- "thread", ThreadRelay, the default: one thread for every child of the
-  runtime, started once one logs. rt-io only queues; a handler that waits
-  holds the records alone, never the links.
-- "rt-io", InlineRelay: on rt-io, no thread. A handler that waits holds
-  every link and timer of the process while it does.
+- "thread", ThreadRelay, the default: one thread for the runtime's children,
+  started once one logs; a slow handler holds the records alone
+- "rt-io", InlineRelay: on rt-io, no thread; a slow handler holds every link
 
-Internal: the runtime and its process tasks use it."""
+Internal."""
 
 from __future__ import annotations
 

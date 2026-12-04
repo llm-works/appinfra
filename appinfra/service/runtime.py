@@ -37,18 +37,11 @@ _LIVE = (State.STARTING, State.RUNNING, State.IDLE)
 
 
 class Runtime:
-    """Runs services: spawn() takes each, in any order and from any thread, and
-    runs it as one task of the appinfra.runtime Runtime this one owns: on the
-    event loop (an AsyncService), on a thread (any other service), or in a
-    process of its own (isolate=True). That task runs the service's whole
-    lifecycle (see main.py) and moves its Runner.
-
-    A service waits for its ``depends_on`` to be RUNNING before its setup().
-    A running service spawns children (Service.spawn()), whose tokens derive
-    from its own: its stop stops them, and its run, once ended, waits for
-    them before its teardown(). A child that fails leaves, as any service
-    does: its parent runs on. stop() stops services in reverse start order:
-    children before parents, dependents before what they depend on.
+    """Runs services: spawn() runs each as one task of the appinfra.runtime
+    Runtime this one owns: on the event loop (an AsyncService), on a thread,
+    or in a process of its own (isolate=True). A service waits for its
+    ``depends_on`` to be RUNNING before its setup(). stop() stops services in
+    reverse start order: children before parents, dependents first.
 
     Example:
         with Runtime(lg) as rt:
@@ -148,11 +141,10 @@ class Runtime:
     def stop_service(self, runner: Runner, timeout: float = 5.0) -> None:
         """Stop one service, its children with it, and wait up to *timeout*
         seconds until it has left; an isolated one's process still running
-        then is killed, and waited for through that.
+        then is killed.
 
         Raises:
-            ValueError: If *timeout* is negative, or the runner is not of this
-                runtime.
+            ValueError: If *timeout* is negative, or the runner is not ours.
             TimeoutError: If it has not left in time: STOPPING until it does.
         """
         _check_timeout(timeout)
@@ -203,11 +195,8 @@ class Runtime:
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop every service, last started first, each given up to *timeout*
-        seconds; one still running then is logged and the rest stop
-        regardless. A service still waiting for its dependencies never
-        starts. Then shut the runtime's tasks down
-        (appinfra.runtime.Runtime.shutdown): one still running after
-        *timeout* is hard-stopped.
+        seconds; one still running then is logged. Then shut the runtime's
+        tasks down: one still running after *timeout* is hard-stopped.
 
         Raises:
             ValueError: If *timeout* is negative.

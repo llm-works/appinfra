@@ -8,9 +8,7 @@ round-trip rate over channels between two tasks, and tasks parked for an idle
 measurement (parked()).
 
 The same coroutines run once as plain asyncio tasks on the runtime's loop and once
-spawned as runtime tasks; the difference is the runtime's: its task, the handle, the
-child token, the context the call runs in. Each coroutine parks on an event all of
-them share, so it holds nothing of its own, as an idle goroutine parks on a channel.
+spawned as runtime tasks; the difference is the runtime's.
 """
 
 from __future__ import annotations
@@ -146,10 +144,7 @@ def parked(tasks: Runtime, count: int, *, receiving: bool = False) -> Iterator[N
     """*count* tasks parked on the loop of *tasks* while the block runs, each on
     a future of its own, or with *receiving*, in arecv() on a channel of its
     own that nothing sends to; they are cancelled and ended after it.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    ValueError if *count* is less than 1."""
     arrivals = Arrivals(count)
     if receiving:
         spawned = [
@@ -168,22 +163,14 @@ def parked(tasks: Runtime, count: int, *, receiving: bool = False) -> Iterator[N
 def loop_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on the
     loop of *tasks*, and tasks per second that a cancel() of each, then a
-    wait() of each, ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    wait() of each, ends. ValueError if *count* is less than 1."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
 
 
 def loop_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on a
-    runtime of its own, and tasks per second its one shutdown() then ends:
-    it stops every task's token, which cancels the tasks, and stops the loop.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    runtime of its own, and tasks per second its one shutdown() then ends.
+    ValueError if *count* is less than 1."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=60.0)
 
 
@@ -225,11 +212,7 @@ def loop_round_trip_rate(tasks: Runtime, count: int) -> float:
 def loop_cost(tasks: Runtime, count: int) -> TaskCost:
     """The cost of a parked task on the loop of *tasks*, over *count* coroutines
     run once as plain asyncio tasks and once as runtime tasks, each measured
-    warmed (bytes_per_warmed()).
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    warmed (bytes_per_warmed()). ValueError if *count* is less than 1."""
     end = functools.partial(_end, tasks)
     plain, parked = bytes_per_warmed(lambda: _start_plain(tasks, count), end, count)
     end(parked)

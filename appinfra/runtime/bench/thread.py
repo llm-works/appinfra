@@ -7,9 +7,8 @@ a plain thread takes and the part the runtime adds, the rate tasks spawn and end
 and the round-trip rate over channels between two tasks, sync on both sides.
 
 The same function runs once on plain threads and once spawned as runtime tasks;
-the difference is the runtime's: its task, the handle, the child token, the
-context the call runs in. tracemalloc sees Python's allocations only: a thread's
-stack, which the OS maps for it, is not counted in either.
+the difference is the runtime's. tracemalloc sees Python's allocations only: a
+thread's stack is not counted in either.
 """
 
 from __future__ import annotations
@@ -130,11 +129,7 @@ def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
 def thread_cost(tasks: Runtime, count: int) -> TaskCost:
     """The cost of a parked thread task on *tasks*, over *count* threads run
     once as plain threads and once as runtime tasks, each measured warmed
-    (bytes_per_warmed()).
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    (bytes_per_warmed()). ValueError if *count* is less than 1."""
     plain, parked = bytes_per_warmed(lambda: _start_plain(count), _end, count)
     _end(parked)
     start = functools.partial(_start_tasks, tasks, count)
@@ -147,22 +142,14 @@ def thread_cost(tasks: Runtime, count: int) -> TaskCost:
 def thread_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Thread tasks per second spawned and running, over *count* parked on
     *tasks*, and tasks per second that a cancel() of each, then a wait() of
-    each, ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    each, ends. ValueError if *count* is less than 1."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
 
 
 def thread_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Thread tasks per second spawned and running, over *count* parked on a
-    runtime of its own, and tasks per second its one shutdown() then ends: it
-    stops every task's token and waits for each thread to return.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    runtime of its own, and tasks per second its one shutdown() then ends.
+    ValueError if *count* is less than 1."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=60.0)
 
 

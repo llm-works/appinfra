@@ -5,23 +5,15 @@
 link, the runtime's logger, and the Chans in its arguments. The function
 and its arguments go to the child as always, pickled by multiprocessing.
 
-Every run has a link, made as it starts: the task's control frames cross it
-(Stop to the child; the child's records as Log frames, and its Report, last,
-back), beside the frames of the Chans in the arguments. Such a Chan
-pickles, during the start only, as a reference registered at the home of the
-run's link, and is rebuilt in the child as a proxy over it. The logger
-crosses to every child, as the config of one whose records go back over the
-link, to the runtime's relay, which hands them to the runtime logger's
-handlers (relay.py).
+Every run has a link, made as it starts: Stop goes to the child; its log
+records and, last, its Report come back, beside the frames of the Chans in
+the arguments. Such a Chan pickles, during the start only, as a reference
+at the link's home, and is rebuilt in the child as a proxy. The logger
+crosses as the config of one whose records go back over the link (relay.py).
 
-Multiprocessing rebuilds the arguments before the child's main runs: the
-first reference rebuilt there starts the child's rt-io and opens the child's
-end of the link on it, which it carries with the logger's config (pickled
-once, the others refer to it); else the child's main opens it. The child
-makes one logger from the config, whichever needs it first: its link or its
-task. Here, the link is served by the runtime's rt-io.
-
-Internal: the process task uses it."""
+The first reference multiprocessing rebuilds in the child starts its rt-io
+and opens its end of the link; else the child's main does. Internal: the
+process task uses it."""
 
 from __future__ import annotations
 
@@ -395,12 +387,9 @@ def child_io() -> IO:
 
 def read_sent() -> None:
     """In the child, its link open: return once rt-io has read what the
-    parent sent so far, so a Stop sent before the child started, or the
-    parent's end closed, has stopped the token. Two rounds: the first
-    registers the link's connection; the call it queues wakes the second,
-    whose select sees what the socket holds, handled before that call runs.
-    The Stop arrives whole: it is the only frame the parent sends before the
-    call runs, written in one piece on a link carrying nothing else."""
+    parent sent so far, so a Stop sent before the child started has stopped
+    the token. Two rounds of rt-io: the first registers the link's
+    connection, the second reads what the socket holds."""
     io = _Child.io
     assert io is not None  # open_child() made it
     read = threading.Event()

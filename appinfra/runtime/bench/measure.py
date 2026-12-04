@@ -116,11 +116,7 @@ def spawn_parked(
 ) -> list[Task]:
     """*count* tasks from *spawn*, each parked once *arrived* returns. If a
     spawn or *arrived* fails, the tasks already spawned are cancelled and ended
-    before the error leaves: nothing else holds them.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    before the error leaves. ValueError if *count* is less than 1."""
     check_count(count)
     spawned: list[Task] = []
     try:
@@ -138,12 +134,8 @@ def spawn_and_cancel_rates(
     tasks: Runtime, count: int, spawn_parked: SpawnParked
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
-    parks on *tasks*, and tasks per second that cancel_all() ends: a cancel()
-    of each, then a wait() of each.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    parks on *tasks*, and tasks per second that cancel_all() ends.
+    ValueError if *count* is less than 1."""
     spawned, spawn = spawn_parked(tasks, count)
     began = time.perf_counter()
     cancel_all(spawned)
@@ -155,11 +147,7 @@ def spawn_and_stop_rates(
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
     parks on a runtime of its own, and tasks per second its one shutdown(),
-    given *timeout*, then ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    given *timeout*, then ends. ValueError if *count* is less than 1."""
     with Runtime(lg) as rt:
         _, spawn = spawn_parked(rt, count)
         began = time.perf_counter()
@@ -219,19 +207,10 @@ def bytes_per_warmed(
     start: Callable[[], T], end: Callable[[T], object], count: int
 ) -> tuple[float, T]:
     """bytes_per() of *start*, after one run of *start* and *end* that is not
-    measured. The containers the items go into (asyncio's set of tasks, a
-    runtime's table) grow in steps and never shrink: a measured run that pays
-    for a step costs tens of bytes more per item than one that does not, and
-    which run pays depends on what ran before. Warmed, none does.
-
-    The warm-up is traced too: a table it drains does not shrink, so the
-    measured run may still replace it, and the new table is only offset by
-    freeing the old one if the old one was traced. A session the caller
-    started stays theirs.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    measured. The containers the items go into grow in steps and never
+    shrink: unwarmed, a run that pays for a step costs tens of bytes more
+    per item. The warm-up is traced too, so a table the measured run
+    replaces is offset. ValueError if *count* is less than 1."""
     check_count(count)
     owned = not tracemalloc.is_tracing()
     if owned:

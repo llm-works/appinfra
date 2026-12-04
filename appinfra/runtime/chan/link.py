@@ -28,19 +28,10 @@ Frames:
     Answer   parent -> child the answer to the Ask of the same seq: a value,
                              or why there is none
 
-A frame's payload (Call.args, Result.value and Result.error, Return.value)
-crosses as bytes, encoded by the Codec of the side that sends
-it, and decoded by the side that uses it. Only the payload: a payload that
-cannot be decoded fails its own call, while the frame itself, with the call
-it answers, still arrives. Every other field is a plain int, str, float or
-bool, which any side can rebuild: a frame's own pickling never fails at the
-receiver, where the link would have to drop it, leaving its caller waiting.
-
-The link itself is an AF_UNIX socketpair, one end per process, each served
-by its process's rt-io as a framed connection (runtime/io.py): a frame is
-one pickled dataclass above.
-
-Internal: callers use the objects, never the link."""
+A frame's payload crosses as bytes, encoded by the sender's Codec: one that
+cannot be decoded fails its own call, while the frame, of plain fields only,
+still arrives. The link is an AF_UNIX socketpair served by each process's
+rt-io (runtime/io.py). Internal: callers use the objects, never the link."""
 
 from __future__ import annotations
 

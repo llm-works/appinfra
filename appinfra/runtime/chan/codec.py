@@ -5,22 +5,15 @@
 as references to their homes, so the side that decodes gets the same Chan,
 not a copy.
 
-A Chan homed on the side that encodes crosses as ("h", id), its id at that
-home, and arrives as a proxy of it: one proxy per id while it lives. A proxy
-of this link crosses as ("b", id), going back to its home, and arrives as
-the Chan itself. A proxy of another link would need relaying through this
-process, and a Chan made with process=False cannot cross at all: both
-refused.
+A Chan homed on the side that encodes crosses as ("h", id) and arrives as a
+proxy, one per id; a proxy of this link crosses as ("b", id) and arrives as
+the Chan itself. A proxy of another link, and a Chan made with
+process=False, are refused.
 
-Each ("h", id) is a handing over the home counts (Home.register()), and the
-side that decodes it counts the ones it received, per proxy: once that proxy
-is gone, a Release of that many lets the home drop the Chan. An encoding
-that fails hands nothing over: what it registered is counted back.
-
-Release races no reference to the same Chan: a value holds its proxies until
-its frame is posted, frames go out in the order posted (one outbox per
-endpoint), and the other side decodes each frame on its reader, in the order
-they come, before it reads the Release behind them."""
+Each ("h", id) is a handing over the home counts (Home.register()); the
+decoding side counts what it received per proxy, and once the proxy is gone
+a Release of that many lets the home drop the Chan. Frames are posted and
+decoded in order, so a Release never overtakes a reference."""
 
 from __future__ import annotations
 
@@ -89,14 +82,12 @@ class LinkCodec(Codec):
     def encode(self, value: Any) -> bytes:
         """*value* as bytes, its Chans as references. An encoding that
         fails hands nothing over: the Chans it registered are counted back.
-        So does one longer than a frame can carry: it fails here, not as its
-        frame is sent, where what it registered would stay at its home.
 
         Raises:
             TypeError: If *value* holds a Chan made with process=False, or a
                 proxy of another link.
             ValueError: If the encoding is longer than MAX_PAYLOAD.
-            Exception: As pickle.dumps(), for a value that cannot be encoded.
+            Exception: As pickle.dumps().
         """
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, self)

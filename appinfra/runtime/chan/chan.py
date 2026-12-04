@@ -27,43 +27,19 @@ class Chan(Generic[T]):
     runtime's loop alike: a thread task calls ``send()``/``recv()``, a loop task
     awaits ``asend()``/``arecv()``, and either end can be either kind.
 
-    A send waits while the buffer holds *capacity* values; a receive waits
-    while it is empty. With capacity 0 there is no buffer: a send waits until a
-    receiver takes the value, and a receive until a sender hands one over.
-    With capacity None the buffer has no bound and a send never waits, for
-    senders that must not: a callback, or sync code on the loop. Nothing then
-    holds a fast sender back; its values pile up until received. Values are
-    received in the order sent; waiting senders and receivers are served in
-    the order they came.
+    *capacity* is the buffer: 0 hands each value over directly, None has no
+    bound, and a send then never waits. Values are received in the order
+    sent. ``close()`` ends the channel: a receive drains the buffer, then
+    raises ClosedError, where iteration ends; a send raises ClosedError.
 
-    ``close()`` ends the channel. A receive still gets the buffered values,
-    then raises ClosedError; iteration (``for``, ``async for``) ends there. A
-    send raises ClosedError.
+    A wait ends with StoppedError when the calling task's token stops, and
+    with TimeoutError after *timeout*; a call that can complete at once
+    still does. On an event loop's thread, ``send()`` and ``recv()`` take
+    only ``timeout=0``: coroutines await ``asend()``/``arecv()``.
 
-    A call that has to wait ends when the token of the task it runs in is
-    stopped, with StoppedError. Only waiting is refused: a call that can
-    complete at once does, so a stopped task can still drain a channel. A
-    *timeout* bounds the wait (TimeoutError); 0 means do not wait, and a
-    negative one, which Python gives no one meaning, is refused (ValueError).
-
-    On an event loop's thread, ``send()`` and ``recv()`` take only
-    ``timeout=0``, whatever the channel holds: a wait there would block the
-    loop, and refusing only the calls that happen to wait would make the error
-    depend on timing. Coroutines await ``asend()``/``arecv()``; sync code the
-    loop runs uses ``timeout=0``. A send on an unbounded channel is the
-    exception: it never waits, so it is allowed with any timeout.
-
-    A channel can also be handed to a process task, and used there as here.
-    A value is copied only as it crosses to another process: a receiver in
-    the channel's own process gets the value itself, as sent; one in another
-    process gets a copy, pickled as the value crosses. A value that cannot be
-    pickled fails there: the receiver in the other process gets
-    pickle.PicklingError, and the value is lost; its sender is not told. A
-    channel inside a value stays itself, a reference as in Go.
-    ``Chan(n, process=False)`` stays in the process that made it: handing it
-    to a process task, or sending it to one inside a value, raises TypeError.
-    A channel is pickled only on its way to a process task: any other
-    pickling raises TypeError.
+    A channel handed to a process task works there as here: a value is
+    pickled only as it crosses to another process. ``Chan(n, process=False)``
+    stays in its process. Details: docs/api/runtime.md.
     """
 
     __slots__ = (
@@ -81,12 +57,8 @@ class Chan(Generic[T]):
 
     def __init__(self, capacity: int | None, *, process: bool = True) -> None:
         """A channel buffering up to *capacity* values; 0 for none, None for
-        no bound. With *process* False it cannot be handed to a process task:
-        for one meant to stay local, so that its crossing raises.
-
-        Raises:
-            ValueError: If *capacity* is negative.
-        """
+        no bound. With *process* False it cannot be handed to a process task.
+        ValueError if *capacity* is negative."""
         if capacity is not None and capacity < 0:
             raise ValueError(f"capacity must be 0 or more, or None, not {capacity}")
         self._process = process
@@ -241,14 +213,9 @@ class Chan(Generic[T]):
             raise StopAsyncIteration from None
 
     def __reduce__(self) -> tuple[Any, ...]:
-        """A channel in a process task's arguments, as the runtime starts its
-        child: a reference to it, given by the start under way on this thread
-        (crossing.py). Refused anywhere else.
-
-        Raises:
-            TypeError: For a channel made with process=False, or with no start
-                under way.
-        """
+        """Pickle as a reference, given by the process task start under way
+        on this thread (crossing.py). TypeError with no start under way, or
+        for a channel made with process=False."""
         if not self._process:
             raise TypeError(_LOCAL_ONLY)
         reference = getattr(_starting, "reference", None)
@@ -451,16 +418,8 @@ _LOCAL_ONLY = (
 
 def _copied(value: Any) -> Any:
     """A copy of *value*, as it would cross to another process: pickled and
-    unpickled, the channels in it kept as themselves. For a sender that has
-    to know now whether a value can cross: a receiver in another process
-    would fail on it, and its sender is not told.
-
-    Raises:
-        TypeError: If *value* holds a channel made with process=False; and as
-            pickle.dumps() for a value it cannot pickle.
-        Exception: As pickle.loads(), for a value that pickles but cannot be
-            unpickled.
-    """
+    unpickled, the channels in it kept as themselves. Raises as pickle does,
+    and TypeError for a channel made with process=False."""
     refs: list[Chan[Any]] = []
     buffer = io.BytesIO()
     _Copier(buffer, refs).dump(value)
@@ -568,14 +527,8 @@ def _check_timeout(timeout: float | None) -> None:
 
 def _check_off_loop(timeout: float | None, call: str) -> None:
     """Refuse a negative *timeout*, and a blocking call that may wait on an
-    event loop's thread, whether or not it would: only timeout=0 is sure not to
-    block the loop.
-
-    _get_running_loop() returns None off a loop, where get_running_loop()
-    raises: thread tasks, the common case, pay no exception. It is private, but
-    exported in asyncio.__all__ and used by anyio and uvloop; should it go,
-    get_running_loop() in a try gives the same answer at the cost of an
-    exception."""
+    event loop's thread. _get_running_loop() returns None off a loop, where
+    get_running_loop() raises: thread tasks pay no exception."""
     _check_valid(timeout)
     if timeout == 0:
         return

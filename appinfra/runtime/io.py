@@ -3,23 +3,15 @@
 
 """rt-io: one thread that serves a process's runtime communication.
 
-A selector waits on every connection the thread serves, on the descriptors
-it watches until readable (a child's sentinel, as it exits), and on timers. A
-connection (Conn) carries frames, each a 4-byte big-endian length and its
-payload, over a non-blocking stream socket, an AF_UNIX socketpair end:
-written as the socket takes them, read and reassembled as bytes come. Its
-frames and its end go to callbacks on the thread, each given the connection,
-which must not block: the thread is every connection's, and a callback that
-waits holds them all. A frame can come before IO.open() has returned, so a
-callback answers on the connection it is given.
+A selector waits on its connections, on descriptors watched until readable
+(a child's sentinel), and on timers. A connection (Conn) carries frames, a
+4-byte big-endian length and a payload, over a non-blocking AF_UNIX socket.
+Frames and a connection's end go to callbacks on the thread, which must not
+block: a callback that waits holds every connection.
 
-Any thread may send, close, and set timers: what touches the selector, the
-sockets or the timer heap runs on the thread, handed to it through a queue
-that never blocks and a wake socket. A sender off the thread waits while its
-connection holds more than HIGH_WATER bytes not yet written, the
-backpressure a slow peer puts on it; on the thread, a send never waits.
-
-Internal: the runtime's links and process tasks are built on it."""
+Any thread may send, close and set timers: the work is handed to the thread
+through a queue and a wake socket. A sender off the thread waits while its
+connection holds more than HIGH_WATER unwritten bytes. Internal."""
 
 from __future__ import annotations
 
@@ -206,14 +198,8 @@ class IO:
 
     def at_shut(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Run *fn* once the thread ends, on it, after every connection and
-        watch is shut; from any thread. Once it has ended, *fn* runs now, on
-        the caller's. For what a timer would end, which the thread's end
-        drops.
-
-        Returns:
-            A function that unregisters *fn*, from any thread; it does nothing
-            once *fn* has run or is running.
-        """
+        watch is shut; now, on the caller's thread, if it has ended. Returns
+        a function that unregisters *fn*."""
         key = object()
         with self._lock:
             if self._at_shut is not None:
@@ -563,13 +549,9 @@ class Conn:
         del buf[:start]
 
     def _on_writable(self) -> None:
-        """Thread: write queued bytes until the socket takes no more. Each
-        write gathers up to _GATHER chunks in one call, a frame's header with
-        its payload: a frame queued while nothing else is, small enough for
-        the socket's buffer, reaches the peer in one write, whole. Otherwise
-        a write can end anywhere in a frame (one sent while earlier ones are
-        written, a buffer that fills, a frame larger than it), and the
-        peer's reads reassemble it."""
+        """Thread: write queued bytes until the socket takes no more, up to
+        _GATHER chunks per write, a frame's header with its payload. A write
+        can end anywhere in a frame: the peer's reads reassemble it."""
         written = 0
         while self._out:
             # Indexing, not iterating: send() appends from other threads

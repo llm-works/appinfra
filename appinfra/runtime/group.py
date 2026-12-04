@@ -31,10 +31,8 @@ class Group:
     waits for a slot, try_spawn() refuses. The first task to fail stops the
     others, as soon as its end is seen, and wait() raises its error.
 
-    The tasks derive their tokens as the *spawner*'s spawn() does: from the
-    calling task's, so a stop of the caller stops them, and its wait() ends
-    with StoppedError. A group is waited for once: spawn() refuses after
-    wait(). spawn() and wait() block: from a coroutine, run them off the loop.
+    A stop of the calling task stops them. A group is waited for once.
+    spawn() and wait() block: from a coroutine, run them off the loop.
 
     Example:
         g = Group(this_task(), limit=8)
@@ -239,15 +237,10 @@ class _Request:
 
 
 class _Owner:
-    """The group's own task and its state, which that task alone touches:
-    the tasks it started, their order, results, the first error. The one
-    field read elsewhere is *outcome*: written before *finished* is closed,
-    and read by wait() only once it is.
-
-    A task stopped before it finished (with its caller, or before it ever
-    ran) leaves the rest to whoever receives its end: that caller then owns
-    the state, takes the ends of the tasks still running, and finishes. One
-    that cannot finish in time hands the end on, for the next caller."""
+    """The group's own task and its state, which that task alone touches.
+    *outcome* is written before *finished* is closed, and read by wait()
+    only once it is. A task stopped before it finished leaves the rest to
+    whoever receives its end: that caller then owns the state."""
 
     def __init__(
         self,

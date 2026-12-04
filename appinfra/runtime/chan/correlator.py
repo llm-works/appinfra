@@ -24,11 +24,7 @@ class Correlator(Generic[M]):
     The caller owns the transport: *send* puts a message on it, and whatever
     reads it hands each arrival to deliver(). A message whose key a submit()
     or stream() waits on goes to that call; any other goes to the inbox that
-    recv() reads. The Correlator knows nothing of the messages' format: *key*,
-    *failed* and *final* read it.
-
-    Where both ends can hold Chans, a reply Chan in the request does the same
-    with no keys at all.
+    recv() reads. *key*, *failed* and *final* read the messages' format.
     """
 
     def __init__(

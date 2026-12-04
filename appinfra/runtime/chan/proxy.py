@@ -37,24 +37,14 @@ class _ChanProxy(Chan[T]):
     The values and the waiters exist once, at the home, so a proxy keeps the
     Chan's semantics: capacity 0, many senders and receivers, close.
 
-    A send's value is encoded here, so a value that cannot cross fails here,
-    and the home stores a copy. A timeout is kept at the home: a call that
-    timed out took nothing. A stop of the task ends only a wait, as at the
-    home, so a stopped task can still drain: a call the home completes
-    at once does, one that waits there raises StoppedError. A call left
-    before its answer (a cancel, an interrupt) is cancelled at the home, and
-    a value it had received is given back, to be received again in its send
-    order. A loop task cancelled thus leaves every call through a proxy at
-    once: unlike the Chan's own at its home, a proxy's arecv() always awaits
-    the home.
-    A link that ends closes every proxy on it: their calls raise ClosedError.
+    A send's value is encoded here, so one that cannot cross fails here. A
+    call left before its answer is cancelled at the home, and a value it had
+    received is given back, to be received again in its send order. A link
+    that ends closes every proxy on it: their calls raise ClosedError.
 
     On an event loop's thread, ``send()``, ``recv()`` and ``len()`` are
-    refused, timeout=0 too: each waits for the home's answer on the link.
-    Coroutines await ``asend()``/``arecv()``. ``close()`` waits for nothing:
-    it is posted to the home, before the calls this process makes after it.
-    A select cannot wait on a proxy (TypeError there): its cases are decided
-    at the home, and a select completes exactly one of its own."""
+    refused, timeout=0 too: each waits for the home's answer. A select
+    cannot wait on a proxy (TypeError)."""
 
     # __weakref__: the link codec keeps one proxy per object while it lives
     __slots__ = ("_endpoint", "_object_id", "__weakref__")

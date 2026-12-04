@@ -70,12 +70,10 @@ class TaskContext:
     Attributes:
         id: The id the runtime assigned it.
         name: spawn()'s name, None without one.
-        lg: Its logger: the runtime's own, shared by every task, or one
-            derived from it for this task when spawn() was given derive_lg.
-            In a process task's child, a logger of the same name whose
-            records the parent's handlers emit.
+        lg: Its logger: the runtime's, or one derived with spawn()'s
+            derive_lg.
         token: Its token: stopped when the task is cancelled or the runtime
-            stops.
+            shuts down.
     """
 
     id: int
@@ -99,14 +97,10 @@ class TaskContext:
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task on the runtime this one runs on, as
-        Runtime.spawn() does. Its token derives from this task's, whichever
-        thread makes the call: when this task ends or is cancelled, the
-        spawned task is told to stop. This task does not wait for it to end.
-
-        In a process task's child, the task spawns on a runtime of the
-        child's own, made on the first spawn: its tasks run in the child,
-        take their ids from the root runtime, and are stopped and waited for
-        as the call ends; it starts no process of its own.
+        Runtime.spawn() does. Its token derives from this task's: it is told
+        to stop when this task ends or is cancelled. In a process task's
+        child it runs on a runtime of the child's own, which starts no
+        process.
 
         Raises:
             RuntimeError: In a context made by hand, with no runtime; and as
@@ -143,10 +137,7 @@ def _running() -> _Running | None:
 
 
 def this_task() -> TaskContext:
-    """The task the caller runs in: its id, name, logger and token. Each task
-    runs in a context of its own (contextvars), so the answer is the
-    caller's task wherever below its function the call is made: on a thread,
-    on the loop, or in a process task's child.
+    """The task the caller runs in: its id, name, logger and token.
 
     Raises:
         RuntimeError: If called outside a task.
@@ -165,12 +156,9 @@ def _in_task(t: _Task) -> bool:
 
 
 def _past_own_frames(e: BaseException, task: _Task) -> TracebackType | None:
-    """*e*'s traceback from its first frame that is not one of *task*'s own
-    methods, set on *e* as well; the frames left out are cleared, but for
-    the one still running. Those frames hold the task (``self``) and the
-    call's arguments: kept with the task's error, directly or through the
-    call's frame linking back to them (f_back), they would make a cycle that
-    holds the arguments until the cyclic GC runs."""
+    """*e*'s traceback past *task*'s own frames, set on *e* as well; those
+    frames are cleared. Kept with the task's error, they would hold the task
+    and the call's arguments in a cycle until the cyclic GC runs."""
     own = _own_codes(type(task))
     tb = e.__traceback__
     while tb is not None and tb.tb_frame.f_code in own:
@@ -260,12 +248,7 @@ class Task:
     _t: _Task
 
     def __init__(self) -> None:
-        """Refused: a Task comes from Runtime.spawn(), as re.Match from a
-        pattern.
-
-        Raises:
-            TypeError: Always.
-        """
+        """Refused with TypeError: a Task comes from Runtime.spawn()."""
         raise TypeError("a Task comes from Runtime.spawn()")
 
     @classmethod
@@ -287,19 +270,14 @@ class Task:
         return self._t.name
 
     def wait(self, timeout: float | None = None) -> Any:
-        """Wait up to *timeout* seconds for the task to end. A *timeout* of 0
-        waits for nothing, and is allowed on the runtime's loop.
-
-        Returns:
-            What the task's function returned.
+        """Wait up to *timeout* seconds for the task to end, and return what
+        its function returned. A *timeout* of 0 waits for nothing.
 
         Raises:
             RuntimeError: If the task is detached, or the wait would block the
                 runtime's loop or the task's own thread.
             TimeoutError: If the task is still running after *timeout*.
-            StoppedError: If the task was stopped before it returned: its call
-                was skipped, cancelled, or ended by a wait the stop ended. A
-                function that sees the stop and returns gives its result.
+            StoppedError: If the task was stopped before it returned.
             BaseException: Whatever the task's function raised.
         """
         return self._rt._wait(self._t, timeout)
@@ -313,13 +291,10 @@ class Task:
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the task to end, whatever its
-        outcome: that is wait()'s to give. A detached task is joined as any.
-        A *timeout* of 0 answers at once, and is allowed on the runtime's
-        loop.
+        outcome; a detached task too. A *timeout* of 0 answers at once.
 
         Returns:
-            True once the task has ended, False if it is still running after
-            *timeout*.
+            True once the task has ended, False if it is still running.
 
         Raises:
             RuntimeError: If the wait would block the runtime's loop or the
@@ -347,13 +322,10 @@ class Task:
         return self
 
     def kill(self) -> Task:
-        """The hard stop, for a function that did not comply with its stop:
-        stop the task's token and end its call; returns at once. A process is
-        sent SIGKILL. An async function is interrupted where it awaits, also
-        one that is @uninterrupted or handling a cancel. A function on a
-        thread has TaskKilled raised in it: at once in Python code, and when
-        the call returns if it is inside a blocking one. A function that
-        intercepts this as well keeps running. Nothing on an ended task.
+        """The hard stop: stop the task's token and end its call; returns at
+        once. A process is sent SIGKILL, an async function is interrupted
+        where it awaits, a function on a thread has TaskKilled raised in it
+        (inside a blocking call, when that returns).
 
         Returns:
             The task, to wait for its end: ``task.kill().join(5)``.
@@ -384,21 +356,13 @@ class Task:
         self._rt._detach(self._t)
 
     def _when_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Call *fn* once the task has ended; at once, on the caller's
-        thread, if it has ended already. For the runtime's own, which acts
-        on an end where it happens (an await's wake): user code waits with
-        join(), or takes the end from a done Chan.
-
-        *fn* runs on the thread the task ends on: its own, the loop's, or
-        the runtime's I/O thread for a process task; before join(), wait()
-        and alive() report the end, and before it is sent on a done Chan. It
-        must be short, and neither block nor raise: an
-        error it raises as the task ends is logged, and the functions
-        registered after it and that send still follow.
+        """Call *fn* once the task has ended, on the thread it ends on, before
+        join(), wait() and alive() report the end; at once, on the caller's
+        thread, if it has ended already. *fn* must be short, and neither
+        block nor raise: an error is logged. For the runtime's own use.
 
         Returns:
-            A function that unregisters *fn*. It does nothing once *fn* was
-            called, and calling it twice is harmless.
+            A function that unregisters *fn*; harmless once *fn* was called.
         """
         return self._rt._when_ended(self._t, fn)
 
@@ -461,24 +425,16 @@ def _label(task_id: int, name: str | None) -> str:
 
 
 class _Task(ABC):
-    """One call of a function, run once.
+    """One call of a function, run once, in a copy of the spawner's
+    contextvars. Its token derives from the spawning task's or the
+    runtime's, and stops when the call ends.
 
-    Its token derives from the token of the task that spawned it, or from the
-    runtime's; it stops when the call ends, and leaves its parent's tree then.
-    A failure ends this task only. A task is not restarted.
+    A task ended by its stop has no result: its call was skipped, or ended
+    with one of *stop_signals* while its token was stopped. The same signal
+    with the token running is a failure.
 
-    A task ended by its stop has no result. Its call was skipped, or ended
-    with the stop's own signal (*stop_signals*) while its token was stopped;
-    the same signal raised while the token runs is a failure. A function that
-    sees the stop and returns ends with its result.
-
-    It runs in a copy of the spawner's contextvars, taken as it is made, as
-    asyncio's create_task() and to_thread() do: it sees the spawner's values,
-    and what it sets stays its own.
-
-    The runtime uses what has no underscore. It sets *ended*, *detached*,
-    *wakes* and *done_chan* under its lock; the task sets the outcome before
-    it reports its end.
+    The runtime sets *ended*, *detached*, *wakes* and *done_chan* under its
+    lock; the task sets the outcome before it reports its end.
     """
 
     # Slots, not an instance dict: a runtime holds one of these per task
@@ -517,17 +473,8 @@ class _Task(ABC):
         args: tuple[Any, ...],
         token: StopToken,
     ) -> None:
-        """Initialize task, on the spawner's thread.
-
-        Args:
-            lg: The task's logger, as this_task() returns it in the call.
-            on_end: The runtime's report of the end, once the call has ended.
-            task_id: The id the runtime assigned.
-            name: spawn()'s name, if one was given.
-            fn: The function to call.
-            args: Its arguments.
-            token: The task's token, derived from its parent's.
-        """
+        """Initialize task, on the spawner's thread: *on_end* is the
+        runtime's, called once the call has ended."""
         self.id = task_id
         self.name = name
         self.token = token
@@ -598,12 +545,8 @@ class _Task(ABC):
         """True while the call has not ended."""
 
     def process_detail(self) -> ProcessDetail:
-        """The child of a process task, which overrides this; reached through
-        Task.process, which only a process task has.
-
-        Raises:
-            TypeError: For a task of another kind.
-        """
+        """The child of a process task, which overrides this; TypeError for
+        a task of another kind."""
         raise TypeError(f"task {self.id} runs as {self.kind.value}, not a process")
 
     def _raised(self, e: BaseException) -> None:

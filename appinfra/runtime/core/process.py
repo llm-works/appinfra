@@ -63,31 +63,16 @@ _PRELOADED: Final = __package__.split(".")[0]
 
 
 class _ProcessTask(_Task):
-    """Calls a function in a child process, started with the runtime's start
-    method (ProcessConfig): the function and its arguments are pickled, and
-    the function is found by import in the child. A thread of the parent's
-    starts the child and hands it to rt-io, then ends: rt-io watches the
-    child's sentinel and the run's link, and ends the task once the child has
-    exited, the link has ended and the records it logged are handled. While
-    its child runs, a task holds no thread here. A hard stop sends the child
-    SIGKILL.
+    """Calls a function in a child process: the function and its arguments
+    are pickled. A thread starts the child and hands it to rt-io, which ends
+    the task once the child has exited, its link has ended and its log
+    records are handled. A hard stop sends the child SIGKILL.
 
-    The child runs the call as a thread task of its own, inline: this_task()
-    works there, with this task's id and name. Every run has a link to the
-    child, served by rt-io on both sides (chan/crossing.py): its token stops
-    when this task's does, on a Stop frame, or when the link ends, so a child
-    outliving its parent stops. The outcome comes back as the child's last
-    frame, a Report: the result, the exception with the child's traceback as
-    a note (PEP 678), which, unlike a cause, survives any later pickling, as
-    a done channel's in another process, or the stop. A child that exits
-    without one fails the task with ProcessExitError, unless the task was
-    stopped.
-
-    The runtime's logger, *lg*, is carried to every child: the child's task
-    logs through a logger of the same name, or one derived from it with
-    *derive_lg*, whose records *lg* emits here. A Chan in the arguments
-    pickles, as the child starts, as a reference over the run's
-    link, and arrives in the child as a proxy.
+    The child runs the call as a thread task, inline, with this task's id
+    and name. Its token stops when this task's does, or when the link ends.
+    The outcome comes back as the child's last frame: the result, or the
+    exception with the child's traceback as a note. A child that exits
+    without one fails the task with ProcessExitError, unless it was stopped.
     """
 
     __slots__ = (
@@ -129,13 +114,9 @@ class _ProcessTask(_Task):
         token: StopToken,
         derive_lg: str | None,
     ) -> None:
-        """Initialize task, logging to the runtime's *lg*, the link to its
-        child served by the runtime's *io*, the child's records handled by
-        the runtime's *relay* and its Asks answered by the runtime's
-        *answer*, the call spawning on *spawner* in the child, its child
-        started and forced to end as *config* says, its call logging through
-        a logger derived from *lg* with the suffix *derive_lg*, or through
-        *lg*'s name without one; see _Task."""
+        """Initialize task: *io* serves the link to its child, *relay*
+        handles the child's records, *answer* its Asks; the call spawns on
+        *spawner* in the child. See _Task."""
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._lg = lg
         self._io = io
@@ -410,12 +391,9 @@ def _kill(process: BaseProcess | None) -> None:
 @functools.cache
 def _preload(ctx: Any) -> None:
     """Have the fork server import, before it forks a child, the main module
-    and every module of _PRELOADED this process has imported by now; once per
-    process. Each child then shares them with the others instead of importing
-    its own copy: Python before 3.13.8, and 3.14.0, never hands the server the
-    main module's path, nor does any version for a main module run with -m, so
-    a child would import the main module, and all it imports, alone.
-    Process-wide, and replacing a preload the application set; it takes
+    and every module of _PRELOADED this process has imported; once per
+    process. Children then share them instead of each importing its own
+    copy. Process-wide, replacing a preload the application set; it takes
     effect only before the server starts."""
     root = _PRELOADED
     # A copy: another thread importing would change the dict mid-iteration
@@ -430,17 +408,12 @@ def _child(
     linked: Linked,
     spawner: _ChildSpawner,
 ) -> None:
-    """The child's main: run the call, the task's id, name, function and
-    arguments, as a thread task, inline (an async function through
-    _on_loop()), and report its outcome, last, on
-    the run's link (*linked*), opened here unless a Chan in the arguments
-    opened it; its token stops on a Stop frame or the link's end. The task
-    logs through the logger *lg_carry* carries, derived with its suffix if it
-    has one, and spawns on *spawner*: the tasks it spawned are stopped and
-    waited for before the report. What the parent sent before the child
-    started is read before the call: the runtime's stop signals a child
-    before it forces it, so a child its stop forced before it was started
-    skips the call, as one whose parent is gone does."""
+    """The child's main: run the call as a thread task, inline (an async
+    function through _on_loop()), and report its outcome, last, on the run's
+    link (*linked*). Its token stops on a Stop frame or the link's end; a
+    Stop sent before the child started is read before the call, which is
+    then skipped. The tasks it spawned are stopped and waited for before the
+    report."""
     _, token = open_child(linked)
     read_sent()
     carried, _ = lg_carry

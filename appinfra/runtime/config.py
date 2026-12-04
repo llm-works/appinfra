@@ -27,15 +27,11 @@ class ProcessConfig:
     """How a runtime's process tasks start and log.
 
     Attributes:
-        method: The multiprocessing start method of each child: forkserver
-            forks it from a server that imported the main module once, spawn
-            starts a fresh interpreter that imports it again.
-        logs: Where the records the children log are handled: "thread", on
-            a thread of the runtime's own, started once one logs; "rt-io", on
-            rt-io, which then waits for the logger's handlers, and every link
-            with it.
+        method: The multiprocessing start method of each child.
+        logs: Where the children's log records are handled: "thread", on a
+            thread of the runtime's own, or "rt-io" (see relay.py).
         task_ids: How many task ids a child takes from the root runtime at
-            a time, for the tasks it spawns: one request to the root per range.
+            a time, for the tasks it spawns.
     """
 
     method: str = "forkserver"
@@ -88,12 +84,7 @@ class Config:
         """The config a section gives, a key left out keeping its default:
         process.method, process.logs, process.task_ids and stop_timeout, a
         duration as seconds or a string such as "500ms", "2s" or "1m30s".
-        Every key the section accepts is passed on: none is checked and then
-        left at its default.
-
-        Raises:
-            ValueError: If a key is unknown, or a value invalid.
-        """
+        ValueError if a key is unknown, or a value invalid."""
         _check_keys("runtime", section, {f.name for f in fields(cls)})
         process = section.get("process") or {}
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})

@@ -115,52 +115,21 @@ class _Runtime:
     ) -> Task:
         """Call *fn*(*args*) as a task: on the loop if it is an async function,
         else on a thread of its own, or in a process of its own if *process*.
-        Returns the task. Inside it, this_task() says who it is: its id, name,
-        token and logger.
+        Returns the task. Details: docs/api/runtime.md.
 
         Args:
             fn: The function to call.
             *args: Its arguments.
-            name: Who the task is: on its handle, its thread or asyncio task,
-                its process, its log records and its TaskDone.
+            name: The task's name: on its handle, thread, process and logs.
             token: The token the task's derives from, instead of the spawning
-                task's or the runtime's. shutdown() stops the task all the
-                same.
-            done: A channel the task's TaskDone is sent on as it ends; one
-                channel can take the ends of many tasks. The task is detached:
-                not waited for, its failure sent, not logged. The ending task
-                does not wait for room: an end that finds the channel full
-                waits on the loop, so ends come in end order only while there
-                is room, and one still waiting when the runtime stops is lost.
-                On a closed channel the end is dropped. A channel homed in
-                another process, through its proxy here, gets the end as it
-                was when the task ended; one that cannot be pickled and
-                unpickled again is sent with a RuntimeError naming why, in
-                place of its result and error.
-            process: Call *fn* in a child process, started with the runtime's
-                configured start method (``forkserver`` unless its Config says
-                ``spawn``): *fn* and *args* are pickled, so *fn* is defined at
-                module level, and process creation goes under ``if __name__ ==
-                "__main__":``. Its result or exception comes back pickled; an
-                exception carries the child's traceback as a note, which a
-                done channel in another process keeps. The child starts with
-                a fresh context: it does not see the spawner's contextvars;
-                this_task() works there, as the child sets it up itself. An
-                async function runs on a loop of the child's own, as a task
-                with an id of its own. The
-                child's token stops with the task's, or once the parent is
-                gone. A child that exits without an outcome fails the task
-                with ProcessExitError. shutdown() kills one still running past its
-                timeout.
-            derive_lg: A logger of the task's own, derived from the runtime's
-                with this suffix (``<runtime lg>/<suffix>``), as
-                this_task().lg; without one the task logs through the
-                runtime's logger, shared by every task. The factory keeps
-                each derived logger: a suffix tasks share is one logger
-                however many use it, a suffix of each task's own adds one
-                per task. The caller picks the suffix, and owns a clash with
-                another logger's name. A process task derives it in its
-                child, from the runtime's logger as carried there.
+                task's or the runtime's.
+            done: A channel the task's TaskDone is sent on as it ends. The
+                task is detached: not waited for, its failure sent, not logged.
+            process: Call *fn* in a child process: *fn* and *args* are
+                pickled, the result or exception comes back pickled. An async
+                function runs on a loop of the child's own.
+            derive_lg: Suffix of a logger of the task's own, derived from the
+                runtime's, as this_task().lg.
 
         Raises:
             TypeError: If *name* or *derive_lg* is not a string, or *fn* is an
@@ -194,14 +163,8 @@ class _Runtime:
         return Task._of(self, t)
 
     def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int | None:
-        """Refuse a process task this runtime cannot start; the new task's id
-        if it is taken before spawn() holds the lock, else None: the lock's
-        counter gives it.
-
-        Raises:
-            TypeError: If *fn* is an async generator function, whose call
-                gives no result to end with.
-        """
+        """Refuse an async generator function (TypeError); the new task's id
+        if it is taken before spawn() holds the lock, else None."""
         if _makes_async_gen(fn):
             raise TypeError(
                 "an async generator function has no result to wait for: "
@@ -323,14 +286,8 @@ class _Runtime:
         return self._at_end(t, _Wake(wake))
 
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
-        """Task._when_ended(): call *fn* as *t* ends, from _on_end(), before
-        it is marked ended; at once, on the caller's thread, if it has ended
-        already. One registered while the hooks are called comes after them.
-
-        Returns:
-            A function that unregisters *fn*; it does nothing once *fn* was
-            called, and calling it twice is harmless.
-        """
+        """Task._when_ended(): call *fn* as *t* ends, before it is marked
+        ended; at once if it has ended already. Returns its unregister."""
         return self._at_end(t, fn)
 
     def _at_end(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
@@ -382,15 +339,11 @@ class _Runtime:
         self._send_done(t.done_chan, TaskDone(t.id, t.name, t.result, _error(t)))
 
     def _end_after_hooks(self, t: _Task) -> tuple[list[_Wake], bool]:
-        """Call *t*'s hooks, then mark it ended: join(), wait() and alive()
-        report the end only once the hooks have run, so whoever sees it sees
-        what they did (a Pool's slot given back). A hook registered meanwhile
-        is called here too, after those before it; the flag is set under the
-        lock that found none left.
+        """Call *t*'s hooks, then mark it ended, so whoever sees the end sees
+        what the hooks did. A hook registered meanwhile is called too.
 
         Returns:
-            The wakes of the waits for *t*, to call now that it is marked
-            ended, and whether it is detached.
+            The wakes of the waits for *t*, and whether it is detached.
         """
         wakes: list[_Wake] = []
         while True:
@@ -418,14 +371,10 @@ class _Runtime:
             )
 
     def _send_done(self, chan: Chan[TaskDone], end: TaskDone) -> None:
-        """Send *end* without waiting, on the ending task's thread or the
-        loop's: neither may block on a receiver. A full channel gets it from
-        the loop, once it has room. A proxy gets a snapshot of it, taken now:
-        the end crosses to another process, sent later, the result would go as
-        another thread had changed it since, and one that cannot be pickled
-        would never arrive. A proxy sends only from the loop: its send is a
-        call to the channel's home, which the ending thread would wait on, and
-        the loop must not."""
+        """Send *end* without waiting: a full channel gets it from the loop,
+        once it has room. A proxy gets a snapshot taken now, sent from the
+        loop: its send is a call to the channel's home, which must not block
+        the ending thread."""
         if isinstance(chan, _ChanProxy):
             self._send_on_loop(chan, _snapshot(end))
             return
@@ -466,13 +415,9 @@ class _Runtime:
     # -- flush --------------------------------------------------------------
 
     def flush(self, timeout: float | None = None) -> None:
-        """Wait up to *timeout* seconds, the config's stop_timeout if None,
-        for the tasks that were told to stop (their token is stopped), then
-        hard-stop those still running, as Task.kill() does. The timeout
-        counts from the call; with 0 they are hard-stopped at once. A task
-        that ended on its hard stop is logged as a warning. One still running
-        KILL_SETTLE seconds after it is raised for. Tasks not told to stop
-        are left alone.
+        """Wait up to *timeout* seconds (the config's stop_timeout if None)
+        for the tasks told to stop, then hard-stop those still running, as
+        Task.kill() does, and log each. Tasks not told to stop are left alone.
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
@@ -518,17 +463,15 @@ class _Runtime:
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Tell every task to stop, flush them as flush(*timeout*) does, and
-        close the runtime: its loop, then rt-io. A process task still running
-        at the timeout is sent SIGKILL at once. The runtime is closed whatever
-        the tasks did; a second shutdown() returns at once. The tasks keep
-        their outcomes, to be waited for.
+        close the runtime, whatever the tasks did. A second call returns at
+        once.
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
             ValueError: If *timeout* is negative.
             RuntimeError: If called on the runtime's loop thread.
-            BaseException: On the main thread, a KeyboardInterrupt or exit a
-                token's stop callback raised, once the shutdown is done.
+            BaseException: A KeyboardInterrupt or exit from a stop callback,
+                once the shutdown is done.
         """
         self._raise_for(self._shutdown(timeout))
 
