@@ -48,15 +48,22 @@ class TestDocsRoutes:
 
 
 class TestTelemetry:
-    def test_the_default_app_answers_with_fastapis_otel_logs_off(self, mock_lg):
-        """FastAPI's native telemetry still runs, without its OTel log records."""
+    @pytest.mark.parametrize(
+        "telemetry", [None, {"tracing": False}], ids=["default", "other-option"]
+    )
+    def test_the_app_answers_with_fastapis_otel_logs_off(self, mock_lg, telemetry):
+        """FastAPI's native telemetry still runs, without its OTel log records,
+        also when the config names other options."""
         from starlette.testclient import TestClient
 
+        from appinfra.app.fastapi import ApiConfig
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
+        builder = ServerBuilder(mock_lg, "test-api")
+        if telemetry is not None:
+            builder.with_config(ApiConfig(telemetry=telemetry))
         server = (
-            ServerBuilder(mock_lg, "test-api")
-            .routes.with_route("/health", lambda: {"status": "ok"})
+            builder.routes.with_route("/health", lambda: {"status": "ok"})
             .done()
             .build()
         )

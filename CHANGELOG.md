@@ -65,8 +65,10 @@ For API stability guarantees and deprecation policy, see
 
 ### Changed
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
-  OpenTelemetry options; FastAPI's OTel log records are off by default, as appinfra logs each
-  request itself. The `fastapi` extra requires FastAPI 0.142 or later.
+  OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
+  FastAPI 0.142 or later.
+- `make check` runs examples with the project's pytest `filterwarnings` ignores applied: a warning
+  the test suite ignores does not fail an example.
 - The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise
   `RuntimeError` in a coroutine, before they start or stop anything; they block, so run them
   with `asyncio.to_thread()` there.
@@ -150,6 +152,9 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- Requests to a FastAPI app `ServerBuilder` builds no longer fail with `TypeError` under
+  opentelemetry-api 1.46: FastAPI's OTel log records, which fail there, are off by default
+  (`ApiConfig.telemetry`).
 - `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
   the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an

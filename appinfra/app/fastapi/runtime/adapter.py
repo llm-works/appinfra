@@ -41,7 +41,6 @@ try:
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.routing import APIRouter
-    from fastapi.telemetry import TelemetryConfig
 
     FASTAPI_AVAILABLE = True
 except ImportError:
@@ -49,6 +48,10 @@ except ImportError:
     FastAPI = Any  # type: ignore[assignment,misc]
     CORSMiddleware = Any  # type: ignore[assignment,misc]
     APIRouter = Any  # type: ignore[assignment,misc]
+
+try:
+    from fastapi.telemetry import TelemetryConfig
+except ImportError:  # no FastAPI, or one before 0.142, below the floor
     TelemetryConfig = Any  # type: ignore[assignment,misc]
 
 

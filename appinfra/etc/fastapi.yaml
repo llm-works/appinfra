@@ -17,10 +17,9 @@ api:
   response_timeout: 60.0       # Default response timeout in seconds
 
   # FastAPI's native OpenTelemetry options (tracing, metrics, logs, operation_spans),
-  # over FastAPI's defaults; the options not named keep them. Setting this replaces the
-  # whole mapping, so name logs here to keep it off.
+  # over appinfra's default (logs off); an option neither names keeps FastAPI's default.
   telemetry:
-    logs: false                # OTel log records: off, appinfra logs each request itself
+    logs: false                # On opentelemetry-api 1.46 FastAPI's log records fail every request
 
   # Subprocess Settings
   # -------------------

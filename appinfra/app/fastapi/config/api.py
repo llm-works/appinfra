@@ -9,6 +9,10 @@ from typing import Any
 from .ipc import IPCConfig
 from .uvicorn import UvicornConfig
 
+# FastAPI's OTel log records call opentelemetry._logs.get_logger() on every request,
+# which opentelemetry-api 1.46 no longer takes as FastAPI calls it: every request raises
+_TELEMETRY_DEFAULT: dict[str, Any] = {"logs": False}
+
 
 @dataclass
 class ApiConfig:
@@ -42,8 +46,9 @@ class ApiConfig:
         uvicorn: Uvicorn server configuration
         ipc: IPC configuration (None = direct mode, no subprocess)
         telemetry: FastAPI's native OpenTelemetry options (`tracing`, `metrics`,
-            `logs`, `operation_spans`), over FastAPI's defaults (default: logs off,
-            appinfra logs each request itself)
+            `logs`, `operation_spans`), over appinfra's default (`logs` off: on
+            opentelemetry-api 1.46 FastAPI's log records fail every request),
+            then FastAPI's
     """
 
     host: str = "0.0.0.0"
@@ -62,4 +67,8 @@ class ApiConfig:
     max_restarts: int = 5
     uvicorn: UvicornConfig = field(default_factory=UvicornConfig)
     ipc: IPCConfig | None = None
-    telemetry: dict[str, Any] = field(default_factory=lambda: {"logs": False})
+    telemetry: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Layer the given telemetry options over appinfra's default."""
+        self.telemetry = {**_TELEMETRY_DEFAULT, **self.telemetry}
