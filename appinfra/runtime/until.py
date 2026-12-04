@@ -16,19 +16,8 @@ async def _until(
     happened: Callable[[], bool],
     timeout: float | None,
 ) -> bool:
-    """Await on the caller's loop until it has *happened* or *timeout* seconds
-    have passed. With a *timeout* of 0 it answers at once and registers
-    nothing. Cancelled, it leaves nothing behind.
-
-    *register* takes the function to call as it happens, on whichever thread
-    that is (at once, if it has happened already), and returns what
-    unregisters it. *happened* is read without waiting, and stays true once
-    it is. The timeout is a timer on the loop, not wait_for(): nothing is
-    cancelled to end the wait.
-
-    Returns:
-        Whether it has happened, as things stand when the wait ends.
-    """
+    """Await until *happened*() or *timeout* seconds pass, woken by the function
+    given to *register*; returns whether it happened."""
     if happened():
         return True
     if timeout is not None and timeout <= 0:
@@ -56,8 +45,6 @@ async def _until(
 
 
 def _settle(future: asyncio.Future[bool], happened: bool) -> None:
-    """On its loop: end the wait *future* is of, with whether it has
-    *happened* or the time is up; unless the wait has ended already, or a
-    cancel ended it."""
+    """On its loop: end the wait *future* is of, unless it has ended already."""
     if not future.done():
         future.set_result(happened)

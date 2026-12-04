@@ -3,18 +3,9 @@
 
 """Where the records a process task's child logs are handled in the parent.
 
-A child sends each record, pickled, as a Log frame on its run's link; rt-io
-delivers it to the runtime's relay, which hands it to the runtime logger's
-handlers (handle_record()). Those handlers do I/O (a console, a file, a
-database), so where they run is a choice (ProcessConfig.logs):
-
-- "thread", ThreadRelay, the default: one thread for every child of the
-  runtime, started once one logs. rt-io only queues; a handler that waits
-  holds the records alone, never the links.
-- "rt-io", InlineRelay: on rt-io, no thread. A handler that waits holds
-  every link and timer of the process while it does.
-
-Internal: the runtime and its process tasks use it."""
+ProcessConfig.logs picks the relay: "thread" (ThreadRelay, the default)
+handles them on one thread of the runtime's own, "rt-io" (InlineRelay) on
+rt-io. Internal."""
 
 from __future__ import annotations
 
@@ -39,13 +30,10 @@ class Relay(Protocol):
         """rt-io: a record a child sent, pickled. Never raises."""
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* once every record delivered before this call is
-        handled: on the relay's thread, or now, on the caller's. Never waits;
-        *fn* must not either."""
+        """Call *fn* once every record delivered so far is handled; never waits."""
 
     def close(self, timeout: float) -> None:
-        """Handle what was delivered, waiting for it *timeout* seconds at
-        most; records delivered after it are dropped."""
+        """Handle what was delivered, within *timeout* seconds; drop the rest."""
 
 
 class InlineRelay:
@@ -66,8 +54,7 @@ class InlineRelay:
         _call(fn)
 
     def close(self, timeout: float) -> None:
-        """Drop what comes after; a record being handled, on rt-io, ends
-        as it would."""
+        """Drop what is delivered after this."""
         self._closed = True
 
 
@@ -88,8 +75,7 @@ class ThreadRelay:
         self._finished = False  # the thread has handled its last record
 
     def deliver(self, payload: bytes) -> None:
-        """Queue the record, starting the thread on the first; dropped once
-        the relay is closed."""
+        """Queue the record, starting the thread on the first; dropped once closed."""
         with self._lock:
             if self._closed:
                 return
@@ -101,10 +87,7 @@ class ThreadRelay:
         self._records.put(payload)
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Queue *fn* behind the records queued so far, under the lock: the
-        thread calls it in order, or, past close()'s end, as it finishes.
-        Called now if no record was ever delivered, or the thread has
-        finished."""
+        """Call *fn* after the records queued so far, or now with no thread running."""
         with self._lock:
             now = self._thread is None or self._finished
             if not now:
@@ -113,9 +96,7 @@ class ThreadRelay:
             _call(fn)
 
     def close(self, timeout: float) -> None:
-        """End the thread once it has handled what was queued; drop what
-        comes after. From a handler, on the relay's own thread, it does not
-        wait: the thread ends once the handler returns."""
+        """End the thread once it has handled what was queued; drop the rest."""
         with self._lock:
             self._closed = True
             thread = self._thread
@@ -125,10 +106,7 @@ class ThreadRelay:
                 thread.join(timeout)
 
     def _run(self) -> None:
-        """Thread: handle each record, and call each after_drained()
-        callback, in order, until close()'s end; then the callbacks queued
-        behind it. A record behind it, delivered as the relay closed, is
-        dropped."""
+        """Thread: handle records and after_drained() callbacks, in order."""
         while (item := self._records.get()) is not None:
             if isinstance(item, bytes):
                 _handle(self._lg, item)
@@ -147,16 +125,12 @@ class ThreadRelay:
 
 
 def relay(lg: Logger, logs: str) -> Relay:
-    """The relay to *lg*'s handlers *logs* names (ProcessConfig.logs): on a
-    thread of its own ("thread"), or on rt-io ("rt-io")."""
+    """The relay to *lg*'s handlers that *logs* (ProcessConfig.logs) names."""
     return ThreadRelay(lg) if logs == "thread" else InlineRelay(lg)
 
 
 def _handle(lg: Logger, payload: bytes) -> None:
-    """Hand the record *payload* pickles to *lg*'s handlers. One that cannot
-    be unpickled here (a class only the child imports) is dropped, logged.
-    A failure escaping the handlers is written to stderr, not to *lg*, whose
-    handlers just failed: the relay goes on to the next record."""
+    """Hand the record *payload* pickles to *lg*'s handlers; never raises."""
     try:
         try:
             record = pickle.loads(payload)
@@ -171,8 +145,7 @@ def _handle(lg: Logger, payload: bytes) -> None:
 
 
 def _call(fn: Callable[[], None]) -> None:
-    """Call *fn*, an after_drained() callback; a failure is written to
-    stderr, as a record's: the relay goes on."""
+    """Call *fn*, an after_drained() callback; a failure is written to stderr."""
     try:
         fn()
     except Exception:
@@ -180,8 +153,7 @@ def _call(fn: Callable[[], None]) -> None:
 
 
 def _report_failure(doing: str) -> None:
-    """Write the exception being handled, met *doing*, to stderr; a failure
-    doing so is dropped, as nothing is left to report it to."""
+    """Write the exception being handled, met *doing*, to stderr."""
     try:
         sys.stderr.write(f"runtime log relay: error {doing}:\n")
         traceback.print_exc(file=sys.stderr)

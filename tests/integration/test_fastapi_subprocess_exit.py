@@ -32,6 +32,7 @@ import pytest
 import requests
 from starlette.requests import Request
 
+from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 
 
@@ -234,7 +235,7 @@ class TestSubprocessExit:
                 assert marker.exists(), "shutdown callback did not write marker"
                 assert marker.read_text() == "shutdown"
             finally:
-                process.kill()  # nothing to signal once it has ended
+                crash(process)  # nothing to signal once it has ended
 
     def test_stop_fails_request_waiting_on_ipc(self) -> None:
         """A request waiting on IPC fails at once instead of blocking stop()."""
@@ -251,7 +252,7 @@ class TestSubprocessExit:
             stopped_in = time.monotonic() - started
             thread.join(timeout=5.0)
         finally:
-            process.kill()  # nothing to signal once it has ended
+            crash(process)  # nothing to signal once it has ended
 
         assert stopped_in < 2.0
         assert result["outcome"] == 500

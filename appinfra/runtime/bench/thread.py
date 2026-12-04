@@ -2,14 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """
-Measure what a task on a thread of its own costs: bytes per parked task, the part
-a plain thread takes and the part the runtime adds, the rate tasks spawn and end,
-and the round-trip rate over channels between two tasks, sync on both sides.
-
-The same function runs once on plain threads and once spawned as runtime tasks;
-the difference is the runtime's: its task, the handle, the child token, the
-context the call runs in. tracemalloc sees Python's allocations only: a thread's
-stack, which the OS maps for it, is not counted in either.
+Measure what a task on a thread of its own costs: bytes per parked task (a
+plain thread's part and the runtime's, stacks not counted), the rate tasks
+spawn and end, and the round-trip rate over channels between two tasks.
 """
 
 from __future__ import annotations
@@ -37,14 +32,13 @@ from .measure import (
 
 
 def _parked(arrivals: ThreadArrivals, event: threading.Event) -> None:
-    """Arrive, then park on *event*: for memory, as the tasks then hold nothing
-    of their own."""
+    """Arrive, then park on the shared *event*: for memory measurements."""
     arrivals.arrive()
     event.wait()
 
 
 def _parked_alone(arrivals: ThreadArrivals) -> None:
-    """Arrive, then park until the task is stopped: for rates."""
+    """Arrive, then park until the task is stopped: for rate measurements."""
     arrivals.arrive()
     this_task().token.wait()
 
@@ -59,18 +53,13 @@ class _Parked:
 
 
 def _arrived(arrivals: ThreadArrivals, count: int, what: str) -> None:
-    """Wait until *count* of *what* have arrived.
-
-    Raises:
-        TimeoutError: If they did not all arrive in 60 s.
-    """
+    """Wait until *count* of *what* have arrived; TimeoutError after 60 s."""
     if not arrivals.all.wait(timeout=60.0):
         raise TimeoutError(f"{count:,} {what} did not all start in 60 s")
 
 
 def _start_plain(count: int) -> _Parked:
-    """*count* plain threads, each parked by the time this returns. If they do
-    not all start, those that did are released: nothing else sets their event."""
+    """Start *count* plain threads, all parked; released if not all start."""
     arrivals, event = ThreadArrivals(count), threading.Event()
     plain = [
         threading.Thread(
@@ -92,9 +81,7 @@ def _start_plain(count: int) -> _Parked:
 
 
 def _start_tasks(tasks: Runtime, count: int) -> _Parked:
-    """*count* thread tasks on *tasks*, each parked by the time this returns. If
-    they do not all start, those that did are released: they park on the event,
-    not on their token, so a stop of *tasks* would not."""
+    """Spawn *count* thread tasks on *tasks*, all parked; released if not all start."""
     arrivals, event = ThreadArrivals(count), threading.Event()
     try:
         spawned = [tasks.spawn(_parked, arrivals, event) for _ in range(count)]
@@ -128,13 +115,8 @@ def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
 
 
 def thread_cost(tasks: Runtime, count: int) -> TaskCost:
-    """The cost of a parked thread task on *tasks*, over *count* threads run
-    once as plain threads and once as runtime tasks, each measured warmed
-    (bytes_per_warmed()).
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """Bytes per parked thread task on *tasks*, over *count* threads run once
+    as plain threads and once as runtime tasks."""
     plain, parked = bytes_per_warmed(lambda: _start_plain(count), _end, count)
     _end(parked)
     start = functools.partial(_start_tasks, tasks, count)
@@ -146,29 +128,18 @@ def thread_cost(tasks: Runtime, count: int) -> TaskCost:
 
 def thread_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Thread tasks per second spawned and running, over *count* parked on
-    *tasks*, and tasks per second that a cancel() of each, then a wait() of
-    each, ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    *tasks*, and tasks per second ended by a cancel() of each."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
 
 
 def thread_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Thread tasks per second spawned and running, over *count* parked on a
-    runtime of its own, and tasks per second its one stop() then ends: it stops
-    every task's token and waits for each thread to return.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    runtime of its own, and tasks per second its one shutdown() then ends."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=60.0)
 
 
 def doubler(inbox: Chan[int], outbox: Chan[int]) -> None:
-    """Answer each value on *inbox* with it doubled, until *inbox* is closed.
-    Sync, and at module level: a thread task, or a process task."""
+    """Answer each value on *inbox* with it doubled, until *inbox* is closed."""
     for value in inbox:
         outbox.send(value * 2, timeout=60.0)
 
@@ -184,11 +155,7 @@ def round_trips(inbox: Chan[int], outbox: Chan[int], count: int) -> float:
 
 def thread_round_trip_rate(tasks: Runtime, count: int) -> float:
     """Round trips per second, *count* of them, from a thread task on *tasks* to
-    a doubler thread task and back, over two channels.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    a doubler thread task and back, over two channels."""
     check_count(count)
     inbox, outbox = Chan[int](1), Chan[int](1)
     doubling = tasks.spawn(doubler, inbox, outbox)

@@ -14,10 +14,8 @@ from ..chan.errors import ClosedError
 
 class TaskIds:
     """In a process task's child: the ids of the tasks it spawns, taken from
-    ranges of *size* the root runtime reserves from its one counter, so ids
-    are unique across the process tree. One Ask per range: the next is asked
-    for once half of one is used, so a take waits only for the first range,
-    or when one runs out before the next has come."""
+    ranges of *size* the root runtime reserves, so ids are unique across the
+    process tree."""
 
     def __init__(self, size: int) -> None:
         self._size = size
@@ -31,7 +29,7 @@ class TaskIds:
 
         Raises:
             ClosedError: If the link to the parent has ended.
-            RuntimeError: As the parent answered the Ask.
+            RuntimeError: With the error the parent answered the request with.
         """
         with self._lock:
             if self._next == self._end:
@@ -48,5 +46,5 @@ class TaskIds:
             return task_id
 
     def _ask(self) -> Asked:
-        """Ask the root for a range of the size: the first id comes back."""
+        """Ask the root for a range; its answer is the range's first id."""
         return ask_soon("task_id", self._size)

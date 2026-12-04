@@ -29,17 +29,17 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from tests.helpers.crash import crash
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
 
-# The ways to get a Task: where it runs, and the kind of function it runs. An
-# async function on the runtime with process=True is not among them:
-# Runtime.spawn() refuses it
+# The ways to get a Task: where it runs, and the kind of function it runs
 WAYS = [
     ("runtime", "sync"),
     ("runtime", "async"),
     ("runtime-process", "sync"),
+    ("runtime-process", "async"),
     ("scheduler", "sync"),
     ("scheduler", "async"),
     ("scheduler-process", "sync"),
@@ -127,7 +127,42 @@ async def afinishes_its_step(report: Chan[Any]) -> str:
     return "finished"
 
 
+def ignores_stop(report: Chan[Any]) -> None:
+    """Never looks at its token: only a hard stop ends it."""
+    report.send("running")
+    while True:
+        pass
+
+
+@uninterrupted
+async def aignores_stop(report: Chan[Any]) -> None:
+    """Told by its token alone, and never looks at it."""
+    await report.asend("running")
+    await asyncio.Event().wait()
+
+
+async def aholds_its_cancel(report: Chan[Any]) -> None:
+    """Handles its cancel with a wait nothing ends."""
+    try:
+        await report.asend("running")
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        await report.asend("stopping")
+        await asyncio.Event().wait()
+
+
+def reports_its_id(report: Chan[Any]) -> None:
+    report.send(this_task().id)
+
+
+async def areports_its_id(report: Chan[Any]) -> None:
+    await report.asend(this_task().id)
+
+
 FUNCTIONS: dict[str, dict[str, Callable[..., Any]]] = {
+    "reports_its_id": {"sync": reports_its_id, "async": areports_its_id},
+    "ignores_stop": {"sync": ignores_stop, "async": aignores_stop},
+    "holds_its_cancel": {"async": aholds_its_cancel},
     "cooperative": {"sync": cooperative, "async": acooperative},
     "returns_stopped": {"sync": returns_stopped, "async": areturns_stopped},
     "ends_on_stop": {"sync": ends_on_stop, "async": aends_on_stop},
@@ -183,7 +218,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
     runtime.start()
     yield runtime
-    runtime.stop(timeout=DUE)
+    runtime.shutdown(timeout=DUE)
 
 
 @pytest.fixture(params=WAYS, ids=lambda way: "-".join(way))
@@ -197,6 +232,31 @@ def ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
 )
 def async_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
     """The ways that run an async function: what only one can do."""
+    way, flavor = request.param
+    return Ways(rt, way, flavor)
+
+
+def _hard_stops(way: tuple[str, str]) -> bool:
+    """True if a hard stop ends what *way* runs: a process, or an async
+    function. Nothing ends a function on a thread but its return."""
+    return way[0].endswith("-process") or way[1] == "async"
+
+
+@pytest.fixture(
+    params=[way for way in WAYS if _hard_stops(way)], ids=lambda way: "-".join(way)
+)
+def hard_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
+    """The ways a hard stop ends."""
+    way, flavor = request.param
+    return Ways(rt, way, flavor)
+
+
+@pytest.fixture(
+    params=[way for way in WAYS if way[0].startswith("runtime")],
+    ids=lambda way: "-".join(way),
+)
+def runtime_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
+    """The ways that spawn on the runtime itself."""
     way, flavor = request.param
     return Ways(rt, way, flavor)
 
@@ -290,6 +350,128 @@ class TestUninterrupted:
         task.cancel()
         assert next_on(report) == "stopping"
         assert isinstance(next_on(report), TaskDone)
+
+
+class TestKill:
+    """kill() is the hard stop of one task, for a function that does not
+    comply with its stop: a signal for a process, an interruption for an
+    async function. A function on a thread is only told, as by cancel()."""
+
+    def test_it_ends_a_function_that_ignores_its_stop(self, hard_ways: Ways) -> None:
+        ways = hard_ways
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("ignores_stop", report)
+        assert next_on(report) == "running"
+        task.cancel()
+        assert task.join(0) is False
+        task.kill()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+    def test_it_tells_the_task_to_stop_as_well(self, hard_ways: Ways) -> None:
+        """Without a cancel before it: the token is stopped by the kill, and
+        the task ends as stopped."""
+        ways = hard_ways
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("ignores_stop", report)
+        assert next_on(report) == "running"
+        assert task.kill() is task
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+    def test_the_task_ends_once_its_function_has(self, hard_ways: Ways) -> None:
+        ways = hard_ways
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("ignores_stop", report, done=report)
+        assert next_on(report) == "running"
+        task.kill()
+        done = next_on(report)
+        assert isinstance(done, TaskDone)
+        assert not task.alive()
+
+    def test_on_an_ended_task_it_does_nothing(self, ways: Ways) -> None:
+        report: Chan[Any] = Chan(None)
+        task = ways.spawn("returns_stopped", report)
+        assert next_on(report) == "running"
+        assert task.cancel().wait(DUE) == "finished"
+        task.kill()
+        task.kill()
+        assert task.wait(DUE) == "finished"
+
+    def test_a_function_on_a_thread_is_only_told(self, rt: Runtime) -> None:
+        """Nothing is raised in it: its token is stopped, and it runs on until
+        it returns by itself."""
+        entered, release = threading.Event(), threading.Event()
+
+        def deaf() -> str:
+            entered.set()
+            release.wait()
+            return "finished" if this_task().token.is_set() else "not told"
+
+        task = rt.spawn(deaf)
+        assert entered.wait(DUE)
+        try:
+            task.kill()
+            assert task.join(0) is False
+        finally:
+            release.set()
+        assert task.wait(DUE) == "finished"
+
+    def test_it_interrupts_the_handling_of_a_cancel(self, async_ways: Ways) -> None:
+        """A cancel reaches an async function once; a kill interrupts it
+        again, where it handles that cancel."""
+        report: Chan[Any] = Chan(None)
+        task = async_ways.spawn("holds_its_cancel", report)
+        assert next_on(report) == "running"
+        task.cancel()
+        assert next_on(report) == "stopping"
+        task.kill()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+
+class TestShutdown:
+    def test_it_hard_stops_a_function_that_ignores_its_stop(
+        self, runtime_ways: Ways
+    ) -> None:
+        """A process is killed at once, with no signal before it and no
+        grace; an async function is interrupted."""
+        if not _hard_stops((runtime_ways.way, runtime_ways.flavor)):
+            return  # nothing ends a function on a thread: the test below
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("ignores_stop", report)
+        assert next_on(report) == "running"
+        runtime_ways.rt.shutdown(0)
+        assert not task.alive()
+        with pytest.raises(StoppedError):
+            task.wait(0)
+
+    def test_a_thread_that_ignores_its_stop_is_lost(self, rt: Runtime) -> None:
+        """It is left running and leaves the runtime: shutdown() raises for
+        none, and says so in a warning."""
+        entered, release = threading.Event(), threading.Event()
+
+        def deaf() -> None:
+            entered.set()
+            release.wait()
+
+        task = rt.spawn(deaf, name="deaf")
+        assert entered.wait(DUE)
+        try:
+            rt.shutdown(0)
+            assert task.lost and task.alive()
+        finally:
+            release.set()
+        assert task.join(DUE)
+
+
+class TestIdentity:
+    def test_the_function_sees_its_handles_id(self, runtime_ways: Ways) -> None:
+        """this_task().id in the function is Task.id, in a child process too."""
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("reports_its_id", report)
+        assert next_on(report) == task.id
+        task.wait(DUE)
 
 
 class TestJoin:
@@ -423,7 +605,7 @@ class TestEndHook:
         task._when_ended(lambda: report.send("ended", timeout=0))
         process = task.process
         assert process is not None
-        process.kill()
+        crash(process)
         assert next_on(report) == "ended"
         assert task.join(DUE) is True
 

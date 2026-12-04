@@ -23,47 +23,18 @@ T = TypeVar("T")
 
 
 class Chan(Generic[T]):
-    """A one-way FIFO channel, like Go's chan, for tasks on threads and on the
-    runtime's loop alike: a thread task calls ``send()``/``recv()``, a loop task
-    awaits ``asend()``/``arecv()``, and either end can be either kind.
+    """A one-way FIFO channel, like Go's chan, between thread and loop tasks.
 
-    A send waits while the buffer holds *capacity* values; a receive waits
-    while it is empty. With capacity 0 there is no buffer: a send waits until a
-    receiver takes the value, and a receive until a sender hands one over.
-    With capacity None the buffer has no bound and a send never waits, for
-    senders that must not: a callback, or sync code on the loop. Nothing then
-    holds a fast sender back; its values pile up until received. Values are
-    received in the order sent; waiting senders and receivers are served in
-    the order they came.
+    A thread task calls ``send()``/``recv()``, a loop task awaits
+    ``asend()``/``arecv()``; on an event loop's thread the blocking calls
+    take only ``timeout=0``. *capacity* is the buffer: 0 hands each value
+    over directly, None has no bound. After ``close()`` a send raises
+    ClosedError, and a receive does once the buffer is drained, where
+    iteration ends.
 
-    ``close()`` ends the channel. A receive still gets the buffered values,
-    then raises ClosedError; iteration (``for``, ``async for``) ends there. A
-    send raises ClosedError.
-
-    A call that has to wait ends when the token of the task it runs in is
-    stopped, with StoppedError. Only waiting is refused: a call that can
-    complete at once does, so a stopped task can still drain a channel. A
-    *timeout* bounds the wait (TimeoutError); 0 means do not wait, and a
-    negative one, which Python gives no one meaning, is refused (ValueError).
-
-    On an event loop's thread, ``send()`` and ``recv()`` take only
-    ``timeout=0``, whatever the channel holds: a wait there would block the
-    loop, and refusing only the calls that happen to wait would make the error
-    depend on timing. Coroutines await ``asend()``/``arecv()``; sync code the
-    loop runs uses ``timeout=0``. A send on an unbounded channel is the
-    exception: it never waits, so it is allowed with any timeout.
-
-    A channel can also be handed to a process task, and used there as here.
-    A value is copied only as it crosses to another process: a receiver in
-    the channel's own process gets the value itself, as sent; one in another
-    process gets a copy, pickled as the value crosses. A value that cannot be
-    pickled fails there: the receiver in the other process gets
-    pickle.PicklingError, and the value is lost; its sender is not told. A
-    channel inside a value stays itself, a reference as in Go.
-    ``Chan(n, process=False)`` stays in the process that made it: handing it
-    to a process task, or sending it to one inside a value, raises TypeError.
-    A channel is pickled only on its way to a process task: any other
-    pickling raises TypeError.
+    A wait ends with StoppedError when the calling task's token stops, and
+    with TimeoutError after *timeout*. A channel can be handed to a process
+    task unless made with ``process=False``.
     """
 
     __slots__ = (
@@ -80,13 +51,7 @@ class Chan(Generic[T]):
     )
 
     def __init__(self, capacity: int | None, *, process: bool = True) -> None:
-        """A channel buffering up to *capacity* values; 0 for none, None for
-        no bound. With *process* False it cannot be handed to a process task:
-        for one meant to stay local, so that its crossing raises.
-
-        Raises:
-            ValueError: If *capacity* is negative.
-        """
+        """A channel buffering up to *capacity* values; None for no bound."""
         if capacity is not None and capacity < 0:
             raise ValueError(f"capacity must be 0 or more, or None, not {capacity}")
         self._process = process
@@ -121,7 +86,6 @@ class Chan(Generic[T]):
             ClosedError: If the channel is closed, also while waiting.
             StoppedError: If the task's token is stopped while waiting.
             TimeoutError: If there is no room after *timeout*.
-            ValueError: If *timeout* is negative.
             RuntimeError: If called on an event loop's thread with a timeout
                 other than 0, on a bounded channel.
         """
@@ -145,7 +109,6 @@ class Chan(Generic[T]):
             ClosedError: If the channel is closed and drained, also while waiting.
             StoppedError: If the task's token is stopped while waiting.
             TimeoutError: If there is no value after *timeout*.
-            ValueError: If *timeout* is negative.
             RuntimeError: If called on an event loop's thread with a timeout
                 other than 0.
         """
@@ -192,11 +155,11 @@ class Chan(Generic[T]):
         return cast(T, value)
 
     def close(self) -> None:
-        """Close the channel; idempotent. Waiting senders raise ClosedError,
-        their values not delivered. Receivers end with ClosedError once the
-        channel is drained: nothing buffered or given back, and no value on
-        its way to a receiver that may give it back (one cancelled before it
-        resumed); until then they wait, and receive such a value."""
+        """Close the channel; idempotent.
+
+        Waiting senders raise ClosedError, their values not delivered;
+        receivers do once the channel is drained.
+        """
         with self._lock:
             if self._closed:
                 return
@@ -211,10 +174,7 @@ class Chan(Generic[T]):
                     waiter.settle(Outcome.CLOSED)
 
     def __len__(self) -> int:
-        """The values waiting to be received, as Go's len(ch): what the buffer
-        holds, not the values of senders still waiting. Information for the
-        owner, which decides what a depth means; nothing is enforced, and the
-        number may change as soon as it is read."""
+        """The values buffered, not counting those of senders still waiting."""
         with self._lock:
             return len(self._buffer) + len(self._given_back)
 
@@ -241,14 +201,7 @@ class Chan(Generic[T]):
             raise StopAsyncIteration from None
 
     def __reduce__(self) -> tuple[Any, ...]:
-        """A channel in a process task's arguments, as the runtime starts its
-        child: a reference to it, given by the start under way on this thread
-        (crossing.py). Refused anywhere else.
-
-        Raises:
-            TypeError: For a channel made with process=False, or with no start
-                under way.
-        """
+        """Pickle as a reference; TypeError outside a process task's start."""
         if not self._process:
             raise TypeError(_LOCAL_ONLY)
         reference = getattr(_starting, "reference", None)
@@ -267,8 +220,7 @@ class Chan(Generic[T]):
     # _leave() ending a pending waiter without giving a handed value back.
 
     def _put(self, value: T) -> bool:
-        """Hand *value* to the first waiting receiver, or buffer it; False if
-        the sender has to wait. Under the lock."""
+        """Hand over or buffer *value*; False if the sender has to wait."""
         if self._closed:
             raise ClosedError("send on a closed channel")
         receiver = _first(self._receivers)
@@ -284,10 +236,7 @@ class Chan(Generic[T]):
         return False
 
     def _take(self) -> tuple[bool, Any, int]:
-        """The next value and its number in the send order: one given back,
-        then from the buffer, refilled from the first waiting sender, or with
-        no buffer from that sender directly; (False, None, 0) if the receiver
-        has to wait. Under the lock."""
+        """(True, value, its send number), or (False, None, 0) to wait."""
         if self._given_back:
             # Frees no buffer slot: a waiting sender still waits
             seq, value = self._given_back.popleft()
@@ -313,14 +262,12 @@ class Chan(Generic[T]):
         return False, None, 0
 
     def _number(self) -> int:
-        """The number of the value being put, in the send order. Under the
-        lock."""
+        """The number of the value being put, in the send order."""
         self._sent += 1
         return self._sent
 
     def _queue(self, sending: bool) -> deque[Waiter]:
-        """The queue of waiting senders, or receivers, made on first use: the
-        one a waiter is appended to. Under the lock; once made, it stays."""
+        """The queue of waiting senders, or receivers, made on first use."""
         if sending:
             if self._senders is _UNUSED:
                 self._senders = deque()
@@ -330,13 +277,13 @@ class Chan(Generic[T]):
         return self._receivers
 
     def _buffered(self) -> deque[tuple[int, T]]:
-        """The buffer, made on first use. Under the lock."""
+        """The buffer, made on first use."""
         if self._buffer is _UNUSED:
             self._buffer = deque()
         return self._buffer
 
     def _returned(self) -> deque[tuple[int, T]]:
-        """The values given back, made on first use. Under the lock."""
+        """The values given back, made on first use."""
         if self._given_back is _UNUSED:
             self._given_back = deque()
         return self._given_back
@@ -344,8 +291,7 @@ class Chan(Generic[T]):
     def _block(
         self, waiter: ThreadWaiter, queue: deque[Waiter], timeout: float | None
     ) -> Any:
-        """Block the thread until *waiter* is settled; its value, or the
-        error of how it ended."""
+        """Block until *waiter* is settled; its value, or its error raised."""
         try:
             remove = _on_stop(lambda: self._leave(waiter, queue, Outcome.STOPPED))
             try:
@@ -361,9 +307,7 @@ class Chan(Generic[T]):
     async def _await(
         self, waiter: LoopWaiter, queue: deque[Waiter], timeout: float | None
     ) -> Any:
-        """Await until *waiter* is settled; its value, or the error of how it
-        ended. The timeout is a timer on the loop, not wait_for(), so nothing
-        is cancelled to end the wait."""
+        """Await until *waiter* is settled; its value, or its error raised."""
         try:
             remove = _on_stop(lambda: self._leave(waiter, queue, Outcome.STOPPED))
             timer = None
@@ -383,19 +327,14 @@ class Chan(Generic[T]):
         return _result(waiter)
 
     def _leave(self, waiter: Waiter, queue: deque[Waiter], outcome: Outcome) -> None:
-        """End *waiter*'s wait with *outcome*, unless it is settled already:
-        a value handed over at the same time wins."""
+        """End *waiter*'s wait with *outcome*, unless it is settled already."""
         with self._lock:
             if waiter.outcome is Outcome.PENDING:
                 queue.remove(waiter)
                 waiter.settle(outcome)
 
     def _gone(self, waiter: Waiter, queue: deque[Waiter]) -> None:
-        """The waiting side left with an exception (a cancel, an interrupt).
-        Pending, it leaves the queue. A receiver that was handed a value
-        already passes it on, so no value is lost: to the next waiting
-        receiver, or given back, ahead of the buffer in send order. A sender's
-        value handed over is delivered."""
+        """Drop a waiter that left on an exception; a value handed to it goes back."""
         with self._lock:
             if waiter.outcome is Outcome.PENDING:
                 queue.remove(waiter)
@@ -404,8 +343,7 @@ class Chan(Generic[T]):
                 self._return(waiter.value, waiter.seq)
 
     def _return(self, value: Any, seq: int) -> None:
-        """Put *value*, number *seq* in the send order, back to be received
-        in that order: out of flight, given back. Under the lock."""
+        """Put *value* back, to be received at *seq* in the send order."""
         self._inflight -= 1
         receiver = _first(self._receivers)
         if receiver is not None:
@@ -416,10 +354,7 @@ class Chan(Generic[T]):
             self._returned().insert(at, (seq, value))
 
     def _hand(self, receiver: Waiter, value: Any, seq: int) -> None:
-        """Hand *value*, number *seq* in the send order, to a waiting
-        *receiver*: in flight until the receiving side keeps it (_kept()) or
-        gives it back (_return()), as one cancelled before it resumes does, or
-        a call from another process whose caller left. Under the lock."""
+        """Hand *value* to *receiver*: in flight until kept or given back."""
         self._inflight += 1
         receiver.value = value
         receiver.seq = seq
@@ -431,8 +366,7 @@ class Chan(Generic[T]):
             self._kept_locked()
 
     def _kept_locked(self) -> None:
-        """_kept(), under the lock: the last value in flight kept, a closed
-        channel is drained, and its waiting receivers end."""
+        """_kept(), for a caller that holds the lock."""
         self._inflight -= 1
         if self._closed and not self._inflight and not self._given_back:
             while (receiver := _first(self._receivers)) is not None:
@@ -450,17 +384,7 @@ _LOCAL_ONLY = (
 
 
 def _copied(value: Any) -> Any:
-    """A copy of *value*, as it would cross to another process: pickled and
-    unpickled, the channels in it kept as themselves. For a sender that has
-    to know now whether a value can cross: a receiver in another process
-    would fail on it, and its sender is not told.
-
-    Raises:
-        TypeError: If *value* holds a channel made with process=False; and as
-            pickle.dumps() for a value it cannot pickle.
-        Exception: As pickle.loads(), for a value that pickles but cannot be
-            unpickled.
-    """
+    """A pickled-and-unpickled copy of *value*, its channels kept as themselves."""
     refs: list[Chan[Any]] = []
     buffer = io.BytesIO()
     _Copier(buffer, refs).dump(value)
@@ -469,8 +393,7 @@ def _copied(value: Any) -> Any:
 
 
 class _Copier(pickle.Pickler):
-    """Pickles a value for _copied(): each channel in it as its index in
-    *refs*, which the unpickling side resolves back to the channel."""
+    """Pickles a value for _copied(), each channel as its index in *refs*."""
 
     def __init__(self, file: io.BytesIO, refs: list[Chan[Any]]) -> None:
         """Pickle into *file*, the channels found appended to *refs*."""
@@ -478,11 +401,7 @@ class _Copier(pickle.Pickler):
         self._refs = refs
 
     def persistent_id(self, obj: Any) -> int | None:
-        """A channel's index in refs; None, pickled as usual, for the rest.
-
-        Raises:
-            TypeError: If *obj* is a channel made with process=False.
-        """
+        """A channel's index in refs; None, pickled as usual, for the rest."""
         if not isinstance(obj, Chan):
             return None
         if not obj._process:
@@ -505,9 +424,7 @@ class _Restorer(pickle.Unpickler):
 
 
 def _first(queue: deque[Waiter]) -> Waiter | None:
-    """Pop the first waiter of *queue* that may still be settled, or None. A
-    select's case whose select another channel completed is dropped. Under
-    the channel's lock."""
+    """Pop the first waiter of *queue* that may still be settled, or None."""
     while queue:
         waiter = queue.popleft()
         if waiter.claim():
@@ -516,10 +433,7 @@ def _first(queue: deque[Waiter]) -> Waiter | None:
 
 
 class _Unused(deque[Any]):
-    """The empty container every channel holds until it makes its own (an
-    empty deque allocates a block of 64 slots: 760 B on 64-bit CPython).
-    One is shared by all channels, so it refuses whatever would fill it:
-    reading it is reading an empty deque."""
+    """The shared empty deque a channel holds until it makes its own; read-only."""
 
     __slots__ = ()
 
@@ -545,8 +459,7 @@ class _Unused(deque[Any]):
 
 
 def _refused() -> NoReturn:
-    """Raises RuntimeError: a channel fills a container it made itself
-    (Chan._queue(), _buffered(), _returned()), never the shared one."""
+    """Raise RuntimeError: the shared empty container is never filled."""
     raise RuntimeError("a channel's container is made on first use, not shared")
 
 
@@ -554,28 +467,19 @@ _UNUSED: deque[Any] = _Unused()
 
 
 def _check_valid(timeout: float | None) -> None:
-    """Refuse a negative *timeout*: Python gives it no one meaning (queue
-    refuses it, threading waits for ever on -1), so none is guessed."""
+    """Raise ValueError for a negative *timeout*."""
     if timeout is not None and timeout < 0:
         raise ValueError(f"timeout must be 0 or more, or None, not {timeout}")
 
 
 def _check_timeout(timeout: float | None) -> None:
-    """Refuse to wait when *timeout* is 0."""
+    """Raise TimeoutError when *timeout* is 0: the caller would have to wait."""
     if timeout == 0:
         raise TimeoutError("channel not ready")
 
 
 def _check_off_loop(timeout: float | None, call: str) -> None:
-    """Refuse a negative *timeout*, and a blocking call that may wait on an
-    event loop's thread, whether or not it would: only timeout=0 is sure not to
-    block the loop.
-
-    _get_running_loop() returns None off a loop, where get_running_loop()
-    raises: thread tasks, the common case, pay no exception. It is private, but
-    exported in asyncio.__all__ and used by anyio and uvloop; should it go,
-    get_running_loop() in a try gives the same answer at the cost of an
-    exception."""
+    """Refuse a negative *timeout*, and a call that may block an event loop."""
     _check_valid(timeout)
     if timeout == 0:
         return
@@ -586,9 +490,7 @@ def _check_off_loop(timeout: float | None, call: str) -> None:
 
 
 def _on_stop(fn: Callable[[], None]) -> Callable[[], None]:
-    """Call *fn* when the token of the task the caller runs in is stopped;
-    returns the function that unregisters it. Outside a task, nothing stops
-    the wait."""
+    """Call *fn* when the calling task's token stops; returns the unregister."""
     token = _current_token()
     if token is None:
         return _noop
@@ -600,7 +502,7 @@ def _noop() -> None:
 
 
 def _result(waiter: Waiter) -> Any:
-    """The value *waiter* was handed, or the error of how its wait ended."""
+    """The value *waiter* was handed; raises the error of how its wait ended."""
     outcome = waiter.outcome
     if outcome is Outcome.DONE:
         return waiter.value

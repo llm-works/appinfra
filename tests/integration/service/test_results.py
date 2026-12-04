@@ -322,6 +322,7 @@ class TestResult:
     ) -> None:
         """The wait was asked before the runtime stopped; the service never
         left, yet the wait ends as one asked after the stop does."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
         release = threading.Event()
         runner = rt.spawn(Stubborn(release))
         outcome: list[BaseException] = []
@@ -338,11 +339,11 @@ class TestResult:
             waits = counts_waits(monkeypatch, runner, runner._gone)
             waiter.start()  # the wait, asked ahead of the stop
             assert wait_until(lambda: len(waits) == 1, DUE)  # begun, not just started
-            rt.stop(timeout=0)
+            rt.stop(timeout=0)  # gives up on it: lost
             waiter.join(DUE)  # the deadline is the failure path
             assert len(outcome) == 1
             assert isinstance(outcome[0], RunError)
-            assert "stubborn: the runtime stopped" in str(outcome[0])
+            assert "stubborn: lost" in str(outcome[0])
         finally:
             release.set()
 

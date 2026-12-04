@@ -21,14 +21,12 @@ M = TypeVar("M")
 class Correlator(Generic[M]):
     """Routes one stream of messages to the calls waiting on them.
 
-    The caller owns the transport: *send* puts a message on it, and whatever
-    reads it hands each arrival to deliver(). A message whose key a submit()
-    or stream() waits on goes to that call; any other goes to the inbox that
-    recv() reads. The Correlator knows nothing of the messages' format: *key*,
-    *failed* and *final* read it.
-
-    Where both ends can hold Chans, a reply Chan in the request does the same
-    with no keys at all.
+    The caller owns the transport: *send(message, timeout)* puts a message on
+    it, and whatever reads it hands each arrival to deliver(). A message whose
+    key a submit() or stream() waits on goes to that call; any other goes to
+    the inbox that recv() reads. *key* gives a message's correlation key,
+    *failed* tells a reply that reports a failure, *final* a stream's last
+    chunk.
     """
 
     def __init__(
@@ -39,9 +37,7 @@ class Correlator(Generic[M]):
         failed: Callable[[M], bool],
         final: Callable[[M], bool],
     ) -> None:
-        """*send(message, timeout)* puts a message on the transport. *key*
-        gives a message's correlation key, *failed* tells a reply that reports
-        a failure, *final* tells a stream's last chunk."""
+        """*key* gives a message's key; *failed* and *final* test a reply."""
         self._send = send
         self._key = key
         self._failed = failed
@@ -77,12 +73,10 @@ class Correlator(Generic[M]):
             self._leave(key, route)
 
     def stream(self, request: M, timeout: float | None = None) -> Iterator[M]:
-        """Send *request* and yield the chunks with its key, up to the final
-        one; *timeout* bounds the send and the wait for each chunk. Nothing is
-        sent before the first chunk is asked for; leaving early ends the call
-        when the iterator closes (close() on a kept one).
+        """Send *request* and yield the chunks with its key, up to the final one.
 
-        Raises what submit() does, from the chunk it concerns.
+        *timeout* bounds the send and the wait for each chunk. Nothing is sent
+        before the first chunk is asked for. Raises as submit().
         """
         key, route = self._enter(request)
         try:
@@ -118,8 +112,7 @@ class Correlator(Generic[M]):
                 route.close()
 
     def _enter(self, request: M) -> tuple[Hashable, Chan[M]]:
-        """Register the request's route before it is sent, so that a reply
-        arriving during the send finds it."""
+        """Register the route of *request*; its key and the route."""
         key = self._key(request)
         with self._lock:
             if self._closed:
@@ -131,9 +124,7 @@ class Correlator(Generic[M]):
             return key, route
 
     def _wait(self, key: Hashable, route: Chan[M], timeout: float | None) -> M:
-        """The next message on *route*. On a timeout the route leaves only if
-        nothing landed on it; the look and the removal hold the lock deliver()
-        sends under, so no delivery falls between them."""
+        """The next message on *route*; ResponseError if it is a failure."""
         try:
             return self._checked(route.recv(timeout))
         except TimeoutError:
@@ -148,8 +139,7 @@ class Correlator(Generic[M]):
             self._drop(key, route)
 
     def _drop(self, key: Hashable, route: Chan[M]) -> None:
-        """Remove *route* under *key* if it is still there: a call that has
-        left must not remove the route of a newer call on the same key."""
+        """Remove *route* under *key*, if it is still the one there."""
         if self._routes.get(key) is route:
             del self._routes[key]
 

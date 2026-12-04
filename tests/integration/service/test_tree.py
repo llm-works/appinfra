@@ -10,6 +10,7 @@ import asyncio
 import functools
 import signal
 import threading
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -800,48 +801,85 @@ class TestLifetime:
 
         rt.stop_service(runner, timeout=0.2)
         first.result()
-        assert task.process.detail().exitcode == -signal.SIGTERM
+        assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.state == State.STOPPED
 
-    def test_a_child_not_stopping_in_time_holds_only_its_parent(
-        self, rt: Runtime
-    ) -> None:
-        """A stop of the parent reaches every child at once: one that does not
-        leave holds no other child, but keeps the parent STOPPING, its
-        teardown after the last child's."""
+    def test_a_tree_not_stopping_in_time_is_lost(self, rt: Runtime) -> None:
+        """The child that does not leave is lost, and so is its parent, which
+        waits for it: both leave the runtime, and stay LOST once their threads
+        end."""
         log: list[str] = []
         last = HeldLeaf("last", log)
-        parent = Parent("parent", log, kids=(Leaf("first", log), last))
+        parent = Parent("parent", log, kids=(last,))
         runner = started(rt, parent)
+        kid = parent.runners[0]
         try:
             with pytest.raises(TimeoutError):
                 rt.stop_service(runner, timeout=0.0)
-            assert wait_until(lambda: log == ["first"], DUE)
-            assert runner.state == State.STOPPING
-            assert wait_until(lambda: runner.children == (parent.runners[1],), DUE)
+            assert (runner.state, kid.state) == (State.LOST, State.LOST)
+            assert rt.services == {}
+            with pytest.raises(RunError, match="lost"):
+                runner.result(DUE)
         finally:
             last.release.set()
-        assert wait_until(lambda: rt.services == {}, DUE)
-        assert log == ["first", "last", "parent"]
-        assert runner.state == State.STOPPED
+        # Their threads end; the parent's no longer waits for a child that is lost
+        assert wait_until(lambda: sorted(log) == ["last", "parent"], DUE)
+        assert (runner.state, kid.state) == (State.LOST, State.LOST)
 
-    def test_the_runtime_stop_gives_up_on_a_child_not_stopping_in_time(
-        self,
-    ) -> None:
-        """stop() gives up on the child as on any service, and so on its
-        parent, which waits for it: both leave once it does."""
-        log: list[str] = []
-        last = HeldLeaf("last", log)
-        parent = Parent("parent", log, kids=(Leaf("first", log), last))
+    def test_the_runtime_stop_loses_a_service_not_stopping_in_time(self) -> None:
+        """stop() returns, raising for no thread: the service is LOST."""
+        last = HeldLeaf("last", [])
         with Runtime(MagicMock()) as rt:
-            started(rt, parent)
+            runner = rt.spawn(last)
+            rt.ready(runner)
             try:
-                rt.stop(timeout=0.0)  # asks every stop, waits for none
-                assert wait_until(lambda: "first" in log, DUE)  # not held by last
-                assert "parent" not in log  # held by last
+                rt.stop(timeout=0.0)
+                assert runner.state == State.LOST
+                task_lost = [
+                    c
+                    for c in cast(MagicMock, rt._lg).warning.call_args_list
+                    if c.args == ("service lost",)
+                ]
+                assert len(task_lost) == 1
             finally:
                 last.release.set()
-            assert wait_until(lambda: log == ["first", "last", "parent"], DUE)
+
+    def test_two_stops_giving_up_on_a_service_log_it_lost_once(self) -> None:
+        """Each read its task before the other moved it: both find it lost,
+        and one says so."""
+        last = HeldLeaf("last", [])
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(last)
+            rt.ready(runner)
+            task = runner.task
+            try:
+                assert rt._lose(runner, task) and rt._lose(runner, task)
+                lost = [
+                    c
+                    for c in cast(MagicMock, rt._lg).warning.call_args_list
+                    if c.args == ("service lost",)
+                ]
+                assert len(lost) == 1
+            finally:
+                last.release.set()
+
+    def test_a_block_left_by_an_error_raises_that_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A service not stopping in time is logged, not raised for, when the
+        block is left by an error of its own."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        monkeypatch.setattr(Runtime.stop, "__defaults__", (0.0,))
+        last = HeldLeaf("last", [])
+        try:
+            with (
+                pytest.raises(ValueError, match="the body's"),
+                Runtime(MagicMock()) as rt,
+            ):
+                rt.ready(rt.spawn(last))
+                raise ValueError("the body's")
+        finally:
+            last.release.set()
 
     def test_a_child_stopped_alone_leaves_its_parent(self, rt: Runtime) -> None:
         parent = Parent("parent", [], kids=(Leaf("kid", []),))

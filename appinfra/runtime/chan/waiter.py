@@ -26,12 +26,9 @@ class Outcome(enum.Enum):
 
 
 class Waiter(ABC):
-    """One send or receive waiting on a channel. A sender's waiter carries the
-    value to hand over; a receiver's gets it.
+    """One send or receive waiting on a channel, settled once under its lock.
 
-    Settled once, under the channel's lock, so exactly one party decides how
-    the wait ends. Waking under that lock is safe: it releases a lock or
-    schedules a callback, and waits for nothing."""
+    A sender's waiter carries the value to hand over; a receiver's gets it."""
 
     __slots__ = ("value", "seq", "outcome")
 
@@ -43,15 +40,11 @@ class Waiter(ABC):
         self.outcome = Outcome.PENDING
 
     def claim(self) -> bool:
-        """Whether the channel that popped this waiter may settle it; under
-        the channel's lock. A waiter waits on one channel, which removes it
-        when it leaves: always. A select's case is claimed by the first of its
-        channels only."""
+        """Whether the channel that popped this waiter may settle it."""
         return True
 
     def settle(self, outcome: Outcome) -> None:
-        """Decide how the wait ended and wake the waiting side; under the
-        channel's lock, on a pending waiter."""
+        """Set how the wait ended and wake the waiting side."""
         self.outcome = outcome
         self.wake()
 
@@ -61,8 +54,7 @@ class Waiter(ABC):
 
 
 class ThreadWaiter(Waiter):
-    """A thread blocked on a lock held from the start, released by wake():
-    cheaper than an Event, which wraps a Condition."""
+    """A thread blocked in wait() until wake()."""
 
     __slots__ = ("_lock",)
 
@@ -77,11 +69,7 @@ class ThreadWaiter(Waiter):
         self._lock.release()
 
     def wait(self, timeout: float | None) -> bool:
-        """Block until woken or *timeout* seconds pass.
-
-        Returns:
-            False on the timeout.
-        """
+        """Block until woken or *timeout* seconds pass; False on the timeout."""
         return self._lock.acquire(timeout=-1 if timeout is None else timeout)
 
 
@@ -97,8 +85,7 @@ class LoopWaiter(Waiter):
         self.future: asyncio.Future[None] = loop.create_future()
 
     def wake(self) -> None:
-        """Resolve the future: directly on its loop's thread, through
-        call_soon_threadsafe() from any other."""
+        """Resolve the future, from any thread."""
         # _get_running_loop(): None off a loop, without the exception
         # get_running_loop() raises on every wake from a thread. Private; see
         # chan._check_off_loop() for why it is used and its fallback

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Runtime: runs services, each as one appinfra.runtime task, in dependency
-order."""
+"""Runtime: runs services, each as one appinfra.runtime task, in dependency order."""
 
 from __future__ import annotations
 
@@ -12,6 +11,7 @@ import contextvars
 import copy
 import functools
 import time
+import weakref
 from collections.abc import Callable
 from multiprocessing.context import BaseContext
 from types import TracebackType
@@ -19,10 +19,19 @@ from typing import Any
 
 from ..log import Logger
 from ..log.mp import LogQueueListener
-from ..runtime import Chan, StoppedError, StopToken, Task, this_task
+from ..runtime import (
+    Chan,
+    StoppedError,
+    StopToken,
+    Task,
+    TaskKind,
+    TaskStopError,
+    this_task,
+)
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
+from ..runtime.core.base import KILL_SETTLE
 from ..runtime.core.uninterrupted import is_uninterrupted
 from .base import _SPAWNER, AsyncService, Service
 from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
@@ -35,18 +44,10 @@ _LIVE = (State.STARTING, State.RUNNING, State.IDLE)
 
 
 class Runtime:
-    """Runs services: spawn() takes each, in any order and from any thread, and
-    runs it as one task of the appinfra.runtime Runtime this one owns: on the
-    event loop (an AsyncService), on a thread (any other service), or in a
-    process of its own (isolate=True). That task runs the service's whole
-    lifecycle (see main.py) and moves its Runner.
+    """Runs services, each as one task: on a thread, the event loop or a process.
 
     A service waits for its ``depends_on`` to be RUNNING before its setup().
-    A running service spawns children (Service.spawn()), whose tokens derive
-    from its own: its stop stops them, and its run, once ended, waits for
-    them before its teardown(). A child that fails leaves, as any service
-    does: its parent runs on. stop() stops services in reverse start order:
-    children before parents, dependents before what they depend on.
+    stop() stops services in reverse start order.
 
     Example:
         with Runtime(lg) as rt:
@@ -59,10 +60,7 @@ class Runtime:
     def __init__(
         self, lg: Logger, name: str = "runtime", config: TasksConfig = DEFAULT_CONFIG
     ) -> None:
-        """A runtime not yet started; *name* names it in errors. Its services
-        run on a task runtime configured by *config* (appinfra.runtime.Config):
-        how an isolated one's process starts and is forced to end, and how
-        long a child is given when its parent's run ends."""
+        """A runtime not yet started, its tasks configured by *config*."""
         self._lg = lg
         self.name = name
         self._tasks = Tasks(lg, config)
@@ -74,6 +72,10 @@ class Runtime:
         self._listeners: dict[Runner, LogQueueListener] = {}
         # An isolated service's relay, the task its hooks run under
         self._relays: dict[Runner, Task] = {}
+        # A lost service's task: not spawned again while its thread runs
+        self._lost: weakref.WeakKeyDictionary[Service, Task] = (
+            weakref.WeakKeyDictionary()
+        )
         self._children = _Children(self)
         # What its services' tasks are spawned in, and copy: the handle their
         # runs spawn children through, set once (Service.spawn())
@@ -84,9 +86,7 @@ class Runtime:
 
     @property
     def process_context(self) -> BaseContext:
-        """The multiprocessing context an isolated service's process starts
-        in: a queue, event or value it shares with the service is made from
-        it."""
+        """The multiprocessing context an isolated service's process starts in."""
         return self._tasks.process_context
 
     @property
@@ -96,11 +96,7 @@ class Runtime:
             return dict(self._services)
 
     def start(self) -> None:
-        """Start the runtime's tasks.
-
-        Raises:
-            RuntimeError: If the runtime was started already.
-        """
+        """Start the runtime's tasks; RuntimeError if started already."""
         if self._started_runtime:
             raise RuntimeError(f"runtime '{self.name}' was started already")
         self._tasks.start()
@@ -108,24 +104,21 @@ class Runtime:
         atexit.register(self._atexit_stop)  # so that teardown() runs
 
     def spawn(self, service: Service, *, isolate: bool = False) -> Runner:
-        """Take *service* and start its task: it runs once its dependencies
-        run. Returns its runner; ready() waits until it is healthy.
+        """Start *service*'s task, which runs it once its dependencies run.
+
+        *isolate* runs it in a process of its own.
 
         Raises:
             RuntimeError: If the runtime is not running.
-            TypeError: If *service* is not a Service, or is an AsyncService
-                whose run() is @uninterrupted.
             ValueError: If a service of the same name is in the runtime.
             CycleError: If its dependencies lead back to it.
         """
         return self._spawn(service, isolate, None, None)
 
     def ready(self, *runners: Runner, timeout: float = 30.0) -> None:
-        """Wait until every one of *runners* is healthy, *timeout* seconds in
-        all. A ready() that times out only raises: the service goes on.
+        """Wait until every one of *runners* is healthy, *timeout* seconds in all.
 
         Raises:
-            ValueError: If a runner is not of this runtime.
             DependencyNotRunningError: If one still waits for a dependency.
             SetupError: If one's setup() failed.
             RunError: If one's run raised, or it was stopped, while starting.
@@ -144,14 +137,15 @@ class Runtime:
                 raise runner._startup_error()
 
     def stop_service(self, runner: Runner, timeout: float = 5.0) -> None:
-        """Stop one service, its children with it, and wait up to *timeout*
-        seconds until it has left; an isolated one's process still running
-        then is terminated, then killed, and waited for through that.
+        """Stop one service and its children; wait up to *timeout* until it has left.
+
+        An isolated service's process still running then is killed. A service
+        on a thread still running then is left to itself: it ends LOST, which
+        is logged, and so does each of its children on a thread.
 
         Raises:
-            ValueError: If *timeout* is negative, or the runner is not of this
-                runtime.
-            TimeoutError: If it has not left in time: STOPPING until it does.
+            TimeoutError: If it has not left in time: LOST if on a thread,
+                else STOPPING until it leaves.
         """
         _check_timeout(timeout)
         self._check_own(runner)
@@ -159,12 +153,14 @@ class Runtime:
         if self._runs_on(runner):  # its own hook: the stop it asked follows this
             return
         span = timeout + self._forcing(runner)
-        if not runner._wait(runner._left, span):
+        if runner._wait(runner._left, span):
+            return
+        # Not lost and ended: it left as it was given up on
+        if self._lose_tree(runner) or not runner._ended:
             raise TimeoutError(f"service '{runner.name}' did not stop in {timeout}s")
 
     def _runs_on(self, runner: Runner) -> bool:
-        """True if the caller runs in *runner*'s own task, or in the relay of
-        an isolated one: where its hooks run."""
+        """True if the caller runs in *runner*'s own task, or in its relay."""
         try:
             current = this_task().id
         except RuntimeError:  # not in a task at all
@@ -173,27 +169,53 @@ class Runtime:
         return any(task is not None and task.id == current for task in tasks)
 
     def _forcing(self, runner: Runner) -> float:
-        """Seconds past a stop's timeout until *runner* is seen gone: for a
-        process in its tree, SIGTERM at the timeout, SIGKILL a grace later and
-        a grace more for its end to be seen; none if only threads and the
-        loop run it, which no stop forces."""
+        """Seconds past a stop's timeout to wait for a killed process in the tree."""
         tree = [runner]
         while tree:
             each = tree.pop()
             task = each._task
             if task is not None and task.process is not None:
-                return 2 * self._tasks.config.process.grace
+                return KILL_SETTLE
             tree.extend(each.children)
         return 0.0
 
+    def _stop_task(self, task: Task, timeout: float) -> None:
+        """Tell *task* to stop, without waiting; a process is killed after *timeout*."""
+        task.cancel()
+        if task.process is not None:
+            task._kill_after(timeout)
+
+    def _lose_tree(self, runner: Runner) -> bool:
+        """Declare lost *runner* and each service under it whose thread is
+        still running: nothing ends a thread. True if *runner* itself is."""
+        children, task = runner.children, runner._task
+        try:
+            return self._lose(runner, task)
+        finally:  # after it: a parent ends by itself once its children are lost
+            for child in children:
+                self._lose_tree(child)
+
+    def _lose(self, runner: Runner, task: Task | None) -> bool:
+        """Declare *runner* lost if *task*, its own, is a thread still running
+        and it has not left; True if so."""
+        if task is None or task.kind is not TaskKind.THREAD:
+            return False
+        if not (task.lost or task.alive()):
+            return False
+        if not self._leave(runner, State.LOST):
+            # It left by itself meanwhile, or another stop lost it
+            return runner.state == State.LOST
+        task._abandon()
+        self._lg.warning("service lost", extra={"service": runner.name})
+        return True
+
     def stop(self, timeout: float = 5.0) -> None:
-        """Stop every service, last started first, each given up to *timeout*
-        seconds; one still running then is logged and the rest stop
-        regardless. A service still waiting for its dependencies never
-        starts. Then stop the runtime's tasks (appinfra.runtime.Runtime.stop).
+        """Stop every service, last started first, then shut the runtime down.
+
+        Each service is given up to *timeout* seconds, as by stop_service().
 
         Raises:
-            ValueError: If *timeout* is negative.
+            TaskStopError: Naming the tasks their hard stop did not end.
         """
         _check_timeout(timeout)
         with self._cond:
@@ -206,10 +228,13 @@ class Runtime:
         for runner in [*waiting, *reversed(started)]:
             self._stop_one(runner, timeout)
         self._root.stop()
-        self._tasks.stop(timeout)
-        for runner in self.services.values():  # left behind: result() answers
-            runner._abandoned = True
-            runner._notify()
+        try:
+            self._tasks.shutdown(timeout)
+        finally:
+            for runner in self.services.values():  # left behind: result() answers
+                self._lose_tree(runner)
+                runner._abandoned = True
+                runner._notify()
 
     def __enter__(self) -> Runtime:
         self.start()
@@ -221,7 +246,15 @@ class Runtime:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self.stop()
+        """Stop the runtime; left by an error, a task its hard stop did not end
+        is logged instead of raised for."""
+        if exc is None:
+            self.stop()
+            return
+        try:
+            self.stop()
+        except TaskStopError as e:
+            self._lg.warning("tasks did not stop", extra={"exception": e})
 
     def _atexit_stop(self) -> None:
         """At interpreter exit: stop a runtime nothing stopped."""
@@ -237,17 +270,15 @@ class Runtime:
         try:
             self.stop_service(runner, timeout)
         except TimeoutError:
+            if runner.state == State.LOST:  # logged as lost
+                return
             self._lg.warning(
                 "service did not stop in time",
                 extra={"service": runner.name, "timeout": timeout},
             )
 
     def _check_own(self, runner: Runner) -> None:
-        """Refuse a runner another runtime spawned.
-
-        Raises:
-            ValueError: If *runner* is not of this runtime.
-        """
+        """Raise ValueError if *runner* is not of this runtime."""
         if runner._runtime is not self:
             raise ValueError(
                 f"{runner.name!r} is not a service of runtime {self.name!r}"
@@ -263,8 +294,7 @@ class Runtime:
         caller: StopToken | None,
         hooks: tuple[StateHook, ...] = (),
     ) -> Runner:
-        """spawn(), as a child of *parent*'s run if given, from the task
-        *caller* is the token of; *hooks* see every transition."""
+        """spawn(), as a child of *parent*'s run if given, with *hooks* set."""
         runner = Runner(service)
         for hook in hooks:
             runner.on_state_change(hook)
@@ -277,8 +307,7 @@ class Runtime:
         parent: Service | None,
         caller: StopToken | None,
     ) -> Runner:
-        """Admit *runner*, made and hooked by the caller, and start its task:
-        a caller that must know the runner before it can move makes it."""
+        """Admit *runner*, made and hooked by the caller, and start its task."""
         with self._cond:
             self._admit(runner, parent, caller)
             try:
@@ -291,11 +320,7 @@ class Runtime:
     def _admit(
         self, runner: Runner, parent: Service | None, caller: StopToken | None
     ) -> None:
-        """Take *runner* into the runtime: its token, its place, its parent.
-
-        Raises:
-            As spawn() and Service.spawn().
-        """
+        """Take *runner* into the runtime; raises as spawn() and Service.spawn()."""
         if not self._started_runtime or self._closing:
             raise RuntimeError(f"runtime '{self.name}' is not running")
         up = None if parent is None else self._parent_of(parent, caller)
@@ -307,6 +332,10 @@ class Runtime:
             )
         if runner.name in self._services:
             raise ValueError(f"service '{service.name}' is in the runtime already")
+        lost = self._lost.get(service)
+        if lost is not None and lost.alive():
+            # Two runs of one object would share its token and its state
+            raise ValueError(f"service '{service.name}' was lost, and still runs")
         cycle = _cycle(service, self._services)
         if cycle is not None:
             raise CycleError(cycle)
@@ -322,9 +351,7 @@ class Runtime:
         self._services[runner.name] = runner  # the name read once, by Runner
 
     def _unadmit(self, runner: Runner) -> None:
-        """Undo _admit() for *runner*, whose task did not start, under the
-        lock: its name, its place among its parent's children, its token in
-        the runtime's tree. It is as never spawned."""
+        """Undo _admit() for *runner*, whose task did not start; lock held."""
         del self._services[runner.name]
         parent = runner._parent
         if parent is not None and parent._children is not None:
@@ -334,13 +361,7 @@ class Runtime:
         runner._parent = None
 
     def _parent_of(self, parent: Service, caller: StopToken | None) -> Runner:
-        """The runner of *parent*, whose run spawns a child from the task
-        *caller* is the token of.
-
-        Raises:
-            StoppedError: If that run, or the task, was told to stop.
-            RuntimeError: If *parent* is not in the runtime, or not running.
-        """
+        """The runner of *parent*, checked to be running and not told to stop."""
         if caller is not None and caller.is_set():
             raise StoppedError()
         runner = self._services.get(parent.name)
@@ -358,8 +379,7 @@ class Runtime:
         return runner
 
     def _launch(self, runner: Runner, isolate: bool) -> None:
-        """Start *runner*'s task: on the loop for an AsyncService, a relay
-        there and a process for an isolated one, else a thread."""
+        """Start *runner*'s task: on the loop, on a thread, or as a process."""
         service, name = runner.service, runner.name
         if isolate:
             launch = self._process_launcher(runner)
@@ -374,8 +394,7 @@ class Runtime:
             )
 
     def _process_launcher(self, runner: Runner) -> Any:
-        """What starts an isolated service's process, given its report
-        channel: a copy of the service, its log records forwarded here."""
+        """What starts an isolated service's process, given its report channel."""
 
         def launch(reports: Chan[Any]) -> None:
             """Start the process, its records forwarded, *reports* its link."""
@@ -399,13 +418,12 @@ class Runtime:
             )
             runner._task = task
             if service.stopping.is_set():
-                task.stop(self._tasks.config.stop_timeout)
+                self._stop_task(task, self._tasks.config.stop_timeout)
 
         return launch
 
     def _forward_logs(self, runner: Runner) -> dict[str, Any]:
-        """Forward the records an isolated service's process logs to its
-        logger here, until it leaves; the queue config its process logs by."""
+        """Forward an isolated service's log records here; return its queue config."""
         queue = self.process_context.Queue()
         listener = LogQueueListener(queue, runner.service.lg)
         listener.start()
@@ -416,11 +434,7 @@ class Runtime:
     # -- what a service's task calls ----------------------------------------------------
 
     def _await_deps(self, runner: Runner) -> bool:
-        """Wait until every dependency of *runner* is RUNNING, on this thread.
-
-        Returns:
-            False if *runner* was stopped, or the runtime began to stop, first.
-        """
+        """Wait until *runner*'s dependencies are RUNNING; False if stopped first."""
         if not runner.service.depends_on:  # nothing to wait for, nor to wake
             return self._may_start(runner)
         wake = _token_of(runner)._on_stop(self._changed)
@@ -432,12 +446,7 @@ class Runtime:
             wake()
 
     async def _await_deps_on_loop(self, runner: Runner) -> bool:
-        """_await_deps(), awaited on the event loop: it holds no thread, so
-        however many services wait, the ones they wait for start.
-
-        Returns:
-            As _await_deps().
-        """
+        """_await_deps(), awaited on the event loop."""
         if not runner.service.depends_on:
             return self._may_start(runner)
         verdict: bool | None = None
@@ -457,13 +466,11 @@ class Runtime:
             wake()
 
     def _may_start(self, runner: Runner) -> bool:
-        """True unless *runner* was stopped, or the runtime began to stop: a
-        service not started by then never starts."""
+        """True unless *runner* was stopped, or the runtime began to stop."""
         return not (_token_of(runner).is_set() or self._closing)
 
     def _deps_ready(self, runner: Runner) -> bool | None:
-        """Under the lock: True once every dependency of *runner* runs, False
-        once it may not start; None while it waits, noting what for."""
+        """True once *runner*'s dependencies run, False if it may not start, or None."""
         if not self._may_start(runner):
             return False
         runner._waiting_on = next(
@@ -477,7 +484,7 @@ class Runtime:
         return runner is not None and runner.state == State.RUNNING
 
     def _started(self, runner: Runner) -> None:
-        """*runner* begins its setup: it stops in this order's reverse."""
+        """Record *runner* in start order, as it begins its setup."""
         with self._cond:
             self._order[runner] = None
 
@@ -489,12 +496,8 @@ class Runtime:
     def _fail(
         self, runner: Runner, error: BaseException, failing: Callable[[], None]
     ) -> None:
-        """End *runner*'s run as failed with *error*, without a stop's
-        STOPPING: its token, and its task, which an async run is cancelled
-        through and a process must end within the stop timeout. A run already
-        ending, or ended, is left as its end says. *failing* is called once
-        the failure is the run's, before the run is stopped: what it does is
-        done before anyone can see the run end."""
+        """Fail *runner*'s run with *error*, unless it is ending or has ended;
+        *failing* is called before the run is stopped."""
         token = _token_of(runner)
         with self._cond:
             if runner._ended or token.is_set():
@@ -505,15 +508,10 @@ class Runtime:
         token.stop()
         task = runner._task
         if task is not None:
-            task.stop(self._tasks.config.stop_timeout)
+            self._stop_task(task, self._tasks.config.stop_timeout)
 
     def _halt(self, runner: Runner, timeout: float) -> None:
-        """Tell *runner* and its children to stop: STOPPING, their tokens, and
-        their tasks, which a process must end within *timeout*. A second stop
-        of an async run cancels it no more: that would interrupt its
-        cleanup; a process is forced within the second's timeout too. Its own
-        token: one that has left stops nothing of a later run. A worklist, as
-        StopToken.stop() walks its tree: no depth stops it partway."""
+        """Tell *runner* and its children to stop; a process has *timeout* to end."""
         pending = [runner]
         while pending:
             each = pending.pop()
@@ -522,23 +520,23 @@ class Runtime:
             _token_of(each).stop()
             task = each._task
             if task is not None and (first or task.process is not None):
-                task.stop(timeout)
+                self._stop_task(task, timeout)
             pending.extend(each.children)
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
-        """*runner*'s run has ended: tell its children to stop. Returns them,
-        for its lifecycle to wait until they have left."""
+        """Tell *runner*'s children to stop, and return them."""
         children = runner.children
         for child in children:
             self._halt(child, self._tasks.config.stop_timeout)
         return children
 
-    def _leave(self, runner: Runner, state: State) -> None:
-        """*runner* leaves the runtime in *state*: out of it and of its
-        parent's children, its token out of the runtime's tree, and in its
-        final state, at once, so that what a caller then reads shows it gone
-        and ended. Its hooks are told after."""
+    def _leave(self, runner: Runner, state: State) -> bool:
+        """Remove *runner* from the runtime in its final *state*; then run its
+        hooks. One that has left is not lost: LOST is then ignored, and False
+        returned."""
         with self._cond:
+            if state == State.LOST and runner._ended:
+                return False
             if self._services.get(runner.name) is runner:
                 del self._services[runner.name]
             self._order.pop(runner, None)
@@ -550,6 +548,9 @@ class Runtime:
             _token_of(runner).detach()
             listener = self._listeners.pop(runner, None)
             self._relays.pop(runner, None)
+            if state == State.LOST and runner._task is not None:
+                # With its name freed: no spawn finds one without the other
+                self._lost[runner.service] = runner._task
             runner._task = None
             old = runner._set(state, final=True)
             self._cond.notify_all()
@@ -557,11 +558,11 @@ class Runtime:
             listener.stop()
         if state != old:
             runner._tell(old, state)
+        return True
 
 
 class _Children:
-    """What a service's run spawns its children through (Service.spawn()),
-    found in its task's context: one for every service of the runtime."""
+    """What a service's run spawns its children through (Service.spawn())."""
 
     __slots__ = ("_runtime",)
 
@@ -569,11 +570,7 @@ class _Children:
         self._runtime = runtime
 
     def spawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
-        """Spawn *child* under *parent*'s run.
-
-        Raises:
-            RuntimeError: On the event loop: await aspawn() there.
-        """
+        """Spawn *child* under *parent*'s run; RuntimeError on the event loop."""
         if _on_a_loop():
             raise RuntimeError(
                 f"service '{parent.name}' called spawn() on the event loop, "
@@ -591,8 +588,7 @@ class _Children:
 
 
 def _token_of(runner: Runner) -> StopToken:
-    """*runner*'s own token, set at its admission: its service's stopping
-    then, not necessarily now."""
+    """*runner*'s own token, set at its admission."""
     token = runner._token
     assert token is not None, "an admitted runner has its token"
     return token
@@ -604,8 +600,7 @@ def _came_up_or_left(runner: Runner) -> bool:
 
 
 def _cycle(service: Service, services: dict[str, Runner]) -> list[str] | None:
-    """The services a dependency cycle through *service* would pass, from it
-    on; None if its dependencies lead back to it nowhere."""
+    """The names on a dependency cycle through *service*; None if there is none."""
     stack = [(dep, [service.name, dep]) for dep in service.depends_on]
     seen: set[str] = set()
     while stack:
@@ -630,10 +625,6 @@ def _on_a_loop() -> bool:
 
 
 def _check_timeout(timeout: float) -> None:
-    """Refuse a negative stop timeout, before anything is stopped.
-
-    Raises:
-        ValueError: If *timeout* is negative.
-    """
+    """Raise ValueError if *timeout* is negative."""
     if timeout < 0:
         raise ValueError(f"timeout must not be negative: {timeout}")

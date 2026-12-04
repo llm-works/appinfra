@@ -62,7 +62,7 @@ def rt(lg: Logger, request: pytest.FixtureRequest) -> Iterator[Runtime]:
     runtime = Runtime(lg, config)
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 def captured(lg: Logger) -> Captured:

@@ -19,7 +19,6 @@ class TestConfig:
     def test_the_defaults(self) -> None:
         config = Config()
         assert config.process.method == "forkserver"
-        assert config.process.grace == 2.0
         assert config.process.logs == "thread"
         assert config.process.task_ids == 1024
         assert config.stop_timeout == 5.0
@@ -43,8 +42,6 @@ class TestConfig:
 
     @pytest.mark.parametrize("bad", [0, -1.0, float("inf")])
     def test_seconds_must_be_positive_and_finite(self, bad: float) -> None:
-        with pytest.raises(ValueError, match="grace"):
-            ProcessConfig(grace=bad)
         with pytest.raises(ValueError, match="stop_timeout"):
             Config(stop_timeout=bad)
 
@@ -55,11 +52,10 @@ class TestFromConfig:
 
     def test_durations_as_strings_or_seconds(self) -> None:
         config = Config.from_config(
-            {"process": {"method": "spawn", "grace": "500ms"}, "stop_timeout": 12}
+            {"process": {"method": "spawn"}, "stop_timeout": "500ms"}
         )
-        assert config == Config(
-            process=ProcessConfig(method="spawn", grace=0.5), stop_timeout=12.0
-        )
+        assert config == Config(process=ProcessConfig(method="spawn"), stop_timeout=0.5)
+        assert Config.from_config({"stop_timeout": 12}).stop_timeout == 12.0
 
     def test_logs_are_read_from_the_section(self) -> None:
         """Every key the section accepts reaches the config: none is checked

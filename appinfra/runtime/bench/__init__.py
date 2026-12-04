@@ -4,9 +4,6 @@
 """
 Measure what a runtime task costs, for each kind of task: on the event loop
 (loop), on a thread of its own, and in a process of its own.
-
-scripts/runtime_bench.py prints these numbers next to appinfra.service.bench's, which
-measures services the same way; the performance tests assert on them.
 """
 
 from .loop import (

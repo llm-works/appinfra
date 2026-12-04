@@ -26,12 +26,7 @@ _generation = 0
 
 
 def _after_fork_in_child() -> None:
-    """A fork copies the parent's state as it is.
-
-    _lock, held by another thread at that moment, would stay held in the child,
-    where that thread does not exist. Callbacks registered on tokens belong to
-    the parent's waiters, which do not exist in the child either: running them
-    there could block for good on a lock the fork copied held."""
+    """Give the child a new lock, and drop the callbacks copied from its parent."""
     global _lock, _generation
     _lock = threading.Lock()
     _generation += 1
@@ -51,17 +46,9 @@ class _Watcher(Protocol):
 class StopToken:
     """A one-way stop signal: once stopped, it stays stopped.
 
-    A runner gives each run of a service its own token; the service checks it
-    (``is_set()``), blocks on it (``wait()``) or, in a coroutine, awaits it
-    (``stopped()``) to learn when to return. Tokens form a tree, like Go's
-    context: ``child()`` derives a token that is stopped when its parent is,
-    so stopping one token stops everything derived from it. A derived token
-    that is no longer needed leaves the tree with ``detach()``.
-
-    An async service needs no token to learn of a stop: stopping it cancels its
-    task. It uses the token to derive tokens for what it starts. An async
-    function spawned as a task is cancelled the same way, unless it is
-    @uninterrupted: that one is told by its token alone, as a plain function.
+    Checked with ``is_set()``, blocked on with ``wait()``, awaited with
+    ``stopped()``. Tokens form a tree, like Go's context: ``child()`` derives
+    a token stopped when its parent is; ``detach()`` takes it out again.
     """
 
     __slots__ = (
@@ -91,12 +78,8 @@ class StopToken:
     def __reduce__(
         self,
     ) -> tuple[Callable[[StopToken | None], StopToken], tuple[StopToken | None]]:
-        """Pickle as a new token, not stopped: a token signals within one
-        process, so a service sent to a subprocess arrives with fresh ones that
-        the subprocess stops. A derived token arrives derived from a new copy of
-        its parent, the one pickled with it if any, so the tokens a service's
-        setup() derives stay tied to its own. Only the chain to the root comes
-        along, not the rest of the tree."""
+        """Pickle as a new token, not stopped: a derived one arrives derived
+        from a new copy of its parent."""
         return (_unpickle, (self._parent,))
 
     def is_set(self) -> bool:
@@ -104,17 +87,7 @@ class StopToken:
         return self._stopped
 
     def stop(self) -> None:
-        """Stop the token and every token derived from it. Idempotent.
-
-        Walks the tree with a worklist, not recursion, so no depth stops it
-        partway: the part already stopped would ignore a second stop(). For the
-        same reason the whole tree is stopped before any callback runs: nothing
-        a callback does can leave a token running. A callback that raises does
-        not reach the caller either, who cannot act on one listener's failure:
-        the error goes to threading.excepthook, as one nothing can catch, and
-        the other callbacks still run. On the main thread, a KeyboardInterrupt
-        or other non-Exception error is raised once all callbacks have run:
-        it is Ctrl-C, or an exit."""
+        """Stop the token and every token derived from it. Idempotent."""
         callbacks: list[Callable[[], None]] = []
         pending = [self]
         while pending:
@@ -136,11 +109,7 @@ class StopToken:
         _run(callbacks)
 
     def wait(self, timeout: float | None = None) -> bool:
-        """Block until the token is stopped or *timeout* seconds pass.
-
-        Returns:
-            True if the token is stopped.
-        """
+        """Wait up to *timeout* seconds for the stop; True if the token is stopped."""
         if self._stopped:
             return True
         with _lock:
@@ -152,33 +121,12 @@ class StopToken:
         return event.wait(timeout)
 
     async def stopped(self, timeout: float | None = None) -> bool:
-        """wait() for a coroutine, on any event loop, which runs meanwhile:
-        until the token is stopped or *timeout* seconds pass. With a *timeout*
-        of 0 it answers at once, as is_set() does. Cancelled, it leaves
-        nothing behind.
-
-        Returns:
-            True if the token is stopped.
-        """
+        """wait() for a coroutine, on any event loop: True if the token is stopped."""
         return await _until(self._on_stop, lambda: self._stopped, timeout)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Call *fn* once when the token is stopped; at once if it is already.
-        For the runtime's own waits, which a stop ends (a channel's): user
-        code checks or waits on the token instead.
-
-        *fn* runs on the thread that calls stop(), and it must be short and
-        not block: stop() calls each token's callbacks in turn. An error it
-        raises there goes to threading.excepthook, and the stop goes on; on
-        the main thread a KeyboardInterrupt or exit reaches stop()'s caller.
-        On a token already stopped, *fn* runs at once and its error reaches
-        the caller of _on_stop().
-
-        Returns:
-            A function that unregisters *fn*. A caller done waiting calls it,
-            so a long-lived token does not collect callbacks. It does nothing
-            once *fn* has run, and calling it twice is harmless.
-        """
+        """Call *fn* once when the token is stopped, at once if it is already;
+        returns a function that unregisters *fn*."""
         key = object()
         with _lock:
             if not self._stopped:
@@ -190,17 +138,7 @@ class StopToken:
         return _noop
 
     def _watch(self, watcher: _Watcher) -> None:
-        """Have *watcher* told once when the token is stopped, as a callback
-        of _on_stop() is, and under its rules; at once if it is stopped
-        already. One per token, for the task whose own token it is. It holds
-        no container, where _on_stop() makes a dict: every loop task has
-        one. Unlike a callback, it is also told in a forked child, which
-        copied it: what it does there is its own to guard.
-
-        Raises:
-            RuntimeError: If the token has another watcher: a second would
-                leave the first never told.
-        """
+        """Have *watcher* told once when the token is stopped; one per token."""
         with _lock:
             if not self._stopped:
                 if self._watcher is not None and self._watcher is not watcher:
@@ -210,8 +148,7 @@ class StopToken:
         watcher._token_stopped()
 
     def _unwatch(self, watcher: _Watcher) -> None:
-        """Forget *watcher*, if it is the token's: it is not told of a stop
-        after this. One a stop has taken already is still told."""
+        """Forget *watcher*, if it is the token's."""
         with _lock:
             if self._watcher is watcher:
                 self._watcher = None
@@ -223,8 +160,7 @@ class StopToken:
                 self._callbacks[1].pop(key, None)
 
     def _take_callbacks(self) -> list[Callable[[], None]]:
-        """Clear the callbacks; returns those registered in this process.
-        Called under _lock."""
+        """Clear the callbacks, returning those of this process; under _lock."""
         callbacks, self._callbacks = self._callbacks, None
         if callbacks is None or callbacks[0] != _generation:
             return []
@@ -244,9 +180,7 @@ class StopToken:
         return token
 
     def detach(self) -> None:
-        """Leave the parent's tree, so a run that has ended is not kept alive by
-        it; the token keeps its own state. A parent left with no children
-        drops its set: an empty one still costs 216 B for its lifetime."""
+        """Leave the parent's tree, which no longer stops it or keeps it alive."""
         with _lock:
             parent, self._parent = self._parent, None
             if parent is not None and parent._children is not None:
@@ -256,13 +190,7 @@ class StopToken:
 
 
 def _run(callbacks: Iterable[Callable[[], None]]) -> None:
-    """Call each of *callbacks*; one that raises does not keep the rest from
-    running. Its error is reported through threading.excepthook, as one no
-    caller can catch, except on the main thread a KeyboardInterrupt or other
-    non-Exception error, which is raised once all have run: Ctrl-C reaches
-    the main thread alone, and must reach the caller. Elsewhere such an error
-    can only be a callback's bug, which must not end a task's thread or the
-    loop thread."""
+    """Call each of *callbacks*; one that raises does not keep the rest from running."""
     on_main = threading.current_thread() is threading.main_thread()
     interrupt: BaseException | None = None
     for fn in callbacks:
@@ -278,9 +206,7 @@ def _run(callbacks: Iterable[Callable[[], None]]) -> None:
 
 
 def _report(error: BaseException) -> None:
-    """Report a callback's *error* through threading.excepthook. A hook that
-    raises falls back to sys.excepthook with its own error, as threading does
-    for a failing hook, so the stop's other callbacks still run."""
+    """Report a callback's *error* through threading.excepthook."""
     try:
         threading.excepthook(
             threading.ExceptHookArgs(

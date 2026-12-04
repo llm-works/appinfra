@@ -25,6 +25,7 @@ from appinfra.runtime import (
     TaskKind,
     this_task,
 )
+from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service.runner import wait_until
 
@@ -37,7 +38,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg())
     runtime.start()
     yield runtime
-    runtime.stop()
+    runtime.shutdown()
 
 
 def double(n: int) -> int:
@@ -308,7 +309,7 @@ class TestTheTask:
         assert pool.try_spawn(double, 1) is None
         process = task.process
         assert process is not None
-        process.kill()
+        crash(process)
         freed(task)
         second = pool.try_spawn(double, 21)
         assert second is not None

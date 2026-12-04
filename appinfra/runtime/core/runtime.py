@@ -29,32 +29,13 @@ from .task import _Task
 
 @final
 class Runtime(_Runtime):
-    """Runs tasks: spawn() takes a function, calls it once, from any thread,
-    and returns its Task, whose id the runtime assigns and never reuses.
+    """Runs tasks: spawn() calls a function once and returns its Task. An
+    async function runs on the runtime's event loop, any other on a thread
+    of its own, either in a process of its own with ``process=True``.
 
-    - an async function: a task on the runtime's event loop (a LoopHost), shared
-      by every async task, so one waiting on an await holds no thread
-    - any other function: a thread of its own
-
-    A task keeps its outcome: ``task.wait()`` in blocking code, ``await task``
-    in a coroutine, as often as wanted. ``task.detach()`` gives up waiting:
-    its failure is logged then, as nobody else sees it.
-
-    Every task's token derives from the token of the task that spawned it, or
-    from the runtime's. Inside the task, ``this_task()`` says who it is: its
-    id, name, token and logger. A task on a thread or the loop runs in a copy
-    of the spawner's contextvars, as asyncio's create_task() and to_thread()
-    do; a process task's child starts with a fresh context. stop() stops
-    every task's token, cancels the tasks on the loop, and waits for the ones
-    on threads.
-
-    A task its stop ended has no result: wait() raises StoppedError for it,
-    and a detached one is not logged as failed. A function that sees the stop
-    and returns ends with its result.
-
-    A task spawned with ``done`` is detached, and its TaskDone is sent on that
-    channel as it ends, instead: one receiver learns of the ends of many tasks,
-    as a Go supervisor reads them from one channel.
+    Inside a task, ``this_task()`` gives its id, name, token and logger.
+    shutdown() tells every task to stop, waits, and hard-stops those still
+    running.
 
     Example:
         with Runtime(lg) as rt:
@@ -66,8 +47,7 @@ class Runtime(_Runtime):
     """
 
     def __init__(self, lg: Logger, config: Config = DEFAULT_CONFIG) -> None:
-        """A runtime not yet started, configured by *config*: how its process
-        tasks start and are forced to end, and how long stop() waits."""
+        """A runtime not yet started, configured by *config*."""
         super().__init__(lg, config)
         # What a process task's child may ask this runtime, by op
         self._asked: dict[str, Callable[[Any], Any]] = {"task_id": self._ask_task_id}
@@ -75,12 +55,7 @@ class Runtime(_Runtime):
         self._child_runtime = _ChildRuntime(config)
 
     def start(self) -> None:
-        """Start the runtime: its rt-io thread. Its event loop's thread starts
-        with the first async task.
-
-        Raises:
-            RuntimeError: If the runtime was started already.
-        """
+        """Start the runtime; RuntimeError if it was started already."""
         if self._started_runtime:
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
@@ -92,17 +67,16 @@ class Runtime(_Runtime):
         atexit.register(self._atexit_stop)
 
     def _atexit_stop(self) -> None:
-        """At interpreter exit: stop a runtime nothing stopped."""
+        """At interpreter exit: shut down a runtime nothing shut down."""
         try:
-            self.stop()
+            self._shutdown_logging()
         except Exception as e:
-            self._lg.warning("runtime stop at exit failed", extra={"exception": e})
+            self._lg.warning("runtime shutdown at exit failed", extra={"exception": e})
 
     @property
     def process_context(self) -> BaseContext:
-        """The multiprocessing context a process task's child starts in, by
-        the config's start method. A queue, event or value shared with a child
-        is made from it, or from process_context()."""
+        """The multiprocessing context a process task's child starts in; a queue,
+        event or value shared with a child is made from it."""
         return mp.get_context(self._config.process.method)
 
     def _task_for(
@@ -115,9 +89,7 @@ class Runtime(_Runtime):
         process: bool,
         derive_lg: str | None,
     ) -> _Task:
-        """The task that calls *fn*: in a process if asked, else as any
-        runtime's (_Runtime._task_for()). A process task derives its logger
-        in its child."""
+        """The task that calls *fn*: in a process if *process*, else as _Runtime's."""
         if not process:
             return super()._task_for(task_id, name, fn, args, token, False, derive_lg)
         assert self._io is not None  # started: spawn() checked it
@@ -138,8 +110,7 @@ class Runtime(_Runtime):
         )
 
     def _answer_ask(self, ask: Ask) -> Answer:
-        """rt-io: the Answer to a process task's child's *ask*, served from
-        _asked: the value, or why there is none."""
+        """rt-io: the Answer to a child's *ask*: the value, or why there is none."""
         serve = self._asked.get(ask.op)
         if serve is None:
             return Answer(ask.seq, error=f"the runtime serves no ask {ask.op!r}")
@@ -150,8 +121,7 @@ class Runtime(_Runtime):
             return Answer(ask.seq, error=describe(e))
 
     def _ask_task_id(self, count: int) -> int:
-        """A child's Ask "task_id": reserve *count* ids of this runtime's
-        counter for it, and answer the first."""
+        """A child's Ask "task_id": reserve *count* ids and answer the first."""
         if type(count) is not int or count < 1:
             raise ValueError(f"a range of task ids is a positive int, not {count!r}")
         with self._lock:
@@ -160,12 +130,11 @@ class Runtime(_Runtime):
             return first
 
     def _on_close(self) -> None:
-        """stop() has begun: nothing is left for the exit to stop."""
+        """shutdown() has begun: unregister the shutdown at exit."""
         atexit.unregister(self._atexit_stop)
 
     def _stop_io(self, deadline: float) -> None:
-        """Stop rt-io, the runtime's own, in what is left of the budget until
-        *deadline*, at least IO_STOP_FLOOR."""
+        """Stop rt-io by *deadline*, giving it at least IO_STOP_FLOOR seconds."""
         if self._io is not None:
             self._io.stop(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
@@ -180,13 +149,19 @@ class Runtime(_Runtime):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Stop the runtime."""
-        self.stop()
+        """Shut the runtime down; left by an error, a task its hard stop did not
+        end is logged instead of raised for."""
+        if exc is None:
+            self.shutdown()
+        else:
+            self._shutdown_logging()
 
 
 def process_context() -> BaseContext:
-    """The multiprocessing context of the default start method, forkserver,
-    for what is shared with a child before any Runtime exists: a queue, event
-    or value made from it works in a child of either method a runtime may use,
-    spawn too; one from the fork context does not."""
+    """The multiprocessing context of the default start method, forkserver.
+
+    For what is shared with a child before any Runtime exists: a queue, event
+    or value made from it works in a child of either start method a runtime
+    may use.
+    """
     return mp.get_context(DEFAULT_CONFIG.process.method)

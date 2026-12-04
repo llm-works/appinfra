@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What the benches of each task kind measure with: a count check, arrivals of
-started tasks, bytes allocated per item, ending tasks, and the rates tasks spawn
-and end at."""
+"""What the benches of each task kind measure with: arrivals of started tasks,
+bytes allocated per item, and the rates tasks spawn and end at."""
 
 from __future__ import annotations
 
@@ -45,25 +44,17 @@ class TaskCost:
 
 
 def check_count(count: int) -> None:
-    """Reject a count below 1, which no measurement can use.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """Raise ValueError if *count* is less than 1."""
     if count < 1:
         raise ValueError(f"count must be at least 1, got {count}")
 
 
 class Arrivals:
-    """Counts coroutines that have started; set once all *expected* have.
-    Updated on the loop thread only."""
+    """Counts coroutines that have started; ``all`` is set once all *expected*
+    have. Not thread-safe: arrive() is called on the loop thread only."""
 
     def __init__(self, expected: int) -> None:
-        """Wait for *expected* arrivals.
-
-        Raises:
-            ValueError: If *expected* is less than 1: no arrival would set ``all``.
-        """
+        """Wait for *expected* arrivals, 1 or more."""
         check_count(expected)
         self._left = expected
         self.all = threading.Event()
@@ -79,11 +70,7 @@ class ThreadArrivals(Arrivals):
     """Arrivals counted from any thread."""
 
     def __init__(self, expected: int) -> None:
-        """Wait for *expected* arrivals.
-
-        Raises:
-            ValueError: If *expected* is less than 1: no arrival would set ``all``.
-        """
+        """Wait for *expected* arrivals, 1 or more."""
         super().__init__(expected)
         self._lock = threading.Lock()
 
@@ -94,9 +81,8 @@ class ThreadArrivals(Arrivals):
 
 
 def cancel_all(spawned: list[Task]) -> None:
-    """Cancel every task of *spawned*, then wait until each has ended. A wait
-    that raises does not keep the others from running: the first error is
-    raised once all have."""
+    """Cancel every task of *spawned*, then wait until each has ended; the
+    first error other than StoppedError is raised once all have."""
     for task in spawned:
         task.cancel()
     first: BaseException | None = None
@@ -114,13 +100,8 @@ def cancel_all(spawned: list[Task]) -> None:
 def spawn_parked(
     spawn: Callable[[], Task], count: int, arrived: Callable[[], None]
 ) -> list[Task]:
-    """*count* tasks from *spawn*, each parked once *arrived* returns. If a
-    spawn or *arrived* fails, the tasks already spawned are cancelled and ended
-    before the error leaves: nothing else holds them.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """*count* tasks from *spawn*, each parked once *arrived* returns; on an
+    error the tasks already spawned are cancelled and ended first."""
     check_count(count)
     spawned: list[Task] = []
     try:
@@ -138,12 +119,7 @@ def spawn_and_cancel_rates(
     tasks: Runtime, count: int, spawn_parked: SpawnParked
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
-    parks on *tasks*, and tasks per second that cancel_all() ends: a cancel()
-    of each, then a wait() of each.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    parks on *tasks*, and tasks per second that cancel_all() ends."""
     spawned, spawn = spawn_parked(tasks, count)
     began = time.perf_counter()
     cancel_all(spawned)
@@ -154,27 +130,19 @@ def spawn_and_stop_rates(
     lg: Logger, count: int, spawn_parked: SpawnParked, timeout: float
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
-    parks on a runtime of its own, and tasks per second its one stop(), given
-    *timeout*, then ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    parks on a runtime of its own, and tasks per second its one shutdown(),
+    given *timeout*, then ends."""
     with Runtime(lg) as rt:
         _, spawn = spawn_parked(rt, count)
         began = time.perf_counter()
-        rt.stop(timeout=timeout)
+        rt.shutdown(timeout=timeout)
         stop = count / (time.perf_counter() - began)
     return spawn, stop
 
 
 def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
     """Bytes allocated per item while *start* starts *count* of them, and what
-    *start* returned.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    *start* returned."""
     check_count(count)
     gc.collect()
     # A session the caller started stays theirs: stopping it would discard its traces
@@ -193,21 +161,15 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
 
 
 def _spawn_parent(tasks: Runtime) -> StopToken:
-    """The token a task spawned now on *tasks* derives from, as spawn() picks
-    it: the calling task's, or the runtime's root outside any task. What
-    held_children() holds a child on: the benches run in a task of their own
-    under scripts/runtime_bench.py, and on the root in the tests."""
+    """The token a task spawned now on *tasks* derives from."""
     parent = _current_token()
     return tasks._root if parent is None else parent
 
 
 @contextlib.contextmanager
 def held_children(token: StopToken) -> Iterator[None]:
-    """One child held on *token* meanwhile, so its children set stays: the
-    measured items' tokens derive from it. A token drops its set once its
-    last child detaches, so a warm-up would leave none behind, and the
-    measured run would pay for growing it again (52 B per task at 10,000):
-    a container's growth, which bytes_per_warmed() keeps out of a figure."""
+    """Hold one child on *token* while the block runs, so its children set
+    stays allocated between a warm-up and the measured run."""
     held = token.child()
     try:
         yield
@@ -218,20 +180,8 @@ def held_children(token: StopToken) -> Iterator[None]:
 def bytes_per_warmed(
     start: Callable[[], T], end: Callable[[T], object], count: int
 ) -> tuple[float, T]:
-    """bytes_per() of *start*, after one run of *start* and *end* that is not
-    measured. The containers the items go into (asyncio's set of tasks, a
-    runtime's table) grow in steps and never shrink: a measured run that pays
-    for a step costs tens of bytes more per item than one that does not, and
-    which run pays depends on what ran before. Warmed, none does.
-
-    The warm-up is traced too: a table it drains does not shrink, so the
-    measured run may still replace it, and the new table is only offset by
-    freeing the old one if the old one was traced. A session the caller
-    started stays theirs.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """bytes_per() of *start*, after one unmeasured warm-up run of *start* and
+    *end*, which keeps container growth out of the figure."""
     check_count(count)
     owned = not tracemalloc.is_tracing()
     if owned:

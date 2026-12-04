@@ -15,9 +15,9 @@ from .task import TaskKind, _label, _Task
 
 
 class _ThreadTask(_Task):
-    """Calls a function on a daemon thread of its own. A thread cannot be
-    interrupted: the function sees its token (``this_task().token``) and
-    returns."""
+    """Calls a function on a daemon thread of its own. Nothing interrupts a
+    thread: the function sees its token and returns. One that does not is
+    left running, and declared lost by the runtime."""
 
     __slots__ = ("_thread", "_finished")
 
@@ -52,8 +52,7 @@ class _ThreadTask(_Task):
         self._thread.start()
 
     def _run(self) -> None:
-        """Thread target, in the task's context: call the function, unless
-        its token was stopped before the thread got here, as on the loop."""
+        """Thread target: call the function, unless its token is stopped already."""
         fn: Callable[..., Any] | None = None
         args: tuple[Any, ...] = ()
         try:
@@ -62,7 +61,7 @@ class _ThreadTask(_Task):
             else:
                 try:
                     fn, args = self._take_call()
-                    self.result = self._call(fn, args)
+                    self.result = fn(*args)
                 except BaseException as e:
                     self._raised(e)
             self._end()
@@ -74,21 +73,16 @@ class _ThreadTask(_Task):
             # back to it: it keeps nothing of the task or the call
             del self, fn, args
 
-    def _call(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> Any:
-        """The call itself: *fn*(*args*) on this thread."""
-        return fn(*args)
-
     def cancel(self) -> None:
         """Stop the task's token; the function sees it and returns."""
         self.token.stop()
 
-    def join(self, timeout: float | None = None) -> bool:
-        """Join the task's thread for up to *timeout* seconds.
+    def hard_stop(self) -> None:
+        """As cancel(): nothing ends a thread but its function's return."""
+        self.token.stop()
 
-        Raises:
-            RuntimeError: If called on the task's own thread, which would wait
-                for itself.
-        """
+    def join(self, timeout: float | None = None) -> bool:
+        """Join the task's thread up to *timeout* seconds; False if still running."""
         thread = self._thread
         if thread is threading.current_thread():
             raise RuntimeError(f"task {self.id} cannot wait for itself")

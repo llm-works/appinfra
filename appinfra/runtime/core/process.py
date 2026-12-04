@@ -36,11 +36,17 @@ from ..errors import ProcessExitError, StoppedError
 from ..io import IO
 from ..relay import Relay
 from ..stop import StopToken
-from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner
+from .args import _makes_coroutine
+from .task import (
+    ProcessDetail,
+    Task,
+    TaskKind,
+    _label,
+    _Task,
+    _TokenSpawner,
+    this_task,
+)
 from .thread import _ThreadTask
-
-# What terminate() and kill() ask of a child, the stronger one winning
-_TERMINATE, _KILL = 1, 2
 
 
 def _nothing() -> None:
@@ -48,11 +54,22 @@ def _nothing() -> None:
 
 
 class _ChildSpawner(_TokenSpawner, Protocol):
-    """What a process task's child spawns on, pickled to it: a runtime of the
-    child's own, made on its first spawn."""
+    """What a process task's child spawns on, pickled to it."""
 
     def open(self, lg: Logger, io: IO) -> None:
         """In the child, before the call: its logger and rt-io."""
+        ...
+
+    def spawn_own(
+        self,
+        task_id: int,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None,
+        token: StopToken,
+        derive_lg: str | None,
+    ) -> Task:
+        """spawn() the child's own call as a task that keeps *task_id*."""
         ...
 
     def stop(self) -> None:
@@ -65,32 +82,10 @@ _PRELOADED: Final = __package__.split(".")[0]
 
 
 class _ProcessTask(_Task):
-    """Calls a function in a child process, started with the runtime's start
-    method (ProcessConfig): the function and its arguments are pickled, and
-    the function is found by import in the child. A thread of the parent's
-    starts the child and hands it to rt-io, then ends: rt-io watches the
-    child's sentinel and the run's link, and ends the task once the child has
-    exited, the link has ended and the records it logged are handled. While
-    its child runs, a task holds no thread here. A child that outlives its
-    stop gets SIGTERM, then SIGKILL, the config's grace apart.
-
-    The child runs the call as a thread task of its own, inline: this_task()
-    works there, with this task's id and name. Every run has a link to the
-    child, served by rt-io on both sides (chan/crossing.py): its token stops
-    when this task's does, on a Stop frame, or when the link ends, so a child
-    outliving its parent stops. The outcome comes back as the child's last
-    frame, a Report: the result, the exception with the child's traceback as
-    a note (PEP 678), which, unlike a cause, survives any later pickling, as
-    a done channel's in another process, or the stop. A child that exits
-    without one fails the task with ProcessExitError, unless the task was
-    stopped.
-
-    The runtime's logger, *lg*, is carried to every child: the child's task
-    logs through a logger of the same name, or one derived from it with
-    *derive_lg*, whose records *lg* emits here. A Chan in the arguments
-    pickles, as the child starts, as a reference over the run's
-    link, and arrives in the child as a proxy.
-    """
+    """Calls a function in a child process: the function and its arguments are
+    pickled, and the outcome comes back pickled. A hard stop sends the child
+    SIGKILL. A child that exits without an outcome fails the task with
+    ProcessExitError, unless it was stopped."""
 
     __slots__ = (
         "_lg",
@@ -102,7 +97,7 @@ class _ProcessTask(_Task):
         "_derive_lg",
         "_process",
         "_lock",
-        "_forced",
+        "_killed",
         "_ended",
         "_reported",
         "_starter",
@@ -112,8 +107,6 @@ class _ProcessTask(_Task):
         "_link_ended",
         "_exited",
     )
-
-    killable = True
 
     kind = TaskKind.PROCESS
 
@@ -133,13 +126,7 @@ class _ProcessTask(_Task):
         token: StopToken,
         derive_lg: str | None,
     ) -> None:
-        """Initialize task, logging to the runtime's *lg*, the link to its
-        child served by the runtime's *io*, the child's records handled by
-        the runtime's *relay* and its Asks answered by the runtime's
-        *answer*, the call spawning on *spawner* in the child, its child
-        started and forced to end as *config* says, its call logging through
-        a logger derived from *lg* with the suffix *derive_lg*, or through
-        *lg*'s name without one; see _Task."""
+        """Initialize task; see _Task."""
         super().__init__(lg, on_end, task_id, name, fn, args, token)
         self._lg = lg
         self._io = io
@@ -148,13 +135,13 @@ class _ProcessTask(_Task):
         self._spawner = spawner
         self._config = config
         self._derive_lg = derive_lg
-        # The child, once started. Under _lock: terminate() and kill() record
-        # what they were asked in _forced and signal it, so a force between
-        # the child's start and its publication is not lost; and _release()
-        # closes it, never in the middle of a signal
+        # The child, once started. Under _lock: hard_stop() records itself in
+        # _killed and signals the child, so a kill between the child's start
+        # and its publication is not lost; and _release() closes it, never in
+        # the middle of a signal
         self._process: BaseProcess | None = None
         self._lock = threading.Lock()
-        self._forced = 0  # _TERMINATE or _KILL once forced
+        self._killed = False
         # The reaped child, as it ended: a closed Process answers nothing
         self._ended: ProcessDetail | None = None
         # The child's Report, pickled, once its frame arrived; set on rt-io,
@@ -184,12 +171,17 @@ class _ProcessTask(_Task):
         """Stop the task's token: the child is told, and stops its own."""
         self.token.stop()
 
-    def join(self, timeout: float | None = None) -> bool:
-        """Wait up to *timeout* seconds for the task to end.
+    def hard_stop(self) -> None:
+        """Stop the task's token and send the child SIGKILL, now or once it starts."""
+        try:
+            self.token.stop()
+        finally:  # whatever the stop raises: a callback's Ctrl-C
+            with self._lock:
+                self._killed = True
+                _kill(self._process)
 
-        Returns:
-            False if it is still running after *timeout*.
-        """
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for the task to end; False if it has not."""
         return self._done.wait(timeout)
 
     def is_running(self) -> bool:
@@ -197,9 +189,7 @@ class _ProcessTask(_Task):
         return self._starter is not None and not self._done.is_set()
 
     def control(self, frame: Control) -> None:
-        """rt-io: a control frame from the child: a record it logged goes
-        to the runtime's relay; its Report is kept; its Ask is answered by
-        the runtime, on the same link."""
+        """rt-io: handle the child's control frame: a Log, its Report or an Ask."""
         if isinstance(frame, Log):
             self._relay.deliver(frame.payload)
         elif isinstance(frame, Report):
@@ -215,9 +205,7 @@ class _ProcessTask(_Task):
         self._maybe_settle()
 
     def _start(self) -> None:
-        """The starting thread, in the task's context: start the child and
-        hand it to rt-io, unless the token stopped first, which skips the
-        call. A child that fails to start fails the task here."""
+        """The starting thread: start the child, unless the token stopped first."""
         try:
             if not self.token.is_set():
                 self._start_child(*self._take_call())
@@ -228,8 +216,7 @@ class _ProcessTask(_Task):
         self._complete()
 
     def _start_child(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
-        """Start the child calling *fn*(*args*) and have rt-io watch it. A
-        start that fails ends the link first, and raises."""
+        """Start the child calling *fn*(*args*) and have rt-io watch it."""
         crossing = self._crossing = Crossing(self._lg, self._io, self._relay, self)
         self._unstop = self.token._on_stop(crossing.stop_child)
         process = self._process_for(crossing, fn, args)
@@ -250,8 +237,7 @@ class _ProcessTask(_Task):
     def _process_for(
         self, crossing: Crossing, fn: Callable[..., Any], args: tuple[Any, ...]
     ) -> BaseProcess:
-        """The child, not started, that runs *fn*(*args*) over *crossing*'s
-        link, made by the start method's context."""
+        """The child, not started, that runs *fn*(*args*) over *crossing*'s link."""
         # One of the methods ProcessConfig accepts, which both start children
         ctx = cast(
             "ForkServerContext | SpawnContext", mp.get_context(self._config.method)
@@ -272,9 +258,8 @@ class _ProcessTask(_Task):
         self._maybe_settle()
 
     def _maybe_settle(self) -> None:
-        """rt-io: once the child has exited and its link has ended, reap it
-        and record its outcome; the task ends once the records it logged
-        are handled."""
+        """rt-io: once the child has exited and its link has ended, reap it and
+        record its outcome."""
         if not (self._link_ended and self._exited):
             return
         crossing, process = self._crossing, self._process
@@ -289,10 +274,7 @@ class _ProcessTask(_Task):
         crossing.after_drained(self._complete)
 
     def _io_ended(self) -> None:
-        """rt-io ended with the child still watched: past the runtime's stop
-        and its forcing, or before the child was handed to it. End the task
-        now, with what is known: nothing will tell more. A child that has not
-        exited is left unreaped, as detail() shows it."""
+        """rt-io ended with the child still watched: end the task as it stands."""
         self._unstop()
         process = self._process
         exitcode = None
@@ -312,19 +294,15 @@ class _ProcessTask(_Task):
             self._raised(e)
 
     def _complete(self) -> None:
-        """End the task: once, on the thread that got here. It has ended even
-        if reporting the end raises (a log handler, for a detached task's
-        failure): the error goes on to the caller."""
+        """End the task, once; it has ended even if reporting the end raises."""
         try:
             self._end()
         finally:
             self._done.set()
 
     def _outcome(self, exitcode: int | None) -> Any:
-        """The child's Report, recorded on this task as the child made it,
-        and its result returned. Without one: StoppedError if this task's
-        token is stopped, else ProcessExitError with *exitcode*, read as any
-        call's error is (_raised())."""
+        """The child's reported result, with its error or stop recorded here;
+        raises StoppedError or ProcessExitError if it reported nothing."""
         payload = self._reported
         if payload is None:
             if self.token.is_set():
@@ -341,13 +319,7 @@ class _ProcessTask(_Task):
         return result
 
     def _decode(self, payload: bytes) -> tuple[Any, BaseException | None, bool]:
-        """The child's report: its result, its error, and whether it was
-        stopped.
-
-        Raises:
-            RuntimeError: If it does not unpickle here, though it did in the
-                child: a class only the child can import.
-        """
+        """The child's report: its result, its error, and whether it was stopped."""
         try:
             report: tuple[Any, BaseException | None, bool] = pickle.loads(payload)
         except Exception as e:
@@ -356,47 +328,24 @@ class _ProcessTask(_Task):
             ) from e
         return report
 
-    def terminate(self) -> None:
-        """Send the child SIGTERM, if it is running, or once it is published."""
-        self._force(_TERMINATE)
-
-    def kill(self) -> None:
-        """Send the child SIGKILL, if it is running, or once it is published."""
-        self._force(_KILL)
-
-    def _force(self, level: int) -> None:
-        """Record *level*, so a child not yet published gets it as it is
-        (_publish()), and send it to one that is."""
-        with self._lock:
-            self._forced = max(self._forced, level)
-            _send(self._process, level)
-
     def _publish(self, process: BaseProcess) -> None:
-        """Make the started *process* the one terminate() and kill() reach,
-        and send it what they were asked before: the stop that forced this
-        task may have come between its start and here."""
+        """Make *process* the one hard_stop() reaches; kill it if one came already."""
         with self._lock:
             self._process = process
-            _send(process, self._forced)
+            if self._killed:
+                _kill(process)
 
     def _release(self, process: BaseProcess) -> None:
-        """Forget the reaped *process* and close it, releasing its descriptors,
-        as the handle may be held long after. Under the lock that signals take
-        too: Process.close() clears its handle before it marks itself closed,
-        so a signal sent across a close fails with AttributeError."""
+        """Forget the reaped *process* and close it, keeping its detail as it ended."""
         with self._lock:
             self._ended = ProcessDetail(process.pid, process.exitcode, alive=False)
             self._process = None
+            # Under the lock signals take: a close clears the handle before it
+            # marks itself closed, so a signal across it raises AttributeError
             process.close()
 
-    def grace(self) -> float:
-        """Seconds past a stop's timeout by which a forced child has been
-        terminated, killed a grace later, and given a grace more to be reaped."""
-        return 2 * self._config.grace
-
     def process_detail(self) -> ProcessDetail:
-        """The child as it is now: running, or ended and not yet reaped; as
-        it ended once reaped; no pid before it has started."""
+        """The child as it is now, or as it ended; no pid before it has started."""
         with self._lock:
             if self._ended is not None:
                 return self._ended
@@ -409,31 +358,19 @@ class _ProcessTask(_Task):
             return ProcessDetail(process.pid, exitcode, alive=exitcode is None)
 
 
-def _send(process: BaseProcess | None, level: int) -> None:
-    """Send *process* SIGKILL for _KILL, SIGTERM for _TERMINATE, if it is
-    running; nothing for no process or no level. Called under the task's
-    lock, which _release() closes the process under: a closed one is never
-    signalled. ValueError, a closed process's, is suppressed all the same."""
-    if process is None or not level:
+def _kill(process: BaseProcess | None) -> None:
+    """Send *process* SIGKILL, if it is running; nothing for no process."""
+    if process is None:
         return
     with contextlib.suppress(ValueError):
         if process.is_alive():
-            if level >= _KILL:
-                process.kill()
-            else:
-                process.terminate()
+            process.kill()
 
 
 @functools.cache
 def _preload(ctx: Any) -> None:
-    """Have the fork server import, before it forks a child, the main module
-    and every module of _PRELOADED this process has imported by now; once per
-    process. Each child then shares them with the others instead of importing
-    its own copy: Python before 3.13.8, and 3.14.0, never hands the server the
-    main module's path, nor does any version for a main module run with -m, so
-    a child would import the main module, and all it imports, alone.
-    Process-wide, and replacing a preload the application set; it takes
-    effect only before the server starts."""
+    """Have the fork server preload the main module and every module of
+    _PRELOADED this process has imported; once per process."""
     root = _PRELOADED
     # A copy: another thread importing would change the dict mid-iteration
     names = tuple(sys.modules)
@@ -447,38 +384,42 @@ def _child(
     linked: Linked,
     spawner: _ChildSpawner,
 ) -> None:
-    """The child's main: run the call, the task's id, name, function and
-    arguments, as a thread task, inline, and report its outcome, last, on
-    the run's link (*linked*), opened here unless a Chan in the arguments
-    opened it; its token stops on a Stop frame or the link's end. The task
-    logs through the logger *lg_carry* carries, derived with its suffix if it
-    has one, and spawns on *spawner*: the tasks it spawned are stopped and
-    waited for before the report. What the parent sent before the child
-    started is read before the call: the runtime's stop signals a child
-    before it forces it, so a child its stop forced before it was started
-    skips the call, as one whose parent is gone does."""
+    """The child's main: run the call as a thread task, inline, and report its
+    outcome on the run's link (*linked*)."""
     _, token = open_child(linked)
     read_sent()
     carried, _ = lg_carry
     spawner.open(child_lg(*carried), child_io())
     end = functools.partial(_end, spawner)
-    task = _ThreadTask(_task_lg(*lg_carry), end, *call, token)
+    task_id, name, fn, args = call
+    if _makes_coroutine(fn):
+        fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)
+    task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, token)
     task.bind(spawner)
     task._context.run(task._run)
 
 
+def _on_loop(
+    spawner: _ChildSpawner, derive_lg: str | None, fn: Callable[..., Any], *args: Any
+) -> Any:
+    """In the child, as its call: run the async function *fn*(*args*) as a task
+    on the child's own loop, under this task's id, and end as it does."""
+    me = this_task()
+    task = spawner.spawn_own(
+        me.id, fn, *args, name=me.name, token=me.token, derive_lg=derive_lg
+    )
+    return task.wait()
+
+
 def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:
-    """In the child: the logger of its task, the runtime's as *carried*, or
-    one derived from it with the suffix *derive_lg*."""
+    """In the child: its task's logger, derived with *derive_lg* if given."""
     lg = child_lg(*carried)
     return lg if derive_lg is None else LoggerFactory.derive(lg, derive_lg)
 
 
 def _end(spawner: _ChildSpawner, task: _Task) -> None:
-    """The child's call has ended: its token stops, telling the tasks it
-    spawned, which *spawner*'s stop waits for; then *task*'s outcome goes to
-    the parent, the link's last frame, and the link closes and rt-io stops
-    (report_child())."""
+    """The child's call has ended: stop its token and *spawner*, then report
+    *task*'s outcome to the parent."""
     try:
         task.token.stop()
         spawner.stop()
@@ -487,9 +428,8 @@ def _end(spawner: _ChildSpawner, task: _Task) -> None:
 
 
 def _payload(task: _Task) -> bytes:
-    """*task*'s outcome, pickled, once the bytes unpickle here and fit a
-    frame; else a RuntimeError naming why, in place of its result and error.
-    An error carries its traceback in the child as a note."""
+    """*task*'s outcome, pickled; a RuntimeError naming why in its place if it
+    does not pickle or exceeds a frame."""
     error = task.exception
     note = None
     if error is not None:

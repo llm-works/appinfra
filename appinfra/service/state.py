@@ -22,21 +22,37 @@ class State(Enum):
     STOPPED = "stopped"
     FAILED = "failed"
     DONE = "done"
+    LOST = "lost"
 
 
 # Valid state transitions
 TRANSITIONS: dict[State, set[State]] = {
     # STOPPED: stopped before it started, waiting for its dependencies
-    State.CREATED: {State.INITD, State.FAILED, State.DONE, State.STOPPED},
-    State.INITD: {State.STARTING, State.DONE},
-    State.STARTING: {State.RUNNING, State.FAILED, State.STOPPING, State.DONE},
-    State.RUNNING: {State.IDLE, State.STOPPING, State.FAILED, State.DONE},
-    State.IDLE: {State.RUNNING, State.STOPPING, State.FAILED},
-    State.STOPPING: {State.STOPPED, State.FAILED, State.DONE},
+    # LOST, from any state its thread can be in: still running after its stop,
+    # it was left to itself
+    State.CREATED: {State.INITD, State.FAILED, State.DONE, State.STOPPED, State.LOST},
+    State.INITD: {State.STARTING, State.DONE, State.LOST},
+    State.STARTING: {
+        State.RUNNING,
+        State.FAILED,
+        State.STOPPING,
+        State.DONE,
+        State.LOST,
+    },
+    State.RUNNING: {
+        State.IDLE,
+        State.STOPPING,
+        State.FAILED,
+        State.DONE,
+        State.LOST,
+    },
+    State.IDLE: {State.RUNNING, State.STOPPING, State.FAILED, State.LOST},
+    State.STOPPING: {State.STOPPED, State.FAILED, State.DONE, State.LOST},
     # Terminal: a restart is a new runner
     State.STOPPED: set(),
     State.FAILED: set(),
     State.DONE: set(),
+    State.LOST: set(),
 }
 
 # Hook signature: (service_name, from_state, to_state) -> None
@@ -45,8 +61,7 @@ StateHook = Callable[[str, State, State], None]
 
 @dataclass(frozen=True)
 class RestartPolicy:
-    """How a Restarter restarts a failed service. Frozen; derive a variant
-    with dataclasses.replace().
+    """How a Restarter restarts a failed service.
 
     Attributes:
         max_retries: Restart attempts after a failure, counted again once one

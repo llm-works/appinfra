@@ -30,7 +30,9 @@ For API stability guarantees and deprecation policy, see
   With `isolate=True` it runs on the loop of a process of its own.
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
-  `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order.
+  `ready()` waits for health, `stop_service()` stops one; `stop()` goes in reverse start order
+  and raises `TaskStopError` for a task its hard stop did not end. A service on a thread still
+  running after its stop's timeout ends `LOST`: logged, left to itself, and never restarted.
   Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same
   rules whether on a thread, the loop or in a process. What a run
   returns by itself is its result, `Runner.result()` / `aresult()` once it has left. A running
@@ -41,8 +43,15 @@ For API stability guarantees and deprecation policy, see
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
-  shared event loop, a thread of its own or a child process; `this_task()`, `StopToken`,
-  `@uninterrupted` (an async function a stop does not cancel: it has its token alone), `Chan`
+  shared event loop, a thread of its own or a child process (an async function too);
+  `this_task()`, `StopToken`,
+  `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
+  `Task.kill()` (the hard stop of a process or an async function that did not comply with its
+  stop; nothing interrupts a thread),
+  `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
+  `TaskStopError` for those still running; a thread still running is left to itself and
+  declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,
+  closes the runtime; a `with Runtime(...)` block ends with it), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in

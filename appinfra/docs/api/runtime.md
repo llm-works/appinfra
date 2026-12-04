@@ -62,12 +62,11 @@ t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_
 |----------|---------|
 | `async def` | a task on the runtime's event loop, shared by every async task; its thread starts with the first |
 | any other callable | a daemon thread of its own |
-| any other callable, `process=True` | a child process of its own |
+| any callable, `process=True` | a child process of its own; an `async def` runs on an event loop of the child's |
 
-`spawn()` raises `RuntimeError` once the runtime is not running, and `TypeError` for an `async def`
-with `process=True`: a child has no event loop. `derive_lg` gives the task a logger of its own
-(see [Inside a task](#inside-a-task)); a suffix that is not a string raises `TypeError`, an empty
-one `ValueError`.
+`spawn()` raises `RuntimeError` once the runtime is not running. `derive_lg` gives the task a
+logger of its own (see [Inside a task](#inside-a-task)); a suffix that is not a string raises
+`TypeError`, an empty one `ValueError`.
 
 ### Processes
 
@@ -118,8 +117,8 @@ if __name__ == "__main__":
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
   that way raises `StoppedError` instead
-- `Runtime.stop()` terminates, then kills, a child still running after its timeout;
-  `t.stop(timeout)` does the same for one task
+- `Runtime.shutdown()` kills a child still running after its timeout; `t.kill()` kills one
+  task's, now or once it has started
 - a queue, event or value shared with the child comes from `rt.process_context`, or
   `process_context()` before any runtime exists: one from the `fork` context, e.g. a default
   `mp.Queue()` on Linux before Python 3.14, fails in the child
@@ -144,9 +143,6 @@ memory (Linux), not its resident set, which counts the shared pages in every chi
 | Member | Meaning |
 |--------|---------|
 | `t.process.detail()` | `ProcessDetail(pid, exitcode, alive)`, read anew on each call; once the child is reaped, as it ended |
-| `t.process.terminate()` | SIGTERM to the child, or to it once started |
-| `t.process.kill()` | SIGKILL, the same way |
-| `t.process.grace` | seconds past a stop's timeout that forcing the child can take |
 
 `detail()` reads the child at that moment: two calls can see it end in between, so keep one
 snapshot for the fields read together. Before the child has started, its `pid` is `None`.
@@ -204,7 +200,8 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.stop(timeout)` | `cancel()`, and a process task's child still running *timeout* seconds on gets SIGTERM, then SIGKILL; returns at once |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is only told, as by `cancel()`; returns the task |
+| `t.lost` | `True` for a task on a thread the runtime gave up on: still running after its stop, and no longer the runtime's |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
@@ -236,8 +233,14 @@ them. They also wait for a detached task, one spawned with `done=` included, whi
 
 ```python
 if not t.cancel().join(5.0):
-    ...  # told to stop 5 s ago, and still running
+    t.kill().join(1.0)  # told to stop 5 s ago, and still running
 ```
+
+Nothing interrupts a function on a thread: the runtime raises nothing in it, so `with` and
+`try`/`finally` are all its cleanup needs. It is expected to look at its token more often than
+its stop is given time, and to keep every blocking call shorter than that. One that does not is
+left running and declared lost: it leaves the runtime, `t.lost` is `True`, and a `task lost`
+warning is logged. A function that must be killable for certain is spawned with `process=True`.
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.
@@ -277,9 +280,9 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `token` | the task's `StopToken` |
 | `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
 
-`TaskContext` exposes only `spawn()` of its runtime, never `stop()` or `start()`: a task cannot
-stop the runtime it runs on. `Spawner` is the protocol both `Runtime` and `TaskContext` satisfy;
-code that only starts tasks takes a `Spawner`:
+`TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
+cannot shut down the runtime it runs on. `Spawner` is the protocol both `Runtime` and
+`TaskContext` satisfy; code that only starts tasks takes a `Spawner`:
 
 ```python
 from appinfra.runtime import Spawner
@@ -351,7 +354,8 @@ async def writer(batches: Chan[Batch]) -> None:
 - a function that has not begun when its token is stopped is not called, marked or not
 - it is for async functions only, and raises `TypeError` for any other: nothing interrupts a plain
   function
-- `Runtime.stop()` still cancels it: stopping the loop cancels every task on it
+- `Runtime.shutdown()` still ends it: one that has not returned by the timeout is interrupted,
+  as by `kill()`
 - it is for a function spawned as a task. An `AsyncService`'s `run()` is not one: a stop cancels
   it, and a service whose `run()` is marked is refused when spawned, with `TypeError`
 
@@ -361,7 +365,7 @@ async def writer(batches: Chan[Batch]) -> None:
 the `task_name` field of its log records, and its `TaskDone`.
 
 **`token=`** derives the task's token from the given one instead of the spawner's. A layer that
-runs its own units as tasks stops them with its own tokens; `Runtime.stop()` still stops them.
+runs its own units as tasks stops them with its own tokens; `Runtime.shutdown()` still stops them.
 
 **`done=`** takes a `Chan`, local or process. The task is detached, and its end is sent there as
 a `TaskDone`, so one receiver learns of the ends of many tasks:
@@ -387,14 +391,27 @@ tasks' ends this way on a Chan of the parent.
 
 ### Stopping
 
-`Runtime.stop(timeout=None)` stops every task's token, cancels the loop tasks and waits for the
-thread and process tasks, all within `timeout`, the config's `stop_timeout` (5 seconds) when
-`None`. A thread task still running then is logged and left: a thread cannot be killed. Process
-tasks still running then are ended by force, on top of `timeout`: every such child is sent SIGTERM
-and given the config's `process.grace` (2 seconds), then every survivor SIGKILL and the grace
-again, so a stop with late children takes up to `timeout` plus twice the grace. Leaving a
-`with Runtime(lg) as rt:` block calls it, and a runtime left running is stopped at interpreter
-exit.
+`Runtime.shutdown(timeout=None)` tells every task to stop, waits up to `timeout` for them (the
+config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as `Task.kill()`
+does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
+once; a thread still running then is lost, with a warning, and not raised for. A task its hard
+stop did not end is raised for, with `TaskStopError`, once the runtime is
+closed. Leaving a `with Runtime(lg) as rt:` block calls it; left by an error, that error is the
+one raised, and such a task is logged instead. A runtime left running is shut down at
+interpreter exit, the same way.
+
+`Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
+keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then
+hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at once. A task that
+ended on its hard stop is logged as a warning. One still running a second after it is raised for:
+`TaskStopError` carries those tasks (`.tasks`) and names them. A thread still running at the
+timeout is lost instead. Tasks not told to stop are left alone.
+
+```python
+for t in batch:
+    t.cancel()
+rt.flush(5.0)  # each has ended, is lost (a thread), or is named by TaskStopError
+```
 
 ### Configuration
 
@@ -404,7 +421,7 @@ Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides th
 ```python
 from appinfra.runtime import Config, Factory, ProcessConfig, Runtime
 
-rt = Runtime(lg)  # forkserver, a 2 s grace, a 5 s stop
+rt = Runtime(lg)  # forkserver, a 5 s stop
 rt = Runtime(lg, Config(process=ProcessConfig(method="spawn"), stop_timeout=10.0))
 
 # The defaults, logging as runtime
@@ -422,18 +439,16 @@ runtime:
   compute:
     process:
       method: spawn   # forkserver or spawn
-      grace: 5s       # seconds, or a duration: 500ms, 2s, 1m30s
       logs: thread    # thread or rt-io
-    stop_timeout: 30s
+    stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
 ```
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
-| `process.grace` | `2s` | a child outliving its stop: SIGTERM, then SIGKILL, this far apart |
 | `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
 | `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
-| `stop_timeout` | `5s` | how long `stop()` waits when given no timeout |
+| `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
@@ -721,9 +736,8 @@ if __name__ == "__main__":
   it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
   `process=True` with its worker still starting): it never runs. Otherwise it tells the worker to
   stop the job, and the `Task` ends once the job has, as any task ends with its call, and with
-  what the function did: its result, its error, or `StoppedError` if its stop ended it. Its
-  `stop(timeout)` is its `cancel()`: the `Task` runs on the scheduling runtime's loop, not as a
-  process task, so no job is ended by force, a `process=True` one included
+  what the function did: its result, its error, or `StoppedError` if its stop ended it. A
+  `cancel()` ends no job by force, a `process=True` one included; `kill()`, below, does
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
@@ -732,15 +746,19 @@ if __name__ == "__main__":
   coroutine function on its loop. Its error comes back with the worker's traceback as a note
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
   another as jobs need one
-- a scheduler has no stop of its own: it stops with its runtime (`Runtime.stop()`), or, made in
+- a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in
   a task, with that task. `spawn()` refuses from then on, and its workers are told to stop. A
   job no worker has yet fails with `StoppedError`: it never runs. A running job is told to stop
   by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
   function sees its token stop. Its `Task` ends once its function has, with what the function
   did after being told: its result, its error, or `StoppedError` if the stop ended it. The
   scheduler ends no worker by force: one whose function ignores the stop runs until
-  `Runtime.stop()` ends it, past its timeout, and that job's `Task` ends then, with
+  `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
+- `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
+  kind: an interruption for a coroutine function, the token alone for a plain function. A
+  `process=True` job has its worker killed. A job no worker has yet ends at once. The `Task`
+  ends once the function has, and a shared worker is never killed for one job
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`
@@ -794,8 +812,8 @@ scheduler's decisions alone.
 
 | Name | Kind |
 |------|------|
-| `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `lg`, `process_context`, context manager |
-| `Config`, `ProcessConfig` | what a runtime is configured with: start method, grace, logs, stop timeout |
+| `Runtime` | runs tasks: `start`, `spawn`, `flush`, `shutdown`, `config`, `lg`, `process_context`, context manager |
+| `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
 | `Factory` | runtimes by name from a runtime section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
@@ -807,6 +825,7 @@ scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
+| `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |

@@ -72,7 +72,7 @@ def rt() -> Iterator[Runtime]:
     rt = Runtime(MagicMock())
     rt.start()
     yield rt
-    rt.stop(timeout=DUE)
+    rt.shutdown(timeout=DUE)
 
 
 @pytest.fixture
@@ -82,7 +82,7 @@ def prt() -> Iterator[Runtime]:
     rt = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
     rt.start()
     yield rt
-    rt.stop(timeout=DUE)
+    rt.shutdown(timeout=DUE)
 
 
 class TestStartTimingOut:

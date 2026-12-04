@@ -196,9 +196,9 @@ A stop only sets the token, the equivalent of SIGTERM; the service stops itself:
   service shares, and does not swallow the `CancelledError`. It derives tokens for work it hands
   to threads (`await asyncio.to_thread(token.wait)`), and may check `is_set()`.
 
-Only a process can be made to stop (see [Stop](#stop)). A thread or an async service that does
-not return in time stays `STOPPING` until it does: `stop_service()` raises `TimeoutError`, and
-`stop()` logs it and goes on.
+Only a process can be made to stop (see [Stop](#stop)). A thread service that does not return in
+time ends `LOST`; an async one stays `STOPPING` until it does. Either way `stop_service()` raises
+`TimeoutError`, and `stop()` logs it and goes on.
 
 ## State Machine
 
@@ -211,8 +211,10 @@ CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED
    └──→ STOPPED (stopped before it started) or FAILED (its setup failed)
 ```
 
-`STOPPED`, `FAILED` and `DONE` are final: a runner that reaches one moves no more, and a restart
-is a new runner.
+`STOPPED`, `FAILED`, `DONE` and `LOST` are final: a runner that reaches one moves no more, and a
+restart is a new runner. A `Restarter` does not restart a `LOST` service: its thread may still
+run. While it does, `spawn()` refuses that service object with `ValueError`; another object may
+take its name.
 
 | State | Description |
 |-------|-------------|
@@ -225,6 +227,7 @@ is a new runner.
 | `STOPPED` | Stopped: its run ended on a stop, or it was stopped before it started |
 | `FAILED` | Error occurred |
 | `DONE` | Terminal state, will not run again |
+| `LOST` | On a thread, still running when its stop's timeout ran out: given up on, never restarted |
 
 ### State Hooks
 
@@ -303,11 +306,10 @@ What differs is what crosses: the service is a copy, so what it sets on itself i
 there.
 
 - While it runs, `runner.task.kind` is `TaskKind.PROCESS` and `runner.task.process` gives the
-  child: `detail()` (pid, exit code, liveness), `terminate()`, `kill()` (see
-  [runtime](runtime.md#processes)).
+  child: `detail()` (pid, exit code, liveness; see [runtime](runtime.md#processes)).
 - A queue, event or value the service shares with its child is made from `rt.process_context`
   before `spawn()` and handed to the service, e.g. in its constructor.
-- A child that has not ended when a stop's timeout runs out is terminated, then killed: see
+- A child that has not ended when a stop's timeout runs out is killed: see
   [Stop](#stop).
 
 ### Dependencies
@@ -341,19 +343,26 @@ class Api(Service):
 ### Stop
 
 - `stop_service(runner, timeout=5.0)` sets the service's token, cancels an async run, and waits
-  until the service has left. It raises `TimeoutError` if the service has not left in time: it
-  stays `STOPPING` until it does.
+  until the service has left. A service on a thread that has not left in time is `LOST`, and so
+  is each of its children on a thread: logged as `service lost`, left to itself, out of the
+  runtime, and `result()` raises `RunError`. An async one stays `STOPPING` until it leaves. For
+  both, `stop_service()` raises `TimeoutError`. An isolated one is killed at the timeout, and
+  the call raises only if it has not left a second later.
 - `stop(timeout=5.0)` stops the services still waiting for their dependencies, which never start,
   then the started ones in reverse start order, each within *timeout*: children before their
   parents, dependents before what they depend on. A service that does not end in time is logged
   and the rest stop regardless. `ready()` on a service stopped before it started raises `RunError`.
-- An isolated service's process still running when its stop's *timeout* runs out gets SIGTERM,
-  then SIGKILL `task.process.grace` seconds later, and `stop_service()` and `stop()` wait through
-  that. A stop the runtime makes on its own (a failed health check, the children of a run that
-  ended) gives the runtime's `stop_timeout` (appinfra.runtime `Config`). A second stop of a
-  service already stopping forces a process within its own timeout.
-- A thread or an async service cannot be forced: one that does not return is given up on, and
-  ends when its run does.
+  The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`): an async
+  one still running after *timeout* is hard-stopped, and `stop()` raises `TaskStopError` for
+  those that did not end.
+- An isolated service's process still running when its stop's *timeout* runs out gets SIGKILL,
+  and `stop_service()` and `stop()` wait through that. A stop the runtime makes on its own (a
+  failed health check, the children of a run that ended) gives the runtime's `stop_timeout`
+  (appinfra.runtime `Config`). A second stop of a service already stopping kills a process
+  within its own timeout.
+- `stop_service()` forces neither a thread nor an async service. A thread service that does not
+  return is `LOST`, as above. An async one is given up on, and ends when its run does, or
+  hard-stopped by the runtime's `stop()`.
 - A negative timeout is refused with `ValueError`, before anything is stopped.
 
 ### Children
@@ -375,7 +384,9 @@ class Crawler(Service):
 - **Its lifetime is the run's.** The child's `stopping` derives from its parent run's, and no
   child outlives that run: a stop of the parent reaches all its children at once, and the
   parent's run, once ended however it ended, stops the children still running and waits for every
-  one before its `teardown()`. A child that does not stop keeps its parent `STOPPING`.
+  one before its `teardown()`. A child that does not stop keeps its parent waiting, `STOPPING`.
+  A stop of the parent that then times out finds it as any service (see [Stop](#stop)): `LOST`
+  if it runs on a thread, with its children on threads.
 - **A child's failure is its own.** A child that fails leaves `FAILED`, logged, as any service
   does; its parent and siblings run on. A parent that cares acts on it: `child.result()` raises
   the child's error into its run, or a hook on the child's runner sees it fail.

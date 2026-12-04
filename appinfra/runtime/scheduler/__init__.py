@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Jobs run in worker processes: a Scheduler carries them out, a Policy decides
-where each goes and how many workers run. Exported from appinfra.runtime as
-Scheduler, SchedulerPolicy, SchedulerLane, SchedulerLoad and WorkerLoad."""
+where each goes and how many workers run."""
 
 from .policy import Lane, Load, Policy, WorkerLoad
 from .scheduler import Scheduler

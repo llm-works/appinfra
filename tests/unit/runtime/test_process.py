@@ -5,7 +5,6 @@
 the errors a process task ends with."""
 
 import pickle
-import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -16,11 +15,6 @@ import pytest
 from appinfra.runtime import ProcessConfig, ProcessExitError, Runtime, StopToken
 from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.process import _payload, _preload, _ProcessTask
-from appinfra.runtime.core.shutdown import _still_running
-
-
-async def parked() -> None:
-    """An async function: it runs on the loop, which a child does not have."""
 
 
 async def ticks() -> AsyncIterator[int]:
@@ -28,66 +22,10 @@ async def ticks() -> AsyncIterator[int]:
     yield 1
 
 
-class AsyncCallable:
-    """An object whose __call__ is a coroutine function."""
-
-    async def __call__(self) -> None:
-        """Nothing to do."""
-
-
-@pytest.mark.parametrize(
-    ("fn", "why"),
-    [
-        (parked, "not in a process"),
-        (AsyncCallable(), "not in a process"),
-        (ticks, "async generator"),
-    ],
-)
-def test_an_async_callable_is_refused_a_process(fn: Any, why: str) -> None:
+def test_an_async_generator_function_is_refused_a_process() -> None:
     """Refused by spawn() itself: the runtime here is not even running."""
-    with pytest.raises(TypeError, match=why):
-        Runtime(MagicMock()).spawn(fn, process=True)
-
-
-class Stubborn:
-    """A task that never ends and can be ended by force, as a process task's;
-    records what the runtime's stop does to it."""
-
-    killable = True
-
-    def __init__(self, name: str, log: list[tuple[str, str]]) -> None:
-        self.name = name
-        self._log = log
-
-    def is_running(self) -> bool:
-        return True
-
-    def join(self, timeout: float | None = None) -> bool:
-        self._log.append(("join", self.name))
-        return False
-
-    def terminate(self) -> None:
-        self._log.append(("terminate", self.name))
-
-    def kill(self) -> None:
-        self._log.append(("kill", self.name))
-
-
-def test_the_stop_escalates_every_late_task_before_waiting_on_one() -> None:
-    """Every late task is terminated before the grace wait, and every survivor
-    killed before the last wait: one shared budget, not one per task."""
-    log: list[tuple[str, str]] = []
-    tasks = [Stubborn("a", log), Stubborn("b", log)]
-    grace = Runtime(MagicMock()).config.process.grace
-    late = _still_running(tasks, time.monotonic(), grace)  # type: ignore[arg-type]
-    assert late == tasks
-    assert log == [
-        ("join", "a"), ("join", "b"),            # the cooperative wait
-        ("terminate", "a"), ("terminate", "b"),
-        ("join", "a"), ("join", "b"),            # the grace
-        ("kill", "a"), ("kill", "b"),
-        ("join", "a"), ("join", "b"),
-    ]  # fmt: skip
+    with pytest.raises(TypeError, match="async generator"):
+        Runtime(MagicMock()).spawn(ticks, process=True)
 
 
 class LockChecking:
@@ -106,9 +44,6 @@ class LockChecking:
     def is_alive(self) -> bool:
         self._note("is_alive")
         return True
-
-    def terminate(self) -> None:
-        self._note("terminate")
 
     def kill(self) -> None:
         self._note("kill")
@@ -140,17 +75,32 @@ def test_a_published_child_is_signalled_under_the_lock() -> None:
     task = process_task()
     child = LockChecking(task)
     task._process = child
-    task.terminate()
-    task.kill()
-    assert child.held == {"is_alive": True, "terminate": True, "kill": True}
+    task.hard_stop()
+    assert child.held == {"is_alive": True, "kill": True}
 
 
-def test_a_child_forced_before_its_publication_is_signalled_under_the_lock() -> None:
+def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> None:
     task = process_task()
-    task.terminate()  # nothing published yet: recorded
+    task.hard_stop()  # nothing published yet: recorded
     child = LockChecking(task)
     task._publish(child)
-    assert child.held == {"is_alive": True, "terminate": True}
+    assert child.held == {"is_alive": True, "kill": True}
+
+
+def test_an_interrupt_from_its_tokens_stop_still_kills_the_child() -> None:
+    """Ctrl-C out of a stop callback, on the main thread: the child is killed
+    all the same, and the interrupt raised after it."""
+
+    def interrupts() -> None:
+        raise KeyboardInterrupt
+
+    task = process_task()
+    child = LockChecking(task)
+    task._process = child
+    task.token._on_stop(interrupts)
+    with pytest.raises(KeyboardInterrupt):
+        task.hard_stop()
+    assert child.held == {"is_alive": True, "kill": True}
 
 
 def test_a_reaped_child_is_released_under_the_lock() -> None:

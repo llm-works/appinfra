@@ -15,6 +15,7 @@ from appinfra.service import (
     Restarter,
     RestartPolicy,
     RunError,
+    Runner,
     Runtime,
     ScheduledService,
     Service,
@@ -166,6 +167,7 @@ class GatedSetup(Service):
 
     def __init__(self) -> None:
         self._lg = MagicMock()
+        self.entered = threading.Event()
         self.release = threading.Event()
 
     @property
@@ -173,6 +175,7 @@ class GatedSetup(Service):
         return "gated-setup"
 
     def setup(self) -> None:
+        self.entered.set()
         assert self.release.wait(5.0)  # the timeout is the failure path
 
     def run(self) -> None:
@@ -284,21 +287,118 @@ class TestLifecycle:
         assert runner.state == State.STOPPED
         assert len(errors) == 1 and isinstance(errors[0], RunError), errors
 
-    def test_a_run_outliving_its_stop_is_stopping_until_it_ends(
-        self, rt: Runtime
-    ) -> None:
+    def test_a_run_outliving_its_stop_is_lost(self, rt: Runtime) -> None:
         svc = OutlivesStop()
         runner = rt.spawn(svc)
         rt.ready(runner, timeout=5.0)
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.05)
+            assert runner.state == State.LOST
+            assert "outlives-stop" not in rt.services
+        finally:
+            svc.release.set()
 
-        with pytest.raises(TimeoutError):
-            rt.stop_service(runner, timeout=0.05)
-        assert runner.state == State.STOPPING
-        assert "outlives-stop" in rt.services
-        svc.release.set()
+    def test_a_lost_service_is_not_spawned_again_while_its_thread_runs(
+        self, rt: Runtime
+    ) -> None:
+        """Two runs of one object would share its token: it is refused until
+        the lost run's thread has ended, then taken again."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        task = runner.task
+        assert task is not None
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+            with pytest.raises(ValueError, match="lost, and still runs"):
+                rt.spawn(svc)
+        finally:
+            svc.release.set()
+        assert task.join(5.0)
+        svc.release.clear()
+        again = rt.spawn(svc)
+        try:
+            rt.ready(again, timeout=5.0)
+        finally:
+            svc.release.set()
 
-        assert wait_until(lambda: "outlives-stop" not in rt.services)
+    def test_a_hook_told_of_the_loss_cannot_spawn_the_service_again(
+        self, rt: Runtime
+    ) -> None:
+        """It is refused from the moment its name is free: no hook finds it
+        gone from the runtime and not yet known as lost."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        refused: list[Exception] = []
+
+        def spawns_again(_name: str, _old: State, new: State) -> None:
+            if new == State.LOST:
+                try:
+                    rt.spawn(svc)
+                except ValueError as e:
+                    refused.append(e)
+
+        runner.on_state_change(spawns_again)
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+            assert len(refused) == 1 and "lost, and still runs" in str(refused[0])
+        finally:
+            svc.release.set()
+
+    def test_a_lost_service_tells_its_hooks_of_no_later_move(self, rt: Runtime) -> None:
+        """Its thread ends later and moves nothing: the move to LOST is the last told."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        moves: list[tuple[State, State]] = []
+        runner.on_state_change(lambda _name, old, new: moves.append((old, new)))
+        task = runner.task
+        assert task is not None
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+        finally:
+            svc.release.set()
+        assert task.join(5.0)  # its thread has ended, and made its last moves
+        assert moves[-1][1] == State.LOST
+        assert runner.state == State.LOST
+
+    def test_a_run_ending_as_it_is_given_up_on_is_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its thread leaves between the stop's timeout and the move to LOST:
+        it left first, so it is STOPPED, and no stop raises for it."""
+        svc = OutlivesStop()
+        runner = rt.spawn(svc)
+        rt.ready(runner, timeout=5.0)
+        task, leave = runner.task, rt._leave
+        assert task is not None
+
+        def leaves_first(left: Runner, state: State) -> object:
+            if state == State.LOST:
+                svc.release.set()
+                assert wait_until(lambda: left.state == State.STOPPED)
+            return leave(left, state)
+
+        monkeypatch.setattr(rt, "_leave", leaves_first)
+        rt.stop_service(runner, timeout=0.0)
         assert runner.state == State.STOPPED
+        assert not task.lost
+
+    def test_a_setup_outliving_its_stop_is_lost(self, rt: Runtime) -> None:
+        svc = GatedSetup()
+        runner = rt.spawn(svc)
+        assert svc.entered.wait(5.0)  # in its setup(): a stop before it is no loss
+        try:
+            with pytest.raises(TimeoutError):
+                rt.stop_service(runner, timeout=0.0)
+            assert runner.state == State.LOST
+        finally:
+            svc.release.set()
 
     def test_a_hook_may_stop_its_own_service(self, rt: Runtime) -> None:
         """A hook runs on the thread making the transition, the service's own

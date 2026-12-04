@@ -2,15 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """
-Measure what a task on a runtime's event loop costs: bytes per parked task, the
-part asyncio takes and the part the runtime adds, the rate tasks spawn and end, the
-round-trip rate over channels between two tasks, and tasks parked for an idle
-measurement (parked()).
-
-The same coroutines run once as plain asyncio tasks on the runtime's loop and once
-spawned as runtime tasks; the difference is the runtime's: its task, the handle, the
-child token, the context the call runs in. Each coroutine parks on an event all of
-them share, so it holds nothing of its own, as an idle goroutine parks on a channel.
+Measure what a task on a runtime's event loop costs: bytes per parked task
+(asyncio's part and the runtime's), the rate tasks spawn and end, and the
+round-trip rate over channels between two tasks.
 """
 
 from __future__ import annotations
@@ -51,18 +45,13 @@ async def _set(event: asyncio.Event) -> None:
 
 
 async def _parked(arrivals: Arrivals, event: asyncio.Event) -> None:
-    """Arrive, then park on *event*: for memory, as the tasks then hold nothing
-    of their own."""
+    """Arrive, then park on the shared *event*: for memory measurements."""
     arrivals.arrive()
     await event.wait()
 
 
 async def _parked_alone(arrivals: Arrivals) -> None:
-    """Arrive, then park on a future of its own: for rates. A cancelled waiter
-    of an asyncio.Event is removed from the event's waiters by a linear scan;
-    a loop's shutdown cancels its tasks in no particular order, so with one
-    event shared by all, each cancel scans half of them, which times asyncio,
-    not the runtime. A future's cancel is O(1)."""
+    """Arrive, then park on a future of its own: for rate measurements."""
     arrivals.arrive()
     await asyncio.get_running_loop().create_future()
 
@@ -77,8 +66,7 @@ class _Parked:
 
 
 def _start_plain(tasks: Runtime, count: int) -> _Parked:
-    """*count* coroutines as plain asyncio tasks on the loop of *tasks*, each
-    parked by the time this returns."""
+    """Start *count* plain asyncio tasks on the loop of *tasks*, all parked."""
     arrivals = Arrivals(count)
     event: asyncio.Event = tasks.spawn(_event).wait(timeout=60.0)
 
@@ -92,8 +80,7 @@ def _start_plain(tasks: Runtime, count: int) -> _Parked:
 
 
 def _start_tasks(tasks: Runtime, count: int) -> _Parked:
-    """*count* coroutines spawned as runtime tasks, each parked by the time
-    this returns."""
+    """Spawn *count* runtime tasks on the loop of *tasks*, all parked."""
     arrivals = Arrivals(count)
     event: asyncio.Event = tasks.spawn(_event).wait(timeout=60.0)
     spawned = [tasks.spawn(_parked, arrivals, event) for _ in range(count)]
@@ -116,17 +103,11 @@ def _end(tasks: Runtime, parked: _Parked) -> None:
 
 def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
     """Spawn *count* tasks parked alone on the loop of *tasks*; returns them,
-    and how many per second were spawned and running. Timed until each runs,
-    not until the last spawn() returns: how much of the loop's share falls
-    before that depends on how the GIL switches between the threads."""
+    and how many per second were spawned and running."""
     arrivals = Arrivals(count)
 
     def arrived() -> None:
-        """Wait until every task runs.
-
-        Raises:
-            TimeoutError: If they did not all start in 60 s.
-        """
+        """Wait until every task runs; TimeoutError after 60 s."""
         if not arrivals.all.wait(timeout=60.0):
             raise TimeoutError(f"{count:,} runtime tasks did not all start in 60 s")
 
@@ -143,13 +124,9 @@ async def _receiving(arrivals: Arrivals, inbox: Chan[int]) -> None:
 
 @contextlib.contextmanager
 def parked(tasks: Runtime, count: int, *, receiving: bool = False) -> Iterator[None]:
-    """*count* tasks parked on the loop of *tasks* while the block runs, each on
-    a future of its own, or with *receiving*, in arecv() on a channel of its
-    own that nothing sends to; they are cancelled and ended after it.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """Keep *count* tasks parked on the loop of *tasks* while the block runs:
+    each on a future of its own, or with *receiving*, in arecv() on an idle
+    channel of its own."""
     arrivals = Arrivals(count)
     if receiving:
         spawned = [
@@ -167,23 +144,13 @@ def parked(tasks: Runtime, count: int, *, receiving: bool = False) -> Iterator[N
 
 def loop_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on the
-    loop of *tasks*, and tasks per second that a cancel() of each, then a
-    wait() of each, ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    loop of *tasks*, and tasks per second ended by a cancel() of each."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
 
 
 def loop_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on a
-    runtime of its own, and tasks per second its one stop() then ends: it
-    stops every task's token, cancels the tasks and shuts the loop down.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    runtime of its own, and tasks per second its one shutdown() then ends."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=60.0)
 
 
@@ -204,11 +171,7 @@ async def _round_trips(inbox: Chan[int], outbox: Chan[int], count: int) -> float
 
 def loop_round_trip_rate(tasks: Runtime, count: int) -> float:
     """Round trips per second, *count* of them, from a task on the loop of
-    *tasks* to a doubler task and back, over two channels.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    *tasks* to a doubler task and back, over two channels."""
     check_count(count)
     inbox, outbox = Chan[int](1), Chan[int](1)
     doubler = tasks.spawn(_doubler, inbox, outbox)
@@ -223,13 +186,8 @@ def loop_round_trip_rate(tasks: Runtime, count: int) -> float:
 
 
 def loop_cost(tasks: Runtime, count: int) -> TaskCost:
-    """The cost of a parked task on the loop of *tasks*, over *count* coroutines
-    run once as plain asyncio tasks and once as runtime tasks, each measured
-    warmed (bytes_per_warmed()).
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """Bytes per parked task on the loop of *tasks*, over *count* coroutines
+    run once as plain asyncio tasks and once as runtime tasks."""
     end = functools.partial(_end, tasks)
     plain, parked = bytes_per_warmed(lambda: _start_plain(tasks, count), end, count)
     end(parked)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import multiprocessing as mp
@@ -20,8 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Config as TasksConfig
-from appinfra.runtime import ProcessConfig, StoppedError, TaskKind, uninterrupted
+from appinfra.runtime import StoppedError, TaskKind, uninterrupted
 from appinfra.service import (
     AsyncService,
     CycleError,
@@ -398,13 +398,13 @@ class Deaf(Service):
 
 
 class TestStopEscalation:
-    def test_a_thread_not_stopping_is_given_up_on_at_its_timeout(self):
-        """Only a process is forced, so only a process's stop waits a grace
-        past its timeout. The grace is long here: waiting it out is the
-        failure path."""
+    def test_a_thread_not_stopping_is_given_up_on_at_its_timeout(self, monkeypatch):
+        """Only a process is killed, so only a process's stop waits past its
+        timeout for the kill to be seen. That wait is long here: waiting it
+        out is the failure path. The thread's service is lost at its timeout."""
         svc = Deaf()
-        config = TasksConfig(process=ProcessConfig(grace=60.0))
-        with Runtime(MagicMock(), config=config) as rt:
+        monkeypatch.setattr("appinfra.service.runtime.KILL_SETTLE", 60.0)
+        with Runtime(MagicMock()) as rt:
             runner = rt.spawn(svc)
             rt.ready(runner, timeout=30.0)
             raised: list[TimeoutError] = []
@@ -419,8 +419,8 @@ class TestStopEscalation:
             stopper.start()
             try:
                 stopper.join(30.0)
-                assert not stopper.is_alive(), "the stop waited out the grace"
-                assert len(raised) == 1
+                assert not stopper.is_alive(), "the stop waited for a kill"
+                assert len(raised) == 1 and runner.state == State.LOST
             finally:
                 svc.release.set()
 
@@ -445,16 +445,59 @@ class TestStopEscalation:
         assert svc.cleaned.wait(30.0)
         first.join(30.0)
 
-    def test_an_isolated_run_outliving_its_stop_is_terminated(self, rt):
-        """stop_service(timeout): a run still going at *timeout* gets SIGTERM,
+    def test_an_isolated_run_outliving_its_stop_is_killed(self, rt):
+        """stop_service(timeout): a run still going at *timeout* gets SIGKILL,
         and the stop returns once it has ended."""
         runner = rt.spawn(IgnoresItsStop(), isolate=True)
         rt.ready(runner, timeout=30.0)
         task = runner.task
 
         rt.stop_service(runner, timeout=0.2)
-        assert task.process.detail().exitcode == -signal.SIGTERM
+        assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.task is None
+
+    def test_the_kill_is_timed_without_a_task_of_its_own(self, rt, monkeypatch):
+        """The kill of a run that outlived its stop is a timer: the stop
+        spawns no task to wait for it."""
+        runner = rt.spawn(IgnoresItsStop(), isolate=True)
+        rt.ready(runner, timeout=30.0)
+        task = runner.task
+        spawned: list[object] = []
+        spawn = rt._tasks.spawn  # Private: the task runtime
+
+        def records(fn, *args, **kwargs):
+            spawned.append(fn)
+            return spawn(fn, *args, **kwargs)
+
+        monkeypatch.setattr(rt._tasks, "spawn", records)
+        rt.stop_service(runner, timeout=0.2)
+        assert task.process.detail().exitcode == -signal.SIGKILL
+        assert spawned == []
+
+    def test_a_held_loop_does_not_hold_the_kill(self, rt):
+        """A coroutine blocking the runtime's loop thread does not delay the
+        kill of a run that outlived its stop."""
+        runner = rt.spawn(IgnoresItsStop(), isolate=True)
+        rt.ready(runner, timeout=30.0)
+        task = runner.task
+        entered, go = threading.Event(), threading.Event()
+
+        async def holds_the_loop() -> None:
+            entered.set()
+            go.wait()
+
+        holder = rt._tasks.spawn(holds_the_loop)  # Private: the task runtime
+        try:
+            assert entered.wait(30.0)
+            # The service's leaving may wait for the loop: only the kill is
+            # asserted, and its deadline is the failure path
+            with contextlib.suppress(TimeoutError):
+                rt.stop_service(runner, timeout=0.2)
+            assert task.join(10.0)
+            assert task.process.detail().exitcode == -signal.SIGKILL
+        finally:
+            go.set()
+        holder.wait(timeout=30.0)
 
     def test_a_second_stop_forces_within_its_own_timeout(self, rt):
         """A service already stopping under a long timeout: a second
@@ -472,7 +515,7 @@ class TestStopEscalation:
 
         rt.stop_service(runner, timeout=0.2)
         first.join(30.0)
-        assert task.process.detail().exitcode == -signal.SIGTERM
+        assert task.process.detail().exitcode == -signal.SIGKILL
 
     @pytest.mark.parametrize("stop", ["stop_service", "stop"])
     def test_a_negative_timeout_is_refused(self, rt, stop):

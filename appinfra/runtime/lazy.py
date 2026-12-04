@@ -37,41 +37,17 @@ def _get_unset() -> _Unset:
 class Lazy:
     """Deferred value resolved from a module qualname + config in the subprocess.
 
-    Wraps a callable or object so it never crosses the ``mp.Process`` pickle
-    boundary directly. The child imports the factory module and calls the
-    factory, so anything the factory constructs (nested closures, live
-    resources) is created in the child rather than pickled from the parent.
-
-    Required on Python 3.14+ where ``forkserver`` (default on POSIX except
-    macOS) and ``spawn`` (default on Windows and macOS) pickle the target's
-    args and reject nested closures / non-module-level callables. Optional
-    on ``fork``.
+    The child imports the factory and calls it, so what the factory builds
+    is made in the child, never pickled from the parent.
 
     Fields:
-        factory: Module qualname of a callable to import, in the form
-            ``"pkg.mod:build_health"``. Split on the final ``":"``.
-        config: Argument passed to the factory. Must be picklable (a dataclass
-            with plain fields is the intended shape). Defaults to ``UNSET``;
-            when omitted the factory is called with no arguments. Explicit
-            ``None`` is passed through: ``Lazy("m:f", None)`` calls ``f(None)``.
+        factory: A callable to import, as ``"pkg.mod:build_health"``.
+        config: The factory's argument, picklable. Left out, the factory is
+            called with no arguments; an explicit ``None`` is passed.
 
     Example:
-        # Module-level factory (produces something that can't be pickled)
-        def build_counter(config):
-            counter = {"n": 0}
-            def increment():
-                counter["n"] += 1
-                return counter["n"]
-            return increment
-
-        # Anywhere the value has to cross a subprocess boundary
         lazy = Lazy("myapp.workers:build_counter", CounterConfig(...))
-        # ... crosses pickle ...
-        real_callable = lazy.resolve()
-
-    Unsupported: capturing parent-process state created after subprocess spawn
-    (e.g. an ``mp.Value`` shared post-spawn) cannot cross ``forkserver``. Such
-    consumers must stay on ``fork`` start method or Python <=3.13.
+        counter = lazy.resolve()  # in the child
     """
 
     factory: str

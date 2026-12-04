@@ -6,17 +6,7 @@ Measure what a task in a process of its own costs: the resident memory of its
 child, the rate tasks spawn and end, and the round-trip rate over Chans between
 a task in the parent and one in a child.
 
-A child's memory is measured twice once it runs. Its private memory, on Linux,
-is what each more task costs: the pages it alone holds, its own objects and the
-link to the parent, while the interpreter and the modules the fork server
-imported stay shared. Its resident set, as ps reports it on Linux and macOS,
-counts those shared pages in every child, so it is more than each child adds.
-Not the child's own getrusage(): its peak resident set starts from the process
-it was forked from. The functions the children run are at module level, as the
-child imports them by name.
-
-The runtime the tasks are spawned on needs a real logger: it is carried into each
-child, which a mock cannot be.
+The runtime measured needs a real logger: it is carried into each child.
 """
 
 from __future__ import annotations
@@ -45,28 +35,19 @@ DUE = 120.0
 
 
 def parked(arrived: Chan[bool]) -> None:
-    """Say on *arrived* that this child runs, then park until the task is
-    stopped."""
+    """Say on *arrived* that this child runs, then park until stopped."""
     arrived.send(True, timeout=DUE)
     this_task().token.wait()
 
 
 def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
     """Spawn *count* process tasks parked until stopped on *tasks*; returns them,
-    and how many per second were spawned and running.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    and how many per second were spawned and running."""
     check_count(count)
     arrivals: Chan[bool] = Chan(count)
 
     def arrived() -> None:
-        """Wait until every child has said it runs.
-
-        Raises:
-            TimeoutError: If one did not within DUE seconds.
-        """
+        """Wait until every child has said it runs; TimeoutError after DUE s."""
         for _ in range(count):
             arrivals.recv(timeout=DUE)
 
@@ -78,12 +59,7 @@ def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
 
 
 def _resident(spawned: list[Task]) -> float:
-    """The mean resident set, in bytes, of the children of *spawned*: ps prints
-    it in KiB, on Linux and macOS alike.
-
-    Raises:
-        subprocess.CalledProcessError: If ps fails, as for a child already gone.
-    """
+    """The mean resident set, in bytes, of the children of *spawned*, from ps."""
     details = [t.process.detail() for t in spawned if t.process is not None]
     pids = ",".join(str(d.pid) for d in details if d.pid is not None)
     out = subprocess.run(
@@ -94,14 +70,8 @@ def _resident(spawned: list[Task]) -> float:
 
 
 def _private(spawned: list[Task]) -> float | None:
-    """The mean private memory, in bytes, of the children of *spawned*: the
-    pages each holds that no other process shares, from /proc's smaps_rollup.
-    None where this process has no such file: off Linux, or on a kernel built
-    without it.
-
-    Raises:
-        FileNotFoundError: If a child is already gone.
-    """
+    """The mean private memory, in bytes, of the children of *spawned*, from
+    /proc's smaps_rollup; None where there is no such file."""
     if not os.path.exists("/proc/self/smaps_rollup"):
         return None
     details = [t.process.detail() for t in spawned if t.process is not None]
@@ -110,8 +80,7 @@ def _private(spawned: list[Task]) -> float | None:
 
 
 def _private_of(pid: int) -> int:
-    """The private memory, in bytes, of process *pid*: its clean and dirty
-    private pages, which smaps_rollup gives in KiB."""
+    """The private memory, in bytes, of process *pid*, from its smaps_rollup."""
     total = 0
     with open(f"/proc/{pid}/smaps_rollup") as rollup:
         for line in rollup:
@@ -131,12 +100,7 @@ class ProcessCost:
 
 
 def process_cost(tasks: Runtime, count: int) -> ProcessCost:
-    """The mean memory of the children of *count* parked process tasks on
-    *tasks*.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    """The mean memory of the children of *count* parked process tasks on *tasks*."""
     spawned, _ = _spawn_parked(tasks, count)
     try:
         return ProcessCost(_resident(spawned), _private(spawned))
@@ -146,33 +110,19 @@ def process_cost(tasks: Runtime, count: int) -> ProcessCost:
 
 def process_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on
-    *tasks*, and tasks per second that a cancel() of each, then a wait() of
-    each, ends.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    *tasks*, and tasks per second ended by a cancel() of each."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
 
 
 def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on a
-    runtime of its own, and tasks per second its one stop() then ends: it stops
-    every task's token and waits for each child to exit.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    runtime of its own, and tasks per second its one shutdown() then ends."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=DUE)
 
 
 def process_round_trip_rate(tasks: Runtime, count: int) -> float:
     """Round trips per second, *count* of them, from a thread task on *tasks* to
-    a doubler in a process task and back, over two Chans homed here.
-
-    Raises:
-        ValueError: If *count* is less than 1.
-    """
+    a doubler in a process task and back, over two Chans homed here."""
     check_count(count)
     inbox: Chan[int] = Chan(1)
     outbox: Chan[int] = Chan(1)

@@ -32,86 +32,47 @@ class Caller(Protocol):
 
 
 class _ChanProxy(Chan[T]):
-    """A Chan homed in another process: its operations are calls to
-    the home, made through *endpoint*, this process's end of the link there.
-    The values and the waiters exist once, at the home, so a proxy keeps the
-    Chan's semantics: capacity 0, many senders and receivers, close.
+    """A Chan homed in another process: its operations are calls to the home.
 
-    A send's value is encoded here, so a value that cannot cross fails here,
-    and the home stores a copy. A timeout is kept at the home: a call that
-    timed out took nothing. A stop of the task ends only a wait, as at the
-    home, so a stopped task can still drain: a call the home completes
-    at once does, one that waits there raises StoppedError. A call left
-    before its answer (a cancel, an interrupt) is cancelled at the home, and
-    a value it had received is given back, to be received again in its send
-    order. A loop task cancelled thus leaves every call through a proxy at
-    once: unlike the Chan's own at its home, a proxy's arecv() always awaits
-    the home.
-    A link that ends closes every proxy on it: their calls raise ClosedError.
-
-    On an event loop's thread, ``send()``, ``recv()`` and ``len()`` are
-    refused, timeout=0 too: each waits for the home's answer on the link.
-    Coroutines await ``asend()``/``arecv()``. ``close()`` waits for nothing:
-    it is posted to the home, before the calls this process makes after it.
-    A select cannot wait on a proxy (TypeError there): its cases are decided
-    at the home, and a select completes exactly one of its own."""
+    Calls raise ClosedError once the link ends. On an event loop's thread
+    ``send()``, ``recv()`` and ``len()`` are refused, timeout=0 too."""
 
     # __weakref__: the link codec keeps one proxy per object while it lives
     __slots__ = ("_endpoint", "_object_id", "__weakref__")
 
     def __init__(self, endpoint: Caller, object_id: int) -> None:
-        """The proxy of the object *object_id* homed across *endpoint*'s
-        link. Chan's own state is not made: it lives at the home, and any
-        use of it here would fail at once, as a bug."""
+        """The proxy of the object *object_id* homed across *endpoint*'s link."""
         self._process = True
         self._endpoint = endpoint
         self._object_id = object_id
 
     def send(self, value: T, timeout: float | None = None) -> None:
-        """Send *value*, the home waiting up to *timeout* seconds for room.
-
-        Raises:
-            ClosedError: If the channel or the link is closed.
-            StoppedError: If the task's token is stopped while waiting.
-            TimeoutError: If there is no room after *timeout*.
-            ValueError: If *timeout* is negative.
-            RuntimeError: If called on an event loop's thread.
-            TypeError: As pickle.dumps() for a value it cannot pickle.
-        """
+        """As Chan.send(); also raises as pickle.dumps() for *value*."""
         _check_off_loop(timeout, "send", "await asend()")
         self._endpoint.call(self._object_id, "send", (value,), timeout)
 
     def recv(self, timeout: float | None = None) -> T:
-        """Receive the next value, the home waiting up to *timeout* seconds
-        for one. Raises as send(), except TypeError."""
+        """As Chan.recv()."""
         _check_off_loop(timeout, "recv", "await arecv()")
         return cast(T, self._endpoint.call(self._object_id, "recv", (), timeout))
 
     async def asend(self, value: T, timeout: float | None = None) -> None:
-        """Send *value*, awaiting up to *timeout* seconds for room. Raises as
-        send(), except RuntimeError."""
+        """As Chan.asend(); also raises as pickle.dumps() for *value*."""
         _check_valid(timeout)
         await self._endpoint.acall(self._object_id, "send", (value,), timeout)
 
     async def arecv(self, timeout: float | None = None) -> T:
-        """Receive the next value, awaiting up to *timeout* seconds for one.
-        Raises as recv(), except RuntimeError."""
+        """As Chan.arecv()."""
         _check_valid(timeout)
         value = await self._endpoint.acall(self._object_id, "recv", (), timeout)
         return cast(T, value)
 
     def close(self) -> None:
-        """Close the channel at its home; idempotent, and waits for nothing.
-        A call this process makes after it runs after it."""
+        """Close the channel at its home; idempotent, and waits for nothing."""
         self._endpoint.post(self._object_id, "close", ())
 
     def __len__(self) -> int:
-        """The values waiting at the home, as Chan's len().
-
-        Raises:
-            ClosedError: If the link is closed.
-            RuntimeError: If called on an event loop's thread.
-        """
+        """The values buffered at the home; ClosedError if the link is closed."""
         _check_off_loop(None, "len", "call it from a thread")
         return int(self._endpoint.call(self._object_id, "len", (), None))
 
@@ -124,9 +85,7 @@ class _ChanProxy(Chan[T]):
 
 
 def _check_off_loop(timeout: float | None, call: str, instead: str) -> None:
-    """Refuse a negative *timeout*, and a blocking *call* on an event loop's
-    thread, whatever the timeout: through a proxy even timeout=0 waits, for
-    the home's answer on the link. _get_running_loop() as in chan.py."""
+    """Refuse a negative *timeout*, and any *call* on an event loop's thread."""
     _check_valid(timeout)
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(

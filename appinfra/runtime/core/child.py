@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a process task's child spawns on: a runtime of the child's own, made
-on its first spawn, its tasks' ids taken from the root's ranges."""
+"""The runtime a process task's child spawns on, made on its first spawn."""
 
 from __future__ import annotations
 
@@ -21,39 +20,30 @@ from .task import Task, TaskDone
 
 
 class _InChildRuntime(_Runtime):
-    """A process task's child's runtime, running: on the child's rt-io, which
-    the child stops, its tasks' ids from the root's ranges. Its stop is the
-    child's, at the end of the call: nothing at exit. It starts no process."""
+    """A process task's child's runtime: running as made; starts no process."""
 
     def __init__(self, lg: Logger, config: Config, io: IO, ids: TaskIds) -> None:
         super().__init__(lg, config)
         self._io = io
         self._ids = ids
         self._started_runtime = True
+        self.own_id: int | None = None  # the next spawn's id, set by spawn_own()
 
     def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int:
-        """Refuse a process task; the new task's id, taken before spawn()
-        holds the lock, as taking a range waits for the root.
-
-        Raises:
-            TypeError: If *fn* is an async generator function, or if
-                *process* is asked for an async function.
-            RuntimeError: If *process* is asked at all.
-        """
+        """The new task's id, from the root's ranges; refuses a process task."""
         super()._reserved_id(fn, process)
         if process:
             raise RuntimeError(
                 "only the root runtime starts processes: a process task's child "
                 "runs thread and async tasks"
             )
-        return self._ids.take()
+        own, self.own_id = self.own_id, None
+        return self._ids.take() if own is None else own
 
 
 class _ChildRuntime:
     """What a process task's child spawns on: a runtime of the child's own,
-    made with the root's *config* on the first spawn, on the child's rt-io,
-    its tasks' ids from the root's ranges. Made once by each runtime, pickled
-    to every child with the config alone: the rest is the child's."""
+    made with the root's *config* on the first spawn. Pickled as the config."""
 
     def __init__(self, config: Config) -> None:
         self._config = config
@@ -63,13 +53,11 @@ class _ChildRuntime:
         self._stopped = False
 
     def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config]]:
-        """Pickled as its config: the lock, the logger and rt-io are the
-        child's."""
+        """Pickled as its config alone."""
         return (_ChildRuntime, (self._config,))
 
     def open(self, lg: Logger, io: IO) -> None:
-        """In the child, before its call: the runtime's logger as carried
-        over, and the child's rt-io."""
+        """In the child, before its call: set its logger and rt-io."""
         self._parts = (lg, io)
 
     def spawn(
@@ -93,12 +81,23 @@ class _ChildRuntime:
             derive_lg=derive_lg,
         )
 
-    def _running(self) -> _InChildRuntime:
-        """The child's runtime, made now if this is the first spawn.
+    def spawn_own(
+        self,
+        task_id: int,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None,
+        token: StopToken,
+        derive_lg: str | None,
+    ) -> Task:
+        """spawn() the child's own call as a task that keeps *task_id*; called
+        before the call spawns anything else."""
+        runtime = self._running()
+        runtime.own_id = task_id
+        return runtime.spawn(fn, *args, name=name, token=token, derive_lg=derive_lg)
 
-        Raises:
-            RuntimeError: Once the child's call has ended (stop()).
-        """
+    def _running(self) -> _InChildRuntime:
+        """The child's runtime, made on the first call; RuntimeError once stopped."""
         with self._lock:
             if self._stopped:
                 raise RuntimeError("runtime is not running")
@@ -110,10 +109,9 @@ class _ChildRuntime:
             return self._runtime
 
     def stop(self) -> None:
-        """At the end of the child's call: stop its runtime, if one was made,
-        and wait for its tasks, the config's stop_timeout at most."""
+        """At the end of the child's call: shut its runtime down, if one was made."""
         with self._lock:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
-            runtime.stop()
+            runtime._shutdown_logging()
