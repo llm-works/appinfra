@@ -45,7 +45,8 @@ For API stability guarantees and deprecation policy, see
   shared event loop, a thread of its own or a child process (an async function too);
   `this_task()`, `StopToken`,
   `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
-  `Task.kill()` (the hard stop of a task that did not comply with its stop),
+  `Task.kill()` (the hard stop of a task that did not comply with its stop; raises
+  `TaskKilled` in a function on a thread),
   `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
   `TaskStopError` for those still running), `Runtime.shutdown()` (tells every task, flushes,
   closes the runtime; a `with Runtime(...)` block ends with it), `Chan`

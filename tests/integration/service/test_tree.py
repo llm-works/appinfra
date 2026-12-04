@@ -390,6 +390,19 @@ class Spins(Leaf):
             pass
 
 
+class SpinsInSetup(Leaf):
+    """Never leaves its setup by itself: only a hard stop ends it."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        super().__init__(name, log)
+        self.setting_up = threading.Event()
+
+    def setup(self) -> None:
+        self.setting_up.set()
+        while True:
+            pass
+
+
 class EndsLeaf(Leaf):
     """Its run returns by itself once *end* is set."""
 
@@ -894,6 +907,27 @@ class TestLifetime:
             rt.stop(timeout=0.0)
         assert runner.state == State.STOPPED
         assert runner.exception is None
+
+    def test_a_service_whose_task_is_killed_ends_stopped(self) -> None:
+        """Killed by its task, no stop asked: stopped, as by a stop."""
+        leaf = Spins("leaf", [], in_teardown=False)
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(leaf)
+            rt.ready(runner)
+            task = runner.task
+            assert task is not None
+            task.kill()
+            with pytest.raises(StoppedError):
+                runner.result(DUE)
+        assert runner.state == State.STOPPED
+
+    def test_a_service_hard_stopped_in_its_setup_leaves(self) -> None:
+        leaf = SpinsInSetup("leaf", [])
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(leaf)
+            assert leaf.setting_up.wait(DUE)
+            rt.stop(timeout=0.0)
+        assert runner.state == State.STOPPED
 
     def test_a_service_hard_stopped_in_its_teardown_leaves(self) -> None:
         leaf = Spins("leaf", [], in_teardown=True)

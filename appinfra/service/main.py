@@ -126,6 +126,10 @@ def _start(host: Host, runner: Runner) -> bool:
     try:
         if _overrides(service, "setup"):
             service.setup()
+    except TaskKilled:  # hard-stopped in setup(): it leaves, as stopped
+        service.stopping.stop()
+        host._leave(runner, State.STOPPED)
+        raise
     except Exception as e:
         service.lg.warning(
             "service failed to start", extra={"service": runner.name, "exception": e}
@@ -199,7 +203,8 @@ def _end_run(
     """Record how the run ended and stop its children; return whether it was
     told to stop, and the children."""
     service = runner.service
-    told = service.stopping.is_set()
+    # A hard stop is a stop, whoever asked for it
+    told = service.stopping.is_set() or isinstance(error, TaskKilled)
     _record(runner, result, error, told)
     if told and runner._err is None:  # its parent's end stopped it, say
         runner._move_if(_LIVE, State.STOPPING)

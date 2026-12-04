@@ -355,14 +355,26 @@ class Server:
         self._runner = None
         self._restarter = None  # supervision ends here; its backoff, at once
         own, self._own_runtime = self._own_runtime, None
+        failed = True
         try:
             # No runtime: a stop() during the start stopped the server's own,
             # and the runner with it
             if runner is not None and runtime is not None:
                 self._stop_runner(runtime, runner, timeout, keep=own is None)
+            failed = False
         finally:
             if own is not None:  # it takes a runner it could not stop with it
-                own.stop(timeout=timeout)
+                self._stop_own(own, timeout, failed)
+
+    def _stop_own(self, own: ServiceRuntime, timeout: float, failed: bool) -> None:
+        """Stop the server's own runtime; after a *failed* stop of its runner,
+        a task left running is logged, that failure being the one raised."""
+        try:
+            own.stop(timeout=timeout)
+        except TaskStopError as e:
+            if not failed:
+                raise
+            self._lg.warning("tasks did not stop", extra={"exception": e})
 
     def _stop_runner(
         self, runtime: ServiceRuntime, runner: Runner, timeout: float, keep: bool
