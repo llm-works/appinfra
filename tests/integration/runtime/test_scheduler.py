@@ -24,7 +24,6 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Config,
-    ProcessConfig,
     ProcessExitError,
     Runtime,
     Scheduler,
@@ -829,7 +828,7 @@ class TestStop:
     ) -> None:
         """The runtime's shutdown ends its worker by force, past its
         stop_timeout: the Task ends then, not before, as stopped."""
-        config = Config(stop_timeout=0.2, process=ProcessConfig(grace=0.2))
+        config = Config(stop_timeout=0.2)
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
             sched = scheduler(quick, max_workers=1)
@@ -846,7 +845,7 @@ class TestStop:
         """load() follows a stopped scheduler's workers as each ends, not
         only once the last has: one whose function ignores its stop may run
         long after the others."""
-        config = Config(stop_timeout=0.2, process=ProcessConfig(grace=0.2))
+        config = Config(stop_timeout=0.2)
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
             sched, owner = owned(quick)

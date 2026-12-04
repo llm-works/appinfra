@@ -24,14 +24,12 @@ LOGS = ("thread", "rt-io")
 
 @dataclass(frozen=True)
 class ProcessConfig:
-    """How a runtime's process tasks start and are made to end.
+    """How a runtime's process tasks start and log.
 
     Attributes:
         method: The multiprocessing start method of each child: forkserver
             forks it from a server that imported the main module once, spawn
             starts a fresh interpreter that imports it again.
-        grace: Seconds a child that outlived its stop gets after SIGTERM, and
-            again after SIGKILL.
         logs: Where the records the children log are handled: "thread", on
             a thread of the runtime's own, started once one logs; "rt-io", on
             rt-io, which then waits for the logger's handlers, and every link
@@ -41,14 +39,12 @@ class ProcessConfig:
     """
 
     method: str = "forkserver"
-    grace: float = 2.0
     logs: str = "thread"
     task_ids: int = 1024
 
     def __post_init__(self) -> None:
-        """Refuse a method the runtime cannot start children with, a grace
-        that is not a positive number of seconds, unknown logs, and task_ids
-        that are not a positive int.
+        """Refuse a method the runtime cannot start children with, unknown
+        logs, and task_ids that are not a positive int.
 
         Raises:
             ValueError: If any is invalid.
@@ -60,7 +56,6 @@ class ProcessConfig:
             )
         if self.method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, not {self.method!r}")
-        _check_positive("grace", self.grace)
         if self.logs not in LOGS:
             raise ValueError(f"logs must be one of {LOGS}, not {self.logs!r}")
         if type(self.task_ids) is not int or self.task_ids < 1:
@@ -72,7 +67,7 @@ class Config:
     """What a runtime is configured with; every field has a default.
 
     Attributes:
-        process: How its process tasks start and are made to end.
+        process: How its process tasks start and log.
         stop_timeout: Seconds shutdown() and flush() wait for the tasks when
             called without a timeout.
     """
@@ -91,9 +86,8 @@ class Config:
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:
         """The config a section gives, a key left out keeping its default:
-        process.method, process.grace, process.logs, process.task_ids and
-        stop_timeout,
-        durations as seconds or strings such as "500ms", "2s" or "1m30s".
+        process.method, process.logs, process.task_ids and stop_timeout, a
+        duration as seconds or a string such as "500ms", "2s" or "1m30s".
         Every key the section accepts is passed on: none is checked and then
         left at its default.
 
@@ -103,14 +97,10 @@ class Config:
         _check_keys("runtime", section, {f.name for f in fields(cls)})
         process = section.get("process") or {}
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})
-        given: dict[str, Any] = {
-            key: _seconds(key, value) if key == "grace" else value
-            for key, value in process.items()
-        }
         if "stop_timeout" not in section:
-            return cls(process=ProcessConfig(**given))
+            return cls(process=ProcessConfig(**process))
         stop_timeout = _seconds("stop_timeout", section["stop_timeout"])
-        return cls(process=ProcessConfig(**given), stop_timeout=stop_timeout)
+        return cls(process=ProcessConfig(**process), stop_timeout=stop_timeout)
 
 
 def _check_positive(name: str, value: float) -> None:

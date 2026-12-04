@@ -34,10 +34,9 @@ runtime:
   default:
     process:
       method: forkserver       # start method of a process task's child: forkserver or spawn
-      grace: 2s                # a child that outlives its stop: SIGTERM, then SIGKILL, this far apart
       logs: thread             # where the children's log records are handled: thread or rt-io
       task_ids: 1024           # task ids a child takes from the root runtime at a time
-    stop_timeout: 5s           # how long Runtime.stop() waits for the tasks when given no timeout
+    stop_timeout: 5s           # how long Runtime.shutdown() waits for the tasks when given no timeout
 
 # Test Configuration
 # ==================

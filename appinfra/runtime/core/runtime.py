@@ -67,7 +67,7 @@ class Runtime(_Runtime):
 
     def __init__(self, lg: Logger, config: Config = DEFAULT_CONFIG) -> None:
         """A runtime not yet started, configured by *config*: how its process
-        tasks start and are forced to end, and how long shutdown() waits."""
+        tasks start, and how long shutdown() waits."""
         super().__init__(lg, config)
         # What a process task's child may ask this runtime, by op
         self._asked: dict[str, Callable[[Any], Any]] = {"task_id": self._ask_task_id}

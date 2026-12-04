@@ -246,8 +246,6 @@ class _TaskOps(Protocol):
 
     def _detach(self, t: _Task) -> None: ...
 
-    def _stop(self, t: _Task, timeout: float) -> None: ...
-
 
 @final
 class Task:
@@ -363,19 +361,6 @@ class Task:
         self._t.hard_stop()
         return self
 
-    def stop(self, timeout: float) -> None:
-        """cancel(), and for a process task, an end within *timeout* seconds:
-        a child still running then gets SIGTERM, and SIGKILL a grace later.
-        A task on the loop or a thread cannot be forced: its token is all a
-        stop has. Returns at once.
-
-        Raises:
-            ValueError: If *timeout* is negative.
-        """
-        if timeout < 0:
-            raise ValueError(f"timeout must not be negative: {timeout}")
-        self._rt._stop(self._t, timeout)
-
     def alive(self) -> bool:
         """True while the task has not ended."""
         return not self._t.ended
@@ -442,9 +427,8 @@ class TaskStopError(Exception):
 
 @final
 class TaskProcess:
-    """A process task's child, as Task.process gives it: what it is, and the
-    signals that end it. A signal sent before the child has started reaches
-    it once it has. Not to be subclassed."""
+    """A process task's child, as Task.process gives it: what it is. Not to
+    be subclassed."""
 
     __slots__ = ("_t",)
     _t: _Task
@@ -467,21 +451,6 @@ class TaskProcess:
     def detail(self) -> ProcessDetail:
         """The child as it is now, or as it ended: read anew on each call."""
         return self._t.process_detail()
-
-    @property
-    def grace(self) -> float:
-        """Seconds past a stop's timeout that forcing the child can take:
-        SIGTERM, SIGKILL a grace later, and a grace more for the reap. A stop
-        with *timeout* has run its course *timeout* + grace seconds on."""
-        return self._t.grace()
-
-    def terminate(self) -> None:
-        """Send the child SIGTERM, now or once it has started; returns at once."""
-        self._t.terminate()
-
-    def kill(self) -> None:
-        """Send the child SIGKILL, now or once it has started; returns at once."""
-        self._t.kill()
 
 
 def _label(task_id: int, name: str | None) -> str:
@@ -534,10 +503,6 @@ class _Task(ABC):
 
     # What a stop ends a call with, on this kind of task
     stop_signals: tuple[type[BaseException], ...] = (StoppedError,)
-
-    # Whether terminate() and kill() can end a call this kind of task runs: a
-    # thread and the loop cannot be killed, a process can
-    killable = False
 
     # What this kind of task runs as; each kind sets its own
     kind: TaskKind
@@ -632,25 +597,9 @@ class _Task(ABC):
     def is_running(self) -> bool:
         """True while the call has not ended."""
 
-    def terminate(self) -> None:
-        """Ask a call that outlived the runtime's stop to end now, if this kind
-        of task is killable; returns at once."""
-
-    def kill(self) -> None:
-        """End a call that outlived terminate(), if this kind of task is
-        killable; returns at once."""
-
     def process_detail(self) -> ProcessDetail:
         """The child of a process task, which overrides this; reached through
         Task.process, which only a process task has.
-
-        Raises:
-            TypeError: For a task of another kind.
-        """
-        raise TypeError(f"task {self.id} runs as {self.kind.value}, not a process")
-
-    def grace(self) -> float:
-        """The forcing grace of a process task, which overrides this.
 
         Raises:
             TypeError: For a task of another kind.

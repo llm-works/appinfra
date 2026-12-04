@@ -16,6 +16,7 @@ from types import ModuleType
 import pytest
 import requests
 
+from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 
 
@@ -68,7 +69,7 @@ def test_the_example_answers_across_a_restart(example: ModuleType) -> None:
         assert requests.get(f"{url}/work/hi", timeout=DUE).json() == {"result": "HI"}
 
         crashed = server.pid
-        server.process.kill()
+        crash(server.process)
         # The new run's port reads 0 until it has bound
         assert _until(lambda: server.pid not in (None, crashed) and server.port)
         url = f"http://127.0.0.1:{server.port}"

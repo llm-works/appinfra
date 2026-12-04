@@ -800,7 +800,7 @@ class TestLifetime:
 
         rt.stop_service(runner, timeout=0.2)
         first.result()
-        assert task.process.detail().exitcode == -signal.SIGTERM
+        assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.state == State.STOPPED
 
     def test_a_child_not_stopping_in_time_holds_only_its_parent(

@@ -64,9 +64,6 @@ class LockChecking:
         self._note("is_alive")
         return True
 
-    def terminate(self) -> None:
-        self._note("terminate")
-
     def kill(self) -> None:
         self._note("kill")
 
@@ -97,17 +94,16 @@ def test_a_published_child_is_signalled_under_the_lock() -> None:
     task = process_task()
     child = LockChecking(task)
     task._process = child
-    task.terminate()
-    task.kill()
-    assert child.held == {"is_alive": True, "terminate": True, "kill": True}
+    task.hard_stop()
+    assert child.held == {"is_alive": True, "kill": True}
 
 
-def test_a_child_forced_before_its_publication_is_signalled_under_the_lock() -> None:
+def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> None:
     task = process_task()
-    task.terminate()  # nothing published yet: recorded
+    task.hard_stop()  # nothing published yet: recorded
     child = LockChecking(task)
     task._publish(child)
-    assert child.held == {"is_alive": True, "terminate": True}
+    assert child.held == {"is_alive": True, "kill": True}
 
 
 def test_a_reaped_child_is_released_under_the_lock() -> None:

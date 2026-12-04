@@ -34,7 +34,7 @@ from .args import (
 )
 from .ends import _asend, _error, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
-from .shutdown import IO_STOP_FLOOR, _terminate_late, _unjoined
+from .shutdown import IO_STOP_FLOOR, _unjoined
 from .task import Task, TaskDone, TaskStopError, _in_task, _Task
 from .thread import _ThreadTask
 
@@ -68,7 +68,7 @@ class _Runtime:
 
     def __init__(self, lg: Logger, config: Config) -> None:
         """A runtime not yet running, configured by *config*: how its process
-        tasks start and are forced to end, and how long shutdown() waits."""
+        tasks start, and how long shutdown() waits."""
         self._lg = lg
         self._config = config
         self._host = LoopHost()
@@ -363,22 +363,6 @@ class _Runtime:
             ended = t.ended
         if ended:
             self._log_failure(t)
-
-    def _stop(self, t: _Task, timeout: float) -> None:
-        """Task.stop(): cancel *t*; a killable one still running *timeout*
-        seconds on is terminated, then killed the config's grace later, on
-        rt-io's timers, which a held loop does not delay. Once rt-io has
-        stopped, they are dropped: shutdown() kills it instead."""
-        t.cancel()
-        if not t.killable or t.ended:
-            return
-        io = self._io
-        assert io is not None  # a killable task is spawned on a started runtime
-        grace = self._config.process.grace
-        io.call_at(
-            time.monotonic() + timeout,
-            functools.partial(_terminate_late, io, t, grace),
-        )
 
     # -- a task's end -------------------------------------------------------
 

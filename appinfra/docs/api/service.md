@@ -303,11 +303,10 @@ What differs is what crosses: the service is a copy, so what it sets on itself i
 there.
 
 - While it runs, `runner.task.kind` is `TaskKind.PROCESS` and `runner.task.process` gives the
-  child: `detail()` (pid, exit code, liveness), `terminate()`, `kill()` (see
-  [runtime](runtime.md#processes)).
+  child: `detail()` (pid, exit code, liveness; see [runtime](runtime.md#processes)).
 - A queue, event or value the service shares with its child is made from `rt.process_context`
   before `spawn()` and handed to the service, e.g. in its constructor.
-- A child that has not ended when a stop's timeout runs out is terminated, then killed: see
+- A child that has not ended when a stop's timeout runs out is killed: see
   [Stop](#stop).
 
 ### Dependencies
@@ -347,13 +346,16 @@ class Api(Service):
   then the started ones in reverse start order, each within *timeout*: children before their
   parents, dependents before what they depend on. A service that does not end in time is logged
   and the rest stop regardless. `ready()` on a service stopped before it started raises `RunError`.
-- An isolated service's process still running when its stop's *timeout* runs out gets SIGTERM,
-  then SIGKILL `task.process.grace` seconds later, and `stop_service()` and `stop()` wait through
-  that. A stop the runtime makes on its own (a failed health check, the children of a run that
-  ended) gives the runtime's `stop_timeout` (appinfra.runtime `Config`). A second stop of a
-  service already stopping forces a process within its own timeout.
-- A thread or an async service cannot be forced: one that does not return is given up on, and
-  ends when its run does.
+  The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`): one still
+  running after *timeout* is hard-stopped, and `stop()` raises `TaskStopError` for those that did
+  not end.
+- An isolated service's process still running when its stop's *timeout* runs out gets SIGKILL,
+  and `stop_service()` and `stop()` wait through that. A stop the runtime makes on its own (a
+  failed health check, the children of a run that ended) gives the runtime's `stop_timeout`
+  (appinfra.runtime `Config`). A second stop of a service already stopping kills a process
+  within its own timeout.
+- `stop_service()` does not force a thread or an async service: one that does not return is
+  given up on, and ends when its run does, or with the runtime's `stop()`.
 - A negative timeout is refused with `ValueError`, before anything is stopped.
 
 ### Children

@@ -19,6 +19,7 @@ from appinfra.log import Logger
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 from appinfra.service import Runtime, State
+from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 
 
@@ -219,7 +220,7 @@ class TestRuns:
             runner = rt.services[name]
             process = server.process
             assert process is not None
-            process.kill()
+            crash(process)
             # A restart is a new runner, RUNNING once it serves
             assert _until(
                 lambda: (

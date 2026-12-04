@@ -601,7 +601,6 @@ class TestHandle:
             "kill",
             "alive",
             "detach",
-            "stop",
             "kind",
             "process",
         }

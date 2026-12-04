@@ -39,9 +39,6 @@ from ..stop import StopToken
 from .task import ProcessDetail, TaskKind, _label, _Task, _TokenSpawner
 from .thread import _ThreadTask
 
-# What terminate() and kill() ask of a child, the stronger one winning
-_TERMINATE, _KILL = 1, 2
-
 
 def _nothing() -> None:
     """A task's Stop unregistering, before the child's start registers it."""
@@ -71,8 +68,8 @@ class _ProcessTask(_Task):
     starts the child and hands it to rt-io, then ends: rt-io watches the
     child's sentinel and the run's link, and ends the task once the child has
     exited, the link has ended and the records it logged are handled. While
-    its child runs, a task holds no thread here. A child that outlives its
-    stop gets SIGTERM, then SIGKILL, the config's grace apart.
+    its child runs, a task holds no thread here. A hard stop sends the child
+    SIGKILL.
 
     The child runs the call as a thread task of its own, inline: this_task()
     works there, with this task's id and name. Every run has a link to the
@@ -102,7 +99,7 @@ class _ProcessTask(_Task):
         "_derive_lg",
         "_process",
         "_lock",
-        "_forced",
+        "_killed",
         "_ended",
         "_reported",
         "_starter",
@@ -112,8 +109,6 @@ class _ProcessTask(_Task):
         "_link_ended",
         "_exited",
     )
-
-    killable = True
 
     kind = TaskKind.PROCESS
 
@@ -148,13 +143,13 @@ class _ProcessTask(_Task):
         self._spawner = spawner
         self._config = config
         self._derive_lg = derive_lg
-        # The child, once started. Under _lock: terminate() and kill() record
-        # what they were asked in _forced and signal it, so a force between
-        # the child's start and its publication is not lost; and _release()
-        # closes it, never in the middle of a signal
+        # The child, once started. Under _lock: hard_stop() records itself in
+        # _killed and signals the child, so a kill between the child's start
+        # and its publication is not lost; and _release() closes it, never in
+        # the middle of a signal
         self._process: BaseProcess | None = None
         self._lock = threading.Lock()
-        self._forced = 0  # _TERMINATE or _KILL once forced
+        self._killed = False
         # The reaped child, as it ended: a closed Process answers nothing
         self._ended: ProcessDetail | None = None
         # The child's Report, pickled, once its frame arrived; set on rt-io,
@@ -188,7 +183,9 @@ class _ProcessTask(_Task):
         """Stop the task's token and send the child SIGKILL, now or once it
         has started: without its report, it ends as stopped (_outcome())."""
         self.token.stop()
-        self._force(_KILL)
+        with self._lock:
+            self._killed = True
+            _kill(self._process)
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the task to end.
@@ -362,28 +359,13 @@ class _ProcessTask(_Task):
             ) from e
         return report
 
-    def terminate(self) -> None:
-        """Send the child SIGTERM, if it is running, or once it is published."""
-        self._force(_TERMINATE)
-
-    def kill(self) -> None:
-        """Send the child SIGKILL, if it is running, or once it is published."""
-        self._force(_KILL)
-
-    def _force(self, level: int) -> None:
-        """Record *level*, so a child not yet published gets it as it is
-        (_publish()), and send it to one that is."""
-        with self._lock:
-            self._forced = max(self._forced, level)
-            _send(self._process, level)
-
     def _publish(self, process: BaseProcess) -> None:
-        """Make the started *process* the one terminate() and kill() reach,
-        and send it what they were asked before: the stop that forced this
-        task may have come between its start and here."""
+        """Make the started *process* the one hard_stop() reaches, and kill
+        it if one came before: between its start and here."""
         with self._lock:
             self._process = process
-            _send(process, self._forced)
+            if self._killed:
+                _kill(process)
 
     def _release(self, process: BaseProcess) -> None:
         """Forget the reaped *process* and close it, releasing its descriptors,
@@ -394,11 +376,6 @@ class _ProcessTask(_Task):
             self._ended = ProcessDetail(process.pid, process.exitcode, alive=False)
             self._process = None
             process.close()
-
-    def grace(self) -> float:
-        """Seconds past a stop's timeout by which a forced child has been
-        terminated, killed a grace later, and given a grace more to be reaped."""
-        return 2 * self._config.grace
 
     def process_detail(self) -> ProcessDetail:
         """The child as it is now: running, or ended and not yet reaped; as
@@ -415,19 +392,16 @@ class _ProcessTask(_Task):
             return ProcessDetail(process.pid, exitcode, alive=exitcode is None)
 
 
-def _send(process: BaseProcess | None, level: int) -> None:
-    """Send *process* SIGKILL for _KILL, SIGTERM for _TERMINATE, if it is
-    running; nothing for no process or no level. Called under the task's
-    lock, which _release() closes the process under: a closed one is never
-    signalled. ValueError, a closed process's, is suppressed all the same."""
-    if process is None or not level:
+def _kill(process: BaseProcess | None) -> None:
+    """Send *process* SIGKILL, if it is running; nothing for no process.
+    Called under the task's lock, which _release() closes the process under:
+    a closed one is never signalled. ValueError, a closed process's, is
+    suppressed all the same."""
+    if process is None:
         return
     with contextlib.suppress(ValueError):
         if process.is_alive():
-            if level >= _KILL:
-                process.kill()
-            else:
-                process.terminate()
+            process.kill()
 
 
 @functools.cache

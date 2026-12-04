@@ -20,8 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Config as TasksConfig
-from appinfra.runtime import ProcessConfig, StoppedError, TaskKind, uninterrupted
+from appinfra.runtime import StoppedError, TaskKind, uninterrupted
 from appinfra.service import (
     AsyncService,
     CycleError,
@@ -398,13 +397,13 @@ class Deaf(Service):
 
 
 class TestStopEscalation:
-    def test_a_thread_not_stopping_is_given_up_on_at_its_timeout(self):
-        """Only a process is forced, so only a process's stop waits a grace
-        past its timeout. The grace is long here: waiting it out is the
-        failure path."""
+    def test_a_thread_not_stopping_is_given_up_on_at_its_timeout(self, monkeypatch):
+        """Only a process is killed, so only a process's stop waits past its
+        timeout for the kill to be seen. That wait is long here: waiting it
+        out is the failure path."""
         svc = Deaf()
-        config = TasksConfig(process=ProcessConfig(grace=60.0))
-        with Runtime(MagicMock(), config=config) as rt:
+        monkeypatch.setattr("appinfra.service.runtime.KILL_SETTLE", 60.0)
+        with Runtime(MagicMock()) as rt:
             runner = rt.spawn(svc)
             rt.ready(runner, timeout=30.0)
             raised: list[TimeoutError] = []
@@ -419,7 +418,7 @@ class TestStopEscalation:
             stopper.start()
             try:
                 stopper.join(30.0)
-                assert not stopper.is_alive(), "the stop waited out the grace"
+                assert not stopper.is_alive(), "the stop waited for a kill"
                 assert len(raised) == 1
             finally:
                 svc.release.set()
@@ -445,15 +444,15 @@ class TestStopEscalation:
         assert svc.cleaned.wait(30.0)
         first.join(30.0)
 
-    def test_an_isolated_run_outliving_its_stop_is_terminated(self, rt):
-        """stop_service(timeout): a run still going at *timeout* gets SIGTERM,
+    def test_an_isolated_run_outliving_its_stop_is_killed(self, rt):
+        """stop_service(timeout): a run still going at *timeout* gets SIGKILL,
         and the stop returns once it has ended."""
         runner = rt.spawn(IgnoresItsStop(), isolate=True)
         rt.ready(runner, timeout=30.0)
         task = runner.task
 
         rt.stop_service(runner, timeout=0.2)
-        assert task.process.detail().exitcode == -signal.SIGTERM
+        assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.task is None
 
     def test_a_second_stop_forces_within_its_own_timeout(self, rt):
@@ -472,7 +471,7 @@ class TestStopEscalation:
 
         rt.stop_service(runner, timeout=0.2)
         first.join(30.0)
-        assert task.process.detail().exitcode == -signal.SIGTERM
+        assert task.process.detail().exitcode == -signal.SIGKILL
 
     @pytest.mark.parametrize("stop", ["stop_service", "stop"])
     def test_a_negative_timeout_is_refused(self, rt, stop):

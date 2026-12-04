@@ -20,9 +20,8 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Config as TasksConfig
-from appinfra.runtime import ProcessConfig
 from appinfra.service import Runner, Runtime, State
+from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 
 
@@ -116,7 +115,7 @@ class TestSupervision:
             process = server.process
             assert process is not None
 
-            process.kill()
+            crash(process)
 
             # A restart is a new runner; the deadline is the failure path
             assert _until(
@@ -145,7 +144,7 @@ class TestSupervision:
             process = server.process
             assert process is not None
 
-            process.kill()
+            crash(process)
 
             assert failed.wait(30.0)
             assert server.port == 0, "the dead child's port is not the server's"
@@ -162,7 +161,7 @@ class TestSupervision:
             runner = rt.services[name]
             process = server.process
             assert process is not None
-            process.kill()
+            crash(process)
             assert _until(lambda: name not in rt.services)  # in the backoff
 
             with pytest.raises(RuntimeError, match="already running"):
@@ -196,11 +195,10 @@ class TestSupervision:
 
 
 class TestStop:
-    def test_a_hung_server_is_terminated_then_killed(self) -> None:
-        """A child that does not end within stop()'s timeout is forced, and
+    def test_a_hung_server_is_killed(self) -> None:
+        """A child that does not end within stop()'s timeout is killed, and
         stop() returns once it has ended."""
-        quick = TasksConfig(process=ProcessConfig(grace=0.2))
-        rt = Runtime(Logger("test-server-runtime"), name="test", config=quick)
+        rt = Runtime(Logger("test-server-runtime"), name="test")
         rt.start()
         try:
             server = (
@@ -217,7 +215,7 @@ class TestStop:
 
             detail = process.detail()
             assert not detail.alive
-            assert detail.exitcode in (-signal.SIGTERM, -signal.SIGKILL)
+            assert detail.exitcode == -signal.SIGKILL
         finally:
             rt.stop(timeout=10.0)
 
@@ -238,7 +236,7 @@ class TestStop:
         process = server.process
         assert process is not None
 
-        process.kill()
+        crash(process)
         assert failed.wait(30.0)
         server.stop(timeout=5.0)
 

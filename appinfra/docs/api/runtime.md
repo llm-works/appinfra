@@ -118,8 +118,8 @@ if __name__ == "__main__":
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
   that way raises `StoppedError` instead
-- `Runtime.shutdown()` kills a child still running after its timeout; `t.stop(timeout)`
-  terminates, then kills, one task's
+- `Runtime.shutdown()` kills a child still running after its timeout; `t.kill()` kills one
+  task's, now or once it has started
 - a queue, event or value shared with the child comes from `rt.process_context`, or
   `process_context()` before any runtime exists: one from the `fork` context, e.g. a default
   `mp.Queue()` on Linux before Python 3.14, fails in the child
@@ -144,9 +144,6 @@ memory (Linux), not its resident set, which counts the shared pages in every chi
 | Member | Meaning |
 |--------|---------|
 | `t.process.detail()` | `ProcessDetail(pid, exitcode, alive)`, read anew on each call; once the child is reaped, as it ended |
-| `t.process.terminate()` | SIGTERM to the child, or to it once started |
-| `t.process.kill()` | SIGKILL, the same way |
-| `t.process.grace` | seconds past a stop's timeout that forcing the child can take |
 
 `detail()` reads the child at that moment: two calls can see it end in between, so keep one
 snapshot for the fields read together. Before the child has started, its `pid` is `None`.
@@ -205,7 +202,6 @@ if __name__ == "__main__":
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel), `TaskKilled` raised in a function on a thread; returns the task |
-| `t.stop(timeout)` | `cancel()`, and a process task's child still running *timeout* seconds on gets SIGTERM, then SIGKILL; returns at once |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
@@ -425,7 +421,7 @@ Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides th
 ```python
 from appinfra.runtime import Config, Factory, ProcessConfig, Runtime
 
-rt = Runtime(lg)  # forkserver, a 2 s grace, a 5 s stop
+rt = Runtime(lg)  # forkserver, a 5 s stop
 rt = Runtime(lg, Config(process=ProcessConfig(method="spawn"), stop_timeout=10.0))
 
 # The defaults, logging as runtime
@@ -443,18 +439,16 @@ runtime:
   compute:
     process:
       method: spawn   # forkserver or spawn
-      grace: 5s       # seconds, or a duration: 500ms, 2s, 1m30s
       logs: thread    # thread or rt-io
-    stop_timeout: 30s
+    stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
 ```
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
-| `process.grace` | `2s` | a child outliving its stop: SIGTERM, then SIGKILL, this far apart |
 | `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
 | `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
-| `stop_timeout` | `5s` | how long `stop()` waits when given no timeout |
+| `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
@@ -816,7 +810,7 @@ scheduler's decisions alone.
 | Name | Kind |
 |------|------|
 | `Runtime` | runs tasks: `start`, `stop`, `spawn`, `config`, `lg`, `process_context`, context manager |
-| `Config`, `ProcessConfig` | what a runtime is configured with: start method, grace, logs, stop timeout |
+| `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
 | `Factory` | runtimes by name from a runtime section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |

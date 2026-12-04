@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import contextvars
 import copy
 import functools
@@ -23,6 +24,7 @@ from ..runtime import Chan, StoppedError, StopToken, Task, this_task
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
+from ..runtime.core.base import KILL_SETTLE
 from ..runtime.core.uninterrupted import is_uninterrupted
 from .base import _SPAWNER, AsyncService, Service
 from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
@@ -146,7 +148,7 @@ class Runtime:
     def stop_service(self, runner: Runner, timeout: float = 5.0) -> None:
         """Stop one service, its children with it, and wait up to *timeout*
         seconds until it has left; an isolated one's process still running
-        then is terminated, then killed, and waited for through that.
+        then is killed, and waited for through that.
 
         Raises:
             ValueError: If *timeout* is negative, or the runner is not of this
@@ -174,17 +176,29 @@ class Runtime:
 
     def _forcing(self, runner: Runner) -> float:
         """Seconds past a stop's timeout until *runner* is seen gone: for a
-        process in its tree, SIGTERM at the timeout, SIGKILL a grace later and
-        a grace more for its end to be seen; none if only threads and the
-        loop run it, which no stop forces."""
+        process in its tree, killed at the timeout, KILL_SETTLE for its end
+        to be seen; none if only threads and the loop run it, which no stop
+        of a service forces."""
         tree = [runner]
         while tree:
             each = tree.pop()
             task = each._task
             if task is not None and task.process is not None:
-                return 2 * self._tasks.config.process.grace
+                return KILL_SETTLE
             tree.extend(each.children)
         return 0.0
+
+    def _stop_task(self, task: Task, timeout: float) -> None:
+        """Tell *task* to stop; a process still running *timeout* seconds on
+        is killed, by a task of its own that waits for it meanwhile. Returns
+        at once. Once the runtime shuts down, that task is not spawned or is
+        cancelled: the shutdown kills the process instead."""
+        task.cancel()
+        if task.process is None or not task.alive():
+            return
+        # A token of its own: the caller's may be the one being stopped
+        with contextlib.suppress(RuntimeError):  # shutting down
+            self._tasks.spawn(_kill_late, task, timeout, token=StopToken()).detach()
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop every service, last started first, each given up to *timeout*
@@ -404,7 +418,7 @@ class Runtime:
             )
             runner._task = task
             if service.stopping.is_set():
-                task.stop(self._tasks.config.stop_timeout)
+                self._stop_task(task, self._tasks.config.stop_timeout)
 
         return launch
 
@@ -510,7 +524,7 @@ class Runtime:
         token.stop()
         task = runner._task
         if task is not None:
-            task.stop(self._tasks.config.stop_timeout)
+            self._stop_task(task, self._tasks.config.stop_timeout)
 
     def _halt(self, runner: Runner, timeout: float) -> None:
         """Tell *runner* and its children to stop: STOPPING, their tokens, and
@@ -527,7 +541,7 @@ class Runtime:
             _token_of(each).stop()
             task = each._task
             if task is not None and (first or task.process is not None):
-                task.stop(timeout)
+                self._stop_task(task, timeout)
             pending.extend(each.children)
 
     def _halt_children(self, runner: Runner) -> tuple[Runner, ...]:
@@ -593,6 +607,13 @@ class _Children:
         return await asyncio.to_thread(
             self._runtime._spawn, child, isolate, parent, caller
         )
+
+
+async def _kill_late(task: Task, timeout: float) -> None:
+    """Kill *task*, a process told to stop, if it is still running *timeout*
+    seconds on."""
+    if not await task.ajoin(timeout):
+        task.kill()
 
 
 def _token_of(runner: Runner) -> StopToken:

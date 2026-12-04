@@ -16,6 +16,7 @@ import pytest
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Chan, ProcessExitError, Runtime, TaskDone
 from appinfra.runtime.chan import ClosedError
+from tests.helpers.crash import crash
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -261,7 +262,7 @@ class TestEnds:
         receiving.start()
         assert parked.recv(timeout=DUE)  # the parent's receive waits at the home
         assert t.process is not None
-        t.process.kill()
+        crash(t.process)
         with pytest.raises(ProcessExitError):
             t.wait(timeout=DUE)
         receiving.join(DUE)
@@ -285,7 +286,7 @@ class TestEnds:
         t = rt.spawn(wait_forever, inbox, process=True)
         assert _parked(inbox, receivers=1)
         assert t.process is not None
-        t.process.kill()
+        crash(t.process)
         with pytest.raises(ProcessExitError):
             t.wait(timeout=DUE)
         assert _parked(inbox, receivers=0)

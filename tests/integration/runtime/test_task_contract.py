@@ -30,6 +30,7 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from tests.helpers.crash import crash
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -555,7 +556,7 @@ class TestEndHook:
         task._when_ended(lambda: report.send("ended", timeout=0))
         process = task.process
         assert process is not None
-        process.kill()
+        crash(process)
         assert next_on(report) == "ended"
         assert task.join(DUE) is True
 

@@ -42,14 +42,13 @@ from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import crossing as crossing_module
 from appinfra.runtime.chan.link import Report, Stop, link
 from appinfra.runtime.core import process as process_module
+from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
 
 # Seconds a frame or a call expected now may take: the failure path
 DUE = 10.0
 
-# A runtime whose forced children get a short grace after SIGTERM and SIGKILL
-QUICK_GRACE = Config(process=ProcessConfig(grace=0.1))
 
 # The child imports these by name: module level, as it finds them by name
 
@@ -277,8 +276,8 @@ class TestOutcome:
     def test_a_reaped_child_is_closed_and_signals_after_it_are_harmless(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A finished task holds no Process descriptors, and a late terminate()
-        or kill(), as a stop racing the end sends, does nothing."""
+        """A finished task holds no Process descriptors, and a late kill(),
+        as a shutdown racing the end sends, does nothing."""
         real = mp.get_context("spawn")
         started: list[Any] = []
 
@@ -296,8 +295,7 @@ class TestOutcome:
         assert t.wait(timeout=30.0) == 4
         with pytest.raises(ValueError, match="closed"):
             started[0].is_alive()
-        t._t.terminate()  # Private: the runtime's stop calls these
-        t._t.kill()
+        assert t.kill().wait(0) == 4
 
     def test_its_end_is_sent_on_done(self, rt: Runtime) -> None:
         done: Chan[TaskDone] = Chan(1)
@@ -396,79 +394,18 @@ def ignores_its_stop(started: Any) -> None:
     threading.Event().wait()
 
 
-class TestStopWithTimeout:
-    """task.stop(timeout): the token stops at once; a process task still
-    running *timeout* seconds on gets SIGTERM, then SIGKILL."""
-
-    def test_a_child_ending_on_its_stop_is_not_signalled(self, rt: Runtime) -> None:
+class TestKill:
+    def test_a_child_ignoring_sigterm_is_killed(self, rt: Runtime) -> None:
+        """SIGKILL at once: the exit code says so."""
         started = rt.process_context.Event()
-        task = rt.spawn(returns_on_stop, started, process=True)
+        task = rt.spawn(ignores_everything, started, process=True)
         assert task.process is not None
         assert started.wait(30.0)
-
-        task.stop(timeout=30.0)
-        task.wait(timeout=30.0)  # returns: it ended on its stop
-        assert task.process.detail().exitcode == 0
-
-    def test_a_child_ignoring_its_stop_is_terminated(self, rt: Runtime) -> None:
-        started = rt.process_context.Event()
-        task = rt.spawn(ignores_its_stop, started, process=True)
-        assert task.process is not None
-        assert started.wait(30.0)
-
-        task.stop(timeout=0.1)
+        assert task.kill().join(30.0)
         with pytest.raises(StoppedError):
-            task.wait(timeout=30.0)
-        assert task.process.detail().exitcode == -signal.SIGTERM
+            task.wait(0)
+        assert task.process.detail().exitcode == -signal.SIGKILL
         del started  # freed here: the error caught keeps this frame in a cycle
-
-    def test_a_child_ignoring_sigterm_is_killed(self) -> None:
-        """Killed the config's grace after its SIGTERM."""
-        with Runtime(quiet_lg(), QUICK_GRACE) as rt:
-            started = rt.process_context.Event()
-            task = rt.spawn(ignores_everything, started, process=True)
-            assert task.process is not None
-            assert started.wait(30.0)
-
-            task.stop(timeout=0.1)
-            with pytest.raises(StoppedError):
-                task.wait(timeout=30.0)
-            assert task.process.detail().exitcode == -signal.SIGKILL
-            del started  # freed here: the error caught keeps this frame in a cycle
-
-    def test_a_held_loop_does_not_hold_the_forcing(self, rt: Runtime) -> None:
-        """The SIGTERM is rt-io's timer: a loop task blocking the loop's
-        thread does not delay it."""
-        started = rt.process_context.Event()
-        task = rt.spawn(ignores_its_stop, started, process=True)
-        assert task.process is not None
-        assert started.wait(30.0)
-        entered, go = threading.Event(), threading.Event()
-        holder = rt.spawn(holds_the_loop, entered, go)
-        try:
-            assert entered.wait(DUE)
-            task.stop(timeout=0.1)
-            with pytest.raises(StoppedError):  # not TimeoutError: forced
-                task.wait(timeout=DUE)
-            assert task.process.detail().exitcode == -signal.SIGTERM
-        finally:
-            go.set()
-        holder.wait(timeout=DUE)
-        del started  # freed here, as in the tests above
-
-    def test_a_thread_task_is_stopped_as_cancel_stops_it(self, rt: Runtime) -> None:
-        """Stopped once its call runs: stopped before, the call is skipped."""
-        started = threading.Event()
-
-        def waits_on_its_stop() -> None:
-            started.set()
-            this_task().token.wait()
-
-        task = rt.spawn(waits_on_its_stop)
-        assert started.wait(30.0)
-        task.stop(timeout=0.1)
-        task.wait(timeout=30.0)
-        assert task.process is None
 
 
 class TestKindAndDetail:
@@ -511,24 +448,18 @@ class TestKindAndDetail:
         ended = task.process.detail()
         assert ended == ProcessDetail(pid=running.pid, exitcode=0, alive=False)
 
-    @pytest.mark.parametrize(
-        ("end", "signum"),
-        [("terminate", signal.SIGTERM), ("kill", signal.SIGKILL)],
-    )
-    def test_the_handle_ends_the_child(
-        self, rt: Runtime, end: str, signum: int
-    ) -> None:
-        """terminate() and kill() reach the child; its exit code names the
+    def test_a_child_a_signal_ended_fails_its_task(self, rt: Runtime) -> None:
+        """Killed from outside, not by its task: its exit code names the
         signal."""
         started = rt.process_context.Event()
         task = rt.spawn(returns_on_stop, started, process=True)
         assert task.process is not None
         assert started.wait(30.0)
 
-        getattr(task.process, end)()
+        crash(task.process)
         with pytest.raises(ProcessExitError):
             task.wait(timeout=30.0)
-        assert task.process.detail().exitcode == -signum
+        assert task.process.detail().exitcode == -signal.SIGKILL
         del started  # freed here: the error caught keeps this frame in a cycle
 
     def test_children_start_in_the_runtimes_context(self, rt: Runtime) -> None:
@@ -563,7 +494,7 @@ class TestStop:
     def test_the_runtimes_stop_kills_a_child_that_ignores_it(self) -> None:
         """Past the stop's timeout the child is terminated, then killed: it
         ignores SIGTERM too. Without an outcome, the stopped task is stopped."""
-        rt = Runtime(quiet_lg(), QUICK_GRACE)
+        rt = Runtime(quiet_lg())
         rt.start()
         started = mp.get_context("spawn").Event()
         t = rt.spawn(ignores_everything, started, process=True)
@@ -594,7 +525,7 @@ class TestStop:
 
         monkeypatch.setattr(process_module.mp, "get_context", lambda _: SpawnsHeld())
         started = real.Event()
-        rt = Runtime(quiet_lg(), QUICK_GRACE)
+        rt = Runtime(quiet_lg())
         rt.start()
         try:
             t = rt.spawn(ignores_everything, started, process=True)
@@ -617,7 +548,7 @@ class TestStop:
         """The runtime's stop forces a child whose start() is still pickling
         its arguments: once it starts, it is killed, not left running."""
         slow = SlowToPickle()
-        rt = Runtime(quiet_lg(), QUICK_GRACE)
+        rt = Runtime(quiet_lg())
         rt.start()
         try:
             t = rt.spawn(holds_its_argument, slow, process=True)

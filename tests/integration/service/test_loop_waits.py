@@ -233,7 +233,7 @@ class TestLoopWaits:
         assert moved == [True]
         # STOPPING by hand, db's run was never cancelled: cancel it here
         assert db.task is not None
-        db.task.stop(DUE)
+        db.task.cancel()
         assert wait_until(lambda: not db.is_alive(), DUE)
 
     def test_a_waiter_never_sets_up_once_the_runtime_stops(self) -> None:
