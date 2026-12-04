@@ -196,9 +196,9 @@ A stop only sets the token, the equivalent of SIGTERM; the service stops itself:
   service shares, and does not swallow the `CancelledError`. It derives tokens for work it hands
   to threads (`await asyncio.to_thread(token.wait)`), and may check `is_set()`.
 
-Only a process can be made to stop (see [Stop](#stop)). A thread or an async service that does
-not return in time stays `STOPPING` until it does: `stop_service()` raises `TimeoutError`, and
-`stop()` logs it and goes on.
+Only a process can be made to stop (see [Stop](#stop)). A thread service that does not return in
+time ends `LOST`; an async one stays `STOPPING` until it does. Either way `stop_service()` raises
+`TimeoutError`, and `stop()` logs it and goes on.
 
 ## State Machine
 
@@ -382,7 +382,8 @@ class Crawler(Service):
 - **Its lifetime is the run's.** The child's `stopping` derives from its parent run's, and no
   child outlives that run: a stop of the parent reaches all its children at once, and the
   parent's run, once ended however it ended, stops the children still running and waits for every
-  one before its `teardown()`. A child that does not stop keeps its parent `STOPPING`.
+  one before its `teardown()`. An async or isolated child that does not stop keeps its parent
+  `STOPPING`; a thread child that does not is `LOST`, and a parent on a thread with it.
 - **A child's failure is its own.** A child that fails leaves `FAILED`, logged, as any service
   does; its parent and siblings run on. A parent that cares acts on it: `child.result()` raises
   the child's error into its run, or a hook on the child's runner sees it fail.

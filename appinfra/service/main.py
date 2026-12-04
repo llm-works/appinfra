@@ -53,8 +53,8 @@ class Host(Protocol):
         """Tell *runner*'s children to stop, and return them."""
         ...
 
-    def _leave(self, runner: Runner, state: State) -> None:
-        """*runner* leaves the runtime in *state*."""
+    def _leave(self, runner: Runner, state: State) -> bool:
+        """*runner* leaves the runtime in *state*; False if it had left."""
         ...
 
 
@@ -364,9 +364,10 @@ class _ChildHost:
         """None: an isolated service spawns no children."""
         return ()
 
-    def _leave(self, runner: Runner, state: State) -> None:
+    def _leave(self, runner: Runner, state: State) -> bool:
         """End in *state*: the outcome the parent leaves by."""
         runner._set(state, final=True)
+        return True
 
 
 def _overrides(service: Service, method: str) -> bool:

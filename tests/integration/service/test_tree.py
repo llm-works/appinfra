@@ -844,6 +844,25 @@ class TestLifetime:
             finally:
                 last.release.set()
 
+    def test_two_stops_giving_up_on_a_service_log_it_lost_once(self) -> None:
+        """Each read its task before the other moved it: both find it lost,
+        and one says so."""
+        last = HeldLeaf("last", [])
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(last)
+            rt.ready(runner)
+            task = runner.task
+            try:
+                assert rt._lose(runner, task) and rt._lose(runner, task)
+                lost = [
+                    c
+                    for c in cast(MagicMock, rt._lg).warning.call_args_list
+                    if c.args == ("service lost",)
+                ]
+                assert len(lost) == 1
+            finally:
+                last.release.set()
+
     def test_a_block_left_by_an_error_raises_that_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

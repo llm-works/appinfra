@@ -197,9 +197,9 @@ class Runtime:
             return False
         if not (task.lost or task.alive()):
             return False
-        self._leave(runner, State.LOST)
-        if runner.state != State.LOST:  # it left by itself meanwhile
-            return False
+        if not self._leave(runner, State.LOST):
+            # It left by itself meanwhile, or another stop lost it
+            return runner.state == State.LOST
         task._abandon()
         self._lg.warning("service lost", extra={"service": runner.name})
         return True
@@ -521,12 +521,13 @@ class Runtime:
             self._halt(child, self._tasks.config.stop_timeout)
         return children
 
-    def _leave(self, runner: Runner, state: State) -> None:
+    def _leave(self, runner: Runner, state: State) -> bool:
         """Remove *runner* from the runtime in its final *state*; then run its
-        hooks. One that has left is not lost: LOST is then ignored."""
+        hooks. One that has left is not lost: LOST is then ignored, and False
+        returned."""
         with self._cond:
             if state == State.LOST and runner._ended:
-                return
+                return False
             if self._services.get(runner.name) is runner:
                 del self._services[runner.name]
             self._order.pop(runner, None)
@@ -545,6 +546,7 @@ class Runtime:
             listener.stop()
         if state != old:
             runner._tell(old, state)
+        return True
 
 
 class _Children:
