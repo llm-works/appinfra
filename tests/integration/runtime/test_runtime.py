@@ -6,6 +6,8 @@
 import asyncio
 import contextvars
 import gc
+import random
+import sys
 import threading
 import time
 import traceback
@@ -420,8 +422,42 @@ class TestLoopTask:
         t.wait(timeout=5.0)
 
 
+def _counts_to(n: int) -> str:
+    """Python code only, for *n* steps: a hard stop lands at any of them."""
+    for _ in range(n):
+        pass
+    return "counted"
+
+
 class TestThreadTask:
     """A function as a task on a thread of its own."""
+
+    def test_a_kill_as_its_function_returns_never_reaches_past_it(
+        self, rt: Runtime
+    ) -> None:
+        """TaskKilled is raised in the function or not at all: every task
+        ends, with its result or as stopped, and no thread dies of the
+        exception, which the test run would report as an error."""
+        # Threads take turns every few steps, so kills land at every point
+        # around the function's return
+        before = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            rng = random.Random(7)
+            outcomes = {"counted": 0, "stopped": 0}
+            for _ in range(10000):
+                t = rt.spawn(_counts_to, rng.randrange(0, 3000))
+                for _ in range(rng.randrange(0, 1500)):
+                    pass
+                assert t.kill().join(30.0)
+                try:
+                    outcomes[t.wait(0)] += 1
+                except StoppedError:
+                    outcomes["stopped"] += 1
+        finally:
+            sys.setswitchinterval(before)
+        assert sum(outcomes.values()) == 10000
+        assert rt.spawn(_counts_to, 1).wait(timeout=5.0) == "counted"
 
     def test_it_runs_on_a_thread_of_its_own_with_its_args(self, rt):
         """Neither the caller's thread nor the loop's."""
@@ -558,6 +594,7 @@ class TestHandle:
             "join",
             "ajoin",
             "cancel",
+            "kill",
             "alive",
             "detach",
             "stop",

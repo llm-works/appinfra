@@ -184,6 +184,12 @@ class _ProcessTask(_Task):
         """Stop the task's token: the child is told, and stops its own."""
         self.token.stop()
 
+    def hard_stop(self) -> None:
+        """Stop the task's token and send the child SIGKILL, now or once it
+        has started: without its report, it ends as stopped (_outcome())."""
+        self.token.stop()
+        self._force(_KILL)
+
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the task to end.
 

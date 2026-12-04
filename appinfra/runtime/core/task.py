@@ -348,6 +348,21 @@ class Task:
         self._t.cancel()
         return self
 
+    def kill(self) -> Task:
+        """The hard stop, for a function that did not comply with its stop:
+        stop the task's token and end its call; returns at once. A process is
+        sent SIGKILL. An async function is interrupted where it awaits, also
+        one that is @uninterrupted or handling a cancel. A function on a
+        thread has TaskKilled raised in it: at once in Python code, and when
+        the call returns if it is inside a blocking one. A function that
+        intercepts this as well keeps running. Nothing on an ended task.
+
+        Returns:
+            The task, to wait for its end: ``task.kill().join(5)``.
+        """
+        self._t.hard_stop()
+        return self
+
     def stop(self, timeout: float) -> None:
         """cancel(), and for a process task, an end within *timeout* seconds:
         a child still running then gets SIGTERM, and SIGKILL a grace later.
@@ -582,6 +597,11 @@ class _Task(ABC):
     @abstractmethod
     def cancel(self) -> None:
         """Stop the task's token and, on the loop, cancel it; returns at once."""
+
+    @abstractmethod
+    def hard_stop(self) -> None:
+        """Task.kill(): stop the task's token and end its call, as this kind
+        of task can; returns at once."""
 
     @abstractmethod
     def join(self, timeout: float | None = None) -> bool:

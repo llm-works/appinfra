@@ -11,6 +11,13 @@ class StoppedError(Exception):
     stopped, not failed."""
 
 
+class TaskKilled(BaseException):
+    """Raised in a function running on a thread by its task's kill(), where
+    the function is: its cleanup code runs, and the task ends as stopped. Not
+    an Exception, so ``except Exception`` does not swallow it. A function
+    inside a blocking call sees it when that call returns."""
+
+
 class ProcessExitError(Exception):
     """A task's process exited without reporting how its call ended: killed,
     crashed, or ended by os._exit(). *exitcode* is the process's: negative for

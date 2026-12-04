@@ -204,6 +204,7 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel), `TaskKilled` raised in a function on a thread; returns the task |
 | `t.stop(timeout)` | `cancel()`, and a process task's child still running *timeout* seconds on gets SIGTERM, then SIGKILL; returns at once |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
@@ -236,8 +237,15 @@ them. They also wait for a detached task, one spawned with `done=` included, whi
 
 ```python
 if not t.cancel().join(5.0):
-    ...  # told to stop 5 s ago, and still running
+    t.kill().join(1.0)  # told to stop 5 s ago, and still running
 ```
+
+`kill()` is rough on a thread: `TaskKilled` is raised wherever the function is, between any two
+steps of Python code, also inside code it calls. A function is expected not to let it come to
+that: it looks at its token more often than its stop is given time, and keeps every blocking call
+shorter than that. Inside a blocking call the exception is raised when the call returns, so a
+call with no bound is ended by nothing but its process: a function that must be killable for
+certain is spawned with `process=True`.
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.

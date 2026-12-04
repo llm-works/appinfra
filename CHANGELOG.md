@@ -42,7 +42,8 @@ For API stability guarantees and deprecation policy, see
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
   shared event loop, a thread of its own or a child process; `this_task()`, `StopToken`,
-  `@uninterrupted` (an async function a stop does not cancel: it has its token alone), `Chan`
+  `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
+  `Task.kill()` (the hard stop of a task that did not comply with its stop), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in

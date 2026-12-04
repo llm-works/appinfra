@@ -26,6 +26,7 @@ from appinfra.runtime import (
     StopToken,
     Task,
     TaskDone,
+    TaskKilled,
     this_task,
     uninterrupted,
 )
@@ -127,7 +128,46 @@ async def afinishes_its_step(report: Chan[Any]) -> str:
     return "finished"
 
 
+def ignores_stop(report: Chan[Any]) -> None:
+    """Never looks at its token: only a hard stop ends it."""
+    report.send("running")
+    while True:
+        pass
+
+
+@uninterrupted
+async def aignores_stop(report: Chan[Any]) -> None:
+    """Told by its token alone, and never looks at it."""
+    await report.asend("running")
+    await asyncio.Event().wait()
+
+
+def reports_its_kill(report: Chan[Any]) -> None:
+    """Ignores its token, and reports the hard stop it sees, as cleanup code
+    would."""
+    report.send("running")
+    try:
+        while True:
+            pass
+    except TaskKilled:
+        report.send("killed")
+        raise
+
+
+async def aholds_its_cancel(report: Chan[Any]) -> None:
+    """Handles its cancel with a wait nothing ends."""
+    try:
+        await report.asend("running")
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        await report.asend("stopping")
+        await asyncio.Event().wait()
+
+
 FUNCTIONS: dict[str, dict[str, Callable[..., Any]]] = {
+    "ignores_stop": {"sync": ignores_stop, "async": aignores_stop},
+    "reports_its_kill": {"sync": reports_its_kill},
+    "holds_its_cancel": {"async": aholds_its_cancel},
     "cooperative": {"sync": cooperative, "async": acooperative},
     "returns_stopped": {"sync": returns_stopped, "async": areturns_stopped},
     "ends_on_stop": {"sync": ends_on_stop, "async": aends_on_stop},
@@ -197,6 +237,16 @@ def ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
 )
 def async_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
     """The ways that run an async function: what only one can do."""
+    way, flavor = request.param
+    return Ways(rt, way, flavor)
+
+
+@pytest.fixture(
+    params=[way for way in WAYS if way[0].startswith("runtime")],
+    ids=lambda way: "-".join(way),
+)
+def runtime_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
+    """The ways that spawn on the runtime itself."""
     way, flavor = request.param
     return Ways(rt, way, flavor)
 
@@ -290,6 +340,73 @@ class TestUninterrupted:
         task.cancel()
         assert next_on(report) == "stopping"
         assert isinstance(next_on(report), TaskDone)
+
+
+class TestKill:
+    """kill() is the hard stop of one task, for a function that does not
+    comply with its stop: a signal for a process, an interruption for an
+    async function, an exception raised in a thread."""
+
+    def test_it_ends_a_function_that_ignores_its_stop(self, runtime_ways: Ways) -> None:
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("ignores_stop", report)
+        assert next_on(report) == "running"
+        task.cancel()
+        assert task.join(0) is False
+        task.kill()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+    def test_it_tells_the_task_to_stop_as_well(self, runtime_ways: Ways) -> None:
+        """Without a cancel before it: the token is stopped by the kill, and
+        the task ends as stopped."""
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("ignores_stop", report)
+        assert next_on(report) == "running"
+        assert task.kill() is task
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+    def test_the_task_ends_once_its_function_has(self, runtime_ways: Ways) -> None:
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("ignores_stop", report, done=report)
+        assert next_on(report) == "running"
+        task.kill()
+        done = next_on(report)
+        assert isinstance(done, TaskDone)
+        assert not task.alive()
+
+    def test_on_an_ended_task_it_does_nothing(self, runtime_ways: Ways) -> None:
+        report: Chan[Any] = Chan(None)
+        task = runtime_ways.spawn("returns_stopped", report)
+        assert next_on(report) == "running"
+        assert task.cancel().wait(DUE) == "finished"
+        task.kill()
+        task.kill()
+        assert task.wait(DUE) == "finished"
+
+    def test_a_function_on_a_thread_sees_the_exception(self, rt: Runtime) -> None:
+        """TaskKilled, raised in it where it runs: its cleanup code runs, and
+        the task ends as stopped."""
+        report: Chan[Any] = Chan(None)
+        task = rt.spawn(reports_its_kill, report)
+        assert next_on(report) == "running"
+        task.kill()
+        assert next_on(report) == "killed"
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+    def test_it_interrupts_the_handling_of_a_cancel(self, rt: Runtime) -> None:
+        """A cancel reaches an async function once; a kill interrupts it
+        again, where it handles that cancel."""
+        report: Chan[Any] = Chan(None)
+        task = rt.spawn(aholds_its_cancel, report)
+        assert next_on(report) == "running"
+        task.cancel()
+        assert next_on(report) == "stopping"
+        task.kill()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
 
 
 class TestJoin:

@@ -330,6 +330,20 @@ class _LoopTask(_Task):
             self._cancel_sent = True
             self._aio.cancel()
 
+    def hard_stop(self) -> None:
+        """Stop the task's token and cancel the asyncio task on the loop,
+        whatever its function is marked as and whether it was cancelled
+        before: the interruption lands where it awaits now."""
+        self.token.stop()
+        with contextlib.suppress(RuntimeError):  # as in _token_stopped()
+            self._host.loop.call_soon_threadsafe(self._interrupt)
+
+    def _interrupt(self) -> None:
+        """On the loop: cancel the asyncio task, if it is still running."""
+        if self._aio is not None:
+            self._cancel_sent = True
+            self._aio.cancel()
+
     def join(self, timeout: float | None = None) -> bool:
         """Block up to *timeout* seconds for the task to end.
 
