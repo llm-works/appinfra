@@ -142,9 +142,8 @@ class Group:
         deadline = None if timeout is None else time.monotonic() + timeout
         joined = 0
         while True:
-            tasks = self._snapshot()
+            tasks, failed = self._snapshot()
             if joined == len(tasks):  # none spawned meanwhile
-                failed = self._first_failed()
                 if failed is not None:
                     # Raises its error. Seen from its end hook, it is marked
                     # ended right after: the wait is that short
@@ -164,9 +163,8 @@ class Group:
         """wait() without a timeout, awaiting each task."""
         joined = 0
         while True:
-            tasks = self._snapshot()
+            tasks, failed = self._snapshot()
             if joined == len(tasks):
-                failed = self._first_failed()
                 if failed is not None:
                     await failed  # raises its error, as wait() does
                 return self._results(tasks)
@@ -199,16 +197,21 @@ class Group:
         if not task._failed():
             return
         with self._lock:
-            if self._failed is None:
-                self._failed = task
+            # A later failure has none to cancel: the first cancelled the tasks
+            # spawned until then, and _add() cancels those spawned after
+            if self._failed is not None:
+                return
+            self._failed = task
             others = [each for each in self._tasks if each is not task]
         for each in others:
             each.cancel()
 
-    def _snapshot(self) -> list[Task]:
-        """The tasks spawned so far, in spawn order."""
+    def _snapshot(self) -> tuple[list[Task], Task | None]:
+        """The tasks spawned so far, in spawn order, and the first to fail."""
+        # Read together: a task joins the list before its end hook can record
+        # it, so the failed task is always one of the tasks returned
         with self._lock:
-            return list(self._tasks)
+            return list(self._tasks), self._failed
 
     def _results(self, tasks: list[Task]) -> list[Any]:
         """The results of *tasks*, all ended and none failed."""

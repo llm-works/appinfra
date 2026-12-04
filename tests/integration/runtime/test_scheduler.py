@@ -831,13 +831,36 @@ class TestStop:
         warned: list[str] = []
         monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
 
-        def refused(*_: Any, **__: Any) -> None:
-            raise NotRunningError("runtime is not running")
+        spawn = rt.spawn
 
-        monkeypatch.setattr(sched, "_start_worker", refused)  # Private: as it would
-        with pytest.raises(StoppedError):
-            sched.spawn(pid).wait(DUE)
+        def refuses_workers(
+            fn: Any, *args: Any, process: bool = False, **kw: Any
+        ) -> Any:
+            if process:  # a worker: refused as a runtime shutting down does
+                raise NotRunningError("runtime is not running")
+            return spawn(fn, *args, process=process, **kw)
+
+        monkeypatch.setattr(rt, "spawn", refuses_workers)
+        with pytest.raises(StoppedError):  # its own worker: started by _submit() alone
+            sched.spawn(pid, process=True).wait(DUE)
         assert "scheduler failed" not in warned
+
+    def test_a_policys_refusal_is_its_failure_not_a_stop(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """NotRunningError from a policy is not the runtime shutting down: the
+        jobs fail with it, and the scheduler's failure is logged."""
+
+        class PlacesElsewhere(SchedulerPolicy):
+            def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+                raise NotRunningError("another runtime")
+
+        sched = Scheduler(rt, PlacesElsewhere(max_workers=1))
+        warned: list[str] = []
+        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        with pytest.raises(NotRunningError, match="another runtime"):
+            sched.spawn(pid).wait(DUE)
+        assert "scheduler failed" in warned
 
     def test_stop_fails_only_the_jobs_no_worker_has(self, rt: Runtime) -> None:
         sched, owner = owned(rt)

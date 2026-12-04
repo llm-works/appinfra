@@ -8,6 +8,7 @@ the rest."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -219,7 +220,9 @@ class TestFailure:
         assert g.spawn(fails).join(DUE)
         monkeypatch.setattr(g, "_check", lambda: None)  # Private: as the race has it
         late = g.spawn(until_stopped)
-        assert late.wait(DUE) is True
+        # StoppedError if stopped before it ran: a thread task skips its function then
+        with contextlib.suppress(StoppedError):
+            assert late.wait(DUE) is True  # it ran, and saw the stop
 
     def test_a_spawn_waiting_for_a_slot_is_refused_once_the_group_fails(
         self, rt: Runtime
@@ -275,6 +278,39 @@ class TestFailure:
         task = g.spawn(fails)
         assert task.join(DUE)
         assert seen == [task]
+
+    def test_only_the_first_failure_cancels_the_others(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Failures after the first have nothing left to cancel: the first
+        cancelled the tasks spawned until then, spawn() any later one."""
+        count = 5
+        started = threading.Semaphore(0)
+        release = threading.Event()
+        cancels: list[Task] = []
+        cancel = Task.cancel
+
+        def counted(task: Task) -> Task:
+            cancels.append(task)
+            return cancel(task)
+
+        def fails_on_release() -> None:  # ignores its stop: fails on release
+            started.release()
+            assert release.wait(DUE)
+            raise ValueError("boom")
+
+        monkeypatch.setattr(Task, "cancel", counted)
+        g = Group(rt)
+        try:
+            for _ in range(count):
+                g.spawn(fails_on_release)
+            for _ in range(count):
+                assert started.acquire(timeout=DUE)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="boom"):
+            g.wait(timeout=DUE)
+        assert len(cancels) == count - 1
 
     def test_a_task_the_spawner_refuses_fails_the_spawn(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="refused"):
@@ -339,18 +375,32 @@ class TestInACoroutine:
         assert rt.spawn(caller).wait(DUE) == [0, 2, 4, 6, 8, 10]
 
     def test_asyncio_wait_for_bounds_an_await_and_the_group_runs_on(
-        self, rt: Runtime
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A wait parked in a member's ajoin() is timed out: the member runs
+        on, and a later await gives its result."""
         release = threading.Event()
+        parked: list[asyncio.Event] = []
+        ajoin = Task.ajoin
+
+        async def signals(task: Task, timeout: float | None = None) -> bool:
+            parked[0].set()
+            return await ajoin(task, timeout)
 
         async def caller() -> list[bool]:
+            parked.append(asyncio.Event())
             g = Group(this_task())
             g.spawn(release.wait, DUE)
+            waiter = asyncio.ensure_future(g)
+            await parked[0].wait()
+            # Started already, so the timeout cancels it where it is parked,
+            # as a positive one does once it runs out
             with pytest.raises(TimeoutError):
-                await asyncio.wait_for(g, 0)
+                await asyncio.wait_for(waiter, 0)
             release.set()
             return await g
 
+        monkeypatch.setattr(Task, "ajoin", signals)
         try:
             assert rt.spawn(caller).wait(DUE) == [True]
         finally:
@@ -405,3 +455,36 @@ class TestConcurrentCallers:
             assert sorted(final) == [0, 2, 4, 6]
             # Both in spawn order: the first wait gave the first tasks, none skipped
             assert first == final[: len(first)]
+
+    def test_a_failure_landing_after_the_snapshot_waits_for_its_siblings(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Tasks spawned and failed right after the wait read the group: the
+        wait either ends before them or raises once all have ended, never with
+        a sibling still running."""
+        g = Group(rt)
+        entered, release = threading.Event(), threading.Event()
+
+        def held() -> None:  # ignores its stop: ends on release only
+            entered.set()
+            assert release.wait(DUE)
+
+        snapshot = g._snapshot  # Private: the wait's read of the group
+
+        def spawns_after(*args: Any) -> Any:
+            seen = snapshot(*args)
+            if not entered.is_set():
+                g.spawn(held)
+                assert entered.wait(DUE)
+                assert g.spawn(fails).join(DUE)
+            return seen
+
+        monkeypatch.setattr(g, "_snapshot", spawns_after)
+        try:
+            try:
+                assert g.wait(timeout=DUE) == []  # ended before them
+            except ValueError:
+                sibling = g._tasks[0]  # Private: the held task
+                assert sibling.join(0), "raised with a sibling still running"
+        finally:
+            release.set()
