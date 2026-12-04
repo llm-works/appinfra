@@ -194,8 +194,14 @@ pythonpath = ["."]
 # Set explicitly: unset, pytest-asyncio warns in every pytest process
 asyncio_default_fixture_loop_scope = "function"
 # Any warning fails the test that raises it. A known one is ignored per test, with the reason
-# beside the mark (tests/helpers/fork.py), never here for the whole suite.
-filterwarnings = ["error"]
+# beside the mark (tests/helpers/fork.py), never here for the whole suite; except a warning a
+# dependency raises at import, which fails collection, where no mark reaches.
+filterwarnings = [
+    "error",
+    # FastAPI's telemetry imports opentelemetry._logs, deprecated in opentelemetry-api 1.46;
+    # drop once FastAPI imports opentelemetry.logs
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+]
 # The suite markers (unit, integration, e2e, security, performance) are registered by
 # appinfra.pytest_suites, loaded from tests/conftest.py.
 markers = [
