@@ -416,6 +416,13 @@ class ReturnsThenSpins(Leaf):
             pass
 
 
+class FailsThenSpins(ReturnsThenSpins):
+    """Its run fails; its teardown ends only on a hard stop."""
+
+    def run(self) -> int:  # type: ignore[override]
+        raise ValueError("the run's")
+
+
 class SpinsInSetup(Leaf):
     """Never leaves its setup by itself: only a hard stop ends it."""
 
@@ -984,6 +991,39 @@ class TestLifetime:
             with pytest.raises(StoppedError):
                 runner.result(DUE)
         assert runner.state == State.STOPPED
+
+    def test_a_parent_killed_awaiting_its_children_ends_stopped(self) -> None:
+        """Its run returned by itself: the hard stop is still what it ends as."""
+        end = threading.Event()
+        kid = HeldLeaf("kid", [])
+        parent = Parent("parent", [], kids=(kid,), end=end)
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(parent)
+            try:
+                assert parent.spawned.wait(DUE)
+                end.set()
+                assert kid.tearing.wait(DUE)  # the parent waits for it by now
+                task = runner.task
+                assert task is not None
+                task.kill()
+            finally:
+                kid.release.set()
+            with pytest.raises(StoppedError):
+                runner.result(DUE)
+        assert runner.state == State.STOPPED
+
+    def test_a_failed_service_killed_in_its_teardown_stays_failed(self) -> None:
+        """The run's error is what result() raises, not the hard stop."""
+        leaf = FailsThenSpins("leaf", [])
+        with Runtime(MagicMock()) as rt:
+            runner = rt.spawn(leaf)
+            assert leaf.tearing.wait(DUE)
+            task = runner.task
+            assert task is not None
+            task.kill()
+            with pytest.raises(ValueError, match="the run's"):
+                runner.result(DUE)
+        assert runner.state == State.FAILED
 
     def test_a_service_hard_stopped_in_its_setup_leaves(self) -> None:
         leaf = SpinsInSetup("leaf", [])

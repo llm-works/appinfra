@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 from ..log import Logger
 from ..runtime import Chan, StoppedError, TaskDone, TaskKilled, this_task
+from ..runtime.core.thread import hard_stopped, kill_in_steps, killable
 from .base import AsyncService, Service
 from .errors import RunError, SetupError
 from .runner import UNSET, Runner
@@ -58,8 +59,13 @@ class Host(Protocol):
         ...
 
 
+@kill_in_steps
 def run_thread(host: Host, runner: Runner) -> None:
-    """The task of a plain or scheduled service: its lifecycle, on a thread."""
+    """The task of a plain or scheduled service: its lifecycle, on a thread.
+
+    A hard stop of the task is raised in setup(), run() or teardown() alone;
+    one that comes between them is held back, and seen at the next step.
+    """
     if not host._await_deps(runner):
         _stopped_first(host, runner)
         return
@@ -67,7 +73,7 @@ def run_thread(host: Host, runner: Runner) -> None:
         return
     result, error = UNSET, None
     try:
-        result = runner.service.run()
+        result = killable(runner.service.run, even_killed=False)
     except BaseException as e:
         error = e
     _finish(host, runner, result, error)
@@ -125,7 +131,9 @@ def _start(host: Host, runner: Runner) -> bool:
     host._started(runner)
     try:
         if _overrides(service, "setup"):
-            service.setup()
+            killable(service.setup, even_killed=False)
+        elif hard_stopped():
+            raise TaskKilled()
     except TaskKilled:  # hard-stopped in setup(): it leaves, as stopped
         service.stopping.stop()
         host._leave(runner, State.STOPPED)
@@ -192,22 +200,11 @@ def _finish(
 ) -> None:
     """End the run: record how, stop and await the children, tear down, leave."""
     told, children = _end_run(host, runner, result, error)
-    try:
-        try:
-            _await_left(children)
-        except TaskKilled:
-            # Raised once: this wait runs to its end, so the teardown still
-            # comes after the last child has left
-            _await_left(children)
-            raise
-    finally:  # a hard stop during the wait included: it tears down and leaves
-        _close(host, runner, told)
-
-
-def _await_left(children: tuple[Runner, ...]) -> None:
-    """Block until each of *children* has left."""
     for child in children:
         child._wait(child._left, None)
+    _close(host, runner, told)
+    if hard_stopped():  # the task ends as its service did: stopped
+        raise TaskKilled()
 
 
 def _end_run(
@@ -217,7 +214,7 @@ def _end_run(
     told to stop, and the children."""
     service = runner.service
     # A hard stop is a stop, whoever asked for it
-    told = service.stopping.is_set() or isinstance(error, TaskKilled)
+    told = service.stopping.is_set() or isinstance(error, TaskKilled) or hard_stopped()
     _record(runner, result, error, told)
     if told and runner._err is None:  # its parent's end stopped it, say
         runner._move_if(_LIVE, State.STOPPING)
@@ -228,20 +225,20 @@ def _end_run(
 def _close(host: Host, runner: Runner, told: bool) -> None:
     """Tear down, then leave in the state the run's end gives."""
     service = runner.service
-    try:
-        if _overrides(service, "teardown"):
-            try:
-                service.teardown()
-            except Exception as e:
-                service.lg.warning(
-                    "teardown failed", extra={"service": runner.name, "exception": e}
-                )
-    except TaskKilled:  # a hard stop is a stop, in teardown() as in run()
+    if _overrides(service, "teardown"):
+        try:
+            killable(service.teardown, even_killed=True)
+        except TaskKilled:
+            pass  # seen below, as one that came before teardown()
+        except Exception as e:
+            service.lg.warning(
+                "teardown failed", extra={"service": runner.name, "exception": e}
+            )
+    if hard_stopped():  # a hard stop is a stop, whenever it came
         told = True
-        runner._move_if(_LIVE, State.STOPPING)
-        raise
-    finally:  # a hard stop in teardown() included: the service leaves
-        host._leave(runner, _final(runner, told))
+        if runner._err is None:  # a failed run stays failed
+            runner._move_if(_LIVE, State.STOPPING)
+    host._leave(runner, _final(runner, told))
 
 
 def _record(
