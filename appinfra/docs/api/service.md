@@ -211,8 +211,9 @@ CREATED → INITD → STARTING → RUNNING → STOPPING → STOPPED
    └──→ STOPPED (stopped before it started) or FAILED (its setup failed)
 ```
 
-`STOPPED`, `FAILED` and `DONE` are final: a runner that reaches one moves no more, and a restart
-is a new runner.
+`STOPPED`, `FAILED`, `DONE` and `LOST` are final: a runner that reaches one moves no more, and a
+restart is a new runner. A `Restarter` does not restart a `LOST` service: its thread may still
+run.
 
 | State | Description |
 |-------|-------------|
@@ -225,6 +226,7 @@ is a new runner.
 | `STOPPED` | Stopped: its run ended on a stop, or it was stopped before it started |
 | `FAILED` | Error occurred |
 | `DONE` | Terminal state, will not run again |
+| `LOST` | On a thread, still running when its stop's timeout ran out: given up on, never restarted |
 
 ### State Hooks
 
@@ -340,15 +342,17 @@ class Api(Service):
 ### Stop
 
 - `stop_service(runner, timeout=5.0)` sets the service's token, cancels an async run, and waits
-  until the service has left. It raises `TimeoutError` if the service has not left in time: it
-  stays `STOPPING` until it does.
+  until the service has left. A service on a thread that has not left in time is `LOST`, and so
+  is each of its children on a thread: logged as `service lost`, left to itself, out of the
+  runtime, and `result()` raises `RunError`. An async or isolated one raises `TimeoutError`
+  instead: it stays `STOPPING` until it leaves.
 - `stop(timeout=5.0)` stops the services still waiting for their dependencies, which never start,
   then the started ones in reverse start order, each within *timeout*: children before their
   parents, dependents before what they depend on. A service that does not end in time is logged
   and the rest stop regardless. `ready()` on a service stopped before it started raises `RunError`.
-  The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`): one still
-  running after *timeout* is hard-stopped, and `stop()` raises `TaskStopError` for those that did
-  not end.
+  The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`): an async
+  one still running after *timeout* is hard-stopped, and `stop()` raises `TaskStopError` for
+  those that did not end.
 - An isolated service's process still running when its stop's *timeout* runs out gets SIGKILL,
   and `stop_service()` and `stop()` wait through that. A stop the runtime makes on its own (a
   failed health check, the children of a run that ended) gives the runtime's `stop_timeout`

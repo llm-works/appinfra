@@ -151,7 +151,7 @@ class Restarter:
             return
         if new == State.RUNNING:
             self._attempts = None
-        elif new in (State.DONE, State.STOPPED):
+        elif new in (State.DONE, State.STOPPED, State.LOST):  # lost: never again
             self._finish()
         elif new == State.FAILED and not self._restarts(old):
             self._attempts = None

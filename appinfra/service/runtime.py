@@ -19,7 +19,14 @@ from typing import Any
 
 from ..log import Logger
 from ..log.mp import LogQueueListener
-from ..runtime import Chan, StoppedError, StopToken, Task, TaskStopError, this_task
+from ..runtime import (
+    Chan,
+    StoppedError,
+    StopToken,
+    Task,
+    TaskStopError,
+    this_task,
+)
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
@@ -127,10 +134,13 @@ class Runtime:
     def stop_service(self, runner: Runner, timeout: float = 5.0) -> None:
         """Stop one service and its children; wait up to *timeout* until it has left.
 
-        An isolated service's process still running then is killed.
+        An isolated service's process still running then is killed. A service
+        on a thread still running then is left to itself: it ends LOST, which
+        is logged, and so does each of its children on a thread.
 
         Raises:
-            TimeoutError: If it has not left in time: STOPPING until it does.
+            TimeoutError: If an async or isolated service has not left in time:
+                STOPPING until it does.
         """
         _check_timeout(timeout)
         self._check_own(runner)
@@ -138,7 +148,7 @@ class Runtime:
         if self._runs_on(runner):  # its own hook: the stop it asked follows this
             return
         span = timeout + self._forcing(runner)
-        if not runner._wait(runner._left, span):
+        if not runner._wait(runner._left, span) and not self._lose_tree(runner):
             raise TimeoutError(f"service '{runner.name}' did not stop in {timeout}s")
 
     def _runs_on(self, runner: Runner) -> bool:
@@ -170,11 +180,22 @@ class Runtime:
         with contextlib.suppress(RuntimeError):  # shutting down
             self._tasks.spawn(_kill_late, task, timeout, token=StopToken()).detach()
 
+    def _lose_tree(self, runner: Runner) -> bool:
+        """Declare lost *runner* and each service under it whose thread is
+        still running: nothing ends a thread. True if *runner* itself is."""
+        for child in runner.children:
+            self._lose_tree(child)
+        task = runner._task
+        if task is None or not (task.lost or task._abandon()):
+            return False
+        self._lg.warning("service lost", extra={"service": runner.name})
+        self._leave(runner, State.LOST)
+        return True
+
     def stop(self, timeout: float = 5.0) -> None:
         """Stop every service, last started first, then shut the runtime down.
 
-        Each service is given up to *timeout* seconds; one still running then
-        is logged, and its task hard-stopped *timeout* seconds on.
+        Each service is given up to *timeout* seconds, as by stop_service().
 
         Raises:
             TaskStopError: Naming the tasks their hard stop did not end.
@@ -194,6 +215,7 @@ class Runtime:
             self._tasks.shutdown(timeout)
         finally:
             for runner in self.services.values():  # left behind: result() answers
+                self._lose_tree(runner)
                 runner._abandoned = True
                 runner._notify()
 

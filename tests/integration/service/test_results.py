@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError, TaskStopError
+from appinfra.runtime import StoppedError
 from appinfra.service import (
     AsyncService,
     RunError,
@@ -339,12 +339,11 @@ class TestResult:
             waits = counts_waits(monkeypatch, runner, runner._gone)
             waiter.start()  # the wait, asked ahead of the stop
             assert wait_until(lambda: len(waits) == 1, DUE)  # begun, not just started
-            with pytest.raises(TaskStopError, match="stubborn"):
-                rt.stop(timeout=0)
+            rt.stop(timeout=0)  # gives up on it: lost
             waiter.join(DUE)  # the deadline is the failure path
             assert len(outcome) == 1
             assert isinstance(outcome[0], RunError)
-            assert "stubborn: the runtime stopped" in str(outcome[0])
+            assert "stubborn: lost" in str(outcome[0])
         finally:
             release.set()
 

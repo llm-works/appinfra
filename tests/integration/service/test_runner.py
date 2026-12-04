@@ -284,21 +284,26 @@ class TestLifecycle:
         assert runner.state == State.STOPPED
         assert len(errors) == 1 and isinstance(errors[0], RunError), errors
 
-    def test_a_run_outliving_its_stop_is_stopping_until_it_ends(
-        self, rt: Runtime
-    ) -> None:
+    def test_a_run_outliving_its_stop_is_lost(self, rt: Runtime) -> None:
         svc = OutlivesStop()
         runner = rt.spawn(svc)
         rt.ready(runner, timeout=5.0)
-
-        with pytest.raises(TimeoutError):
+        try:
             rt.stop_service(runner, timeout=0.05)
-        assert runner.state == State.STOPPING
-        assert "outlives-stop" in rt.services
-        svc.release.set()
+            assert runner.state == State.LOST
+            assert "outlives-stop" not in rt.services
+        finally:
+            svc.release.set()
 
-        assert wait_until(lambda: "outlives-stop" not in rt.services)
-        assert runner.state == State.STOPPED
+    def test_a_setup_outliving_its_stop_is_lost(self, rt: Runtime) -> None:
+        svc = GatedSetup()
+        runner = rt.spawn(svc)
+        assert wait_until(lambda: runner.task is not None)
+        try:
+            rt.stop_service(runner, timeout=0.0)
+            assert runner.state == State.LOST
+        finally:
+            svc.release.set()
 
     def test_a_hook_may_stop_its_own_service(self, rt: Runtime) -> None:
         """A hook runs on the thread making the transition, the service's own

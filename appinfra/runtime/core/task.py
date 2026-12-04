@@ -215,6 +215,8 @@ class _TaskOps(Protocol):
 
     def _detach(self, t: _Task) -> None: ...
 
+    def _lose(self, t: _Task) -> bool: ...
+
 
 @final
 class Task:
@@ -304,9 +306,9 @@ class Task:
     def kill(self) -> Task:
         """The hard stop: stop the task's token and end its call; returns at once.
 
-        A process is sent SIGKILL, an async function is interrupted where it
-        awaits, a function on a thread has TaskKilled raised in it (inside a
-        blocking call, when that returns). Returns the task.
+        A process is sent SIGKILL, and an async function is interrupted where
+        it awaits. Nothing interrupts a function on a thread: it sees its
+        token, as on cancel(). Returns the task.
         """
         self._t.hard_stop()
         return self
@@ -314,6 +316,12 @@ class Task:
     def alive(self) -> bool:
         """True while the task has not ended."""
         return not self._t.ended
+
+    @property
+    def lost(self) -> bool:
+        """True for a task on a thread that Runtime.flush() or shutdown() gave
+        up on: still running after its stop, and no longer the runtime's."""
+        return self._t.lost
 
     @property
     def kind(self) -> TaskKind:
@@ -335,6 +343,10 @@ class Task:
         """Call *fn*, which must not block or raise, as the task ends, before its
         waits see the end, or at once if it has ended; returns its unregister."""
         return self._rt._when_ended(self._t, fn)
+
+    def _abandon(self) -> bool:
+        """Declare the task lost if it runs on a thread and has not ended; True if so."""
+        return not self._t.ended and self._rt._lose(self._t)
 
     def __repr__(self) -> str:
         """``<Task 7 running>``, or ``<Task 7 db running>`` with its name."""
@@ -407,6 +419,7 @@ class _Task(ABC):
         "exception_tb",
         "stopped",
         "ended",
+        "lost",
         "detached",
         "wakes",
         "done_chan",
@@ -449,6 +462,7 @@ class _Task(ABC):
         self.stopped = False
         # The runtime's
         self.ended = False  # the call has ended
+        self.lost = False  # on a thread, still running after its hard stop
         self.detached = False  # nobody waits: a failure is logged or sent
         # What is called as the task ends: its end hooks, before it is marked
         # ended, and the wakes of the awaits waiting for it, after; created

@@ -12,14 +12,6 @@ class StoppedError(Exception):
     while its token is stopped is stopped, not failed."""
 
 
-class TaskKilled(BaseException):
-    """Raised in a function running on a thread by its task's kill().
-
-    Its cleanup code runs, and the task ends as stopped. Not an Exception, so
-    ``except Exception`` does not swallow it. A function inside a blocking
-    call sees it when that call returns."""
-
-
 class ProcessExitError(Exception):
     """A task's process exited without reporting how its call ended.
 

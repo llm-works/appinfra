@@ -401,26 +401,18 @@ class TestStopEscalation:
     def test_a_thread_not_stopping_is_given_up_on_at_its_timeout(self, monkeypatch):
         """Only a process is killed, so only a process's stop waits past its
         timeout for the kill to be seen. That wait is long here: waiting it
-        out is the failure path."""
+        out is the failure path. The thread's service is lost at its timeout."""
         svc = Deaf()
         monkeypatch.setattr("appinfra.service.runtime.KILL_SETTLE", 60.0)
         with Runtime(MagicMock()) as rt:
             runner = rt.spawn(svc)
             rt.ready(runner, timeout=30.0)
-            raised: list[TimeoutError] = []
-
-            def stop() -> None:
-                try:
-                    rt.stop_service(runner, timeout=0.0)
-                except TimeoutError as e:
-                    raised.append(e)
-
-            stopper = threading.Thread(target=stop)
+            stopper = threading.Thread(target=rt.stop_service, args=(runner, 0.0))
             stopper.start()
             try:
                 stopper.join(30.0)
                 assert not stopper.is_alive(), "the stop waited for a kill"
-                assert len(raised) == 1
+                assert runner.state == State.LOST
             finally:
                 svc.release.set()
 

@@ -244,6 +244,8 @@ class Runner:
         """Set the state to *to* without running hooks; return the state moved from."""
         with self._cond:
             old = self._state
+            if old == State.LOST:  # its thread, still running, moves nothing
+                return old
             if to != old and to not in TRANSITIONS.get(old, set()):
                 raise InvalidTransitionError(self.name, old, to)
             self._state = to
@@ -286,6 +288,8 @@ class Runner:
             raise self._err.with_traceback(self._err_tb)
         if self._state == State.FAILED:
             raise self._startup_error()
+        if self._state == State.LOST:
+            raise RunError(self.name, "lost: still running after its stop")
         raise RunError(self.name, "the runtime stopped before it ended")
 
     def _startup_error(self) -> BaseException:

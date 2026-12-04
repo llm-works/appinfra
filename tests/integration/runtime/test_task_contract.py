@@ -26,7 +26,6 @@ from appinfra.runtime import (
     StopToken,
     Task,
     TaskDone,
-    TaskKilled,
     this_task,
     uninterrupted,
 )
@@ -142,18 +141,6 @@ async def aignores_stop(report: Chan[Any]) -> None:
     await asyncio.Event().wait()
 
 
-def reports_its_kill(report: Chan[Any]) -> None:
-    """Ignores its token, and reports the hard stop it sees, as cleanup code
-    would."""
-    try:
-        report.send("running")  # in the try: a kill may come right after it
-        while True:
-            pass
-    except TaskKilled:
-        report.send("killed")
-        raise
-
-
 async def aholds_its_cancel(report: Chan[Any]) -> None:
     """Handles its cancel with a wait nothing ends."""
     try:
@@ -175,7 +162,6 @@ async def areports_its_id(report: Chan[Any]) -> None:
 FUNCTIONS: dict[str, dict[str, Callable[..., Any]]] = {
     "reports_its_id": {"sync": reports_its_id, "async": areports_its_id},
     "ignores_stop": {"sync": ignores_stop, "async": aignores_stop},
-    "reports_its_kill": {"sync": reports_its_kill},
     "holds_its_cancel": {"async": aholds_its_cancel},
     "cooperative": {"sync": cooperative, "async": acooperative},
     "returns_stopped": {"sync": returns_stopped, "async": areturns_stopped},
@@ -246,6 +232,21 @@ def ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
 )
 def async_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
     """The ways that run an async function: what only one can do."""
+    way, flavor = request.param
+    return Ways(rt, way, flavor)
+
+
+def _hard_stops(way: tuple[str, str]) -> bool:
+    """True if a hard stop ends what *way* runs: a process, or an async
+    function. Nothing ends a function on a thread but its return."""
+    return way[0].endswith("-process") or way[1] == "async"
+
+
+@pytest.fixture(
+    params=[way for way in WAYS if _hard_stops(way)], ids=lambda way: "-".join(way)
+)
+def hard_ways(request: pytest.FixtureRequest, rt: Runtime) -> Ways:
+    """The ways a hard stop ends."""
     way, flavor = request.param
     return Ways(rt, way, flavor)
 
@@ -354,9 +355,10 @@ class TestUninterrupted:
 class TestKill:
     """kill() is the hard stop of one task, for a function that does not
     comply with its stop: a signal for a process, an interruption for an
-    async function, an exception raised in a thread."""
+    async function. A function on a thread is only told, as by cancel()."""
 
-    def test_it_ends_a_function_that_ignores_its_stop(self, ways: Ways) -> None:
+    def test_it_ends_a_function_that_ignores_its_stop(self, hard_ways: Ways) -> None:
+        ways = hard_ways
         report: Chan[Any] = Chan(None)
         task = ways.spawn("ignores_stop", report)
         assert next_on(report) == "running"
@@ -366,9 +368,10 @@ class TestKill:
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
-    def test_it_tells_the_task_to_stop_as_well(self, ways: Ways) -> None:
+    def test_it_tells_the_task_to_stop_as_well(self, hard_ways: Ways) -> None:
         """Without a cancel before it: the token is stopped by the kill, and
         the task ends as stopped."""
+        ways = hard_ways
         report: Chan[Any] = Chan(None)
         task = ways.spawn("ignores_stop", report)
         assert next_on(report) == "running"
@@ -376,7 +379,8 @@ class TestKill:
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
-    def test_the_task_ends_once_its_function_has(self, ways: Ways) -> None:
+    def test_the_task_ends_once_its_function_has(self, hard_ways: Ways) -> None:
+        ways = hard_ways
         report: Chan[Any] = Chan(None)
         task = ways.spawn("ignores_stop", report, done=report)
         assert next_on(report) == "running"
@@ -394,16 +398,22 @@ class TestKill:
         task.kill()
         assert task.wait(DUE) == "finished"
 
-    def test_a_function_on_a_thread_sees_the_exception(self, rt: Runtime) -> None:
-        """TaskKilled, raised in it where it runs: its cleanup code runs, and
-        the task ends as stopped."""
-        report: Chan[Any] = Chan(None)
-        task = rt.spawn(reports_its_kill, report)
-        assert next_on(report) == "running"
+    def test_a_function_on_a_thread_is_only_told(self, rt: Runtime) -> None:
+        """Nothing is raised in it: its token is stopped, and it runs on until
+        it returns by itself."""
+        entered, release = threading.Event(), threading.Event()
+
+        def deaf() -> str:
+            entered.set()
+            release.wait()
+            return "finished" if this_task().token.is_set() else "not told"
+
+        task = rt.spawn(deaf)
+        assert entered.wait(DUE)
         task.kill()
-        assert next_on(report) == "killed"
-        with pytest.raises(StoppedError):
-            task.wait(DUE)
+        assert task.join(0) is False
+        release.set()
+        assert task.wait(DUE) == "finished"
 
     def test_it_interrupts_the_handling_of_a_cancel(self, async_ways: Ways) -> None:
         """A cancel reaches an async function once; a kill interrupts it
@@ -422,8 +432,10 @@ class TestShutdown:
     def test_it_hard_stops_a_function_that_ignores_its_stop(
         self, runtime_ways: Ways
     ) -> None:
-        """Whatever it runs as: a process is killed at once, with no signal
-        before it and no grace."""
+        """A process is killed at once, with no signal before it and no
+        grace; an async function is interrupted."""
+        if not _hard_stops((runtime_ways.way, runtime_ways.flavor)):
+            return  # nothing ends a function on a thread: the test below
         report: Chan[Any] = Chan(None)
         task = runtime_ways.spawn("ignores_stop", report)
         assert next_on(report) == "running"
@@ -431,6 +443,24 @@ class TestShutdown:
         assert not task.alive()
         with pytest.raises(StoppedError):
             task.wait(0)
+
+    def test_a_thread_that_ignores_its_stop_is_lost(self, rt: Runtime) -> None:
+        """It is left running and leaves the runtime: shutdown() raises for
+        none, and says so in a warning."""
+        entered, release = threading.Event(), threading.Event()
+
+        def deaf() -> None:
+            entered.set()
+            release.wait()
+
+        task = rt.spawn(deaf, name="deaf")
+        assert entered.wait(DUE)
+        try:
+            rt.shutdown(0)
+            assert task.lost and task.alive()
+        finally:
+            release.set()
+        assert task.join(DUE)
 
 
 class TestIdentity:

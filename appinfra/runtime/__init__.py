@@ -26,7 +26,7 @@ from .core.task import (
     this_task,
 )
 from .core.uninterrupted import uninterrupted
-from .errors import ProcessExitError, StoppedError, TaskKilled
+from .errors import ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
 from .lazy import Lazy
@@ -64,7 +64,6 @@ __all__ = [
     "Task",
     "TaskContext",
     "TaskDone",
-    "TaskKilled",
     "TaskKind",
     "TaskProcess",
     "TaskStopError",

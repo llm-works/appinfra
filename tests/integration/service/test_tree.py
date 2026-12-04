@@ -10,12 +10,13 @@ import asyncio
 import functools
 import signal
 import threading
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import StoppedError, TaskStopError, this_task
+from appinfra.runtime import StoppedError, this_task
 from appinfra.service import (
     AsyncService,
     Restarter,
@@ -116,16 +117,6 @@ class Parent(Service):
 
     def teardown(self) -> None:
         self._log.append(self._name)
-
-
-class NotesItsKids(Parent):
-    """A Parent that notes, as its teardown runs, the state of each child."""
-
-    kids_at_teardown: list[State]
-
-    def teardown(self) -> None:
-        self.kids_at_teardown = [kid.state for kid in self.runners]
-        super().teardown()
 
 
 class AsyncParent(AsyncService):
@@ -378,62 +369,6 @@ class HeldLeaf(GatedLeaf):
         self.tearing.set()
         self.release.wait()
         self._log.append(self._name)
-
-
-class Spins(Leaf):
-    """Never ends by itself, in its run or its teardown: only a hard stop
-    ends it."""
-
-    def __init__(self, name: str, log: list[str], in_teardown: bool) -> None:
-        super().__init__(name, log)
-        self._in_teardown = in_teardown
-        self.tearing = threading.Event()
-
-    def run(self) -> None:
-        while not self._in_teardown:
-            pass
-        self.stopping.wait()
-
-    def teardown(self) -> None:
-        self.tearing.set()
-        while self._in_teardown:
-            pass
-
-
-class ReturnsThenSpins(Leaf):
-    """Its run returns by itself; its teardown ends only on a hard stop."""
-
-    def __init__(self, name: str, log: list[str]) -> None:
-        super().__init__(name, log)
-        self.tearing = threading.Event()
-
-    def run(self) -> int:  # type: ignore[override]
-        return 42
-
-    def teardown(self) -> None:
-        self.tearing.set()
-        while True:
-            pass
-
-
-class FailsThenSpins(ReturnsThenSpins):
-    """Its run fails; its teardown ends only on a hard stop."""
-
-    def run(self) -> int:  # type: ignore[override]
-        raise ValueError("the run's")
-
-
-class SpinsInSetup(Leaf):
-    """Never leaves its setup by itself: only a hard stop ends it."""
-
-    def __init__(self, name: str, log: list[str]) -> None:
-        super().__init__(name, log)
-        self.setting_up = threading.Event()
-
-    def setup(self) -> None:
-        self.setting_up.set()
-        while True:
-            pass
 
 
 class EndsLeaf(Leaf):
@@ -869,73 +804,44 @@ class TestLifetime:
         assert task.process.detail().exitcode == -signal.SIGKILL
         assert runner.state == State.STOPPED
 
-    def test_a_child_not_stopping_in_time_holds_only_its_parent(
-        self, rt: Runtime
-    ) -> None:
-        """A stop of the parent reaches every child at once: one that does not
-        leave holds no other child, but keeps the parent STOPPING, its
-        teardown after the last child's."""
+    def test_a_tree_not_stopping_in_time_is_lost(self, rt: Runtime) -> None:
+        """The child that does not leave is lost, and so is its parent, which
+        waits for it: both leave the runtime, and stay LOST once their threads
+        end."""
         log: list[str] = []
         last = HeldLeaf("last", log)
-        parent = Parent("parent", log, kids=(Leaf("first", log), last))
+        parent = Parent("parent", log, kids=(last,))
         runner = started(rt, parent)
+        kid = parent.runners[0]
         try:
-            with pytest.raises(TimeoutError):
-                rt.stop_service(runner, timeout=0.0)
-            assert wait_until(lambda: log == ["first"], DUE)
-            assert runner.state == State.STOPPING
-            assert wait_until(lambda: runner.children == (parent.runners[1],), DUE)
+            rt.stop_service(runner, timeout=0.0)
+            assert (runner.state, kid.state) == (State.LOST, State.LOST)
+            assert rt.services == {}
+            with pytest.raises(RunError, match="lost"):
+                runner.result(DUE)
         finally:
             last.release.set()
-        assert wait_until(lambda: rt.services == {}, DUE)
-        assert log == ["first", "last", "parent"]
-        assert runner.state == State.STOPPED
+        # Their threads end; the parent's no longer waits for a child that is lost
+        assert wait_until(lambda: sorted(log) == ["last", "parent"], DUE)
+        assert (runner.state, kid.state) == (State.LOST, State.LOST)
 
-    def test_the_runtime_stop_gives_up_on_a_child_not_stopping_in_time(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """stop() gives up on the child as on any service, and so on its
-        parent, which waits for it, and raises for both: they leave once it
-        does."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        log: list[str] = []
-        last = HeldLeaf("last", log)
-        parent = Parent("parent", log, kids=(Leaf("first", log), last))
+    def test_the_runtime_stop_loses_a_service_not_stopping_in_time(self) -> None:
+        """stop() returns, raising for no thread: the service is LOST."""
+        last = HeldLeaf("last", [])
         with Runtime(MagicMock()) as rt:
-            runner = started(rt, parent)
+            runner = rt.spawn(last)
+            rt.ready(runner)
             try:
-                with pytest.raises(TaskStopError, match="parent.*last"):
-                    rt.stop(timeout=0.0)  # asks every stop, waits for none
-                assert wait_until(lambda: "first" in log, DUE)  # not held by last
-                assert "parent" not in log  # held by last
+                rt.stop(timeout=0.0)
+                assert runner.state == State.LOST
+                task_lost = [
+                    c
+                    for c in cast(MagicMock, rt._lg).warning.call_args_list
+                    if c.args == ("service lost",)
+                ]
+                assert len(task_lost) == 1
             finally:
                 last.release.set()
-            assert wait_until(lambda: runner.state == State.STOPPED, DUE)
-            # last's own teardown may be cut short: its hard stop lands as its
-            # wait returns, on the interpreters that raise it there
-            assert log[0] == "first" and log[-1] == "parent"
-
-    def test_a_hard_stopped_parent_tears_down_after_its_children_left(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Its hard stop, raised as one child leaves, does not bring its
-        teardown ahead of the other's leaving."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        one, other = HeldLeaf("one", []), HeldLeaf("other", [])
-        parent = NotesItsKids("parent", [], kids=(one, other))
-        with Runtime(MagicMock()) as rt:
-            runner = started(rt, parent)
-            try:
-                with pytest.raises(TaskStopError):
-                    rt.stop(timeout=0.0)
-                one.release.set()
-                left = parent.runners[0]
-                assert wait_until(lambda: left.state == State.STOPPED, DUE)
-            finally:
-                one.release.set()
-                other.release.set()
-            assert wait_until(lambda: runner.state == State.STOPPED, DUE)
-        assert parent.kids_at_teardown == [State.STOPPED, State.STOPPED]
 
     def test_a_block_left_by_an_error_raises_that_error(
         self, monkeypatch: pytest.MonkeyPatch
@@ -954,95 +860,6 @@ class TestLifetime:
                 raise ValueError("the body's")
         finally:
             last.release.set()
-
-    def test_a_service_hard_stopped_in_its_run_ends_stopped(self) -> None:
-        """The runtime's stop hard-stops a run that ignores it: a stop, not a
-        failure."""
-        leaf = Spins("leaf", [], in_teardown=False)
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(leaf)
-            rt.ready(runner)
-            rt.stop(timeout=0.0)
-        assert runner.state == State.STOPPED
-        assert runner.exception is None
-
-    def test_a_service_whose_task_is_killed_ends_stopped(self) -> None:
-        """Killed by its task, no stop asked: stopped, as by a stop."""
-        leaf = Spins("leaf", [], in_teardown=False)
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(leaf)
-            rt.ready(runner)
-            task = runner.task
-            assert task is not None
-            task.kill()
-            with pytest.raises(StoppedError):
-                runner.result(DUE)
-        assert runner.state == State.STOPPED
-
-    def test_a_service_killed_in_its_teardown_ends_stopped(self) -> None:
-        """Its run returned by itself: the hard stop is still what it ends as."""
-        leaf = ReturnsThenSpins("leaf", [])
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(leaf)
-            assert leaf.tearing.wait(DUE)
-            task = runner.task
-            assert task is not None
-            task.kill()
-            with pytest.raises(StoppedError):
-                runner.result(DUE)
-        assert runner.state == State.STOPPED
-
-    def test_a_parent_killed_awaiting_its_children_ends_stopped(self) -> None:
-        """Its run returned by itself: the hard stop is still what it ends as."""
-        end = threading.Event()
-        kid = HeldLeaf("kid", [])
-        parent = Parent("parent", [], kids=(kid,), end=end)
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(parent)
-            try:
-                assert parent.spawned.wait(DUE)
-                end.set()
-                assert kid.tearing.wait(DUE)  # the parent waits for it by now
-                task = runner.task
-                assert task is not None
-                task.kill()
-            finally:
-                kid.release.set()
-            with pytest.raises(StoppedError):
-                runner.result(DUE)
-        assert runner.state == State.STOPPED
-
-    def test_a_failed_service_killed_in_its_teardown_stays_failed(self) -> None:
-        """The run's error is what result() raises, not the hard stop."""
-        leaf = FailsThenSpins("leaf", [])
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(leaf)
-            assert leaf.tearing.wait(DUE)
-            task = runner.task
-            assert task is not None
-            task.kill()
-            with pytest.raises(ValueError, match="the run's"):
-                runner.result(DUE)
-        assert runner.state == State.FAILED
-
-    def test_a_service_hard_stopped_in_its_setup_leaves(self) -> None:
-        leaf = SpinsInSetup("leaf", [])
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(leaf)
-            assert leaf.setting_up.wait(DUE)
-            rt.stop(timeout=0.0)
-        assert runner.state == State.STOPPED
-
-    def test_a_service_hard_stopped_in_its_teardown_leaves(self) -> None:
-        leaf = Spins("leaf", [], in_teardown=True)
-        with Runtime(MagicMock()) as rt:
-            runner = rt.spawn(leaf)
-            rt.ready(runner)
-            with pytest.raises(TimeoutError):
-                rt.stop_service(runner, timeout=0.0)
-            assert leaf.tearing.wait(DUE)
-            rt.stop(timeout=0.0)
-        assert runner.state == State.STOPPED
 
     def test_a_child_stopped_alone_leaves_its_parent(self, rt: Runtime) -> None:
         parent = Parent("parent", [], kids=(Leaf("kid", []),))

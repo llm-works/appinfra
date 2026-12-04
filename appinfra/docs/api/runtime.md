@@ -200,7 +200,8 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on the runtime's loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel), `TaskKilled` raised in a function on a thread; returns the task |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is only told, as by `cancel()`; returns the task |
+| `t.lost` | `True` for a task on a thread the runtime gave up on: still running after its stop, and no longer the runtime's |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
@@ -235,12 +236,11 @@ if not t.cancel().join(5.0):
     t.kill().join(1.0)  # told to stop 5 s ago, and still running
 ```
 
-`kill()` is rough on a thread: `TaskKilled` is raised wherever the function is, between any two
-steps of Python code, also inside code it calls. A function is expected not to let it come to
-that: it looks at its token more often than its stop is given time, and keeps every blocking call
-shorter than that. Inside a blocking call the exception is raised when the call returns, so a
-call with no bound is ended by nothing but its process: a function that must be killable for
-certain is spawned with `process=True`.
+Nothing interrupts a function on a thread: the runtime raises nothing in it, so `with` and
+`try`/`finally` are all its cleanup needs. It is expected to look at its token more often than
+its stop is given time, and to keep every blocking call shorter than that. One that does not is
+left running and declared lost: it leaves the runtime, `t.lost` is `True`, and a `task lost`
+warning is logged. A function that must be killable for certain is spawned with `process=True`.
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.
@@ -394,7 +394,8 @@ tasks' ends this way on a Chan of the parent.
 `Runtime.shutdown(timeout=None)` tells every task to stop, waits up to `timeout` for them (the
 config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as `Task.kill()`
 does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
-once. A task its hard stop did not end is raised for, with `TaskStopError`, once the runtime is
+once; a thread still running then is lost, with a warning, and not raised for. A task its hard
+stop did not end is raised for, with `TaskStopError`, once the runtime is
 closed. Leaving a `with Runtime(lg) as rt:` block calls it; left by an error, that error is the
 one raised, and such a task is logged instead. A runtime left running is shut down at
 interpreter exit, the same way.
@@ -403,8 +404,8 @@ interpreter exit, the same way.
 keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then
 hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at once. A task that
 ended on its hard stop is logged as a warning. One still running a second after it is raised for:
-`TaskStopError` carries those tasks (`.tasks`) and names them. Tasks not told to stop are left
-alone.
+`TaskStopError` carries those tasks (`.tasks`) and names them. A thread still running at the
+timeout is lost instead. Tasks not told to stop are left alone.
 
 ```python
 for t in batch:
@@ -756,7 +757,7 @@ if __name__ == "__main__":
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
-  kind: `TaskKilled` in a plain function, an interruption for a coroutine function. A
+  kind: an interruption for a coroutine function, the token alone for a plain function. A
   `process=True` job has its worker killed. A job no worker has yet ends at once. The `Task`
   ends once the function has, and a shared worker is never killed for one job
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
@@ -825,7 +826,6 @@ scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
-| `TaskKilled` | what `kill()` raises in a function on a thread; the task ends stopped, and `wait()` raises `StoppedError` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |

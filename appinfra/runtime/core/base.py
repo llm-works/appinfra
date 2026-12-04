@@ -34,12 +34,12 @@ from .args import (
 from .ends import _asend, _error, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
-from .task import Task, TaskDone, TaskStopError, _in_task, _Task
+from .task import Task, TaskDone, TaskKind, TaskStopError, _in_task, _Task
 from .thread import _ThreadTask
 
 # Seconds flush() gives a hard-stopped task to end: a killed process is reaped,
-# an interruption or TaskKilled lands, well within it. One still running then
-# intercepted its hard stop, or sits in a blocking call
+# an interruption lands, well within it. One still running then intercepted
+# its hard stop
 KILL_SETTLE = 1.0
 
 
@@ -391,9 +391,10 @@ class _Runtime:
         self._raise_for(self._flush(told, time.monotonic() + timeout))
 
     def _flush(self, told: list[_Task], deadline: float) -> list[_Task]:
-        """Wait until *deadline* for *told*, hard-stop those still running, and
-        return the ones still running KILL_SETTLE seconds later."""
-        late = _unjoined(told, deadline)
+        """Wait until *deadline* for *told*. One on a thread still running then
+        is lost; the others are hard-stopped, and those still running
+        KILL_SETTLE seconds later are returned."""
+        late = [t for t in _unjoined(told, deadline) if not self._lose(t)]
         for t in late:
             t.hard_stop()
         left = _unjoined(late, time.monotonic() + KILL_SETTLE)
@@ -404,6 +405,17 @@ class _Runtime:
                     extra={"task_id": t.id, "task_name": t.name},
                 )
         return left
+
+    def _lose(self, t: _Task) -> bool:
+        """Declare *t* lost if it runs on a thread, which nothing can end: it
+        leaves the runtime, its thread left running. False for any other."""
+        if t.kind is not TaskKind.THREAD:
+            return False
+        with self._lock:
+            t.lost = True
+            self._tasks.pop(t.id, None)
+        self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
+        return True
 
     def _raise_for(self, left: list[_Task]) -> None:
         """Raise TaskStopError for *left*, if there are any."""
