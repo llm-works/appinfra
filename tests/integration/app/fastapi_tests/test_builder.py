@@ -52,8 +52,7 @@ class TestTelemetry:
         "telemetry", [None, {"tracing": False}], ids=["default", "other-option"]
     )
     def test_the_app_answers_with_fastapis_otel_logs_off(self, mock_lg, telemetry):
-        """FastAPI's native telemetry still runs, without its OTel log records,
-        also when the config names other options."""
+        """The app answers with FastAPI's OTel log records off, other options named or not."""
         from starlette.testclient import TestClient
 
         from appinfra.app.fastapi import ApiConfig

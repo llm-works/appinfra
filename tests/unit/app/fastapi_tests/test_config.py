@@ -166,8 +166,7 @@ class TestApiConfig:
         assert config.uvicorn.workers == 1
 
     def test_fastapis_otel_logs_are_off_by_default(self):
-        """They fail every request on opentelemetry-api 1.46; FastAPI's other options
-        keep their defaults."""
+        """Off: they fail every request on opentelemetry-api 1.46."""
         assert ApiConfig().telemetry == {"logs": False}
 
     def test_a_given_telemetry_goes_over_the_default(self):

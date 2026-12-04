@@ -3,6 +3,7 @@
 
 """HTTP API server configuration."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -71,4 +72,9 @@ class ApiConfig:
 
     def __post_init__(self) -> None:
         """Layer the given telemetry options over appinfra's default."""
+        if not isinstance(self.telemetry, Mapping):
+            raise TypeError(
+                "ApiConfig.telemetry must be a mapping (api.telemetry in the config), "
+                f"got {type(self.telemetry).__name__}"
+            )
         self.telemetry = {**_TELEMETRY_DEFAULT, **self.telemetry}
