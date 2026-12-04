@@ -413,6 +413,19 @@ class TestProcessJobs:
         until(lambda: not sched._workers)  # Private: its process task has ended
         assert len(report) == 0
 
+    def test_killed_before_ready_its_worker_ends_and_it_never_runs(
+        self, rt: Runtime
+    ) -> None:
+        sched = GatedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=0))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(until_stopped, report, process=True)
+        until(lambda: bool(dedicated(sched)))
+        task.kill()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        until(lambda: not sched._workers)  # Private: its process task has ended
+        assert len(report) == 0
+
     def test_a_policy_cannot_retire_its_worker(self, rt: Runtime) -> None:
         sched = Scheduler(rt, RetiresEveryWorker(max_workers=1, min_workers=0))
         assert sched.spawn(pid, process=True).wait(DUE) != os.getpid()
@@ -632,6 +645,35 @@ class TestCancel:
         # It saw its stop and returned: its result, as any task's
         assert running.wait(DUE) is True
         assert sched.spawn(pid).wait(DUE) > 0  # its slot was freed
+
+    def test_a_queued_job_killed_never_runs(self, rt: Runtime) -> None:
+        """No worker has it: it ends at once, as a cancelled one does."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        first = sched.spawn(held, report, gate)
+        drain(report, 1)
+        queued = sched.spawn(held, report, gate)
+        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
+        queued.kill()
+        with pytest.raises(StoppedError):
+            queued.wait(DUE)
+        gate.close()
+        first.wait(DUE)
+        assert len(report) == 0  # the killed job never reported
+
+    def test_a_sync_job_killed_on_a_shared_worker_is_only_told(
+        self, rt: Runtime
+    ) -> None:
+        """A plain function runs on a thread in its worker: its token is
+        stopped, and the worker, shared, is not killed for it."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        running = sched.spawn(until_stopped, report)
+        worker = drain(report, 1)[0]
+        running.kill()
+        assert running.wait(DUE) is True  # it saw its stop and returned
+        assert sched.spawn(pid).wait(DUE) == worker  # the same worker lives on
 
     def test_a_cancel_reaches_a_job_on_a_retiring_worker(self, rt: Runtime) -> None:
         """A worker retired while it runs a job goes on running it: a cancel
