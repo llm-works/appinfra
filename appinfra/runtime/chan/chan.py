@@ -177,7 +177,8 @@ class Chan(Generic[T]):
         _check_off_loop(timeout, "call")
         reply: Reply[R] = Reply()
         deadline = _deadline(timeout)
-        self.send(make(reply), timeout)
+        request = make(reply)  # its time counts against the timeout too
+        self.send(request, _left(deadline))
         return reply.wait(_left(deadline))
 
     async def acall(
@@ -186,12 +187,14 @@ class Chan(Generic[T]):
         """call(), on any event loop, which runs meanwhile; raises as call()."""
         reply: Reply[R] = Reply()
         deadline = _deadline(timeout)
-        await self.asend(make(reply), timeout)
+        request = make(reply)
+        await self.asend(request, _left(deadline))
         return await reply._awaited(_left(deadline))
 
     def _offer(self, value: T) -> None:
         """Send *value* without waiting, from any thread or loop: TimeoutError if
-        there is no room, ClosedError if closed. A proxy posts it instead."""
+        there is no room, ClosedError if closed. A proxy posts it instead, and
+        raises _UnsendableError if it does not pickle."""
         self.send(value, timeout=0)
 
     def _undeliverable(self, error: BaseException) -> None:
@@ -563,6 +566,15 @@ def _not_sent(error: BaseException) -> tuple[None, RuntimeError]:
     return None, RuntimeError(f"the answer could not be sent: {describe(error)}")
 
 
+class _UnsendableError(Exception):
+    """A value _offer() could not pickle: its *error*, whatever its type, told
+    apart from the Chan's own TimeoutError and ClosedError."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
 class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
     """A Reply's Chan: an answer that does not unpickle here answers with why,
     whether or not the answerer's process is still there."""
@@ -599,8 +611,10 @@ class Reply(Generic[T]):
         self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
 
     def answer(self, value: T) -> None:
-        """Answer with *value*; never waits. RuntimeError if this copy answered
-        already; one from another copy after the first is dropped."""
+        """Answer with *value*; never waits. RuntimeError if this reply was
+        answered already, through this copy, or through another in this process
+        while the caller has yet to take that answer. One through a copy in
+        another process, or once the caller has its answer, is dropped."""
         self._give(value, None)
 
     def fail(self, error: BaseException) -> None:
@@ -609,25 +623,37 @@ class Reply(Generic[T]):
         self._give(None, error)
 
     def wait(self, timeout: float | None = None) -> T:
-        """Wait up to *timeout* seconds for the answer; a later call gives the
-        same.
+        """Wait up to *timeout* seconds for the answer; a later call, or one
+        waiting meanwhile on this reply, gives the same.
 
         Raises:
             BaseException: The error the request was failed with.
             TimeoutError: If no answer came in time; one may still come.
             StoppedError: If the calling task is told to stop meanwhile.
             RuntimeError: On an event loop's thread, unless *timeout* is 0 or
-                the answer came already: ``await reply`` is for there.
+                the answer came already, in this process: ``await reply`` is
+                for there.
         """
         if self._outcome is _UNSET:
             _check_valid(timeout)
-            if timeout != 0 and asyncio._get_running_loop() is not None:
-                raise RuntimeError(
-                    "wait() may block the event loop; await the reply, or pass timeout=0"
-                )
-            self._outcome = self._chan.recv(timeout)
+            self._outcome = self._received(timeout)
             self._chan.close()  # a later answer, from another copy, is dropped
         return self._unpack()
+
+    def _received(self, timeout: float | None) -> tuple[Any, BaseException | None]:
+        """The answer, waited for up to *timeout*; on an event loop's thread,
+        only one that is there already."""
+        try:
+            if timeout == 0 or asyncio._get_running_loop() is None:
+                return self._chan.recv(timeout)
+            try:
+                return self._chan.recv(0)
+            except TimeoutError:
+                raise RuntimeError(
+                    "wait() may block the event loop; await the reply, or pass timeout=0"
+                ) from None
+        except ClosedError:
+            return self._taken()
 
     def __await__(self) -> Generator[Any, None, T]:
         """``await reply``: wait(), on any event loop; asyncio.wait_for bounds it."""
@@ -636,9 +662,20 @@ class Reply(Generic[T]):
     async def _awaited(self, timeout: float | None) -> T:
         """wait(), awaiting the answer up to *timeout* seconds."""
         if self._outcome is _UNSET:
-            self._outcome = await self._chan.arecv(timeout)
+            try:
+                self._outcome = await self._chan.arecv(timeout)
+            except ClosedError:
+                self._outcome = self._taken()
             self._chan.close()  # a later answer, from another copy, is dropped
         return self._unpack()
+
+    def _taken(self) -> tuple[Any, BaseException | None]:
+        """The answer another wait on this reply took, closing its Chan before
+        this one's receive ended; ClosedError if none did."""
+        # The wait that took it set _outcome before it closed the Chan
+        if self._outcome is _UNSET:
+            raise ClosedError("channel closed")
+        return self._outcome
 
     def __reduce__(self) -> tuple[Any, ...]:
         """Its Chan alone crosses: a copy starts unanswered and unwaited."""
@@ -654,13 +691,13 @@ class Reply(Generic[T]):
             # One that does not unpickle in the caller's process is answered
             # there, by _AnswerChan
             self._chan._offer((value, error))
+        except _UnsendableError as e:  # it does not pickle, to cross to the caller
+            with contextlib.suppress(ClosedError):  # the caller has gone meanwhile
+                self._chan._offer(_not_sent(e.error))
         except ClosedError:
             return
         except TimeoutError:  # full: another thread answered meanwhile
             raise RuntimeError("the reply has an answer already") from None
-        except Exception as e:  # it does not pickle, to cross to the caller
-            with contextlib.suppress(ClosedError):  # the caller has gone meanwhile
-                self._chan._offer(_not_sent(e))
 
     def _unpack(self) -> T:
         """The answer's value, or raise its error."""

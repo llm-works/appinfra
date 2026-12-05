@@ -67,6 +67,13 @@ def stopped_then_held(entered: threading.Event, release: threading.Event) -> boo
     return stopped
 
 
+def held_once_stopped(stopped: threading.Event, release: threading.Event) -> None:
+    """Wait for the stop, signal *stopped*, then wait for *release*."""
+    this_task().token.wait(DUE)
+    stopped.set()
+    release.wait(DUE)
+
+
 def fails() -> None:
     raise ValueError("boom")
 
@@ -198,6 +205,55 @@ class TestClose:
             return child.alive()
 
         assert rt.spawn(owner).wait(DUE) is False
+
+    def test_aclose_cancelled_once_still_waits_then_raises(self, rt: Runtime) -> None:
+        """The owner's stop, a cancel, does not cut the close short: its tasks
+        are waited for, then the cancel is raised."""
+        stopped, release = threading.Event(), threading.Event()
+
+        async def owner() -> list[bool]:
+            scope = Scope(rt)
+            task = scope.spawn(held_once_stopped, stopped, release)
+            closing = asyncio.ensure_future(scope.aclose(DUE))
+            await rt_wait(stopped)  # aclose() has cancelled it, and waits
+            closing.cancel()
+            for _ in range(3):  # Ample for the cancel to end it, were it cut short
+                await asyncio.sleep(0)
+            pending = not closing.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+            return [pending, task.alive()]
+
+        try:
+            assert rt.spawn(owner).wait(DUE) == [True, False]
+        finally:
+            release.set()
+
+    def test_aclose_cancelled_twice_kills_what_is_left(self, rt: Runtime) -> None:
+        """A second cancel, the owner's kill, reaches its tasks: a thread deaf
+        to its stop is declared lost, and the close ends."""
+        entered, release = threading.Event(), threading.Event()
+
+        async def owner() -> Task:
+            scope = Scope(rt)
+            task = scope.spawn(stubborn, entered, release)
+            await rt_wait(entered)
+            closing = asyncio.ensure_future(scope.aclose())
+            await asyncio.sleep(0)  # aclose() starts, and waits
+            closing.cancel()
+            await asyncio.sleep(0)
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+            assert scope.tasks == ()
+            return task
+
+        try:
+            task = rt.spawn(owner).wait(DUE)
+            assert task.lost
+        finally:
+            release.set()
 
     def test_a_scheduler_job_is_stopped_and_waited_for(self, rt: Runtime) -> None:
         scope = Scope(Scheduler(rt))

@@ -11,6 +11,7 @@ import copy
 import functools
 import os
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -75,6 +76,20 @@ class OnlyHere:
         return (_rebuilt_in, (self.pid,))
 
 
+class RaisesOnPickle:
+    """A value whose pickling raises *error*: user code, raising anything."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        raise self.error
+
+
+async def answer_unpicklable_with(reply: ChanReply[Any], error: BaseException) -> None:
+    reply.answer(RaisesOnPickle(error))
+
+
 async def answer_with_a_value_from_here(reply: ChanReply[Any]) -> None:
     reply.answer(OnlyHere(os.getpid()))
 
@@ -89,6 +104,19 @@ class ChanError(Exception):
 
 async def fail_with_a_chan(reply: ChanReply[Any], chan: Chan[int]) -> None:
     reply.fail(ChanError(chan))
+
+
+def _until_receiving(reply: ChanReply[Any], n: int) -> None:
+    """Return once *n* waits are blocked on *reply*: nothing signals that, so
+    poll, the deadline the failure path."""
+    deadline = time.monotonic() + DUE
+    while len(reply._chan._receivers) < n:  # Private: the waits blocked
+        assert time.monotonic() < deadline, "the waits never blocked"
+        time.sleep(0.001)
+
+
+async def _awaited(reply: ChanReply[int]) -> int:
+    return await reply
 
 
 @dataclass(frozen=True)
@@ -245,6 +273,49 @@ class TestAnswer:
         with pytest.raises(RuntimeError, match=r"wait\(\) .* await the reply"):
             rt.spawn(caller).wait(DUE)
 
+    def test_wait_on_the_loop_takes_an_answer_already_there(self, rt: Runtime) -> None:
+        """Nothing to wait for: an answer given, never taken, is returned."""
+        reply: ChanReply[int] = ChanReply()
+
+        async def caller() -> int:
+            reply.answer(7)
+            return reply.wait()
+
+        assert rt.spawn(caller).wait(DUE) == 7
+
+    def test_waits_at_once_each_get_the_answer(self) -> None:
+        """The first to take the answer closes the reply's Chan; the other,
+        woken by that close, gives the same answer, not ClosedError."""
+        reply: ChanReply[int] = ChanReply()
+        got: list[object] = []
+
+        def waiter() -> None:
+            try:
+                got.append(reply.wait(DUE))
+            except Exception as e:
+                got.append(e)
+
+        threads = [threading.Thread(target=waiter) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        _until_receiving(reply, 2)
+        reply.answer(7)
+        for thread in threads:
+            thread.join(DUE)
+        assert got == [7, 7]
+
+    def test_awaits_at_once_each_get_the_answer(self, rt: Runtime) -> None:
+        reply: ChanReply[int] = ChanReply()
+
+        async def caller() -> list[int]:
+            waits = [asyncio.ensure_future(_awaited(reply)) for _ in range(2)]
+            while len(reply._chan._receivers) < 2:  # Private: both are waiting
+                await asyncio.sleep(0)
+            reply.answer(7)
+            return list(await asyncio.gather(*waits))
+
+        assert rt.spawn(caller).wait(DUE) == [7, 7]
+
     def test_a_stop_ends_the_wait(self, rt: Runtime) -> None:
         reply: ChanReply[int] = ChanReply()
         waiting = threading.Event()
@@ -279,6 +350,20 @@ class TestAcrossProcesses:
         reply: ChanReply[Any] = ChanReply()
         rt.spawn(answer_unpicklable, reply, process=True)
         with pytest.raises(RuntimeError, match="could not be sent"):
+            reply.wait(DUE)
+
+    @pytest.mark.parametrize(
+        "error",
+        [TimeoutError("pickling timed out"), ChanClosedError("pickling closed")],
+    )
+    def test_a_pickling_error_named_as_a_channel_outcome_fails_the_wait(
+        self, rt: Runtime, error: BaseException
+    ) -> None:
+        """Pickling raising TimeoutError or ClosedError is still a pickling
+        failure, not a full or closed reply."""
+        reply: ChanReply[Any] = ChanReply()
+        rt.spawn(answer_unpicklable_with, reply, error, process=True)
+        with pytest.raises(RuntimeError, match="could not be sent.*pickling"):
             reply.wait(DUE)
 
     def test_an_error_that_cannot_be_rebuilt_fails_the_wait(self, rt: Runtime) -> None:

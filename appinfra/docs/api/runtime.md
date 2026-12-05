@@ -765,7 +765,8 @@ def serve(listener: Listener) -> None:
 - `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
   `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
   aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
-  an owner whose own stop has come still waits for its tasks
+  an owner whose own stop has come still waits for its tasks, and one that is killed meanwhile
+  kills them
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost and dropped from `tasks`. A task whose spawn was still under way at the

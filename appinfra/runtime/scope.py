@@ -9,13 +9,15 @@ import asyncio
 import contextvars
 import functools
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from types import TracebackType
-from typing import Any
+from typing import Any, TypeVar
 
 from .chan import Chan, ClosedError
 from .core.task import Spawner, Task, TaskDone
 from .deadline import _deadline, _left
+
+T = TypeVar("T")
 
 
 class Scope:
@@ -114,13 +116,16 @@ class Scope:
         return all(task.join(_left(deadline)) for task in tasks) and settled
 
     async def aclose(self, timeout: float | None = None) -> bool:
-        """close(), on any event loop, which runs meanwhile."""
+        """close(), on any event loop, which runs meanwhile. A cancel of the
+        caller, its stop, waits on and is raised after; a second, its kill,
+        kills the tasks left and is raised at once."""
+        return await self._past_a_stop(self._aclosed(timeout))
+
+    async def _aclosed(self, timeout: float | None) -> bool:
+        """aclose()'s close; run off the caller's token and cancel."""
         deadline, settled = self._close(timeout)
         if not settled:
-            waiting = asyncio.get_running_loop().create_task(
-                self._settled.arecv(_left(deadline)), context=contextvars.Context()
-            )
-            settled = await _asettled_by(waiting)
+            settled = await _asettled_by(self._settled.arecv(_left(deadline)))
         tasks = self._cancelled()
         return all([await task.ajoin(_left(deadline)) for task in tasks]) and settled
 
@@ -145,8 +150,32 @@ class Scope:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if not await self.aclose(self._timeout):
+        await self._past_a_stop(self._aexited())
+
+    async def _aexited(self) -> None:
+        """__aexit__'s close, then its kill of what outlived the timeout."""
+        if not await self._aclosed(self._timeout):
             self._kill_the_rest()
+
+    async def _past_a_stop(self, work: Coroutine[Any, Any, T]) -> T:
+        """Await *work* to its end through a first cancel of the caller, its
+        stop, then raise that; a second, its kill, kills the tasks left, ends
+        *work* and is raised. *work* runs off the caller's token."""
+        running = asyncio.get_running_loop().create_task(
+            work, context=contextvars.Context()
+        )
+        try:
+            return await asyncio.shield(running)
+        except asyncio.CancelledError:
+            if running.done():  # ended as the cancel came: nothing left to wait for
+                raise
+            try:
+                await asyncio.shield(running)
+            except asyncio.CancelledError:
+                self._kill_the_rest()
+                running.cancel()
+                raise
+            raise
 
     def _kill_the_rest(self) -> None:
         """Kill each task still running past the close; drop those lost, as a
@@ -215,7 +244,7 @@ def _settled_by(wait: Callable[[], Any]) -> bool:
     raise AssertionError("nothing is ever sent on the settled Chan")
 
 
-async def _asettled_by(waiting: asyncio.Task[Any]) -> bool:
+async def _asettled_by(waiting: Awaitable[Any]) -> bool:
     """_settled_by(), awaiting *waiting*."""
     try:
         await waiting
