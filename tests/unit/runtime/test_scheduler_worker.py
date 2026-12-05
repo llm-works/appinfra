@@ -54,14 +54,14 @@ class TestWaitFor:
     def test_a_runner_ending_as_stopped_does_not_end_the_wait(self) -> None:
         """An end the worker's stop gave a runner is no failure: the runners
         after it are waited for, one may run a job whose outcome is sent
-        before the worker leaves. The first of them is what is raised."""
+        before the worker leaves. The first of them is what is returned."""
         chan = ended(
             end(StoppedError("the first runner was stopped")),
             end(),
             end(StoppedError("the last runner was stopped")),
         )
-        with pytest.raises(StoppedError, match="the first runner was stopped"):
-            _wait_for(chan, 3, stopped())
+        stop = _wait_for(chan, 3, stopped())
+        assert str(stop) == "the first runner was stopped"
         assert chan.recv.call_count == 3
 
     def test_a_stopped_error_of_a_runners_own_ends_the_wait(self) -> None:
@@ -82,7 +82,7 @@ class TestWaitFor:
 
     def test_runners_that_all_return_raise_nothing(self) -> None:
         chan = ended(end(), end())
-        _wait_for(chan, 2, running())
+        assert _wait_for(chan, 2, running()) is None
         assert chan.recv.call_count == 2
 
 

@@ -925,11 +925,36 @@ class OneWorker(SchedulerPolicy):
 `Scheduler(rt, policy, hooks=...)` takes a `SchedulerHooks`, called in every worker process:
 `on_worker_setup(worker)` as the worker starts, before it takes a job, and
 `on_worker_shutdown(worker)` after its last job has ended, before it exits. `worker` is a
-`WorkerInfo`: its `id`, and `dedicated` for a `process=True` job's worker. A hook runs in the
-worker's main task, so it can start work of its own there that every job of the worker reaches:
+`WorkerInfo`: its `id`, `dedicated` for a `process=True` job's worker, and `stopping` when it
+ends by a stop rather than retiring. A hook runs in the worker's main task, so it can start work
+of its own there that every job of the worker reaches:
 
 ```python
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+from appinfra.runtime import (
+    Chan,
+    Factory,
+    Scheduler,
+    SchedulerHooks,
+    WorkerInfo,
+    this_task,
+)
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+
+
 MONITOR: ContextVar[Chan[Check]] = ContextVar("monitor")
+
+
+def monitor(checks: Chan[Check]) -> None:
+    for check in checks:  # until the worker stops
+        ...
 
 
 class Monitoring(SchedulerHooks):
@@ -941,23 +966,38 @@ class Monitoring(SchedulerHooks):
         MONITOR.set(checks)
 
 
-sched = Scheduler(rt, hooks=Monitoring())
+def fetch(url: str) -> None:  # a job: module level, so a worker imports it
+    MONITOR.get().send(Check(url, ok=True))
+
+
+if __name__ == "__main__":
+    with Factory(lg).create() as rt:
+        sched = Scheduler(rt, hooks=Monitoring())
+        sched.spawn(fetch, "https://example.com").wait()
 ```
 
 - a task a hook spawns with `this_task().spawn()` is the worker's own: it runs while the worker
   takes jobs and stops with the worker. One task or several, a thread or a coroutine, is the
   hook's choice
 - a context variable `on_worker_setup()` sets is seen by every job the worker runs, sync or async
+- a worker ends by retiring or by a stop: its scheduler stopping, with the runtime or the task
+  that made it. On a stop, `on_worker_shutdown()` runs with the worker's stop set: a wait in it
+  raises `StoppedError` at once, and the tasks the setup spawned are already stopping
 - a scheduler takes one `SchedulerHooks`: several are one of the application's own that calls
   each in turn
+- the worker takes no job until `on_worker_setup()` returns, and the scheduler starts none in its
+  place: a setup that waits holds the worker's jobs back for as long
 - `on_worker_setup()` raising fails the worker's start: no job runs on it, a `process=True`
   job fails with the error, and shared workers failing in a row stop the scheduler, as any
   worker that never becomes ready does. `on_worker_shutdown()` raising is logged; the worker
-  exits as it would have. It is not called in a worker that was killed, or one whose setup failed
+  exits as it would have. It is not called in a worker that was killed or failed (a job it could
+  not take ends it, with other jobs still running), or one whose setup failed
+- the hooks are plain functions, not `async def`: a setup with async work spawns an async task
+  for it
 - the hooks are pickled to every worker and called on that copy: what they set on themselves
-  stays in that worker. `Scheduler()` raises `TypeError` for hooks that cannot be pickled, and
-  `hooks` returns them. They are fixed when the scheduler is made, since its first workers start
-  then
+  stays in that worker. They are fixed when the scheduler is made: it keeps a copy, which a later
+  change to them does not reach
+- `Scheduler()` raises `TypeError` for hooks that are `async def` or cannot be pickled
 
 ### Logging
 
@@ -993,7 +1033,7 @@ scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
 | `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
-| `Scheduler` | jobs in worker processes: `spawn`, `load`, `hooks` |
+| `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 | `SchedulerHooks`, `WorkerInfo` | what a scheduler calls in each worker process: `on_worker_setup`, `on_worker_shutdown`; the worker's `id` and `dedicated` |
 

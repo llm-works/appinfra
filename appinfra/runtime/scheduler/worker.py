@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import threading
 import traceback
 from collections.abc import Callable
@@ -188,14 +189,17 @@ def work(
     until both lanes are closed and drained, or the worker is stopped; *hooks*
     is called before the first job and after the last."""
     me = this_task()
-    worker = WorkerInfo(wid, dedicated)
+    worker = WorkerInfo(wid, dedicated, stopping=False)
     # Before the runners start: each copies this task's context, and a job its
     # runner's, so what the setup sets there is every job's
     hooks.on_worker_setup(worker)
-    try:
-        _serve(me, wid, lanes, control, events, slots)
-    finally:
-        _shut_down(hooks, worker, me.lg)
+    # A runner's failure raises here with other jobs still running: no
+    # shutdown call then, as for a killed worker
+    stopped = _serve(me, wid, lanes, control, events, slots)
+    ending = dataclasses.replace(worker, stopping=stopped is not None)
+    _shut_down(hooks, ending, me.lg)
+    if stopped is not None:
+        raise stopped
 
 
 def _serve(
@@ -205,8 +209,9 @@ def _serve(
     control: Chan[tuple[str, int]],
     events: Chan[Any],
     slots: tuple[int, int],
-) -> None:
-    """Start the runners, report ready, and wait until every runner has ended."""
+) -> StoppedError | None:
+    """Start the runners, report ready, and wait until every runner has
+    ended; the worker's stop, if that ended them."""
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
     ended: Chan[TaskDone] = Chan(None, process=False)  # each runner's end
@@ -216,7 +221,7 @@ def _serve(
         me.spawn(_run_async, async_lane, events, running, done=ended)
     me.spawn(_control, control, running)
     events.send((READY, wid))
-    _wait_for(ended, sum(slots), me.token)
+    return _wait_for(ended, sum(slots), me.token)
 
 
 def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
@@ -229,9 +234,11 @@ def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
         )
 
 
-def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
-    """Wait for *runners* ends on *ended*; raise the first failure at once, or
-    the worker's StoppedError once every runner has ended."""
+def _wait_for(
+    ended: Chan[TaskDone], runners: int, token: StopToken
+) -> StoppedError | None:
+    """Wait for *runners* ends on *ended*; raise the first failure at once.
+    Returns the worker's StoppedError if its stop ended them."""
     stopped: StoppedError | None = None
     for _ in range(runners):
         # Received in an empty context, no task's: in this task's, its stop
@@ -241,8 +248,7 @@ def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
             stopped = stopped or error
         elif error is not None:
             raise error
-    if stopped is not None:
-        raise stopped
+    return stopped
 
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:

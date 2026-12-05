@@ -18,13 +18,16 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Chan,
     ChanReply,
+    NotRunningError,
     Runtime,
     Scheduler,
     SchedulerHooks,
     SchedulerPolicy,
+    TaskDone,
     WorkerInfo,
     this_task,
 )
+from tests.helpers.restore import RestoresWhereMade
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -78,8 +81,76 @@ class SetupRaises(SchedulerHooks):
 
 
 class ShutdownRaises(SchedulerHooks):
+    """Its shutdown reports on *report*, then raises."""
+
+    def __init__(self, report: Chan[Call]) -> None:
+        self._report = report
+
     def on_worker_shutdown(self, worker: WorkerInfo) -> None:
+        self._report.send(("shutdown", os.getpid(), worker.id, worker.dedicated))
         raise ValueError("no shutdown")
+
+
+class ReportsWorkerEnds(Scheduler):
+    """Reports the error each worker's task ended with on *ends*."""
+
+    def __init__(
+        self,
+        rt: Runtime,
+        policy: SchedulerPolicy,
+        hooks: SchedulerHooks,
+        ends: Chan[Any],
+    ) -> None:
+        self._ends = ends  # Before its first workers start
+        super().__init__(rt, policy, hooks=hooks)
+
+    def _worker_ended(self, end: TaskDone) -> None:
+        self._ends.send(end.error)
+        super()._worker_ended(end)
+
+
+# What a shutdown reports: whether its worker was stopped, and how a wait it
+# made ended ("" for none)
+Ending = tuple[bool, str]
+
+
+class ReportsItsEnd(SchedulerHooks):
+    """Its shutdown reports on *report*; with *wait*, after waiting for nothing."""
+
+    def __init__(self, report: Chan[Ending], wait: bool) -> None:
+        self._report = report
+        self._wait = wait
+
+    def on_worker_shutdown(self, worker: WorkerInfo) -> None:
+        ended = wait_for_nothing() if self._wait else ""
+        self._report.send((worker.stopping, ended))
+
+
+def wait_for_nothing() -> str:
+    """How a wait for a value that never comes ends: the error's name."""
+    try:
+        Chan[None](1, process=False).recv(DUE)
+    except Exception as e:
+        return type(e).__name__
+    return "received"
+
+
+class PublishesItsName(SchedulerHooks):
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def on_worker_setup(self, worker: WorkerInfo) -> None:
+        PUBLISHED.set(self.name)
+
+
+class AsyncSetup(SchedulerHooks):
+    async def on_worker_setup(self, worker: WorkerInfo) -> None:  # type: ignore[override]
+        PUBLISHED.set("never")
+
+
+class AsyncShutdown(SchedulerHooks):
+    async def on_worker_shutdown(self, worker: WorkerInfo) -> None:  # type: ignore[override]
+        """Never awaited."""
 
 
 class HoldsALambda(SchedulerHooks):
@@ -106,8 +177,20 @@ def ask() -> str:
     return answered
 
 
+def identity(value: Any) -> Any:
+    return value
+
+
 def reports_itself(report: Chan[Call]) -> None:
     report.send(("job", os.getpid(), 0, False), timeout=DUE)
+
+
+def holds_a_scheduler(rt: Runtime, hooks: SchedulerHooks, up: Chan[None]) -> None:
+    """Make a scheduler whose worker is up, then wait: it stops with this task."""
+    sched = Scheduler(rt, SchedulerPolicy(max_workers=1, min_workers=1), hooks=hooks)
+    sched.spawn(published).wait(DUE)
+    up.send(None)
+    wait_for_nothing()
 
 
 @pytest.fixture
@@ -169,10 +252,13 @@ class TestSetup:
         assert dedicated and seen == f"worker-{wid}"
 
     def test_one_that_raises_fails_the_jobs_with_it(self, rt: Runtime) -> None:
-        """No job runs on a worker whose setup failed."""
+        """No job runs on a worker whose setup failed; shared workers failing
+        in a row stop the scheduler."""
         sched = one_worker(rt, SetupRaises())
         with pytest.raises(ValueError, match="no setup"):
             sched.spawn(published).wait(DUE)
+        with pytest.raises(NotRunningError):
+            sched.spawn(published)
 
     def test_one_that_raises_fails_a_dedicated_job_alone(self, rt: Runtime) -> None:
         sched = one_worker(rt, SetupRaises(), min_workers=0)
@@ -191,25 +277,64 @@ class TestShutdown:
         assert [hook for hook, *_ in calls] == ["setup", "job", "shutdown"]
         assert len({pid for _, pid, _, _ in calls}) == 1
 
-    def test_one_that_raises_changes_nothing(self, rt: Runtime) -> None:
-        """Its worker retires as any, and the next job gets another."""
-        sched = one_worker(rt, ShutdownRaises(), min_workers=0, idle_timeout=0.0)
-        first, _ = sched.spawn(published).wait(DUE)
-        second, _ = sched.spawn(published).wait(DUE)
-        assert first > 0 and second > 0
+    def test_a_retired_worker_is_not_stopping(self, rt: Runtime) -> None:
+        ends: Chan[Ending] = Chan(None)
+        hooks = ReportsItsEnd(ends, wait=False)
+        sched = one_worker(rt, hooks, min_workers=0, idle_timeout=0.0)
+        sched.spawn(published).wait(DUE)
+        assert ends.recv(DUE) == (False, "")
+
+    def test_a_stopped_worker_is_stopping_and_cannot_wait(self, rt: Runtime) -> None:
+        """Its scheduler stopped: the hook runs stopped, and a wait ends at once."""
+        ends: Chan[Ending] = Chan(None)
+        up: Chan[None] = Chan(None, process=False)
+        holder = rt.spawn(holds_a_scheduler, rt, ReportsItsEnd(ends, wait=True), up)
+        up.recv(DUE)
+        holder.cancel()
+        assert ends.recv(DUE) == (True, "StoppedError")
+
+    def test_a_failed_worker_does_not_call_it(self, rt: Runtime) -> None:
+        """A runner's failure ends the worker with its other jobs still
+        running: the hook is not called, as in a killed worker."""
+        ends: Chan[Ending] = Chan(None)
+        sched = one_worker(rt, ReportsItsEnd(ends, wait=False))
+        with pytest.raises(ValueError, match="restored in another process"):
+            sched.spawn(identity, RestoresWhereMade(ValueError)).wait(DUE)
+        # The job failed as its worker ended, after any shutdown call
+        with pytest.raises(TimeoutError):
+            ends.recv(timeout=0)
+
+    def test_one_that_raises_changes_nothing(
+        self, rt: Runtime, report: Chan[Call]
+    ) -> None:
+        """Its error is logged: the worker retires and ends as any."""
+        ends: Chan[Any] = Chan(None, process=False)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, idle_timeout=0.0)
+        sched = ReportsWorkerEnds(rt, policy, ShutdownRaises(report), ends)
+        sched.spawn(published).wait(DUE)
+        assert report.recv(DUE)[0] == "shutdown"
+        assert ends.recv(DUE) is None
 
 
 class TestTheHooks:
-    def test_a_scheduler_tells_its_hooks(self, rt: Runtime, report: Chan[Call]) -> None:
-        hooks = Reports(report)
-        assert one_worker(rt, hooks).hooks is hooks
+    def test_they_are_fixed_when_the_scheduler_is_made(self, rt: Runtime) -> None:
+        """A change to them later reaches no worker, not even one started after."""
+        hooks = PublishesItsName("as made")
+        sched = one_worker(rt, hooks, min_workers=0)
+        hooks.name = "changed"
+        assert sched.spawn(published).wait(DUE)[1] == "as made"
 
     def test_without_hooks_a_worker_runs_its_jobs(self, rt: Runtime) -> None:
         """The default hooks do nothing: a job sees nothing published."""
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
-        assert type(sched.hooks) is SchedulerHooks
         assert sched.spawn(published).wait(DUE)[1] is None
 
     def test_hooks_that_do_not_pickle_are_refused(self, rt: Runtime) -> None:
         with pytest.raises(TypeError, match="pickled to its workers"):
             Scheduler(rt, hooks=HoldsALambda())
+
+    @pytest.mark.parametrize("hooks", [AsyncSetup, AsyncShutdown])
+    def test_async_hooks_are_refused(self, rt: Runtime, hooks: type) -> None:
+        """A coroutine function is called, never awaited: it would do nothing."""
+        with pytest.raises(TypeError, match="coroutine function"):
+            Scheduler(rt, hooks=hooks())

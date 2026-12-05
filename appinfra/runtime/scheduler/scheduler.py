@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import inspect
 import itertools
 import pickle
 import time
@@ -98,7 +99,7 @@ class Scheduler:
         self._lg: Logger = LoggerFactory.derive(rt.lg, name)
         self._rt = rt
         self._policy = policy
-        self._hooks = _picklable(hooks)
+        self._hooks = _fixed(hooks)
         self._name = name
         self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
@@ -150,11 +151,6 @@ class Scheduler:
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
         return self._rt.spawn(self._run, job, name=name, token=token, done=done)
-
-    @property
-    def hooks(self) -> Hooks:
-        """The hooks called in each worker."""
-        return self._hooks
 
     def load(self) -> Load:
         """The jobs waiting and the live workers, as last seen on the loop."""
@@ -550,13 +546,22 @@ async def _until_ended(future: asyncio.Future[Any]) -> None:
             continue
 
 
-def _picklable(hooks: Hooks) -> Hooks:
-    """*hooks*, or raise TypeError if it cannot be pickled to a worker."""
+def _fixed(hooks: Hooks) -> Hooks:
+    """A copy of *hooks*, which a later change to them does not reach; raise
+    TypeError if one is a coroutine function, or they cannot be pickled to a
+    worker."""
+    for name in ("on_worker_setup", "on_worker_shutdown"):
+        # Called, never awaited: its body would never run
+        if inspect.iscoroutinefunction(getattr(type(hooks), name)):
+            raise TypeError(
+                f"hooks are called as functions: {name} is a coroutine function"
+            )
     try:
-        _copied(hooks)  # as a process task's arguments cross: channels included
+        # As a process task's arguments cross: its channels kept as themselves
+        copy: Hooks = _copied(hooks)
     except Exception as e:
         raise TypeError(f"hooks are pickled to its workers: {e}") from e
-    return hooks
+    return copy
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

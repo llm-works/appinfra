@@ -40,6 +40,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.scheduler.worker import _Job, _Worker, work
+from tests.helpers.restore import RestoresWhereMade
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -193,24 +194,6 @@ class _RestoresWithAnError:
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (int, ("not-an-int",))
-
-
-def _restore_where_made(pid: int, error: type[Exception]) -> _RestoresWhereMade:
-    if os.getpid() != pid:
-        raise error("restored in another process")
-    return _RestoresWhereMade(error)
-
-
-class _RestoresWhereMade:
-    """Pickles, and restores in the process that pickled it: the copy made as
-    its job is sent. In a worker, restoring it raises *error* in the
-    runner's receive, where no job is known yet to report."""
-
-    def __init__(self, error: type[Exception]) -> None:
-        self.error = error
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (_restore_where_made, (os.getpid(), self.error))
 
 
 def _time_out() -> None:
@@ -570,7 +553,7 @@ class TestEnds:
         failure as any: the worker was not stopped."""
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(error, match="restored in another process"):
-            sched.spawn(fn, _RestoresWhereMade(error)).wait(DUE)
+            sched.spawn(fn, RestoresWhereMade(error)).wait(DUE)
         assert sched.spawn(pid).wait(DUE) > 0
 
     def test_workers_that_never_get_ready_stop_the_scheduler(self, rt: Runtime) -> None:

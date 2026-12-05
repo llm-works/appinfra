@@ -15,11 +15,14 @@ class WorkerInfo:
 
     id: int
     dedicated: bool  # started for one spawn(process=True) job, which alone runs on it
+    # Ending by a stop, not retiring: its waits end at once, and its tasks are
+    # stopping. False in on_worker_setup()
+    stopping: bool
 
 
 class Hooks:
     """Calls a Scheduler makes in every worker process; each does nothing
-    unless overridden.
+    unless overridden, by a plain function, not ``async def``.
 
     A Hooks is pickled to each worker and called there, in the worker's main
     task: a task ``this_task().spawn()`` starts in a call is the worker's
@@ -29,12 +32,22 @@ class Hooks:
 
     def on_worker_setup(self, worker: WorkerInfo) -> None:
         """Called as the worker starts, before it takes a job; raising fails
-        the worker's start, and no job runs on it."""
+        the worker's start, and no job runs on it. The worker takes no job
+        until it returns, and the scheduler starts none in its place.
+
+        Shared workers failing in a row stop the scheduler, as any that never
+        becomes ready do: what may come up later is retried in the setup.
+        """
 
     def on_worker_shutdown(self, worker: WorkerInfo) -> None:
         """Called after the worker's last job has ended, before it exits; an
-        error is logged. Not called in a worker that was killed, or one
-        whose setup failed."""
+        error is logged. Not called in a worker that was killed or failed,
+        or one whose setup failed.
+
+        On a stop (``worker.stopping``) it runs with the worker's stop set: a
+        wait in it raises StoppedError at once, and the tasks the setup
+        spawned are already stopping.
+        """
 
 
 # What a Scheduler calls when given none: nothing
