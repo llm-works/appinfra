@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""The Supervisor of a server's subprocess, on a real Runtime: its runs are
+thread tasks standing in for the subprocess, each sending its port, then
+ending as the test tells it."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from appinfra.app.fastapi.errors import StartError
+from appinfra.app.fastapi.runtime.supervisor import Restarts, Supervisor
+from appinfra.runtime import Chan, Runtime, Task
+from tests.helpers.lg import quiet_lg
+from tests.helpers.wait import wait_until
+
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 10.0
+
+NO_PORT = 0  # a run that fails before it serves
+SILENT = -1  # a run that never serves, until stopped
+
+
+def _run(events: Chan[Any], port: int, control: Chan[str]) -> None:
+    """Serve on *port*, then fail or end as *control* says; a stop ends it."""
+    if port == NO_PORT:
+        raise RuntimeError("bind failed")
+    if port != SILENT:
+        events.send(port)
+    if control.recv(DUE * 3) == "fail":
+        raise RuntimeError("crashed")
+
+
+class Runs:
+    """Launches the runs on *rt*, the nth serving on the nth of *ports*;
+    each launch's port is sent on *launched*."""
+
+    def __init__(self, rt: Runtime, ports: list[int]) -> None:
+        self._rt = rt
+        self._ports = iter(ports)
+        self.control: Chan[str] = Chan(None)
+        self.launched: Chan[int] = Chan(None)
+
+    def __call__(self, events: Chan[Any]) -> Task:
+        port = next(self._ports)
+        task = self._rt.spawn(_run, events, port, self.control, name="run", done=events)
+        self.launched.send(port)
+        return task
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    with Runtime(quiet_lg()) as runtime:
+        yield runtime
+
+
+def _supervisor(
+    rt: Runtime, ports: list[int], restarts: Restarts = Restarts(True, 0, 0.0)
+) -> tuple[Supervisor, Runs]:
+    runs = Runs(rt, ports)
+    return Supervisor(rt.lg, rt, "srv", runs, restarts), runs
+
+
+class TestStart:
+    def test_it_returns_once_the_first_run_serves(self, rt):
+        supervisor, _ = _supervisor(rt, [8001])
+        supervisor.start(DUE)
+        assert supervisor.port == 8001
+        assert supervisor.task is not None and supervisor.running
+        supervisor.stop(DUE)
+        assert supervisor.task is None and supervisor.port == 0
+        assert not supervisor.running
+
+    def test_a_run_that_ends_before_it_serves_fails_it(self, rt):
+        """Not restarted: StartError, caused by what the run raised."""
+        supervisor, runs = _supervisor(rt, [NO_PORT, 8002])
+        with pytest.raises(StartError, match="srv: ended before it served") as raised:
+            supervisor.start(DUE)
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert supervisor.task is None and not supervisor.running
+        assert runs.launched.recv(DUE) == NO_PORT
+        with pytest.raises(TimeoutError):
+            runs.launched.recv(timeout=0)  # no second run
+
+    def test_a_run_that_does_not_serve_in_time_times_it_out(self, rt):
+        supervisor, _ = _supervisor(rt, [SILENT])
+        with pytest.raises(TimeoutError, match="srv: not serving"):
+            supervisor.start(0)
+        supervisor.stop(DUE)
+        assert supervisor.task is None
+
+    def test_a_stop_first_starts_no_run(self, rt):
+        supervisor, runs = _supervisor(rt, [8001])
+        supervisor.stop(DUE)
+        with pytest.raises(StartError, match="stopped while starting"):
+            supervisor.start(DUE)
+        with pytest.raises(TimeoutError):
+            runs.launched.recv(timeout=0)
+
+
+class TestRestarts:
+    def test_a_failed_run_is_started_again(self, rt):
+        supervisor, runs = _supervisor(rt, [8001, 8002])
+        supervisor.start(DUE)
+        first = supervisor.task
+        runs.control.send("fail")
+        assert [runs.launched.recv(DUE) for _ in range(2)] == [8001, 8002]
+        assert wait_until(lambda: supervisor.port == 8002, DUE)
+        assert supervisor.task not in (None, first)
+        supervisor.stop(DUE)
+
+    def test_a_run_that_ends_cleanly_is_not_started_again(self, rt):
+        supervisor, runs = _supervisor(rt, [8001, 8002])
+        supervisor.start(DUE)
+        runs.control.send("end")
+        supervisor.wait()
+        assert not supervisor.running and supervisor.task is None
+        assert supervisor.port == 0
+
+    def test_with_no_restart_left_wait_raises_the_failure(self, rt):
+        """The limit counts restarts: one allowed, the second failure is final."""
+        supervisor, runs = _supervisor(rt, [8001, 8002], Restarts(True, 1, 0.0))
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        runs.control.send("fail")
+        with pytest.raises(RuntimeError, match="crashed"):
+            supervisor.wait()
+        assert [runs.launched.recv(DUE) for _ in range(2)] == [8001, 8002]
+        assert not supervisor.running
+
+    def test_with_restarts_off_the_first_failure_is_final(self, rt):
+        supervisor, runs = _supervisor(rt, [8001, 8002], Restarts(False, 0, 0.0))
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        with pytest.raises(RuntimeError, match="crashed"):
+            supervisor.wait()
+
+    def test_a_stop_in_the_restart_delay_ends_it(self, rt):
+        """No run starts after it, and wait() returns."""
+        supervisor, runs = _supervisor(rt, [8001, 8002], Restarts(True, 0, 60.0))
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        assert wait_until(lambda: supervisor.task is None, DUE)
+        assert supervisor.running  # waiting to restart
+        supervisor.stop(DUE)
+        supervisor.wait()
+        assert not supervisor.running
+        assert runs.launched.recv(DUE) == 8001
+        with pytest.raises(TimeoutError):
+            runs.launched.recv(timeout=0)
+
+
+class TestRestartsAllow:
+    @pytest.mark.parametrize(
+        ("restarts", "done", "allowed"),
+        [
+            (Restarts(True, 0, 0.0), 1000, True),  # 0: no limit
+            (Restarts(True, 2, 0.0), 1, True),
+            (Restarts(True, 2, 0.0), 2, False),
+            (Restarts(False, 0, 0.0), 0, False),
+        ],
+    )
+    def test_a_restart_follows_as_enabled_and_within_the_limit(
+        self, restarts, done, allowed
+    ):
+        assert restarts.allow(done) is allowed

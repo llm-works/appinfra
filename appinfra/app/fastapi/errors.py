@@ -12,6 +12,10 @@ class CallbackError(Exception):
     """
 
 
+class StartError(RuntimeError):
+    """A server's subprocess ended, or was stopped, before it served."""
+
+
 class ConfigError(Exception):
     """Error raised for invalid server configuration.
 

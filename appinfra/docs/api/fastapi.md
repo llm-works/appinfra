@@ -188,7 +188,7 @@ server = (
     .subprocess
     # IPC (required for subprocess mode): server.requests
     .with_ipc()
-    # Run as a service of the application's started service Runtime (optional)
+    # Run on the application's started Runtime (optional)
     .with_runtime(rt)
     # Auto-restart on crash
     .with_auto_restart(True)
@@ -209,19 +209,20 @@ server = (
 
 #### The runtime the server runs in
 
-In subprocess mode the server runs uvicorn as an isolated service of a service `Runtime`
-(see [service](service.md)): its process starts with the `spawn` method, a `Restarter` spawns it
-again after a crash under the restart settings above, and `stop(timeout)` calls off a restart not
-made yet and terminates, then kills, a process still running at the timeout. Without
-`with_runtime()`, `start_subprocess()` starts a runtime of the server's own, which `stop()`
-stops; with one, the server is one service among the application's and `stop()` leaves the
+In subprocess mode the server runs uvicorn as a process task of an `appinfra.runtime.Runtime`
+(see [runtime](runtime.md#processes)), started with the runtime's start method.
+`start_subprocess()` returns once uvicorn has bound its port, and raises `StartError` if the
+process ends first. A run that fails is started again under the restart settings above; one
+that ends cleanly is not. `stop(timeout)` calls off a restart not made yet, stops the task, and
+kills a process still running at the timeout. Without `with_runtime()`, `start_subprocess()`
+starts a runtime of the server's own, which `stop()` stops; with one, `stop()` leaves the
 runtime running.
 
 `start_subprocess()`, `start()` in subprocess mode, and `stop()` block their caller, so in a
 coroutine each raises `RuntimeError` before it starts or stops anything. There, run it with
 `await asyncio.to_thread(server.stop)`.
 
-`spawn` imports the main module again in the server's process, so a script builds and starts the
+The server's process imports the main module again, so a script builds and starts the
 server under `if __name__ == "__main__":`; its handlers stay at module scope, where that import
 finds them. Unguarded, the import reaches `start_subprocess()` again and multiprocessing refuses
 it with `RuntimeError`.

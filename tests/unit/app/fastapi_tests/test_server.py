@@ -5,15 +5,14 @@
 
 import asyncio
 import sys
-from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
+from appinfra.app.fastapi.errors import ConfigError, StartError
 from appinfra.runtime import Chan, StoppedError, TaskStopError
-from appinfra.service import RestartPolicy
 
 
 class TestServer:
@@ -111,47 +110,21 @@ class TestServer:
 
 @pytest.fixture
 def runtime_deps():
-    """FastAPI, the service Runtime and UvicornService, mocked where Server
-    uses them: no process, queue or shared value is made. The Restarter is a
-    stand-in spawning once, through the mocked runtime."""
+    """FastAPI, the Runtime and the Supervisor, mocked where Server uses them:
+    no runtime, task or process is made. The supervisor is not running."""
     with (
         patch("appinfra.app.fastapi.runtime.server.FASTAPI_AVAILABLE", True),
         patch("appinfra.app.fastapi.runtime.server.FastAPI"),
-        patch("appinfra.app.fastapi.runtime.server.ServiceRuntime") as runtime_cls,
-        patch("appinfra.app.fastapi.runtime.server.UvicornService") as service_cls,
-        patch("appinfra.app.fastapi.runtime.server.Restarter", _SpawnsOnce),
+        patch("appinfra.app.fastapi.runtime.server.Runtime") as runtime_cls,
+        patch("appinfra.app.fastapi.runtime.server.Supervisor") as supervisor_cls,
     ):
+        supervisor_cls.return_value.running = False
         yield {
             "runtime_cls": runtime_cls,
             "runtime": runtime_cls.return_value,
-            "service_cls": service_cls,
+            "supervisor_cls": supervisor_cls,
+            "supervisor": supervisor_cls.return_value,
         }
-
-
-class _SpawnsOnce:
-    """A Restarter that spawns through *rt* and restarts nothing: its wait is
-    the runner's result()."""
-
-    def __init__(self, rt: Any, policy: RestartPolicy) -> None:
-        self.rt = rt
-        self.policy = policy
-        self.runner: Any = None
-
-    def spawn(self, service: Any, *, isolate: bool = False, hooks: tuple = ()) -> Any:
-        self.runner = self.rt.spawn(service, isolate=isolate)
-        for hook in hooks:
-            self.runner.on_state_change(hook)
-        return self.runner
-
-    def wait(self, timeout: float | None = None) -> Any:
-        return self.runner.result()
-
-    @property
-    def active(self) -> bool:
-        return False  # supervision is the real Restarter's, tested with it
-
-    def stop_restarts(self) -> None:
-        pass
 
 
 def _subprocess_server(config: ApiConfig | None = None, **kwargs):
@@ -167,19 +140,16 @@ def _subprocess_server(config: ApiConfig | None = None, **kwargs):
     )
 
 
-def _runner(server, runtime: MagicMock, in_runtime: bool) -> MagicMock:
-    """*server*'s last runner, still among *runtime*'s services (running, or
-    waiting out a restart) or gone from them (left for good)."""
-    runner = MagicMock()
-    runner.name = "uvicorn-test"
-    runtime.services = {runner.name: runner} if in_runtime else {}
-    server._runtime = runtime
-    server._runner = runner
-    return runner
+def _supervised(server, running: bool) -> MagicMock:
+    """Give *server* a supervisor, *running* or done for good."""
+    supervisor = MagicMock()
+    supervisor.running = running
+    server._supervisor = supervisor
+    return supervisor
 
 
 class TestServerSubprocessMode:
-    """start_subprocess() and stop() on the service Runtime."""
+    """start_subprocess() and stop(), on a mocked supervisor."""
 
     def test_start_subprocess_requires_subprocess_mode(self, runtime_deps):
         from appinfra.app.fastapi.runtime.server import Server
@@ -192,57 +162,38 @@ class TestServerSubprocessMode:
             server.start_subprocess()
 
     def test_start_subprocess_raises_if_running(self, runtime_deps):
+        """Running, or waiting to restart: the supervisor's answer."""
         server = _subprocess_server()
-        _runner(server, runtime_deps["runtime"], in_runtime=True)
+        _supervised(server, running=True)
 
         with pytest.raises(RuntimeError, match="already running"):
             server.start_subprocess()
 
-    def test_a_server_gone_from_its_runtime_starts_again(self, runtime_deps):
-        """Left its runtime for good (failed with no restart left, say), the
-        server can be started anew."""
+    def test_a_server_no_longer_supervised_starts_again(self, runtime_deps):
+        """Failed with no restart left, say: the server can be started anew."""
         server = _subprocess_server()
-        _runner(server, runtime_deps["runtime"], in_runtime=False)
+        _supervised(server, running=False)
 
         server.start_subprocess()
 
-        runtime_deps["runtime"].spawn.assert_called_once()
+        runtime_deps["supervisor"].start.assert_called_once()
 
-    def test_start_subprocess_runs_an_isolated_service_of_its_own_runtime(
-        self, runtime_deps
-    ):
-        """Without a runtime given, it starts one, spawns the service isolated
-        in it, and returns once ready()."""
+    def test_start_subprocess_supervises_on_a_runtime_of_its_own(self, runtime_deps):
+        """Without a runtime given, it starts one, and returns once the
+        supervisor's first run serves."""
+        from appinfra.app.fastapi.runtime.server import START_TIMEOUT
+
         server = _subprocess_server()
 
         assert server.start_subprocess() is None
 
         runtime = runtime_deps["runtime"]
         runtime.start.assert_called_once()
-        service = runtime_deps["service_cls"].return_value
-        (spawned,), kwargs = runtime.spawn.call_args
-        assert spawned is service and kwargs == {"isolate": True}
-        runtime.ready.assert_called_once_with(
-            runtime.spawn.return_value, timeout=pytest.approx(30.0)
-        )
+        lg, rt, name, _launch, _restarts = runtime_deps["supervisor_cls"].call_args.args
+        assert (rt, name) == (runtime, "uvicorn-test")
+        runtime_deps["supervisor"].start.assert_called_once_with(START_TIMEOUT)
 
-    def test_the_runner_reports_its_transitions_to_the_service(self, runtime_deps):
-        """The service hears of a run's end in the parent: its port clears."""
-        server = _subprocess_server()
-        server.start_subprocess()
-
-        runner = runtime_deps["runtime"].spawn.return_value
-        service = runtime_deps["service_cls"].return_value
-        runner.on_state_change.assert_called_once_with(service.on_run_state)
-
-    def test_the_service_shares_from_the_runtimes_context(self, runtime_deps):
-        server = _subprocess_server()
-        server.start_subprocess()
-
-        kwargs = runtime_deps["service_cls"].call_args.kwargs
-        assert kwargs["context"] is runtime_deps["runtime"].process_context
-
-    def test_start_subprocess_spawns_into_a_given_runtime(self, runtime_deps):
+    def test_start_subprocess_runs_on_a_given_runtime(self, runtime_deps):
         """A given runtime is used as is: neither made nor started here."""
         given = MagicMock()
         server = _subprocess_server(runtime=given)
@@ -251,28 +202,44 @@ class TestServerSubprocessMode:
 
         runtime_deps["runtime_cls"].assert_not_called()
         given.start.assert_not_called()
-        given.spawn.assert_called_once()
-
-    @pytest.mark.parametrize(
-        ("max_restarts", "max_retries"), [(0, sys.maxsize), (3, 3)]
-    )
-    def test_start_subprocess_maps_max_restarts(
-        self, runtime_deps, max_restarts, max_retries
-    ):
-        """max_restarts=0 means unlimited restarts; other values pass through."""
-        server = _subprocess_server(ApiConfig(max_restarts=max_restarts))
-        server.start_subprocess()
-
-        assert server._restarter.policy.max_retries == max_retries
+        assert runtime_deps["supervisor_cls"].call_args.args[1] is given
 
     @pytest.mark.parametrize("auto_restart", [True, False])
-    def test_auto_restart_is_the_policys_restart_on_failure(
-        self, runtime_deps, auto_restart
+    @pytest.mark.parametrize("max_restarts", [0, 3])
+    def test_the_restarts_are_the_configs(
+        self, runtime_deps, auto_restart, max_restarts
     ):
-        server = _subprocess_server(ApiConfig(auto_restart=auto_restart))
-        server.start_subprocess()
+        """max_restarts=0 is no limit, as Restarts reads its limit."""
+        from appinfra.app.fastapi.runtime.supervisor import Restarts
 
-        assert server._restarter.policy.restart_on_failure is auto_restart
+        config = ApiConfig(
+            auto_restart=auto_restart, max_restarts=max_restarts, restart_delay=2.5
+        )
+        _subprocess_server(config).start_subprocess()
+
+        restarts = runtime_deps["supervisor_cls"].call_args.args[4]
+        assert restarts == Restarts(auto_restart, max_restarts, 2.5)
+
+    def test_a_run_is_a_process_task_reporting_on_its_events(self, runtime_deps):
+        """The launch spawns serve() in a process, its end sent with its port."""
+        from appinfra.app.fastapi.runtime.child import serve
+
+        server = _subprocess_server()
+        rt, events = MagicMock(), Chan(None)
+
+        task = server._launch(rt, events)
+
+        assert task is rt.spawn.return_value
+        args = (
+            "uvicorn-test",
+            server._adapter,
+            server._config,
+            server.requests,
+            events,
+        )
+        rt.spawn.assert_called_once_with(
+            serve, *args, name="uvicorn-test", process=True, done=events
+        )
 
     def test_start_subprocess_sets_default_ipc_config(self, runtime_deps):
         config = ApiConfig()
@@ -283,119 +250,61 @@ class TestServerSubprocessMode:
 
         assert isinstance(server._config.ipc, IPCConfig)
 
-    @pytest.mark.parametrize("error", [TimeoutError("not up"), KeyboardInterrupt()])
-    def test_a_start_that_does_not_come_up_leaves_nothing_running(
-        self, runtime_deps, error
-    ):
-        """ready() fails or is interrupted: the service and the server's own
-        runtime are stopped, and the error raised."""
-        runtime = runtime_deps["runtime"]
-        runtime.ready.side_effect = error
-        server = _subprocess_server()
+    def test_a_bad_config_is_refused_before_anything_starts(self, runtime_deps):
+        server = _subprocess_server(ApiConfig(port=70000))
 
-        with pytest.raises(type(error)):
+        with pytest.raises(ConfigError, match="port"):
             server.start_subprocess()
 
-        runtime.stop_service.assert_called_once_with(
-            runtime.spawn.return_value, timeout=5.0
-        )
-        runtime.shutdown.assert_called_once()
-        assert server._runner is None
+        runtime_deps["runtime_cls"].assert_not_called()
+        runtime_deps["supervisor_cls"].assert_not_called()
 
-    @pytest.mark.parametrize("failing", ["service", "spawn"])
-    def test_a_start_that_cannot_spawn_stops_its_own_runtime(
-        self, runtime_deps, failing
+    @pytest.mark.parametrize(
+        "error",
+        [StartError("ended"), TimeoutError("not up"), KeyboardInterrupt()],
+    )
+    def test_a_start_that_does_not_serve_leaves_nothing_running(
+        self, runtime_deps, error
     ):
-        """The service cannot be made (a bad config) or spawned: the runtime
-        started for it is stopped, and the error raised."""
-        from appinfra.app.fastapi.errors import ConfigError
-
-        runtime = runtime_deps["runtime"]
-        error: Exception
-        if failing == "service":
-            error = ConfigError("Invalid port")
-            runtime_deps["service_cls"].side_effect = error
-        else:
-            error = RuntimeError("cannot spawn")
-            runtime.spawn.side_effect = error
+        """The first run fails, times out or is interrupted: the supervisor
+        and the server's own runtime are stopped, and the error raised."""
+        supervisor = runtime_deps["supervisor"]
+        supervisor.start.side_effect = error
         server = _subprocess_server()
 
         with pytest.raises(type(error)) as raised:
             server.start_subprocess()
 
-        assert raised.value is error  # not another failure of the same type
-        runtime.shutdown.assert_called_once()
+        assert raised.value is error
+        supervisor.stop.assert_called_once_with(5.0)
+        runtime_deps["runtime"].shutdown.assert_called_once()
         assert server._own_runtime is None
 
-    def test_an_interrupted_spawn_stops_the_runner_it_left(self, runtime_deps):
-        """Ctrl-C while spawn() waits for its reply: the runtime took the
-        service all the same, and the server stops it in a given runtime."""
-        given = MagicMock()
-        spawned = MagicMock()
+    def test_a_stop_before_the_supervisor_is_known_stops_it(self, runtime_deps):
+        """stop() from another thread as the supervisor is made finds none
+        yet: the start stops it before its first run."""
+        server = _subprocess_server(runtime=MagicMock())
+        supervisor = runtime_deps["supervisor"]
 
-        def spawn(service, *, isolate):
-            spawned.service = service
-            given.services = {service.name: spawned}
-            raise KeyboardInterrupt
-
-        given.spawn.side_effect = spawn
-        server = _subprocess_server(runtime=given)
-
-        with pytest.raises(KeyboardInterrupt):
-            server.start_subprocess()
-
-        given.stop_service.assert_called_once_with(spawned, timeout=5.0)
-
-    def test_a_refused_spawn_leaves_the_runtimes_service_alone(self, runtime_deps):
-        """Another service of the same name is not the server's to stop."""
-        given = MagicMock()
-
-        def spawn(service, *, isolate):
-            given.services = {service.name: MagicMock()}
-            raise ValueError("a service of the same name is in the runtime")
-
-        given.spawn.side_effect = spawn
-        server = _subprocess_server(runtime=given)
-
-        with pytest.raises(ValueError):
-            server.start_subprocess()
-
-        given.stop_service.assert_not_called()
-
-    def test_a_stop_before_the_runner_is_known_stops_it(self, runtime_deps):
-        """stop() from another thread while spawn() runs finds no runner yet:
-        the start stops the runner once it has it, and fails."""
-        from appinfra.service import RunError
-
-        given = MagicMock()
-        given.services = {}
-        spawned = MagicMock()
-        server = _subprocess_server(runtime=given)
-
-        def spawn(_service, *, isolate):
+        def made(*_args):
             server.stop()
-            return spawned
+            return supervisor
 
-        given.spawn.side_effect = spawn
+        runtime_deps["supervisor_cls"].side_effect = made
 
-        with pytest.raises(RunError, match="stopped while starting"):
-            server.start_subprocess()
+        server.start_subprocess()
 
-        given.stop_service.assert_called_once_with(spawned, timeout=5.0)
-        given.ready.assert_not_called()
+        assert supervisor.method_calls[:2] == [call.stop(0), call.start(30.0)]
 
-    def test_stop_stops_the_service_and_its_own_runtime(self, runtime_deps):
+    def test_stop_stops_the_supervisor_and_its_own_runtime(self, runtime_deps):
         server = _subprocess_server()
         server.start_subprocess()
-        runtime = runtime_deps["runtime"]
 
         server.stop(timeout=3.0)
 
-        runtime.stop_service.assert_called_once_with(
-            runtime.spawn.return_value, timeout=3.0
-        )
-        runtime.shutdown.assert_called_once_with(timeout=3.0)
-        assert server._runner is None
+        runtime_deps["supervisor"].stop.assert_called_once_with(3.0)
+        runtime_deps["runtime"].shutdown.assert_called_once_with(timeout=3.0)
+        assert server._own_runtime is None
 
     def test_stop_leaves_a_given_runtime_running(self, runtime_deps):
         given = MagicMock()
@@ -404,26 +313,23 @@ class TestServerSubprocessMode:
 
         server.stop()
 
-        given.stop_service.assert_called_once()
+        runtime_deps["supervisor"].stop.assert_called_once()
         given.shutdown.assert_not_called()
 
-    def test_a_failed_service_stop_still_stops_its_own_runtime(self, runtime_deps):
-        runtime = runtime_deps["runtime"]
-        runtime.stop_service.side_effect = TimeoutError("outlived its kill")
+    def test_a_failed_stop_still_stops_its_own_runtime(self, runtime_deps):
+        runtime_deps["supervisor"].stop.side_effect = TimeoutError("outlived its kill")
         server = _subprocess_server()
         server.start_subprocess()
 
         with pytest.raises(TimeoutError):
             server.stop()
 
-        runtime.shutdown.assert_called_once()
-        assert server._runner is None  # it went with the runtime
+        runtime_deps["runtime"].shutdown.assert_called_once()
 
-    def test_a_failed_service_stop_is_the_error_raised(self, runtime_deps):
+    def test_a_failed_stop_is_the_error_raised(self, runtime_deps):
         """Its own runtime's stop failing too does not replace it."""
-        runtime = runtime_deps["runtime"]
-        runtime.stop_service.side_effect = TimeoutError("outlived its kill")
-        runtime.shutdown.side_effect = TaskStopError(())
+        runtime_deps["supervisor"].stop.side_effect = TimeoutError("outlived its kill")
+        runtime_deps["runtime"].shutdown.side_effect = TaskStopError(())
         server = _subprocess_server()
         server.start_subprocess()
 
@@ -431,8 +337,7 @@ class TestServerSubprocessMode:
             server.stop()
 
     def test_its_own_runtimes_failed_stop_is_raised(self, runtime_deps):
-        runtime = runtime_deps["runtime"]
-        runtime.shutdown.side_effect = TaskStopError(())
+        runtime_deps["runtime"].shutdown.side_effect = TaskStopError(())
         server = _subprocess_server()
         server.start_subprocess()
 
@@ -440,10 +345,11 @@ class TestServerSubprocessMode:
             server.stop()
 
     def test_a_failed_stop_in_a_given_runtime_is_retried(self, runtime_deps):
-        """The child outlived its kill: the server keeps its runner, and a
-        later stop() asks the runtime to stop it again."""
+        """The child outlived its kill: the server keeps its supervisor, and a
+        later stop() asks it again."""
         given = MagicMock()
-        given.stop_service.side_effect = [TimeoutError("outlived its kill"), None]
+        supervisor = runtime_deps["supervisor"]
+        supervisor.stop.side_effect = [TimeoutError("outlived its kill"), None]
         server = _subprocess_server(runtime=given)
         server.start_subprocess()
 
@@ -451,18 +357,12 @@ class TestServerSubprocessMode:
             server.stop()
         server.stop()
 
-        spawned = given.spawn.return_value
-        assert given.stop_service.call_args_list == [
-            call(spawned, timeout=5.0),
-            call(spawned, timeout=5.0),
-        ]
-        assert server._runner is None
+        assert supervisor.stop.call_args_list == [call(5.0), call(5.0)]
         given.shutdown.assert_not_called()
 
     def test_stop_in_a_coroutine_is_refused_and_stops_nothing(self, runtime_deps):
-        """It would block the event loop: refused before the service or the
-        runtime is asked to stop, naming the way off the loop."""
-        runtime = runtime_deps["runtime"]
+        """It would block the event loop: refused before anything is asked
+        to stop, naming the way off the loop."""
         server = _subprocess_server()
         server.start_subprocess()
 
@@ -471,9 +371,8 @@ class TestServerSubprocessMode:
 
         with pytest.raises(RuntimeError, match="to_thread"):
             asyncio.run(stops())
-        runtime.stop_service.assert_not_called()
-        runtime.shutdown.assert_not_called()
-        assert server._runner is runtime.spawn.return_value
+        runtime_deps["supervisor"].stop.assert_not_called()
+        runtime_deps["runtime"].shutdown.assert_not_called()
 
     def test_start_in_a_coroutine_is_refused_and_starts_nothing(self, runtime_deps):
         """Its wait for the server to come up would block the event loop."""
@@ -486,18 +385,15 @@ class TestServerSubprocessMode:
             asyncio.run(starts())
         runtime_deps["runtime_cls"].assert_not_called()
 
-    @pytest.mark.parametrize("given", [True, False])
-    def test_a_negative_stop_timeout_changes_nothing(self, runtime_deps, given):
-        runtime = MagicMock() if given else runtime_deps["runtime"]
-        server = _subprocess_server(runtime=runtime if given else None)
+    def test_a_negative_stop_timeout_changes_nothing(self, runtime_deps):
+        server = _subprocess_server()
         server.start_subprocess()
 
         with pytest.raises(ValueError, match="negative"):
             server.stop(timeout=-1.0)
 
-        runtime.stop_service.assert_not_called()
-        runtime.shutdown.assert_not_called()
-        assert server._runner is runtime.spawn.return_value
+        runtime_deps["supervisor"].stop.assert_not_called()
+        runtime_deps["runtime"].shutdown.assert_not_called()
 
     def test_stop_does_nothing_if_not_started(self, runtime_deps):
         server = _subprocess_server()
@@ -515,16 +411,14 @@ class TestServerRun:
         return _subprocess_server()
 
     def test_process_is_the_current_runs(self, server):
-        runner = MagicMock()
-        server._runner = runner
+        supervisor = _supervised(server, running=True)
 
-        assert server.process is runner.task.process
+        assert server.process is supervisor.task.process
 
     def test_no_task_no_process(self, server):
-        """Between a crash and its restart, or in setup: no subprocess."""
-        runner = MagicMock()
-        runner.task = None
-        server._runner = runner
+        """Between a crash and its restart, or before the first: no subprocess."""
+        supervisor = _supervised(server, running=True)
+        supervisor.task = None
 
         assert server.process is None
         assert server.pid is None
@@ -532,13 +426,23 @@ class TestServerRun:
 
     @pytest.mark.parametrize("alive", [True, False])
     def test_pid_and_is_running_read_the_current_detail(self, server, alive):
-        runner = MagicMock()
-        detail = runner.task.process.detail.return_value
+        supervisor = _supervised(server, running=True)
+        detail = supervisor.task.process.detail.return_value
         detail.pid, detail.alive = 4321, alive
-        server._runner = runner
 
         assert server.pid == 4321
         assert server.is_running is alive
+
+    @pytest.mark.parametrize(("bound", "port"), [(0, 8000), (8123, 8123)])
+    def test_the_port_is_the_runs_once_it_serves(self, runtime_deps, bound, port):
+        server = _subprocess_server(ApiConfig(port=8000))
+        _supervised(server, running=True).port = bound
+
+        assert server.port == port
+
+    def test_the_subprocess_is_named_after_the_server(self, server):
+        """Two servers on OS-picked ports are told apart in process and log names."""
+        assert server.subprocess_name == "uvicorn-test"
 
 
 class TestServerValidation:
@@ -552,15 +456,6 @@ class TestServerValidation:
         )
 
         with pytest.raises(RuntimeError, match="subprocess mode"):
-            server._validate_subprocess_mode()
-
-    def test_validate_subprocess_mode_already_running(self, runtime_deps):
-        """Still among its runtime's services, starting or waiting out a
-        restart: the runtime's answer, whatever state the runner shows."""
-        server = _subprocess_server()
-        _runner(server, runtime_deps["runtime"], in_runtime=True)
-
-        with pytest.raises(RuntimeError, match="already running"):
             server._validate_subprocess_mode()
 
     def test_validate_subprocess_mode_passes(self, runtime_deps):
@@ -605,46 +500,41 @@ class TestBuildUvicornLogConfig:
 class TestServerStart:
     """Tests for server start methods."""
 
-    def test_start_returns_once_the_server_has_left_and_stops(self, runtime_deps):
-        """Blocking start() in subprocess mode waits on the runner's result():
-        once it returns, the server is stopped."""
+    def test_start_returns_once_no_run_will_follow_and_stops(self, runtime_deps):
+        """Blocking start() in subprocess mode waits on the supervisor: once
+        it returns, the server is stopped."""
         server = _subprocess_server()
-        runner = runtime_deps["runtime"].spawn.return_value
 
         with patch.object(server, "stop", wraps=server.stop) as stop:
             server.start()
 
-        runner.result.assert_called_once_with()
+        runtime_deps["supervisor"].wait.assert_called_once_with()
         stop.assert_called_once()
 
     def test_a_stop_ends_a_blocking_start_quietly(self, runtime_deps):
-        """A stop() ends the run: result() raises StoppedError, start() returns."""
-        runtime_deps["runtime"].spawn.return_value.result.side_effect = StoppedError()
+        """The runtime's stop ends the supervision: start() returns."""
+        runtime_deps["supervisor"].wait.side_effect = StoppedError()
 
         _subprocess_server().start()
 
     def test_a_server_that_failed_for_good_fails_a_blocking_start(self, runtime_deps):
         """No restart left: start() raises what the server failed with, and
         stops the server still."""
-        server = _subprocess_server()
-        runtime = runtime_deps["runtime"]
-        runtime.spawn.return_value.result.side_effect = RuntimeError("crashed")
+        runtime_deps["supervisor"].wait.side_effect = RuntimeError("crashed")
 
         with pytest.raises(RuntimeError, match="crashed"):
-            server.start()
+            _subprocess_server().start()
 
-        runtime.shutdown.assert_called_once()
+        runtime_deps["runtime"].shutdown.assert_called_once()
 
     def test_ctrl_c_while_blocking_stops_the_server(self, runtime_deps):
-        server = _subprocess_server()
-        runtime = runtime_deps["runtime"]
-        runtime.spawn.return_value.result.side_effect = KeyboardInterrupt
+        runtime_deps["supervisor"].wait.side_effect = KeyboardInterrupt
 
         with pytest.raises(KeyboardInterrupt):
-            server.start()
+            _subprocess_server().start()
 
-        runtime.stop_service.assert_called_once()
-        runtime.shutdown.assert_called_once()
+        runtime_deps["supervisor"].stop.assert_called_once()
+        runtime_deps["runtime"].shutdown.assert_called_once()
 
     def test_start_direct_mode(self, runtime_deps):
         """Test start() in direct mode."""
@@ -685,45 +575,32 @@ class TestServerStart:
             assert call_args[1]["port"] == 9000
 
 
-class TestUvicornServiceConfig:
-    """UvicornService checks its configuration when made, in the parent: its
-    setup() runs in the child."""
+class TestCheckConfig:
+    """The configuration is checked in the parent, before a run starts."""
 
     def test_rejects_multiple_workers(self):
         """workers != 1 is refused: the subprocess passes uvicorn an app object."""
         from appinfra.app.fastapi.config.uvicorn import UvicornConfig
-        from appinfra.app.fastapi.errors import ConfigError
-        from appinfra.app.fastapi.runtime.service import UvicornService
+        from appinfra.app.fastapi.runtime.child import check_config
 
-        config = ApiConfig(uvicorn=UvicornConfig(workers=4))
         with pytest.raises(ConfigError, match="workers"):
-            UvicornService(MagicMock(), "api", MagicMock(), config, MagicMock())
-
-    @pytest.mark.parametrize("port", [8000, 0])
-    def test_name_is_the_server_name_whatever_the_port(self, port: int):
-        """Two servers on OS-picked ports are told apart in process and log names."""
-        from appinfra.app.fastapi.runtime.service import UvicornService
-
-        service = UvicornService(
-            MagicMock(), "myapi", MagicMock(), ApiConfig(port=port), MagicMock()
-        )
-        assert service.name == "uvicorn-myapi"
+            check_config(ApiConfig(uvicorn=UvicornConfig(workers=4)))
 
     @pytest.mark.parametrize("port", [-1, 65536])
     def test_rejects_a_port_out_of_range(self, port: int):
-        from appinfra.app.fastapi.errors import ConfigError
-        from appinfra.app.fastapi.runtime.service import UvicornService
+        from appinfra.app.fastapi.runtime.child import check_config
 
         with pytest.raises(ConfigError, match="port"):
-            UvicornService(
-                MagicMock(), "api", MagicMock(), ApiConfig(port=port), MagicMock()
-            )
+            check_config(ApiConfig(port=port))
 
     def test_rejects_no_host(self):
-        from appinfra.app.fastapi.errors import ConfigError
-        from appinfra.app.fastapi.runtime.service import UvicornService
+        from appinfra.app.fastapi.runtime.child import check_config
 
         with pytest.raises(ConfigError, match="Host"):
-            UvicornService(
-                MagicMock(), "api", MagicMock(), ApiConfig(host=""), MagicMock()
-            )
+            check_config(ApiConfig(host=""))
+
+    @pytest.mark.parametrize("port", [0, 8000, 65535])
+    def test_accepts_a_port_in_range(self, port: int):
+        from appinfra.app.fastapi.runtime.child import check_config
+
+        check_config(ApiConfig(port=port))

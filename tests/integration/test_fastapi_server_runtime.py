@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A subprocess-mode server as an isolated service of a service Runtime: what
-the runtime's supervision means for it, through the server's public API. The
-server is given the test's runtime (with_runtime()), so its runner is read
-from rt.services and its transitions waited on through state hooks."""
+"""A subprocess-mode server as a process task of a Runtime, started again
+after a crash: what its supervision means, through the server's public API.
+The server is given the test's runtime (with_runtime())."""
 
 from __future__ import annotations
 
@@ -14,13 +13,13 @@ import signal
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.service import Runner, Runtime, State
+from appinfra.runtime import Runtime
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 
@@ -37,6 +36,8 @@ def _fastapi_available() -> bool:
 if not _fastapi_available():
     pytest.skip("FastAPI not available (may be shadowed)", allow_module_level=True)
 
+from appinfra.app.fastapi.errors import StartError  # noqa: E402  # after the skip
+
 NAME = "test-server-runtime"
 
 
@@ -52,7 +53,7 @@ async def _never_shuts_down(_app: Any) -> None:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(Logger("test-server-runtime"), name="test")
+    runtime = Runtime(Logger(NAME))
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=10.0)
@@ -80,9 +81,9 @@ def _wait_ready(server: Any) -> None:
     wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=10.0)
 
 
-def _until(condition: Any, timeout: float = 30.0) -> bool:
+def _until(condition: Callable[[], bool], timeout: float = 30.0) -> bool:
     """Poll *condition* until it holds; False once *timeout* passes. For a
-    change no event signals: a child process starting."""
+    change no event signals: a child process starting or ending."""
     deadline = time.monotonic() + timeout
     while not condition():
         if time.monotonic() >= deadline:
@@ -91,16 +92,12 @@ def _until(condition: Any, timeout: float = 30.0) -> bool:
     return True
 
 
-def _on_state(runner: Runner, state: State) -> threading.Event:
-    """An event set when *runner* next moves to *state*."""
-    reached = threading.Event()
-
-    def hook(_name: str, _old: State, new: State) -> None:
-        if new == state:
-            reached.set()
-
-    runner.on_state_change(hook)
-    return reached
+def _crash_and_wait(server: Any) -> None:
+    """Kill the server's child; return once the server sees its run ended."""
+    process = server.process
+    assert process is not None
+    crash(process)
+    assert _until(lambda: server.process is None), "the crash went unseen"
 
 
 class TestSupervision:
@@ -109,23 +106,13 @@ class TestSupervision:
         server = _build_server(rt, restart_delay=0.1).build()
         server.start_subprocess()
         try:
-            name = f"uvicorn-{NAME}"
-            runner = rt.services[name]
             first = server.pid
             process = server.process
             assert process is not None
 
             crash(process)
 
-            # A restart is a new runner; the deadline is the failure path
-            assert _until(
-                lambda: (
-                    rt.services.get(name) not in (None, runner)
-                    and rt.services[name].state == State.RUNNING
-                ),
-                30.0,
-            )
-            assert server.pid not in (None, first)
+            assert _until(lambda: server.pid not in (None, first) and server.port != 0)
             _wait_ready(server)
         finally:
             server.stop(timeout=5.0)
@@ -133,93 +120,72 @@ class TestSupervision:
     def test_a_crashed_servers_port_reads_unbound_until_it_restarts(
         self, rt: Runtime
     ) -> None:
-        """Killed, its child skips teardown(): the server reads no bound port
-        while the runtime waits to restart it."""
+        """Killed, its child binds no port: the server reads none while it
+        waits to restart it."""
         server = _build_server(rt, restart_delay=30.0).build()
         server.start_subprocess()
         try:
-            runner = rt.services[f"uvicorn-{NAME}"]
-            failed = _on_state(runner, State.FAILED)
             assert server.port != 0
-            process = server.process
-            assert process is not None
-
-            crash(process)
-
-            assert failed.wait(30.0)
+            _crash_and_wait(server)
             assert server.port == 0, "the dead child's port is not the server's"
         finally:
             server.stop(timeout=5.0)
 
-    def test_a_start_in_a_restart_backoff_is_refused(self, rt: Runtime) -> None:
-        """Crashed and waiting out its restart's backoff, the server is still
-        supervised: another start is refused, and works again once stopped."""
+    def test_a_start_in_a_restart_delay_is_refused(self, rt: Runtime) -> None:
+        """Crashed and waiting to restart, the server is still supervised:
+        another start is refused, and works again once stopped."""
         server = _build_server(rt, restart_delay=60.0).build()
         server.start_subprocess()
         try:
-            name = f"uvicorn-{NAME}"
-            runner = rt.services[name]
-            process = server.process
-            assert process is not None
-            crash(process)
-            assert _until(lambda: name not in rt.services)  # in the backoff
+            first = server.pid
+            _crash_and_wait(server)
 
             with pytest.raises(RuntimeError, match="already running"):
                 server.start_subprocess()
 
-            server.stop(timeout=5.0)  # ends the backoff
+            server.stop(timeout=5.0)  # ends the delay
             server.start_subprocess()
-            assert rt.services[name] is not runner
+            assert server.pid not in (None, first)
         finally:
             server.stop(timeout=5.0)
 
     def test_an_interrupted_server_ends_without_a_restart(self, rt: Runtime) -> None:
-        """Ctrl-C reaching the child alone ends its server cleanly: DONE, and
-        the runtime does not start it again."""
+        """Ctrl-C reaching the child alone ends its server cleanly, and it is
+        not started again: the server takes a new start."""
         server = _build_server(rt).build()
         server.start_subprocess()
         try:
-            runner = rt.services[f"uvicorn-{NAME}"]
-            done = _on_state(runner, State.DONE)
             process = server.process
             assert process is not None and server.pid is not None
 
             os.kill(server.pid, signal.SIGINT)
 
-            assert done.wait(30.0)
+            assert _until(lambda: server.process is None)
             assert process.detail().exitcode == 0
-            assert f"uvicorn-{NAME}" not in rt.services
-            assert server.process is None
+            server.start_subprocess()  # refused while supervised
         finally:
             server.stop(timeout=5.0)
 
 
 class TestStop:
-    def test_a_hung_server_is_killed(self) -> None:
+    def test_a_hung_server_is_killed(self, rt: Runtime) -> None:
         """A child that does not end within stop()'s timeout is killed, and
         stop() returns once it has ended."""
-        rt = Runtime(Logger("test-server-runtime"), name="test")
-        rt.start()
-        try:
-            server = (
-                _build_server(rt)
-                .with_on_shutdown(_never_shuts_down, name="hang")
-                .build()
-            )
-            server.start_subprocess()
-            process = server.process
-            assert process is not None
-            _wait_ready(server)
+        server = (
+            _build_server(rt).with_on_shutdown(_never_shuts_down, name="hang").build()
+        )
+        server.start_subprocess()
+        process = server.process
+        assert process is not None
+        _wait_ready(server)
 
-            server.stop(timeout=0.2)
+        server.stop(timeout=0.2)
 
-            detail = process.detail()
-            assert not detail.alive
-            assert detail.exitcode == -signal.SIGKILL
-        finally:
-            rt.shutdown(timeout=10.0)
+        detail = process.detail()
+        assert not detail.alive
+        assert detail.exitcode == -signal.SIGKILL
 
-    def test_a_blocking_start_returns_when_stopped_in_a_restart_backoff(
+    def test_a_blocking_start_returns_when_stopped_in_a_restart_delay(
         self, rt: Runtime
     ) -> None:
         """start() blocks until the server will not run again: killed, its
@@ -227,17 +193,8 @@ class TestStop:
         server = _build_server(rt, restart_delay=30.0).build()
         starter = threading.Thread(target=server.start, daemon=True)
         starter.start()
-        name = f"uvicorn-{NAME}"
-        assert _until(
-            lambda: name in rt.services and rt.services[name].state == State.RUNNING
-        ), "the server never came up"
-        runner = rt.services[name]
-        failed = _on_state(runner, State.FAILED)
-        process = server.process
-        assert process is not None
-
-        crash(process)
-        assert failed.wait(30.0)
+        assert _until(lambda: server.process is not None and server.port != 0)
+        _crash_and_wait(server)
         server.stop(timeout=5.0)
 
         starter.join(30.0)  # the timeout is the failure path
@@ -260,50 +217,50 @@ class TestStop:
         server.start()  # returns: the timeout of the suite is the failure path
 
         assert not server.is_running
-        assert f"uvicorn-{NAME}" not in rt.services
+        assert server.process is None
 
-    def test_a_stop_during_start_leaves_no_child(self, rt: Runtime) -> None:
+    def test_a_stop_during_start_leaves_no_child(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """stop() from another thread while start_subprocess() waits for the
         server: the start fails and no child is left running."""
         server = _build_server(rt).build()
-        runner_seen = threading.Event()
-        # Its Restarter runs the runner it made through _run()
-        original_run = rt._run
+        launched = threading.Event()
+        launch = server._launch  # Private: the start of a run, to stop after
 
-        def run(*args: Any, **kwargs: Any) -> Runner:
-            runner = original_run(*args, **kwargs)
-            runner_seen.set()
-            return runner
+        def launch_then_signal(*args: Any) -> Any:
+            task = launch(*args)
+            launched.set()
+            return task
 
+        monkeypatch.setattr(server, "_launch", launch_then_signal)
         stopper = threading.Thread(
-            target=lambda: runner_seen.wait(30.0) and server.stop(timeout=5.0)
+            target=lambda: launched.wait(30.0) and server.stop(timeout=5.0)
         )
         stopper.start()
         try:
-            rt._run = run  # type: ignore[method-assign]
-            with pytest.raises(Exception):  # noqa: B017  # whichever ready() raises
+            with pytest.raises(StartError, match="stopped while starting"):
                 server.start_subprocess()
         finally:
-            rt._run = original_run  # type: ignore[method-assign]
             stopper.join(30.0)
 
         assert not server.is_running
-        assert f"uvicorn-{NAME}" not in rt.services
+        assert server.process is None
 
 
 class TestFailedStart:
     def test_a_server_that_cannot_bind_fails_its_start(self, rt: Runtime) -> None:
         """Its port taken, the server's child fails to start: start_subprocess()
-        raises, and with no restart allowed nothing is left in the runtime."""
+        raises, and nothing is left running."""
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
             taken.bind(("127.0.0.1", 0))
             taken.listen()
             port = taken.getsockname()[1]
             server = _build_server(rt, port=port, auto_restart=False).build()
 
-            with pytest.raises(Exception) as raised:  # noqa: B017
+            with pytest.raises(StartError) as raised:
                 server.start_subprocess()
 
         assert f"uvicorn-{NAME}" in str(raised.value)
         assert not server.is_running
-        assert f"uvicorn-{NAME}" not in rt.services
+        assert server.process is None
