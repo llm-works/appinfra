@@ -94,7 +94,8 @@ class Scheduler:
         *hooks* is called in every worker process.
 
         Raises:
-            TypeError: If *hooks* cannot be pickled to a worker.
+            TypeError: If *hooks* are ``async def`` or cannot be pickled to a
+                worker.
         """
         self._lg: Logger = LoggerFactory.derive(rt.lg, name)
         self._rt = rt
@@ -551,8 +552,9 @@ def _fixed(hooks: Hooks) -> Hooks:
     TypeError if one is a coroutine function, or they cannot be pickled to a
     worker."""
     for name in ("on_worker_setup", "on_worker_shutdown"):
-        # Called, never awaited: its body would never run
-        if inspect.iscoroutinefunction(getattr(type(hooks), name)):
+        # Called, never awaited: its body would never run. Read from the
+        # instance, which may hold one of its own
+        if inspect.iscoroutinefunction(getattr(hooks, name)):
             raise TypeError(
                 f"hooks are called as functions: {name} is a coroutine function"
             )

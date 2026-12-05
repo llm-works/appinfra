@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextvars
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -151,6 +151,17 @@ class AsyncSetup(SchedulerHooks):
 class AsyncShutdown(SchedulerHooks):
     async def on_worker_shutdown(self, worker: WorkerInfo) -> None:  # type: ignore[override]
         """Never awaited."""
+
+
+async def asetup(worker: WorkerInfo) -> None:
+    """Never awaited."""
+
+
+def async_on_the_instance() -> SchedulerHooks:
+    """Hooks whose setup is a coroutine function set on the instance."""
+    hooks = SchedulerHooks()
+    hooks.on_worker_setup = asetup  # type: ignore[method-assign,assignment]
+    return hooks
 
 
 class HoldsALambda(SchedulerHooks):
@@ -333,8 +344,12 @@ class TestTheHooks:
         with pytest.raises(TypeError, match="pickled to its workers"):
             Scheduler(rt, hooks=HoldsALambda())
 
-    @pytest.mark.parametrize("hooks", [AsyncSetup, AsyncShutdown])
-    def test_async_hooks_are_refused(self, rt: Runtime, hooks: type) -> None:
+    @pytest.mark.parametrize(
+        "hooks", [AsyncSetup, AsyncShutdown, async_on_the_instance]
+    )
+    def test_async_hooks_are_refused(
+        self, rt: Runtime, hooks: Callable[[], SchedulerHooks]
+    ) -> None:
         """A coroutine function is called, never awaited: it would do nothing."""
         with pytest.raises(TypeError, match="coroutine function"):
             Scheduler(rt, hooks=hooks())

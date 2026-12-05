@@ -16,7 +16,8 @@ class WorkerInfo:
     id: int
     dedicated: bool  # started for one spawn(process=True) job, which alone runs on it
     # Ending by a stop, not retiring: its waits end at once, and its tasks are
-    # stopping. False in on_worker_setup()
+    # stopping. As the call starts: a stop can still come during it. False in
+    # on_worker_setup()
     stopping: bool
 
 
@@ -46,7 +47,8 @@ class Hooks:
 
         On a stop (``worker.stopping``) it runs with the worker's stop set: a
         wait in it raises StoppedError at once, and the tasks the setup
-        spawned are already stopping.
+        spawned are already stopping. ``stopping`` is as the call starts: a
+        stop can still come during it.
         """
 
 

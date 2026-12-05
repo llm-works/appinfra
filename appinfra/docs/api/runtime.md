@@ -1035,7 +1035,7 @@ scheduler's decisions alone.
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
 | `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
-| `SchedulerHooks`, `WorkerInfo` | what a scheduler calls in each worker process: `on_worker_setup`, `on_worker_shutdown`; the worker's `id` and `dedicated` |
+| `SchedulerHooks`, `WorkerInfo` | what a scheduler calls in each worker process: `on_worker_setup`, `on_worker_shutdown`; the worker's `id`, `dedicated` and `stopping` |
 
 ## See Also
 

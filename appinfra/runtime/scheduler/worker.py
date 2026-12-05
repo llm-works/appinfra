@@ -196,7 +196,10 @@ def work(
     # A runner's failure raises here with other jobs still running: no
     # shutdown call then, as for a killed worker
     stopped = _serve(me, wid, lanes, control, events, slots)
-    ending = dataclasses.replace(worker, stopping=stopped is not None)
+    # Runners that drained closed lanes end without the stop, which may be
+    # set by then: the token tells, as the call starts
+    stopping = stopped is not None or me.token.is_set()
+    ending = dataclasses.replace(worker, stopping=stopping)
     _shut_down(hooks, ending, me.lg)
     if stopped is not None:
         raise stopped
