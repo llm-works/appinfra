@@ -198,6 +198,18 @@ class TestTree:
         assert seen[2:] == ["k torn", "p torn"]
         assert parent.state == State.DONE
 
+    def test_shutdown_stops_a_child_before_a_root_it_depends_on(
+        self, services, lg, log
+    ):
+        """The provider started after the parent: last started, it would stop
+        first, while the parent's child still uses it."""
+        kid = Node(lg, "kid", log, deps=("provider",))
+        services.spawn(Node(lg, "parent", log, kids=(kid,)))
+        services.spawn(leaf(lg, "provider", log))
+        assert sorted(lines(log, 3)) == ["kid up", "parent up", "provider up"]
+        services.close()
+        assert lines(log, 3) == ["kid torn", "parent torn", "provider torn"]
+
     def test_grandchildren_stop_before_their_parent(self, services, lg, log):
         """Torn down from the leaf up, as close() stops the root."""
         kid = Node(lg, "k", log, (leaf(lg, "g", log),))

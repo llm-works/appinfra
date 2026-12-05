@@ -7,6 +7,7 @@ at a time, from one inbox. Nothing else writes that state, so nothing locks it."
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -29,7 +30,6 @@ from .registry import Registry
 from .state import State
 from .verdicts import (
     NEVER_STARTED,
-    UP,
     came_up,
     final,
     lost,
@@ -78,7 +78,19 @@ class Manager:
         elif message.reply is None:
             self._ops[message.op](*message.args)
         else:
-            self._ops[message.op](*message.args, message.reply)
+            self._call(message.op, message.args, message.reply)
+
+    def _call(self, op: Op, args: tuple[Any, ...], reply: Reply) -> None:
+        """Call *op*, which answers *reply*; one that raises, a service's own
+        code failing in it say, answers with that error, and the manager goes on."""
+        try:
+            self._ops[op](*args, reply)
+        except Exception as e:
+            self._lg.warning(
+                "services request failed", extra={"op": op.value, "exception": e}
+            )
+            with contextlib.suppress(RuntimeError):  # it answered before it raised
+                self._answer(reply, error=e)
 
     async def run(self) -> None:
         """Take messages until a shutdown has stopped every service, or a stop."""
@@ -264,6 +276,7 @@ class Manager:
     ) -> None:
         """*record* leaves in *state*: every reply due is answered."""
         record.state, record.result, record.error = state, result, error
+        record.error_tb = None if error is None else error.__traceback__
         record.left = True
         self._registry.remove(record)
         self._order.pop(record, None)
@@ -271,7 +284,7 @@ class Manager:
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)
         for reply in record.on_result:
-            self._answer(reply, result, error)
+            self._answer(reply, result, record.raised_error())
         for reply in record.on_left:
             self._answer(reply)
         for reply in record.on_up:
@@ -345,7 +358,7 @@ class Manager:
         if record is None:
             return
         if record.left:
-            self._answer(reply, record.result, record.error)
+            self._answer(reply, record.result, record.raised_error())
             return
         self._await(record.on_result, reply, timeout, not_ended(record))
 
@@ -354,7 +367,7 @@ class Manager:
         record = self._find(key, reply)
         if record is None:
             return
-        if record.left or record.state in UP:
+        if record.left or record.state == State.RUNNING:
             self._answer_up(reply, record)
             return
         why = functools.partial(not_up, record)
@@ -423,16 +436,26 @@ class Manager:
         self._next_stop()
 
     def _next_stop(self) -> None:
-        """Stop the last started live service; end once there is none."""
+        """Stop the last started live service that no live service depends on,
+        children included; end once there is none."""
         assert self._closing is not None
         timeout, reply = self._closing
-        self._target = target = next(reversed(self._order), None)
+        self._target = target = self._last_unneeded()
         if target is None:
             self._ended = True
             self._answer(reply)
             return
         self._tell(target)
         self._after(timeout, functools.partial(self._overdue, target))
+
+    def _last_unneeded(self) -> Record | None:
+        """The last started live service no live one depends on: a child that
+        does keeps its dependency up until its parent stops. The last started,
+        if every one has a dependent; None if none is live."""
+        for record in reversed(self._order):
+            if not self._registry.has_dependents(record):
+                return record
+        return next(reversed(self._order), None)
 
     def _overdue(self, target: Record) -> None:
         """The service a shutdown waits for did not stop in time: go on without it."""

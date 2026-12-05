@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Service errors cross process boundaries: an isolated service's process
-reports its errors to the parent pickled."""
+"""Service errors cross process boundaries: a service in a Scheduler worker
+ends with its error pickled back to the manager's process."""
 
 import pickle
 
@@ -12,10 +12,8 @@ from appinfra.service import (
     CycleError,
     DependencyNotRunningError,
     HealthTimeoutError,
-    InvalidTransitionError,
     RunError,
     SetupError,
-    State,
 )
 
 ERRORS = [
@@ -23,7 +21,6 @@ ERRORS = [
     RunError("svc", "exited during startup"),
     HealthTimeoutError("svc", 1.5),
     DependencyNotRunningError("api", "db"),
-    InvalidTransitionError("svc", State.CREATED, State.RUNNING),
     CycleError(["a", "b"]),
 ]
 

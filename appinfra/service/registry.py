@@ -9,7 +9,7 @@ import itertools
 import weakref
 
 from ..runtime import Task
-from .base import Service
+from .base import AsyncService, ScheduledService, Service
 from .errors import CycleError
 from .messages import Record
 from .state import State
@@ -32,9 +32,14 @@ class Registry:
             weakref.WeakKeyDictionary()
         )
         self._waiting: dict[Record, None] = {}  # on dependencies, in order
+        # By name: how many live services depend on it, children included
+        self._dependents: dict[str, int] = {}
 
     def refusal(self, service: Service) -> Exception | None:
         """Why *service* may not be taken in; None if it may."""
+        wrong_kind = _kind_refusal(service)
+        if wrong_kind is not None:
+            return wrong_kind
         if service.name in self._names:
             return ValueError(f"service '{service.name}' is running already")
         left_running = self._lost.get(service)
@@ -46,9 +51,12 @@ class Registry:
 
     def add(self, service: Service, parent: Record | None) -> Record:
         """Take *service* in: a new record, waiting if a dependency does not run."""
-        record = Record(next(self._keys), service, service.name, parent)
+        depends_on = tuple(service.depends_on)
+        record = Record(next(self._keys), service, service.name, parent, depends_on)
         self._names[record.name] = self._live[record.key] = record
         self._held[record.key] = record
+        for dep in record.depends_on:
+            self._dependents[dep] = self._dependents.get(dep, 0) + 1
         record.waiting_on = self._first_missing(service)
         if record.waiting_on is not None:
             self._waiting[record] = None
@@ -58,6 +66,16 @@ class Registry:
         """*record* has left: its name is free again."""
         del self._names[record.name], self._live[record.key]
         self._waiting.pop(record, None)
+        for dep in record.depends_on:
+            count = self._dependents[dep] - 1
+            if count:
+                self._dependents[dep] = count
+            else:
+                del self._dependents[dep]
+
+    def has_dependents(self, record: Record) -> bool:
+        """True while a live service depends on *record*'s name."""
+        return record.name in self._dependents
 
     def lose(self, record: Record) -> None:
         """Remember that *record*'s service was left running on its thread."""
@@ -120,3 +138,15 @@ class Registry:
             deps = self._names[name].service.depends_on
             stack.extend((dep, [*path, dep]) for dep in deps)
         return None
+
+
+def _kind_refusal(service: object) -> TypeError | None:
+    """Why *service* is no service that can run; None if it can."""
+    if not isinstance(service, Service):
+        return TypeError(f"{type(service).__name__} is not a Service")
+    if isinstance(service, ScheduledService):
+        if isinstance(service, AsyncService):
+            return TypeError("a ScheduledService cannot be an AsyncService")
+        if type(service).run is not ScheduledService.run:
+            return TypeError("a ScheduledService implements tick(), not run()")
+    return None

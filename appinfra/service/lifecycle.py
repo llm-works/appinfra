@@ -15,7 +15,7 @@ from typing import Any
 
 from ..runtime import Chan, Scope, StoppedError, this_task
 from .base import _SPAWNER, AsyncService, Service
-from .errors import SetupError
+from .errors import RunError, SetupError
 from .handles import Handle
 from .messages import Op, aask, ask, atell, task_name, tell
 from .monitor import unwatch, watch
@@ -36,7 +36,11 @@ def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) 
         if _up_now(service, key, inbox):
             tell(inbox, Op.MOVED, key, State.RUNNING)
         # Leaving the scope stops the children and waits for each: before teardown
-        with Scope(this_task()) as scope, _spawning(ChildSpawner(key, inbox, scope)):
+        with (
+            Scope(this_task()) as scope,
+            _spawning(ChildSpawner(key, inbox, scope)),
+            _stops_given(service),
+        ):
             return _unless_stopped(service, service.run())
     finally:
         _unwatch(service)
@@ -60,7 +64,7 @@ async def run_async(
             await atell(inbox, Op.MOVED, key, State.RUNNING)
         # As run_sync(); a cancel of the run is raised once the children ended
         async with Scope(this_task()) as scope:
-            with _spawning(ChildSpawner(key, inbox, scope)):
+            with _spawning(ChildSpawner(key, inbox, scope)), _stops_given(service):
                 return _unless_stopped(service, await service.run())
     finally:
         _unwatch(service)  # an unbounded send: never waits on the loop
@@ -75,6 +79,18 @@ def _setup(service: Service) -> None:
         raise
     except Exception as e:
         raise SetupError.of(service.name, e) from e
+
+
+@contextlib.contextmanager
+def _stops_given(service: Service) -> Iterator[None]:
+    """Let a StoppedError out of the run only once the run was told to stop:
+    one from another service's wait, let through, fails the run."""
+    try:
+        yield
+    except StoppedError as e:
+        if service.stopping.is_set():
+            raise
+        raise RunError(service.name, f"raised a stop it was not given: {e}") from e
 
 
 def _unless_stopped(service: Service, result: Any) -> Any:
