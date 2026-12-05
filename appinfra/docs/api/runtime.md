@@ -773,6 +773,9 @@ def serve(listener: Listener) -> None:
   `aclose()` or `async with` that is killed (`Task.kill()`) kills them and raises at once; a
   thread owner is declared lost, as any thread is, and its tasks, cancelled by the close, are
   not killed
+- a close first waits for a spawn under way to return, and `timeout` does not cut that wait
+  short. It is the spawner's own `spawn()`, which returns at once, except in a process task's
+  child when it has to ask the root runtime for a range of [task ids](#configuration)
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost and dropped from `tasks`

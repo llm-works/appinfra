@@ -117,7 +117,7 @@ class Pool:
         """Spawn the task a slot was taken for, *on* it or on the pool's
         spawner; the slot goes back as it ends, or if the spawn fails."""
         try:
-            task = (on or self._spawner).spawn(
+            task = (self._spawner if on is None else on).spawn(
                 fn, *args, name=name, done=done, process=process, derive_lg=derive_lg
             )
         except BaseException:
