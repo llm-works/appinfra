@@ -10,17 +10,17 @@ to them on a process Chan, as lines."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+import contextvars
+import threading
 from typing import Any
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, Runtime, Scheduler
-from appinfra.service import AsyncService, Service, Services
+from appinfra.runtime import Chan, StoppedError
+from appinfra.service import AsyncService, Service
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.state import State
-from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take, a worker's start included
 DUE = 30.0
@@ -137,6 +137,67 @@ class Watches(Service):
         self.stopping.wait()
 
 
+class SpawnsLate(Node):
+    """Tries to spawn once its run is told to stop; logs what that raised."""
+
+    def run(self) -> None:
+        self._log.send(f"{self._name} up")
+        self.stopping.wait()
+        try:
+            self.spawn(leaf(self._lg, "never", self._log))
+        except StoppedError:
+            # In an empty context, off the stopped token, which ends a Chan wait
+            contextvars.Context().run(self._log.send, "stopped run refused")
+
+
+class SpawnsFromAThread(Node):
+    """Tries to spawn from a plain thread its run starts; logs what that raised."""
+
+    def run(self) -> None:
+        def spawn() -> None:
+            try:
+                self.spawn(leaf(self._lg, "never", self._log))
+            except RuntimeError as e:
+                self._log.send(f"thread refused: {'not in a runtime' in str(e)}")
+
+        thread = threading.Thread(target=spawn)
+        thread.start()
+        thread.join(DUE)
+        self.stopping.wait()
+
+
+class SpawnsBlockingOnTheLoop(AsyncNode):
+    """Calls the blocking spawn() on the loop; logs whether the error names
+    aspawn(), the call to make there."""
+
+    async def run(self) -> None:
+        try:
+            self.spawn(leaf(self._lg, "never", self._log))
+        except RuntimeError as e:
+            await self._log.asend(f"loop refused: {'aspawn' in str(e)}")
+        await asyncio.Event().wait()
+
+
+class AwaitsItsKids(AsyncService):
+    """Awaits one kid's result, then stops another: aresult() and astop()."""
+
+    def __init__(self, lg: Logger, log: Chan[str]) -> None:
+        self._lg, self._log = lg, log
+
+    @property
+    def name(self) -> str:
+        return "awaits"
+
+    async def run(self) -> None:
+        done = await self.aspawn(Node(self._lg, "done", self._log, returns=True))
+        await self._log.asend(f"result {await done.aresult(DUE)}")
+        parked = await self.aspawn(leaf(self._lg, "parked", self._log))
+        await parked.aready(DUE)
+        await parked.astop(DUE)  # returns once the kid has left
+        await self._log.asend("parked stopped")
+        await asyncio.Event().wait()
+
+
 class SpawnsInSetup(Node):
     """Tries to spawn from its setup(); logs what that raised."""
 
@@ -145,27 +206,6 @@ class SpawnsInSetup(Node):
             self.spawn(Node(self._lg, "never", self._log))
         except RuntimeError:
             self._log.send("setup refused")
-
-
-@pytest.fixture
-def lg() -> Logger:
-    """A real logger, which a worker process can carry."""
-    return quiet_lg()
-
-
-@pytest.fixture(params=["runtime", "scheduler"])
-def services(request: pytest.FixtureRequest, lg: Logger) -> Iterator[Services]:
-    """Services on the runtime itself, or on a Scheduler's workers."""
-    with Runtime(lg) as rt:
-        on = rt if request.param == "runtime" else Scheduler(rt)
-        with Services(lg, rt, on=on, stop_timeout=DUE) as services:
-            yield services
-
-
-@pytest.fixture
-def log() -> Chan[str]:
-    """The Chan the services log on."""
-    return Chan(None)
 
 
 def lines(log: Chan[str], n: int) -> list[str]:
@@ -241,6 +281,42 @@ class TestTree:
         """Service.spawn() in setup() raises RuntimeError."""
         services.spawn(SpawnsInSetup(lg, "p", log)).ready(DUE)
         assert lines(log, 2) == ["setup refused", "p up"]
+
+    def test_a_run_told_to_stop_cannot_spawn(self, services, lg, log):
+        """StoppedError, as from its other waits."""
+        parent = services.spawn(SpawnsLate(lg, "p", log))
+        assert lines(log, 1) == ["p up"]
+        parent.stop(DUE)
+        assert lines(log, 1) == ["stopped run refused"]
+
+    def test_a_plain_thread_the_run_started_cannot_spawn(self, services, lg, log):
+        """It has no spawner: RuntimeError, saying the service is not in a runtime."""
+        services.spawn(SpawnsFromAThread(lg, "p", log))
+        assert lines(log, 1) == ["thread refused: True"]
+
+    def test_the_blocking_spawn_is_refused_on_the_loop(self, services, lg, log):
+        """RuntimeError, naming aspawn(), the call to await there."""
+        services.spawn(SpawnsBlockingOnTheLoop(lg, "p", log, ()))
+        assert lines(log, 1) == ["loop refused: True"]
+
+    def test_an_async_parent_awaits_a_kids_result_and_stops_another(
+        self, services, lg, log
+    ):
+        services.spawn(AwaitsItsKids(lg, log))
+        assert lines(log, 6) == [
+            "done up",
+            "done torn",  # torn down before it leaves, and its result is read
+            "result done",
+            "parked up",
+            "parked torn",
+            "parked stopped",
+        ]
+
+
+def test_a_service_outside_a_runtime_cannot_spawn(lg: Logger) -> None:
+    """Never spawned, it has no spawner: RuntimeError."""
+    with pytest.raises(RuntimeError, match="not in a runtime"):
+        leaf(lg, "p", Chan(None)).spawn(leaf(lg, "kid", Chan(None)))
 
     def test_a_childs_name_must_be_free(self, services, lg, log):
         """A kid named as a live service is refused; its parent's run fails."""

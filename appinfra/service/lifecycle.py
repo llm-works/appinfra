@@ -137,6 +137,10 @@ class ChildSpawner:
 
     def spawn(self, parent: Service, child: Service, isolate: bool) -> Handle:
         """Have the manager take *child* in, then start its task."""
+        if _on_a_loop():
+            raise RuntimeError(
+                "spawn() would block the event loop; await aspawn() there"
+            )
         self._check(isolate)
         key = ask(self._inbox, Op.ADMIT, self._key, child)
         try:
@@ -171,6 +175,15 @@ class ChildSpawner:
             job, child, key, self._inbox, gated, name=name, done=self._inbox
         )
         return Handle(self._inbox, key, child.name, task, None)
+
+
+def _on_a_loop() -> bool:
+    """True if the caller runs on an event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 @contextlib.contextmanager
