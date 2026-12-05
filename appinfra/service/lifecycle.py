@@ -90,7 +90,7 @@ def _up_now(service: Service, key: int, inbox: Chan[Any]) -> bool:
     if type(service).is_healthy is Service.is_healthy:
         return True
     task = this_task()
-    task.spawn(poll_health, service, key, inbox, name=f"{service.name}/health")
+    task.spawn(poll_health, service, key, inbox, name="health")
     return False
 
 

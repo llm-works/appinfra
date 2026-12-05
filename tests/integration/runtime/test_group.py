@@ -17,7 +17,7 @@ import pytest
 
 from appinfra.runtime import Group, Runtime, StoppedError, Task, this_task
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service.runner import wait_until
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0

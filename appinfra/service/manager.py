@@ -6,9 +6,10 @@ at a time, from one inbox. Nothing else writes that state, so nothing locks it."
 
 from __future__ import annotations
 
+import asyncio
 import functools
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..log import Logger
 from ..runtime import (
@@ -25,7 +26,6 @@ from .lifecycle import run_async, run_sync
 from .messages import Call, Op, Record, Reply, key_of, task_name
 from .registry import Registry
 from .state import State
-from .timers import Timers
 from .verdicts import (
     NEVER_STARTED,
     UP,
@@ -39,6 +39,13 @@ from .verdicts import (
 )
 
 
+class Deadline(NamedTuple):
+    """A deadline that has passed: the manager calls *fn*, which checks
+    whether it still applies."""
+
+    fn: Callable[[], None]
+
+
 class Manager:
     """What the manager task runs; built by Services, run by its task."""
 
@@ -46,7 +53,7 @@ class Manager:
         self._lg = lg
         self._on = on
         self._inbox = inbox
-        self._timers = Timers()
+        self._deadlines: set[asyncio.TimerHandle] = set()  # not passed yet
         self._registry = Registry()
         self._order: dict[Record, None] = {}  # started and live, in start order
         # A shutdown under way: each service's stop timeout, and its reply
@@ -58,10 +65,12 @@ class Manager:
             op: getattr(self, op.value) for op in Op
         }
 
-    def _act(self, message: Call | TaskDone) -> None:
-        """Act on one message: a task's end, or a call of one of the ops."""
+    def _act(self, message: Call | TaskDone | Deadline) -> None:
+        """Act on one message: a task's end, a deadline, or a call of an op."""
         if isinstance(message, TaskDone):
             self._task_ended(message)
+        elif isinstance(message, Deadline):
+            message.fn()
         elif message.reply is None:
             self._ops[message.op](*message.args)
         else:
@@ -71,14 +80,7 @@ class Manager:
         """Take messages until a shutdown has stopped every service, or a stop."""
         try:
             while not self._ended:
-                self._timers.fire()
-                if self._ended:  # a deadline ended the shutdown: no message will
-                    break
-                try:
-                    message = await self._inbox.arecv(timeout=self._timers.wait())
-                except TimeoutError:
-                    continue
-                self._act(message)
+                self._act(await self._inbox.arecv())
         except Exception as e:
             self._lg.warning("services manager failed", extra={"exception": e})
             raise
@@ -87,6 +89,9 @@ class Manager:
 
     def _close(self) -> None:
         """Refuse what was asked and not answered: the manager has ended."""
+        for deadline in self._deadlines:  # one passing now would send to a closed inbox
+            deadline.cancel()
+        self._deadlines.clear()
         self._inbox.close()
         error = NotRunningError("services are closed")
         while True:
@@ -99,6 +104,17 @@ class Manager:
         for record in self._registry.records():
             for reply in record.replies():
                 self._answer(reply, error=error)
+
+    def _after(self, delay: float, fn: Callable[[], None]) -> None:
+        """Have *fn* called *delay* seconds on, as a message: on the manager's
+        loop, between two others."""
+
+        def passed() -> None:
+            self._deadlines.discard(handle)
+            self._inbox.send(Deadline(fn))  # unbounded: never waits on the loop
+
+        handle = asyncio.get_running_loop().call_later(delay, passed)
+        self._deadlines.add(handle)
 
     def _answer(
         self, reply: Reply, value: Any = None, error: BaseException | None = None
@@ -285,7 +301,7 @@ class Manager:
         self._tell(record)
         if timeout is not None:
             overdue = functools.partial(self._stop_overdue, record, timeout, reply)
-            self._timers.after(timeout, overdue)
+            self._after(timeout, overdue)
 
     def _stop_overdue(self, record: Record, timeout: float, reply: Reply) -> None:
         """A stop()'s timeout: unless the service left in time, give up on it,
@@ -356,7 +372,7 @@ class Manager:
         if timeout is not None:
             judge = functools.partial(why, timeout)  # judged as it expires
             expire = functools.partial(self._expire, due, reply, judge)
-            self._timers.after(timeout, expire)
+            self._after(timeout, expire)
 
     def _expire(
         self, due: list[Reply], reply: Reply, why: Callable[[], Exception]
@@ -409,7 +425,7 @@ class Manager:
             self._answer(reply)
             return
         self._tell(target)
-        self._timers.after(timeout, functools.partial(self._overdue, target))
+        self._after(timeout, functools.partial(self._overdue, target))
 
     def _overdue(self, target: Record) -> None:
         """The service a shutdown waits for did not stop in time: go on without it."""
