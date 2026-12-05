@@ -282,6 +282,53 @@ class TestClose:
         finally:
             release.set()
 
+    def test_async_with_left_on_a_kill_kills_what_is_left(self, rt: Runtime) -> None:
+        """Killed in the block: the close kills at once, with no wait for a
+        task deaf to its stop."""
+        entered, release = threading.Event(), threading.Event()
+        children: list[Task] = []
+
+        async def owner() -> None:
+            async with Scope(rt) as scope:
+                children.append(scope.spawn(stubborn, entered, release))
+                await asyncio.Event().wait()  # until killed
+
+        try:
+            task = rt.spawn(owner)
+            assert entered.wait(DUE)
+            task.kill()
+            assert task.join(DUE)
+            assert children[0].lost
+        finally:
+            release.set()
+
+    def test_a_stop_after_an_asyncio_cancel_is_still_a_stop(self, rt: Runtime) -> None:
+        """A cancel from asyncio itself, an outer timeout's say, still pending
+        as the block is left, does not make the owner's stop a kill."""
+        stopped, release = threading.Event(), threading.Event()
+        children: list[Task] = []
+
+        async def owner() -> None:
+            async with Scope(rt) as scope:
+                children.append(scope.spawn(held_once_stopped, stopped, release))
+                asyncio.current_task().cancel()  # type: ignore[union-attr]
+                await asyncio.sleep(0)  # raises it, as an expired timeout does
+
+        async def noop() -> None:
+            pass
+
+        try:
+            task = rt.spawn(owner)
+            assert stopped.wait(DUE)  # the close has begun
+            task.cancel()
+            # The loop runs callbacks in order: the owner has taken its stop
+            # once a task spawned after it has run
+            rt.spawn(noop).wait(DUE)
+            assert not children[0].lost
+        finally:
+            release.set()
+        assert task.join(DUE)
+
     def test_aclose_killed_with_no_cancel_before_kills_what_is_left(
         self, rt: Runtime
     ) -> None:

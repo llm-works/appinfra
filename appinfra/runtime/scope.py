@@ -14,6 +14,7 @@ from types import TracebackType
 from typing import Any, TypeVar
 
 from .chan import Chan, ClosedError
+from .core.loop import was_killed
 from .core.task import Spawner, Task, TaskDone, _Running, _running
 from .deadline import _deadline, _left
 
@@ -123,8 +124,8 @@ class Scope:
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile. A cancel of the
         caller, its stop, waits on and is raised after; a second, its kill,
-        kills the tasks left and is raised at once. Cancels the caller had
-        before the call count, as one that leaves an async with.
+        kills the tasks left and is raised at once. A runtime task's kill is
+        one however it comes, before the call or as its first cancel.
 
         Raises:
             RuntimeError: From one of the scope's own tasks, once every task
@@ -177,9 +178,9 @@ class Scope:
         """Await *work* to its end through a first cancel of the caller, its
         stop, then raise that; a second, its kill, kills the tasks left, ends
         *work* and is raised. *work* runs off the caller's token."""
-        # The cancels asked of the caller count, not those caught here: one may
-        # have come before (it left an async with), and a kill asks two
-        if _cancels() >= 2:  # killed before the close began: no wait at all
+        # A runtime task's kill is one however it comes: before the close (it
+        # left an async with), or as the first cancel caught here
+        if was_killed():  # before the close began: no wait at all
             work.close()
             self._close(0)  # spawns refused, every task cancelled
             self._kill_the_rest()
@@ -195,7 +196,7 @@ class Scope:
                 if error is not None:  # its own failure, over the cancel
                     raise error from None
                 raise
-            if _cancels() < 2 and await _outlasted(running):
+            if not was_killed() and await _outlasted(running):
                 raise
             self._kill_the_rest()
             running.cancel()
@@ -264,12 +265,6 @@ def _refuse_own_wait(tasks: tuple[Task, ...], caller: _Running | None) -> None:
     for task in tasks:
         if task._t is own:
             raise RuntimeError(f"task {task.id} cannot wait for itself")
-
-
-def _cancels() -> int:
-    """The cancels asked of the current asyncio task and not withdrawn."""
-    task = asyncio.current_task()
-    return 0 if task is None else task.cancelling()
 
 
 async def _outlasted(running: asyncio.Task[Any]) -> bool:

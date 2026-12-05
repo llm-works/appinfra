@@ -79,6 +79,7 @@ class Correlator(Generic[M]):
         *timeout* bounds the send and the wait for each chunk. Nothing is sent
         before the first chunk is asked for. Raises as submit().
         """
+        _check_valid(timeout)
         key, route = self._enter(request)
         try:
             self._send(request, timeout)
