@@ -68,9 +68,9 @@ def stopped_then_held(entered: threading.Event, release: threading.Event) -> boo
 
 
 def held_once_stopped(stopped: threading.Event, release: threading.Event) -> None:
-    """Wait for the stop, signal *stopped*, then wait for *release*."""
-    this_task().token.wait(DUE)
-    stopped.set()
+    """Wait for the stop, signal *stopped* if it came, then wait for *release*."""
+    if this_task().token.wait(DUE):
+        stopped.set()
     release.wait(DUE)
 
 
