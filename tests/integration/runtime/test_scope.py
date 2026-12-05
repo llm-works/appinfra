@@ -58,6 +58,15 @@ def stubborn(entered: threading.Event, release: threading.Event) -> None:
     release.wait(DUE)
 
 
+def stopped_then_held(entered: threading.Event, release: threading.Event) -> bool:
+    """Signal *entered*, wait for the stop, then for *release*: still running
+    once stopped. True if the stop came."""
+    entered.set()
+    stopped = this_task().token.wait(DUE)
+    release.wait(DUE)
+    return stopped
+
+
 def fails() -> None:
     raise ValueError("boom")
 
@@ -132,6 +141,34 @@ class TestClose:
         finally:
             release.set()
         assert task.join(DUE)
+
+    def test_close_on_the_loop_with_nothing_running_closes(self, rt: Runtime) -> None:
+        """Nothing to wait for: the loop is no reason to refuse."""
+        scope = Scope(rt)
+        ended = scope.spawn(fails)
+        assert ended.join(DUE)
+
+        async def owner() -> bool:
+            return scope.close()
+
+        assert rt.spawn(owner).wait(DUE) is True
+
+    def test_close_on_the_loop_cancels_then_refuses(self, rt: Runtime) -> None:
+        """A task still running: refused, naming aclose(), once it is cancelled."""
+        scope = Scope(rt)
+        entered, release = threading.Event(), threading.Event()
+        task = scope.spawn(stopped_then_held, entered, release)
+        assert entered.wait(DUE)
+
+        async def owner() -> bool:
+            return scope.close()
+
+        try:
+            with pytest.raises(RuntimeError, match=r"close\(\) .* await aclose\(\)"):
+                rt.spawn(owner).wait(DUE)
+        finally:
+            release.set()
+        assert task.wait(DUE) is True  # it saw its stop
 
     def test_close_waits_once_the_owner_is_stopped(self, rt: Runtime) -> None:
         """On this_task(), the owner's stop reaches the tasks; its close, after
@@ -216,11 +253,10 @@ class Entering:
         return self.spawner.spawn(fn, *args, **kwargs)
 
 
-def test_a_spawn_waiting_behind_the_scope_holds_close_to_its_timeout(
-    rt: Runtime,
-) -> None:
-    """A Pool behind the scope: a spawn waits for a slot. close() gives up at
-    its timeout, and its cancels free the slot: the late task is cancelled."""
+def test_a_spawn_waiting_behind_the_scope_is_freed_by_close(rt: Runtime) -> None:
+    """A Pool behind the scope: a spawn waits for a slot a scope task holds.
+    close() cancels that task first, which frees the slot: the spawn ends, its
+    task is cancelled, and the close is done."""
     spawner = Entering(Pool(rt, 1))
     scope = Scope(spawner)
     (first,) = started(scope, 1)
@@ -231,11 +267,10 @@ def test_a_spawn_waiting_behind_the_scope_holds_close_to_its_timeout(
     )
     spawning.start()
     assert spawner.entered.wait(DUE)
-    assert scope.close(0) is False
+    assert scope.close(DUE) is True
     spawning.join(DUE)
     assert not spawning.is_alive()
-    assert scope.close(DUE)
-    assert first.wait(0) is True and late[0].wait(0) is True
+    assert first.wait(0) is True and late[0].wait(DUE) is True
 
 
 def test_aclose_leaves_the_loop_running_while_a_spawn_is_under_way(

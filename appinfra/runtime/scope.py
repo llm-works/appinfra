@@ -98,31 +98,30 @@ class Scope:
         one under way is waited for, within *timeout*.
 
         Raises:
-            RuntimeError: On an event loop's thread while a task runs: aclose()
-                is for there.
+            RuntimeError: On an event loop's thread while a task runs or a
+                spawn is under way, once every task is cancelled: aclose() is
+                for there.
         """
-        deadline = self._close(timeout)
-        # In an empty context, off the caller's token, which may have stopped:
-        # as join() waits
-        run = contextvars.Context().run
-        settled = _settled_by(
-            functools.partial(run, self._settled.recv, _left(deadline))
-        )
-        tasks = self.tasks
-        for task in tasks:
-            task.cancel()
+        deadline, settled = self._close(timeout)
+        self._refuse_a_loop(timeout, settled)
+        if not settled:
+            # In an empty context, off the caller's token, which may have
+            # stopped: as join() waits
+            run = contextvars.Context().run
+            wait = functools.partial(run, self._settled.recv, _left(deadline))
+            settled = _settled_by(wait)
+        tasks = self._cancelled()  # also those a spawn under way added
         return all(task.join(_left(deadline)) for task in tasks) and settled
 
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile."""
-        deadline = self._close(timeout)
-        waiting = asyncio.get_running_loop().create_task(
-            self._settled.arecv(_left(deadline)), context=contextvars.Context()
-        )
-        settled = await _asettled_by(waiting)
-        tasks = self.tasks
-        for task in tasks:
-            task.cancel()
+        deadline, settled = self._close(timeout)
+        if not settled:
+            waiting = asyncio.get_running_loop().create_task(
+                self._settled.arecv(_left(deadline)), context=contextvars.Context()
+            )
+            settled = await _asettled_by(waiting)
+        tasks = self._cancelled()
         return all([await task.ajoin(_left(deadline)) for task in tasks]) and settled
 
     def __enter__(self) -> Scope:
@@ -156,15 +155,33 @@ class Scope:
             if task.kill().lost:
                 self._ended(task)
 
-    def _close(self, timeout: float | None) -> float | None:
-        """Refuse spawns from now on; settled at once if none is under way.
-        Returns the deadline *timeout* gives, if any."""
+    def _close(self, timeout: float | None) -> tuple[float | None, bool]:
+        """Refuse spawns from now on, and cancel every task: first, as a spawn
+        under way may wait for one to end. Returns the deadline *timeout* gives,
+        and whether no spawn is under way."""
         with self._lock:
             self._closed = True
             settled = self._spawning == 0
         if settled:
             self._settled.close()
-        return _deadline(timeout)
+        self._cancelled()
+        return _deadline(timeout), settled
+
+    def _refuse_a_loop(self, timeout: float | None, settled: bool) -> None:
+        """Raise RuntimeError on an event loop's thread, as Chan does, if the
+        close has anything left to wait for; the tasks are cancelled by then."""
+        waits = not settled or bool(self.tasks)
+        if waits and timeout != 0 and asyncio._get_running_loop() is not None:
+            raise RuntimeError(
+                "close() may block the event loop; await aclose(), or pass timeout=0"
+            )
+
+    def _cancelled(self) -> tuple[Task, ...]:
+        """Cancel every task still running; returns them."""
+        tasks = self.tasks
+        for task in tasks:
+            task.cancel()
+        return tasks
 
     def _spawned(self, task: Task | None) -> None:
         """A spawn is over, with *task* or none: add it; cancel it if the scope

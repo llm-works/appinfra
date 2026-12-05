@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import functools
+import os
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -55,6 +56,39 @@ class CodedError(Exception):
 
 async def fail_with_a_coded_error(reply: ChanReply[Any]) -> None:
     reply.fail(CodedError(7, "coded"))
+
+
+def _rebuilt_in(pid: int) -> OnlyHere:
+    """Unpickle an OnlyHere: in the process it was made in, and nowhere else."""
+    if os.getpid() != pid:
+        raise ValueError(f"made in process {pid}, not here")
+    return OnlyHere(pid)
+
+
+class OnlyHere:
+    """A value that pickles anywhere and unpickles only where it was made."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_rebuilt_in, (self.pid,))
+
+
+async def answer_with_a_value_from_here(reply: ChanReply[Any]) -> None:
+    reply.answer(OnlyHere(os.getpid()))
+
+
+class ChanError(Exception):
+    """An error that carries a Chan, as the link carries one."""
+
+    def __init__(self, chan: Chan[int]) -> None:
+        super().__init__(chan)
+        self.chan = chan
+
+
+async def fail_with_a_chan(reply: ChanReply[Any], chan: Chan[int]) -> None:
+    reply.fail(ChanError(chan))
 
 
 @dataclass(frozen=True)
@@ -253,6 +287,23 @@ class TestAcrossProcesses:
         rt.spawn(fail_with_a_coded_error, reply, process=True)
         with pytest.raises(RuntimeError, match="could not be sent"):
             reply.wait(DUE)
+
+    def test_a_value_that_cannot_be_rebuilt_fails_the_wait(self, rt: Runtime) -> None:
+        """Pickled in the answerer's process, not unpickled in the caller's: a
+        RuntimeError naming why, not a wait that never ends."""
+        reply: ChanReply[Any] = ChanReply()
+        rt.spawn(answer_with_a_value_from_here, reply, process=True)
+        with pytest.raises(RuntimeError, match="could not be sent.*not here"):
+            reply.wait(DUE)
+
+    def test_an_error_carrying_a_chan_crosses(self, rt: Runtime) -> None:
+        """The link carries a Chan inside an error, as inside a value."""
+        reply: ChanReply[int] = ChanReply()
+        chan: Chan[int] = Chan(1)
+        rt.spawn(fail_with_a_chan, reply, chan, process=True)
+        with pytest.raises(ChanError) as caught:
+            reply.wait(DUE)
+        assert caught.value.chan is chan
 
     def test_a_local_error_is_kept_as_is(self) -> None:
         """Answered in its own process, an error never crosses: no round trip."""

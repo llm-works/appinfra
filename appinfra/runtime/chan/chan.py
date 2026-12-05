@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import io
 import pickle
 import threading
@@ -42,8 +43,6 @@ class Chan(Generic[T]):
     with TimeoutError after *timeout*. A channel can be handed to a process
     task unless made with ``process=False``.
     """
-
-    _remote = False  # a proxy's is True: its home is in another process
 
     __slots__ = (
         "_process",
@@ -193,6 +192,10 @@ class Chan(Generic[T]):
         """Send *value* without waiting, from any thread or loop: TimeoutError if
         there is no room, ClosedError if closed. A proxy posts it instead."""
         self.send(value, timeout=0)
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """A value sent here from another process did not unpickle: *error*.
+        Its sender is told; nothing more here. Runs on rt-io: must not wait."""
 
     def close(self) -> None:
         """Close the channel; idempotent.
@@ -553,6 +556,21 @@ def _result(waiter: Waiter) -> Any:
     raise TimeoutError("channel not ready")
 
 
+def _not_sent(error: BaseException) -> tuple[None, RuntimeError]:
+    """The answer that says why one could not cross: *error*."""
+    return None, RuntimeError(f"the answer could not be sent: {error!r}")
+
+
+class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
+    """A Reply's Chan: an answer that does not unpickle here answers with why,
+    whether or not the answerer's process is still there."""
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """Answer with _not_sent(*error*), unless answered or closed already."""
+        with contextlib.suppress(ClosedError, TimeoutError):
+            self.send(_not_sent(error), timeout=0)
+
+
 class Reply(Generic[T]):
     """The one answer to one request: the caller sends it with the request and
     waits on it; whoever handles the request answers it once, never waiting.
@@ -572,7 +590,7 @@ class Reply(Generic[T]):
     __slots__ = ("_chan", "_answered", "_outcome")
 
     def __init__(self) -> None:
-        self._chan: Chan[tuple[Any, BaseException | None]] = Chan(1)
+        self._chan: Chan[tuple[Any, BaseException | None]] = _AnswerChan(1)
         self._answered = False  # in this process: a copy elsewhere has its own
         self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
 
@@ -629,18 +647,16 @@ class Reply(Generic[T]):
                 raise RuntimeError("the reply has an answer already")
             self._answered = True
         try:
-            if error is not None and self._chan._remote:
-                # Unpickled in the caller's process, where a failure would
-                # be dropped, unanswered: rebuilt here first
-                pickle.loads(pickle.dumps(error))
+            # One that does not unpickle in the caller's process is answered
+            # there, by _AnswerChan
             self._chan._offer((value, error))
         except ClosedError:
             return
         except TimeoutError:  # full: another thread answered meanwhile
             raise RuntimeError("the reply has an answer already") from None
         except Exception as e:  # it does not pickle, to cross to the caller
-            failure = RuntimeError(f"the answer could not be sent: {e!r}")
-            self._chan._offer((None, failure))
+            with contextlib.suppress(ClosedError):  # the caller has gone meanwhile
+                self._chan._offer(_not_sent(e))
 
     def _unpack(self) -> T:
         """The answer's value, or raise its error."""

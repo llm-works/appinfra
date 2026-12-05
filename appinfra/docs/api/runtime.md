@@ -646,10 +646,10 @@ request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
   caller in another process is posted to it: the answerer does not wait for that process. A
   second answer through the same `ChanReply` raises `RuntimeError`; one through another copy of
   it, in another process, is dropped, as is one to a caller whose process has gone
-- an answer that does not pickle, to cross back, or an error that does not unpickle, reaches the
-  caller as a `RuntimeError` naming why. A value that pickles but does not unpickle in the
-  caller's process, its class not importable there say, is dropped: the caller's wait ends at its
-  timeout
+- an answer that cannot cross back reaches the caller as a `RuntimeError` naming why: one that
+  does not pickle in the answerer's process, or does not unpickle in the caller's, its class not
+  importable there say. The same holds for a value and an error, and whether or not the
+  answerer's process is still running
 - a request and its reply cross into process tasks as Chans do, either way: a process task
   calls a server in its parent as the parent calls one in it
 
@@ -756,10 +756,10 @@ def serve(listener: Listener) -> None:
 - `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. A spawn
   racing a close is either refused or waited for by it
-- a close waits for a spawn under way, within its timeout; one that ends after the close began
-  has its task cancelled. To bound a scope, a `Pool` goes in front of it,
-  `Pool(scope, 8).spawn(handle, conn)`: behind it, a spawn waiting for a slot holds a close to
-  its timeout
+- a close cancels the tasks it knows first, then waits for a spawn under way, within its
+  timeout; one that ends after the close began has its task cancelled. A `Pool` bounds a scope
+  in front of it, `Pool(scope, 8).spawn(handle, conn)`, or behind it: a spawn waiting there for
+  a slot gets one as the close's cancels end the tasks holding them
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
   nothing of work that keeps coming
 - `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
@@ -768,7 +768,8 @@ def serve(listener: Listener) -> None:
   an owner whose own stop has come still waits for its tasks
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
-  thread is declared lost and dropped from `tasks`
+  thread is declared lost and dropped from `tasks`. A task whose spawn was still under way at the
+  timeout is cancelled, not killed
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 

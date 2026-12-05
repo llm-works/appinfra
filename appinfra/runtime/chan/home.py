@@ -137,9 +137,13 @@ class Home:
         """Run *call* on its object: answered at once, or parked."""
         try:
             _check_valid(call.timeout)  # as the Chan's own calls, before anything
+        except Exception as e:
+            self._post(_error(call, e))
+            return
+        try:
             args = self._codec.decode(call.args)
         except Exception as e:  # its arguments, undecodable here, fail the call alone
-            self._post(_error(call, e))
+            self._undecodable(call, e)
             return
         chan = self.exported(call.object_id)
         if chan is None:
@@ -156,6 +160,15 @@ class Home:
             self._park(call, chan, args)
         except ClosedError as e:
             self._post(_error(call, e))
+
+    def _undecodable(self, call: Call, error: Exception) -> None:
+        """Fail *call*, whose arguments did not decode here: a send's Chan is
+        told too, as its sender may be gone by the time the failure arrives."""
+        if call.op == "send":
+            chan = self.exported(call.object_id)
+            if chan is not None:
+                chan._undeliverable(error)
+        self._post(_error(call, error))
 
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call* on *chan* at once, or park it; ClosedError if closed."""
