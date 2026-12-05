@@ -12,18 +12,18 @@ from typing import TYPE_CHECKING, Any, Protocol
 from ..log import Logger
 from ..runtime import StopToken
 
-if TYPE_CHECKING:  # runner.py imports this module: a plain import cycles
-    from .runner import Runner
+if TYPE_CHECKING:  # handles.py's messages import this module: a plain import cycles
+    from .handles import Handle
 
 
 class _ChildSpawner(Protocol):
     """What the runtime gives a service's run to spawn children through."""
 
-    def spawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
+    def spawn(self, parent: Service, child: Service, isolate: bool) -> Handle:
         """Spawn *child* as a child of *parent*'s run."""
         ...
 
-    async def aspawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
+    async def aspawn(self, parent: Service, child: Service, isolate: bool) -> Handle:
         """spawn(), awaited on the event loop."""
         ...
 
@@ -39,8 +39,8 @@ _SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
 class Service(ABC):
     """Base class for service definitions: what to run.
 
-    The Runtime runs setup(), run() and teardown() in turn, as one
-    appinfra.runtime task, and keeps the service's state in a Runner.
+    Services runs setup(), run() and teardown() in turn, as one
+    appinfra.runtime task, and its manager keeps the service's state.
     """
 
     _lg: Logger
@@ -49,7 +49,7 @@ class Service(ABC):
     stopping: StopToken
     """Set when this run of the service is to stop; a new token for each start."""
 
-    def spawn(self, child: Service, *, isolate: bool = False) -> Runner:
+    def spawn(self, child: Service, *, isolate: bool = False) -> Handle:
         """Spawn *child* as a child of this service's current run.
 
         The child stops with this service, and the run waits for it before
@@ -63,7 +63,7 @@ class Service(ABC):
         """
         return self._children_spawner().spawn(self, child, isolate)
 
-    async def aspawn(self, child: Service, *, isolate: bool = False) -> Runner:
+    async def aspawn(self, child: Service, *, isolate: bool = False) -> Handle:
         """spawn(), awaited on the event loop; raises as spawn()."""
         return await self._children_spawner().aspawn(self, child, isolate)
 
@@ -99,7 +99,7 @@ class Service(ABC):
         """Do the service's work, returning once ``self.stopping`` is set.
 
         Returning before that ends the service DONE, with the return value
-        as its result (Runner.result()).
+        as its result (Handle.result()).
         """
         ...
 
@@ -110,7 +110,7 @@ class Service(ABC):
         """Clean up once the run and its children have ended, however run() ended."""
 
     def is_healthy(self) -> bool:
-        """True once the service is ready: the Runner reports RUNNING then."""
+        """True once the service is ready: its state is RUNNING then."""
         return True
 
 

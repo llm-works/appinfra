@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""How the manager is asked and told, and what it keeps of each service."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, NamedTuple
+
+from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Task
+from .base import Service
+from .state import State
+
+# The reply a request carries: answered by the manager, which never waits for it
+Reply = ChanReply[Any]
+
+
+class Op(StrEnum):
+    """What the manager can be asked or told: each names the method that does it."""
+
+    # Requests: answered on a reply
+    SPAWN = "spawn"
+    ADMIT = "admit"
+    GO = "go"
+    STOP = "stop"
+    RESULT = "result"
+    READY = "ready"
+    LOOK = "look"
+    SHUTDOWN = "shutdown"
+    # Reports from a service's task: nothing is answered
+    MOVED = "moved"
+    UNHEALTHY = "unhealthy"
+    UNSPAWNED = "unspawned"
+
+
+class Call(NamedTuple):
+    """The manager's *op*, called with *args*: a request it answers on *reply*,
+    or with no reply a report from a service's task."""
+
+    op: Op
+    args: tuple[Any, ...]
+    reply: Reply | None
+
+
+def ask(inbox: Chan[Any], op: Op, *args: Any) -> Any:
+    """Call the manager's *op*; return its answer, or raise the error it
+    answered with. NotRunningError once the services are closed."""
+    try:
+        return inbox.call(lambda reply: Call(op, args, reply))
+    except ChanClosedError:
+        raise NotRunningError("services are closed") from None
+
+
+async def aask(inbox: Chan[Any], op: Op, *args: Any) -> Any:
+    """ask(), awaited on an event loop."""
+    try:
+        return await inbox.acall(lambda reply: Call(op, args, reply))
+    except ChanClosedError:
+        raise NotRunningError("services are closed") from None
+
+
+def tell(inbox: Chan[Any], op: Op, *args: Any) -> None:
+    """Report to the manager's *op*; nothing is answered."""
+    inbox.send(Call(op, args, None))
+
+
+async def atell(inbox: Chan[Any], op: Op, *args: Any) -> None:
+    """tell(), awaited on an event loop."""
+    await inbox.asend(Call(op, args, None))
+
+
+@dataclass(eq=False)
+class Record:
+    """A service as the manager keeps it; only the manager writes it."""
+
+    key: int
+    service: Service
+    name: str
+    parent: Record | None = None  # the service whose run spawned it
+    children: list[Record] = field(default_factory=list)  # kept while it lives
+    state: State = State.CREATED
+    launched: bool = False  # its task was spawned
+    task: Task | None = None  # its task, if the manager spawned it
+    waiting_on: str | None = None  # the dependency it waits for, if any
+    told: bool = False  # asked to stop
+    failure: BaseException | None = None  # its health check failed with it
+    left: bool = False
+    result: Any = None
+    error: BaseException | None = None
+    # Replies due once it has left: with its outcome, or with nothing (a stop)
+    on_result: list[Reply] = field(default_factory=list)
+    on_left: list[Reply] = field(default_factory=list)
+    # Replies due once it has come up, or has left
+    on_up: list[Reply] = field(default_factory=list)
+    # A child's task, waiting to begin: due once its dependencies run
+    on_go: list[Reply] = field(default_factory=list)
+
+    def replies(self) -> list[Reply]:
+        """Every reply still due, taken out of the record."""
+        due = [*self.on_result, *self.on_left, *self.on_up, *self.on_go]
+        self.on_result, self.on_left, self.on_up, self.on_go = [], [], [], []
+        return due
+
+
+def task_name(name: str, key: int) -> str:
+    """The name of a service's task: its own, and the key its end is matched by."""
+    return f"{name}#{key}"
+
+
+def key_of(task_name: str | None) -> int | None:
+    """The key in a service task's name; None for any other task."""
+    _, sep, key = (task_name or "").rpartition("#")
+    return int(key) if sep and key.isdigit() else None
