@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
 from appinfra.runtime import (
     Chan,
+    Pool,
     Runtime,
     Scheduler,
     Scope,
@@ -98,6 +100,39 @@ class TestClose:
             tasks = started(scope, 2)
         assert not any(task.alive() for task in tasks)
 
+    def test_leaving_kills_what_ignores_its_stop_past_the_timeout(
+        self, rt: Runtime
+    ) -> None:
+        """A thread deaf to its stop is lost at the scope's timeout: the owner
+        goes on, and the scope keeps nothing."""
+        entered, release = threading.Event(), threading.Event()
+        with Scope(rt, timeout=0) as scope:
+            task = scope.spawn(stubborn, entered, release)
+            assert entered.wait(DUE)
+        try:
+            assert task.lost and task.alive()
+            assert scope.tasks == ()
+        finally:
+            release.set()
+        assert task.join(DUE)
+
+    def test_async_with_kills_what_ignores_its_stop(self, rt: Runtime) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        async def owner() -> Task:
+            async with Scope(rt, timeout=0) as scope:
+                task = scope.spawn(stubborn, entered, release)
+                await rt_wait(entered)
+            assert scope.tasks == ()
+            return task
+
+        task = rt.spawn(owner).wait(DUE)
+        try:
+            assert task.lost
+        finally:
+            release.set()
+        assert task.join(DUE)
+
     def test_close_waits_once_the_owner_is_stopped(self, rt: Runtime) -> None:
         """On this_task(), the owner's stop reaches the tasks; its close, after
         that stop, still waits for them."""
@@ -139,6 +174,91 @@ class TestClose:
 async def rt_wait(event: threading.Event) -> None:
     """Await *event* from the loop, on a thread."""
     assert await asyncio.to_thread(event.wait, DUE)
+
+
+class HeldSpawner:
+    """Spawns on *rt*, each spawn() first waiting for *release*: a spawn
+    under way, as a slow one is."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self.rt = rt
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.released = False  # by release, not by its DUE
+
+    def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
+        self.entered.set()
+        self.released = self.release.wait(DUE)
+        return self.rt.spawn(fn, *args, **kwargs)
+
+
+def test_a_pool_in_front_bounds_the_scope(rt: Runtime) -> None:
+    """Pool(scope, n): at most n at once, and close() still stops them all."""
+    scope = Scope(rt)
+    pool = Pool(scope, 1)
+    entered = threading.Event()
+    task = pool.spawn(parked, entered)
+    assert entered.wait(DUE)
+    assert pool.try_spawn(parked, threading.Event()) is None
+    assert scope.close(DUE)
+    assert task.wait(0) is True
+
+
+class Entering:
+    """Spawns through *spawner*, saying first that a spawn is under way."""
+
+    def __init__(self, spawner: Pool) -> None:
+        self.spawner = spawner
+        self.entered = threading.Event()
+
+    def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
+        self.entered.set()
+        return self.spawner.spawn(fn, *args, **kwargs)
+
+
+def test_a_spawn_waiting_behind_the_scope_holds_close_to_its_timeout(
+    rt: Runtime,
+) -> None:
+    """A Pool behind the scope: a spawn waits for a slot. close() gives up at
+    its timeout, and its cancels free the slot: the late task is cancelled."""
+    spawner = Entering(Pool(rt, 1))
+    scope = Scope(spawner)
+    (first,) = started(scope, 1)
+    spawner.entered.clear()
+    late: list[Task] = []
+    spawning = threading.Thread(
+        target=lambda: late.append(scope.spawn(parked, threading.Event()))
+    )
+    spawning.start()
+    assert spawner.entered.wait(DUE)
+    assert scope.close(0) is False
+    spawning.join(DUE)
+    assert not spawning.is_alive()
+    assert scope.close(DUE)
+    assert first.wait(0) is True and late[0].wait(0) is True
+
+
+def test_aclose_leaves_the_loop_running_while_a_spawn_is_under_way(
+    rt: Runtime,
+) -> None:
+    """The loop releases a spawn that aclose() waits behind: it was not held."""
+    spawner = HeldSpawner(rt)
+    scope = Scope(spawner)
+    entered = threading.Event()
+    spawning = threading.Thread(target=scope.spawn, args=(parked, entered))
+    spawning.start()
+    assert spawner.entered.wait(DUE)
+
+    async def owner() -> bool:
+        closing = asyncio.ensure_future(scope.aclose(DUE))
+        await asyncio.sleep(0)  # aclose() starts, and waits behind the spawn
+        spawner.release.set()
+        return await closing
+
+    assert rt.spawn(owner).wait(DUE * 2)
+    spawning.join(DUE)
+    assert not spawning.is_alive()
+    assert spawner.released
 
 
 class TestTasks:
@@ -190,6 +310,7 @@ class TestTasks:
             spawner.start()
             assert scope.close(DUE)
             spawner.join(DUE)
+            assert not spawner.is_alive()
             assert not any(task.alive() for task in spawned)
 
 

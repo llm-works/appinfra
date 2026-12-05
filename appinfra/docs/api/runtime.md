@@ -644,9 +644,12 @@ request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
   the caller's token stops, as for any Chan wait. `await acall()` is the same in a coroutine
 - `answer(value)` and `fail(error)` never wait, on any thread or event loop. An answer to a
   caller in another process is posted to it: the answerer does not wait for that process. A
-  second answer raises `RuntimeError`; one to a caller whose process has gone is dropped
-- an answer that does not pickle, to cross back, reaches the caller as a `RuntimeError` naming
-  why
+  second answer through the same `ChanReply` raises `RuntimeError`; one through another copy of
+  it, in another process, is dropped, as is one to a caller whose process has gone
+- an answer that does not pickle, to cross back, or an error that does not unpickle, reaches the
+  caller as a `RuntimeError` naming why. A value that pickles but does not unpickle in the
+  caller's process, its class not importable there say, is dropped: the caller's wait ends at its
+  timeout
 - a request and its reply cross into process tasks as Chans do, either way: a process task
   calls a server in its parent as the parent calls one in it
 
@@ -734,10 +737,10 @@ each task, and the failure is seen in each task's end.
 
 ## Scope
 
-`Scope(spawner, *, name=None)` holds tasks that must not outlive their owner: `close()`, or
-leaving its `with` block, stops every task still running and waits for each to end. The spawner
-is a `Runtime`, `this_task()` or a `Scheduler`; on `this_task()`, a stop of the owner stops the
-tasks at once.
+`Scope(spawner, *, name=None, timeout=None)` holds tasks that must not outlive their owner:
+`close()`, or leaving its `with` block, stops every task still running and waits for each to end.
+The spawner is a `Runtime`, `this_task()` or a `Scheduler`; on `this_task()`, a stop of the owner
+stops the tasks at once.
 
 ```python
 from appinfra.runtime import Scope, this_task
@@ -753,12 +756,19 @@ def serve(listener: Listener) -> None:
 - `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. A spawn
   racing a close is either refused or waited for by it
+- a close waits for a spawn under way, within its timeout; one that ends after the close began
+  has its task cancelled. To bound a scope, a `Pool` goes in front of it,
+  `Pool(scope, 8).spawn(handle, conn)`: behind it, a spawn waiting for a slot holds a close to
+  its timeout
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
   nothing of work that keeps coming
 - `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
   `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
   aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
   an owner whose own stop has come still waits for its tasks
+- leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
+  each task still running: a process is sent SIGKILL, an async function is interrupted, and a
+  thread is declared lost and dropped from `tasks`
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 
@@ -929,7 +939,7 @@ scheduler's decisions alone.
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
-| `Scope` | tasks that end with their owner, stopped and waited for at close: `spawn`, `tasks`, `close`, `aclose`, context manager |
+| `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
 | `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |

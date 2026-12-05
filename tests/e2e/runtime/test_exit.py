@@ -7,6 +7,7 @@ processes too, a Scheduler's workers among them."""
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -42,13 +43,21 @@ def test_a_task_in_a_child_process_is_stopped_at_exit(kind: str) -> None:
     """The script ends with its task running and no shutdown: it exits, and
     the task saw its stop."""
     env = {**os.environ, "PYTHONPATH": str(REPO)}
-    result = subprocess.run(
+    # A session of its own: on a hang, its children go with it
+    script = subprocess.Popen(
         [sys.executable, "-c", SCRIPT, kind],
         cwd=REPO,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=DUE,
+        start_new_session=True,
     )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.split() == ["running", "stopped"]
+    try:
+        stdout, stderr = script.communicate(timeout=DUE)
+    except subprocess.TimeoutExpired:
+        os.killpg(script.pid, signal.SIGKILL)
+        _, stderr = script.communicate()
+        pytest.fail(f"the script did not exit in {DUE} s:\n{stderr}")
+    assert script.returncode == 0, stderr
+    assert stdout.split() == ["running", "stopped"]

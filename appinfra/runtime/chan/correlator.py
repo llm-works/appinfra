@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import threading
-import time
 from collections.abc import Callable, Hashable, Iterator
 from typing import Generic, TypeVar
 
+from ..deadline import _deadline, _left
 from .chan import Chan
 from .errors import ClosedError, ResponseError
 
@@ -64,7 +64,7 @@ class Correlator(Generic[M]):
             ClosedError: The Correlator is closed, before or during the wait.
             ValueError: A call already waits on the request's key.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         key, route = self._enter(request)
         try:
             self._send(request, timeout)
@@ -147,8 +147,3 @@ class Correlator(Generic[M]):
         if self._failed(reply):
             raise ResponseError(reply)
         return reply
-
-
-def _left(deadline: float | None) -> float | None:
-    """What remains of the wait before *deadline*; None waits without one."""
-    return None if deadline is None else max(0.0, deadline - time.monotonic())

@@ -7,6 +7,7 @@ given once, never waits, also from another process."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import threading
 from collections.abc import Iterator
@@ -42,6 +43,18 @@ async def fail_on_the_loop(reply: ChanReply[Any]) -> None:
 async def answer_unpicklable(reply: ChanReply[Any]) -> None:
     """Answer with a lock, which does not pickle."""
     reply.answer(threading.Lock())
+
+
+class CodedError(Exception):
+    """Pickles, but does not unpickle: its pickle calls it with the message alone."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+async def fail_with_a_coded_error(reply: ChanReply[Any]) -> None:
+    reply.fail(CodedError(7, "coded"))
 
 
 @dataclass(frozen=True)
@@ -112,6 +125,17 @@ class TestCall:
 
         assert rt.spawn(caller).wait(DUE) == 8
 
+    def test_call_on_the_loop_is_refused_before_it_sends(self, rt: Runtime) -> None:
+        """Refused as send() and recv() are, naming acall(); nothing is sent."""
+        requests: Chan[Double] = Chan(None)
+
+        async def caller() -> int:
+            return requests.call(functools.partial(Double, 1), timeout=DUE)
+
+        with pytest.raises(RuntimeError, match=r"call\(\) .* await acall\(\)"):
+            rt.spawn(caller).wait(DUE)
+        assert len(requests) == 0
+
     @pytest.mark.parametrize("caller", [call_from_a_child, acall_from_a_child])
     def test_a_process_task_calls_a_server_here(self, rt: Runtime, caller: Any) -> None:
         """The request crosses out, the answer is posted back to the child."""
@@ -140,6 +164,17 @@ class TestAnswer:
             reply.fail(ValueError())
         assert reply.wait(0) == 1
 
+    def test_an_answer_from_another_copy_once_answered_is_dropped(self) -> None:
+        """A copy, as a crossing makes one, answers anew: once the caller has
+        its answer, nothing is left to take it, and it is dropped."""
+        reply: ChanReply[int] = ChanReply()
+        other = copy.copy(reply)
+        reply.answer(1)
+        assert reply.wait(0) == 1
+        other.answer(2)
+        assert len(reply._chan) == 0  # Private: nothing buffered, unread
+        assert reply.wait(0) == 1
+
     def test_a_later_wait_gives_the_same_answer(self) -> None:
         reply: ChanReply[int] = ChanReply()
         reply.fail(KeyError("missing"))
@@ -163,6 +198,18 @@ class TestAnswer:
             return await reply
 
         assert rt.spawn(caller).wait(DUE) == "up"
+
+    def test_wait_on_the_loop_is_refused(self, rt: Runtime) -> None:
+        """Refused as recv() is, naming ``await reply``; timeout=0 answers."""
+        reply: ChanReply[int] = ChanReply()
+
+        async def caller() -> int:
+            with pytest.raises(TimeoutError):
+                reply.wait(0)
+            return reply.wait(DUE)
+
+        with pytest.raises(RuntimeError, match=r"wait\(\) .* await the reply"):
+            rt.spawn(caller).wait(DUE)
 
     def test_a_stop_ends_the_wait(self, rt: Runtime) -> None:
         reply: ChanReply[int] = ChanReply()
@@ -199,6 +246,21 @@ class TestAcrossProcesses:
         rt.spawn(answer_unpicklable, reply, process=True)
         with pytest.raises(RuntimeError, match="could not be sent"):
             reply.wait(DUE)
+
+    def test_an_error_that_cannot_be_rebuilt_fails_the_wait(self, rt: Runtime) -> None:
+        """One that pickles but does not unpickle here: a RuntimeError naming why."""
+        reply: ChanReply[int] = ChanReply()
+        rt.spawn(fail_with_a_coded_error, reply, process=True)
+        with pytest.raises(RuntimeError, match="could not be sent"):
+            reply.wait(DUE)
+
+    def test_a_local_error_is_kept_as_is(self) -> None:
+        """Answered in its own process, an error never crosses: no round trip."""
+        reply: ChanReply[int] = ChanReply()
+        reply.fail(CodedError(7, "coded"))
+        with pytest.raises(CodedError) as caught:
+            reply.wait(0)
+        assert caught.value.code == 7
 
 
 def test_asyncio_wait_for_bounds_an_await(rt: Runtime) -> None:

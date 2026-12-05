@@ -5,15 +5,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import functools
 import threading
-import time
 from collections.abc import Callable
 from types import TracebackType
 from typing import Any
 
-from .chan import Chan
+from .chan import Chan, ClosedError
 from .core.task import Spawner, Task, TaskDone
+from .deadline import _deadline, _left
 
 
 class Scope:
@@ -31,17 +33,21 @@ class Scope:
                 scope.spawn(serve, conn)
     """
 
-    def __init__(self, spawner: Spawner, *, name: str | None = None) -> None:
+    def __init__(
+        self, spawner: Spawner, *, name: str | None = None, timeout: float | None = None
+    ) -> None:
         """A scope on *spawner* (a Runtime, this_task() or a Scheduler); *name*
-        is the default name of its tasks."""
+        is the default name of its tasks. Leaving the ``with`` block waits up to
+        *timeout* seconds, for ever if None, then kills what is left."""
         self._spawner = spawner
         self._name = name
-        # Held across a spawn, and taken as a close begins: no spawn straddles
-        # it, so the close sees every task. Apart from the lock an end hook
-        # takes, which must never wait on a spawn
-        self._gate = threading.Lock()
-        self._closed = False  # under the gate
-        self._lock = threading.Lock()
+        self._timeout = timeout
+        self._lock = threading.Lock()  # never held across a spawn or a wait
+        self._closed = False
+        self._spawning = 0  # spawns under way, their tasks not added yet
+        # Closed once the scope is closed and no spawn is under way: a close
+        # waits on it, so it sees every task
+        self._settled: Chan[None] = Chan(0, process=False)
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
 
     @property
@@ -64,9 +70,11 @@ class Scope:
         Raises:
             RuntimeError: Once the scope is closing.
         """
-        with self._gate:
+        with self._lock:
             if self._closed:
                 raise RuntimeError("the scope is closed: it takes no more tasks")
+            self._spawning += 1
+        try:
             task = self._spawner.spawn(
                 fn,
                 *args,
@@ -75,8 +83,10 @@ class Scope:
                 process=process,
                 derive_lg=derive_lg,
             )
-            with self._lock:
-                self._live[task.id] = task
+        except BaseException:
+            self._spawned(None)
+            raise
+        self._spawned(task)
         # Dropped as it ends; at once, if it has ended already
         task._when_ended(functools.partial(self._ended, task))
         return task
@@ -84,25 +94,36 @@ class Scope:
     def close(self, timeout: float | None = None) -> bool:
         """Stop every task still running and wait up to *timeout* seconds for
         each to end; True once all have. Waits as Task.join() does, so the
-        caller's own stop does not cut it short. A later spawn() is refused.
+        caller's own stop does not cut it short. A later spawn() is refused;
+        one under way is waited for, within *timeout*.
 
         Raises:
             RuntimeError: On an event loop's thread while a task runs: aclose()
                 is for there.
         """
         deadline = self._close(timeout)
-        tasks = self.tasks  # all there will be: spawns are refused from now on
+        # In an empty context, off the caller's token, which may have stopped:
+        # as join() waits
+        run = contextvars.Context().run
+        settled = _settled_by(
+            functools.partial(run, self._settled.recv, _left(deadline))
+        )
+        tasks = self.tasks
         for task in tasks:
             task.cancel()
-        return all(task.join(_left(deadline)) for task in tasks)
+        return all(task.join(_left(deadline)) for task in tasks) and settled
 
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile."""
         deadline = self._close(timeout)
+        waiting = asyncio.get_running_loop().create_task(
+            self._settled.arecv(_left(deadline)), context=contextvars.Context()
+        )
+        settled = await _asettled_by(waiting)
         tasks = self.tasks
         for task in tasks:
             task.cancel()
-        return all([await task.ajoin(_left(deadline)) for task in tasks])
+        return all([await task.ajoin(_left(deadline)) for task in tasks]) and settled
 
     def __enter__(self) -> Scope:
         return self
@@ -113,7 +134,8 @@ class Scope:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self.close()
+        if not self.close(self._timeout):
+            self._kill_the_rest()
 
     async def __aenter__(self) -> Scope:
         return self
@@ -124,14 +146,39 @@ class Scope:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        await self.aclose()
+        if not await self.aclose(self._timeout):
+            self._kill_the_rest()
+
+    def _kill_the_rest(self) -> None:
+        """Kill each task still running past the close; drop those lost, as a
+        thread is, which stay alive until they return by themselves."""
+        for task in self.tasks:
+            if task.kill().lost:
+                self._ended(task)
 
     def _close(self, timeout: float | None) -> float | None:
-        """Refuse spawns from now on, once any under way has added its task; the
-        deadline *timeout* gives, if any."""
-        with self._gate:
+        """Refuse spawns from now on; settled at once if none is under way.
+        Returns the deadline *timeout* gives, if any."""
+        with self._lock:
             self._closed = True
-        return None if timeout is None else time.monotonic() + timeout
+            settled = self._spawning == 0
+        if settled:
+            self._settled.close()
+        return _deadline(timeout)
+
+    def _spawned(self, task: Task | None) -> None:
+        """A spawn is over, with *task* or none: add it; cancel it if the scope
+        closed meanwhile, and settle the close if it was the last one."""
+        with self._lock:
+            if task is not None:
+                self._live[task.id] = task
+            self._spawning -= 1
+            closing = self._closed
+            settled = closing and self._spawning == 0
+        if closing and task is not None:
+            task.cancel()  # a close past its timeout no longer cancels it
+        if settled:
+            self._settled.close()
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: drop it; neither blocks nor raises."""
@@ -139,6 +186,24 @@ class Scope:
             self._live.pop(task.id, None)
 
 
-def _left(deadline: float | None) -> float | None:
-    """Seconds until *deadline*, never below 0; None without one."""
-    return None if deadline is None else max(0.0, deadline - time.monotonic())
+def _settled_by(wait: Callable[[], Any]) -> bool:
+    """True once the spawns under way are over (the Chan closed), False if
+    *wait* timed out first."""
+    try:
+        wait()
+    except ClosedError:
+        return True
+    except TimeoutError:
+        return False
+    raise AssertionError("nothing is ever sent on the settled Chan")
+
+
+async def _asettled_by(waiting: asyncio.Task[Any]) -> bool:
+    """_settled_by(), awaiting *waiting*."""
+    try:
+        await waiting
+    except ClosedError:
+        return True
+    except TimeoutError:
+        return False
+    raise AssertionError("nothing is ever sent on the settled Chan")

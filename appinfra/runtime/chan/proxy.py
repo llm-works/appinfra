@@ -37,6 +37,8 @@ class _ChanProxy(Chan[T]):
     Calls raise ClosedError once the link ends. On an event loop's thread
     ``send()``, ``recv()`` and ``len()`` are refused, timeout=0 too."""
 
+    _remote = True
+
     # __weakref__: the link codec keeps one proxy per object while it lives
     __slots__ = ("_endpoint", "_object_id", "__weakref__")
 

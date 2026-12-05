@@ -10,12 +10,12 @@ import bisect
 import io
 import pickle
 import threading
-import time
 from collections import deque
 from collections.abc import Callable, Generator
 from typing import Any, Generic, NoReturn, TypeVar, cast
 
 from ..current import _current_token
+from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .errors import ClosedError
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
@@ -24,6 +24,8 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 _UNSET: Any = object()
+# Held by Reply._give() alone, for two attribute operations: one for all replies
+_ANSWERING = threading.Lock()
 
 
 class Chan(Generic[T]):
@@ -40,6 +42,8 @@ class Chan(Generic[T]):
     with TimeoutError after *timeout*. A channel can be handed to a process
     task unless made with ``process=False``.
     """
+
+    _remote = False  # a proxy's is True: its home is in another process
 
     __slots__ = (
         "_process",
@@ -167,9 +171,12 @@ class Chan(Generic[T]):
             TimeoutError: If the request was not sent, or not answered, in time.
             StoppedError: If the calling task is told to stop meanwhile.
             ClosedError: If the channel is closed.
+            RuntimeError: On an event loop's thread, unless *timeout* is 0,
+                before anything is sent: acall() is for there.
         """
+        _check_off_loop(timeout, "call")
         reply: Reply[R] = Reply()
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         self.send(make(reply), timeout)
         return reply.wait(_left(deadline))
 
@@ -178,7 +185,7 @@ class Chan(Generic[T]):
     ) -> R:
         """call(), on any event loop, which runs meanwhile; raises as call()."""
         reply: Reply[R] = Reply()
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         await self.asend(make(reply), timeout)
         return await reply._awaited(_left(deadline))
 
@@ -570,12 +577,13 @@ class Reply(Generic[T]):
         self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
 
     def answer(self, value: T) -> None:
-        """Answer with *value*; never waits. RuntimeError if answered already."""
+        """Answer with *value*; never waits. RuntimeError if this copy answered
+        already; one from another copy after the first is dropped."""
         self._give(value, None)
 
     def fail(self, error: BaseException) -> None:
-        """Answer with *error*, for wait() to raise; never waits. RuntimeError if
-        answered already."""
+        """Answer with *error*, for wait() to raise; never waits. Refused or
+        dropped as a second answer() is."""
         self._give(None, error)
 
     def wait(self, timeout: float | None = None) -> T:
@@ -586,9 +594,17 @@ class Reply(Generic[T]):
             BaseException: The error the request was failed with.
             TimeoutError: If no answer came in time; one may still come.
             StoppedError: If the calling task is told to stop meanwhile.
+            RuntimeError: On an event loop's thread, unless *timeout* is 0 or
+                the answer came already: ``await reply`` is for there.
         """
         if self._outcome is _UNSET:
+            _check_valid(timeout)
+            if timeout != 0 and asyncio._get_running_loop() is not None:
+                raise RuntimeError(
+                    "wait() may block the event loop; await the reply, or pass timeout=0"
+                )
             self._outcome = self._chan.recv(timeout)
+            self._chan.close()  # a later answer, from another copy, is dropped
         return self._unpack()
 
     def __await__(self) -> Generator[Any, None, T]:
@@ -599,6 +615,7 @@ class Reply(Generic[T]):
         """wait(), awaiting the answer up to *timeout* seconds."""
         if self._outcome is _UNSET:
             self._outcome = await self._chan.arecv(timeout)
+            self._chan.close()  # a later answer, from another copy, is dropped
         return self._unpack()
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -607,10 +624,15 @@ class Reply(Generic[T]):
 
     def _give(self, value: Any, error: BaseException | None) -> None:
         """Send the answer once; one to a caller that has gone is dropped."""
-        if self._answered:
-            raise RuntimeError("the reply has an answer already")
-        self._answered = True
+        with _ANSWERING:  # two threads: one sets it, the other is refused
+            if self._answered:
+                raise RuntimeError("the reply has an answer already")
+            self._answered = True
         try:
+            if error is not None and self._chan._remote:
+                # Unpickled in the caller's process, where a failure would
+                # be dropped, unanswered: rebuilt here first
+                pickle.loads(pickle.dumps(error))
             self._chan._offer((value, error))
         except ClosedError:
             return
@@ -635,8 +657,3 @@ def _rebuilt(chan: Chan[tuple[Any, BaseException | None]]) -> Reply[Any]:
     reply._answered = False
     reply._outcome = _UNSET
     return reply
-
-
-def _left(deadline: float | None) -> float | None:
-    """Seconds until *deadline*, never below 0; None without one."""
-    return None if deadline is None else max(0.0, deadline - time.monotonic())
