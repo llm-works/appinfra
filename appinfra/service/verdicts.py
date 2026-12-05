@@ -12,7 +12,6 @@ from .errors import DependencyNotRunningError, HealthTimeoutError, RunError, Set
 from .messages import Record
 from .state import State
 
-UP = (State.RUNNING, State.IDLE)
 # What a service stopped while it waited for its dependencies ends with
 NEVER_STARTED = "stopped before it started"
 
@@ -30,12 +29,12 @@ def final(record: Record, end: TaskDone) -> tuple[State, BaseException | None]:
 
 def came_up(record: Record) -> bool:
     """True if a ready() wait on *record* is answered with its state."""
-    return record.state in UP or record.state == State.DONE
+    return record.state in (State.RUNNING, State.DONE)
 
 
 def startup_error(record: Record) -> BaseException:
     """Why *record*'s service, no longer starting, did not come up."""
-    error = record.error
+    error = record.raised_error()
     if isinstance(error, (SetupError, RunError)):
         return error
     if record.state != State.FAILED:

@@ -25,7 +25,6 @@ from .errors import (
     DependencyNotRunningError,
     Error,
     HealthTimeoutError,
-    InvalidTransitionError,
     RunError,
     SetupError,
 )
@@ -33,7 +32,7 @@ from .handles import Handle
 from .hooks import WorkerHooks
 from .monitor import HealthConfig
 from .services import Services
-from .state import RestartPolicy, State, StateHook
+from .state import State
 
 __all__ = [
     # Core classes
@@ -46,8 +45,6 @@ __all__ = [
     "HealthConfig",
     # State management
     "State",
-    "RestartPolicy",
-    "StateHook",
     "StopToken",
     # Errors
     "Error",
@@ -56,6 +53,5 @@ __all__ = [
     "RunError",
     "HealthTimeoutError",
     "DependencyNotRunningError",
-    "InvalidTransitionError",
     "NotRunningError",
 ]

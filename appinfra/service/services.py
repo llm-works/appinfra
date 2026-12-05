@@ -13,7 +13,7 @@ from typing import Any
 from ..log import Logger
 from ..runtime import Chan, NotRunningError, Runtime, Spawner, Task
 from .base import Service
-from .handles import Handle
+from .handles import Handle, check_timeout
 from .manager import Manager
 from .messages import Op, ask
 from .monitor import DEFAULT_HEALTH, HealthConfig
@@ -37,6 +37,7 @@ class Services:
         *,
         health: HealthConfig = DEFAULT_HEALTH,
     ) -> None:
+        check_timeout(stop_timeout)
         self._lg = lg
         self._stop_timeout = stop_timeout
         self._inbox: Chan[Any] = Chan(None)
@@ -60,6 +61,7 @@ class Services:
     def ready(self, *handles: Handle, timeout: float) -> None:
         """Wait until every one of *handles* has come up, *timeout* seconds in all;
         raises as Handle.ready()."""
+        check_timeout(timeout)
         deadline = time.monotonic() + timeout
         for handle in handles:
             handle.ready(max(0.0, deadline - time.monotonic()))

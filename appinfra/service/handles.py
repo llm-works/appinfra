@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..runtime import Chan, Task
+from ..runtime import Chan, NotRunningError, Task
 from .messages import Op, Record, aask, ask
 from .state import State
 
@@ -44,8 +44,24 @@ class Handle:
 
     def result(self, timeout: float | None = None) -> Any:
         """Wait until the service has left; return what its run returned, or raise
-        what it failed with (StoppedError if it was stopped)."""
-        return ask(self._inbox, Op.RESULT, self._key, timeout)
+        what it failed with (StoppedError if it was stopped). Read after the
+        services have closed too, by a handle of the manager's process."""
+        check_timeout(timeout)
+        try:
+            return ask(self._inbox, Op.RESULT, self._key, timeout)
+        except NotRunningError:
+            return self._outcome()
+
+    def _outcome(self) -> Any:
+        """The outcome of a service that has left, from its record; the
+        services having closed, NotRunningError if there is none to read."""
+        record = self._record
+        if record is None or not record.left:
+            raise NotRunningError("services are closed") from None
+        error = record.raised_error()
+        if error is not None:
+            raise error
+        return record.result
 
     def stop(self, timeout: float | None = None) -> None:
         """Stop the service; return once it has left.
@@ -54,6 +70,7 @@ class Handle:
             TimeoutError: If it has not left by *timeout*; it is killed then,
                 and one on a thread is LOST.
         """
+        check_timeout(timeout)
         if self._task is not None:
             self._task.cancel()
         ask(self._inbox, Op.STOP, self._key, timeout)
@@ -67,20 +84,33 @@ class Handle:
             SetupError: If its setup() failed.
             RunError: If it failed or was stopped while starting.
         """
+        check_timeout(timeout)
         state: State = ask(self._inbox, Op.READY, self._key, timeout)
         return state
 
     async def aresult(self, timeout: float | None = None) -> Any:
         """result(), awaited."""
-        return await aask(self._inbox, Op.RESULT, self._key, timeout)
+        check_timeout(timeout)
+        try:
+            return await aask(self._inbox, Op.RESULT, self._key, timeout)
+        except NotRunningError:
+            return self._outcome()
 
     async def astop(self, timeout: float | None = None) -> None:
         """stop(), awaited."""
+        check_timeout(timeout)
         if self._task is not None:
             self._task.cancel()
         await aask(self._inbox, Op.STOP, self._key, timeout)
 
     async def aready(self, timeout: float | None = None) -> State:
         """ready(), awaited."""
+        check_timeout(timeout)
         state: State = await aask(self._inbox, Op.READY, self._key, timeout)
         return state
+
+
+def check_timeout(timeout: float | None) -> None:
+    """Refuse a negative *timeout*, before anything is asked."""
+    if timeout is not None and timeout < 0:
+        raise ValueError(f"timeout must not be negative, got {timeout}")

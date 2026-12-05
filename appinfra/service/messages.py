@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import TracebackType
 from typing import Any, NamedTuple
 
 from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Task
@@ -79,6 +80,7 @@ class Record:
     service: Service
     name: str
     parent: Record | None = None  # the service whose run spawned it
+    depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
     children: list[Record] = field(default_factory=list)  # kept while it lives
     state: State = State.CREATED
     launched: bool = False  # its task was spawned
@@ -89,6 +91,9 @@ class Record:
     left: bool = False
     result: Any = None
     error: BaseException | None = None
+    # The error's traceback as it left: each raise of it starts from there,
+    # where raising the one object again and again would grow it
+    error_tb: TracebackType | None = None
     # Replies due once it has left: with its outcome, or with nothing (a stop)
     on_result: list[Reply] = field(default_factory=list)
     on_left: list[Reply] = field(default_factory=list)
@@ -96,6 +101,10 @@ class Record:
     on_up: list[Reply] = field(default_factory=list)
     # A child's task, waiting to begin: due once its dependencies run
     on_go: list[Reply] = field(default_factory=list)
+
+    def raised_error(self) -> BaseException | None:
+        """The error it left with, to raise again: its traceback as it left."""
+        return None if self.error is None else self.error.with_traceback(self.error_tb)
 
     def replies(self) -> list[Reply]:
         """Every reply still due, taken out of the record."""

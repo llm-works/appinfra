@@ -75,13 +75,3 @@ class DependencyNotRunningError(Error, TimeoutError):
         self.name = name
         self.dependency = dependency
         super().__init__(f"{name}: dependency '{dependency}' is not running")
-
-
-class InvalidTransitionError(Error):
-    """Invalid state transition attempted."""
-
-    def __init__(self, name: str, from_state: object, to_state: object) -> None:
-        self.service_name = name
-        self.from_state = from_state
-        self.to_state = to_state
-        super().__init__(f"{name}: invalid transition {from_state} -> {to_state}")
