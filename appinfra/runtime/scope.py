@@ -14,7 +14,7 @@ from types import TracebackType
 from typing import Any, TypeVar
 
 from .chan import Chan, ClosedError
-from .core.task import Spawner, Task, TaskDone
+from .core.task import Spawner, Task, TaskDone, _in_task
 from .deadline import _deadline, _left
 
 T = TypeVar("T")
@@ -118,7 +118,13 @@ class Scope:
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile. A cancel of the
         caller, its stop, waits on and is raised after; a second, its kill,
-        kills the tasks left and is raised at once."""
+        kills the tasks left and is raised at once.
+
+        Raises:
+            RuntimeError: From one of the scope's own tasks, once every task
+                is cancelled: it cannot wait for itself.
+        """
+        self._refuse_own_wait(timeout)
         return await self._past_a_stop(self._aclosed(timeout))
 
     async def _aclosed(self, timeout: float | None) -> bool:
@@ -150,7 +156,17 @@ class Scope:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
+        self._refuse_own_wait(self._timeout)
         await self._past_a_stop(self._aexited())
+
+    def _refuse_own_wait(self, timeout: float | None) -> None:
+        """From one of the scope's tasks: close, cancelling them all, then
+        raise RuntimeError, as join() refuses a task waiting for itself. Read
+        here: _past_a_stop() runs the close where no task is current."""
+        own = next((task for task in self.tasks if _in_task(task._t)), None)
+        if own is not None:
+            self._close(timeout)
+            raise RuntimeError(f"task {own.id} cannot wait for itself")
 
     async def _aexited(self) -> None:
         """__aexit__'s close, then its kill of what outlived the timeout."""

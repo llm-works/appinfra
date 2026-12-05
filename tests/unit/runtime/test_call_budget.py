@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import appinfra.runtime.deadline as deadline_module
 from appinfra.runtime import Chan, ChanReply
 
 TIMEOUT = 1.0
@@ -42,7 +44,8 @@ class _Spy(Chan[Any]):
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     clock = _Clock()
-    monkeypatch.setattr("appinfra.runtime.deadline.time.monotonic", clock)
+    # The deadline helpers' clock alone, not time.monotonic for the process
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=clock))
     return clock
 
 

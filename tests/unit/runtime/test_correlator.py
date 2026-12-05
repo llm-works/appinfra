@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import appinfra.runtime.chan.correlator as correlator_module
+import appinfra.runtime.deadline as deadline_module
 from appinfra.runtime import Chan, ChanClosedError, ChanResponseError, Correlator
 
 
@@ -229,3 +231,28 @@ def test_send_goes_straight_through(peer: Peer) -> None:
     c = _correlator(peer)
     c.send(Msg("r", "reply"), timeout=1.0)
     assert peer.sent == [Msg("r", "reply")]
+
+
+def test_submit_sends_with_what_the_key_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The key function's time counts against the timeout: the send gets
+    what is left of it."""
+    now = [100.0]
+    monkeypatch.setattr(
+        deadline_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    timeouts: list[float | None] = []
+
+    def key(message: Msg) -> str:
+        now[0] += 1.0  # the whole timeout
+        return message.id
+
+    def send(message: Msg, timeout: float | None) -> None:
+        timeouts.append(timeout)
+        raise TimeoutError("transport not ready")
+
+    c: Correlator[Msg] = Correlator(
+        send, key=key, failed=lambda m: m.error is not None, final=lambda m: m.final
+    )
+    with pytest.raises(TimeoutError):
+        c.submit(Msg("a"), timeout=1.0)
+    assert timeouts == [0.0]

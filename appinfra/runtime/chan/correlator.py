@@ -65,9 +65,9 @@ class Correlator(Generic[M]):
             ValueError: A call already waits on the request's key.
         """
         deadline = _deadline(timeout)
-        key, route = self._enter(request)
+        key, route = self._enter(request)  # its key function's time counts too
         try:
-            self._send(request, timeout)
+            self._send(request, _left(deadline))
             return self._wait(key, route, _left(deadline))
         finally:
             self._leave(key, route)

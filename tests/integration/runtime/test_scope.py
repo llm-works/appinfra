@@ -255,6 +255,22 @@ class TestClose:
         finally:
             release.set()
 
+    def test_aclose_from_one_of_its_tasks_is_refused_once_all_are_stopped(
+        self, rt: Runtime
+    ) -> None:
+        """A task cannot wait for itself: refused as close() refuses it, after
+        every task, its own too, is cancelled."""
+        scope = Scope(rt)
+        (other,) = started(scope, 1)
+
+        async def closes_its_own_scope() -> bool:
+            return await scope.aclose()
+
+        member = scope.spawn(closes_its_own_scope)
+        with pytest.raises(RuntimeError, match="cannot wait for itself"):
+            member.wait(DUE)
+        assert other.wait(DUE) is True  # it saw its stop
+
     def test_a_scheduler_job_is_stopped_and_waited_for(self, rt: Runtime) -> None:
         scope = Scope(Scheduler(rt))
         entered: Chan[bool] = Chan(None)
