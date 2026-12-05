@@ -26,6 +26,7 @@ from ..core.uninterrupted import uninterrupted
 from ..current import _current_token
 from ..errors import NotRunningError, StoppedError
 from ..stop import StopToken
+from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
     CANCEL,
@@ -81,12 +82,23 @@ class Scheduler:
     _worker = staticmethod(work)
 
     def __init__(
-        self, rt: Runtime, policy: Policy = DEFAULT_POLICY, *, name: str = "sched"
+        self,
+        rt: Runtime,
+        policy: Policy = DEFAULT_POLICY,
+        *,
+        hooks: Hooks = DEFAULT_HOOKS,
+        name: str = "sched",
     ) -> None:
-        """Start serving on *rt* per *policy*; its min_workers start now."""
+        """Start serving on *rt* per *policy*; its min_workers start now, and
+        *hooks* is called in every worker process.
+
+        Raises:
+            TypeError: If *hooks* cannot be pickled to a worker.
+        """
         self._lg: Logger = LoggerFactory.derive(rt.lg, name)
         self._rt = rt
         self._policy = policy
+        self._hooks = _picklable(hooks)
         self._name = name
         self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
@@ -138,6 +150,11 @@ class Scheduler:
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
         return self._rt.spawn(self._run, job, name=name, token=token, done=done)
+
+    @property
+    def hooks(self) -> Hooks:
+        """The hooks called in each worker."""
+        return self._hooks
 
     def load(self) -> Load:
         """The jobs waiting and the live workers, as last seen on the loop."""
@@ -323,7 +340,8 @@ class Scheduler:
             slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
         lanes: dict[Lane, Chan[Job]] = {lane: Chan(slots[lane]) for lane in Lane}
         control: Chan[tuple[str, int]] = Chan(None)
-        task = self._spawn_worker(wid, lanes, control, slots)
+        dedicated = dedicated_job is not None
+        task = self._spawn_worker(wid, lanes, control, slots, dedicated)
         self._workers[wid] = _Worker(wid, task, lanes, control, slots, dedicated_job)
         self._by_task[task.id] = wid
         self._lg.trace(
@@ -341,6 +359,7 @@ class Scheduler:
         lanes: dict[Lane, Chan[Job]],
         control: Chan[tuple[str, int]],
         slots: dict[Lane, int],
+        dedicated: bool,
     ) -> Task:
         """Spawn worker *wid*'s process task on the scheduler's runtime."""
         try:
@@ -351,6 +370,8 @@ class Scheduler:
                 control,
                 self._events,
                 (slots[Lane.SYNC], slots[Lane.ASYNC]),
+                self._hooks,
+                dedicated,
                 name=f"{self._name}-worker-{wid}",
                 process=True,
                 done=self._events,
@@ -527,6 +548,15 @@ async def _until_ended(future: asyncio.Future[Any]) -> None:
             await asyncio.shield(future)
         except asyncio.CancelledError:
             continue
+
+
+def _picklable(hooks: Hooks) -> Hooks:
+    """*hooks*, or raise TypeError if it cannot be pickled to a worker."""
+    try:
+        _copied(hooks)  # as a process task's arguments cross: channels included
+    except Exception as e:
+        raise TypeError(f"hooks are pickled to its workers: {e}") from e
+    return hooks
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

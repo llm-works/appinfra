@@ -920,6 +920,45 @@ class OneWorker(SchedulerPolicy):
         return 0 if load.workers else 1
 ```
 
+### Hooks
+
+`Scheduler(rt, policy, hooks=...)` takes a `SchedulerHooks`, called in every worker process:
+`on_worker_setup(worker)` as the worker starts, before it takes a job, and
+`on_worker_shutdown(worker)` after its last job has ended, before it exits. `worker` is a
+`WorkerInfo`: its `id`, and `dedicated` for a `process=True` job's worker. A hook runs in the
+worker's main task, so it can start work of its own there that every job of the worker reaches:
+
+```python
+MONITOR: ContextVar[Chan[Check]] = ContextVar("monitor")
+
+
+class Monitoring(SchedulerHooks):
+    """One monitor task per worker, which every job there can send checks to."""
+
+    def on_worker_setup(self, worker: WorkerInfo) -> None:
+        checks: Chan[Check] = Chan(None, process=False)
+        this_task().spawn(monitor, checks, name="monitor")
+        MONITOR.set(checks)
+
+
+sched = Scheduler(rt, hooks=Monitoring())
+```
+
+- a task a hook spawns with `this_task().spawn()` is the worker's own: it runs while the worker
+  takes jobs and stops with the worker. One task or several, a thread or a coroutine, is the
+  hook's choice
+- a context variable `on_worker_setup()` sets is seen by every job the worker runs, sync or async
+- a scheduler takes one `SchedulerHooks`: several are one of the application's own that calls
+  each in turn
+- `on_worker_setup()` raising fails the worker's start: no job runs on it, a `process=True`
+  job fails with the error, and shared workers failing in a row stop the scheduler, as any
+  worker that never becomes ready does. `on_worker_shutdown()` raising is logged; the worker
+  exits as it would have. It is not called in a worker that was killed, or one whose setup failed
+- the hooks are pickled to every worker and called on that copy: what they set on themselves
+  stays in that worker. `Scheduler()` raises `TypeError` for hooks that cannot be pickled, and
+  `hooks` returns them. They are fixed when the scheduler is made, since its first workers start
+  then
+
 ### Logging
 
 The scheduler logs under its runtime's logger: its decisions on `<runtime>/sched` at trace level
@@ -954,8 +993,9 @@ scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
 | `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
-| `Scheduler` | jobs in worker processes: `spawn`, `load` |
+| `Scheduler` | jobs in worker processes: `spawn`, `load`, `hooks` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
+| `SchedulerHooks`, `WorkerInfo` | what a scheduler calls in each worker process: `on_worker_setup`, `on_worker_shutdown`; the worker's `id` and `dedicated` |
 
 ## See Also
 

@@ -16,11 +16,13 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 
+from ...log import Logger
 from ..chan import Chan
-from ..core.task import Task, TaskDone, this_task
+from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopToken
+from .hooks import Hooks, WorkerInfo
 from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function, its arguments, and the
@@ -179,10 +181,32 @@ def work(
     control: Chan[tuple[str, int]],
     events: Chan[Any],
     slots: tuple[int, int],
+    hooks: Hooks,
+    dedicated: bool,
 ) -> None:
     """Run a worker process: *slots* runners per lane (sync, async) take jobs
-    until both lanes are closed and drained, or the worker is stopped."""
+    until both lanes are closed and drained, or the worker is stopped; *hooks*
+    is called before the first job and after the last."""
     me = this_task()
+    worker = WorkerInfo(wid, dedicated)
+    # Before the runners start: each copies this task's context, and a job its
+    # runner's, so what the setup sets there is every job's
+    hooks.on_worker_setup(worker)
+    try:
+        _serve(me, wid, lanes, control, events, slots)
+    finally:
+        _shut_down(hooks, worker, me.lg)
+
+
+def _serve(
+    me: TaskContext,
+    wid: int,
+    lanes: tuple[Chan[Job], Chan[Job]],
+    control: Chan[tuple[str, int]],
+    events: Chan[Any],
+    slots: tuple[int, int],
+) -> None:
+    """Start the runners, report ready, and wait until every runner has ended."""
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
     ended: Chan[TaskDone] = Chan(None, process=False)  # each runner's end
@@ -193,6 +217,16 @@ def work(
     me.spawn(_control, control, running)
     events.send((READY, wid))
     _wait_for(ended, sum(slots), me.token)
+
+
+def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
+    """Call on_worker_shutdown(); an error is logged, not raised."""
+    try:
+        hooks.on_worker_shutdown(worker)
+    except Exception as e:
+        lg.warning(
+            "worker shutdown hook failed", extra={"worker": worker.id, "exception": e}
+        )
 
 
 def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
