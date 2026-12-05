@@ -14,7 +14,6 @@ import contextlib
 import contextvars
 import threading
 import traceback
-from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -26,7 +25,6 @@ from appinfra.service import (
     ScheduledService,
     Service,
     Services,
-    WorkerHooks,
 )
 from appinfra.service.errors import (
     CycleError,
@@ -36,52 +34,16 @@ from appinfra.service.errors import (
     SetupError,
 )
 from appinfra.service.state import State
-from tests.helpers.lg import quiet_lg
-
-# Seconds a wait expected to end now may take, a worker's start included
-DUE = 30.0
-
-
-class Probe(Service):
-    """Returns *value*, raises it if an exception, or parks until stopped."""
-
-    def __init__(
-        self,
-        lg: Logger,
-        name: str,
-        *,
-        value: Any = None,
-        park: bool = False,
-        deps: tuple[str, ...] = (),
-        torn: Chan[str] | None = None,
-        setup_error: Exception | None = None,
-    ) -> None:
-        self._lg, self._name, self._value, self._park = lg, name, value, park
-        self._deps, self._torn, self._setup_error = deps, torn, setup_error
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def depends_on(self) -> list[str]:
-        return list(self._deps)
-
-    def setup(self) -> None:
-        if self._setup_error is not None:
-            raise self._setup_error
-
-    def run(self) -> Any:
-        if self._park:
-            self.stopping.wait()
-            return None
-        if isinstance(self._value, Exception):
-            raise self._value
-        return self._value
-
-    def teardown(self) -> None:
-        if self._torn is not None:
-            self._torn.send(self._name)
+from tests.helpers.service.probes import (
+    DUE,
+    Deaf,
+    Gated,
+    Probe,
+    Sick,
+    drain,
+    within_due,
+)
+from tests.helpers.wait import wait_until
 
 
 class AsyncParked(AsyncService):
@@ -99,36 +61,6 @@ class AsyncParked(AsyncService):
 
     def teardown(self) -> None:
         self._torn.send(self._name)
-
-
-class Gated(Service):
-    """Healthy once *gate* has had a value; parks until stopped."""
-
-    def __init__(self, lg: Logger, name: str, gate: Chan[Any]) -> None:
-        self._lg, self._name, self._gate, self._open = lg, name, gate, False
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    def is_healthy(self) -> bool:
-        if not self._open:
-            try:
-                self._gate.recv(timeout=0)
-                self._open = True
-            except TimeoutError:
-                pass
-        return self._open
-
-    def run(self) -> None:
-        self.stopping.wait()
-
-
-class Sick(Gated):
-    """Its health check raises."""
-
-    def is_healthy(self) -> bool:
-        raise RuntimeError("probe down")
 
 
 class Nameless(Service):
@@ -200,47 +132,6 @@ class RaisesForeignStop(Service):
         raise StoppedError("another service's")
 
 
-@pytest.fixture
-def lg() -> Logger:
-    """A real logger, which a worker process can carry."""
-    return quiet_lg()
-
-
-@pytest.fixture(params=["runtime", "scheduler"])
-def services(request: pytest.FixtureRequest, lg: Logger) -> Iterator[Services]:
-    """Services on the runtime itself, or on a Scheduler's workers."""
-    with Runtime(lg) as rt:
-        on = rt if request.param == "runtime" else Scheduler(rt, hooks=WorkerHooks())
-        with Services(lg, rt, on=on, stop_timeout=DUE) as services:
-            yield services
-
-
-def within_due(fn: Callable[[], Any]) -> Any:
-    """fn(), on a thread: a call still blocked after DUE seconds fails the
-    test rather than hanging it. The deadline is the failure path."""
-    outcome: list[tuple[bool, Any]] = []
-
-    def call() -> None:
-        try:
-            outcome.append((True, fn()))
-        except BaseException as e:
-            outcome.append((False, e))
-
-    caller = threading.Thread(target=call, daemon=True)
-    caller.start()
-    caller.join(DUE)
-    assert outcome, f"still blocked after {DUE}s"
-    returned, value = outcome[0]
-    if not returned:
-        raise value
-    return value
-
-
-def drain(chan: Chan[str], n: int) -> list[str]:
-    """The next *n* values on *chan*."""
-    return [chan.recv(DUE) for _ in range(n)]
-
-
 class TestOutcomes:
     def test_a_run_that_returns_is_done_with_its_result(self, services, lg):
         """result() returns what run() returned; the state is DONE."""
@@ -276,6 +167,17 @@ class TestOutcomes:
         services.spawn(Probe(lg, "a", park=True))
         with pytest.raises(ValueError, match="running already"):
             services.spawn(Probe(lg, "a"))
+
+    def test_a_result_wait_on_a_running_service_times_out(self, services, lg):
+        handle = services.spawn(Probe(lg, "a", park=True))
+        with pytest.raises(TimeoutError, match="'a' has not ended"):
+            handle.result(0)
+
+    def test_a_failure_that_tests_false_is_raised(self, services, lg):
+        """result() raises it all the same, its truth being no outcome."""
+        handle = services.spawn(Probe(lg, "a", value=FalsyError("empty")))
+        with pytest.raises(FalsyError):
+            handle.result(DUE)
 
     def test_a_run_raising_a_stop_it_was_not_given_fails(self, services, lg):
         """A StoppedError from a run nothing stopped is a failure, not a stop."""
@@ -386,6 +288,22 @@ class TestDependencies:
 
 
 class TestHealth:
+    def test_a_stop_overtakes_a_service_not_yet_healthy(self, services, lg):
+        """ready() raises: stopped during startup; health later is not heard."""
+        gate: Chan[Any] = Chan(None)
+        handle = services.spawn(Gated(lg, "a", gate))
+        handle.stop(DUE)
+        with pytest.raises(RunError, match="stopped during startup"):
+            handle.ready(0)
+        gate.send(True)
+        assert handle.state == State.STOPPED
+
+    def test_a_run_returning_before_it_is_healthy_is_done(self, services, lg):
+        """ready() returns DONE: it will not come up, nor did it fail."""
+        handle = services.spawn(Gated(lg, "a", Chan(None), returns=True, value=7))
+        assert handle.ready(DUE) == State.DONE
+        assert handle.result(DUE) == 7
+
     def test_running_waits_for_the_health_check(self, services, lg):
         """STARTING until is_healthy() holds; RUNNING then."""
         gate: Chan[Any] = Chan(None)
@@ -448,27 +366,28 @@ class TestClosing:
             services.close()  # closed already: returns
 
 
+def _spawned(services: Services, service: Service, into: list[Any]) -> bool:
+    """Spawn *service* into *into*; False while it is refused as still running."""
+    try:
+        into.append(services.spawn(service))
+    except ValueError:
+        return False
+    return True
+
+
+class FalsyError(Exception):
+    """An error whose truth value is False."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
 def _record_result(handle: Any, outcome: list[BaseException]) -> None:
     """Call handle.result(), keeping what it raises."""
     try:
         handle.result(DUE)
     except BaseException as e:
         outcome.append(e)
-
-
-class Deaf(Service):
-    """Its run ignores its stop: it returns once *release* has a value."""
-
-    def __init__(self, lg: Logger, name: str, release: Chan[Any]) -> None:
-        self._lg, self._name, self._release = lg, name, release
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    def run(self) -> None:
-        # In an empty context, off the task's token: a stop does not end the wait
-        contextvars.Context().run(self._release.recv, DUE)
 
 
 class AsyncDeaf(AsyncService):
@@ -522,6 +441,22 @@ class TestOverdueStop:
                 services.spawn(deaf)
         finally:
             release.send(None)
+
+    def test_a_lost_service_runs_again_once_its_thread_ended(self, lg):
+        """On the runtime, whose task tells when the lost thread has ended."""
+        release: Chan[Any] = Chan(1)
+        deaf = Deaf(lg, "a", release)
+        with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as svcs:
+            handle = svcs.spawn(deaf)
+            handle.ready(DUE)
+            with pytest.raises(TimeoutError):
+                handle.stop(0)
+            release.send(None)
+            # Nothing signals the lost thread's end: spawn until it is taken
+            again = []
+            assert wait_until(lambda: _spawned(svcs, deaf, again), DUE)
+            release.send(None)
+            assert again[0].result(DUE) is None
 
     def test_an_async_run_that_ignores_its_stop_is_killed(self, services, lg):
         """stop() raises TimeoutError at its timeout and kills the task: it

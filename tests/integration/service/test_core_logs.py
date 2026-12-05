@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""What the manager logs as services fail, are lost, or end cleanly. On the
+runtime, the manager's logger a mock the test reads."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from appinfra.log import Logger
+from appinfra.runtime import Chan, Runtime
+from appinfra.service import Services, State
+from appinfra.service.errors import SetupError
+from tests.helpers.service.probes import DUE, Deaf, Probe, Sick
+
+
+@pytest.fixture
+def watched(lg: Logger) -> Iterator[tuple[Services, MagicMock]]:
+    """Services on the runtime, and the mock logger their manager logs on."""
+    manager_lg = MagicMock()
+    with Runtime(lg) as rt, Services(manager_lg, rt, on=rt, stop_timeout=DUE) as svcs:
+        yield svcs, manager_lg
+
+
+def warnings(manager_lg: MagicMock) -> list[tuple[str, Any]]:
+    """Each warning logged: its message, and the service its extra names."""
+    calls = manager_lg.warning.call_args_list
+    return [(c.args[0], c.kwargs.get("extra", {}).get("service")) for c in calls]
+
+
+class TestFailures:
+    def test_a_failed_run_is_logged_with_its_error(self, watched, lg):
+        services, manager_lg = watched
+        error = ValueError("boom")
+        with pytest.raises(ValueError):
+            services.spawn(Probe(lg, "a", value=error)).result(DUE)
+        assert warnings(manager_lg) == [("service failed", "a")]
+        assert manager_lg.warning.call_args.kwargs["extra"]["exception"] is error
+
+    def test_a_failed_setup_is_logged_as_a_failed_start(self, watched, lg):
+        services, manager_lg = watched
+        with pytest.raises(SetupError):
+            services.spawn(Probe(lg, "a", setup_error=OSError("no disk"))).ready(DUE)
+        assert warnings(manager_lg) == [("service failed to start", "a")]
+
+    def test_a_failed_health_check_is_logged_once(self, watched, lg):
+        """As the check's failure, not again as the run's."""
+        services, manager_lg = watched
+        handle = services.spawn(Sick(lg, "a", Chan(None)))
+        with pytest.raises(RuntimeError, match="probe down"):
+            handle.result(DUE)
+        assert warnings(manager_lg) == [("service health check failed", "a")]
+
+    def test_a_clean_end_logs_no_warning(self, watched, lg):
+        services, manager_lg = watched
+        assert services.spawn(Probe(lg, "a", value=1)).result(DUE) == 1
+        stopped = services.spawn(Probe(lg, "b", park=True))
+        stopped.ready(DUE)
+        stopped.stop(DUE)
+        services.close()
+        manager_lg.warning.assert_not_called()
+
+
+class TestLost:
+    def test_a_lost_service_is_logged_once(self, watched, lg):
+        services, manager_lg = watched
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(Deaf(lg, "a", release))
+        try:
+            handle.ready(DUE)
+            with pytest.raises(TimeoutError):
+                handle.stop(0)
+            services.close()  # the lost service is not stopped again
+        finally:
+            release.send(None)
+        assert warnings(manager_lg) == [("service lost", "a")]
+
+    def test_a_tree_not_stopping_in_time_is_lost_whole(self, watched, lg):
+        """Parent and child both ignore their stop: both are lost, the child
+        first, and the parent stays LOST."""
+        services, manager_lg = watched
+        release: Chan[Any] = Chan(2)
+        kids: Chan[Any] = Chan(None, process=False)
+        kid = Deaf(lg, "kid", release)
+        parent = services.spawn(Deaf(lg, "parent", release, kid=kid, kids=kids))
+        try:
+            kids.recv(DUE)  # the child is up
+            with pytest.raises(TimeoutError):
+                parent.stop(0)
+            assert parent.state == State.LOST
+        finally:
+            release.send(None)
+            release.send(None)
+        assert warnings(manager_lg) == [
+            ("service lost", "kid"),
+            ("service lost", "parent"),
+        ]
