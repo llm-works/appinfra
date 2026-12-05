@@ -1753,6 +1753,42 @@ class TestFlush:
             fn.release.set()
         assert t.join(5.0)
 
+    def test_a_thread_killed_is_lost_before_any_flush(self, rt: Runtime) -> None:
+        """kill() gives up on it as flush() would: logged once, and a later
+        flush() finds it gone."""
+        fn = IgnoresItsToken()
+        t = rt.spawn(fn, name="deaf")
+        assert fn.entered.wait(5.0)
+        try:
+            t.cancel().kill()
+            assert t.lost and t.alive()
+            rt.lg.warning.assert_called_once_with(
+                "task lost", extra={"task_id": t.id, "task_name": "deaf"}
+            )
+            t.kill()
+            rt.flush(0)
+            rt.lg.warning.assert_called_once()
+        finally:
+            fn.release.set()
+        assert t.join(5.0)
+
+    def test_a_thread_still_running_at_its_kill_after_is_lost(
+        self, rt: Runtime
+    ) -> None:
+        """Task._kill_after() is a kill() on a timer: a thread is lost by it."""
+        fn = IgnoresItsToken()
+        t = rt.spawn(fn, name="deaf")
+        assert fn.entered.wait(5.0)
+        lost = threading.Event()
+        rt.lg.warning.side_effect = lambda *_, **__: lost.set()
+        try:
+            t.cancel()._kill_after(0)  # Private: the delayed kill
+            assert lost.wait(5.0)
+            assert t.lost and t.alive()
+        finally:
+            fn.release.set()
+        assert t.join(5.0)
+
     def test_a_task_not_told_to_stop_is_left_alone(self, rt: Runtime) -> None:
         parked = Parked()
         t = rt.spawn(parked.run)

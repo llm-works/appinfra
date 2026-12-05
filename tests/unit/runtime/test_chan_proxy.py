@@ -15,6 +15,9 @@ from appinfra.runtime.chan.proxy import _ChanProxy
 # Chan's own, inherited: they use only recv(), arecv() and _process, which
 # the proxy has (each tested through a proxy in tests/integration/runtime/test_proxy.py)
 INHERITED = {"__iter__", "__next__", "__aiter__", "__anext__", "__reduce__"}
+# call() and acall() use only send() and asend(); tested through a proxy in
+# tests/integration/runtime/test_reply.py
+INHERITED |= {"call", "acall"}
 
 
 def test_every_operation_of_a_chan_is_the_proxys_own() -> None:

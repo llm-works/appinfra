@@ -8,6 +8,12 @@ from __future__ import annotations
 
 import atexit
 import multiprocessing as mp
+
+# Imported now, not at the first process start: on import it registers
+# multiprocessing's exit hook, which joins every child process. Registered
+# before a runtime's own hook, it runs after it, once the runtime has stopped
+# its children; registered later, it would wait on children nothing stopped
+import multiprocessing.util  # noqa: F401
 import pickle
 import time
 from collections.abc import Callable

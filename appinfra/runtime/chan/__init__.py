@@ -3,7 +3,7 @@
 
 """Channels between tasks, like Go's chan, and select over them."""
 
-from .chan import Chan
+from .chan import Chan, Reply
 from .correlator import Correlator
 from .errors import ClosedError, ResponseError
 from .select import Recv, Send, aselect, select
@@ -12,6 +12,7 @@ __all__ = [
     "Chan",
     "ClosedError",
     "Correlator",
+    "Reply",
     "ResponseError",
     "Recv",
     "Send",

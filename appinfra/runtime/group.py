@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import functools
 import threading
-import time
 from collections.abc import Callable, Generator
 from typing import Any
 
 from .core.task import Spawner, Task
+from .deadline import _deadline, _left
 from .pool import Pool
 
 
@@ -139,7 +139,7 @@ class Group:
             BaseException: The first task's error; else a stopped task's
                 StoppedError.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         joined = 0
         while True:
             tasks, failed = self._snapshot()
@@ -150,8 +150,7 @@ class Group:
                     failed.wait()
                 return self._results(tasks)
             for task in tasks[joined:]:
-                rest = None if deadline is None else deadline - time.monotonic()
-                if not task.join(None if rest is None else max(0.0, rest)):
+                if not task.join(_left(deadline)):
                     raise TimeoutError("a task of the group is still running")
             joined = len(tasks)
 

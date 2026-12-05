@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import contextlib
 import threading
-import time
 from collections.abc import Callable, Hashable, Iterator
 from typing import Generic, TypeVar
 
-from .chan import Chan
+from ..deadline import _deadline, _left
+from .chan import Chan, _check_valid
 from .errors import ClosedError, ResponseError
 
 M = TypeVar("M")
@@ -64,10 +64,11 @@ class Correlator(Generic[M]):
             ClosedError: The Correlator is closed, before or during the wait.
             ValueError: A call already waits on the request's key.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
-        key, route = self._enter(request)
+        _check_valid(timeout)  # before the deadline, which would clamp it to 0
+        deadline = _deadline(timeout)
+        key, route = self._enter(request)  # its key function's time counts too
         try:
-            self._send(request, timeout)
+            self._send(request, _left(deadline))
             return self._wait(key, route, _left(deadline))
         finally:
             self._leave(key, route)
@@ -78,6 +79,7 @@ class Correlator(Generic[M]):
         *timeout* bounds the send and the wait for each chunk. Nothing is sent
         before the first chunk is asked for. Raises as submit().
         """
+        _check_valid(timeout)
         key, route = self._enter(request)
         try:
             self._send(request, timeout)
@@ -147,8 +149,3 @@ class Correlator(Generic[M]):
         if self._failed(reply):
             raise ResponseError(reply)
         return reply
-
-
-def _left(deadline: float | None) -> float | None:
-    """What remains of the wait before *deadline*; None waits without one."""
-    return None if deadline is None else max(0.0, deadline - time.monotonic())

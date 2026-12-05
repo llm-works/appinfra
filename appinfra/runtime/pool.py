@@ -20,6 +20,10 @@ class Pool:
     Each has the *spawner* spawn the task and returns that Task unchanged.
     A task holds its slot until it has ended, however it ends.
 
+    With ``on=``, a call spawns on that spawner instead, once it has its
+    slot: one pool then bounds the tasks of several scopes,
+    ``pool.spawn(fn, on=scope)``.
+
     Example:
         pool = Pool(this_task(), limit=8)
         tasks = [pool.spawn(fetch, url) for url in urls]
@@ -49,6 +53,7 @@ class Pool:
         done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
+        on: Spawner | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) on the spawner, waiting while *limit* tasks run.
 
@@ -62,7 +67,7 @@ class Pool:
                 "spawn() may block the event loop; await aspawn(), or use try_spawn()"
             )
         self._slots.recv()
-        return self._spawn(fn, args, name, done, process, derive_lg)
+        return self._spawn(on, fn, args, name, done, process, derive_lg)
 
     async def aspawn(
         self,
@@ -72,6 +77,7 @@ class Pool:
         done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
+        on: Spawner | None = None,
     ) -> Task:
         """spawn() for a coroutine, on any event loop; cancelled, it takes no slot.
 
@@ -79,7 +85,7 @@ class Pool:
             StoppedError: If the calling task is told to stop while waiting.
         """
         await self._slots.arecv()
-        return self._spawn(fn, args, name, done, process, derive_lg)
+        return self._spawn(on, fn, args, name, done, process, derive_lg)
 
     def try_spawn(
         self,
@@ -89,16 +95,18 @@ class Pool:
         done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
+        on: Spawner | None = None,
     ) -> Task | None:
         """spawn(), unless *limit* tasks run: then None, at once. It never waits."""
         try:
             self._slots.recv(timeout=0)
         except TimeoutError:
             return None
-        return self._spawn(fn, args, name, done, process, derive_lg)
+        return self._spawn(on, fn, args, name, done, process, derive_lg)
 
     def _spawn(
         self,
+        on: Spawner | None,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -106,9 +114,10 @@ class Pool:
         process: bool,
         derive_lg: str | None,
     ) -> Task:
-        """Spawn the task a slot was taken for; the slot goes back as it ends."""
+        """Spawn the task a slot was taken for, *on* it or on the pool's
+        spawner; the slot goes back as it ends, or if the spawn fails."""
         try:
-            task = self._spawner.spawn(
+            task = (self._spawner if on is None else on).spawn(
                 fn, *args, name=name, done=done, process=process, derive_lg=derive_lg
             )
         except BaseException:

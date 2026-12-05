@@ -48,15 +48,18 @@ For API stability guarantees and deprecation policy, see
   `this_task()`, `StopToken`,
   `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
-  stop; nothing interrupts a thread),
+  stop; nothing interrupts a thread, which is declared lost),
   `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
   `TaskStopError` for those still running; a thread still running is left to itself and
   declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,
   closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
   `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
-  `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
-  transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in
+  `Chan(n, process=False)` stays local), `Chan.call()` (sends a request and waits for its
+  answer, a `ChanReply` answered without waiting, also across processes), `Correlator` for
+  request and reply over a caller's
+  transport, `Group` (tasks waited for together, at most so many at once), `Scope` (tasks that
+  end with their owner, stopped and waited for at close), `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(process=True)` gives a job a worker of its own, outside `max_workers`),

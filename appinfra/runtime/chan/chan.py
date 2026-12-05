@@ -7,19 +7,27 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import io
 import pickle
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Any, Generic, NoReturn, TypeVar, cast
 
 from ..current import _current_token
+from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .errors import ClosedError
+from .link import describe
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
 T = TypeVar("T")
+R = TypeVar("R")
+
+_UNSET: Any = object()
+# Held by Reply._give() alone, for two attribute operations: one for all replies
+_ANSWERING = threading.Lock()
 
 
 class Chan(Generic[T]):
@@ -153,6 +161,46 @@ class Chan(Generic[T]):
         value = await self._await(waiter, queue, timeout)
         self._kept()  # no await before it: a cancel cannot land in between
         return cast(T, value)
+
+    def call(self, make: Callable[[Reply[R]], T], timeout: float | None = None) -> R:
+        """Send the request *make*(reply) and wait for its answer; *timeout*
+        bounds the send and the wait together.
+
+        Raises:
+            BaseException: The error the request was failed with.
+            TimeoutError: If the request was not sent, or not answered, in time.
+            StoppedError: If the calling task is told to stop meanwhile.
+            ClosedError: If the channel is closed.
+            RuntimeError: On an event loop's thread, unless *timeout* is 0,
+                before anything is sent: acall() is for there.
+        """
+        _check_off_loop(timeout, "call")
+        reply: Reply[R] = Reply()
+        deadline = _deadline(timeout)
+        request = make(reply)  # its time counts against the timeout too
+        self.send(request, _left(deadline))
+        return reply.wait(_left(deadline))
+
+    async def acall(
+        self, make: Callable[[Reply[R]], T], timeout: float | None = None
+    ) -> R:
+        """call(), on any event loop, which runs meanwhile; raises as call()."""
+        _check_valid(timeout)
+        reply: Reply[R] = Reply()
+        deadline = _deadline(timeout)
+        request = make(reply)
+        await self.asend(request, _left(deadline))
+        return await reply._awaited(_left(deadline))
+
+    def _offer(self, value: T) -> None:
+        """Send *value* without waiting, from any thread or loop: TimeoutError if
+        there is no room, ClosedError if closed. A proxy posts it instead, and
+        raises _UnsendableError if it does not pickle."""
+        self.send(value, timeout=0)
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """A value sent here from another process did not unpickle: *error*.
+        Its sender is told; nothing more here. Runs on rt-io: must not wait."""
 
     def close(self) -> None:
         """Close the channel; idempotent.
@@ -511,3 +559,159 @@ def _result(waiter: Waiter) -> Any:
     if outcome is Outcome.STOPPED:
         raise StoppedError("task stopped")
     raise TimeoutError("channel not ready")
+
+
+def _not_sent(error: BaseException) -> tuple[None, RuntimeError]:
+    """The answer that says why one could not cross: *error*, which may be
+    user code's and fail to print."""
+    return None, RuntimeError(f"the answer could not be sent: {describe(error)}")
+
+
+class _UnsendableError(Exception):
+    """A value _offer() could not pickle: its *error*, whatever its type, told
+    apart from the Chan's own TimeoutError and ClosedError."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
+    """A Reply's Chan: an answer that does not unpickle here answers with why,
+    whether or not the answerer's process is still there."""
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """Answer with _not_sent(*error*), unless answered or closed already."""
+        answer = _not_sent(error)
+        answer[1].__cause__ = error  # stays in this process: kept as is
+        with contextlib.suppress(ClosedError, TimeoutError):
+            self.send(answer, timeout=0)
+
+
+class Reply(Generic[T]):
+    """The one answer to one request: the caller sends it with the request and
+    waits on it; whoever handles the request answers it once, never waiting.
+    Chan.call() sends a request with one and waits for its answer.
+
+    Sent into a process task, it crosses as the Chan it holds does: answered
+    there, the answer goes back without the answerer waiting for the caller's
+    process. Correlator is for a transport that cannot carry a Chan.
+
+    Example:
+        size = requests.call(Size, timeout=5)
+        # where the requests are handled:
+        request = requests.recv()
+        request.reply.answer(len(store))
+    """
+
+    __slots__ = ("_chan", "_answered", "_outcome")
+
+    def __init__(self) -> None:
+        self._chan: Chan[tuple[Any, BaseException | None]] = _AnswerChan(1)
+        self._answered = False  # in this process: a copy elsewhere has its own
+        self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
+
+    def answer(self, value: T) -> None:
+        """Answer with *value*; never waits. RuntimeError if this reply was
+        answered already, through this copy, or through another in this process
+        while the caller has yet to take that answer. One through a copy in
+        another process, or once the caller has its answer, is dropped."""
+        self._give(value, None)
+
+    def fail(self, error: BaseException) -> None:
+        """Answer with *error*, for wait() to raise; never waits. Refused or
+        dropped as a second answer() is."""
+        self._give(None, error)
+
+    def wait(self, timeout: float | None = None) -> T:
+        """Wait up to *timeout* seconds for the answer; a later call, or one
+        waiting meanwhile on this reply, gives the same.
+
+        Raises:
+            BaseException: The error the request was failed with.
+            TimeoutError: If no answer came in time; one may still come.
+            StoppedError: If the calling task is told to stop meanwhile.
+            RuntimeError: On an event loop's thread, unless *timeout* is 0 or
+                the answer came already, in this process: ``await reply`` is
+                for there.
+        """
+        if self._outcome is _UNSET:
+            _check_valid(timeout)
+            self._outcome = self._received(timeout)
+            self._chan.close()  # a later answer, from another copy, is dropped
+        return self._unpack()
+
+    def _received(self, timeout: float | None) -> tuple[Any, BaseException | None]:
+        """The answer, waited for up to *timeout*; on an event loop's thread,
+        only one that is there already."""
+        try:
+            if timeout == 0 or asyncio._get_running_loop() is None:
+                return self._chan.recv(timeout)
+            try:
+                return self._chan.recv(0)
+            except TimeoutError:
+                raise RuntimeError(
+                    "wait() may block the event loop; await the reply, or pass timeout=0"
+                ) from None
+        except ClosedError:
+            return self._taken()
+
+    def __await__(self) -> Generator[Any, None, T]:
+        """``await reply``: wait(), on any event loop; asyncio.wait_for bounds it."""
+        return self._awaited(None).__await__()
+
+    async def _awaited(self, timeout: float | None) -> T:
+        """wait(), awaiting the answer up to *timeout* seconds."""
+        if self._outcome is _UNSET:
+            try:
+                self._outcome = await self._chan.arecv(timeout)
+            except ClosedError:
+                self._outcome = self._taken()
+            self._chan.close()  # a later answer, from another copy, is dropped
+        return self._unpack()
+
+    def _taken(self) -> tuple[Any, BaseException | None]:
+        """The answer another wait on this reply took, closing its Chan before
+        this one's receive ended; ClosedError if none did."""
+        # The wait that took it set _outcome before it closed the Chan
+        if self._outcome is _UNSET:
+            raise ClosedError("channel closed")
+        return self._outcome
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Its Chan alone crosses: a copy starts unanswered and unwaited."""
+        return (_rebuilt, (self._chan,))
+
+    def _give(self, value: Any, error: BaseException | None) -> None:
+        """Send the answer once; one to a caller that has gone is dropped."""
+        with _ANSWERING:  # two threads: one sets it, the other is refused
+            if self._answered:
+                raise RuntimeError("the reply has an answer already")
+            self._answered = True
+        try:
+            # One that does not unpickle in the caller's process is answered
+            # there, by _AnswerChan
+            self._chan._offer((value, error))
+        except _UnsendableError as e:  # it does not pickle, to cross to the caller
+            with contextlib.suppress(ClosedError):  # the caller has gone meanwhile
+                self._chan._offer(_not_sent(e.error))
+        except ClosedError:
+            return
+        except TimeoutError:  # full: another thread answered meanwhile
+            raise RuntimeError("the reply has an answer already") from None
+
+    def _unpack(self) -> T:
+        """The answer's value, or raise its error."""
+        value, error = self._outcome
+        if error is not None:
+            raise error
+        return cast(T, value)
+
+
+def _rebuilt(chan: Chan[tuple[Any, BaseException | None]]) -> Reply[Any]:
+    """A Reply on *chan*, as one crosses into another process."""
+    reply: Reply[Any] = Reply.__new__(Reply)
+    reply._chan = chan
+    reply._answered = False
+    reply._outcome = _UNSET
+    return reply

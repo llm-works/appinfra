@@ -364,7 +364,7 @@ class TestUninterrupted:
 class TestKill:
     """kill() is the hard stop of one task, for a function that does not
     comply with its stop: a signal for a process, an interruption for an
-    async function. A function on a thread is only told, as by cancel()."""
+    async function. A function on a thread is told, and declared lost."""
 
     def test_it_ends_a_function_that_ignores_its_stop(self, hard_ways: Ways) -> None:
         ways = hard_ways
@@ -407,9 +407,9 @@ class TestKill:
         task.kill()
         assert task.wait(DUE) == "finished"
 
-    def test_a_function_on_a_thread_is_only_told(self, rt: Runtime) -> None:
-        """Nothing is raised in it: its token is stopped, and it runs on until
-        it returns by itself."""
+    def test_a_function_on_a_thread_is_lost(self, rt: Runtime) -> None:
+        """Nothing is raised in it: its token is stopped, it is declared lost
+        at once, and it runs on until it returns by itself."""
         entered, release = threading.Event(), threading.Event()
 
         def deaf() -> str:
@@ -421,6 +421,7 @@ class TestKill:
         assert entered.wait(DUE)
         try:
             task.kill()
+            assert task.lost
             assert task.join(0) is False
         finally:
             release.set()

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Protocol, TypeVar, cast
 
-from .chan import Chan, _check_valid
+from .chan import Chan, _check_valid, _UnsendableError
 
 T = TypeVar("T")
 
@@ -66,6 +66,15 @@ class _ChanProxy(Chan[T]):
         _check_valid(timeout)
         value = await self._endpoint.acall(self._object_id, "recv", (), timeout)
         return cast(T, value)
+
+    def _offer(self, value: T) -> None:
+        """Post *value* to the home's send, waiting for nothing: sent there at
+        once if it has room, else once it does. Dropped once the link is closed;
+        _UnsendableError if *value* does not pickle, whatever pickle raised."""
+        try:
+            self._endpoint.post(self._object_id, "send", (value,))
+        except Exception as e:  # post() raises only as it pickles *value*
+            raise _UnsendableError(e) from e
 
     def close(self) -> None:
         """Close the channel at its home; idempotent, and waits for nothing."""

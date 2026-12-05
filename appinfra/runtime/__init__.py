@@ -10,6 +10,7 @@ layers above compose spawn(), Chan and StopToken."""
 from .chan import Chan, Correlator, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
+from .chan import Reply as ChanReply
 from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
 from .config import Config, ProcessConfig
@@ -35,12 +36,14 @@ from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerLoad
+from .scope import Scope
 from .stop import StopToken
 
 __all__ = [
     "Chan",
     "ChanClosedError",
     "ChanRecv",
+    "ChanReply",
     "ChanResponseError",
     "ChanSend",
     "Config",
@@ -56,6 +59,7 @@ __all__ = [
     "SchedulerLane",
     "SchedulerLoad",
     "SchedulerPolicy",
+    "Scope",
     "StopToken",
     "WorkerLoad",
     "NotRunningError",

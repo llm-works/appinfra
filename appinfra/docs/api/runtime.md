@@ -13,9 +13,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   spawned it; cancelling a task stops every task it spawned
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
   operations and completes one; a `Chan` handed to a process task crosses into it
-- **Groups and pools**, built on the above: a `Group` waits for tasks spawned together, at most
-  so many at once; a `Pool` is a gate in front of anything that spawns, letting so many of its
-  tasks run at once
+- **Groups, scopes and pools**, built on the above: a `Group` waits for tasks spawned together,
+  at most so many at once; a `Scope` holds tasks that end with their owner; a `Pool` is a gate
+  in front of anything that spawns, letting so many of its tasks run at once
 - **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 
@@ -200,8 +200,8 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is only told, as by `cancel()`; returns the task |
-| `t.lost` | `True` for a task on a thread the runtime gave up on: still running after its stop, and no longer the runtime's |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told, and one still running is declared lost; returns the task |
+| `t.lost` | `True` for a task on a thread given up on by `kill()`, `flush()` or `shutdown()`: still running after its stop, and no longer the runtime's |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
@@ -612,12 +612,57 @@ result = reply.recv(timeout=5.0)
 - `select` works on a channel in its home; on a proxy, in another process, it raises
   `TypeError`: a select must complete exactly one case, and a proxy's are decided in its home
 
+## Request and reply
+
+`chan.call(make, timeout=None)` sends a request and waits for its answer. It builds a
+`ChanReply`, the request's return address, and sends `make(reply)`: the request, carrying it.
+The task that handles the request answers through it, once.
+
+```python
+from dataclasses import dataclass
+
+from appinfra.runtime import Chan, ChanReply
+
+
+@dataclass
+class Size:
+    reply: ChanReply[int]
+
+
+requests: Chan[Size] = Chan(None)
+
+# the caller
+size = requests.call(Size, timeout=5.0)  # await requests.acall(Size), in a coroutine
+
+# the task that handles requests
+request = requests.recv()
+request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
+```
+
+- `call()` returns the answer, or raises the error the request was failed with. Its timeout
+  bounds the send and the wait together: `TimeoutError` at the timeout, and `StoppedError` when
+  the caller's token stops, as for any Chan wait. `await acall()` is the same in a coroutine
+- `answer(value)` and `fail(error)` never wait, on any thread or event loop. An answer to a
+  caller in another process is posted to it: the answerer does not wait for that process. A
+  second answer through the same `ChanReply` raises `RuntimeError`; one through another copy of
+  it, in another process, is dropped, as is one to a caller whose process has gone
+- an answer that cannot cross back reaches the caller as a `RuntimeError` naming why: one that
+  does not pickle in the answerer's process, or does not unpickle in the caller's, its class not
+  importable there say. The same holds for a value and an error, and whether or not the
+  answerer's process is still running
+- a request and its reply cross into process tasks as Chans do, either way: a process task
+  calls a server in its parent as the parent calls one in it
+
+A caller that sends at one point and waits at another makes the `ChanReply()` itself: `wait()`
+gives the answer, a later `wait()` the same one, and `await reply` waits in a coroutine.
+
 ## Correlator
 
-A reply Chan in the request is the reply's return address, and it works wherever both ends can
-hold Chans. Over a transport that carries something else, a socket to a peer written in any
-language, the reply is found by a key it shares with its request instead: a correlation
-identifier. `Correlator` does that matching over a message stream the caller owns.
+A reply Chan in the request, a [`ChanReply`](#request-and-reply), is the reply's return address,
+and it works wherever both ends can hold Chans. Over a transport that carries something else, a
+socket to a peer written in any language, the reply is found by a key it shares with its request
+instead: a correlation identifier. `Correlator` does that matching over a message stream the
+caller owns.
 
 ```python
 from appinfra.runtime import Correlator
@@ -690,6 +735,56 @@ is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps n
 The group runs no task of its own: the limit is a `Pool` in front of the spawner, the wait joins
 each task, and the failure is seen in each task's end.
 
+## Scope
+
+`Scope(spawner, *, name=None, timeout=None)` holds tasks that must not outlive their owner:
+`close()`, or leaving its `with` block, stops every task still running and waits for each to end.
+The spawner is a `Runtime`, `this_task()` or a `Scheduler`; on `this_task()`, a stop of the owner
+stops the tasks at once.
+
+```python
+from appinfra.runtime import Scope, this_task
+
+
+def serve(listener: Listener) -> None:
+    with Scope(this_task()) as scope:  # no connection outlives the server
+        while not this_task().token.is_set():
+            conn = listener.accept()
+            scope.spawn(handle, conn, name=conn.peer)
+```
+
+- `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
+  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
+  waits, so a spawn racing a close is either refused or its task is waited for by the close
+- a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
+  pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
+  comes first, then the scope spawns; a call whose turn comes once the scope has closed is
+  refused, and its slot goes back. `Scope(pool)` raises `TypeError`: a scope's spawner must
+  not wait
+- a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
+  task cannot wait for itself
+- `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
+  nothing of work that keeps coming
+- `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
+  `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
+  aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
+  an owner whose own stop has come still waits for its tasks, however often it is cancelled,
+  and the cancel is raised once they have ended, as `asyncio.TaskGroup` does. An owner in
+  `aclose()` or `async with` that is killed (`Task.kill()`) kills them and raises at once; a
+  thread owner is declared lost, as any thread is, and its tasks, cancelled by the close, are
+  not killed
+- a close first waits for a spawn under way to return, and `timeout` does not cut that wait
+  short. It is the spawner's own `spawn()`, which returns at once, except in a process task's
+  child when it has to ask the root runtime for a range of [task ids](#configuration)
+- leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
+  each task still running: a process is sent SIGKILL, an async function is interrupted, and a
+  thread is declared lost and dropped from `tasks`
+- a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
+  `Task`, or pass `done=` to receive it
+
+A `Group` is for a batch: it keeps results, and its first failure cancels the rest. A `Scope` is
+for tasks that live as long as their owner, each on its own.
+
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`
@@ -709,6 +804,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
   which is the backpressure. On an event loop's thread it raises `RuntimeError`: the wait would
   block the loop
+- `on=` names another spawner for that one call, once the slot is taken: one pool then bounds
+  the tasks of several [scopes](#scope), `pool.spawn(handle, conn, on=scope)`, each task
+  ending with its own scope. A spawn the target refuses gives its slot back
 - `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
 - `try_spawn(...)` never waits: it returns `None` at once if `limit` tasks run, and may be
   called from any thread
@@ -777,9 +875,10 @@ if __name__ == "__main__":
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
-  kind: an interruption for a coroutine function, the token alone for a plain function. A
-  `process=True` job has its worker killed. A job no worker has yet ends at once. The `Task`
-  ends once the function has, and a shared worker is never killed for one job
+  kind: an interruption for a coroutine function; a plain function is declared lost in its
+  worker, with a warning, and runs on until it returns. A `process=True` job has its worker
+  killed. A job no worker has yet ends at once. The `Task` ends once the function has, and a
+  shared worker is never killed for one job
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`
@@ -850,8 +949,10 @@ scheduler's decisions alone.
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
+| `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
+| `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
 | `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
