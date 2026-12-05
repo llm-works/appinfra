@@ -24,6 +24,7 @@ from .base import AsyncService, Service
 from .errors import SetupError
 from .lifecycle import run_async, run_sync
 from .messages import Call, Op, Record, Reply, key_of, task_name
+from .monitor import HealthConfig, start_monitor
 from .registry import Registry
 from .state import State
 from .verdicts import (
@@ -49,10 +50,13 @@ class Deadline(NamedTuple):
 class Manager:
     """What the manager task runs; built by Services, run by its task."""
 
-    def __init__(self, lg: Logger, on: Spawner, inbox: Chan[Any]) -> None:
+    def __init__(
+        self, lg: Logger, on: Spawner, inbox: Chan[Any], health: HealthConfig
+    ) -> None:
         self._lg = lg
         self._on = on
         self._inbox = inbox
+        self._health = health
         self._deadlines: set[asyncio.TimerHandle] = set()  # not passed yet
         self._registry = Registry()
         self._order: dict[Record, None] = {}  # started and live, in start order
@@ -78,6 +82,9 @@ class Manager:
 
     async def run(self) -> None:
         """Take messages until a shutdown has stopped every service, or a stop."""
+        # The services spawned on this process copy this task's context, and
+        # with it the monitor; it stops as this task ends
+        start_monitor(self._health)
         try:
             while not self._ended:
                 self._act(await self._inbox.arecv())

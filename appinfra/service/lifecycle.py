@@ -18,10 +18,8 @@ from .base import _SPAWNER, AsyncService, Service
 from .errors import SetupError
 from .handles import Handle
 from .messages import Op, aask, ask, atell, task_name, tell
+from .monitor import unwatch, watch
 from .state import State
-
-# Seconds between two health checks of a service starting
-HEALTH_INTERVAL = 0.1
 
 
 def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) -> Any:
@@ -41,6 +39,7 @@ def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) 
         with Scope(this_task()) as scope, _spawning(ChildSpawner(key, inbox, scope)):
             return _unless_stopped(service, service.run())
     finally:
+        _unwatch(service)
         service.teardown()
 
 
@@ -64,6 +63,7 @@ async def run_async(
             with _spawning(ChildSpawner(key, inbox, scope)):
                 return _unless_stopped(service, await service.run())
     finally:
+        _unwatch(service)  # an unbounded send: never waits on the loop
         await _off_loop(service.teardown)
 
 
@@ -85,30 +85,24 @@ def _unless_stopped(service: Service, result: Any) -> Any:
     return result
 
 
+def _checks_health(service: Service) -> bool:
+    """True if *service* has a health check of its own."""
+    return type(service).is_healthy is not Service.is_healthy
+
+
 def _up_now(service: Service, key: int, inbox: Chan[Any]) -> bool:
-    """True if the service is up at once; else a health check reports it."""
-    if type(service).is_healthy is Service.is_healthy:
+    """True if the service is up at once; else the process's monitor probes it
+    and reports it up."""
+    if not _checks_health(service):
         return True
-    task = this_task()
-    task.spawn(poll_health, service, key, inbox, name="health")
+    watch(service, key, inbox)
     return False
 
 
-def poll_health(service: Service, key: int, inbox: Chan[Any]) -> None:
-    """Poll is_healthy() until it holds, raises, or the service is stopped; one
-    that raises stops the service, failed."""
-    token = this_task().token
-    while not token.is_set():
-        try:
-            healthy = service.is_healthy()
-        except Exception as e:
-            tell(inbox, Op.UNHEALTHY, key, e)  # before the stop, whose end fails it
-            service.stopping.stop()
-            return
-        if healthy:
-            tell(inbox, Op.MOVED, key, State.RUNNING)
-            return
-        token.wait(HEALTH_INTERVAL)
+def _unwatch(service: Service) -> None:
+    """Have the monitor drop *service*, if it may probe it: the run has ended."""
+    if _checks_health(service):
+        unwatch(service)
 
 
 # -- children -----------------------------------------------------------------------

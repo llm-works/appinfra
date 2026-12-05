@@ -20,7 +20,7 @@ import pytest
 
 from appinfra.log import Logger
 from appinfra.runtime import Chan, NotRunningError, Runtime, Scheduler, StoppedError
-from appinfra.service import AsyncService, Service, Services
+from appinfra.service import AsyncService, Service, Services, WorkerHooks
 from appinfra.service.errors import (
     CycleError,
     DependencyNotRunningError,
@@ -134,7 +134,7 @@ def lg() -> Logger:
 def services(request: pytest.FixtureRequest, lg: Logger) -> Iterator[Services]:
     """Services on the runtime itself, or on a Scheduler's workers."""
     with Runtime(lg) as rt:
-        on = rt if request.param == "runtime" else Scheduler(rt)
+        on = rt if request.param == "runtime" else Scheduler(rt, hooks=WorkerHooks())
         with Services(lg, rt, on=on, stop_timeout=DUE) as services:
             yield services
 
@@ -242,6 +242,17 @@ class TestHealth:
             api.ready(0)
         gate.send(True)
         assert api.ready(DUE) == State.RUNNING
+
+    def test_a_scheduler_without_the_hooks_fails_a_health_check(self, lg):
+        """Its workers have no monitor: a service with a health check fails,
+        naming the hooks; one without runs."""
+        with Runtime(lg) as rt:
+            on = Scheduler(rt)
+            with Services(lg, rt, on=on, stop_timeout=DUE) as services:
+                handle = services.spawn(Gated(lg, "a", Chan(None)))
+                with pytest.raises(RunError, match="WorkerHooks"):
+                    handle.ready(DUE)
+                assert services.spawn(Probe(lg, "b", value=1)).result(DUE) == 1
 
 
 class TestClosing:

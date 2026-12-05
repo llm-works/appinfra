@@ -16,19 +16,31 @@ from .base import Service
 from .handles import Handle
 from .manager import Manager
 from .messages import Op, ask
+from .monitor import DEFAULT_HEALTH, HealthConfig
 
 
 class Services:
     """Runs services on *on*, a spawner, each as one task; the manager is one more,
-    on *rt*. Leaving its ``with`` block stops them, last started first."""
+    on *rt*. Leaving its ``with`` block stops them, last started first.
+
+    A health check (is_healthy()) is probed by one monitor per process, as
+    *health* says. A Scheduler given as *on* needs hooks=WorkerHooks(), which
+    starts one in each of its workers.
+    """
 
     def __init__(
-        self, lg: Logger, rt: Runtime, on: Spawner, stop_timeout: float
+        self,
+        lg: Logger,
+        rt: Runtime,
+        on: Spawner,
+        stop_timeout: float,
+        *,
+        health: HealthConfig = DEFAULT_HEALTH,
     ) -> None:
         self._lg = lg
         self._stop_timeout = stop_timeout
         self._inbox: Chan[Any] = Chan(None)
-        manager = Manager(lg, on, self._inbox)
+        manager = Manager(lg, on, self._inbox, health)
         self._task: Task = rt.spawn(manager.run, name="services")
         # Registered after the runtime's own hook, so run before it: the
         # services stop in order before the runtime stops every task at once
