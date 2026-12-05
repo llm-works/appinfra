@@ -18,10 +18,15 @@ import appinfra.service as core
 _SELF = ("self", "cls")
 
 
+# Measures services with appinfra.runtime.bench's tools: not part of the core
+_NOT_CORE = {"appinfra.service.bench"}
+
+
 def _modules() -> list[ModuleType]:
     """appinfra.service and each of its modules."""
     names = pkgutil.iter_modules(core.__path__, core.__name__ + ".")
-    return [core, *(importlib.import_module(info.name) for info in names)]
+    found = (info.name for info in names if info.name not in _NOT_CORE)
+    return [core, *(importlib.import_module(name) for name in found)]
 
 
 def _below_runtime(node: ast.ImportFrom, package: str) -> bool:

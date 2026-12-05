@@ -292,25 +292,25 @@ class Deaf(Service):
 
 
 class AsyncDeaf(AsyncService):
-    """Its run swallows its stop, a cancel, once, and says so on *swallowed*;
-    the next cancel, a kill, ends it."""
+    """Its run stops itself, swallows the cancel that brings, says so on
+    *deaf* and goes on: a stop() then cancels nothing, and only a kill ends it."""
 
-    def __init__(self, lg: Logger, name: str, swallowed: Chan[Any]) -> None:
-        self._lg, self._name, self._swallowed = lg, name, swallowed
+    def __init__(self, lg: Logger, name: str, deaf: Chan[Any]) -> None:
+        self._lg, self._name, self._deaf = lg, name, deaf
 
     @property
     def name(self) -> str:
         return self._name
 
     async def run(self) -> None:
-        try:
+        self.stopping.stop()  # the run's one cancel, taken here
+        with contextlib.suppress(asyncio.CancelledError):
             await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            # In an empty context, off the stopped token, which ends a Chan wait
-            asyncio.get_running_loop().create_task(
-                self._swallowed.asend(None), context=contextvars.Context()
-            )
-            await asyncio.Event().wait()
+        # In an empty context, off the stopped token, which ends a Chan wait
+        asyncio.get_running_loop().create_task(
+            self._deaf.asend(None), context=contextvars.Context()
+        )
+        await asyncio.Event().wait()
 
 
 class TestOverdueStop:
@@ -343,23 +343,13 @@ class TestOverdueStop:
         finally:
             release.send(None)
 
-    def test_an_async_run_that_ignores_its_stop_is_killed(self, services, lg, request):
+    def test_an_async_run_that_ignores_its_stop_is_killed(self, services, lg):
         """stop() raises TimeoutError at its timeout and kills the task: it
-        leaves STOPPED once a kill has ended it."""
-        if request.node.callspec.params["services"] == "scheduler":
-            pytest.xfail(
-                "a worker takes a job's cancel and its kill, sent back to back, "
-                "as one cancel, and a further kill is not forwarded to it"
-            )
-        swallowed: Chan[Any] = Chan(1)
-        handle = services.spawn(AsyncDeaf(lg, "a", swallowed))
-        handle.ready(DUE)
+        leaves STOPPED once the kill has ended it."""
+        deaf: Chan[Any] = Chan(1)
+        handle = services.spawn(AsyncDeaf(lg, "a", deaf))
+        deaf.recv(DUE)
         with pytest.raises(TimeoutError, match="'a' did not stop"):
-            handle.stop(0)
-        # At a timeout of 0 the kill comes with the stop, and the run may take
-        # the two as the one cancel it swallows: a kill once it has ends it
-        swallowed.recv(DUE)
-        with contextlib.suppress(TimeoutError):
             handle.stop(0)
         with pytest.raises(StoppedError):
             handle.result(DUE)

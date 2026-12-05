@@ -20,9 +20,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Runtime as Tasks
-from appinfra.service import Runtime
-from appinfra.service.bench import service_cost
+from appinfra.runtime import Runtime
+from appinfra.service import Services
+from appinfra.service.bench import STOP_TIMEOUT, service_cost
 
 SERVICES = 100_000 if os.environ.get("APPINFRA_SERVICE_BENCH") == "full" else 1_000
 # What the framework may add per idle service over a plain asyncio task: the runtime
@@ -36,25 +36,27 @@ LG = MagicMock()
 
 
 @pytest.fixture
-def tasks() -> Iterator[Tasks]:
-    tasks = Tasks(LG)
+def tasks() -> Iterator[Runtime]:
+    tasks = Runtime(LG)
     tasks.start()
     yield tasks
     tasks.shutdown(timeout=60.0)
 
 
 @pytest.fixture
-def rt() -> Iterator[Runtime]:
-    rt = Runtime(LG)
-    rt.start()
-    yield rt
-    rt.shutdown(timeout=60.0)
+def services() -> Iterator[Services]:
+    """Services on a runtime of their own, apart from the plain tasks'."""
+    with (
+        Runtime(LG) as rt,
+        Services(LG, rt, on=rt, stop_timeout=STOP_TIMEOUT) as services,
+    ):
+        yield services
 
 
-def test_memory_per_idle_service(tasks: Tasks, rt: Runtime) -> None:
+def test_memory_per_idle_service(tasks: Runtime, services: Services) -> None:
     """Only the framework's part of the net cost is bounded: asyncio's part
     varies with the Python version."""
-    cost = service_cost(tasks, rt, LG, SERVICES)
+    cost = service_cost(tasks, services, LG, SERVICES)
 
     print(
         f"\nnet cost of an idle service on the loop ({SERVICES:,}): "

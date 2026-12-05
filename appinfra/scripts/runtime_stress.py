@@ -51,8 +51,7 @@ from appinfra.runtime import (  # noqa: E402
     TaskStopError,
     this_task,
 )
-from appinfra.service import Runtime as ServiceRuntime  # noqa: E402
-from appinfra.service import ScheduledService, Service, State  # noqa: E402
+from appinfra.service import ScheduledService, Service, Services, State  # noqa: E402
 
 # How a round is reported, by the state its service ended in
 _ENDS = {
@@ -175,24 +174,26 @@ class _Deaf(_Step):
 def _stop_service(
     lg: Logger, service: Service, delay: float, timeout: float, ends: tuple[State, ...]
 ) -> str:
-    """Spawn *service* and stop its runtime *delay* seconds on, each service
-    given *timeout*; how it ended, or what went wrong.
+    """Spawn *service* and close its Services, then its runtime, *delay*
+    seconds on, each given *timeout*; how it ended, or what went wrong.
 
     The stop must be back within _DUE seconds past *timeout*, and the service
     in one of *ends*.
     """
-    rt = ServiceRuntime(lg)
+    rt = Runtime(lg)
     rt.start()
-    runner = rt.spawn(service)
+    services = Services(lg, rt, on=rt, stop_timeout=timeout)
+    handle = services.spawn(service)
     time.sleep(delay)
     began = time.monotonic()
     try:
+        services.close()
         rt.shutdown(timeout=timeout)
     except TaskStopError:
         return _GAVE_UP
     except Exception as e:
         return f"{_RAISED} {type(e).__name__}: {e}"
-    state = runner.state
+    state = handle.state
     if time.monotonic() - began > timeout + _DUE:
         return f"{_STUCK}: the stop came back late"
     if state not in _ENDS:
