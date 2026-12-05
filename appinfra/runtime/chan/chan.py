@@ -185,6 +185,7 @@ class Chan(Generic[T]):
         self, make: Callable[[Reply[R]], T], timeout: float | None = None
     ) -> R:
         """call(), on any event loop, which runs meanwhile; raises as call()."""
+        _check_valid(timeout)
         reply: Reply[R] = Reply()
         deadline = _deadline(timeout)
         request = make(reply)

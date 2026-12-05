@@ -760,17 +760,21 @@ def serve(listener: Listener) -> None:
   timeout; one that ends after the close began has its task cancelled. A `Pool` bounds a scope
   in front of it, `Pool(scope, 8).spawn(handle, conn)`, or behind it: a spawn waiting there for
   a slot gets one as the close's cancels end the tasks holding them
+- a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
+  task cannot wait for itself. It raises before waiting for a spawn under way, which may be
+  waiting for that very task's slot
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
   nothing of work that keeps coming
 - `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
   `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
   aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
-  an owner whose own stop has come still waits for its tasks, and one that is killed meanwhile
-  kills them
+  an owner whose own stop has come still waits for its tasks. An owner in `aclose()` or
+  `async with` that is killed meanwhile kills them; a thread owner is declared lost, as any
+  thread is, and its tasks, cancelled by the close, are not killed
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost and dropped from `tasks`. A task whose spawn was still under way at the
-  timeout is cancelled, not killed
+  timeout, or when the owner is killed, is cancelled, not killed
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 

@@ -256,3 +256,22 @@ def test_submit_sends_with_what_the_key_left(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(TimeoutError):
         c.submit(Msg("a"), timeout=1.0)
     assert timeouts == [0.0]
+
+
+def test_submit_refuses_a_negative_timeout_before_anything() -> None:
+    """As Chan.send(): ValueError, with no key taken and nothing sent."""
+    called: list[str] = []
+
+    def key(message: Msg) -> str:
+        called.append("key")
+        return message.id
+
+    def send(message: Msg, timeout: float | None) -> None:
+        called.append("send")
+
+    c: Correlator[Msg] = Correlator(
+        send, key=key, failed=lambda m: m.error is not None, final=lambda m: m.final
+    )
+    with pytest.raises(ValueError, match="timeout"):
+        c.submit(Msg("a"), timeout=-1)
+    assert called == []

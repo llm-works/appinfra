@@ -12,7 +12,7 @@ from collections.abc import Callable, Hashable, Iterator
 from typing import Generic, TypeVar
 
 from ..deadline import _deadline, _left
-from .chan import Chan
+from .chan import Chan, _check_valid
 from .errors import ClosedError, ResponseError
 
 M = TypeVar("M")
@@ -64,6 +64,7 @@ class Correlator(Generic[M]):
             ClosedError: The Correlator is closed, before or during the wait.
             ValueError: A call already waits on the request's key.
         """
+        _check_valid(timeout)  # before the deadline, which would clamp it to 0
         deadline = _deadline(timeout)
         key, route = self._enter(request)  # its key function's time counts too
         try:

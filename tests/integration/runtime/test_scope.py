@@ -256,6 +256,54 @@ class TestClose:
         finally:
             release.set()
 
+    def test_async_with_left_on_a_cancel_then_killed_kills_what_is_left(
+        self, rt: Runtime
+    ) -> None:
+        """The cancel that leaves the block is the owner's stop: its kill,
+        the next, kills the task deaf to its stop, and the owner ends."""
+        stopped, release = threading.Event(), threading.Event()
+        spawned = threading.Event()
+        children: list[Task] = []
+
+        async def owner() -> None:
+            async with Scope(rt) as scope:
+                children.append(scope.spawn(held_once_stopped, stopped, release))
+                spawned.set()
+                await asyncio.Event().wait()  # until cancelled
+
+        try:
+            task = rt.spawn(owner)
+            assert spawned.wait(DUE)
+            task.cancel()
+            assert stopped.wait(DUE)  # the close has begun
+            task.kill()
+            assert task.join(DUE)
+            assert children[0].lost
+        finally:
+            release.set()
+
+    def test_aclose_killed_with_no_cancel_before_kills_what_is_left(
+        self, rt: Runtime
+    ) -> None:
+        """A kill is a kill as the first cancel too: it is not taken for the
+        owner's stop."""
+        stopped, release = threading.Event(), threading.Event()
+        children: list[Task] = []
+
+        async def owner() -> None:
+            scope = Scope(rt)
+            children.append(scope.spawn(held_once_stopped, stopped, release))
+            await scope.aclose()
+
+        try:
+            task = rt.spawn(owner)
+            assert stopped.wait(DUE)  # the close has begun
+            task.kill()
+            assert task.join(DUE)
+            assert children[0].lost
+        finally:
+            release.set()
+
     def test_aclose_from_one_of_its_tasks_is_refused_once_all_are_stopped(
         self, rt: Runtime
     ) -> None:
@@ -398,6 +446,48 @@ def test_a_spawn_waiting_behind_the_scope_is_freed_by_close(rt: Runtime) -> None
     spawning.join(DUE)
     assert not spawning.is_alive()
     assert first.wait(0) is True and late[0].wait(DUE) is True
+
+
+class TestSelfCloseBehindAPool:
+    """A Pool behind the scope: a spawn waits for the slot of the very task
+    that closes the scope. The close refuses at once, so the task ends and
+    frees the slot, rather than wait for a spawn that waits for it."""
+
+    def _queued_behind(self, rt: Runtime, member: Any) -> tuple[Task, Any]:
+        """Start *member* in the pool's one slot, then queue a spawn behind
+        it; returns the member and the queued spawn's thread."""
+        spawner = Entering(Pool(rt, 1))
+        scope = Scope(spawner)
+        go = threading.Event()
+        task = scope.spawn(member, scope, go)
+        spawner.entered.clear()
+        queued = threading.Thread(target=scope.spawn, args=(parked, threading.Event()))
+        queued.start()
+        assert spawner.entered.wait(DUE)
+        go.set()
+        return task, queued
+
+    def test_aclose(self, rt: Runtime) -> None:
+        async def member(scope: Scope, go: threading.Event) -> bool:
+            await rt_wait(go)
+            return await scope.aclose()
+
+        task, queued = self._queued_behind(rt, member)
+        with pytest.raises(RuntimeError, match="cannot wait for itself"):
+            task.wait(DUE)
+        queued.join(DUE)
+        assert not queued.is_alive()
+
+    def test_close(self, rt: Runtime) -> None:
+        def member(scope: Scope, go: threading.Event) -> bool:
+            assert go.wait(DUE)
+            return scope.close()
+
+        task, queued = self._queued_behind(rt, member)
+        with pytest.raises(RuntimeError, match="cannot wait for itself"):
+            task.wait(DUE)
+        queued.join(DUE)
+        assert not queued.is_alive()
 
 
 def test_aclose_leaves_the_loop_running_while_a_spawn_is_under_way(

@@ -102,11 +102,14 @@ class Scope:
         one under way is waited for, within *timeout*.
 
         Raises:
-            RuntimeError: On an event loop's thread while a task runs or a
-                spawn is under way, once every task is cancelled: aclose() is
-                for there.
+            RuntimeError: Once every task is cancelled: from one of the
+                scope's own tasks, which cannot wait for itself; on an event
+                loop's thread while a task runs or a spawn is under way, where
+                aclose() is for.
         """
         deadline, settled = self._close(timeout)
+        # Before the spawns under way: one may wait for the caller's own end
+        _refuse_own_wait(self.tasks, _running())
         self._refuse_a_loop(timeout, settled)
         if not settled:
             # In an empty context, off the caller's token, which may have
@@ -120,7 +123,8 @@ class Scope:
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile. A cancel of the
         caller, its stop, waits on and is raised after; a second, its kill,
-        kills the tasks left and is raised at once.
+        kills the tasks left and is raised at once. Cancels the caller had
+        before the call count, as one that leaves an async with.
 
         Raises:
             RuntimeError: From one of the scope's own tasks, once every task
@@ -132,6 +136,9 @@ class Scope:
         """aclose()'s close; run off the caller's token and cancel, so the
         *caller*, read before, is passed in."""
         deadline, settled = self._close(timeout)
+        # Before the spawns under way, as close(); after, for a caller whose
+        # own spawn was one of them
+        _refuse_own_wait(self.tasks, caller)
         if not settled:
             settled = await _asettled_by(self._settled.arecv(_left(deadline)))
         tasks = self._cancelled()  # every task by now, a caller spawned late too
@@ -170,6 +177,13 @@ class Scope:
         """Await *work* to its end through a first cancel of the caller, its
         stop, then raise that; a second, its kill, kills the tasks left, ends
         *work* and is raised. *work* runs off the caller's token."""
+        # The cancels asked of the caller count, not those caught here: one may
+        # have come before (it left an async with), and a kill asks two
+        if _cancels() >= 2:  # killed before the close began: no wait at all
+            work.close()
+            self._close(0)  # spawns refused, every task cancelled
+            self._kill_the_rest()
+            raise asyncio.CancelledError
         running = asyncio.get_running_loop().create_task(
             work, context=contextvars.Context()
         )
@@ -181,12 +195,10 @@ class Scope:
                 if error is not None:  # its own failure, over the cancel
                     raise error from None
                 raise
-            try:
-                await asyncio.shield(running)
-            except asyncio.CancelledError:
-                self._kill_the_rest()
-                running.cancel()
+            if _cancels() < 2 and await _outlasted(running):
                 raise
+            self._kill_the_rest()
+            running.cancel()
             raise
 
     def _kill_the_rest(self) -> None:
@@ -252,6 +264,22 @@ def _refuse_own_wait(tasks: tuple[Task, ...], caller: _Running | None) -> None:
     for task in tasks:
         if task._t is own:
             raise RuntimeError(f"task {task.id} cannot wait for itself")
+
+
+def _cancels() -> int:
+    """The cancels asked of the current asyncio task and not withdrawn."""
+    task = asyncio.current_task()
+    return 0 if task is None else task.cancelling()
+
+
+async def _outlasted(running: asyncio.Task[Any]) -> bool:
+    """Wait for *running* through the caller's stop: True once it ended,
+    False at a further cancel, the caller's kill."""
+    try:
+        await asyncio.shield(running)
+    except asyncio.CancelledError:
+        return False
+    return True
 
 
 def _settled_by(wait: Callable[[], Any]) -> bool:

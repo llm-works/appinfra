@@ -66,6 +66,16 @@ def test_call_sends_with_what_make_left(clock: _Clock) -> None:
     assert chan.timeouts == [0.0]
 
 
+def test_acall_refuses_a_negative_timeout_before_anything(clock: _Clock) -> None:
+    """As call(): ValueError, with no request made and nothing sent."""
+    chan = _Spy()
+    made: list[ChanReply[int]] = []
+    coro = chan.acall(made.append, -1)  # Driven by hand: nothing suspends
+    with pytest.raises(ValueError, match="timeout"):
+        coro.send(None)
+    assert made == [] and chan.timeouts == []
+
+
 def test_acall_sends_with_what_make_left(clock: _Clock) -> None:
     chan = _Spy()
     coro = chan.acall(_spending(clock), TIMEOUT)  # Driven by hand: nothing suspends
