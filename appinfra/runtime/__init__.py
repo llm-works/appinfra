@@ -10,6 +10,7 @@ layers above compose spawn(), Chan and StopToken."""
 from .chan import Chan, Correlator, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
+from .chan import Reply as ChanReply
 from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
 from .config import Config, ProcessConfig
@@ -42,6 +43,7 @@ __all__ = [
     "Chan",
     "ChanClosedError",
     "ChanRecv",
+    "ChanReply",
     "ChanResponseError",
     "ChanSend",
     "Config",

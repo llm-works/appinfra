@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""ChanReply: one answer to one request. The caller waits on it; the answer,
+given once, never waits, also from another process."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from appinfra.runtime import Chan, ChanClosedError, ChanReply, Runtime, StoppedError
+from tests.helpers.lg import quiet_lg
+
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 10.0
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    runtime = Runtime(quiet_lg())
+    runtime.start()
+    yield runtime
+    runtime.shutdown()
+
+
+async def answer_on_the_loop(reply: ChanReply[Any], value: Any) -> None:
+    """Answer from a task on an event loop, where nothing may wait."""
+    reply.answer(value)
+
+
+async def fail_on_the_loop(reply: ChanReply[Any]) -> None:
+    reply.fail(KeyError("missing"))
+
+
+async def answer_unpicklable(reply: ChanReply[Any]) -> None:
+    """Answer with a lock, which does not pickle."""
+    reply.answer(threading.Lock())
+
+
+@dataclass(frozen=True)
+class Double:
+    """A request: answered with 2 * *n*, or failed for a negative one."""
+
+    n: int
+    reply: ChanReply[int]
+
+
+def serve(requests: Chan[Double], count: int) -> None:
+    """Handle *count* requests."""
+    for _ in range(count):
+        request = requests.recv()
+        if request.n < 0:
+            request.reply.fail(ValueError(f"negative: {request.n}"))
+        else:
+            request.reply.answer(2 * request.n)
+
+
+def call_from_a_child(requests: Chan[Double], n: int) -> int:
+    """call() on a proxy, from a process task: its reply homed in the child."""
+    return requests.call(functools.partial(Double, n), timeout=DUE)
+
+
+async def acall_from_a_child(requests: Chan[Double], n: int) -> int:
+    """acall() on a proxy, from a process task's event loop."""
+    return await requests.acall(functools.partial(Double, n), timeout=DUE)
+
+
+class TestCall:
+    def test_call_gives_the_answer(self, rt: Runtime) -> None:
+        requests: Chan[Double] = Chan(None)
+        rt.spawn(serve, requests, 1)
+        assert requests.call(functools.partial(Double, 21), timeout=DUE) == 42
+
+    def test_call_raises_the_error_failed_with(self, rt: Runtime) -> None:
+        requests: Chan[Double] = Chan(None)
+        rt.spawn(serve, requests, 1)
+        with pytest.raises(ValueError, match="negative: -1"):
+            requests.call(lambda r: Double(-1, r), timeout=DUE)
+
+    def test_the_timeout_bounds_the_send(self) -> None:
+        """Nothing receives on an unbuffered Chan: the send times out."""
+        requests: Chan[Double] = Chan(0)
+        with pytest.raises(TimeoutError):
+            requests.call(functools.partial(Double, 1), timeout=0)
+
+    def test_the_timeout_bounds_the_wait(self) -> None:
+        """Sent, never answered: the wait times out."""
+        requests: Chan[Double] = Chan(None)
+        with pytest.raises(TimeoutError):
+            requests.call(functools.partial(Double, 1), timeout=0)
+        assert len(requests) == 1
+
+    def test_a_closed_channel_refuses_the_call(self) -> None:
+        requests: Chan[Double] = Chan(None)
+        requests.close()
+        with pytest.raises(ChanClosedError):
+            requests.call(functools.partial(Double, 1))
+
+    def test_acall_on_the_loop(self, rt: Runtime) -> None:
+        requests: Chan[Double] = Chan(None)
+        rt.spawn(serve, requests, 1)
+
+        async def caller() -> int:
+            return await requests.acall(functools.partial(Double, 4), timeout=DUE)
+
+        assert rt.spawn(caller).wait(DUE) == 8
+
+    @pytest.mark.parametrize("caller", [call_from_a_child, acall_from_a_child])
+    def test_a_process_task_calls_a_server_here(self, rt: Runtime, caller: Any) -> None:
+        """The request crosses out, the answer is posted back to the child."""
+        requests: Chan[Double] = Chan(None)
+        rt.spawn(serve, requests, 1)
+        child = rt.spawn(caller, requests, 5, process=True)
+        assert child.wait(DUE) == 10
+
+
+class TestAnswer:
+    def test_wait_gives_the_answer(self, rt: Runtime) -> None:
+        reply: ChanReply[int] = ChanReply()
+        rt.spawn(reply.answer, 42)
+        assert reply.wait(DUE) == 42
+
+    def test_wait_raises_the_error_failed_with(self, rt: Runtime) -> None:
+        reply: ChanReply[int] = ChanReply()
+        rt.spawn(reply.fail, KeyError("missing"))
+        with pytest.raises(KeyError, match="missing"):
+            reply.wait(DUE)
+
+    def test_a_second_answer_is_refused(self) -> None:
+        reply: ChanReply[int] = ChanReply()
+        reply.answer(1)
+        with pytest.raises(RuntimeError, match="answer already"):
+            reply.fail(ValueError())
+        assert reply.wait(0) == 1
+
+    def test_a_later_wait_gives_the_same_answer(self) -> None:
+        reply: ChanReply[int] = ChanReply()
+        reply.fail(KeyError("missing"))
+        for _ in range(2):
+            with pytest.raises(KeyError):
+                reply.wait(0)
+
+    def test_a_wait_that_times_out_leaves_the_answer_to_come(self) -> None:
+        reply: ChanReply[int] = ChanReply()
+        with pytest.raises(TimeoutError):
+            reply.wait(0)
+        reply.answer(7)
+        assert reply.wait(0) == 7
+
+    def test_answered_on_the_loop_and_awaited(self, rt: Runtime) -> None:
+        """answer() on the loop never waits; ``await reply`` there too."""
+        reply: ChanReply[str] = ChanReply()
+
+        async def caller() -> str:
+            rt.spawn(answer_on_the_loop, reply, "up")
+            return await reply
+
+        assert rt.spawn(caller).wait(DUE) == "up"
+
+    def test_a_stop_ends_the_wait(self, rt: Runtime) -> None:
+        reply: ChanReply[int] = ChanReply()
+        waiting = threading.Event()
+
+        def caller() -> int:
+            waiting.set()
+            return reply.wait(DUE)
+
+        task = rt.spawn(caller)
+        assert waiting.wait(DUE)
+        task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+
+class TestAcrossProcesses:
+    def test_answered_from_a_process_tasks_loop(self, rt: Runtime) -> None:
+        """The answer crosses back without the child's loop waiting on it: a
+        waiting send on a proxy is refused there."""
+        reply: ChanReply[dict[str, int]] = ChanReply()
+        rt.spawn(answer_on_the_loop, reply, {"n": 1}, process=True)
+        assert reply.wait(DUE) == {"n": 1}
+
+    def test_failed_from_a_process_task(self, rt: Runtime) -> None:
+        reply: ChanReply[int] = ChanReply()
+        rt.spawn(fail_on_the_loop, reply, process=True)
+        with pytest.raises(KeyError, match="missing"):
+            reply.wait(DUE)
+
+    def test_an_answer_that_cannot_cross_fails_the_wait(self, rt: Runtime) -> None:
+        """An unpicklable answer reaches the caller as a RuntimeError naming why."""
+        reply: ChanReply[Any] = ChanReply()
+        rt.spawn(answer_unpicklable, reply, process=True)
+        with pytest.raises(RuntimeError, match="could not be sent"):
+            reply.wait(DUE)
+
+
+def test_asyncio_wait_for_bounds_an_await(rt: Runtime) -> None:
+    reply: ChanReply[int] = ChanReply()
+
+    async def caller() -> None:
+        await asyncio.wait_for(reply, 0)
+
+    with pytest.raises(TimeoutError):
+        rt.spawn(caller).wait(DUE)

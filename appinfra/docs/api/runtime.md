@@ -612,12 +612,54 @@ result = reply.recv(timeout=5.0)
 - `select` works on a channel in its home; on a proxy, in another process, it raises
   `TypeError`: a select must complete exactly one case, and a proxy's are decided in its home
 
+## Request and reply
+
+`chan.call(make, timeout=None)` sends a request and waits for its answer. It builds a
+`ChanReply`, the request's return address, and sends `make(reply)`: the request, carrying it.
+The task that handles the request answers through it, once.
+
+```python
+from dataclasses import dataclass
+
+from appinfra.runtime import Chan, ChanReply
+
+
+@dataclass
+class Size:
+    reply: ChanReply[int]
+
+
+requests: Chan[Size] = Chan(None)
+
+# the caller
+size = requests.call(Size, timeout=5.0)  # await requests.acall(Size), in a coroutine
+
+# the task that handles requests
+request = requests.recv()
+request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
+```
+
+- `call()` returns the answer, or raises the error the request was failed with. Its timeout
+  bounds the send and the wait together: `TimeoutError` at the timeout, and `StoppedError` when
+  the caller's token stops, as for any Chan wait. `await acall()` is the same in a coroutine
+- `answer(value)` and `fail(error)` never wait, on any thread or event loop. An answer to a
+  caller in another process is posted to it: the answerer does not wait for that process. A
+  second answer raises `RuntimeError`; one to a caller whose process has gone is dropped
+- an answer that does not pickle, to cross back, reaches the caller as a `RuntimeError` naming
+  why
+- a request and its reply cross into process tasks as Chans do, either way: a process task
+  calls a server in its parent as the parent calls one in it
+
+A caller that sends at one point and waits at another makes the `ChanReply()` itself: `wait()`
+gives the answer, a later `wait()` the same one, and `await reply` waits in a coroutine.
+
 ## Correlator
 
-A reply Chan in the request is the reply's return address, and it works wherever both ends can
-hold Chans. Over a transport that carries something else, a socket to a peer written in any
-language, the reply is found by a key it shares with its request instead: a correlation
-identifier. `Correlator` does that matching over a message stream the caller owns.
+A reply Chan in the request, a [`ChanReply`](#request-and-reply), is the reply's return address,
+and it works wherever both ends can hold Chans. Over a transport that carries something else, a
+socket to a peer written in any language, the reply is found by a key it shares with its request
+instead: a correlation identifier. `Correlator` does that matching over a message stream the
+caller owns.
 
 ```python
 from appinfra.runtime import Correlator
@@ -883,6 +925,7 @@ scheduler's decisions alone.
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
+| `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
 | `Scope` | tasks that end with their owner, stopped and waited for at close: `spawn`, `tasks`, `close`, `aclose`, context manager |

@@ -10,8 +10,9 @@ import bisect
 import io
 import pickle
 import threading
+import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Any, Generic, NoReturn, TypeVar, cast
 
 from ..current import _current_token
@@ -20,6 +21,9 @@ from .errors import ClosedError
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
 T = TypeVar("T")
+R = TypeVar("R")
+
+_UNSET: Any = object()
 
 
 class Chan(Generic[T]):
@@ -153,6 +157,35 @@ class Chan(Generic[T]):
         value = await self._await(waiter, queue, timeout)
         self._kept()  # no await before it: a cancel cannot land in between
         return cast(T, value)
+
+    def call(self, make: Callable[[Reply[R]], T], timeout: float | None = None) -> R:
+        """Send the request *make*(reply) and wait for its answer; *timeout*
+        bounds the send and the wait together.
+
+        Raises:
+            BaseException: The error the request was failed with.
+            TimeoutError: If the request was not sent, or not answered, in time.
+            StoppedError: If the calling task is told to stop meanwhile.
+            ClosedError: If the channel is closed.
+        """
+        reply: Reply[R] = Reply()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        self.send(make(reply), timeout)
+        return reply.wait(_left(deadline))
+
+    async def acall(
+        self, make: Callable[[Reply[R]], T], timeout: float | None = None
+    ) -> R:
+        """call(), on any event loop, which runs meanwhile; raises as call()."""
+        reply: Reply[R] = Reply()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        await self.asend(make(reply), timeout)
+        return await reply._awaited(_left(deadline))
+
+    def _offer(self, value: T) -> None:
+        """Send *value* without waiting, from any thread or loop: TimeoutError if
+        there is no room, ClosedError if closed. A proxy posts it instead."""
+        self.send(value, timeout=0)
 
     def close(self) -> None:
         """Close the channel; idempotent.
@@ -511,3 +544,99 @@ def _result(waiter: Waiter) -> Any:
     if outcome is Outcome.STOPPED:
         raise StoppedError("task stopped")
     raise TimeoutError("channel not ready")
+
+
+class Reply(Generic[T]):
+    """The one answer to one request: the caller sends it with the request and
+    waits on it; whoever handles the request answers it once, never waiting.
+    Chan.call() sends a request with one and waits for its answer.
+
+    Sent into a process task, it crosses as the Chan it holds does: answered
+    there, the answer goes back without the answerer waiting for the caller's
+    process. Correlator is for a transport that cannot carry a Chan.
+
+    Example:
+        size = requests.call(Size, timeout=5)
+        # where the requests are handled:
+        request = requests.recv()
+        request.reply.answer(len(store))
+    """
+
+    __slots__ = ("_chan", "_answered", "_outcome")
+
+    def __init__(self) -> None:
+        self._chan: Chan[tuple[Any, BaseException | None]] = Chan(1)
+        self._answered = False  # in this process: a copy elsewhere has its own
+        self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
+
+    def answer(self, value: T) -> None:
+        """Answer with *value*; never waits. RuntimeError if answered already."""
+        self._give(value, None)
+
+    def fail(self, error: BaseException) -> None:
+        """Answer with *error*, for wait() to raise; never waits. RuntimeError if
+        answered already."""
+        self._give(None, error)
+
+    def wait(self, timeout: float | None = None) -> T:
+        """Wait up to *timeout* seconds for the answer; a later call gives the
+        same.
+
+        Raises:
+            BaseException: The error the request was failed with.
+            TimeoutError: If no answer came in time; one may still come.
+            StoppedError: If the calling task is told to stop meanwhile.
+        """
+        if self._outcome is _UNSET:
+            self._outcome = self._chan.recv(timeout)
+        return self._unpack()
+
+    def __await__(self) -> Generator[Any, None, T]:
+        """``await reply``: wait(), on any event loop; asyncio.wait_for bounds it."""
+        return self._awaited(None).__await__()
+
+    async def _awaited(self, timeout: float | None) -> T:
+        """wait(), awaiting the answer up to *timeout* seconds."""
+        if self._outcome is _UNSET:
+            self._outcome = await self._chan.arecv(timeout)
+        return self._unpack()
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Its Chan alone crosses: a copy starts unanswered and unwaited."""
+        return (_rebuilt, (self._chan,))
+
+    def _give(self, value: Any, error: BaseException | None) -> None:
+        """Send the answer once; one to a caller that has gone is dropped."""
+        if self._answered:
+            raise RuntimeError("the reply has an answer already")
+        self._answered = True
+        try:
+            self._chan._offer((value, error))
+        except ClosedError:
+            return
+        except TimeoutError:  # full: another thread answered meanwhile
+            raise RuntimeError("the reply has an answer already") from None
+        except Exception as e:  # it does not pickle, to cross to the caller
+            failure = RuntimeError(f"the answer could not be sent: {e!r}")
+            self._chan._offer((None, failure))
+
+    def _unpack(self) -> T:
+        """The answer's value, or raise its error."""
+        value, error = self._outcome
+        if error is not None:
+            raise error
+        return cast(T, value)
+
+
+def _rebuilt(chan: Chan[tuple[Any, BaseException | None]]) -> Reply[Any]:
+    """A Reply on *chan*, as one crosses into another process."""
+    reply: Reply[Any] = Reply.__new__(Reply)
+    reply._chan = chan
+    reply._answered = False
+    reply._outcome = _UNSET
+    return reply
+
+
+def _left(deadline: float | None) -> float | None:
+    """Seconds until *deadline*, never below 0; None without one."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())

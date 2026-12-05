@@ -55,7 +55,9 @@ For API stability guarantees and deprecation policy, see
   closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
   `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
-  `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
+  `Chan(n, process=False)` stays local), `Chan.call()` (sends a request and waits for its
+  answer, a `ChanReply` answered without waiting, also across processes), `Correlator` for
+  request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Scope` (tasks that
   end with their owner, stopped and waited for at close), `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
