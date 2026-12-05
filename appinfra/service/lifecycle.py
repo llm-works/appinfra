@@ -7,10 +7,10 @@ and the children its run spawns, as child tasks of that task."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import functools
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable
 from typing import Any
 
 from ..runtime import Chan, Scope, StoppedError, this_task
@@ -20,6 +20,9 @@ from .handles import Handle
 from .messages import Op, aask, ask, atell, task_name, tell
 from .monitor import unwatch, watch
 from .state import State
+
+# Taken as a run makes its scope, by its first spawn: rare, so one lock for all
+_MAKING_A_SCOPE = threading.Lock()
 
 
 def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) -> Any:
@@ -35,16 +38,29 @@ def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) 
             raise StoppedError()
         if _up_now(service, key, inbox):
             tell(inbox, Op.MOVED, key, State.RUNNING)
-        # Leaving the scope stops the children and waits for each: before teardown
-        with (
-            Scope(this_task()) as scope,
-            _spawning(ChildSpawner(key, inbox, scope)),
-            _stops_given(service),
-        ):
-            return _unless_stopped(service, service.run())
+        return _run_sync(service, key, inbox)
     finally:
         _unwatch(service)
         service.teardown()
+
+
+# Here and in run_async(), on an idle service's stack: plain try blocks, where
+# a context manager's generator would stay alive, and cost, for every service
+
+
+def _run_sync(service: Service, key: int, inbox: Chan[Any]) -> Any:
+    """run(), spawning children through a spawner of its own: they are
+    stopped and waited for as it ends, before the teardown."""
+    spawner = ChildSpawner(key, inbox)
+    _SPAWNER.set(spawner)  # in this task's context, which ends with the run
+    try:
+        return _unless_stopped(service, service.run())
+    except StoppedError as e:
+        if service.stopping.is_set():
+            raise
+        raise _foreign_stop(service, e) from e
+    finally:
+        spawner.close()  # teardown() still finds it: closed, it refuses
 
 
 async def run_async(
@@ -62,10 +78,18 @@ async def run_async(
             raise StoppedError()
         if _up_now(service, key, inbox):
             await atell(inbox, Op.MOVED, key, State.RUNNING)
-        # As run_sync(); a cancel of the run is raised once the children ended
-        async with Scope(this_task()) as scope:
-            with _spawning(ChildSpawner(key, inbox, scope)), _stops_given(service):
-                return _unless_stopped(service, await service.run())
+        # As _run_sync(), inline: a coroutine of its own would cost every idle
+        # service its frame. A cancel of the run is raised once the children ended
+        spawner = ChildSpawner(key, inbox)
+        _SPAWNER.set(spawner)
+        try:
+            return _unless_stopped(service, await service.run())
+        except StoppedError as e:
+            if service.stopping.is_set():
+                raise
+            raise _foreign_stop(service, e) from e
+        finally:
+            await spawner.aclose()
     finally:
         _unwatch(service)  # an unbounded send: never waits on the loop
         await _off_loop(service.teardown)
@@ -81,16 +105,10 @@ def _setup(service: Service) -> None:
         raise SetupError.of(service.name, e) from e
 
 
-@contextlib.contextmanager
-def _stops_given(service: Service) -> Iterator[None]:
-    """Let a StoppedError out of the run only once the run was told to stop:
-    one from another service's wait, let through, fails the run."""
-    try:
-        yield
-    except StoppedError as e:
-        if service.stopping.is_set():
-            raise
-        raise RunError(service.name, f"raised a stop it was not given: {e}") from e
+def _foreign_stop(service: Service, stop: StoppedError) -> RunError:
+    """The failure a StoppedError out of a run never told to stop ends it
+    with: another service's wait raised it, and the run let it through."""
+    return RunError(service.name, f"raised a stop it was not given: {stop}")
 
 
 def _unless_stopped(service: Service, result: Any) -> Any:
@@ -126,14 +144,47 @@ def _unwatch(service: Service) -> None:
 
 class ChildSpawner:
     """What a run's Service.spawn() goes through: the manager takes the child
-    in, and its task is spawned in the run's *scope*, which stops it with the
-    run and waits for it before the run's teardown."""
+    in, and its task is spawned in a scope of the run's, which close() stops
+    and waits for. The scope is made by the first spawn: a run that spawns
+    nothing, as most do, costs none."""
 
-    def __init__(self, key: int, inbox: Chan[Any], scope: Scope) -> None:
+    __slots__ = ("_closed", "_inbox", "_key", "_run", "_scope")
+
+    def __init__(self, key: int, inbox: Chan[Any]) -> None:
         self._key = key
         self._inbox = inbox
-        self._scope = scope
-        self._stopping = this_task().token
+        self._run = this_task()  # the run's task: its children's spawner
+        self._scope: Scope | None = None
+        self._closed = False  # under _MAKING_A_SCOPE
+
+    def close(self) -> None:
+        """Refuse spawns from now on; stop the children still running, and
+        wait for each."""
+        scope = self._closing()
+        if scope is not None:
+            scope.close()
+
+    async def aclose(self) -> None:
+        """close(), on the loop; a cancel of the caller is raised once the
+        children have ended."""
+        scope = self._closing()
+        if scope is not None:
+            await scope.aclose()
+
+    def _closing(self) -> Scope | None:
+        """Refuse spawns from now on; the scope, if a spawn made one."""
+        with _MAKING_A_SCOPE:  # no scope is made after this
+            self._closed = True
+            return self._scope
+
+    def _children(self) -> Scope:
+        """The run's scope, made by the first spawn."""
+        with _MAKING_A_SCOPE:  # the run and a task of its own may spawn at once
+            if self._closed:
+                raise RuntimeError("the run has ended: it spawns no more children")
+            if self._scope is None:
+                self._scope = Scope(self._run)
+            return self._scope
 
     def spawn(self, parent: Service, child: Service, isolate: bool) -> Handle:
         """Have the manager take *child* in, then start its task."""
@@ -163,7 +214,9 @@ class ChildSpawner:
         """Refuse a spawn this run cannot make."""
         if isolate:
             raise NotImplementedError("an isolated child is not supported yet")
-        if self._stopping.is_set():
+        if self._closed:  # read without the lock: _children() checks again
+            raise RuntimeError("the run has ended: it spawns no more children")
+        if self._run.token.is_set():
             raise StoppedError("the run is told to stop")
 
     def _start(self, child: Service, key: int) -> Handle:
@@ -171,7 +224,7 @@ class ChildSpawner:
         job = run_async if isinstance(child, AsyncService) else run_sync
         name = task_name(child.name, key)
         gated = bool(child.depends_on)  # it asks the manager when to begin
-        task = self._scope.spawn(
+        task = self._children().spawn(
             job, child, key, self._inbox, gated, name=name, done=self._inbox
         )
         return Handle(self._inbox, key, child.name, task, None)
@@ -184,16 +237,6 @@ def _on_a_loop() -> bool:
     except RuntimeError:
         return False
     return True
-
-
-@contextlib.contextmanager
-def _spawning(spawner: ChildSpawner) -> Iterator[None]:
-    """Let the run spawn children through *spawner* while it runs."""
-    reset = _SPAWNER.set(spawner)
-    try:
-        yield
-    finally:
-        _SPAWNER.reset(reset)
 
 
 async def _off_loop(fn: Callable[..., Any], *args: Any) -> Any:
