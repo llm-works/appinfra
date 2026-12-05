@@ -35,6 +35,7 @@ from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerLoad
+from .scope import Scope
 from .stop import StopToken
 
 __all__ = [
@@ -56,6 +57,7 @@ __all__ = [
     "SchedulerLane",
     "SchedulerLoad",
     "SchedulerPolicy",
+    "Scope",
     "StopToken",
     "WorkerLoad",
     "NotRunningError",

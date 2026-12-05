@@ -56,7 +56,8 @@ For API stability guarantees and deprecation policy, see
   `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
   `Chan(n, process=False)` stays local), `Correlator` for request and reply over a caller's
-  transport, `Group` (tasks waited for together, at most so many at once), `Pool` (a gate in
+  transport, `Group` (tasks waited for together, at most so many at once), `Scope` (tasks that
+  end with their owner, stopped and waited for at close), `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(process=True)` gives a job a worker of its own, outside `max_workers`),

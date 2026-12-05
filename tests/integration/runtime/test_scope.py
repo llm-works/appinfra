@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Scope: tasks that end with their owner. close() stops those still running
+and waits for each; a failure stays with its task; ended tasks are dropped."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import Iterator
+
+import pytest
+
+from appinfra.runtime import (
+    Chan,
+    Runtime,
+    Scheduler,
+    Scope,
+    StoppedError,
+    Task,
+    TaskDone,
+    this_task,
+)
+from tests.helpers.lg import quiet_lg
+
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 10.0
+# Rounds a race test runs, each trying the interleaving anew
+ROUNDS = 200
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    runtime = Runtime(quiet_lg())
+    runtime.start()
+    yield runtime
+    runtime.shutdown()
+
+
+def parked(entered: threading.Event) -> bool:
+    """Signal *entered*, then wait for the task's stop; True if it came."""
+    entered.set()
+    return this_task().token.wait(DUE)
+
+
+def parked_on(entered: Chan[bool]) -> None:
+    """parked(), signalling on a Chan: for a task in another process."""
+    entered.send(True)
+    this_task().token.wait(DUE)
+
+
+def stubborn(entered: threading.Event, release: threading.Event) -> None:
+    """Signal *entered*, then wait for *release*, deaf to the task's stop."""
+    entered.set()
+    release.wait(DUE)
+
+
+def fails() -> None:
+    raise ValueError("boom")
+
+
+def started(scope: Scope, n: int) -> list[Task]:
+    """Spawn *n* parked tasks in *scope*, each running once this returns."""
+    events = [threading.Event() for _ in range(n)]
+    tasks = [scope.spawn(parked, event) for event in events]
+    assert all(event.wait(DUE) for event in events)
+    return tasks
+
+
+class TestClose:
+    def test_close_stops_every_task_and_waits_for_each(self, rt: Runtime) -> None:
+        scope = Scope(rt)
+        tasks = started(scope, 3)
+        assert scope.close(DUE)
+        assert [task.wait(0) for task in tasks] == [True, True, True]  # each stopped
+
+    def test_a_spawn_once_closed_is_refused(self, rt: Runtime) -> None:
+        scope = Scope(rt)
+        scope.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            scope.spawn(fails)
+
+    def test_close_gives_up_at_its_timeout(self, rt: Runtime) -> None:
+        """A task deaf to its stop is still running: False, and listed."""
+        scope = Scope(rt)
+        entered, release = threading.Event(), threading.Event()
+        task = scope.spawn(stubborn, entered, release)
+        assert entered.wait(DUE)
+        assert not scope.close(0)
+        assert scope.tasks == (task,)
+        release.set()
+        assert scope.close(DUE)
+        assert scope.tasks == ()
+
+    def test_leaving_the_with_block_closes(self, rt: Runtime) -> None:
+        with Scope(rt) as scope:
+            tasks = started(scope, 2)
+        assert not any(task.alive() for task in tasks)
+
+    def test_close_waits_once_the_owner_is_stopped(self, rt: Runtime) -> None:
+        """On this_task(), the owner's stop reaches the tasks; its close, after
+        that stop, still waits for them."""
+        entered = threading.Event()
+        seen: list[object] = []
+
+        def owner() -> None:
+            scope = Scope(this_task())
+            child = scope.spawn(parked, entered)
+            this_task().token.wait(DUE)
+            seen.extend([scope.close(DUE), child.wait(0)])
+
+        task = rt.spawn(owner)
+        assert entered.wait(DUE)
+        assert task.cancel().join(DUE)
+        assert seen == [True, True]  # closed, and the child had seen its stop
+
+    def test_aclose_on_the_loop(self, rt: Runtime) -> None:
+        """async with closes with aclose(), the loop running meanwhile."""
+        entered = threading.Event()
+
+        async def owner() -> bool:
+            async with Scope(this_task()) as scope:
+                child = scope.spawn(parked, entered)
+                await rt_wait(entered)
+            return child.alive()
+
+        assert rt.spawn(owner).wait(DUE) is False
+
+    def test_a_scheduler_job_is_stopped_and_waited_for(self, rt: Runtime) -> None:
+        scope = Scope(Scheduler(rt))
+        entered: Chan[bool] = Chan(None)
+        job = scope.spawn(parked_on, entered)
+        assert entered.recv(DUE)
+        assert scope.close(DUE)
+        assert not job.alive()
+
+
+async def rt_wait(event: threading.Event) -> None:
+    """Await *event* from the loop, on a thread."""
+    assert await asyncio.to_thread(event.wait, DUE)
+
+
+class TestTasks:
+    def test_a_failure_stays_with_its_task(self, rt: Runtime) -> None:
+        """The others run on; the failed one raises its error to a wait."""
+        scope = Scope(rt)
+        (other,) = started(scope, 1)
+        failed = scope.spawn(fails)
+        assert failed.join(DUE)
+        assert other.alive()
+        with pytest.raises(ValueError, match="boom"):
+            failed.wait(0)
+        assert scope.close(DUE)
+
+    def test_an_ended_task_is_dropped(self, rt: Runtime) -> None:
+        """tasks lists those still running only."""
+        scope = Scope(rt)
+        (running,) = started(scope, 1)
+        ended = scope.spawn(fails)
+        assert ended.join(DUE)
+        assert scope.tasks == (running,)
+        assert scope.close(DUE)
+
+    def test_done_is_passed_to_the_spawner(self, rt: Runtime) -> None:
+        """The task's end goes to *done*; close() waits for it all the same."""
+        scope = Scope(rt)
+        done: Chan[TaskDone] = Chan(None)
+        entered = threading.Event()
+        task = scope.spawn(parked, entered, name="parked", done=done)
+        assert entered.wait(DUE)
+        assert scope.close(DUE)
+        end = done.recv(DUE)
+        assert (end.task_id, end.name, end.result) == (task.id, "parked", True)
+
+    def test_no_task_outlives_a_close_that_races_its_spawn(self, rt: Runtime) -> None:
+        """Each spawn either is refused or its task is waited for by close()."""
+        for _ in range(ROUNDS):
+            scope = Scope(rt)
+            spawned: list[Task] = []
+
+            def spawn_until_refused() -> None:
+                while True:
+                    try:
+                        spawned.append(scope.spawn(parked, threading.Event()))
+                    except RuntimeError:
+                        return
+
+            spawner = threading.Thread(target=spawn_until_refused)
+            spawner.start()
+            assert scope.close(DUE)
+            spawner.join(DUE)
+            assert not any(task.alive() for task in spawned)
+
+
+def test_a_task_stopped_by_close_returns_its_result(rt: Runtime) -> None:
+    """A task that returns on its stop gives its result; one cancelled on the
+    loop raises StoppedError."""
+    scope = Scope(rt)
+    (task,) = started(scope, 1)
+    scope.close(DUE)
+    assert task.wait(0) is True
+
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    scope = Scope(rt)
+    looped = scope.spawn(forever)
+    scope.close(DUE)
+    with pytest.raises(StoppedError):
+        looped.wait(0)

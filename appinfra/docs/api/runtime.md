@@ -13,9 +13,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   spawned it; cancelling a task stops every task it spawned
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
   operations and completes one; a `Chan` handed to a process task crosses into it
-- **Groups and pools**, built on the above: a `Group` waits for tasks spawned together, at most
-  so many at once; a `Pool` is a gate in front of anything that spawns, letting so many of its
-  tasks run at once
+- **Groups, scopes and pools**, built on the above: a `Group` waits for tasks spawned together,
+  at most so many at once; a `Scope` holds tasks that end with their owner; a `Pool` is a gate
+  in front of anything that spawns, letting so many of its tasks run at once
 - **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 
@@ -690,6 +690,39 @@ is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps n
 The group runs no task of its own: the limit is a `Pool` in front of the spawner, the wait joins
 each task, and the failure is seen in each task's end.
 
+## Scope
+
+`Scope(spawner, *, name=None)` holds tasks that must not outlive their owner: `close()`, or
+leaving its `with` block, stops every task still running and waits for each to end. The spawner
+is a `Runtime`, `this_task()` or a `Scheduler`; on `this_task()`, a stop of the owner stops the
+tasks at once.
+
+```python
+from appinfra.runtime import Scope, this_task
+
+
+def serve(listener: Listener) -> None:
+    with Scope(this_task()) as scope:  # no connection outlives the server
+        while not this_task().token.is_set():
+            conn = listener.accept()
+            scope.spawn(handle, conn, name=conn.peer)
+```
+
+- `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
+  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. A spawn
+  racing a close is either refused or waited for by it
+- `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
+  nothing of work that keeps coming
+- `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
+  `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
+  aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
+  an owner whose own stop has come still waits for its tasks
+- a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
+  `Task`, or pass `done=` to receive it
+
+A `Group` is for a batch: it keeps results, and its first failure cancels the rest. A `Scope` is
+for tasks that live as long as their owner, each on its own.
+
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`
@@ -852,6 +885,7 @@ scheduler's decisions alone.
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
+| `Scope` | tasks that end with their owner, stopped and waited for at close: `spawn`, `tasks`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
 | `Scheduler` | jobs in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
