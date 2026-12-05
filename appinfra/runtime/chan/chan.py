@@ -19,6 +19,7 @@ from ..current import _current_token
 from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .errors import ClosedError
+from .link import describe
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
 T = TypeVar("T")
@@ -557,8 +558,9 @@ def _result(waiter: Waiter) -> Any:
 
 
 def _not_sent(error: BaseException) -> tuple[None, RuntimeError]:
-    """The answer that says why one could not cross: *error*."""
-    return None, RuntimeError(f"the answer could not be sent: {error!r}")
+    """The answer that says why one could not cross: *error*, which may be
+    user code's and fail to print."""
+    return None, RuntimeError(f"the answer could not be sent: {describe(error)}")
 
 
 class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
@@ -567,8 +569,10 @@ class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
 
     def _undeliverable(self, error: BaseException) -> None:
         """Answer with _not_sent(*error*), unless answered or closed already."""
+        answer = _not_sent(error)
+        answer[1].__cause__ = error  # stays in this process: kept as is
         with contextlib.suppress(ClosedError, TimeoutError):
-            self.send(_not_sent(error), timeout=0)
+            self.send(answer, timeout=0)
 
 
 class Reply(Generic[T]):
