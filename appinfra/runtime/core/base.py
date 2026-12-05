@@ -422,18 +422,23 @@ class _Runtime:
         return left
 
     def _kill_after(self, t: _Task, timeout: float) -> None:
-        """Task._kill_after(): hard-stop *t* if still running *timeout* seconds
-        on, on an rt-io timer, which a held loop does not delay. Dropped once
-        rt-io has stopped: shutdown() hard-stops instead."""
+        """Task._kill_after(): kill *t* if still running *timeout* seconds on,
+        on an rt-io timer, which a held loop does not delay. Dropped once rt-io
+        has stopped: shutdown() hard-stops instead."""
         io = self._io
         if io is None:
             return
-        timer = io.call_at(time.monotonic() + timeout, t.hard_stop)
+        timer = io.call_at(time.monotonic() + timeout, functools.partial(self._kill, t))
 
         def forget() -> None:
             timer.cancel()
 
         self._at_end(t, forget)
+
+    def _kill(self, t: _Task) -> None:
+        """Task.kill(): hard-stop *t*; one on a thread still running is lost."""
+        t.hard_stop()
+        self._lose(t)
 
     def _lose(self, t: _Task) -> bool:
         """Declare *t* lost if it runs on a thread, which nothing can end: it

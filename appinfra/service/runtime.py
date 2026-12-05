@@ -206,7 +206,7 @@ class Runtime:
         if not self._leave(runner, State.LOST):
             # It left by itself meanwhile, or another stop lost it
             return runner.state == State.LOST
-        task._abandon()
+        task.kill()
         self._lg.warning("service lost", extra={"service": runner.name})
         return True
 

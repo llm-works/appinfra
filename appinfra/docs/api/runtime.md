@@ -200,8 +200,8 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is only told, as by `cancel()`; returns the task |
-| `t.lost` | `True` for a task on a thread the runtime gave up on: still running after its stop, and no longer the runtime's |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told, and one still running is declared lost; returns the task |
+| `t.lost` | `True` for a task on a thread given up on by `kill()`, `flush()` or `shutdown()`: still running after its stop, and no longer the runtime's |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
@@ -852,9 +852,10 @@ if __name__ == "__main__":
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
-  kind: an interruption for a coroutine function, the token alone for a plain function. A
-  `process=True` job has its worker killed. A job no worker has yet ends at once. The `Task`
-  ends once the function has, and a shared worker is never killed for one job
+  kind: an interruption for a coroutine function; a plain function is declared lost in its
+  worker, with a warning, and runs on until it returns. A `process=True` job has its worker
+  killed. A job no worker has yet ends at once. The `Task` ends once the function has, and a
+  shared worker is never killed for one job
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`

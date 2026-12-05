@@ -48,7 +48,7 @@ For API stability guarantees and deprecation policy, see
   `this_task()`, `StopToken`,
   `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
-  stop; nothing interrupts a thread),
+  stop; nothing interrupts a thread, which is declared lost),
   `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
   `TaskStopError` for those still running; a thread still running is left to itself and
   declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,

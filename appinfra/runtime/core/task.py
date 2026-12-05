@@ -217,6 +217,8 @@ class _TaskOps(Protocol):
 
     def _lose(self, t: _Task) -> bool: ...
 
+    def _kill(self, t: _Task) -> None: ...
+
     def _kill_after(self, t: _Task, timeout: float) -> None: ...
 
 
@@ -309,10 +311,10 @@ class Task:
         """The hard stop: stop the task's token and end its call; returns at once.
 
         A process is sent SIGKILL, and an async function is interrupted where
-        it awaits. Nothing interrupts a function on a thread: it sees its
-        token, as on cancel(). Returns the task.
+        it awaits. Nothing interrupts a function on a thread: one still running
+        is declared lost (see lost). Returns the task.
         """
-        self._t.hard_stop()
+        self._rt._kill(self._t)
         return self
 
     def alive(self) -> bool:
@@ -321,8 +323,8 @@ class Task:
 
     @property
     def lost(self) -> bool:
-        """True for a task on a thread that Runtime.flush() or shutdown() gave
-        up on: still running after its stop, and no longer the runtime's."""
+        """True for a task on a thread given up on by kill(), Runtime.flush()
+        or shutdown(): still running after its stop, no longer the runtime's."""
         return self._t.lost
 
     @property
@@ -353,10 +355,6 @@ class Task:
     def _kill_after(self, timeout: float) -> None:
         """kill() the task if it is still running *timeout* seconds on; returns at once."""
         self._rt._kill_after(self._t, timeout)
-
-    def _abandon(self) -> bool:
-        """Declare the task lost if it runs on a thread and has not ended; True if so."""
-        return not self._t.ended and self._rt._lose(self._t)
 
     def __repr__(self) -> str:
         """``<Task 7 running>``, or ``<Task 7 db running>`` with its name."""
