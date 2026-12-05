@@ -754,27 +754,28 @@ def serve(listener: Listener) -> None:
 ```
 
 - `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
-  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. A spawn
-  racing a close is either refused or waited for by it
-- a close cancels the tasks it knows first, then waits for a spawn under way, within its
-  timeout; one that ends after the close began has its task cancelled. A `Pool` bounds a scope
-  in front of it, `Pool(scope, 8).spawn(handle, conn)`, or behind it: a spawn waiting there for
-  a slot gets one as the close's cancels end the tasks holding them
+  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
+  waits, so a spawn racing a close is either refused or its task is waited for by the close
+- a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
+  pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
+  comes first, then the scope spawns; a call whose turn comes once the scope has closed is
+  refused, and its slot goes back. `Scope(pool)` raises `TypeError`: a scope's spawner must
+  not wait
 - a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
-  task cannot wait for itself. It raises before waiting for a spawn under way, which may be
-  waiting for that very task's slot
+  task cannot wait for itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
   nothing of work that keeps coming
 - `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
   `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
   aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
-  an owner whose own stop has come still waits for its tasks. An owner in `aclose()` or
-  `async with` that is killed meanwhile kills them; a thread owner is declared lost, as any
-  thread is, and its tasks, cancelled by the close, are not killed
+  an owner whose own stop has come still waits for its tasks, however often it is cancelled,
+  and the cancel is raised once they have ended, as `asyncio.TaskGroup` does. An owner in
+  `aclose()` or `async with` that is killed (`Task.kill()`) kills them and raises at once; a
+  thread owner is declared lost, as any thread is, and its tasks, cancelled by the close, are
+  not killed
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
-  thread is declared lost and dropped from `tasks`. A task whose spawn was still under way at the
-  timeout, or when the owner is killed, is cancelled, not killed
+  thread is declared lost and dropped from `tasks`
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 
@@ -800,6 +801,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
   which is the backpressure. On an event loop's thread it raises `RuntimeError`: the wait would
   block the loop
+- `on=` names another spawner for that one call, once the slot is taken: one pool then bounds
+  the tasks of several [scopes](#scope), `pool.spawn(handle, conn, on=scope)`, each task
+  ending with its own scope. A spawn the target refuses gives its slot back
 - `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
 - `try_spawn(...)` never waits: it returns `None` at once if `limit` tasks run, and may be
   called from any thread
