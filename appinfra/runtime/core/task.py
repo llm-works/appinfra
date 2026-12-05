@@ -213,6 +213,10 @@ class _TaskOps(Protocol):
 
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]: ...
 
+    def _wake_when_ended(
+        self, t: _Task, wake: Callable[[], None]
+    ) -> Callable[[], None]: ...
+
     def _detach(self, t: _Task) -> None: ...
 
     def _lose(self, t: _Task) -> bool: ...
@@ -347,6 +351,12 @@ class Task:
         """Call *fn*, which must not block or raise, as the task ends, before its
         waits see the end, or at once if it has ended; returns its unregister."""
         return self._rt._when_ended(self._t, fn)
+
+    def _once_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Call *fn*, which must not block or raise, once the task is marked
+        ended, as its waits are woken, or at once if it has ended; returns its
+        unregister."""
+        return self._rt._wake_when_ended(self._t, fn)
 
     def _failed(self) -> bool:
         """True if the task raised; answered from an end hook, before wait() can."""

@@ -14,7 +14,7 @@ from types import TracebackType
 from typing import Any, TypeVar
 
 from .chan import Chan, ClosedError
-from .core.task import Spawner, Task, TaskDone, _in_task
+from .core.task import Spawner, Task, TaskDone, _Running, _running
 from .deadline import _deadline, _left
 
 T = TypeVar("T")
@@ -89,8 +89,9 @@ class Scope:
             self._spawned(None)
             raise
         self._spawned(task)
-        # Dropped as it ends; at once, if it has ended already
-        task._when_ended(functools.partial(self._ended, task))
+        # Dropped once marked ended, not as it ends: a close in between still
+        # joins it. At once, if it has ended already
+        task._once_ended(functools.partial(self._ended, task))
         return task
 
     def close(self, timeout: float | None = None) -> bool:
@@ -124,15 +125,16 @@ class Scope:
             RuntimeError: From one of the scope's own tasks, once every task
                 is cancelled: it cannot wait for itself.
         """
-        self._refuse_own_wait(timeout)
-        return await self._past_a_stop(self._aclosed(timeout))
+        return await self._past_a_stop(self._aclosed(timeout, _running()))
 
-    async def _aclosed(self, timeout: float | None) -> bool:
-        """aclose()'s close; run off the caller's token and cancel."""
+    async def _aclosed(self, timeout: float | None, caller: _Running | None) -> bool:
+        """aclose()'s close; run off the caller's token and cancel, so the
+        *caller*, read before, is passed in."""
         deadline, settled = self._close(timeout)
         if not settled:
             settled = await _asettled_by(self._settled.arecv(_left(deadline)))
-        tasks = self._cancelled()
+        tasks = self._cancelled()  # every task by now, a caller spawned late too
+        _refuse_own_wait(tasks, caller)
         return all([await task.ajoin(_left(deadline)) for task in tasks]) and settled
 
     def __enter__(self) -> Scope:
@@ -156,21 +158,11 @@ class Scope:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self._refuse_own_wait(self._timeout)
-        await self._past_a_stop(self._aexited())
+        await self._past_a_stop(self._aexited(_running()))
 
-    def _refuse_own_wait(self, timeout: float | None) -> None:
-        """From one of the scope's tasks: close, cancelling them all, then
-        raise RuntimeError, as join() refuses a task waiting for itself. Read
-        here: _past_a_stop() runs the close where no task is current."""
-        own = next((task for task in self.tasks if _in_task(task._t)), None)
-        if own is not None:
-            self._close(timeout)
-            raise RuntimeError(f"task {own.id} cannot wait for itself")
-
-    async def _aexited(self) -> None:
+    async def _aexited(self, caller: _Running | None) -> None:
         """__aexit__'s close, then its kill of what outlived the timeout."""
-        if not await self._aclosed(self._timeout):
+        if not await self._aclosed(self._timeout, caller):
             self._kill_the_rest()
 
     async def _past_a_stop(self, work: Coroutine[Any, Any, T]) -> T:
@@ -184,6 +176,9 @@ class Scope:
             return await asyncio.shield(running)
         except asyncio.CancelledError:
             if running.done():  # ended as the cancel came: nothing left to wait for
+                error = None if running.cancelled() else running.exception()
+                if error is not None:  # its own failure, over the cancel
+                    raise error from None
                 raise
             try:
                 await asyncio.shield(running)
@@ -246,6 +241,16 @@ class Scope:
         """A task's end hook: drop it; neither blocks nor raises."""
         with self._lock:
             self._live.pop(task.id, None)
+
+
+def _refuse_own_wait(tasks: tuple[Task, ...], caller: _Running | None) -> None:
+    """RuntimeError if the *caller* is one of *tasks*, as join() refuses a
+    task waiting for itself: the close runs where no task is current, so
+    join()'s own check cannot see it."""
+    own = None if caller is None else caller.task()
+    for task in tasks:
+        if task._t is own:
+            raise RuntimeError(f"task {task.id} cannot wait for itself")
 
 
 def _settled_by(wait: Callable[[], Any]) -> bool:

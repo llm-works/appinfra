@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -271,6 +272,21 @@ class TestClose:
             member.wait(DUE)
         assert other.wait(DUE) is True  # it saw its stop
 
+    def test_aclose_from_a_task_whose_spawn_is_under_way_is_refused(
+        self, rt: Runtime
+    ) -> None:
+        """The task runs aclose() before its own spawn has returned to the
+        scope: it is refused all the same, not left joining itself."""
+        spawner = ReturnsOnceClosing(rt)
+        scope = spawner.scope = Scope(spawner)
+
+        async def closes_its_own_scope() -> bool:
+            return await scope.aclose()
+
+        member = scope.spawn(closes_its_own_scope)
+        with pytest.raises(RuntimeError, match="cannot wait for itself"):
+            member.wait(DUE)
+
     def test_a_scheduler_job_is_stopped_and_waited_for(self, rt: Runtime) -> None:
         scope = Scope(Scheduler(rt))
         entered: Chan[bool] = Chan(None)
@@ -299,6 +315,25 @@ class HeldSpawner:
         self.entered.set()
         self.released = self.release.wait(DUE)
         return self.rt.spawn(fn, *args, **kwargs)
+
+
+class ReturnsOnceClosing:
+    """Spawns on *rt*, then returns only once *scope* is closing: the task's
+    spawn is under way when the task itself closes the scope."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self.rt = rt
+        self.scope: Scope | None = None
+
+    def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
+        task = self.rt.spawn(fn, *args, **kwargs)
+        # Nothing signals the close from inside aclose(): poll, the deadline
+        # the failure path
+        deadline = time.monotonic() + DUE
+        while not (self.scope is not None and self.scope._closed):  # Private
+            assert time.monotonic() < deadline, "the scope never closed"
+            time.sleep(0.001)
+        return task
 
 
 def test_a_pool_in_front_bounds_the_scope(rt: Runtime) -> None:
@@ -399,6 +434,17 @@ class TestTasks:
         assert scope.close(DUE)
         end = done.recv(DUE)
         assert (end.task_id, end.name, end.result) == (task.id, "parked", True)
+
+    def test_a_task_is_dropped_only_once_marked_ended(self, rt: Runtime) -> None:
+        """Its end hooks run before it is marked ended: a close in between
+        still finds and joins it, so none is left alive after close()."""
+        scope = Scope(rt)
+        (task,) = started(scope, 1)
+        in_scope: list[bool] = []
+        task._when_ended(lambda: in_scope.append(task in scope.tasks))  # Private
+        assert scope.close(DUE)
+        assert in_scope == [True]
+        assert scope.tasks == ()
 
     def test_no_task_outlives_a_close_that_races_its_spawn(self, rt: Runtime) -> None:
         """Each spawn either is refused or its task is waited for by close()."""
