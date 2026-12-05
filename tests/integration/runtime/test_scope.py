@@ -336,6 +336,26 @@ class ReturnsOnceClosing:
         return task
 
 
+class WatchesTheEnd:
+    """Spawns on *rt* and wakes, ahead of the scope, once the task is marked
+    ended, recording whether *scope* still lists it."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self.rt = rt
+        self.scope: Scope | None = None
+        self.listed: list[bool] = []
+
+    def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
+        task = self.rt.spawn(fn, *args, **kwargs)
+        task._once_ended(self._seen(task))  # Private: before the scope's
+        return task
+
+    def _seen(self, task: Task) -> Any:
+        return lambda: self.listed.append(
+            self.scope is not None and task in self.scope.tasks
+        )
+
+
 def test_a_pool_in_front_bounds_the_scope(rt: Runtime) -> None:
     """Pool(scope, n): at most n at once, and close() still stops them all."""
     scope = Scope(rt)
@@ -445,6 +465,15 @@ class TestTasks:
         assert scope.close(DUE)
         assert in_scope == [True]
         assert scope.tasks == ()
+
+    def test_a_task_marked_ended_is_no_longer_listed(self, rt: Runtime) -> None:
+        """Between its mark and the scope's own wake, an ended task is not
+        among the tasks still running."""
+        spawner = WatchesTheEnd(rt)
+        scope = spawner.scope = Scope(spawner)
+        (task,) = started(scope, 1)
+        assert scope.close(DUE)
+        assert spawner.listed == [False]
 
     def test_no_task_outlives_a_close_that_races_its_spawn(self, rt: Runtime) -> None:
         """Each spawn either is refused or its task is waited for by close()."""
