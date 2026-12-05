@@ -11,16 +11,19 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import threading
 import traceback
 from collections.abc import Callable
 from typing import Any
 
+from ...log import Logger
 from ..chan import Chan
-from ..core.task import Task, TaskDone, this_task
+from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopToken
+from .hooks import Hooks, WorkerInfo
 from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function, its arguments, and the
@@ -179,10 +182,39 @@ def work(
     control: Chan[tuple[str, int]],
     events: Chan[Any],
     slots: tuple[int, int],
+    hooks: Hooks,
+    dedicated: bool,
 ) -> None:
     """Run a worker process: *slots* runners per lane (sync, async) take jobs
-    until both lanes are closed and drained, or the worker is stopped."""
+    until both lanes are closed and drained, or the worker is stopped; *hooks*
+    is called before the first job and after the last."""
     me = this_task()
+    worker = WorkerInfo(wid, dedicated, stopping=False)
+    # Before the runners start: each copies this task's context, and a job its
+    # runner's, so what the setup sets there is every job's
+    hooks.on_worker_setup(worker)
+    # A runner's failure raises here with other jobs still running: no
+    # shutdown call then, as for a killed worker
+    stopped = _serve(me, wid, lanes, control, events, slots)
+    # Runners that drained closed lanes end without the stop, which may be
+    # set by then: the token tells, as the call starts
+    stopping = stopped is not None or me.token.is_set()
+    ending = dataclasses.replace(worker, stopping=stopping)
+    _shut_down(hooks, ending, me.lg)
+    if stopped is not None:
+        raise stopped
+
+
+def _serve(
+    me: TaskContext,
+    wid: int,
+    lanes: tuple[Chan[Job], Chan[Job]],
+    control: Chan[tuple[str, int]],
+    events: Chan[Any],
+    slots: tuple[int, int],
+) -> StoppedError | None:
+    """Start the runners, report ready, and wait until every runner has
+    ended; the worker's stop, if that ended them."""
     running = _Running(f"worker-{wid}")
     sync_lane, async_lane = lanes
     ended: Chan[TaskDone] = Chan(None, process=False)  # each runner's end
@@ -192,12 +224,24 @@ def work(
         me.spawn(_run_async, async_lane, events, running, done=ended)
     me.spawn(_control, control, running)
     events.send((READY, wid))
-    _wait_for(ended, sum(slots), me.token)
+    return _wait_for(ended, sum(slots), me.token)
 
 
-def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
-    """Wait for *runners* ends on *ended*; raise the first failure at once, or
-    the worker's StoppedError once every runner has ended."""
+def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
+    """Call on_worker_shutdown(); an error is logged, not raised."""
+    try:
+        hooks.on_worker_shutdown(worker)
+    except Exception as e:
+        lg.warning(
+            "worker shutdown hook failed", extra={"worker": worker.id, "exception": e}
+        )
+
+
+def _wait_for(
+    ended: Chan[TaskDone], runners: int, token: StopToken
+) -> StoppedError | None:
+    """Wait for *runners* ends on *ended*; raise the first failure at once.
+    Returns the worker's StoppedError if its stop ended them."""
     stopped: StoppedError | None = None
     for _ in range(runners):
         # Received in an empty context, no task's: in this task's, its stop
@@ -207,8 +251,7 @@ def _wait_for(ended: Chan[TaskDone], runners: int, token: StopToken) -> None:
             stopped = stopped or error
         elif error is not None:
             raise error
-    if stopped is not None:
-        raise stopped
+    return stopped
 
 
 def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:

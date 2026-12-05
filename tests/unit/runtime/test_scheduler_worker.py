@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler worker's wait for its runners and its control loop, on channels
-that only answer recv() or iteration: no process, thread or loop is started."""
+"""A Scheduler worker's wait for its runners, its control loop and what its
+shutdown hook is told, on channels that only answer recv() or iteration and a
+patched task: no process, thread or loop is started."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from appinfra.runtime import StoppedError, StopToken, TaskDone
+from appinfra.runtime import (
+    SchedulerHooks,
+    StoppedError,
+    StopToken,
+    TaskDone,
+    WorkerInfo,
+)
+from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import CANCEL, _control, _Running, _wait_for
 
 
@@ -54,14 +62,14 @@ class TestWaitFor:
     def test_a_runner_ending_as_stopped_does_not_end_the_wait(self) -> None:
         """An end the worker's stop gave a runner is no failure: the runners
         after it are waited for, one may run a job whose outcome is sent
-        before the worker leaves. The first of them is what is raised."""
+        before the worker leaves. The first of them is what is returned."""
         chan = ended(
             end(StoppedError("the first runner was stopped")),
             end(),
             end(StoppedError("the last runner was stopped")),
         )
-        with pytest.raises(StoppedError, match="the first runner was stopped"):
-            _wait_for(chan, 3, stopped())
+        stop = _wait_for(chan, 3, stopped())
+        assert str(stop) == "the first runner was stopped"
         assert chan.recv.call_count == 3
 
     def test_a_stopped_error_of_a_runners_own_ends_the_wait(self) -> None:
@@ -82,7 +90,7 @@ class TestWaitFor:
 
     def test_runners_that_all_return_raise_nothing(self) -> None:
         chan = ended(end(), end())
-        _wait_for(chan, 2, running())
+        assert _wait_for(chan, 2, running()) is None
         assert chan.recv.call_count == 2
 
 
@@ -104,3 +112,27 @@ class TestControl:
         with pytest.raises(StoppedError, match="task stopped"):
             _control(control, running)
         assert running.mock_calls == [call.cancel(7)]
+
+
+class Records(SchedulerHooks):
+    """Keeps the WorkerInfo its shutdown is called with."""
+
+    def __init__(self) -> None:
+        self.ending: WorkerInfo | None = None
+
+    def on_worker_shutdown(self, worker: WorkerInfo) -> None:
+        self.ending = worker
+
+
+class TestWork:
+    def test_a_stop_set_as_the_runners_ended_is_stopping(self) -> None:
+        """Runners that drained closed lanes end without the stop, which may
+        be set by then: the shutdown hook is told it is stopping."""
+        hooks = Records()
+        me = MagicMock(token=stopped())
+        with (
+            patch.object(worker, "this_task", return_value=me),
+            patch.object(worker, "_serve", return_value=None),
+        ):
+            worker.work(1, MagicMock(), MagicMock(), MagicMock(), (1, 1), hooks, False)
+        assert hooks.ending is not None and hooks.ending.stopping
