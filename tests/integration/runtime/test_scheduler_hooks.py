@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextvars
 import os
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -151,6 +151,12 @@ class AsyncSetup(SchedulerHooks):
 class AsyncShutdown(SchedulerHooks):
     async def on_worker_shutdown(self, worker: WorkerInfo) -> None:  # type: ignore[override]
         """Never awaited."""
+
+
+class AsyncGenSetup(SchedulerHooks):
+    async def on_worker_setup(self, worker: WorkerInfo) -> AsyncIterator[None]:  # type: ignore[override]
+        """An async generator: called, its body never runs."""
+        yield
 
 
 async def asetup(worker: WorkerInfo) -> None:
@@ -345,11 +351,13 @@ class TestTheHooks:
             Scheduler(rt, hooks=HoldsALambda())
 
     @pytest.mark.parametrize(
-        "hooks", [AsyncSetup, AsyncShutdown, async_on_the_instance]
+        "hooks", [AsyncSetup, AsyncShutdown, async_on_the_instance, AsyncGenSetup]
     )
     def test_async_hooks_are_refused(
         self, rt: Runtime, hooks: Callable[[], SchedulerHooks]
     ) -> None:
-        """A coroutine function is called, never awaited: it would do nothing."""
-        with pytest.raises(TypeError, match="coroutine function"):
+        """An async def is called, never awaited or iterated: it would do nothing."""
+        with pytest.raises(
+            TypeError, match="is an? (coroutine|async generator) function"
+        ):
             Scheduler(rt, hooks=hooks())

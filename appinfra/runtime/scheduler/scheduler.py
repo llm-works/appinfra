@@ -549,21 +549,28 @@ async def _until_ended(future: asyncio.Future[Any]) -> None:
 
 def _fixed(hooks: Hooks) -> Hooks:
     """A copy of *hooks*, which a later change to them does not reach; raise
-    TypeError if one is a coroutine function, or they cannot be pickled to a
-    worker."""
+    TypeError if one is async def, or they cannot be pickled to a worker."""
     for name in ("on_worker_setup", "on_worker_shutdown"):
-        # Called, never awaited: its body would never run. Read from the
-        # instance, which may hold one of its own
-        if inspect.iscoroutinefunction(getattr(hooks, name)):
-            raise TypeError(
-                f"hooks are called as functions: {name} is a coroutine function"
-            )
+        # Read from the instance, which may hold one of its own
+        _refuse_async(name, getattr(hooks, name))
     try:
         # As a process task's arguments cross: its channels kept as themselves
         copy: Hooks = _copied(hooks)
     except Exception as e:
         raise TypeError(f"hooks are pickled to its workers: {e}") from e
     return copy
+
+
+def _refuse_async(name: str, hook: Callable[..., Any]) -> None:
+    """Raise TypeError if *hook* is async def: called, never awaited or
+    iterated, its body would never run."""
+    if inspect.iscoroutinefunction(hook):
+        kind = "a coroutine function"
+    elif inspect.isasyncgenfunction(hook):
+        kind = "an async generator function"
+    else:
+        return
+    raise TypeError(f"hooks are called as functions: {name} is {kind}")
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:
