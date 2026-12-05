@@ -72,7 +72,7 @@ async def atell(inbox: Chan[Any], op: Op, *args: Any) -> None:
     await inbox.asend(Call(op, args, None))
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True, weakref_slot=True)  # one per service: no dict
 class Record:
     """A service as the manager keeps it; only the manager writes it."""
 

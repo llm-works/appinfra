@@ -208,6 +208,16 @@ class SpawnsInSetup(Node):
             self._log.send("setup refused")
 
 
+class SpawnsInTeardown(Node):
+    """Tries to spawn from its teardown(); logs what that raised."""
+
+    def teardown(self) -> None:
+        try:
+            self.spawn(Node(self._lg, "never", self._log))
+        except RuntimeError:
+            self._log.send("teardown refused")
+
+
 def lines(log: Chan[str], n: int) -> list[str]:
     """The next *n* lines on *log*."""
     return [log.recv(DUE) for _ in range(n)]
@@ -282,6 +292,12 @@ class TestTree:
         services.spawn(SpawnsInSetup(lg, "p", log)).ready(DUE)
         assert lines(log, 2) == ["setup refused", "p up"]
 
+    def test_teardown_cannot_spawn(self, services, lg, log):
+        """Its run has ended: RuntimeError, and the service leaves DONE."""
+        handle = services.spawn(SpawnsInTeardown(lg, "p", log, returns=True))
+        assert handle.result(DUE) == "done"
+        assert lines(log, 2) == ["p up", "teardown refused"]
+
     def test_a_run_told_to_stop_cannot_spawn(self, services, lg, log):
         """StoppedError, as from its other waits."""
         parent = services.spawn(SpawnsLate(lg, "p", log))
@@ -312,12 +328,6 @@ class TestTree:
             "parked stopped",
         ]
 
-
-def test_a_service_outside_a_runtime_cannot_spawn(lg: Logger) -> None:
-    """Never spawned, it has no spawner: RuntimeError."""
-    with pytest.raises(RuntimeError, match="not in a runtime"):
-        leaf(lg, "p", Chan(None)).spawn(leaf(lg, "kid", Chan(None)))
-
     def test_a_childs_name_must_be_free(self, services, lg, log):
         """A kid named as a live service is refused; its parent's run fails."""
         services.spawn(leaf(lg, "k", log)).ready(DUE)
@@ -340,3 +350,9 @@ def test_a_service_outside_a_runtime_cannot_spawn(lg: Logger) -> None:
         parent = services.spawn(Watches(lg, "p", log, kid, "stop waiting"))
         assert lines(log, 2) == ["kid waits", "kid stopped"]
         assert parent.state == State.RUNNING
+
+
+def test_a_service_outside_a_runtime_cannot_spawn(lg: Logger) -> None:
+    """Never spawned, it has no spawner: RuntimeError."""
+    with pytest.raises(RuntimeError, match="not in a runtime"):
+        leaf(lg, "p", Chan(None)).spawn(leaf(lg, "kid", Chan(None)))
