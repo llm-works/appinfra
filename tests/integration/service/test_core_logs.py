@@ -136,14 +136,16 @@ def test_a_childs_end_heard_after_its_parents_is_still_its_own(
     child leaves as its task ended all the same, its failure logged."""
     services, manager_lg = watched
     heard, held = Manager._task_ended, []
+    parent_heard: list[bool] = []
 
     def parent_first(manager: Manager, end: TaskDone) -> None:
         name = end.name or ""
-        if name.startswith("kid"):
+        if name.startswith("kid") and not parent_heard:  # held until the parent's
             held.append(end)
             return
         heard(manager, end)
         if name.startswith("parent"):
+            parent_heard.append(True)
             for late in held:
                 heard(manager, late)
 
