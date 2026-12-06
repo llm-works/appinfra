@@ -379,6 +379,8 @@ The first `settle()` or `fail()` is final; a later one is ignored.
 A `Promise` is built on a `Chan` and behaves as one where the two meet:
 
 - a wait ends with `StoppedError` when the waiting task is told to stop
+- [`select()`](#select) waits on it among other cases, as `ChanRecv(promise)`, in the process it
+  was made in
 - it crosses into a process task as a `Chan` does, in the task's arguments or inside a value sent
   on a `Chan`. A copy there settles it and waits for it; the value is kept in the process the
   promise was made in, and each copy fetches it once
@@ -586,6 +588,21 @@ except TimeoutError:
 ```
 
 A closed channel's case raises `ChanClosedError`, its `index` naming the case.
+
+`ChanRecv` takes a [`Promise`](#promise) too. Its case completes once the promise is settled or
+failed, and gives the promise itself, whose `wait(0)` returns the value or raises the error. The
+select never raises a promise's error, so its own `TimeoutError`, `StoppedError` and
+`ChanClosedError` keep their meaning. A promise stays ready once settled, for every select on it.
+It is not a `ChanSend` case: `TypeError`.
+
+```python
+def serve(requests: Chan[str], ended: Promise[int]) -> int:
+    while True:
+        i, got = select(ChanRecv(requests), ChanRecv(ended))
+        if i == 1:
+            return got.wait(0)  # what `ended` was settled with, or its error
+        handle(got)
+```
 
 A case on a [channel handed to a process task](#channels-across-processes) works in the channel's
 home only. In another process, making the case raises `TypeError`: a select completes exactly one

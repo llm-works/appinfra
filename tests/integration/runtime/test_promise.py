@@ -24,8 +24,12 @@ from appinfra.runtime import (
     StoppedError,
     Task,
     TaskDone,
+    aselect,
+    select,
     this_task,
 )
+from appinfra.runtime import ChanRecv as Recv
+from appinfra.runtime import ChanSend as Send
 from tests.helpers.lg import quiet_lg
 from tests.helpers.loop_clock import hold_clock, settled
 from tests.helpers.wait import wait_until
@@ -233,7 +237,170 @@ class TestAwait:
         assert not promise.is_settled()
 
 
+def selecting(*cases: Recv, got: Chan[object]) -> threading.Thread:
+    """A started thread that selects among *cases* and sends what it got, or
+    what was raised, to *got*."""
+
+    def run() -> None:
+        try:
+            got.send(select(*cases, timeout=DUE))
+        except BaseException as e:
+            got.send(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+# An error of each type a select raises for its own outcomes
+SELECTS_OWN = [TimeoutError("gave up"), StoppedError("stopped"), ChanClosedError("x")]
+
+
+class TestSelect:
+    def test_a_settled_promise_is_ready_at_once(self) -> None:
+        promise: Promise[int] = Promise()
+        promise.settle(42)
+        assert select(Recv(promise), timeout=0) == (0, promise)
+        assert select(Recv(promise), timeout=0) == (0, promise)  # it is not taken
+        assert promise.wait(0) == 42
+
+    @pytest.mark.parametrize("error", SELECTS_OWN, ids=lambda e: type(e).__name__)
+    def test_a_failed_promise_is_ready_and_keeps_its_error(
+        self, error: Exception
+    ) -> None:
+        """Its error is wait()'s to raise: out of a select, one of these would
+        say that the select ran out, was stopped, or found a Chan closed."""
+        promise: Promise[int] = Promise()
+        promise.fail(error)
+        assert select(Recv(Chan(0)), Recv(promise), timeout=0) == (1, promise)
+        with pytest.raises(type(error)) as raised:
+            promise.wait(0)
+        assert raised.value is error
+        assert getattr(error, "index", None) is None
+
+    def test_one_not_settled_is_not_ready(self) -> None:
+        promise: Promise[int] = Promise()
+        other: Chan[str] = Chan(1)
+        with pytest.raises(TimeoutError):
+            select(Recv(promise), timeout=0)
+        other.send("x")
+        assert select(Recv(promise), Recv(other), timeout=0) == (1, "x")
+        assert waiting(promise) == 0
+
+    def test_a_settle_completes_every_select_waiting_on_it(self) -> None:
+        promise: Promise[int] = Promise()
+        other: Chan[str] = Chan(0)
+        got: Chan[object] = Chan(2)
+        threads = [selecting(Recv(other), Recv(promise), got=got) for _ in range(2)]
+        assert wait_until(lambda: waiting(promise) == 2, DUE)
+        promise.settle(42)
+        assert [got.recv(DUE), got.recv(DUE)] == [(1, promise), (1, promise)]
+        for thread in threads:
+            joined(thread)
+        assert in_flight(promise) == 0
+        assert len(other._receivers) == 0
+
+    @pytest.mark.parametrize("error", SELECTS_OWN, ids=lambda e: type(e).__name__)
+    def test_a_fail_completes_a_select_waiting_on_it(self, error: Exception) -> None:
+        promise: Promise[int] = Promise()
+        got: Chan[object] = Chan(1)
+        thread = selecting(Recv(Chan(0)), Recv(promise), got=got)
+        assert wait_until(lambda: waiting(promise) == 1, DUE)
+        promise.fail(error)
+        assert got.recv(DUE) == (1, promise)
+        joined(thread)
+        with pytest.raises(type(error)) as raised:
+            promise.wait(0)
+        assert raised.value is error
+        assert getattr(error, "index", None) is None
+        assert in_flight(promise) == 0
+
+    def test_a_select_another_case_completed_leaves_the_promise_as_it_was(
+        self,
+    ) -> None:
+        promise: Promise[int] = Promise()
+        other: Chan[str] = Chan(0)
+        got: Chan[object] = Chan(1)
+        thread = selecting(Recv(promise), Recv(other), got=got)
+        assert wait_until(lambda: waiting(promise) == 1, DUE)
+        other.send("x", DUE)
+        assert got.recv(DUE) == (1, "x")
+        joined(thread)
+        assert waiting(promise) == 0
+        assert not promise.is_settled()
+        promise.settle(42)
+        assert promise.wait(0) == 42
+
+    def test_a_stop_of_the_selecting_task_leaves_no_waiter(self, rt: Runtime) -> None:
+        promise: Promise[int] = Promise()
+        task = rt.spawn(select, Recv(promise))
+        assert wait_until(lambda: waiting(promise) > 0 or not task.alive(), DUE)
+        task.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        assert waiting(promise) == 0
+        assert not promise.is_settled()
+
+    @pytest.mark.asyncio
+    async def test_an_awaited_select_gets_the_settled_promise(self) -> None:
+        promise: Promise[int] = Promise()
+        other: Chan[str] = Chan(0)
+        selected = asyncio.ensure_future(aselect(Recv(other), Recv(promise)))
+        await parked(promise)
+        promise.settle(42)
+        assert await asyncio.wait_for(selected, DUE) == (1, promise)
+        assert promise.wait(0) == 42
+        assert in_flight(promise) == 0
+
+    @pytest.mark.asyncio
+    async def test_an_awaited_select_cancelled_as_it_completes_gives_the_value_back(
+        self,
+    ) -> None:
+        """Cancelled between the settle and its own next step."""
+        promise: Promise[int] = Promise()
+        selected = asyncio.ensure_future(aselect(Recv(promise)))
+        await parked(promise)
+        promise.settle(42)
+        assert in_flight(promise) == 1  # handed over, not yet kept
+        selected.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await selected
+        assert in_flight(promise) == 0
+        assert promise.wait(0) == 42
+
+    @pytest.mark.asyncio
+    async def test_an_awaited_select_timed_out_leaves_no_waiter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        advance = hold_clock(monkeypatch)
+        promise: Promise[int] = Promise()
+        selected = asyncio.ensure_future(aselect(Recv(promise), timeout=1.0))
+        await parked(promise)
+        advance(1.0)
+        with pytest.raises(TimeoutError):
+            await settled(selected, turns=10)
+        assert waiting(promise) == 0
+
+    def test_a_promise_is_not_a_send_case(self) -> None:
+        with pytest.raises(TypeError, match="Recv"):
+            Send(Promise(), 1)  # type: ignore[arg-type]
+
+    def test_a_copy_in_another_process_is_refused(self, rt: Runtime) -> None:
+        promise: Promise[int] = Promise()
+        child = rt.spawn(selects_on, promise, process=True)
+        assert "Promise from a process other than its home" in child.wait(DUE)
+
+
 # -- across processes: module level, so a process imports them ---------------
+
+
+def selects_on(promise: Promise[int]) -> str:
+    """Why a select on *promise* is refused here."""
+    try:
+        Recv(promise)
+    except TypeError as e:
+        return str(e)
+    return "accepted"
 
 
 def settles(promise: Promise[Any], value: Any) -> None:

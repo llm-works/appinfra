@@ -66,7 +66,7 @@ class Chan(Generic[T]):
         self._capacity = capacity
         self._lock = threading.Lock()
         # Each container below is _UNUSED until its first value or waiter
-        # (_buffered(), _returned(), _queue()): a channel only made and
+        # (_put(), _returned(), _queue()): a channel only made and
         # closed, as a done signal is, makes none.
         # Each value with its number in the send order, as for the values
         # given back
@@ -277,7 +277,7 @@ class Chan(Generic[T]):
             return True
         buffer = self._buffer
         if self._capacity is None or len(buffer) < self._capacity:
-            if buffer is _UNUSED:  # inline, not _buffered(): every send passes here
+            if buffer is _UNUSED:
                 buffer = self._buffer = deque()
             buffer.append((self._number(), value))
             return True
@@ -323,12 +323,6 @@ class Chan(Generic[T]):
         if self._receivers is _UNUSED:
             self._receivers = deque()
         return self._receivers
-
-    def _buffered(self) -> deque[tuple[int, T]]:
-        """The buffer, made on first use."""
-        if self._buffer is _UNUSED:
-            self._buffer = deque()
-        return self._buffer
 
     def _returned(self) -> deque[tuple[int, T]]:
         """The values given back, made on first use."""
@@ -593,29 +587,37 @@ class _KeepingChan(Chan[T]):
     value and leaves it there, for any number of receivers, and a later send
     is dropped. What a Promise is settled and read through.
 
-    For send and receive only: iterating it would never end, a select() on it
-    is untested, and close() is ignored."""
+    For send, receive and a select()'s receive: iterating it would never end,
+    and close() is ignored."""
 
-    __slots__ = ()
+    __slots__ = ("_held",)
 
     def __init__(self) -> None:
         """A channel holding no value yet."""
         super().__init__(1)
+        # The value kept, with its number in the send order; the buffer, a
+        # queue, is never used
+        self._held: tuple[int, T] | None = None
+
+    def __len__(self) -> int:
+        """1 once a value is kept, else 0."""
+        with self._lock:
+            return 0 if self._held is None else 1
 
     def _put(self, value: T) -> bool:
         """Keep *value* and hand it to every waiting receiver, unless one is
         kept already; never has the sender wait."""
-        if not self._buffer:
+        if self._held is None:
             seq = self._number()
-            self._buffered().append((seq, value))
+            self._held = (seq, value)
             while (receiver := _first(self._receivers)) is not None:
                 self._hand(receiver, value, seq)
         return True
 
     def _take(self) -> tuple[bool, Any, int]:
         """(True, the value kept, 1), or (False, None, 0) to wait."""
-        if self._buffer:
-            seq, value = self._buffer[0]
+        if self._held is not None:
+            seq, value = self._held
             return True, value, seq
         return False, None, 0
 

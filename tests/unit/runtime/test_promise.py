@@ -10,7 +10,7 @@ import pickle
 import pytest
 
 from appinfra.runtime import Promise
-from appinfra.runtime import promise as promise_module
+from appinfra.runtime.chan import promise as promise_module
 from appinfra.runtime.chan.waiter import ThreadWaiter
 
 

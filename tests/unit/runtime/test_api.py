@@ -80,6 +80,7 @@ def test_the_chan_package_exports_its_api() -> None:
         "Chan",
         "ClosedError",
         "Correlator",
+        "Promise",
         "ResponseError",
         "Recv",
         "Reply",

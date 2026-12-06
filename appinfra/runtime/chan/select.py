@@ -24,18 +24,23 @@ from .chan import (
     _on_stop,
 )
 from .errors import ClosedError
+from .promise import Promise
 from .proxy import _ChanProxy
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
 
 @dataclass(frozen=True)
 class Recv:
-    """A select case: receive from *chan*."""
+    """A select case: receive from *chan*, a Chan or a Promise.
 
-    chan: Chan[Any]
+    A Promise's case completes once it is settled or failed, and gives the
+    Promise itself: its ``wait(0)`` returns the value or raises the error.
+    """
+
+    chan: Chan[Any] | Promise[Any]
 
     def __post_init__(self) -> None:
-        """Raise TypeError if *chan* is a proxy of a Chan homed elsewhere."""
+        """Raise TypeError if *chan* is homed in another process."""
         _check_local(self.chan)
 
 
@@ -47,24 +52,41 @@ class Send:
     value: Any
 
     def __post_init__(self) -> None:
-        """Raise TypeError if *chan* is a proxy of a Chan homed elsewhere."""
+        """Raise TypeError if *chan* is a Promise, or a proxy of a Chan homed
+        elsewhere."""
+        if isinstance(self.chan, Promise):
+            raise TypeError("a Promise is settled with settle(); select takes a Recv")
         _check_local(self.chan)
 
 
-def _check_local(chan: Any) -> None:
-    """Raise TypeError if *chan* is a proxy: a select cannot wait on one."""
-    if isinstance(chan, _ChanProxy):
+def _check_local(source: Chan[Any] | Promise[Any]) -> None:
+    """Raise TypeError if *source* is homed in another process: a select
+    cannot wait on one."""
+    kind = "Promise" if isinstance(source, Promise) else "Chan"
+    if isinstance(_chan(source), _ChanProxy):
         raise TypeError(
-            "select() cannot wait on a Chan from a process other than its home"
+            f"select() cannot wait on a {kind} from a process other than its home"
         )
+
+
+def _chan(source: Chan[Any] | Promise[Any]) -> Chan[Any]:
+    """The channel a case waits on: *source*, or the one of a Promise."""
+    return source._chan if isinstance(source, Promise) else source
+
+
+def _received(case: Recv | Send, value: Any) -> Any:
+    """What a receive of *value* by *case* gives: the value, or the Promise."""
+    # Not its outcome: raised from here, an error it was failed with would pass
+    # for the select's own timeout, stop or closed channel
+    return case.chan if isinstance(case.chan, Promise) else value
 
 
 def select(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]:
     """Complete exactly one of *cases*, waiting until one can.
 
-    Returns the case's position and the value received (None for a send);
-    among cases ready at once one is chosen at random. *timeout* 0 means do
-    not wait, the only one accepted on an event loop's thread.
+    Returns the case's position and the value received (None for a send, the
+    Promise itself for one); among cases ready at once one is chosen at random.
+    *timeout* 0 means do not wait, the only one accepted on an event loop's thread.
 
     Raises:
         ClosedError: If the chosen case's channel is closed (drained, for a
@@ -96,7 +118,7 @@ class _Entry(Waiter):
         super().__init__(case.value if isinstance(case, Send) else None)
         self.select = select
         self.index = index
-        self.chan = case.chan
+        self.chan = _chan(case.chan)
         # Made under the channel's lock: start() holds it
         sending = not isinstance(case, Recv)
         self.queue: deque[Waiter] = self.chan._queue(sending)
@@ -136,7 +158,7 @@ class _Select:
 
     def start(self, timeout: float | None) -> tuple[int, Any] | None:
         """Complete a ready case, or queue an entry for each and return None."""
-        chans = {id(case.chan): case.chan for case in self.cases}
+        chans = {id(chan): chan for chan in (_chan(c.chan) for c in self.cases)}
         with contextlib.ExitStack() as locks:
             for key in sorted(chans):
                 locks.enter_context(chans[key]._lock)
@@ -230,15 +252,17 @@ class _Select:
             error = ClosedError("channel closed")
             error.index = entry.index
             raise error
-        return entry.index, entry.value if received else None
+        if not received:
+            return entry.index, None
+        return entry.index, _received(self.cases[entry.index], entry.value)
 
 
 def _try(case: Recv | Send, index: int) -> tuple[bool, Any]:
     """Complete *case*, case *index* of a select, if it can be at once."""
     try:
         if isinstance(case, Recv):
-            ready, value, _ = case.chan._take()
-            return ready, value
+            ready, value, _ = _chan(case.chan)._take()
+            return ready, _received(case, value) if ready else None
         return case.chan._put(case.value), None
     except ClosedError as e:
         e.index = index
