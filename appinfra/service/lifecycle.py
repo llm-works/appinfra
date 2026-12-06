@@ -10,10 +10,11 @@ import asyncio
 import contextvars
 import functools
 import threading
+import weakref
 from collections.abc import Callable
 from typing import Any
 
-from ..runtime import Chan, Scope, StoppedError, this_task
+from ..runtime import Chan, Scope, StoppedError, Task, this_task
 from .base import _SPAWNER, AsyncService, Service
 from .errors import RunError, SetupError
 from .handles import Handle
@@ -23,6 +24,24 @@ from .state import State
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
 _MAKING_A_SCOPE = threading.Lock()
+
+# Each child's task in this process, by its service. One alive after the
+# service left was lost: its thread still uses the object
+_CHILD_TASKS: weakref.WeakKeyDictionary[Service, Task] = weakref.WeakKeyDictionary()
+_CHILD_TASKS_LOCK = threading.Lock()
+
+
+def still_runs(service: Service) -> ValueError | None:
+    """Why *service* may not run again in this process: the task of an earlier
+    run of it as a child has not ended. Two runs of one object would share its
+    token and its state."""
+    with _CHILD_TASKS_LOCK:
+        earlier = _CHILD_TASKS.get(service)
+    if earlier is None or not earlier.alive():
+        return None
+    return ValueError(
+        f"service '{service.name}' still runs: its earlier run has not ended"
+    )
 
 
 def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) -> Any:
@@ -41,7 +60,7 @@ def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) 
         return _run_sync(service, key, inbox)
     finally:
         _unwatch(service)
-        service.teardown()
+        _teardown(service)
 
 
 # Here and in run_async(), on an idle service's stack: plain try blocks, where
@@ -92,7 +111,16 @@ async def run_async(
             await spawner.aclose()
     finally:
         _unwatch(service)  # an unbounded send: never waits on the loop
-        await _off_loop(service.teardown)
+        await _off_loop(_teardown, service)
+
+
+def _teardown(service: Service) -> None:
+    """Run teardown(); its failure is logged, and the run's outcome stands."""
+    try:
+        service.teardown()
+    except Exception as e:
+        extra = {"service": service.name, "exception": e}
+        service.lg.warning("teardown failed", extra=extra)
 
 
 def _setup(service: Service) -> None:
@@ -186,13 +214,13 @@ class ChildSpawner:
                 self._scope = Scope(self._run)
             return self._scope
 
-    def spawn(self, parent: Service, child: Service, isolate: bool) -> Handle:
+    def spawn(self, child: Service) -> Handle:
         """Have the manager take *child* in, then start its task."""
         if _on_a_loop():
             raise RuntimeError(
                 "spawn() would block the event loop; await aspawn() there"
             )
-        self._check(isolate)
+        self._check(child)
         key = ask(self._inbox, Op.ADMIT, self._key, child)
         try:
             return self._start(child, key)
@@ -200,9 +228,9 @@ class ChildSpawner:
             tell(self._inbox, Op.UNSPAWNED, key, e)
             raise
 
-    async def aspawn(self, parent: Service, child: Service, isolate: bool) -> Handle:
+    async def aspawn(self, child: Service) -> Handle:
         """spawn(), awaited on the event loop."""
-        self._check(isolate)
+        self._check(child)
         key = await aask(self._inbox, Op.ADMIT, self._key, child)
         try:
             return self._start(child, key)
@@ -210,14 +238,15 @@ class ChildSpawner:
             await atell(self._inbox, Op.UNSPAWNED, key, e)
             raise
 
-    def _check(self, isolate: bool) -> None:
+    def _check(self, child: Service) -> None:
         """Refuse a spawn this run cannot make."""
-        if isolate:
-            raise NotImplementedError("an isolated child is not supported yet")
         if self._closed:  # read without the lock: _children() checks again
             raise RuntimeError("the run has ended: it spawns no more children")
         if self._run.token.is_set():
             raise StoppedError("the run is told to stop")
+        running = still_runs(child)
+        if running is not None:
+            raise running
 
     def _start(self, child: Service, key: int) -> Handle:
         """Spawn *child*'s lifecycle as a child task of the run."""
@@ -227,7 +256,9 @@ class ChildSpawner:
         task = self._children().spawn(
             job, child, key, self._inbox, gated, name=name, done=self._inbox
         )
-        return Handle(self._inbox, key, child.name, task, None)
+        with _CHILD_TASKS_LOCK:
+            _CHILD_TASKS[child] = task
+        return Handle.of(self._inbox, key, child.name, task, None)
 
 
 def _on_a_loop() -> bool:

@@ -10,8 +10,8 @@ Long-lived services, and the manager that runs them on an `appinfra.runtime` spa
 - **One manager**: a single task holds every service's state and acts on one message at a time;
   nothing else writes that state, so nothing locks it
 - **Any spawner**: services run on the runtime itself, or on a `Scheduler`'s worker processes
-- **Health checks without a task per service**: one monitor per process probes the services
-  starting there
+- **Health checks without a task per service**: one monitor per `Services`, or per worker of a
+  `Scheduler`, probes the services starting there
 
 ## Architecture
 
@@ -92,7 +92,8 @@ is a coroutine, run as a task on an event loop.
   `RUNNING` before this one starts.
 - `setup()` and `teardown()` run on the service's task, before and after `run()`; for an
   `AsyncService`, on threads off the loop. `teardown()` follows `run()` however it ended. A
-  failure in `setup()` fails the start with a `SetupError`, caused by it.
+  failure in `setup()` fails the start with a `SetupError`, caused by it; a failure in
+  `teardown()` is logged on the service's logger, and the outcome of `run()` stands.
 - `is_healthy()`, if overridden, decides when a started service is `RUNNING`: see
   [Health](#health). Without it, a service is `RUNNING` once `run()` starts.
 - `self.stopping` is the service task's `StopToken`, set when the service is to stop. A run
@@ -146,10 +147,15 @@ stop.
 - `spawn(service)` takes a service in and returns its `Handle`. It starts once its dependencies
   run. Raises `ValueError` for a name in use, `CycleError` if its dependencies lead back to it,
   and `NotRunningError` once the services are closing.
-- `ready(*handles, timeout)` waits until each has come up, *timeout* in all.
+- `ready(*handles, timeout=None)` waits until each has come up, *timeout* seconds in all; with
+  no timeout, as long as it takes.
+
+These block, and are refused on an event loop's thread. A coroutine awaits `aspawn()`,
+`aready()` and `aclose()`, and uses `async with`.
 
 A `Handle` asks the manager; each method has an awaited twin (`aready()`, `aresult()`,
-`astop()`):
+`astop()`), and `astate()` reads the state. Each wait takes as long as it needs unless a
+*timeout*, in seconds, is given:
 
 - `state`: the state the manager last recorded.
 - `ready(timeout)`: returns the state once the service is `RUNNING`, or `DONE` if its run returned
@@ -200,7 +206,9 @@ A service that overrides `is_healthy()` is `STARTING` until it returns `True`; a
 stops the service, which leaves `FAILED` with that error. Services that do not override it are
 `RUNNING` as their run starts, and cost the monitor nothing.
 
-The checks run on one monitor per process: each starting service registers with it, and it probes
+The checks run on one monitor per `Services`, or per worker of a `Scheduler`, set by
+`Services(health=)` or by `WorkerHooks(health)`; with a `Scheduler`, `Services(health=)` is
+refused. Each starting service registers with its monitor, and it probes
 each every `HealthConfig.interval` seconds until the check holds, raises, or the service stops.
 No service has a task for its check. `HealthConfig(tasks=N)` gives a process N monitor tasks
 sharing the probes, so a slow check holds back only its share. A check is a readiness probe: once
@@ -212,13 +220,18 @@ a service is `RUNNING`, it is not probed again.
 needs a monitor of its own, which `WorkerHooks` starts in each:
 
 ```python
+from appinfra.log import Logger
 from appinfra.runtime import Runtime, Scheduler
 from appinfra.service import HealthConfig, Services, WorkerHooks
 
-with Runtime(lg) as rt:
-    scheduler = Scheduler(rt, hooks=WorkerHooks(HealthConfig(tasks=2)))
-    with Services(lg, rt, on=scheduler, stop_timeout=5.0) as services:
-        services.spawn(Indexer(lg))
+# Indexer: a Service defined at module level, here or in a module imported here
+
+if __name__ == "__main__":
+    lg = Logger(name="app")
+    with Runtime(lg) as rt:
+        scheduler = Scheduler(rt, hooks=WorkerHooks(HealthConfig(tasks=2)))
+        with Services(lg, rt, on=scheduler, stop_timeout=5.0) as services:
+            services.spawn(Indexer(lg))
 ```
 
 - The service object is pickled to its worker: it is defined at module level, and process
