@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import inspect
 import os
@@ -44,6 +45,9 @@ from tests.helpers.restore import RestoresWhereMade
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
+# Checks a policy answering 0 spins the serving loop for at most: the failure
+# path. Each check waits 1 ms at least, so the passing path is far below it
+SPIN_LIMIT = 10_000
 
 
 @pytest.fixture
@@ -97,6 +101,14 @@ def held(report: Chan[int], gate: Chan[None]) -> int:
     with contextlib.suppress(ChanClosedError):
         gate.recv(timeout=DUE)
     return os.getpid()
+
+
+def held_deaf_to_its_stop(report: Chan[int], gate: Chan[None]) -> None:
+    """As held(), its wait for the gate in an empty context: its stop does
+    not end it."""
+    report.send(os.getpid(), timeout=DUE)
+    with contextlib.suppress(ChanClosedError):
+        contextvars.Context().run(gate.recv, DUE)
 
 
 async def aheld(report: Chan[int], gate: Chan[None]) -> int:
@@ -212,6 +224,23 @@ class _TimesOut:
         raise TimeoutError("timed out pickling")
 
 
+def _restore_here(pid: int) -> OnlyHere:
+    if os.getpid() != pid:
+        raise RuntimeError("restored outside its process")
+    return OnlyHere(pid)
+
+
+class OnlyHere:
+    """Restores in the process that made it, and fails to in any other: a
+    job's argument that passes the check at dispatch, then fails its worker."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_restore_here, (self.pid,))
+
+
 def drain(report: Chan[int], count: int) -> list[int]:
     return [report.recv(timeout=DUE) for _ in range(count)]
 
@@ -313,8 +342,8 @@ def gated_work(*args: Any) -> None:
     """A worker that starts serving only once the scheduler has closed it: its
     ready comes after anything done to it while it starts. A lane carries no
     job before the worker is ready, so it waits on one until it is closed."""
-    sync_lane = args[1][0]
-    for _ in sync_lane:  # until closed
+    async_lane = args[1]
+    for _ in async_lane:  # until closed
         pass
     work(*args)
 
@@ -327,8 +356,8 @@ class GatedWorkers(Scheduler):
 
 def dedicated_exits(*args: Any) -> None:
     """A worker that exits before it is ready if it is a process=True job's,
-    whose slots leave one lane empty, and serves as any other if shared."""
-    if 0 in args[4]:
+    and serves as any other if shared."""
+    if args[6]:  # dedicated
         os._exit(3)
     work(*args)
 
@@ -503,6 +532,98 @@ class TestScaling:
             t.wait(DUE)
         until(lambda: len(sched.load().workers) == 1)
         assert sched.spawn(pid).wait(DUE) > 0
+
+
+def threads() -> int:
+    """The threads of the process this runs in."""
+    return threading.active_count()
+
+
+async def athreads() -> int:
+    return threading.active_count()
+
+
+# Set in a worker by releases_loop(), for holds_loop() in the same worker
+_LOOP_RELEASED = threading.Event()
+
+
+async def holds_loop(report: Chan[str]) -> bool:
+    """Report it runs, then block its worker's loop until releases_loop() ran
+    in the same worker; False if it never did."""
+    await report.asend("holding")
+    return _LOOP_RELEASED.wait(DUE)  # blocks the loop on purpose
+
+
+def releases_loop() -> None:
+    _LOOP_RELEASED.set()
+
+
+def logs_a_warning() -> None:
+    this_task().lg.warning("a record for the scheduling process")
+
+
+class TestThreads:
+    def test_the_scheduling_process_holds_io_the_loop_and_then_the_log_thread(
+        self,
+    ) -> None:
+        """A runtime with a scheduler adds rt-io and the loop to its process,
+        whatever its workers run; the log thread once a worker has logged;
+        and a thread for each thread task spawned on it."""
+        before = set(threading.enumerate())
+
+        def added() -> list[str]:
+            """The runtime's threads started since: a test run has its own."""
+            new = set(threading.enumerate()) - before
+            return sorted(t.name for t in new if t.name.startswith("appinfra-rt"))
+
+        lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        with Runtime(lg) as rt:
+            sched = scheduler(rt, max_workers=1)
+            sched.spawn(pid).wait(DUE)
+            assert added() == ["appinfra-rt-io", "appinfra-rt-loop"]
+            sched.spawn(logs_a_warning).wait(DUE)
+            with_log = ["appinfra-rt-io", "appinfra-rt-log", "appinfra-rt-loop"]
+            until(lambda: added() == with_log)
+            release = threading.Event()
+            task = rt.spawn(release.wait, DUE)
+            assert len(added()) == len(with_log) + 1
+            release.set()
+            task.wait(DUE)
+
+    def test_a_sync_slot_holds_no_thread(self, rt: Runtime) -> None:
+        """A worker's threads do not grow with its sync slots: only a sync
+        job that runs holds one."""
+        one = scheduler(rt, max_workers=1, sync_slots=1)
+        eight = scheduler(rt, max_workers=1, sync_slots=8)
+        assert eight.spawn(threads).wait(DUE) == one.spawn(threads).wait(DUE)
+
+    def test_a_worker_holds_four_threads_and_one_per_sync_job(
+        self, rt: Runtime
+    ) -> None:
+        """Main, rt-io, the loop and control, with no sync job running: an
+        async job counts them from the loop. Each running sync job adds its
+        own, the one counting too."""
+        sched = scheduler(rt, max_workers=1, sync_slots=4)
+        assert sched.spawn(athreads).wait(DUE) == 4
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        tasks = [sched.spawn(held, report, gate) for _ in range(3)]
+        drain(report, 3)
+        busy = sched.spawn(threads).wait(DUE)
+        gate.close()
+        for t in tasks:
+            t.wait(DUE)
+        assert busy == 4 + 4
+
+    def test_a_sync_job_runs_while_the_workers_loop_is_held(self, rt: Runtime) -> None:
+        """An async job blocking its worker's loop holds back no sync job
+        there: one starts, runs and reports meanwhile."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[str] = Chan(None)
+        holding = sched.spawn(holds_loop, report)
+        assert report.recv(timeout=DUE) == "holding"
+        sched.spawn(releases_loop).wait(DUE)
+        assert holding.wait(DUE) is True
 
 
 class TestEnds:
@@ -779,7 +900,36 @@ class TestCancel:
         assert still_running == [False]  # the end was handled before the cancel
 
 
+def stopped_then_works(*args: Any) -> None:
+    """A worker stopped before it starts its tasks: none of them is called."""
+    this_task().token.stop()
+    work(*args)
+
+
+class StoppedWorkers(Scheduler):
+    """Every worker is stopped as it starts, before its control thread runs."""
+
+    _worker = staticmethod(stopped_then_works)  # Private: the call each worker runs
+
+
 class TestStop:
+    def test_a_worker_stopped_before_its_control_thread_runs_ends(
+        self, rt: Runtime
+    ) -> None:
+        """Its control task is never called, so the control loop never ends
+        the sync jobs: the worker ends all the same, at once."""
+        sched = StoppedWorkers(rt, SchedulerPolicy(max_workers=1))
+        # Read once: the worker ends at once, and leaves _workers as it does
+        found: list[Any] = []
+
+        def started() -> bool:
+            found[:] = list(sched._workers.values())[:1]  # Private
+            return bool(found)
+
+        until(started)
+        (first,) = found
+        assert first.task.join(DUE)
+
     def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1106,6 +1256,28 @@ class TestRefused:
             sched.spawn(identity, threading.Lock()).wait(DUE)
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
+    def test_a_sync_job_its_busy_worker_cannot_restore_fails_it(self) -> None:
+        """Restored at dispatch, it fails to in the worker, as another sync
+        job there runs on, deaf to its stop: the worker fails at once, and
+        its jobs with it, that one too, which no worker ever had to report.
+        The worker gives up on the deaf job after its runtime's stop_timeout,
+        short here."""
+        lg = LoggerFactory.create_root(LogConfig.from_params(level="error"))
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        with Runtime(lg, Config(stop_timeout=0.1)) as rt:
+            sched = scheduler(rt, max_workers=1, sync_slots=2)
+            holding = sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            try:
+                bad = sched.spawn(identity, OnlyHere(os.getpid()))
+                with pytest.raises(RuntimeError, match="restored outside its"):
+                    bad.wait(DUE)
+                with pytest.raises(RuntimeError, match="restored outside its"):
+                    holding.wait(DUE)
+            finally:
+                gate.close()
+
     def test_arguments_that_do_not_unpickle_fail_the_job(self, rt: Runtime) -> None:
         """They pickle, so only restoring them fails: that fails the job at
         dispatch, not the worker that would take it, which serves on."""
@@ -1129,20 +1301,20 @@ class TestRefused:
     def test_arguments_changed_after_dispatch_are_not_what_is_sent(
         self, rt: Runtime
     ) -> None:
-        """The lane holds a copy made at dispatch: a caller changing its
+        """What is sent is a copy made at dispatch: a caller changing its
         arguments after, before a worker takes the job, changes nothing
         sent. Driven through _send() itself: the window between dispatch
         and a worker's take is too short to hit through spawn()."""
         sched = scheduler(rt, max_workers=1)
-        lane: Chan[Any] = Chan(1)
-        worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
+        control: Chan[Any] = Chan(None)
+        worker = _Worker(  # Private: a worker nobody takes a job from
+            0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
         job = _Job(1, identity, (items,), SchedulerLane.SYNC, False, None)  # Private
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, _, (sent,), _ = lane.recv(timeout=0)
+        _, (_, _, (sent,), _) = control.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1152,16 +1324,16 @@ class TestRefused:
         """As the arguments: a callable that carries state, a partial over a
         list here, goes as a copy made at dispatch too."""
         sched = scheduler(rt, max_workers=1)
-        lane: Chan[Any] = Chan(1)
-        worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
+        control: Chan[Any] = Chan(None)
+        worker = _Worker(  # Private: a worker nobody takes a job from
+            0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
         job = _Job(1, fn, (), SchedulerLane.SYNC, False, None)
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, sent, _, _ = lane.recv(timeout=0)
+        _, (_, sent, _, _) = control.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 
@@ -1177,7 +1349,77 @@ class FirstWorkerOnly(SchedulerPolicy):
         return 1 if not load.workers else 0
 
 
+class EverySyncLane(SchedulerPolicy):
+    """A policy of a user's own: every job takes a sync slot, coroutines too."""
+
+    def lane(self, fn: Callable[..., Any]) -> SchedulerLane:
+        return SchedulerLane.SYNC
+
+
 class TestPolicy:
+    def test_a_coroutine_function_on_the_sync_lane_runs(self, rt: Runtime) -> None:
+        """The lane is a slot to take: the job runs as its function is, a
+        coroutine function on its worker's loop."""
+        sched = Scheduler(rt, EverySyncLane(max_workers=1))
+        assert sched.spawn(apid).wait(DUE) != os.getpid()
+
+    def test_a_coroutine_function_on_the_sync_lane_takes_a_cancel(
+        self, rt: Runtime
+    ) -> None:
+        """Cancelled as it runs, it ends with what it did: here it returns."""
+        sched = Scheduler(rt, EverySyncLane(max_workers=1))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(areturns_once_stopped, report)
+        drain(report, 1)
+        task.cancel()
+        assert task.wait(DUE) == "finished"
+
+    def test_a_check_due_at_once_leaves_the_loop_to_others(self, rt: Runtime) -> None:
+        """A policy whose next_check() keeps answering 0: the serving loop
+        checks again at once, yet the other tasks on its loop still run. Once
+        armed, the policy answers 0 until one has, or for SPIN_LIMIT checks."""
+        spinning, armed, ran = threading.Event(), threading.Event(), threading.Event()
+        checks = [0]  # since armed
+
+        class ChecksAtOnce(SchedulerPolicy):
+            def next_check(self, load: SchedulerLoad) -> float | None:
+                spinning.set()
+                if armed.is_set():
+                    checks[0] += 1
+                return None if ran.is_set() or checks[0] > SPIN_LIMIT else 0.0
+
+        Scheduler(rt, ChecksAtOnce())
+        assert spinning.wait(DUE)
+
+        async def mark() -> None:
+            ran.set()
+
+        armed.set()
+        rt.spawn(mark)
+        assert ran.wait(DUE)
+        assert checks[0] <= SPIN_LIMIT, "the loop ran nothing else while it spun"
+
+    def test_a_check_due_at_once_still_takes_a_stop(self, rt: Runtime) -> None:
+        """A policy whose next_check() keeps answering 0: a stop of the
+        scheduler meanwhile ends its serving task. Once armed, the policy
+        answers 0 for SPIN_LIMIT checks."""
+        spinning, armed = threading.Event(), threading.Event()
+        checks = [0]  # since armed
+
+        class ChecksAtOnce(SchedulerPolicy):
+            def next_check(self, load: SchedulerLoad) -> float | None:
+                spinning.set()
+                if armed.is_set():
+                    checks[0] += 1
+                return None if checks[0] > SPIN_LIMIT else 0.0
+
+        sched = Scheduler(rt, ChecksAtOnce())
+        assert spinning.wait(DUE)
+        armed.set()
+        sched._token.stop()  # Private: the scheduler's stop, as its parent's
+        assert sched._serving.join(DUE)  # Private: the serving task
+        assert checks[0] <= SPIN_LIMIT, "the stop waited for the spin to end"
+
     def test_a_policy_of_ones_own_decides(self, rt: Runtime) -> None:
         sched = Scheduler(rt, FirstWorkerOnly(max_workers=4, sync_slots=4))
         report: Chan[int] = Chan(None)
