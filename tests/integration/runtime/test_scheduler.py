@@ -44,6 +44,8 @@ from tests.helpers.restore import RestoresWhereMade
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
+# Seconds a policy answering 0 spins the serving loop at most: the failure path
+SPIN_LIMIT = 5.0
 
 
 @pytest.fixture
@@ -1178,6 +1180,47 @@ class FirstWorkerOnly(SchedulerPolicy):
 
 
 class TestPolicy:
+    def test_a_check_due_at_once_leaves_the_loop_to_others(self, rt: Runtime) -> None:
+        """A policy whose next_check() keeps answering 0: the serving loop
+        checks again at once, yet the other tasks on its loop still run.
+        The policy answers 0 until one has, or SPIN_LIMIT seconds passed."""
+        spinning, ran = threading.Event(), threading.Event()
+        until_ = time.monotonic() + SPIN_LIMIT
+
+        class ChecksAtOnce(SchedulerPolicy):
+            def next_check(self, load: SchedulerLoad) -> float | None:
+                spinning.set()
+                if ran.is_set() or time.monotonic() > until_:
+                    return None
+                return 0.0
+
+        Scheduler(rt, ChecksAtOnce())
+        assert spinning.wait(DUE)
+
+        async def mark() -> None:
+            ran.set()
+
+        rt.spawn(mark)
+        assert ran.wait(DUE)
+        assert time.monotonic() < until_, "the loop ran nothing else while it spun"
+
+    def test_a_check_due_at_once_still_takes_a_stop(self, rt: Runtime) -> None:
+        """A policy whose next_check() answers 0 for SPIN_LIMIT seconds: a
+        stop of the scheduler meanwhile ends its serving task."""
+        spinning = threading.Event()
+        until_ = time.monotonic() + SPIN_LIMIT
+
+        class ChecksAtOnce(SchedulerPolicy):
+            def next_check(self, load: SchedulerLoad) -> float | None:
+                spinning.set()
+                return 0.0 if time.monotonic() < until_ else None
+
+        sched = Scheduler(rt, ChecksAtOnce())
+        assert spinning.wait(DUE)
+        sched._token.stop()  # Private: the scheduler's stop, as its parent's
+        assert sched._serving.join(DUE)  # Private: the serving task
+        assert time.monotonic() < until_, "the stop waited for the spin to end"
+
     def test_a_policy_of_ones_own_decides(self, rt: Runtime) -> None:
         sched = Scheduler(rt, FirstWorkerOnly(max_workers=4, sync_slots=4))
         report: Chan[int] = Chan(None)

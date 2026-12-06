@@ -48,6 +48,11 @@ from .worker import (
 # dedicated worker is not counted: its death fails its own job, none waits on it
 _UNSTARTED_LIMIT = 3
 
+# Seconds the serving loop waits at least for its policy's next check: a wait
+# of 0 would not await, and a policy answering 0 again and again would hold
+# the loop from every other task on it
+_MIN_CHECK = 0.001
+
 # What a cancelled job ends with when its stop itself ended it: neither a
 # result nor an error of its own
 _STOPS = (asyncio.CancelledError, StoppedError)
@@ -177,6 +182,8 @@ class Scheduler:
             self._dispatch()
             while True:
                 wait = self._policy.next_check(self._loaded())
+                if wait is not None:
+                    wait = max(wait, _MIN_CHECK)
                 try:
                     event = await self._events.arecv(timeout=wait)
                 except TimeoutError:  # The policy's next check is due

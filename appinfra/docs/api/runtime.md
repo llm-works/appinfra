@@ -898,7 +898,7 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `place(lane, load)` | the least busy ready worker with a free slot in the lane, the oldest of equals; `None` keeps the job queued |
 | `start(load)` | up to `min_workers` (1), then one worker per job queued that no slot will take, up to `max_workers` (every core but one) |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
-| `next_check(load)` | seconds until `retire()` may answer otherwise with no job coming or ending |
+| `next_check(load)` | seconds until `retire()` may answer otherwise with no job coming or ending; 1 ms at least |
 
 The counts are of the shared workers, `SchedulerLoad.shared`: a `process=True` job's worker is
 the scheduler's to start and retire, and the default answers leave it out.
