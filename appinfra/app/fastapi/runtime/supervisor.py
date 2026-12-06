@@ -122,7 +122,8 @@ class Supervisor:
 
     def stop(self, timeout: float) -> None:
         """Start no run again, and stop the current one; one still running
-        after *timeout* seconds is killed.
+        after *timeout* seconds is killed, and waited for up to KILL_TIMEOUT
+        seconds more.
 
         Raises:
             TimeoutError: If the run outlived its kill: it is kept, and a

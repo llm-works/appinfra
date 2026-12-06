@@ -337,8 +337,8 @@ class Server:
         Gracefully stop the server.
 
         Stops the subprocess and waits up to ``timeout`` for it to exit; one
-        still running then is killed. A runtime of the server's own is
-        stopped too; a given one keeps running.
+        still running then is killed, and waited for up to 5s more. A runtime
+        of the server's own is stopped too; a given one keeps running.
 
         Args:
             timeout: Seconds to wait for graceful shutdown

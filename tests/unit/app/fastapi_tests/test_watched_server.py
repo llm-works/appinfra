@@ -12,7 +12,7 @@ import pytest
 import uvicorn
 
 from appinfra.app.fastapi.runtime.watched_server import WatchedServer
-from appinfra.runtime import StoppedError
+from appinfra.runtime import ChanClosedError, StoppedError
 
 
 async def _started(server: WatchedServer, sockets: Any = None) -> None:
@@ -24,11 +24,18 @@ async def _started(server: WatchedServer, sockets: Any = None) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [StoppedError("task stopped"), ChanClosedError("link closed")],
+    ids=["stop", "parent died"],
+)
+async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run(
+    error: Exception,
+) -> None:
     """startup() returns: uvicorn goes on to its main loop, whose next tick
     sees the stop and exits into the normal shutdown."""
     events = MagicMock()
-    events.asend = AsyncMock(side_effect=StoppedError("task stopped"))
+    events.asend = AsyncMock(side_effect=error)
     server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), events)
 
     with patch.object(uvicorn.Server, "startup", new=_started):

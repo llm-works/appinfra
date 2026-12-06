@@ -11,7 +11,7 @@ from typing import Any
 
 import uvicorn
 
-from ....runtime import Chan, StoppedError, StopToken
+from ....runtime import Chan, ChanClosedError, StoppedError, StopToken
 
 
 class WatchedServer(uvicorn.Server):
@@ -45,9 +45,9 @@ class WatchedServer(uvicorn.Server):
         await super().startup(sockets=sockets)
         if self.started:
             port: int = self.servers[0].sockets[0].getsockname()[1]
-            # A stop now is seen again by on_tick, which exits into the
-            # normal shutdown; raised, it would skip it
-            with contextlib.suppress(StoppedError):
+            # A stop now, or the parent's death, is seen again by on_tick,
+            # which exits into the normal shutdown; raised, it would skip it
+            with contextlib.suppress(StoppedError, ChanClosedError):
                 await self._events.asend(port)
 
     async def on_tick(self, counter: int) -> bool:
