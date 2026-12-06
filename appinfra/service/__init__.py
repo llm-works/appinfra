@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Services, and the runtime that runs them.
+"""Services, and the manager that runs them on a runtime it is given.
 
 - Service: what to run (also ScheduledService, AsyncService)
-- Runtime: runs each service spawned into it once its ``depends_on`` run
-- Runner: a service's state in the Runtime, and the hooks told of it
-- Restarter: spawns a service again after it fails, per a RestartPolicy
+- Services: runs each service spawned into it, as a task on a spawner, once
+  its ``depends_on`` run; one manager task keeps their state
+- Handle: a spawned service, as its caller or the run that spawned it holds it
+- WorkerHooks: a Scheduler's hooks for services on its workers; HealthConfig,
+  how a monitor probes health checks
 
 Usage:
     with Runtime(lg) as rt:
-        svc = rt.spawn(MyService(lg))  # starts once its depends_on run
-        Restarter(rt, RestartPolicy(max_retries=5)).spawn(Database(lg, cfg))
-        rt.spawn(Indexer(lg), isolate=True)  # a process of its own
-        rt.ready(svc)
-        run_application()
+        with Services(lg, rt, on=rt, stop_timeout=5.0) as services:
+            svc = services.spawn(MyService(lg))  # starts once its depends_on run
+            svc.ready(timeout=10.0)
+            run_application()
 """
 
 from ..runtime import NotRunningError, StopToken
@@ -24,27 +25,26 @@ from .errors import (
     DependencyNotRunningError,
     Error,
     HealthTimeoutError,
-    InvalidTransitionError,
     RunError,
     SetupError,
 )
-from .restarter import Restarter
-from .runner import Runner
-from .runtime import Runtime
-from .state import RestartPolicy, State, StateHook
+from .handles import Handle
+from .hooks import WorkerHooks
+from .monitor import HealthConfig
+from .services import Services
+from .state import State
 
 __all__ = [
     # Core classes
     "Service",
     "ScheduledService",
     "AsyncService",
-    "Runner",
-    "Runtime",
-    "Restarter",
+    "Services",
+    "Handle",
+    "WorkerHooks",
+    "HealthConfig",
     # State management
     "State",
-    "RestartPolicy",
-    "StateHook",
     "StopToken",
     # Errors
     "Error",
@@ -53,6 +53,5 @@ __all__ = [
     "RunError",
     "HealthTimeoutError",
     "DependencyNotRunningError",
-    "InvalidTransitionError",
     "NotRunningError",
 ]

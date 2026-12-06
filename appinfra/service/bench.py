@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """
-Measure what async services on one event loop cost: memory per service, the rate a
-Runtime spawns and stops them, and the request/reply rate between two of them.
+Measure what async services on one event loop cost: memory per service, the rate
+Services spawns and stops them, and the request/reply rate between two of them.
 """
 
 from __future__ import annotations
@@ -16,12 +16,15 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 
 from ..log import Logger
-from ..runtime import Chan
-from ..runtime import Runtime as Tasks
+from ..runtime import Chan, Runtime
 from ..runtime.bench import Arrivals, bytes_per_warmed, check_count
 from .base import AsyncService
-from .runner import Runner
-from .runtime import Runtime
+from .handles import Handle
+from .services import Services
+from .state import State
+
+# Seconds each service may take to stop, when Services closes
+STOP_TIMEOUT = 60.0
 
 ServiceMaker = Callable[[int, Arrivals], AsyncService]
 """Makes the i-th service of a run, which calls arrive() once its run() has started."""
@@ -100,45 +103,46 @@ def parked_maker(lg: Logger) -> ServiceMaker:
 
 
 def spawn_services(
-    rt: Runtime, make: ServiceMaker, count: int
-) -> tuple[list[Runner], float]:
-    """Spawn *count* services into *rt* and wait until each run() has started;
-    returns the runners, and the services started per second."""
+    services: Services, make: ServiceMaker, count: int
+) -> tuple[list[Handle], float]:
+    """Spawn *count* services into *services* and wait until each run() has
+    started; returns their handles, and the services started per second."""
     arrivals = Arrivals(count)
-    services = [make(i, arrivals) for i in range(count)]
+    made = [make(i, arrivals) for i in range(count)]
     began = time.perf_counter()
-    runners = [rt.spawn(service) for service in services]
+    handles = [services.spawn(service) for service in made]
     if not arrivals.all.wait(timeout=60.0):
         raise TimeoutError(f"{count:,} services did not all start in 60 s")
-    return runners, count / (time.perf_counter() - began)
+    return handles, count / (time.perf_counter() - began)
 
 
-def stop_services(rt: Runtime, runners: list[Runner]) -> float:
-    """Stop *runners* in *rt* one by one; returns the services stopped per second."""
+def stop_services(handles: list[Handle]) -> float:
+    """Stop *handles* one by one; returns the services stopped per second."""
     began = time.perf_counter()
-    for runner in runners:
-        rt.stop_service(runner)
-    return len(runners) / (time.perf_counter() - began)
+    for handle in handles:
+        handle.stop()
+    return len(handles) / (time.perf_counter() - began)
 
 
 def runtime_rates(lg: Logger, make: ServiceMaker, count: int) -> tuple[float, float]:
-    """Services per second a Runtime of its own spawns, and stops in one shutdown()."""
+    """Services per second Services of its own spawns, and stops in one close()."""
     arrivals = Arrivals(count)
     with Runtime(lg) as rt:
+        services = Services(lg, rt, on=rt, stop_timeout=STOP_TIMEOUT)
         began = time.perf_counter()
         for i in range(count):
-            rt.spawn(make(i, arrivals))
+            services.spawn(make(i, arrivals))
         if not arrivals.all.wait(timeout=60.0):
             raise TimeoutError(f"{count:,} spawned services did not all start in 60 s")
         spawn = count / (time.perf_counter() - began)
         began = time.perf_counter()
-        rt.shutdown(timeout=60.0)
+        services.close()
         stop = count / (time.perf_counter() - began)
     return spawn, stop
 
 
 def start_plain(
-    tasks: Tasks, make: ServiceMaker, count: int
+    tasks: Runtime, make: ServiceMaker, count: int
 ) -> list[asyncio.Task[None]]:
     """Run *count* services' run() as plain asyncio tasks on the loop of *tasks*."""
     arrivals = Arrivals(count)
@@ -153,7 +157,7 @@ def start_plain(
     return plain
 
 
-def end_plain(tasks: Tasks, plain: list[asyncio.Task[None]]) -> None:
+def end_plain(tasks: Runtime, plain: list[asyncio.Task[None]]) -> None:
     """Cancel the asyncio tasks *plain* on the loop of *tasks*, and await their end."""
 
     async def end() -> None:
@@ -164,19 +168,19 @@ def end_plain(tasks: Tasks, plain: list[asyncio.Task[None]]) -> None:
     tasks.spawn(end).wait(timeout=60.0)
 
 
-def _check_idle(runners: list[Runner]) -> None:
-    """Raise RuntimeError if one of the measured *runners* has failed."""
-    failed = [r for r in runners if r.exception is not None]
+def _check_idle(handles: list[Handle]) -> None:
+    """Raise RuntimeError if one of the measured services has failed."""
+    failed = [h for h in handles if h.state == State.FAILED]
     if failed:
         raise RuntimeError(
-            f"{len(failed):,} of {len(runners):,} measured services failed, "
-            f"first: {failed[0].exception!r}"
+            f"{len(failed):,} of {len(handles):,} measured services failed, "
+            f"first: '{failed[0].name}'"
         )
 
 
-def service_cost(tasks: Tasks, rt: Runtime, lg: Logger, count: int) -> Cost:
+def service_cost(tasks: Runtime, services: Services, lg: Logger, count: int) -> Cost:
     """The cost of an idle service, over *count* run as plain asyncio tasks on
-    the loop of *tasks* and again spawned into *rt*."""
+    the loop of *tasks* and again spawned into *services*."""
     make = minimal_maker(lg)
     plain, aio = bytes_per_warmed(
         lambda: start_plain(tasks, make, count),
@@ -186,13 +190,13 @@ def service_cost(tasks: Tasks, rt: Runtime, lg: Logger, count: int) -> Cost:
     end_plain(tasks, aio)
     del aio
     make = minimal_maker(lg)
-    net, (runners, _) = bytes_per_warmed(
-        lambda: spawn_services(rt, make, count),
-        lambda started: stop_services(rt, started[0]),
+    net, (handles, _) = bytes_per_warmed(
+        lambda: spawn_services(services, make, count),
+        lambda started: stop_services(started[0]),
         count,
     )
-    _check_idle(runners)
-    stop_services(rt, runners)
+    _check_idle(handles)
+    stop_services(handles)
     return Cost(asyncio=plain, framework=net - plain)
 
 
@@ -236,7 +240,10 @@ def round_trip_rate(lg: Logger, count: int) -> float:
     check_count(count)
     requests: Requests = Chan(1)
     rate: Future[float] = Future()
-    with Runtime(lg) as rt:
-        rt.spawn(_Caller(lg, requests, count, rate))
-        rt.ready(rt.spawn(Doubler(lg, requests)), timeout=5.0)
+    with (
+        Runtime(lg) as rt,
+        Services(lg, rt, on=rt, stop_timeout=STOP_TIMEOUT) as services,
+    ):
+        services.spawn(_Caller(lg, requests, count, rate))
+        services.spawn(Doubler(lg, requests)).ready(timeout=5.0)
         return rate.result(timeout=300.0)

@@ -20,9 +20,8 @@ from appinfra.cas import conformance
 from appinfra.config.watcher import ConfigWatcher
 from appinfra.log import Logger
 from appinfra.log.mp.queue_listener import LogQueueListener
-from appinfra.runtime import Chan, Runtime
-from appinfra.service import Runtime as ServiceRuntime
-from appinfra.service import Service
+from appinfra.runtime import Chan, Runtime, Scheduler, SchedulerPolicy
+from appinfra.service import Service, Services, WorkerHooks
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -52,15 +51,15 @@ def process_name() -> str:
 class ReportsItsHealthThread(Service):
     """Sends the name of the thread its health check runs on, once."""
 
-    def __init__(self, names: Chan[str]) -> None:
-        # A real logger: the runtime configures the subprocess's from it
-        self._lg = Logger(name="test")
+    def __init__(self, lg: Logger, name: str, names: Chan[str]) -> None:
+        self._lg = lg  # a real logger, which a worker process can carry
+        self._name = name
         self._names = names
         self._sent = False
 
     @property
     def name(self) -> str:
-        return "reports-health-thread"
+        return self._name
 
     def is_healthy(self) -> bool:
         if not self._sent:
@@ -105,19 +104,26 @@ class TestConfig:
 
 
 class TestService:
-    @pytest.mark.parametrize("isolate", [False, True], ids=["in-process", "isolated"])
-    def test_a_services_health_thread(self, isolate: bool) -> None:
-        """The health check is a task of the service's: named health."""
-        names: Chan[str] = Chan(1)
-        rt = ServiceRuntime(quiet_lg(), name="names")
-        rt.start()
-        try:
-            runner = rt.spawn(ReportsItsHealthThread(names), isolate=isolate)
-            name = names.recv(timeout=DUE)
-            assert name.startswith("appinfra-rt-") and name.endswith("-health"), name
-            rt.ready(runner, timeout=DUE)
-        finally:
-            rt.shutdown()
+    @pytest.mark.parametrize("on", ["runtime", "scheduler"])
+    def test_the_health_monitors_thread(self, on: str) -> None:
+        """Health checks run on the process's monitor, a task named health:
+        two services' on the same thread."""
+        names: Chan[str] = Chan(2)
+        lg = quiet_lg()
+        with Runtime(lg) as rt:
+            # One worker, with a slot for each service: both in one process
+            policy = SchedulerPolicy(max_workers=1, sync_slots=2)
+            spawner = (
+                rt if on == "runtime" else Scheduler(rt, policy, hooks=WorkerHooks())
+            )
+            with Services(lg, rt, on=spawner, stop_timeout=DUE) as services:
+                a = services.spawn(ReportsItsHealthThread(lg, "a", names))
+                b = services.spawn(ReportsItsHealthThread(lg, "b", names))
+                first, second = names.recv(timeout=DUE), names.recv(timeout=DUE)
+                assert first.startswith("appinfra-rt-"), first
+                assert first.endswith("-health"), first
+                assert first == second
+                services.ready(a, b, timeout=DUE)
 
 
 class TestCas:
