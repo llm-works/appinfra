@@ -23,8 +23,8 @@ import asyncio
 from collections.abc import Generator
 from typing import Any, Generic, TypeVar, cast
 
-from .chan.chan import _UNSET, Chan, _check_valid, _KeepingChan, _UnsendableError
-from .chan.link import describe
+from .chan import _UNSET, Chan, _check_valid, _KeepingChan, _UnsendableError
+from .link import describe
 
 T = TypeVar("T")
 

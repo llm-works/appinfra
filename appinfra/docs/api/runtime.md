@@ -589,17 +589,19 @@ except TimeoutError:
 
 A closed channel's case raises `ChanClosedError`, its `index` naming the case.
 
-`ChanRecv` takes a [`Promise`](#promise) too: its case completes once the promise is settled, with
-its value, and leaves it settled for every other reader. A promise that was failed has its error
-raised by the select, as `wait()` raises it. A promise is not a `ChanSend` case: `TypeError`.
+`ChanRecv` takes a [`Promise`](#promise) too. Its case completes once the promise is settled or
+failed, and gives the promise itself, whose `wait(0)` returns the value or raises the error. The
+select never raises a promise's error, so its own `TimeoutError`, `StoppedError` and
+`ChanClosedError` keep their meaning. A promise stays ready once settled, for every select on it.
+It is not a `ChanSend` case: `TypeError`.
 
 ```python
-try:
-    i, v = select(ChanRecv(ended), ChanRecv(requests), timeout=5.0)
-except TimeoutError:
-    ...
-if i == 0:
-    return v  # what `ended` was settled with
+def serve(requests: Chan[str], ended: Promise[int]) -> int:
+    while True:
+        i, got = select(ChanRecv(requests), ChanRecv(ended))
+        if i == 1:
+            return got.wait(0)  # what `ended` was settled with, or its error
+        handle(got)
 ```
 
 A case on a [channel handed to a process task](#channels-across-processes) works in the channel's

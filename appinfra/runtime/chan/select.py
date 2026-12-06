@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from ..errors import StoppedError
-from ..promise import Promise
 from .chan import (
     Chan,
     _check_off_loop,
@@ -25,6 +24,7 @@ from .chan import (
     _on_stop,
 )
 from .errors import ClosedError
+from .promise import Promise
 from .proxy import _ChanProxy
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 
@@ -33,8 +33,8 @@ from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
 class Recv:
     """A select case: receive from *chan*, a Chan or a Promise.
 
-    A Promise's case completes once it is settled, with its value, and leaves
-    it settled; one that was failed has its error raised by the select.
+    A Promise's case completes once it is settled or failed, and gives the
+    Promise itself: its ``wait(0)`` returns the value or raises the error.
     """
 
     chan: Chan[Any] | Promise[Any]
@@ -75,21 +75,18 @@ def _chan(source: Chan[Any] | Promise[Any]) -> Chan[Any]:
 
 
 def _received(case: Recv | Send, value: Any) -> Any:
-    """What a receive of *value* by *case* gives: for a Promise, its value, or
-    its error raised."""
-    if isinstance(case.chan, Promise):
-        value, error = value
-        if error is not None:
-            raise error
-    return value
+    """What a receive of *value* by *case* gives: the value, or the Promise."""
+    # Not its outcome: raised from here, an error it was failed with would pass
+    # for the select's own timeout, stop or closed channel
+    return case.chan if isinstance(case.chan, Promise) else value
 
 
 def select(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]:
     """Complete exactly one of *cases*, waiting until one can.
 
-    Returns the case's position and the value received (None for a send);
-    among cases ready at once one is chosen at random. *timeout* 0 means do
-    not wait, the only one accepted on an event loop's thread.
+    Returns the case's position and the value received (None for a send, the
+    Promise itself for one); among cases ready at once one is chosen at random.
+    *timeout* 0 means do not wait, the only one accepted on an event loop's thread.
 
     Raises:
         ClosedError: If the chosen case's channel is closed (drained, for a
