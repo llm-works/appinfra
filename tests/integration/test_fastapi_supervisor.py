@@ -121,6 +121,21 @@ class TestStart:
             "server watcher did not stop", extra={"server": "srv"}
         )
 
+    def test_a_stop_at_once_in_the_restart_delay_logs_no_hung_watcher(
+        self, rt: Runtime
+    ) -> None:
+        """stop(0): the cancelled watcher still has to wake, and is let."""
+        lg = MagicMock()
+        runs = Runs(rt, [8001])
+        supervisor = Supervisor(lg, rt, "srv", runs, Restarts(True, 0, 60.0))
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        assert wait_until(lambda: supervisor.task is None, DUE)
+        supervisor.stop(0)
+        _wait(supervisor)
+        messages = [args[0] for args, _ in lg.warning.call_args_list]
+        assert "server watcher did not stop" not in messages
+
     def test_a_stop_first_starts_no_run(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001])
         supervisor.stop(DUE)
@@ -159,6 +174,16 @@ class TestRestarts:
             _wait(supervisor)
         assert [runs.launched.recv(DUE) for _ in range(2)] == [8001, NO_PORT]
         assert not supervisor.running
+
+    def test_a_run_that_served_counts_its_failures_afresh(self, rt: Runtime) -> None:
+        """One restart allowed, yet two in all: each run served before it failed."""
+        supervisor, runs = _supervisor(rt, [8001, 8002, 8003], Restarts(True, 1, 0.0))
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        assert wait_until(lambda: supervisor.port == 8002, DUE)
+        runs.control.send("fail")
+        assert wait_until(lambda: supervisor.port == 8003, DUE)
+        supervisor.stop(DUE)
 
     def test_the_final_failure_is_logged(self, rt: Runtime) -> None:
         """No one may wait on it (start_subprocess()): the log says why it ended."""

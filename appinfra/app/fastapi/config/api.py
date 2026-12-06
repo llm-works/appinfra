@@ -43,7 +43,8 @@ class ApiConfig:
             stdout/stderr are redirected.
         auto_restart: Restart subprocess on crash (default: True)
         restart_delay: Delay before restart in seconds (default: 1.0)
-        max_restarts: Max restarts before giving up (default: 5, 0=unlimited)
+        max_restarts: Restarts in a row before giving up; a run that serves
+            starts the count again (default: 5, 0=unlimited)
         uvicorn: Uvicorn server configuration
         ipc: IPC configuration (None = direct mode, no subprocess)
         telemetry: FastAPI's native OpenTelemetry options (`tracing`, `metrics`,

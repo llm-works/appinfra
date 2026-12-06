@@ -164,7 +164,8 @@ class SubprocessConfigurer(Generic[P]):
         return self
 
     def with_max_restarts(self, count: int) -> Self:
-        """Restart attempts before giving up; 0 means unlimited."""
+        """Restarts in a row before giving up, counted again once a run
+        serves; 0 means unlimited."""
         self._parent._api.max_restarts = count
         return self
 

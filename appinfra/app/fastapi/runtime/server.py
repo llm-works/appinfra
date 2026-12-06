@@ -226,8 +226,10 @@ class Server:
             if supervisor is not None:
                 with contextlib.suppress(StoppedError):  # a stop() ended it
                     supervisor.wait()
-        finally:  # Ctrl-C included; a runtime of its own stops too
-            self.stop()
+        except BaseException:  # Ctrl-C included; a runtime of its own stops too
+            self._stop_after_failure()
+            raise
+        self.stop()
 
     def _validate_subprocess_mode(self) -> None:
         """Validate that subprocess mode can be started."""
@@ -292,14 +294,18 @@ class Server:
         try:
             self._supervise(self._start_runtime())
         except BaseException:  # Ctrl-C included: nothing is left running
-            try:
-                self.stop()
-            # A child that outlived its kill, or a task its runtime's: the
-            # start's failure is the one raised
-            except (TaskStopError, TimeoutError) as e:
-                self._lg.warning("tasks did not stop", extra={"exception": e})
+            self._stop_after_failure()
             raise
         self._log_started()
+
+    def _stop_after_failure(self) -> None:
+        """Stop, as another exception propagates: a stop that fails is logged,
+        that exception being the one raised."""
+        try:
+            self.stop()
+        # A child that outlived its kill, or a task its runtime's
+        except (TaskStopError, TimeoutError) as e:
+            self._lg.warning("tasks did not stop", extra={"exception": e})
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the subprocess's first run on *rt*, under a new supervisor."""

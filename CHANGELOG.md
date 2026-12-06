@@ -84,10 +84,10 @@ For API stability guarantees and deprecation policy, see
 - An isolated service and the FastAPI server's subprocess start through `forkserver` by default,
   as every process task does, instead of multiprocessing's default (`fork` on Linux before Python
   3.14). The runtime sets the fork server's process-wide preload.
-- **Breaking:** the FastAPI server's subprocess runs as a process task of an
-  `appinfra.runtime.Runtime` (its own, or one given with `.subprocess.with_runtime()`), and
-  `UvicornService` is removed. `start_subprocess()` returns `None`, raises `StartError` if the
-  subprocess ends before it serves; `server.process`, `pid` and `is_running` give the current run.
+- **Breaking:** the FastAPI server's subprocess is a process task of an `appinfra.runtime.Runtime`
+  (its own, or `.subprocess.with_runtime()`'s); `UvicornService` is removed. `start_subprocess()`
+  returns `None` and raises `StartError` if the run does not serve (`StartTimeoutError`, also a
+  `TimeoutError`, if not in time); `server.process`, `pid` and `is_running` give the current run.
 - **Breaking:** the FastAPI server's IPC is a runtime Chan: `server.requests` yields each
   `(request, reply)`, answered with `reply.send()`, replacing `server.request_queue` and
   `server.response_queue`. Messages need no `id`; `IPCConfig.poll_interval`,

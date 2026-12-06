@@ -290,6 +290,23 @@ class TestServerSubprocessMode:
         with pytest.raises(StartError, match="ended"):
             _subprocess_server().start_subprocess()
 
+    def test_an_interrupt_outlives_a_stop_that_cannot_kill(self, runtime_deps):
+        """Ctrl-C in a blocking start(), its child hung: the interrupt is the
+        one raised."""
+        supervisor = runtime_deps["supervisor"]
+        supervisor.wait.side_effect = KeyboardInterrupt
+        supervisor.stop.side_effect = TimeoutError("outlived its kill")
+
+        with pytest.raises(KeyboardInterrupt):
+            _subprocess_server().start()
+
+    def test_a_stop_that_cannot_kill_after_a_clean_end_raises(self, runtime_deps):
+        """Nothing else to report: the blocking start() raises the stop's failure."""
+        runtime_deps["supervisor"].stop.side_effect = TimeoutError("outlived its kill")
+
+        with pytest.raises(TimeoutError, match="outlived its kill"):
+            _subprocess_server().start()
+
     def test_a_stop_before_the_supervisor_is_known_stops_it(self, runtime_deps):
         """stop() from another thread as the supervisor is made finds none
         yet: the start stops it before its first run."""
@@ -307,16 +324,20 @@ class TestServerSubprocessMode:
         assert supervisor.method_calls[:2] == [call.stop(0), call.start(30.0)]
 
     def test_stop_stops_the_supervisor_and_its_own_runtime(self, runtime_deps):
-        """Its own runtime gets what is left of the timeout."""
+        """Its own runtime gets what is left of the timeout: the supervisor's
+        stop took 2 of its 3 seconds."""
         server = _subprocess_server()
         server.start_subprocess()
+        now = [100.0]
+        supervisor = runtime_deps["supervisor"]
+        supervisor.stop.side_effect = lambda _timeout: now.__setitem__(0, 102.0)
 
-        server.stop(timeout=3.0)
+        with patch("appinfra.app.fastapi.runtime.server.time") as clock:
+            clock.monotonic.side_effect = lambda: now[0]
+            server.stop(timeout=3.0)
 
-        runtime_deps["supervisor"].stop.assert_called_once_with(3.0)
-        shutdown = runtime_deps["runtime"].shutdown
-        shutdown.assert_called_once()
-        assert 0.0 <= shutdown.call_args.kwargs["timeout"] <= 3.0
+        supervisor.stop.assert_called_once_with(3.0)
+        runtime_deps["runtime"].shutdown.assert_called_once_with(timeout=1.0)
         assert server._own_runtime is None
 
     def test_stop_leaves_a_given_runtime_running(self, runtime_deps):

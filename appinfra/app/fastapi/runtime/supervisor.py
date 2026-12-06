@@ -18,6 +18,8 @@ from ..errors import StartError, StartTimeoutError
 
 # Seconds a killed run is given to end: SIGKILL ends a process, this bounds the reaping
 KILL_TIMEOUT = 5.0
+# Seconds a cancelled watcher is given to end: it wakes at once, this bounds a hung one
+WATCHER_GRACE = 1.0
 
 
 @dataclass(frozen=True)
@@ -25,7 +27,7 @@ class Restarts:
     """When a run that failed is started again."""
 
     enabled: bool
-    limit: int  # restarts in all; 0 for no limit
+    limit: int  # restarts in a row: a run that serves starts the count again; 0 for no limit
     delay: float  # seconds from a failure to the next run
 
     def allow(self, done: int) -> bool:
@@ -128,7 +130,8 @@ class Supervisor:
                 self._task = task
                 raise
         # Cancelled first, it ends at once; one that has not keeps running true
-        if watcher is not None and not watcher.join(_left(deadline)):
+        grace = max(_left(deadline), WATCHER_GRACE)
+        if watcher is not None and not watcher.join(grace):
             self._lg.warning(
                 "server watcher did not stop", extra={"server": self._name}
             )
