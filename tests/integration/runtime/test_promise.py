@@ -93,6 +93,19 @@ class TestBlockingWaits:
         for thread in threads:
             joined(thread)
 
+    def test_a_close_of_its_chan_leaves_a_waiting_thread_waiting(self) -> None:
+        """Private: a close of the Chan is ignored. A plain Chan's close ends a
+        parked receive with ClosedError; this one's waits on for the value."""
+        promise: Promise[int] = Promise()
+        got: Chan[object] = Chan(None)
+        thread = waiter(promise, got)
+        # Nothing signals that a thread has parked in a wait: polled, to a deadline
+        assert wait_until(lambda: waiting(promise) == 1 or not thread.is_alive(), DUE)
+        promise._chan.close()
+        promise.settle(1)
+        assert got.recv(DUE) == 1
+        joined(thread)
+
     def test_one_of_two_settles_at_once_wins_for_every_reader(self) -> None:
         """Two threads released together: one value is kept, and each of them
         reads that one."""

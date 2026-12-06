@@ -204,7 +204,7 @@ if __name__ == "__main__":
 | `t.lost` | `True` for a task on a thread given up on by `kill()`, `flush()` or `shutdown()`: still running after its stop, and no longer the runtime's |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
-| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged. A lost task (`t.lost`) has not ended: `fn` is called when its function returns, so an outcome that must not wait for that is also settled at a deadline, as in the [Promise](#promise) example. Unregistering as the task ends may come too late to stop the call |
+| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged, but on the main thread, for a task that has ended already, one that is not an `Exception` (`KeyboardInterrupt`) is raised to the caller. A lost task (`t.lost`) has not ended: `fn` is called when its function returns, so an outcome that must not wait for that is also settled at a deadline, as in the [Promise](#promise) example. Unregistering as the task ends may come too late to stop the call |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -385,7 +385,8 @@ A `Promise` is built on a `Chan` and behaves as one where the two meet:
 - a copy that settles it with a value that cannot cross, one that does not pickle there or does
   not unpickle where the promise was made, settles it with a `RuntimeError` naming why. A value
   settled in the promise's own process is kept as it is: if it cannot cross, each wait in
-  another process raises the pickling error, and the waits in its own process still get it
+  another process raises the error pickling or unpickling it raised (`pickle.PicklingError` if
+  it does not pickle there), and the waits in its own process still get it
 - once the process it was made in has ended, `wait()` and `is_settled()` raise
   `ChanClosedError` and a settle is dropped
 - in another process than its own, `is_settled()` and `wait(0)` are refused on an event loop's
