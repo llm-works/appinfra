@@ -253,16 +253,23 @@ class _SyncJobs:
         """No job comes after: once none is left, the end is sent, with
         *error*. With an *error*, the jobs not begun end as stopped."""
         if error is not None:
-            for among in (self._unbegun, self._unfollowed):
-                with self._lock:
-                    unbegun = list(among)
-                for jid in unbegun:
-                    self._drop(jid, StoppedError(f"job {jid} was stopped"), among)
+            self._stop_unbegun()
         with self._lock:
             if self._closed:
                 return
             self._closed, self._error = True, error
         self._settle()
+
+    def _stop_unbegun(self) -> None:
+        """End the jobs not begun as stopped, their tasks cancelled: not left
+        running, reported as ended."""
+        for among in (self._unbegun, self._unfollowed):
+            with self._lock:
+                unbegun = list(among)
+            for jid in unbegun:
+                if self._claim(jid, among):
+                    self._running.cancel(jid)  # One not spawned yet never is
+                    self._done(jid, None, StoppedError(f"job {jid} was stopped"))
 
     def _start_followed(self, job: Job) -> None:
         """Start *job*, a coroutine function's, as itself, on the loop, and a

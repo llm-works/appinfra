@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler worker's wait for its runners, its control loop and what its
-shutdown hook is told, on channels that only answer recv() or iteration and a
-patched task: no process, thread or loop is started."""
+"""A Scheduler worker's wait for its runners, its control loop, its sync jobs
+and what its shutdown hook is told, on channels that only answer recv() or
+iteration and a patched task: no process or thread is started, and a loop
+only to run a job's follower."""
 
 from __future__ import annotations
 
@@ -337,6 +338,17 @@ class TestFollowedJobs:
         assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
         follow(sync, cancelled=False)
         assert len(events.send.call_args_list) == 1
+
+    def test_closed_with_an_error_a_job_whose_follower_has_not_begun_is_cancelled(
+        self,
+    ) -> None:
+        """Ended as stopped, its task is not left running: the control Chan
+        closed without the worker's stop does not stop it."""
+        sync, running, events, _ = sync_jobs()
+        followed(sync)
+        sync.close(RuntimeError("the control Chan was closed"))
+        assert running.cancel.mock_calls == [call(7)]
+        assert reported(events) == [(7, None, StoppedError)]
 
     def test_a_follower_the_runtime_refuses_cancels_its_job(self) -> None:
         """The job, started, is not left running once reported as failed."""
