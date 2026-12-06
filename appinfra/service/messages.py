@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from types import TracebackType
 from typing import Any, NamedTuple
 
 from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Promise, Task
@@ -26,6 +25,7 @@ class Op(StrEnum):
     ADMIT = "admit"
     GO = "go"
     STOP = "stop"
+    GIVE_UP = "give_up"
     LATE = "late"
     LOOK = "look"
     SHUTDOWN = "shutdown"
@@ -71,7 +71,7 @@ async def atell(inbox: Chan[Any], op: Op, *args: Any) -> None:
     await inbox.asend(Call(op, args, None))
 
 
-@dataclass(eq=False, slots=True, weakref_slot=True)  # one per service: no dict
+@dataclass(eq=False, slots=True)  # one per service: no dict
 class Record:
     """A service as the manager keeps it; only the manager writes it."""
 
@@ -89,32 +89,13 @@ class Record:
     told: bool = False  # asked to stop
     failure: BaseException | None = None  # its health check failed with it
     left: bool = False
-    result: Any = None
-    error: BaseException | None = None
-    # The error's traceback as it left: each raise of it starts from there,
-    # where raising the one object again and again would grow it
-    error_tb: TracebackType | None = None
     # Settled as it comes up, or as it leaves without having: what every wait
     # for it to be up reads, in any process
     up: Promise[Verdict] = field(default_factory=Promise)
     # Settled as it leaves: what every wait for its end reads
     ended: Promise[Verdict] = field(default_factory=Promise)
-    # Replies due once it has left (a stop)
-    on_left: list[Reply] = field(default_factory=list)
     # A child's task, waiting to begin: due once its dependencies run
     on_go: list[Reply] = field(default_factory=list)
-
-    def raised_error(self) -> BaseException | None:
-        """The error it left with, to raise again: its traceback as it left."""
-        return None if self.error is None else self.error.with_traceback(self.error_tb)
-
-    def replies(self) -> list[Reply]:
-        """Every reply still due, taken out of the record."""
-        waits = (self.on_left, self.on_go)
-        due = [reply for wait in waits for reply in wait]
-        for wait in waits:  # emptied, not replaced: a deadline holds its list
-            wait.clear()
-        return due
 
 
 def task_name(name: str, key: int) -> str:

@@ -15,7 +15,6 @@ import contextlib
 import contextvars
 import threading
 import traceback
-from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -38,7 +37,6 @@ from appinfra.service.errors import (
     RunError,
     SetupError,
 )
-from appinfra.service.manager import Deadline, Manager
 from appinfra.service.state import State
 from tests.helpers.service.probes import (
     DUE,
@@ -232,6 +230,7 @@ class TestOutcomes:
         assert done.result(DUE) == 42
         with pytest.raises(ValueError, match="boom"):
             failed.result(DUE)
+        done.stop(DUE)  # it has left: nothing to stop
 
     def test_a_failed_teardown_leaves_the_runs_outcome(self, services, lg):
         """What run() returned or raised stands; the teardown's error does not."""
@@ -243,20 +242,6 @@ class TestOutcomes:
         failed = services.spawn(Probe(lg, "b", value=boom, teardown_error=torn))
         with pytest.raises(ValueError, match="boom"):
             failed.result(DUE)
-
-    def test_a_timed_wait_passing_after_its_answer_is_ignored(
-        self, services, lg, monkeypatch
-    ):
-        """A stop() deadline passing once the service has left answered it
-        leaves the manager running."""
-        deadlines: list[Callable[[], None]] = []
-        monkeypatch.setattr(Manager, "_after", lambda _, __, fn: deadlines.append(fn))
-        handle = services.spawn(Probe(lg, "a", park=True))
-        handle.ready(DUE)
-        handle.stop(DUE)
-        assert len(deadlines) == 1
-        services._inbox.send(Deadline(deadlines[0]))
-        assert services.spawn(Probe(lg, "b", value=42)).result(DUE) == 42
 
 
 class TestRefusals:
@@ -618,6 +603,17 @@ class TestOverdueStop:
                 handle.result(0)
         finally:
             release.send(None)
+
+    def test_a_stop_run_out_as_the_service_left_returns(self, services, lg):
+        """The wait ran out, and the manager finds the service gone by then."""
+        handle = services.spawn(Probe(lg, "a", park=True))
+        handle.ready(DUE)
+        handle.stop(DUE)
+        handle._ended = LateOnce(handle._ended)
+        handle.stop(0)
+        handle._ended = LateOnce(handle._ended)
+        asyncio.run(handle.astop(0))
+        assert handle.state == State.STOPPED
 
     def test_a_lost_service_is_not_spawned_again_while_it_runs(self, services, lg):
         """Two runs of one object would share its token and its state."""

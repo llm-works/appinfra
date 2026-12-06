@@ -546,18 +546,26 @@ def test_a_lost_child_is_not_spawned_at_the_top_while_it_runs(lg, log):
             release.send(None)
 
 
-def test_a_childs_handle_reads_its_result_after_its_parent_left(lg, log):
-    """On the runtime, where the handle can be kept: the outcome is the
-    handle's to read, whatever the manager still holds of the child."""
+def test_a_childs_handle_works_after_its_parent_left(lg, log):
+    """On the runtime, where the handle can be kept: how the child left is the
+    handle's to read, whatever the manager still holds of it."""
     kept: list[Any] = []
     kid = Node(lg, "kid", log, returns=True)
+
+    def check(handle: Any) -> None:
+        assert handle.result(DUE) == "done"
+        assert handle.ready(DUE) == State.RUNNING
+        assert handle.state == asyncio.run(handle.astate()) == State.DONE
+        handle.stop(DUE)
+        asyncio.run(handle.astop(DUE))
+
     with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
         parent = services.spawn(KeepsItsKidsHandle(lg, kid, kept))
         assert parent.result(DUE) == "parent done"
         del parent
         gc.collect()  # the manager's records of both, held by nothing else
-        assert kept[0].result(DUE) == "done"
-    assert kept[0].result(DUE) == "done"  # and once the services have closed
+        check(kept[0])
+    check(kept[0])  # and once the services have closed
 
 
 def test_a_child_its_parent_never_started_leaves_with_it(lg, log, monkeypatch):

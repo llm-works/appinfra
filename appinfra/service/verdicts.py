@@ -31,29 +31,24 @@ def final(record: Record, end: TaskDone) -> tuple[State, BaseException | None]:
     return State.FAILED, end.error
 
 
-def up_as_it_left(record: Record) -> Verdict:
-    """What *record*'s ``up`` is settled with as it leaves without having come
-    up: DONE if its run returned, else why it did not come up."""
-    if record.state == State.DONE:
+def up_as_it_left(name: str, left: Verdict) -> Verdict:
+    """What a service's ``up`` is settled with as it leaves by *left* without
+    having come up: DONE if its run returned, else why it did not come up."""
+    if left.state == State.DONE:
         return Verdict(State.DONE, None, None)
-    return Verdict(record.state, None, startup_error(record))
+    return Verdict(left.state, None, startup_error(name, left))
 
 
-def startup_error(record: Record) -> BaseException:
-    """Why *record*'s service, no longer starting, did not come up."""
-    error = record.raised_error()
+def startup_error(name: str, left: Verdict) -> BaseException:
+    """Why service *name*, which left by *left*, did not come up."""
+    error = left.error
     if isinstance(error, (SetupError, RunError)):
         return error
-    if record.state != State.FAILED:
-        return RunError(record.name, "stopped during startup")
-    failure = RunError(record.name, f"exited during startup: {error}")
+    if left.state != State.FAILED:
+        return RunError(name, "stopped during startup")
+    failure = RunError(name, f"exited during startup: {error}")
     failure.__cause__ = error
     return failure
-
-
-def not_stopped(record: Record, timeout: float) -> Exception:
-    """Why a stop()'s wait for *record* to leave ran out."""
-    return TimeoutError(f"service '{record.name}' did not stop in {timeout}s")
 
 
 def lost(record: Record) -> RunError:

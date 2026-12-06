@@ -33,7 +33,6 @@ from .verdicts import (
     NEVER_STARTED,
     final,
     lost,
-    not_stopped,
     not_up,
     up_as_it_left,
 )
@@ -122,7 +121,7 @@ class Manager:
             if isinstance(message, Call) and message.reply is not None:
                 self._answer(message.reply, error=error)
         for record in self._registry.records():
-            for reply in record.replies():
+            for reply in record.on_go:
                 self._answer(reply, error=error)
             record.up.fail(error)  # no verdict will come: no wait is left on either
             record.ended.fail(error)
@@ -187,11 +186,12 @@ class Manager:
 
     def go(self, key: int, reply: Reply) -> None:
         """A child's task asks to begin: answered once its dependencies run."""
-        record = self._find(key, reply)
+        record = self._registry.live(key)
         if record is None:
+            self._answer(reply, error=StoppedError(NEVER_STARTED))
             return
         record.began = True
-        if record.left or record.told:
+        if record.told:
             self._answer(reply, error=StoppedError(NEVER_STARTED))
         elif self._registry.is_waiting(record):
             record.on_go.append(reply)
@@ -281,22 +281,19 @@ class Manager:
     def _leave(
         self, record: Record, state: State, result: Any, error: BaseException | None
     ) -> None:
-        """*record* leaves in *state*: every reply due is answered."""
-        record.state, record.result, record.error = state, result, error
-        record.error_tb = None if error is None else error.__traceback__
-        record.left = True
+        """*record* leaves in *state*: what waits for it is told."""
+        verdict = Verdict(state, result, error)
+        record.state, record.left = state, True
         self._registry.remove(record)
         self._order.pop(record, None)
         self._leave_with(record.children)
         record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)
-        record.up.settle(up_as_it_left(record))  # ignored if it had come up
-        record.ended.settle(Verdict(state, result, error))
-        for reply in record.on_left:
-            self._answer(reply)
+        # Ignored if it had come up
+        record.up.settle(up_as_it_left(record.name, verdict))
+        record.ended.settle(verdict)
         self._refuse_go(record)
-        record.replies()
         if record is self._target:
             self._next_stop()
 
@@ -318,35 +315,20 @@ class Manager:
 
     # -- callers' requests -------------------------------------------------------------
 
-    def _find(self, key: int, reply: Reply) -> Record | None:
-        """The record of service *key*; None, answered, if nothing holds it now."""
-        record = self._registry.held(key)
-        if record is None:
-            self._answer(reply, error=LookupError(f"no service has key {key} now"))
-        return record
+    def stop(self, key: int, reply: Reply) -> None:
+        """Tell the service to stop, unless it has left; answered at once."""
+        record = self._registry.live(key)
+        if record is not None:
+            self._tell(record)
+        self._answer(reply)
 
-    def stop(self, key: int, timeout: float | None, reply: Reply) -> None:
-        """Tell the service to stop; answered once it has left, or by *timeout*."""
-        record = self._find(key, reply)
-        if record is None:
-            return
-        if record.left:
-            self._answer(reply)
-            return
-        record.on_left.append(reply)
-        self._tell(record)
-        if timeout is not None:
-            overdue = functools.partial(self._stop_overdue, record, timeout, reply)
-            self._after(timeout, overdue)
-
-    def _stop_overdue(self, record: Record, timeout: float, reply: Reply) -> None:
-        """A stop()'s timeout: unless the service left in time, give up on it,
-        then answer: the caller sees it as it was left."""
-        if reply not in record.on_left:
-            return
-        record.on_left.remove(reply)
-        self._give_up(record)
-        self._answer(reply, error=not_stopped(record, timeout))
+    def give_up(self, key: int, reply: Reply) -> None:
+        """A stop() ran out: give up on the service; answer True, or False if
+        it has left by now."""
+        record = self._registry.live(key)
+        if record is not None:
+            self._give_up(record)
+        self._answer(reply, record is not None)
 
     def _give_up(self, record: Record) -> None:
         """*record* did not stop in time: kill its task. One on a loop ends by
@@ -372,17 +354,16 @@ class Manager:
         """A ready() wait of *timeout* seconds ran out: answer with why the
         service is not up, as an error to raise; None if it is up, or has left,
         by now."""
-        record = self._find(key, reply)
-        if record is None:
-            return
-        settled = record.left or record.state == State.RUNNING
-        self._answer(reply, None if settled else not_up(record, timeout))
+        record = self._registry.live(key)
+        if record is None or record.state == State.RUNNING:
+            self._answer(reply)
+        else:
+            self._answer(reply, not_up(record, timeout))
 
     def look(self, key: int, reply: Reply) -> None:
-        """Answer with the service's state."""
-        record = self._find(key, reply)
-        if record is not None:
-            self._answer(reply, record.state)
+        """Answer with the service's state; None if it has left."""
+        record = self._registry.live(key)
+        self._answer(reply, None if record is None else record.state)
 
     def _tell(self, record: Record) -> None:
         """Ask *record*'s service to stop; one not started yet leaves at once."""

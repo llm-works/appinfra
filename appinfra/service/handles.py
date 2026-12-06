@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any, final
 
-from ..runtime import Chan, Promise, Task
+from ..runtime import Chan, NotRunningError, Promise, Task
 from .messages import Op, Record, aask, ask
 from .state import State, Verdict
 
@@ -22,7 +23,7 @@ class Handle:
 
     __slots__ = ("_ended", "_inbox", "_key", "_task", "_record", "_up", "name")
     # Settled by the manager as the service comes up and as it leaves: what
-    # ready() and result() wait on, here
+    # ready(), result() and stop() wait on, here
     _up: Promise[Verdict]
     _ended: Promise[Verdict]
     _inbox: Chan[Any]
@@ -58,15 +59,19 @@ class Handle:
         """The state the manager last recorded."""
         if self._record is not None:
             return self._record.state
-        state: State = ask(self._inbox, Op.LOOK, self._key)
-        return state
+        state: State | None = None
+        with contextlib.suppress(NotRunningError):  # closed: `ended` is settled
+            state = ask(self._inbox, Op.LOOK, self._key)
+        return state if state is not None else self._ended.wait().state
 
     async def astate(self) -> State:
         """state, awaited: a child's handle asks the manager for it."""
         if self._record is not None:
             return self._record.state
-        state: State = await aask(self._inbox, Op.LOOK, self._key)
-        return state
+        state: State | None = None
+        with contextlib.suppress(NotRunningError):
+            state = await aask(self._inbox, Op.LOOK, self._key)
+        return state if state is not None else (await self._ended).state
 
     def result(self, timeout: float | None = None) -> Any:
         """Wait until the service has left; return what its run returned, or raise
@@ -98,17 +103,21 @@ class Handle:
         check_timeout(timeout)
         if self._task is not None:
             self._task.cancel()
-        try:
-            ask(self._inbox, Op.STOP, self._key, timeout)
-        except TimeoutError:
-            self._kill()
-            raise
+        with contextlib.suppress(NotRunningError):  # closed: `ended` is settled
+            ask(self._inbox, Op.STOP, self._key)
+        with contextlib.suppress(TimeoutError):
+            self._ended.wait(timeout)
+            return
+        if ask(self._inbox, Op.GIVE_UP, self._key):  # unless it left meanwhile
+            raise self._given_up(timeout)
 
-    def _kill(self) -> None:
-        """Kill the task of a child not stopped in time: it is its spawning
-        run's, which the manager cannot reach."""
+    def _given_up(self, timeout: float | None) -> TimeoutError:
+        """Why a stop() ran out, the manager having given up on the service;
+        a child's task is killed here: it is its spawning run's, which the
+        manager cannot reach."""
         if self._task is not None:
             self._task.kill()
+        return TimeoutError(f"service '{self.name}' did not stop in {timeout}s")
 
     def ready(self, timeout: float | None = None) -> State:
         """Wait until the service has come up; return its state.
@@ -147,11 +156,13 @@ class Handle:
         check_timeout(timeout)
         if self._task is not None:
             self._task.cancel()
-        try:
-            await aask(self._inbox, Op.STOP, self._key, timeout)
-        except TimeoutError:
-            self._kill()
-            raise
+        with contextlib.suppress(NotRunningError):
+            await aask(self._inbox, Op.STOP, self._key)
+        with contextlib.suppress(TimeoutError):
+            await _awaited(self._ended, timeout)
+            return
+        if await aask(self._inbox, Op.GIVE_UP, self._key):
+            raise self._given_up(timeout)
 
     async def aready(self, timeout: float | None = None) -> State:
         """ready(), awaited."""

@@ -22,11 +22,6 @@ class Registry:
         self._keys = itertools.count(1)
         self._names: dict[str, Record] = {}  # by name, until each has left
         self._live: dict[int, Record] = {}  # by key, until each has left
-        # Every record something still holds: a live one, a caller's handle, a
-        # live parent's list of children; what requests name a service by
-        self._held: weakref.WeakValueDictionary[int, Record] = (
-            weakref.WeakValueDictionary()
-        )
         # A lost service's task: not taken in again while its thread runs
         self._lost: weakref.WeakKeyDictionary[Service, Task] = (
             weakref.WeakKeyDictionary()
@@ -54,7 +49,6 @@ class Registry:
         depends_on = tuple(service.depends_on)
         record = Record(next(self._keys), service, service.name, parent, depends_on)
         self._names[record.name] = self._live[record.key] = record
-        self._held[record.key] = record
         for dep in record.depends_on:
             self._dependents[dep] = self._dependents.get(dep, 0) + 1
         record.waiting_on = self._first_missing(service)
@@ -85,10 +79,6 @@ class Registry:
     def live(self, key: int) -> Record | None:
         """The record of service *key*, unless it has left."""
         return self._live.get(key)
-
-    def held(self, key: int) -> Record | None:
-        """The record of service *key*, left or not, while something holds it."""
-        return self._held.get(key)
 
     def records(self) -> list[Record]:
         """Every record that has not left."""
