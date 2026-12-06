@@ -270,6 +270,15 @@ class _Runtime:
         """Task._when_ended(): call *fn* as *t* ends, before it is marked ended."""
         return self._at_end(t, fn)
 
+    def _tell_end(self, t: _Task, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
+        """Task.on_end(): call *fn* with *t*'s end once it is marked ended."""
+
+        def tell() -> None:
+            fn(TaskDone(t.id, t.name, t.result, _error(t)))
+
+        # Guarded here as well: _at_end() calls it bare for a task that has ended
+        return self._at_end(t, _Wake(lambda: self._call_end_hook(t, tell)))
+
     def _at_end(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
         """Register *fn* for *t*'s end, calling it now if *t* has ended; returns
         what unregisters it."""

@@ -59,7 +59,10 @@ For API stability guarantees and deprecation policy, see
   answer, a `ChanReply` answered without waiting, also across processes), `Correlator` for
   request and reply over a caller's
   transport, `Group` (tasks waited for together, at most so many at once), `Scope` (tasks that
-  end with their owner, stopped and waited for at close), `Pool` (a gate in
+  end with their owner, stopped and waited for at close), `Promise` (a value settled one time
+  and waited for by any number of callers, across processes as a `Chan`; `Task.on_end()`
+  settles one from a task's end),
+  `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(process=True)` gives a job a worker of its own, outside `max_workers`;

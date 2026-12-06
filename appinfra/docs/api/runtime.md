@@ -204,6 +204,7 @@ if __name__ == "__main__":
 | `t.lost` | `True` for a task on a thread given up on by `kill()`, `flush()` or `shutdown()`: still running after its stop, and no longer the runtime's |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
+| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -361,6 +362,51 @@ async def writer(batches: Chan[Batch]) -> None:
   as by `kill()`
 - it is for a function spawned as a task. An `AsyncService`'s `run()` is not one: a stop cancels
   it, and a service whose `run()` is marked is refused when spawned, with `TypeError`
+
+### Promise
+
+A value settled one time and waited for by any number of callers, in any process of the runtime.
+The first `settle()` or `fail()` is final; a later one is ignored.
+
+| Member | Meaning |
+|--------|---------|
+| `settle(value)` | settle with *value*, unless it is settled already. Never waits |
+| `fail(error)` | settle with *error*, which every wait raises, unless it is settled already. Never waits |
+| `is_settled()` | `True` once settled |
+| `wait(timeout=None)` | block until settled; return the value or raise the error. `TimeoutError` if it is not settled in time; with a *timeout* of 0 it answers at once |
+| `await promise` | the same in a coroutine, on any event loop; bounded with `asyncio.wait_for()` |
+
+A `Promise` is built on a `Chan` and behaves as one where the two meet:
+
+- a wait ends with `StoppedError` when the waiting task is told to stop
+- it crosses into a process task as a `Chan` does, in the task's arguments or inside a value sent
+  on a `Chan`. A copy there settles it and waits for it; the value is kept in the process the
+  promise was made in, and each copy fetches it once
+- a value that cannot cross settles the promise with a `RuntimeError` naming why
+- once the process it was made in has ended, `wait()` and `is_settled()` raise
+  `ChanClosedError` and a settle is dropped
+- in another process than its own, `is_settled()` and `wait(0)` are refused on an event loop's
+  thread, as a `Chan`'s calls are: `await promise` is for there
+
+With `Task.on_end()` it holds an outcome decided by whichever comes first, a task's end or a
+deadline:
+
+```python
+ended = Promise[int]()
+
+
+def settle(end: TaskDone) -> None:
+    if end.error is not None:
+        ended.fail(end.error)
+    else:
+        ended.settle(end.result)
+
+
+task.on_end(settle)
+task.cancel()
+if not task.join(5.0):
+    ended.fail(TimeoutError("gave up"))  # the task's later end is ignored
+```
 
 ### Spawn options
 
@@ -1024,10 +1070,11 @@ scheduler's decisions alone.
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
-| `TaskDone` | `(task_id, name, result, error)`, sent on `done` |
+| `TaskDone` | `(task_id, name, result, error)`, sent on `done` and given to `Task.on_end()`'s function |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
+| `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |

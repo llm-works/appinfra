@@ -217,6 +217,10 @@ class _TaskOps(Protocol):
         self, t: _Task, wake: Callable[[], None]
     ) -> Callable[[], None]: ...
 
+    def _tell_end(
+        self, t: _Task, fn: Callable[[TaskDone], None]
+    ) -> Callable[[], None]: ...
+
     def _detach(self, t: _Task) -> None: ...
 
     def _lose(self, t: _Task) -> bool: ...
@@ -346,6 +350,16 @@ class Task:
     def detach(self) -> None:
         """Give up waiting for the task: its failure is logged instead."""
         self._rt._detach(self._t)
+
+    def on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
+        """Call *fn* with the task's end once it has ended, or at once if it
+        has; returns a function that unregisters it.
+
+        The task stays waited for as before, where spawn()'s *done* detaches
+        it. *fn* runs on the thread the task ends on, or the caller's if it
+        has ended, and must not block; an exception it raises is logged.
+        """
+        return self._rt._tell_end(self._t, fn)
 
     def _when_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Call *fn*, which must not block or raise, as the task ends, before its
