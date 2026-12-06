@@ -12,6 +12,7 @@ import weakref
 from ..runtime import Task
 from .base import AsyncService, ScheduledService, Service
 from .errors import CycleError
+from .facts import new_facts, state_of
 from .messages import Record
 from .state import State
 
@@ -45,8 +46,9 @@ class Registry:
 
     def add(self, service: Service, parent: Record | None) -> Record:
         """Take *service* in: a new record, waiting if a dependency does not run."""
+        key, name = next(self._keys), service.name
         depends_on = tuple(service.depends_on)
-        record = Record(next(self._keys), service, service.name, parent, depends_on)
+        record = Record(key, service, name, new_facts(key, name), parent, depends_on)
         self._names[record.name] = self._live[record.key] = record
         record.waiting_on = self._first_missing(service)
         if record.waiting_on is not None:
@@ -124,7 +126,7 @@ class Registry:
         """The first of *service*'s dependencies not RUNNING; None once all are."""
         for dep in service.depends_on:
             record = self._names.get(dep)
-            if record is None or record.state != State.RUNNING:
+            if record is None or state_of(record.facts) != State.RUNNING:
                 return dep
         return None
 

@@ -23,6 +23,7 @@ from appinfra.runtime import Chan, NotRunningError, Runtime, StoppedError
 from appinfra.service import AsyncService, Service, Services
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.manager import Manager
+from appinfra.service.messages import Record
 from appinfra.service.state import State
 from tests.helpers.service.probes import AsyncProbe, Deaf, Probe, within_due
 from tests.helpers.wait import wait_until
@@ -584,7 +585,9 @@ class TestTree:
         parent = services.spawn(Watches(lg, "p", log, kid, "stop"))
         assert lines(log, 1) == ["kid stopped"]
         assert parent.state == State.RUNNING
-        assert not parent._record.children
+        gc.collect()
+        records = (o for o in gc.get_objects() if isinstance(o, Record))
+        assert [r.name for r in records if r.name == "kid"] == []
 
     def test_a_lost_child_does_not_hold_its_parent_up(self, services, lg, log):
         """The parent complies with its stop, its lost child still running."""

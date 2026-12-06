@@ -226,7 +226,7 @@ class ChildSpawner:
         try:
             return self._start(child, admitted)
         except Exception as e:
-            tell(self._inbox, Op.UNSPAWNED, admitted.key, e)
+            tell(self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
             raise
 
     async def aspawn(self, child: Service) -> Handle:
@@ -236,7 +236,7 @@ class ChildSpawner:
         try:
             return self._start(child, admitted)
         except Exception as e:
-            await atell(self._inbox, Op.UNSPAWNED, admitted.key, e)
+            await atell(self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
             raise
 
     def _check(self, child: Service) -> None:
@@ -251,15 +251,16 @@ class ChildSpawner:
 
     def _start(self, child: Service, admitted: Admitted) -> Handle:
         """Spawn *child*'s lifecycle as a child task of the run."""
-        key, up, ended, go = admitted
+        facts, go = admitted
         job = run_async if isinstance(child, AsyncService) else run_sync
-        name = task_name(child.name, key)
+        name = task_name(child.name, facts.key)
         task = self._children().spawn(
-            job, child, key, self._inbox, go, name=name, done=self._inbox
+            job, child, facts.key, self._inbox, go, name=name, done=self._inbox
         )
         with _CHILD_TASKS_LOCK:
             _CHILD_TASKS[child] = task
-        return Handle._of(self._inbox, key, child.name, task, None, up, ended)
+        # Not home: the run may be in a worker, its facts copies
+        return Handle._of(self._inbox, facts, task, home=False)
 
 
 def _on_a_loop() -> bool:

@@ -164,9 +164,9 @@ class TestOutcomes:
         """The wait ran out, and the manager finds the service up by then."""
         handle = services.spawn(Probe(lg, "a", park=True))
         handle.ready(DUE)
-        handle._up = LateOnce(handle._up)
+        handle._facts = late_once(handle._facts, "healthy")
         assert handle.ready(0) == State.RUNNING
-        handle._up = LateOnce(handle._up)
+        handle._facts = late_once(handle._facts, "healthy")
         assert asyncio.run(handle.aready(0)) == State.RUNNING
 
     def test_an_awaited_ready_wait_says_why_it_ran_out(self, services, lg):
@@ -564,6 +564,14 @@ class LateOnce:
     def __await__(self) -> Any:
         return self._promise.__await__()
 
+    def is_settled(self) -> bool:
+        return bool(self._promise.is_settled())
+
+
+def late_once(facts: Any, fact: str) -> Any:
+    """*facts*, the first timed read of *fact* running out."""
+    return facts._replace(**{fact: LateOnce(getattr(facts, fact))})
+
 
 def _record_result(handle: Any, outcome: list[BaseException]) -> None:
     """Call handle.result(), keeping what it raises."""
@@ -674,9 +682,9 @@ class TestOverdueStop:
         handle = services.spawn(Probe(lg, "a", park=True))
         handle.ready(DUE)
         handle.stop(DUE)
-        handle._ended = LateOnce(handle._ended)
+        handle._facts = late_once(handle._facts, "over")
         handle.stop(0)
-        handle._ended = LateOnce(handle._ended)
+        handle._facts = late_once(handle._facts, "over")
         asyncio.run(handle.astop(0))
         assert handle.state == State.STOPPED
 

@@ -11,7 +11,7 @@ from typing import Any, NamedTuple
 
 from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Promise, Task
 from .base import Service
-from .state import State, Verdict
+from .facts import Facts
 
 # The reply a request carries: answered by the manager, which never waits for it
 Reply = ChanReply[Any]
@@ -77,10 +77,10 @@ class Record:
     key: int
     service: Service
     name: str
+    facts: Facts  # what has happened to it: what its state is worked out from
     parent: Record | None = None  # the service whose run spawned it
     depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
     children: dict[Record, None] = field(default_factory=dict)  # until each has left
-    state: State = State.CREATED
     launched: bool = False  # its task was spawned
     began: bool = False  # its task was heard from: it runs, or ran
     task: Task | None = None  # its task, if the manager spawned it
@@ -88,23 +88,16 @@ class Record:
     told: bool = False  # asked to stop
     failure: BaseException | None = None  # its health check failed with it
     left: bool = False
-    # Settled as it comes up, or as it leaves without having: what every wait
-    # for it to be up reads, in any process
-    up: Promise[Verdict] = field(default_factory=Promise)
-    # Settled as it leaves: what every wait for its end reads
-    ended: Promise[Verdict] = field(default_factory=Promise)
     # What the task of a child taken in before its dependencies run waits on:
     # settled once they do, failed if it is stopped first
     go: Promise[None] | None = None
 
 
 class Admitted(NamedTuple):
-    """A child the manager took in, as the run that spawns it is told: its key,
-    and its record's promises."""
+    """A child the manager took in, as the run that spawns it is told: its
+    facts, and what its task waits on to begin, if it has to."""
 
-    key: int
-    up: Promise[Verdict]
-    ended: Promise[Verdict]
+    facts: Facts
     go: Promise[None] | None
 
 

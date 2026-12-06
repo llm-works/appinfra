@@ -15,7 +15,7 @@ from ..runtime import Chan, NotRunningError, Runtime, Scheduler, Spawner, Task
 from .base import Service
 from .handles import Handle, check_timeout
 from .manager import Manager
-from .messages import Op, Record, aask, ask
+from .messages import Op, aask, ask
 from .monitor import DEFAULT_HEALTH, HealthConfig
 
 
@@ -62,13 +62,13 @@ class Services:
             ValueError: If its name is in use.
             CycleError: If its dependencies lead back to it.
         """
-        record = ask(self._inbox, Op.SPAWN, service)
-        return _handle(self._inbox, record)
+        facts = ask(self._inbox, Op.SPAWN, service)
+        return Handle._of(self._inbox, facts, None, home=True)
 
     async def aspawn(self, service: Service) -> Handle:
         """spawn(), awaited."""
-        record = await aask(self._inbox, Op.SPAWN, service)
-        return _handle(self._inbox, record)
+        facts = await aask(self._inbox, Op.SPAWN, service)
+        return Handle._of(self._inbox, facts, None, home=True)
 
     def ready(self, *handles: Handle, timeout: float | None = None) -> None:
         """Wait until every one of *handles* has come up, *timeout* seconds in all;
@@ -143,13 +143,6 @@ class Services:
             self.close()
         except Exception as e:  # the block's error is the one raised
             self._lg.warning("services close failed", extra={"exception": e})
-
-
-def _handle(inbox: Chan[Any], record: Record) -> Handle:
-    """The handle of a service the manager took in, as its record."""
-    return Handle._of(
-        inbox, record.key, record.name, None, record, record.up, record.ended
-    )
 
 
 def _deadline(timeout: float | None) -> float | None:

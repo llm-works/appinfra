@@ -25,6 +25,7 @@ from ..runtime import (
 )
 from .base import AsyncService, Service
 from .errors import SetupError
+from .facts import state_of
 from .handles import awaited
 from .lifecycle import run_async, run_sync, still_runs
 from .messages import Admitted, Call, Op, Record, Reply, key_of, task_name
@@ -104,7 +105,9 @@ class Manager:
         error = NotRunningError("services are closed")
         for record in self._registry.records():
             # Nothing will settle them now: no wait is left on any
-            for promise in (record.go, record.up, record.ended):
+            facts = record.facts
+            waited_on = (facts.started, facts.healthy, facts.stopping, facts.over)
+            for promise in (record.go, *waited_on):
                 if promise is not None:
                     promise.fail(error)
 
@@ -134,7 +137,7 @@ class Manager:
 
     def spawn(self, service: Service, reply: Reply) -> None:
         """Take *service* in, started now or once its dependencies run; answer
-        with its record."""
+        with its facts."""
         refusal = self._refusal(service)
         if refusal is not None:
             self._answer(reply, error=refusal)
@@ -147,7 +150,7 @@ class Manager:
                 self._registry.remove(record)
                 self._answer(reply, error=e)
                 return
-        self._answer(reply, record)
+        self._answer(reply, record.facts)
 
     def admit(self, parent_key: int, service: Service, reply: Reply) -> None:
         """Take in a child its parent's run spawns; answer with an Admitted."""
@@ -166,8 +169,7 @@ class Manager:
         if record.waiting_on is not None:
             record.go = Promise()
         parent.children[record] = None
-        told = Admitted(record.key, record.up, record.ended, record.go)
-        self._answer(reply, told)
+        self._answer(reply, Admitted(record.facts, record.go))
 
     def _refuse_go(self, record: Record) -> None:
         """A child stopped while it waits to begin: its task is told, and ends."""
@@ -213,9 +215,9 @@ class Manager:
         record.began = True
         if record.told:
             return
-        record.state = state
+        record.facts.started.settle(None)
         if state == State.RUNNING:
-            record.up.settle(Verdict(state, None, None))
+            record.facts.healthy.settle(Verdict(state, None, None))
             self._release()
 
     def unhealthy(self, key: int, error: BaseException) -> None:
@@ -250,7 +252,7 @@ class Manager:
     ) -> None:
         """*record* leaves in *state*: what waits for it is told."""
         verdict = Verdict(state, result, error)
-        record.state, record.left = state, True
+        record.left = True
         self._registry.remove(record)
         if record.parent is not None:
             record.parent.children.pop(record, None)
@@ -258,9 +260,9 @@ class Manager:
         record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)
+        record.facts.over.settle(verdict)
         # Ignored if it had come up
-        record.up.settle(up_as_it_left(record.name, verdict))
-        record.ended.settle(verdict)
+        record.facts.healthy.settle(up_as_it_left(record.name, verdict))
         self._refuse_go(record)
 
     def _leave_with(self, children: list[Record]) -> None:
@@ -320,7 +322,7 @@ class Manager:
         service is not up, as an error to raise; None if it is up, or has left,
         by now."""
         record = self._registry.live(key)
-        if record is None or record.state == State.RUNNING:
+        if record is None or state_of(record.facts) == State.RUNNING:
             self._answer(reply)
         else:
             self._answer(reply, not_up(record, timeout))
@@ -328,7 +330,7 @@ class Manager:
     def look(self, key: int, reply: Reply) -> None:
         """Answer with the service's state; None if it has left."""
         record = self._registry.live(key)
-        self._answer(reply, None if record is None else record.state)
+        self._answer(reply, None if record is None else state_of(record.facts))
 
     def _tell(self, record: Record) -> None:
         """Ask *record*'s service to stop; one not started yet leaves at once."""
@@ -338,7 +340,7 @@ class Manager:
         if not record.launched:
             self._leave(record, State.STOPPED, None, StoppedError(NEVER_STARTED))
             return
-        record.state = State.STOPPING
+        record.facts.stopping.settle(None)
         self._refuse_go(record)
         if record.task is not None:  # a child's task is its parent's: stopped there
             record.task.cancel()
@@ -384,7 +386,7 @@ class Manager:
         """Stop *record*'s service; given up on if it has not left by *timeout*."""
         self._tell(record)
         try:
-            await awaited(record.ended, timeout)
+            await awaited(record.facts.over, timeout)
         except TimeoutError:
             extra = {"service": record.name}
             self._lg.warning("service did not stop in time", extra=extra)

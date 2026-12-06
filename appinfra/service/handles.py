@@ -10,7 +10,8 @@ import contextlib
 from typing import Any, final
 
 from ..runtime import Chan, NotRunningError, Promise, Task
-from .messages import Op, Record, aask, ask
+from .facts import Facts, state_of
+from .messages import Op, aask, ask
 from .state import State, Verdict
 
 
@@ -21,15 +22,13 @@ class Handle:
     The ``a``-prefixed methods are the same, awaited on an event loop.
     """
 
-    __slots__ = ("_ended", "_inbox", "_key", "_task", "_record", "_up", "name")
-    # Settled by the manager as the service comes up and as it leaves: what
-    # ready(), result() and stop() wait on, here
-    _up: Promise[Verdict]
-    _ended: Promise[Verdict]
+    __slots__ = ("_facts", "_home", "_inbox", "_task", "name")
+    _facts: Facts  # what ready(), result(), stop() and state read and wait on
+    # In the process the facts were made in, the manager's: they are read
+    # here. A copy in another process has the manager work the state out
+    _home: bool
     _inbox: Chan[Any]
-    _key: int
     _task: Task | None  # set by the run that spawned it: stopped from there
-    _record: Record | None  # set in the manager's process: read directly
     name: str
 
     def __init__(self) -> None:
@@ -38,20 +37,13 @@ class Handle:
 
     @classmethod
     def _of(
-        cls,
-        inbox: Chan[Any],
-        key: int,
-        name: str,
-        task: Task | None,
-        record: Record | None,
-        up: Promise[Verdict],
-        ended: Promise[Verdict],
+        cls, inbox: Chan[Any], facts: Facts, task: Task | None, home: bool
     ) -> Handle:
-        """The handle of service *key*; for the spawn() of Services and of a run."""
+        """The handle of the run *facts* are of; for the spawn() of Services
+        and of a run."""
         self = object.__new__(cls)
-        self._inbox, self._key, self.name = inbox, key, name
-        self._task, self._record = task, record
-        self._up, self._ended = up, ended
+        self._inbox, self._facts, self.name = inbox, facts, facts.name
+        self._task, self._home = task, home
         return self
 
     @property
@@ -61,28 +53,21 @@ class Handle:
         Raises:
             NotRunningError: If the services closed with it still running.
         """
-        if self._record is not None:
-            return self._seen(self._record)
+        if self._home:
+            return state_of(self._facts)
         state: State | None = None
-        with contextlib.suppress(NotRunningError):  # closed: `ended` is settled
-            state = ask(self._inbox, Op.LOOK, self._key)
-        return state if state is not None else self._ended.wait().state
-
-    def _seen(self, record: Record) -> State:
-        """The state in the manager's process: how it left, once it has, else
-        what *record* says now."""
-        with contextlib.suppress(TimeoutError):  # not left yet
-            return self._ended.wait(0).state
-        return record.state
+        with contextlib.suppress(NotRunningError):  # closed: `over` is settled
+            state = ask(self._inbox, Op.LOOK, self._facts.key)
+        return state if state is not None else self._facts.over.wait().state
 
     async def astate(self) -> State:
         """state, awaited: a child's handle asks the manager for it."""
-        if self._record is not None:
-            return self._seen(self._record)
+        if self._home:
+            return state_of(self._facts)
         state: State | None = None
         with contextlib.suppress(NotRunningError):
-            state = await aask(self._inbox, Op.LOOK, self._key)
-        return state if state is not None else (await self._ended).state
+            state = await aask(self._inbox, Op.LOOK, self._facts.key)
+        return state if state is not None else (await self._facts.over).state
 
     def result(self, timeout: float | None = None) -> Any:
         """Wait until the service has left; return what its run returned, or raise
@@ -95,7 +80,7 @@ class Handle:
         """
         check_timeout(timeout)
         try:
-            verdict = self._ended.wait(timeout)
+            verdict = self._facts.over.wait(timeout)
         except TimeoutError:
             raise self._not_ended() from None
         return verdict.outcome()
@@ -115,11 +100,11 @@ class Handle:
         if self._task is not None:
             self._task.cancel()
         with contextlib.suppress(NotRunningError):  # closed: `ended` is settled
-            ask(self._inbox, Op.STOP, self._key)
+            ask(self._inbox, Op.STOP, self._facts.key)
         with contextlib.suppress(TimeoutError):
-            self._ended.wait(timeout)
+            self._facts.over.wait(timeout)
             return
-        if ask(self._inbox, Op.GIVE_UP, self._key):  # unless it left meanwhile
+        if ask(self._inbox, Op.GIVE_UP, self._facts.key):  # unless it left meanwhile
             raise self._given_up(timeout)
 
     def _given_up(self, timeout: float | None) -> TimeoutError:
@@ -142,14 +127,14 @@ class Handle:
         """
         check_timeout(timeout)
         try:
-            verdict = self._up.wait(timeout)
+            verdict = self._facts.healthy.wait(timeout)
         except TimeoutError:
             verdict = None
         if verdict is None:  # asked outside the handler: no TimeoutError chained
-            why = ask(self._inbox, Op.LATE, self._key, timeout)
+            why = ask(self._inbox, Op.LATE, self._facts.key, timeout)
             if why is not None:
                 raise why
-            verdict = self._up.wait()  # it settled meanwhile
+            verdict = self._facts.healthy.wait()  # it settled meanwhile
         verdict.outcome()
         return verdict.state
 
@@ -157,7 +142,7 @@ class Handle:
         """result(), awaited."""
         check_timeout(timeout)
         try:
-            verdict = await awaited(self._ended, timeout)
+            verdict = await awaited(self._facts.over, timeout)
         except TimeoutError:
             raise self._not_ended() from None
         return verdict.outcome()
@@ -168,25 +153,25 @@ class Handle:
         if self._task is not None:
             self._task.cancel()
         with contextlib.suppress(NotRunningError):
-            await aask(self._inbox, Op.STOP, self._key)
+            await aask(self._inbox, Op.STOP, self._facts.key)
         with contextlib.suppress(TimeoutError):
-            await awaited(self._ended, timeout)
+            await awaited(self._facts.over, timeout)
             return
-        if await aask(self._inbox, Op.GIVE_UP, self._key):
+        if await aask(self._inbox, Op.GIVE_UP, self._facts.key):
             raise self._given_up(timeout)
 
     async def aready(self, timeout: float | None = None) -> State:
         """ready(), awaited."""
         check_timeout(timeout)
         try:
-            verdict = await awaited(self._up, timeout)
+            verdict = await awaited(self._facts.healthy, timeout)
         except TimeoutError:
             verdict = None
         if verdict is None:
-            why = await aask(self._inbox, Op.LATE, self._key, timeout)
+            why = await aask(self._inbox, Op.LATE, self._facts.key, timeout)
             if why is not None:
                 raise why
-            verdict = await self._up  # it settled meanwhile
+            verdict = await self._facts.healthy  # it settled meanwhile
         verdict.outcome()
         return verdict.state
 
