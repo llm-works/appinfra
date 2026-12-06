@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -65,8 +66,16 @@ def _supervisor(
     return Supervisor(rt.lg, rt, "srv", runs, restarts), runs
 
 
+def _wait(supervisor: Supervisor) -> None:
+    """supervisor.wait(), once its watcher has ended: a watcher that does not
+    end fails the test at DUE, where wait() would block for ever."""
+    watcher = supervisor._watcher  # Private: the task wait() waits for
+    assert watcher is not None and watcher.join(DUE), "the runs did not end"
+    supervisor.wait()
+
+
 class TestStart:
-    def test_it_returns_once_the_first_run_serves(self, rt):
+    def test_it_returns_once_the_first_run_serves(self, rt: Runtime) -> None:
         supervisor, _ = _supervisor(rt, [8001])
         supervisor.start(DUE)
         assert supervisor.port == 8001
@@ -75,7 +84,7 @@ class TestStart:
         assert supervisor.task is None and supervisor.port == 0
         assert not supervisor.running
 
-    def test_a_run_that_ends_before_it_serves_fails_it(self, rt):
+    def test_a_run_that_ends_before_it_serves_fails_it(self, rt: Runtime) -> None:
         """Not restarted: StartError, caused by what the run raised."""
         supervisor, runs = _supervisor(rt, [NO_PORT, 8002])
         with pytest.raises(StartError, match="srv: ended before it served") as raised:
@@ -86,14 +95,33 @@ class TestStart:
         with pytest.raises(TimeoutError):
             runs.launched.recv(timeout=0)  # no second run
 
-    def test_a_run_that_does_not_serve_in_time_times_it_out(self, rt):
+    def test_a_run_that_does_not_serve_in_time_times_it_out(self, rt: Runtime) -> None:
+        """A StartError, as any start that did not come up, and a TimeoutError."""
         supervisor, _ = _supervisor(rt, [SILENT])
-        with pytest.raises(TimeoutError, match="srv: not serving"):
+        with pytest.raises(StartError, match="srv: not serving") as raised:
             supervisor.start(0)
+        assert isinstance(raised.value, TimeoutError)
         supervisor.stop(DUE)
         assert supervisor.task is None
 
-    def test_a_stop_first_starts_no_run(self, rt):
+    def test_a_watcher_left_running_by_a_stop_is_logged(self, rt: Runtime) -> None:
+        """Its join fails: the next start would say "already running"."""
+        lg = MagicMock()
+        supervisor = Supervisor(lg, rt, "srv", Runs(rt, [8001]), Restarts(True, 0, 0.0))
+        supervisor.start(DUE)
+        watcher = supervisor._watcher  # Private: replaced by one that never ends
+        supervisor._watcher = MagicMock()
+        supervisor._watcher.join.return_value = False
+        try:
+            supervisor.stop(DUE)
+        finally:
+            assert watcher is not None
+            watcher.cancel()
+        lg.warning.assert_called_once_with(
+            "server watcher did not stop", extra={"server": "srv"}
+        )
+
+    def test_a_stop_first_starts_no_run(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001])
         supervisor.stop(DUE)
         with pytest.raises(StartError, match="stopped while starting"):
@@ -103,7 +131,7 @@ class TestStart:
 
 
 class TestRestarts:
-    def test_a_failed_run_is_started_again(self, rt):
+    def test_a_failed_run_is_started_again(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001, 8002])
         supervisor.start(DUE)
         first = supervisor.task
@@ -113,33 +141,64 @@ class TestRestarts:
         assert supervisor.task not in (None, first)
         supervisor.stop(DUE)
 
-    def test_a_run_that_ends_cleanly_is_not_started_again(self, rt):
+    def test_a_run_that_ends_cleanly_is_not_started_again(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001, 8002])
         supervisor.start(DUE)
         runs.control.send("end")
-        supervisor.wait()
+        _wait(supervisor)
         assert not supervisor.running and supervisor.task is None
         assert supervisor.port == 0
 
-    def test_with_no_restart_left_wait_raises_the_failure(self, rt):
-        """The limit counts restarts: one allowed, the second failure is final."""
-        supervisor, runs = _supervisor(rt, [8001, 8002], Restarts(True, 1, 0.0))
+    def test_with_no_restart_left_wait_raises_the_failure(self, rt: Runtime) -> None:
+        """The limit counts restarts in a row: one allowed, a restart that
+        fails before it serves is final."""
+        supervisor, runs = _supervisor(rt, [8001, NO_PORT], Restarts(True, 1, 0.0))
         supervisor.start(DUE)
         runs.control.send("fail")
-        runs.control.send("fail")
-        with pytest.raises(RuntimeError, match="crashed"):
-            supervisor.wait()
-        assert [runs.launched.recv(DUE) for _ in range(2)] == [8001, 8002]
+        with pytest.raises(RuntimeError, match="bind failed"):
+            _wait(supervisor)
+        assert [runs.launched.recv(DUE) for _ in range(2)] == [8001, NO_PORT]
         assert not supervisor.running
 
-    def test_with_restarts_off_the_first_failure_is_final(self, rt):
+    def test_the_final_failure_is_logged(self, rt: Runtime) -> None:
+        """No one may wait on it (start_subprocess()): the log says why it ended."""
+        lg = MagicMock()
+        runs = Runs(rt, [8001])
+        supervisor = Supervisor(lg, rt, "srv", runs, Restarts(False, 0, 0.0))
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        with pytest.raises(RuntimeError, match="crashed"):
+            _wait(supervisor)
+        lg.warning.assert_called_once()
+        (message,), kwargs = lg.warning.call_args
+        assert message == "server failed, no restart left"
+        assert str(kwargs["extra"]["exception"]) == "crashed"
+
+    def test_with_restarts_off_the_first_failure_is_final(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001, 8002], Restarts(False, 0, 0.0))
         supervisor.start(DUE)
         runs.control.send("fail")
         with pytest.raises(RuntimeError, match="crashed"):
-            supervisor.wait()
+            _wait(supervisor)
 
-    def test_a_stop_in_the_restart_delay_ends_it(self, rt):
+    def test_a_stop_as_the_restart_delay_ends_is_a_stop(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """stop() lands between the delay's end and the next run: wait()
+        returns, as for any stop."""
+        supervisor, runs = _supervisor(rt, [8001, 8002])
+        supervisor.start(DUE)
+        run = supervisor._run  # Private: the next run's start, to stop before
+
+        def stopped_then_run(events: Chan[Any]) -> None:
+            supervisor._stopped = True
+            run(events)
+
+        monkeypatch.setattr(supervisor, "_run", stopped_then_run)
+        runs.control.send("fail")
+        _wait(supervisor)
+
+    def test_a_stop_in_the_restart_delay_ends_it(self, rt: Runtime) -> None:
         """No run starts after it, and wait() returns."""
         supervisor, runs = _supervisor(rt, [8001, 8002], Restarts(True, 0, 60.0))
         supervisor.start(DUE)
@@ -147,7 +206,7 @@ class TestRestarts:
         assert wait_until(lambda: supervisor.task is None, DUE)
         assert supervisor.running  # waiting to restart
         supervisor.stop(DUE)
-        supervisor.wait()
+        _wait(supervisor)
         assert not supervisor.running
         assert runs.launched.recv(DUE) == 8001
         with pytest.raises(TimeoutError):
@@ -165,6 +224,6 @@ class TestRestartsAllow:
         ],
     )
     def test_a_restart_follows_as_enabled_and_within_the_limit(
-        self, restarts, done, allowed
-    ):
+        self, restarts: Restarts, done: int, allowed: bool
+    ) -> None:
         assert restarts.allow(done) is allowed

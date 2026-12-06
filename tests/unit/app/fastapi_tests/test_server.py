@@ -280,6 +280,16 @@ class TestServerSubprocessMode:
         runtime_deps["runtime"].shutdown.assert_called_once()
         assert server._own_runtime is None
 
+    def test_a_start_failure_outlives_a_stop_that_cannot_kill(self, runtime_deps):
+        """The cleanup's stop times out on a hung child: the start's own
+        failure is the one raised."""
+        supervisor = runtime_deps["supervisor"]
+        supervisor.start.side_effect = StartError("ended")
+        supervisor.stop.side_effect = TimeoutError("outlived its kill")
+
+        with pytest.raises(StartError, match="ended"):
+            _subprocess_server().start_subprocess()
+
     def test_a_stop_before_the_supervisor_is_known_stops_it(self, runtime_deps):
         """stop() from another thread as the supervisor is made finds none
         yet: the start stops it before its first run."""
@@ -297,13 +307,16 @@ class TestServerSubprocessMode:
         assert supervisor.method_calls[:2] == [call.stop(0), call.start(30.0)]
 
     def test_stop_stops_the_supervisor_and_its_own_runtime(self, runtime_deps):
+        """Its own runtime gets what is left of the timeout."""
         server = _subprocess_server()
         server.start_subprocess()
 
         server.stop(timeout=3.0)
 
         runtime_deps["supervisor"].stop.assert_called_once_with(3.0)
-        runtime_deps["runtime"].shutdown.assert_called_once_with(timeout=3.0)
+        shutdown = runtime_deps["runtime"].shutdown
+        shutdown.assert_called_once()
+        assert 0.0 <= shutdown.call_args.kwargs["timeout"] <= 3.0
         assert server._own_runtime is None
 
     def test_stop_leaves_a_given_runtime_running(self, runtime_deps):

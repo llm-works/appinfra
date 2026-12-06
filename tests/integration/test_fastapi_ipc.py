@@ -8,7 +8,6 @@ reply comes back on."""
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -20,6 +19,7 @@ from appinfra.runtime import Chan, Runtime
 from appinfra.runtime.chan import ClosedError
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
+from tests.helpers.wait import wait_until
 
 
 def _fastapi_available() -> bool:
@@ -146,17 +146,6 @@ def _get(server: Any, path: str) -> requests.Response:
     return requests.get(f"http://127.0.0.1:{server.port}{path}", timeout=DUE)
 
 
-def _until(condition: Callable[[], bool]) -> bool:
-    """Whether *condition* holds before DUE, for a change nothing signals
-    here: a frame crossing from the child. The deadline is the failure path."""
-    deadline = time.monotonic() + DUE
-    while not condition():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.01)
-    return True
-
-
 class TestSubmit:
     def test_a_route_submits_and_the_parent_replies(self, rt: Runtime) -> None:
         server = _start(rt)
@@ -204,7 +193,7 @@ class TestRuns:
         asking = threading.Thread(target=lambda: got.append(_get(server, "/failing/x")))
         asking.start()
         try:
-            assert _until(lambda: len(server.requests) == 1)
+            assert wait_until(lambda: len(server.requests) == 1, DUE)
         finally:
             server.stop(timeout=5.0)
             asking.join(DUE)
@@ -220,7 +209,9 @@ class TestRuns:
             assert process is not None
             crash(process)
             # A restart is a new child, its port known once it serves
-            assert _until(lambda: server.pid not in (None, first) and server.port != 0)
+            assert wait_until(
+                lambda: server.pid not in (None, first) and server.port != 0, DUE
+            )
             wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=DUE)
             assert _get(server, "/echo/again").json() == {"result": "processed:again"}
         finally:

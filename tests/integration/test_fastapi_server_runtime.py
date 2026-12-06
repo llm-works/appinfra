@@ -12,8 +12,7 @@ import os
 import signal
 import socket
 import threading
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -22,6 +21,7 @@ from appinfra.log import Logger
 from appinfra.runtime import Runtime
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
+from tests.helpers.wait import wait_until
 
 
 def _fastapi_available() -> bool:
@@ -39,6 +39,8 @@ if not _fastapi_available():
 from appinfra.app.fastapi.errors import StartError  # noqa: E402  # after the skip
 
 NAME = "test-server-runtime"
+# Seconds a child process may take to start or end; reached only on a failure
+DUE = 30.0
 
 
 def _ping_handler() -> dict[str, str]:
@@ -81,23 +83,12 @@ def _wait_ready(server: Any) -> None:
     wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=10.0)
 
 
-def _until(condition: Callable[[], bool], timeout: float = 30.0) -> bool:
-    """Poll *condition* until it holds; False once *timeout* passes. For a
-    change no event signals: a child process starting or ending."""
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
-    return True
-
-
 def _crash_and_wait(server: Any) -> None:
     """Kill the server's child; return once the server sees its run ended."""
     process = server.process
     assert process is not None
     crash(process)
-    assert _until(lambda: server.process is None), "the crash went unseen"
+    assert wait_until(lambda: server.process is None, DUE), "the crash went unseen"
 
 
 class TestSupervision:
@@ -112,7 +103,9 @@ class TestSupervision:
 
             crash(process)
 
-            assert _until(lambda: server.pid not in (None, first) and server.port != 0)
+            assert wait_until(
+                lambda: server.pid not in (None, first) and server.port != 0, DUE
+            )
             _wait_ready(server)
         finally:
             server.stop(timeout=5.0)
@@ -160,9 +153,14 @@ class TestSupervision:
 
             os.kill(server.pid, signal.SIGINT)
 
-            assert _until(lambda: server.process is None)
+            assert wait_until(lambda: server.process is None, DUE)
             assert process.detail().exitcode == 0
-            server.start_subprocess()  # refused while supervised
+            # Private: the watcher, which ends just after the run's end is seen
+            supervisor = server._supervisor
+            assert wait_until(
+                lambda: supervisor is not None and not supervisor.running, DUE
+            )
+            server.start_subprocess()  # taken: no run follows a clean end
         finally:
             server.stop(timeout=5.0)
 
@@ -193,7 +191,7 @@ class TestStop:
         server = _build_server(rt, restart_delay=30.0).build()
         starter = threading.Thread(target=server.start, daemon=True)
         starter.start()
-        assert _until(lambda: server.process is not None and server.port != 0)
+        assert wait_until(lambda: server.process is not None and server.port != 0, DUE)
         _crash_and_wait(server)
         server.stop(timeout=5.0)
 

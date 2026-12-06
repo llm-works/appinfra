@@ -7,13 +7,14 @@ runtime, started again after a failure as the restarts allow."""
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from ....log import Logger
 from ....runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
-from ..errors import StartError
+from ..errors import StartError, StartTimeoutError
 
 # Seconds a killed run is given to end: SIGKILL ends a process, this bounds the reaping
 KILL_TIMEOUT = 5.0
@@ -76,21 +77,23 @@ class Supervisor:
 
         Raises:
             StartError: If it ended before it served, or stop() came first.
-            TimeoutError: If it did not serve within *timeout* seconds.
+            StartTimeoutError: If it did not serve within *timeout* seconds; a
+                StartError, and a TimeoutError.
         """
         events: Chan[Any] = Chan(None)
         self._run(events)
         try:
             event = events.recv(timeout)
         except TimeoutError:
-            raise TimeoutError(f"{self._name}: not serving after {timeout}s") from None
+            why = f"{self._name}: not serving after {timeout}s"
+            raise StartTimeoutError(why) from None
         if isinstance(event, TaskDone):
             self._ended(event)
             if self._stopped:
                 raise StartError(f"{self._name}: stopped while starting")
             why = f"{self._name}: ended before it served: {event.error}"
             raise StartError(why) from event.error
-        self._port = event
+        self._serving(event)
         self._watcher = self._rt.spawn(self._watch, events, name=f"{self._name}-runs")
 
     def wait(self) -> None:
@@ -111,6 +114,7 @@ class Supervisor:
             TimeoutError: If the run outlived its kill: it is kept, and a
                 later stop() tries again.
         """
+        deadline = time.monotonic() + timeout
         with self._lock:
             self._stopped = True
             task, self._task, self._port = self._task, None, 0
@@ -123,8 +127,11 @@ class Supervisor:
             except TimeoutError:
                 self._task = task
                 raise
-        if watcher is not None:
-            watcher.join(timeout)
+        # Cancelled first, it ends at once; one that has not keeps running true
+        if watcher is not None and not watcher.join(_left(deadline)):
+            self._lg.warning(
+                "server watcher did not stop", extra={"server": self._name}
+            )
 
     def _run(self, events: Chan[Any]) -> None:
         """Start a run, unless stop() came first."""
@@ -132,6 +139,12 @@ class Supervisor:
             if self._stopped:
                 raise StartError(f"{self._name}: stopped while starting")
             self._task = self._launch(events)
+
+    def _serving(self, port: int) -> None:
+        """The current run serves on *port*; unless stop() came first."""
+        with self._lock:
+            if not self._stopped:
+                self._port = port
 
     def _ended(self, end: TaskDone) -> None:
         """The run *end* reports is over: none runs, nor serves, until the next."""
@@ -146,32 +159,48 @@ class Supervisor:
             self._follow_runs(events)
         except StoppedError:
             return  # stop(), or the runtime's
+        except StartError:
+            if not self._stopped:
+                raise
+            # stop() came as the restart delay ended: no run started
 
     def _follow_runs(self, events: Chan[Any]) -> None:
         """Wait for each run's end, and start the next as the restarts allow."""
         restarts = 0
         while True:
-            end = self._until_end(events)
+            end, served = self._until_end(events)
             if end.error is None or self._stopped:
                 return
+            if served:  # a run that served counts its failures afresh
+                restarts = 0
+            extra = {"server": self._name, "exception": end.error}
             if not self._restarts.allow(restarts):
+                # Logged: after start_subprocess(), no one may wait on it
+                self._lg.warning("server failed, no restart left", extra=extra)
                 raise end.error
             restarts += 1
-            extra = {"server": self._name, "exception": end.error}
             self._lg.warning("server failed, restarting", extra=extra)
             if this_task().token.wait(self._restarts.delay):
                 return
             events = Chan(None)
             self._run(events)
 
-    def _until_end(self, events: Chan[Any]) -> TaskDone:
-        """Record the port the current run serves on, until it ends."""
+    def _until_end(self, events: Chan[Any]) -> tuple[TaskDone, bool]:
+        """Record the port the current run serves on, until it ends; returns
+        its end, and whether it served."""
+        served = self._port != 0  # the first run's port came to start()
         while True:
             event = events.recv()
             if isinstance(event, TaskDone):
                 self._ended(event)
-                return event
-            self._port = event
+                return event, served
+            self._serving(event)
+            served = True
+
+
+def _left(deadline: float) -> float:
+    """Seconds to *deadline*; 0 once it has passed."""
+    return max(0.0, deadline - time.monotonic())
 
 
 def _end(task: Task, timeout: float) -> None:

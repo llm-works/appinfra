@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import time
 from typing import Any
 
 from ....log import Logger
@@ -142,8 +143,9 @@ class Server:
         """The port the server listens on.
 
         In subprocess mode, the port the current run bound, once
-        start_subprocess() has returned: with port 0 in the config, the one
-        the OS picked; 0 while no run serves. Otherwise the configured port.
+        start_subprocess() has returned (with port 0 in the config, the one
+        the OS picked); while no run serves, the configured port: 0 for an
+        OS-picked one. Otherwise the configured port.
         """
         supervisor = self._supervisor
         if supervisor is not None and supervisor.port:
@@ -274,9 +276,10 @@ class Server:
         Raises:
             RuntimeError: If not in subprocess mode or already running
             ConfigError: If the configuration cannot run in a subprocess
-            StartError: If the subprocess ended before it served, or stop()
-                was called while it started; the server is stopped then
-            TimeoutError: If it did not serve in time; it is stopped then
+            StartError: If the subprocess ended before it served, stop() was
+                called while it started, or it did not serve in time
+                (StartTimeoutError, also a TimeoutError); the server is
+                stopped then
             RuntimeError: In a coroutine, before anything starts: run it with
                 asyncio.to_thread() there
         """
@@ -291,7 +294,9 @@ class Server:
         except BaseException:  # Ctrl-C included: nothing is left running
             try:
                 self.stop()
-            except TaskStopError as e:  # the start's failure is the one raised
+            # A child that outlived its kill, or a task its runtime's: the
+            # start's failure is the one raised
+            except (TaskStopError, TimeoutError) as e:
                 self._lg.warning("tasks did not stop", extra={"exception": e})
             raise
         self._log_started()
@@ -344,6 +349,7 @@ class Server:
         _refuse_on_a_loop("stop")
         if timeout < 0:
             raise ValueError(f"timeout must not be negative, got {timeout}")
+        deadline = time.monotonic() + timeout
         self._stop_asked = True
         supervisor = self._supervisor
         own, self._own_runtime = self._own_runtime, None
@@ -356,7 +362,8 @@ class Server:
             failed = False
         finally:
             if own is not None:  # it kills a subprocess its stop could not end
-                self._stop_own(own, timeout, failed)
+                left = max(0.0, deadline - time.monotonic())
+                self._stop_own(own, left, failed)
 
     def _stop_own(self, own: Runtime, timeout: float, failed: bool) -> None:
         """Stop the server's own runtime; after a *failed* stop of the

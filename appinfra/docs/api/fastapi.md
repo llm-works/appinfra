@@ -212,11 +212,16 @@ server = (
 In subprocess mode the server runs uvicorn as a process task of an `appinfra.runtime.Runtime`
 (see [runtime](runtime.md#processes)), started with the runtime's start method.
 `start_subprocess()` returns once uvicorn has bound its port, and raises `StartError` if the
-process ends first. A run that fails is started again under the restart settings above; one
+process ends first, or `StartTimeoutError` (a `StartError` and a `TimeoutError`) if it does not
+bind in time. A run that fails is started again under the restart settings above; one
 that ends cleanly is not. `stop(timeout)` calls off a restart not made yet, stops the task, and
 kills a process still running at the timeout. Without `with_runtime()`, `start_subprocess()`
 starts a runtime of the server's own, which `stop()` stops; with one, `stop()` leaves the
 runtime running.
+
+Started from inside a runtime task, the server is that task's: it stops as the task ends, as
+every task spawned there does. An application starts it in its startup hooks and stops it in its
+shutdown hooks, where it lives as long as the application.
 
 `start_subprocess()`, `start()` in subprocess mode, and `stop()` block their caller, so in a
 coroutine each raises `RuntimeError` before it starts or stops anything. There, run it with
@@ -481,8 +486,8 @@ handle `__getstate__`/`__setstate__` yourself.
 
 ### Nested Closures in Subprocess Mode
 
-The server's process starts with the `spawn` method, which pickles the service, and the
-definitions it holds, when the process starts. Route handlers, routers, middleware, callbacks —
+The server's process is a process task: its arguments, and the definitions they hold, are
+pickled as it starts. Route handlers, routers, middleware, callbacks —
 anything constructed via a nested function or local class — cannot cross that boundary: the
 pickle protocol rejects any callable whose qualname contains `<locals>`.
 
@@ -574,8 +579,8 @@ server.stop()  # Stop subprocess
 
 The server subprocess exits when:
 
-- `server.stop()` stops its service, which sets its shutdown event. A subprocess still running
-  after `timeout` (default 5s) gets SIGKILL; `stop()` waits for it to exit.
+- `server.stop()` stops the subprocess's task. A subprocess still running after `timeout`
+  (default 5s) gets SIGKILL; `stop()` waits for it to exit.
 - The parent process exits, including by SIGKILL. The subprocess checks for this every 0.1s, so an
   orphaned server releases its port instead of running on.
 - It receives SIGTERM or SIGINT (uvicorn's own signal handling). After SIGINT it ends cleanly and
