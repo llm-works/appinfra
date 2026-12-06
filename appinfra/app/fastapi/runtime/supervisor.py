@@ -61,18 +61,24 @@ class Supervisor:
     @property
     def task(self) -> Task | None:
         """The current run's task; None while none runs."""
-        return self._task
+        return self._live()
 
     @property
     def port(self) -> int:
         """The port the current run serves on; 0 while none does."""
-        return self._port
+        return self._port if self._live() is not None else 0
 
     @property
     def running(self) -> bool:
         """True while a run is under way or one may start again."""
         watcher = self._watcher
-        return self._task is not None or (watcher is not None and watcher.alive())
+        return self._live() is not None or (watcher is not None and watcher.alive())
+
+    def _live(self) -> Task | None:
+        """The current run's task while it is alive: one ended with the task
+        that started the server is never seen ending by its stopped watcher."""
+        task = self._task
+        return task if task is not None and task.alive() else None
 
     def start(self, timeout: float) -> None:
         """Start the first run, return once it serves, and follow the runs.
@@ -95,8 +101,14 @@ class Supervisor:
                 raise StartError(f"{self._name}: stopped while starting")
             why = f"{self._name}: ended before it served: {event.error}"
             raise StartError(why) from event.error
-        self._serving(event)
-        self._watcher = self._rt.spawn(self._watch, events, name=f"{self._name}-runs")
+        # Under the lock: a stop() before it fails the start, one after it
+        # finds the watcher to cancel
+        with self._lock:
+            if self._stopped:
+                raise StartError(f"{self._name}: stopped while starting")
+            self._port = event
+            name = f"{self._name}-runs"
+            self._watcher = self._rt.spawn(self._watch, events, name=name)
 
     def wait(self) -> None:
         """Wait until no run will start again.

@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import socket
 from typing import Any
 
 import uvicorn
 
-from ....runtime import Chan, StopToken
+from ....runtime import Chan, StoppedError, StopToken
 
 
 class WatchedServer(uvicorn.Server):
@@ -44,7 +45,10 @@ class WatchedServer(uvicorn.Server):
         await super().startup(sockets=sockets)
         if self.started:
             port: int = self.servers[0].sockets[0].getsockname()[1]
-            await self._events.asend(port)
+            # A stop now is seen again by on_tick, which exits into the
+            # normal shutdown; raised, it would skip it
+            with contextlib.suppress(StoppedError):
+                await self._events.asend(port)
 
     async def on_tick(self, counter: int) -> bool:
         """Start shutdown once the task is stopping."""

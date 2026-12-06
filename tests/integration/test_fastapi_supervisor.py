@@ -136,6 +136,34 @@ class TestStart:
         messages = [args[0] for args, _ in lg.warning.call_args_list]
         assert "server watcher did not stop" not in messages
 
+    def test_a_stop_before_the_port_is_read_fails_the_start(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The port is queued, then stop() ends the run before start() reads
+        it: the start fails, as any stopped start does, and nothing runs."""
+        supervisor, _ = _supervisor(rt, [8001])
+        run = supervisor._run  # Private: the first run's start, to stop after
+
+        def run_then_stopped(events: Chan[Any]) -> None:
+            run(events)
+            assert wait_until(lambda: len(events) > 0, DUE)  # the port is queued
+            supervisor.stop(DUE)
+
+        monkeypatch.setattr(supervisor, "_run", run_then_stopped)
+        with pytest.raises(StartError, match="stopped while starting"):
+            supervisor.start(DUE)
+        assert not supervisor.running
+
+    def test_a_run_ended_with_the_task_that_started_it_reads_ended(
+        self, rt: Runtime
+    ) -> None:
+        """The run and its watcher are the owner's: once it returns, nothing
+        runs, and no stop() is needed for the supervisor to say so."""
+        supervisor, _ = _supervisor(rt, [8001])
+        rt.spawn(supervisor.start, DUE, name="owner").wait()
+        assert wait_until(lambda: not supervisor.running, DUE)
+        assert supervisor.task is None and supervisor.port == 0
+
     def test_a_stop_first_starts_no_run(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001])
         supervisor.stop(DUE)

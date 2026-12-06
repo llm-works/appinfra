@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime
+from appinfra.runtime import Runtime, this_task
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 from tests.helpers.wait import wait_until
@@ -46,6 +46,12 @@ DUE = 30.0
 def _ping_handler() -> dict[str, str]:
     """Readiness route. Module-level for picklability under spawn."""
     return {"status": "ok"}
+
+
+async def _startup_until_stopped(_app: Any) -> None:
+    """A startup callback held until the child's task is told to stop: uvicorn
+    binds after it, so the child serves no port before the stop."""
+    await this_task().token.stopped()
 
 
 async def _never_shuts_down(_app: Any) -> None:
@@ -221,8 +227,13 @@ class TestStop:
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """stop() from another thread while start_subprocess() waits for the
-        server: the start fails and no child is left running."""
-        server = _build_server(rt).build()
+        server: the start fails and no child is left running. The child's
+        startup is held until the stop, so it cannot serve first."""
+        server = (
+            _build_server(rt)
+            .with_on_startup(_startup_until_stopped, name="hold")
+            .build()
+        )
         launched = threading.Event()
         launch = server._launch  # Private: the start of a run, to stop after
 
