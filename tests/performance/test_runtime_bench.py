@@ -27,7 +27,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Chan, Runtime
+from appinfra.runtime import Chan, Promise, Runtime
 from appinfra.runtime.bench import (
     bytes_per,
     loop_cost,
@@ -66,6 +66,9 @@ PRIVATE_CEILING = 12 * 2**20
 # What a channel only made and closed may cost, as a done signal is: its own
 # slots and lock, no containers until it is used
 CHAN_CEILING = 400
+# What a settled Promise may cost: itself, its channel and the one value kept,
+# with no queue for it
+PROMISE_CEILING = 600
 # Seconds of wall time over which idle CPU is measured: long enough to catch two
 # wakeups of a receive that polled every 0.1 s
 IDLE_WINDOW = 0.2
@@ -170,6 +173,18 @@ class TestChanCost:
 
         print(f"\na Chan(0) made and closed ({TASKS:,}): {size:,.0f} B each")
         assert size <= CHAN_CEILING, f"{size:,.0f} B per channel"
+
+    def test_memory_per_settled_promise(self):
+        def settled() -> list[Promise[int]]:
+            promises: list[Promise[int]] = [Promise() for _ in range(TASKS)]
+            for promise in promises:
+                promise.settle(1)
+            return promises
+
+        size, _ = bytes_per(settled, TASKS)
+
+        print(f"\na settled Promise ({TASKS:,}): {size:,.0f} B each")
+        assert size <= PROMISE_CEILING, f"{size:,.0f} B per promise"
 
 
 class TestThreadCost:

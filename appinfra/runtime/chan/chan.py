@@ -596,26 +596,34 @@ class _KeepingChan(Chan[T]):
     For send and receive only: iterating it would never end, a select() on it
     is untested, and close() is ignored."""
 
-    __slots__ = ()
+    __slots__ = ("_held",)
 
     def __init__(self) -> None:
         """A channel holding no value yet."""
         super().__init__(1)
+        # The value kept, with its number in the send order; the buffer, a
+        # queue, is never used
+        self._held: tuple[int, T] | None = None
+
+    def __len__(self) -> int:
+        """1 once a value is kept, else 0."""
+        with self._lock:
+            return 0 if self._held is None else 1
 
     def _put(self, value: T) -> bool:
         """Keep *value* and hand it to every waiting receiver, unless one is
         kept already; never has the sender wait."""
-        if not self._buffer:
+        if self._held is None:
             seq = self._number()
-            self._buffered().append((seq, value))
+            self._held = (seq, value)
             while (receiver := _first(self._receivers)) is not None:
                 self._hand(receiver, value, seq)
         return True
 
     def _take(self) -> tuple[bool, Any, int]:
         """(True, the value kept, 1), or (False, None, 0) to wait."""
-        if self._buffer:
-            seq, value = self._buffer[0]
+        if self._held is not None:
+            seq, value = self._held
             return True, value, seq
         return False, None, 0
 
