@@ -84,6 +84,7 @@ class Record:
     children: list[Record] = field(default_factory=list)  # kept while it lives
     state: State = State.CREATED
     launched: bool = False  # its task was spawned
+    began: bool = False  # its task was heard from: it runs, or ran
     task: Task | None = None  # its task, if the manager spawned it
     waiting_on: str | None = None  # the dependency it waits for, if any
     told: bool = False  # asked to stop

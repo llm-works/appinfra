@@ -13,9 +13,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, Runtime
-from appinfra.service import Services, State
+from appinfra.runtime import Chan, Runtime, TaskDone
+from appinfra.service import AsyncService, Services, State
 from appinfra.service.errors import SetupError
+from appinfra.service.manager import Manager
 from tests.helpers.service.probes import DUE, Deaf, Probe, Sick
 
 
@@ -110,6 +111,48 @@ class TestLost:
             ("service lost", "kid"),
             ("service lost", "parent"),
         ]
+
+
+class ReturnsOnceItsKidRuns(AsyncService):
+    """Spawns *kid*, and returns once *steps* says the kid's run began."""
+
+    def __init__(self, lg: Logger, kid: Probe, steps: Chan[str]) -> None:
+        self._lg, self._kid, self._steps = lg, kid, steps
+
+    @property
+    def name(self) -> str:
+        return "parent"
+
+    async def run(self) -> None:
+        await self.aspawn(self._kid)
+        while await self._steps.arecv(DUE) != "kid run":
+            pass
+
+
+def test_a_childs_end_heard_after_its_parents_is_still_its_own(
+    watched, lg, monkeypatch
+):
+    """An async parent's end may reach the manager before its child's: the
+    child leaves as its task ended all the same, its failure logged."""
+    services, manager_lg = watched
+    heard, held = Manager._task_ended, []
+
+    def parent_first(manager: Manager, end: TaskDone) -> None:
+        name = end.name or ""
+        if name.startswith("kid"):
+            held.append(end)
+            return
+        heard(manager, end)
+        if name.startswith("parent"):
+            for late in held:
+                heard(manager, late)
+
+    monkeypatch.setattr(Manager, "_task_ended", parent_first)
+    steps: Chan[str] = Chan(None)
+    kid = Probe(lg, "kid", value=ValueError("boom"), steps=steps)
+    services.spawn(ReturnsOnceItsKidRuns(lg, kid, steps)).result(DUE)
+    services.close()  # every message before it is handled
+    assert warnings(manager_lg) == [("service failed", "kid")]
 
 
 def test_a_failing_close_does_not_replace_the_blocks_error(lg, monkeypatch):

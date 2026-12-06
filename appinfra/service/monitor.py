@@ -24,9 +24,9 @@ from .state import State
 
 @dataclass(frozen=True)
 class HealthConfig:
-    """How each process's monitor probes the services starting there."""
+    """How a monitor probes the services starting under it."""
 
-    tasks: int = 1  # monitor tasks per process, sharing the probes
+    tasks: int = 1  # tasks per monitor, sharing the probes
     interval: float = 0.1  # seconds between two probes of one service
 
     def __post_init__(self) -> None:
@@ -53,16 +53,16 @@ class Unwatch(NamedTuple):
     service: Service
 
 
-# This process's monitor: set in the task that starts it, and copied by every
-# task spawned from there, a Scheduler worker's jobs included
+# The monitor of the calling task: set in the task that starts it, and copied by
+# every task spawned from there, a Scheduler worker's jobs included
 _MONITOR: contextvars.ContextVar[Chan[Watch | Unwatch]] = contextvars.ContextVar(
     "appinfra_service_monitor"
 )
 
 
 def start_monitor(config: HealthConfig) -> None:
-    """Start this process's monitor as children of the calling task, and
-    publish it to the tasks that task spawns from now on."""
+    """Start a monitor as children of the calling task, and publish it to the
+    tasks that task spawns from now on."""
     watches: Chan[Watch | Unwatch] = Chan(None, process=False)
     owner = this_task()
     for _ in range(config.tasks):
@@ -71,7 +71,7 @@ def start_monitor(config: HealthConfig) -> None:
 
 
 def watch(service: Service, key: int, inbox: Chan[Any]) -> None:
-    """Have this process's monitor probe *service*; never waits.
+    """Have the calling task's monitor probe *service*; never waits.
 
     Raises:
         RuntimeError: If the process has no monitor.
@@ -87,7 +87,7 @@ def watch(service: Service, key: int, inbox: Chan[Any]) -> None:
 
 
 def unwatch(service: Service) -> None:
-    """Have this process's monitor drop *service*; never waits."""
+    """Have the calling task's monitor drop *service*; never waits."""
     watches = _MONITOR.get(None)
     if watches is not None:
         watches.send(Unwatch(service))

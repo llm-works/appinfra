@@ -189,6 +189,7 @@ class Manager:
         record = self._find(key, reply)
         if record is None:
             return
+        record.began = True
         if record.left or record.told:
             self._answer(reply, error=StoppedError(NEVER_STARTED))
         elif self._registry.is_waiting(record):
@@ -239,7 +240,10 @@ class Manager:
     def moved(self, key: int, state: State) -> None:
         """A task reached *state*; one told to stop stays STOPPING."""
         record = self._registry.live(key)
-        if record is None or record.told:
+        if record is None:
+            return
+        record.began = True
+        if record.told:
             return
         record.state = state
         if state == State.RUNNING:
@@ -300,14 +304,13 @@ class Manager:
             self._next_stop()
 
     def _leave_with(self, children: list[Record]) -> None:
-        """Children still in as their parent leaves leave too, stopped. A run
-        waits for every task it spawned, whose end came first: one still in was
-        taken in as the run's spawn() was cut short, and has no task; or its
-        parent was lost, and its task is stopped with the parent's."""
+        """Children whose task was never heard from leave as their parent does:
+        taken in as its run's spawn() was cut short, or stopped before their
+        first step, no end of theirs comes. One that began leaves by its own
+        task's end, which may come after its parent's."""
         for child in children:
-            if not child.left:
-                never = child.state == State.CREATED
-                error = StoppedError(NEVER_STARTED) if never else StoppedError()
+            if not (child.left or child.began):
+                error = StoppedError(NEVER_STARTED)
                 self._leave(child, State.STOPPED, None, error)
 
     def _log_failure(self, record: Record, error: BaseException | None) -> None:

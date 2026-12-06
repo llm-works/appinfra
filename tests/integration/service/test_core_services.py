@@ -248,9 +248,10 @@ class TestOutcomes:
 
 class TestRefusals:
     def test_a_handle_is_not_made_by_hand(self):
-        """It comes from spawn(): TypeError."""
+        """It comes from spawn(): TypeError, and no public name makes one."""
         with pytest.raises(TypeError, match="comes from spawn"):
             Handle()
+        assert not hasattr(Handle, "of")
 
     def test_ready_without_a_timeout_waits_until_each_is_up(self, services, lg):
         """As Handle.ready() does: no bound unless one is given."""
@@ -443,17 +444,20 @@ class TestClosing:
         spawn() find the services closed."""
         made: list[Services] = []
         held, built = threading.Event(), threading.Event()
+        waited: list[bool] = []
 
         async def hold_the_loop() -> None:
             held.set()
-            built.wait(DUE)  # the manager's launch waits behind this step
-            wait_until(made[0]._task._t.token.is_set, DUE)
+            # The manager's launch waits behind this step, until it is stopped
+            waited.append(built.wait(DUE))
+            waited.append(wait_until(made[0]._task._t.token.is_set, DUE))
 
         with Runtime(lg) as rt:
             rt.spawn(hold_the_loop)
             assert held.wait(DUE)
             made.append(Services(lg, rt, on=rt, stop_timeout=DUE))
             built.set()
+        assert waited == [True, True]  # the loop was held until the stop
         closing = threading.Thread(target=made[0].close, daemon=True)
         closing.start()
         closing.join(DUE)

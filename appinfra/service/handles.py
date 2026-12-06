@@ -31,7 +31,7 @@ class Handle:
         raise TypeError("a Handle comes from spawn()")
 
     @classmethod
-    def of(
+    def _of(
         cls,
         inbox: Chan[Any],
         key: int,
@@ -39,8 +39,7 @@ class Handle:
         task: Task | None,
         record: Record | None,
     ) -> Handle:
-        """The handle of service *key*: for the spawn() of Services and of a
-        run, not for their callers."""
+        """The handle of service *key*; for the spawn() of Services and of a run."""
         self = object.__new__(cls)
         self._inbox, self._key, self.name = inbox, key, name
         self._task, self._record = task, record

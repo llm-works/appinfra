@@ -21,6 +21,10 @@ _SELF = ("self", "cls")
 # Measures services with appinfra.runtime.bench's tools: not part of the core
 _NOT_CORE = {"appinfra.service.bench"}
 
+# The package's own: what makes a Handle, for its two spawn()s, as Task._of()
+# is the runtime's
+_OWN = {"Handle._of"}
+
 
 def _modules() -> list[ModuleType]:
     """appinfra.service and each of its modules."""
@@ -38,9 +42,12 @@ def _below_runtime(node: ast.ImportFrom, package: str) -> bool:
 
 
 def _private_reach(node: ast.Attribute) -> bool:
-    """True for ``x._name`` where x is not self or cls (dunders excepted)."""
+    """True for ``x._name`` where x is not self or cls (dunders and the
+    package's own excepted)."""
     name = node.attr
     if not name.startswith("_") or (name.startswith("__") and name.endswith("__")):
+        return False
+    if ast.unparse(node) in _OWN:
         return False
     return not (isinstance(node.value, ast.Name) and node.value.id in _SELF)
 

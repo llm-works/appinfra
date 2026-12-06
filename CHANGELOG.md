@@ -32,8 +32,8 @@ For API stability guarantees and deprecation policy, see
 - A running service spawns children (`Service.spawn()`, `aspawn()`) that never outlive its run,
   stopped with it; a child's failure is its own. A service on a thread still running after its
   stop's timeout ends `LOST`: logged and left to itself.
-- A service's `is_healthy()` is probed by one monitor per process, set by `HealthConfig`;
-  `WorkerHooks` starts one in each worker of a `Scheduler`.
+- A service's `is_healthy()` is probed by one monitor per `Services`, set by `HealthConfig`; on
+  a `Scheduler`, by one per worker, which `WorkerHooks` starts.
 - `Service.stopping`: a `StopToken` set before `setup()` and stopped when the service is to
   stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a

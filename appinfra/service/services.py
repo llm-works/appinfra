@@ -61,12 +61,12 @@ class Services:
             CycleError: If its dependencies lead back to it.
         """
         record = self._ask(Op.SPAWN, service)
-        return Handle.of(self._inbox, record.key, record.name, None, record)
+        return Handle._of(self._inbox, record.key, record.name, None, record)
 
     async def aspawn(self, service: Service) -> Handle:
         """spawn(), awaited."""
         record = await self._aask(Op.SPAWN, service)
-        return Handle.of(self._inbox, record.key, record.name, None, record)
+        return Handle._of(self._inbox, record.key, record.name, None, record)
 
     def _ask(self, op: Op, *args: Any) -> Any:
         """ask() the manager, unless it ended without closing its inbox."""
