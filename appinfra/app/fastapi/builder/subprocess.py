@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Generic, Self, TypeVar
 
-from ....service import Runtime as ServiceRuntime
+from ....runtime import Runtime
 from ..config.ipc import IPCConfig
 
 if TYPE_CHECKING:
@@ -80,11 +80,11 @@ class SubprocessConfigurer(Generic[P]):
         self._parent._ipc_enabled = True
         return self
 
-    def with_runtime(self, runtime: ServiceRuntime) -> Self:
-        """Run the server as a service of *runtime*, a started service
-        Runtime the application owns, alongside its other services; the
-        server's stop() takes it out of the runtime and leaves the runtime
-        running. Without one, the server runs a runtime of its own.
+    def with_runtime(self, runtime: Runtime) -> Self:
+        """Run the server's subprocess as a process task of *runtime*, a
+        started Runtime the application owns; the server's stop() ends the
+        task and leaves the runtime running. Without one, the server runs a
+        runtime of its own.
 
         Returns:
             Self for method chaining
@@ -164,7 +164,8 @@ class SubprocessConfigurer(Generic[P]):
         return self
 
     def with_max_restarts(self, count: int) -> Self:
-        """Restart attempts before giving up; 0 means unlimited."""
+        """Restarts in a row before giving up, counted again once a run
+        serves; 0 means unlimited."""
         self._parent._api.max_restarts = count
         return self
 

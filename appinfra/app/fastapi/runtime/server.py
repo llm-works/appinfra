@@ -7,24 +7,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
-from typing import TYPE_CHECKING, Any
+import functools
+import time
+from typing import Any
 
-from ....runtime import Chan, StoppedError, TaskProcess, TaskStopError
-from ....service import Restarter, RestartPolicy, RunError, Runner
-from ....service import Runtime as ServiceRuntime
+from ....log import Logger
+from ....runtime import Chan, Runtime, StoppedError, Task, TaskProcess, TaskStopError
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
-from .adapter import LifecycleCallbackDefinition
+from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
+from .child import check_config, serve
 from .ipc import Request
-from .service import UvicornService
+from .supervisor import Restarts, Supervisor
 
 # Seconds start_subprocess() waits for the server to come up
 START_TIMEOUT = 30.0
-
-if TYPE_CHECKING:
-    from ....log import Logger
-    from .adapter import FastAPIAdapter
 
 # Guard imports for optional dependency
 try:
@@ -67,9 +64,8 @@ class Server:
 
     Supports two modes:
     1. Direct mode: uvicorn.run() in current process (blocking)
-    2. Subprocess mode: uvicorn in a process of its own with Chan IPC
-       (non-blocking), run as an isolated service of a service Runtime: the
-       runtime restarts it under its restart policy and escalates its stop.
+    2. Subprocess mode: uvicorn in a process task of an appinfra Runtime, with
+       Chan IPC (non-blocking), started again after a crash as configured.
 
     Mode is determined by whether a requests Chan is given at construction.
 
@@ -95,19 +91,19 @@ class Server:
         config: ApiConfig,
         adapter: FastAPIAdapter,
         requests: Chan[Request] | None = None,
-        runtime: ServiceRuntime | None = None,
+        runtime: Runtime | None = None,
     ) -> None:
         """
         Initialize server.
 
         Args:
-            lg: Logger for queue-based subprocess logging
+            lg: Logger instance
             name: Server name (for logging)
             config: API configuration
             adapter: FastAPI adapter with route/middleware definitions
             requests: The Chan the subprocess's IPC requests arrive
                 on (enables subprocess mode)
-            runtime: A started service Runtime to run the subprocess in, the
+            runtime: A started Runtime to run the subprocess on, the
                 application's; None: start_subprocess() starts one of its
                 own, which stop() stops
 
@@ -126,11 +122,9 @@ class Server:
         self._lg = lg
         self._runtime = runtime
         # The runtime start_subprocess() started, when none was given
-        self._own_runtime: ServiceRuntime | None = None
-        self._runner: Runner | None = None
-        self._restarter: Restarter | None = None  # restarts the subprocess
-        self._service: UvicornService | None = None
-        # Set by stop(): a start still spawning stops the runner it gets
+        self._own_runtime: Runtime | None = None
+        self._supervisor: Supervisor | None = None  # the latest start's
+        # Set by stop(): a start still under way stops the runs it made
         self._stop_asked = False
         self._app: FastAPI | None = None
 
@@ -148,12 +142,14 @@ class Server:
     def port(self) -> int:
         """The port the server listens on.
 
-        In subprocess mode, the port the subprocess bound, once start_subprocess() has
-        returned: with port 0 in the config, the one the OS picked. Otherwise the
-        configured port.
+        In subprocess mode, the port the current run bound, once
+        start_subprocess() has returned (with port 0 in the config, the one
+        the OS picked); while no run serves, the configured port: 0 for an
+        OS-picked one. Otherwise the configured port.
         """
-        if self._service is not None and self._service.bound_port:
-            return self._service.bound_port
+        supervisor = self._supervisor
+        if supervisor is not None and supervisor.port:
+            return supervisor.port
         return self._config.port
 
     @property
@@ -174,13 +170,18 @@ class Server:
         return self._requests is not None
 
     @property
+    def subprocess_name(self) -> str:
+        """The name of the subprocess's task: it names its errors and logs."""
+        return f"uvicorn-{self._name}"
+
+    @property
     def process(self) -> TaskProcess | None:
         """The subprocess of the current run, or None while none runs (before
         start_subprocess(), between a crash and its restart, after stop()).
         A restart runs a new one: read it when needed. Held on to, it still
         gives the ended child's detail, its exit code included."""
-        runner = self._current()
-        task = None if runner is None else runner.task
+        supervisor = self._supervisor
+        task = None if supervisor is None else supervisor.task
         return None if task is None else task.process
 
     @property
@@ -207,27 +208,28 @@ class Server:
         Start server (blocking).
 
         In direct mode: calls uvicorn.run() directly.
-        In subprocess mode: starts the subprocess and blocks until it has
-        left its runtime for good: stopped, ended cleanly, or failed with no
-        restart left.
+        In subprocess mode: starts the subprocess and blocks until it will
+        not run again: stopped, ended cleanly, or failed with no restart left.
 
         Raises:
             Exception: In subprocess mode, what the server failed with, once
-                it has no restart left (see Runner.result()).
+                it has no restart left.
         """
-        if self.is_subprocess_mode:
-            self.start_subprocess()
-            try:
-                # None: a stop() from another thread came in between, and
-                # ended the server already
-                restarter = self._restarter
-                if restarter is not None:
-                    with contextlib.suppress(StoppedError):  # a stop() ended it
-                        restarter.wait()
-            finally:  # Ctrl-C included; a runtime of its own stops too
-                self.stop()
-        else:
+        if not self.is_subprocess_mode:
             self._run_direct()
+            return
+        self.start_subprocess()
+        try:
+            # None: a stop() from another thread came in between, and ended
+            # the server already
+            supervisor = self._supervisor
+            if supervisor is not None:
+                with contextlib.suppress(StoppedError):  # a stop() ended it
+                    supervisor.wait()
+        except BaseException:  # Ctrl-C included; a runtime of its own stops too
+            self._stop_after_failure()
+            raise
+        self.stop()
 
     def _validate_subprocess_mode(self) -> None:
         """Validate that subprocess mode can be started."""
@@ -236,100 +238,87 @@ class Server:
                 "start_subprocess() requires subprocess mode. "
                 "Configure IPC with .subprocess.with_ipc() first."
             )
-        runner = self._current()
-        restarter = self._restarter
-        # Supervised: running, or waiting out a restart's backoff with no runner
-        supervised = restarter is not None and restarter.active
-        if supervised or (runner is not None and self._in_runtime(runner)):
+        supervisor = self._supervisor
+        # Running, or waiting out a restart's delay
+        if supervisor is not None and supervisor.running:
             raise RuntimeError("Server subprocess is already running")
 
-    def _current(self) -> Runner | None:
-        """The runner of the subprocess's latest run: a restart's is new."""
-        restarter = self._restarter
-        latest = None if restarter is None else restarter.runner
-        return self._runner if latest is None or self._runner is None else latest
-
-    def _in_runtime(self, runner: Runner) -> bool:
-        """Whether *runner* is still in its runtime. The runtime's own answer;
-        one that has stopped holds none."""
-        runtime = self._own_runtime if self._own_runtime is not None else self._runtime
-        if runtime is None:
-            return False
-        return runtime.services.get(runner.name) is runner
-
-    def _start_runtime(self) -> ServiceRuntime:
-        """The runtime to run the subprocess in: the one given, else one of
+    def _start_runtime(self) -> Runtime:
+        """The runtime to run the subprocess on: the one given, else one of
         the server's own, started on first use."""
         if self._runtime is not None:
             return self._runtime
         if self._own_runtime is None:
-            runtime = ServiceRuntime(self._lg, name=f"{self._name}-server")
+            runtime = Runtime(self._lg)
             runtime.start()
             self._own_runtime = runtime
         return self._own_runtime
 
-    def _make_service(self, runtime: ServiceRuntime) -> UvicornService:
-        """A UvicornService for a new start, its shared port made from the
-        context *runtime*'s children start in."""
-        if self._config.ipc is None:
-            self._config.ipc = IPCConfig()
-        return UvicornService(
-            lg=self._lg,
-            server_name=self._name,
-            adapter=self._adapter,
-            config=self._config,
-            context=runtime.process_context,
-            requests=self._requests,
+    def _restarts(self) -> Restarts:
+        """The configured restarts; ApiConfig's 0 max_restarts is no limit."""
+        return Restarts(
+            enabled=self._config.auto_restart,
+            limit=self._config.max_restarts,
+            delay=self._config.restart_delay,
         )
 
-    def _restart_policy(self) -> RestartPolicy:
-        """The configured restarts: a fixed delay between attempts."""
-        return RestartPolicy(
-            # ApiConfig documents 0 as unlimited; RestartPolicy's 0 means no restarts
-            max_retries=self._config.max_restarts or sys.maxsize,
-            backoff=self._config.restart_delay,
-            backoff_multiplier=1.0,
-            restart_on_failure=self._config.auto_restart,
-        )
+    def _launch(self, rt: Runtime, events: Chan[Any]) -> Task:
+        """Start a run of the subprocess on *rt*: it sends the port it serves
+        on, then its end, on *events*."""
+        name = self.subprocess_name
+        args = (name, self._adapter, self._config, self._requests, events)
+        return rt.spawn(serve, *args, name=name, process=True, done=events)
 
     def start_subprocess(self) -> None:
         """
         Start the server in its subprocess (non-blocking): returns once it
-        serves. The runtime restarts it after a crash, as configured; read
+        serves. A run that fails is started again, as configured; read
         ``port``, ``pid`` and ``process`` for the current run.
 
         Raises:
             RuntimeError: If not in subprocess mode or already running
             ConfigError: If the configuration cannot run in a subprocess
-            SetupError, HealthTimeoutError: If it does not come up; the
-                server is stopped then
-            RunError: If stop() was called while it started
+            StartError: If the subprocess ended before it served, stop() was
+                called while it started, or it did not serve in time
+                (StartTimeoutError, also a TimeoutError); the server is
+                stopped then
             RuntimeError: In a coroutine, before anything starts: run it with
                 asyncio.to_thread() there
         """
         _refuse_on_a_loop("start_subprocess")
         self._validate_subprocess_mode()
+        check_config(self._config)
+        if self._config.ipc is None:
+            self._config.ipc = IPCConfig()
         self._stop_asked = False
-        runtime = self._start_runtime()
         try:
-            service = self._make_service(runtime)  # ConfigError: a bad config
-            self._service = service
-            self._restarter = Restarter(runtime, self._restart_policy())
-            self._runner = self._restarter.spawn(
-                service, isolate=True, hooks=(service.on_run_state,)
-            )
-            # Set before stop() reads _runner, read after it is set: a stop()
-            # from another thread during spawn() is seen on one side or both
-            if self._stop_asked:
-                raise RunError(self._name, "stopped while starting")
-            runtime.ready(self._runner, timeout=START_TIMEOUT)
+            self._supervise(self._start_runtime())
         except BaseException:  # Ctrl-C included: nothing is left running
-            try:
-                self.stop()
-            except TaskStopError as e:  # the start's failure is the one raised
-                self._lg.warning("tasks did not stop", extra={"exception": e})
+            self._stop_after_failure()
             raise
         self._log_started()
+
+    def _stop_after_failure(self) -> None:
+        """Stop, as another exception propagates: a stop that fails is logged,
+        that exception being the one raised."""
+        try:
+            self.stop()
+        # A child that outlived its kill, or a task its runtime's
+        except (TaskStopError, TimeoutError) as e:
+            self._lg.warning("tasks did not stop", extra={"exception": e})
+
+    def _supervise(self, rt: Runtime) -> None:
+        """Start the subprocess's first run on *rt*, under a new supervisor."""
+        launch = functools.partial(self._launch, rt)
+        supervisor = Supervisor(
+            self._lg, rt, self.subprocess_name, launch, self._restarts()
+        )
+        # Set before stop() reads it, read after it is set: a stop() from
+        # another thread during the start is seen on one side or both
+        self._supervisor = supervisor
+        if self._stop_asked:
+            supervisor.stop(0)
+        supervisor.start(START_TIMEOUT)
 
     def _log_started(self) -> None:
         """Log that the server serves in its subprocess, and where."""
@@ -348,8 +337,8 @@ class Server:
         Gracefully stop the server.
 
         Stops the subprocess and waits up to ``timeout`` for it to exit; one
-        still running then is killed. A runtime of the server's own is
-        stopped too; a given one keeps running.
+        still running then is killed, and waited for up to 5s more. A runtime
+        of the server's own is stopped too; a given one keeps running.
 
         Args:
             timeout: Seconds to wait for graceful shutdown
@@ -366,59 +355,32 @@ class Server:
         _refuse_on_a_loop("stop")
         if timeout < 0:
             raise ValueError(f"timeout must not be negative, got {timeout}")
+        deadline = time.monotonic() + timeout
         self._stop_asked = True
-        if self._restarter is not None:
-            self._restarter.stop_restarts()
-        runtime = self._own_runtime if self._own_runtime is not None else self._runtime
-        current = self._current()
-        runner = current if current is not None else self._spawned(runtime)
-        self._runner = None
-        self._restarter = None  # supervision ends here; its backoff, at once
+        supervisor = self._supervisor
         own, self._own_runtime = self._own_runtime, None
         failed = True
         try:
-            # No runtime: a stop() during the start stopped the server's own,
-            # and the runner with it
-            if runner is not None and runtime is not None:
-                self._stop_runner(runtime, runner, timeout, keep=own is None)
+            if supervisor is not None:
+                self._lg.debug("stopping server...", extra={"server": self._name})
+                supervisor.stop(timeout)
+                self._lg.info("server stopped", extra={"server": self._name})
             failed = False
         finally:
-            if own is not None:  # it takes a runner it could not stop with it
-                self._stop_own(own, timeout, failed)
+            if own is not None:  # it kills a subprocess its stop could not end
+                left = max(0.0, deadline - time.monotonic())
+                self._stop_own(own, left, failed)
 
-    def _stop_own(self, own: ServiceRuntime, timeout: float, failed: bool) -> None:
-        """Stop the server's own runtime; after a *failed* stop of its runner,
-        a task left running is logged, that failure being the one raised."""
+    def _stop_own(self, own: Runtime, timeout: float, failed: bool) -> None:
+        """Stop the server's own runtime; after a *failed* stop of the
+        subprocess, a task left running is logged, that failure being the one
+        raised."""
         try:
             own.shutdown(timeout=timeout)
         except TaskStopError as e:
             if not failed:
                 raise
             self._lg.warning("tasks did not stop", extra={"exception": e})
-
-    def _stop_runner(
-        self, runtime: ServiceRuntime, runner: Runner, timeout: float, keep: bool
-    ) -> None:
-        """Stop *runner* in *runtime*; if that fails and *keep* is set, hold on
-        to it, so that a later stop() tries again."""
-        self._lg.debug("stopping server...", extra={"server": self._name})
-        try:
-            runtime.stop_service(runner, timeout=timeout)
-        except BaseException:
-            if keep:
-                self._runner = runner
-            raise
-        self._lg.info("server stopped", extra={"server": self._name})
-
-    def _spawned(self, runtime: ServiceRuntime | None) -> Runner | None:
-        """The runner of a spawn() that did not return: an interrupt ended its
-        wait for the reply after *runtime* took the service. None when the
-        runtime holds no runner of this server's service."""
-        service = self._service
-        if runtime is None or service is None:
-            return None
-        runner = runtime.services.get(service.name)
-        return runner if runner is not None and runner.service is service else None
 
     def _run_direct(self) -> None:
         """Run uvicorn directly in current process (blocking)."""

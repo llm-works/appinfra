@@ -78,7 +78,7 @@ from .config.ipc import IPCConfig
 from .config.uvicorn import UvicornConfig
 
 # Error classes are always available
-from .errors import CallbackError, ConfigError
+from .errors import CallbackError, ConfigError, StartError, StartTimeoutError
 from .ratelimit import RateLimiter, RateLimitMiddleware, TokenBucketLimiter
 
 _INSTALL_MSG = "FastAPI is not installed. Install with: pip install appinfra[fastapi]"
@@ -153,6 +153,8 @@ __all__ = [
     # Errors (always available)
     "CallbackError",
     "ConfigError",
+    "StartError",
+    "StartTimeoutError",
     # Subprocess factory wrapper (always available)
     "Lazy",
 ]

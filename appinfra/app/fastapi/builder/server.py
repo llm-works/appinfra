@@ -21,8 +21,7 @@ if TYPE_CHECKING:
 
 from dataclasses import replace
 
-from ....runtime import Chan, Lazy
-from ....service import Runtime as ServiceRuntime
+from ....runtime import Chan, Lazy, Runtime
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from ..runtime.adapter import (
@@ -120,8 +119,8 @@ class ServerBuilder:
         self._api = ApiConfig()
         # Set by subprocess.with_ipc(): build() makes the requests Chan
         self._ipc_enabled = False
-        # The service Runtime the server spawns into; None: one of its own
-        self._runtime: ServiceRuntime | None = None
+        # The Runtime the server's subprocess runs on; None: one of its own
+        self._runtime: Runtime | None = None
         self._defs = ServerDefinitions()
 
     # Direct configuration methods

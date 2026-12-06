@@ -8,7 +8,6 @@ reply comes back on."""
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -16,11 +15,11 @@ import pytest
 import requests
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan
+from appinfra.runtime import Chan, Runtime
 from appinfra.runtime.chan import ClosedError
-from appinfra.service import Runtime, State
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
+from tests.helpers.wait import wait_until
 
 
 def _fastapi_available() -> bool:
@@ -81,7 +80,7 @@ async def _impatient_handler(data: str, request: Request) -> dict[str, Any]:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(Logger(NAME), name="test")
+    runtime = Runtime(Logger(NAME))
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=10.0)
@@ -147,17 +146,6 @@ def _get(server: Any, path: str) -> requests.Response:
     return requests.get(f"http://127.0.0.1:{server.port}{path}", timeout=DUE)
 
 
-def _until(condition: Callable[[], bool]) -> bool:
-    """Whether *condition* holds before DUE, for a change nothing signals
-    here: a frame crossing from the child. The deadline is the failure path."""
-    deadline = time.monotonic() + DUE
-    while not condition():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.01)
-    return True
-
-
 class TestSubmit:
     def test_a_route_submits_and_the_parent_replies(self, rt: Runtime) -> None:
         server = _start(rt)
@@ -205,7 +193,7 @@ class TestRuns:
         asking = threading.Thread(target=lambda: got.append(_get(server, "/failing/x")))
         asking.start()
         try:
-            assert _until(lambda: len(server.requests) == 1)
+            assert wait_until(lambda: len(server.requests) == 1, DUE)
         finally:
             server.stop(timeout=5.0)
             asking.join(DUE)
@@ -216,17 +204,13 @@ class TestRuns:
         server = _start(rt, restart_delay=0.1)
         serving = _Serving(server.requests, _echo)
         try:
-            name = f"uvicorn-{NAME}"
-            runner = rt.services[name]
+            first = server.pid
             process = server.process
             assert process is not None
             crash(process)
-            # A restart is a new runner, RUNNING once it serves
-            assert _until(
-                lambda: (
-                    rt.services.get(name) not in (None, runner)
-                    and rt.services[name].state == State.RUNNING
-                )
+            # A restart is a new child, its port known once it serves
+            assert wait_until(
+                lambda: server.pid not in (None, first) and server.port != 0, DUE
             )
             wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=DUE)
             assert _get(server, "/echo/again").json() == {"result": "processed:again"}
