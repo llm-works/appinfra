@@ -153,8 +153,8 @@ def _checks_health(service: Service) -> bool:
 
 
 def _up_now(service: Service, key: int, inbox: Chan[Any]) -> bool:
-    """True if the service is up at once; else the process's monitor probes it
-    and reports it up."""
+    """True if the service is up at once; else its monitor probes it and
+    reports it up."""
     if not _checks_health(service):
         return True
     watch(service, key, inbox)
@@ -258,7 +258,7 @@ class ChildSpawner:
         )
         with _CHILD_TASKS_LOCK:
             _CHILD_TASKS[child] = task
-        return Handle.of(self._inbox, key, child.name, task, None)
+        return Handle._of(self._inbox, key, child.name, task, None)
 
 
 def _on_a_loop() -> bool:

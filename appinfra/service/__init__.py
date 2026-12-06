@@ -8,7 +8,7 @@
   its ``depends_on`` run; one manager task keeps their state
 - Handle: a spawned service, as its caller or the run that spawned it holds it
 - WorkerHooks: a Scheduler's hooks for services on its workers; HealthConfig,
-  how each process's monitor probes health checks
+  how a monitor probes health checks
 
 Usage:
     with Runtime(lg) as rt:

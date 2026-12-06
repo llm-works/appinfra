@@ -210,7 +210,7 @@ The checks run on one monitor per `Services`, or per worker of a `Scheduler`, se
 `Services(health=)` or by `WorkerHooks(health)`; with a `Scheduler`, `Services(health=)` is
 refused. Each starting service registers with its monitor, and it probes
 each every `HealthConfig.interval` seconds until the check holds, raises, or the service stops.
-No service has a task for its check. `HealthConfig(tasks=N)` gives a process N monitor tasks
+No service has a task for its check. `HealthConfig(tasks=N)` gives a monitor N tasks
 sharing the probes, so a slow check holds back only its share. A check is a readiness probe: once
 a service is `RUNNING`, it is not probed again.
 
@@ -280,6 +280,6 @@ requests Chan crosses into the worker with the service, each reply Chan inside i
 - `Services` - Runs services on a spawner, in dependency order, and stops them in order
 - `Handle` - A spawned service: state, ready(), result(), stop(), and their awaited twins
 - `WorkerHooks` - Scheduler hooks starting a health monitor in each worker
-- `HealthConfig` - Monitor tasks per process, and seconds between two probes of a service
+- `HealthConfig` - Tasks per monitor, and seconds between two probes of a service
 - `StopToken` - One-way stop signal; every service's `self.stopping`
 - `State` - State enum
