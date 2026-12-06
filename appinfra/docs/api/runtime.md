@@ -847,6 +847,7 @@ def serve(listener: Listener) -> None:
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost and dropped from `tasks`
+- a lost task, whoever killed it, is not waited for by a later close
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 

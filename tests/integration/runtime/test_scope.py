@@ -132,6 +132,21 @@ class TestClose:
             release.set()
         assert task.join(DUE)
 
+    def test_a_task_lost_before_the_close_is_not_waited_for(self, rt: Runtime) -> None:
+        """Whoever killed it: here, not the scope."""
+        entered, release = threading.Event(), threading.Event()
+        scope = Scope(rt)
+        task = scope.spawn(stubborn, entered, release)
+        try:
+            assert entered.wait(DUE)
+            assert task.kill().lost
+            assert scope.tasks == ()
+            assert scope.close(0)
+            assert asyncio.run(scope.aclose(0))
+        finally:
+            release.set()
+        assert task.join(DUE)
+
     def test_async_with_kills_what_ignores_its_stop(self, rt: Runtime) -> None:
         entered, release = threading.Event(), threading.Event()
 

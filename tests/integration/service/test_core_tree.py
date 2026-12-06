@@ -576,6 +576,17 @@ class TestTree:
         services.spawn(LooksAtItsKid(lg, "p", log, (leaf(lg, "k", log),)))
         assert sorted(lines(log, 2)) == ["k up", "kid running"]
 
+    def test_a_lost_child_does_not_hold_its_parent_up(self, services, lg, log):
+        """The parent complies with its stop, its lost child still running."""
+        release: Chan[Any] = Chan(2)
+        parent = services.spawn(LosesItsKid(lg, "p", log, Deaf(lg, "kid", release)))
+        try:
+            assert lines(log, 1) == [STILL_RUNS]
+            parent.stop(DUE / 3)  # well before the kid gives up by itself
+            assert parent.state == State.STOPPED
+        finally:
+            release.send(None)
+
     def test_a_lost_child_is_not_spawned_again_while_it_runs(self, services, lg, log):
         """Two runs of one object would share its token and its state."""
         release: Chan[Any] = Chan(2)

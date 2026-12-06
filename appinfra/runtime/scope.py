@@ -63,10 +63,11 @@ class Scope:
 
     @property
     def tasks(self) -> tuple[Task, ...]:
-        """The tasks still running, in spawn order."""
+        """The tasks still running, in spawn order; a lost one is not among them."""
         with self._lock:
             # One marked ended is dropped by its wake just after: not running
-            return tuple(task for task in self._live.values() if task.alive())
+            live = self._live.values()
+            return tuple(task for task in live if task.alive() and not task.lost)
 
     def spawn(
         self,
