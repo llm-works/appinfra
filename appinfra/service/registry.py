@@ -7,9 +7,7 @@ from __future__ import annotations
 
 import graphlib
 import itertools
-import weakref
 
-from ..runtime import Task
 from .base import AsyncService, ScheduledService, Service
 from .errors import CycleError
 from .facts import new_facts, state_of
@@ -24,10 +22,6 @@ class Registry:
         self._keys = itertools.count(1)
         self._names: dict[str, Record] = {}  # by name, until each has left
         self._live: dict[int, Record] = {}  # by key, until each has left
-        # A lost service's task: not taken in again while its thread runs
-        self._lost: weakref.WeakKeyDictionary[Service, Task] = (
-            weakref.WeakKeyDictionary()
-        )
         self._waiting: dict[Record, None] = {}  # on dependencies, in order
         # Each parent's live children: absent for a service with none
         self._children: dict[Record, dict[Record, None]] = {}
@@ -39,10 +33,6 @@ class Registry:
             return wrong_kind
         if service.name in self._names:
             return ValueError(f"service '{service.name}' is running already")
-        left_running = self._lost.get(service)
-        if left_running is not None and left_running.alive():
-            # Two runs of one object would share its token and its state
-            return ValueError(f"service '{service.name}' was lost, and still runs")
         found = self._cycle(service)
         return None if found is None else CycleError(found)
 
@@ -111,11 +101,6 @@ class Registry:
         for root in users:
             users[root].discard(root)  # what it and its children need of each other
         return users
-
-    def lose(self, record: Record) -> None:
-        """Remember that *record*'s service was left running on its thread."""
-        if record.task is not None:
-            self._lost[record.service] = record.task
 
     def live(self, key: int) -> Record | None:
         """The record of service *key*, unless it has left."""

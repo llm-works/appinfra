@@ -27,10 +27,11 @@ from .base import AsyncService, Service
 from .errors import HealthCheckError, SetupError
 from .facts import state_of
 from .handles import awaited
-from .lifecycle import run_async, run_sync, still_runs
+from .lifecycle import run_async, run_sync
 from .messages import Admitted, Call, Op, Record, Reply, key_of, task_name
 from .monitor import HealthConfig, start_monitor
 from .registry import Registry
+from .running import runs_as, still_runs
 from .state import State, Verdict
 from .verdicts import (
     NEVER_STARTED,
@@ -179,7 +180,8 @@ class Manager:
         """Why *service* may not be taken in; None if it may."""
         if self._closing is not None:
             return NotRunningError("services are stopping")
-        # A lost child's object, on the runtime: its thread is in this process
+        # An earlier run of the object that left with its task still alive:
+        # lost on its thread, or killed and not yet ended
         return self._registry.refusal(service) or still_runs(service)
 
     def _launch(self, record: Record) -> None:
@@ -277,6 +279,9 @@ class Manager:
             return
         if record.task is not None:  # a child's task is its parent's run's
             record.task.kill()
+            # Its name is free from now on, and its object not: until the
+            # task has ended. A child's is remembered by the run that spawned it
+            runs_as(record.service, record.task)
         for child in self._registry.children(record):
             self._give_up(child)
         # Judged by what the service is, not by Task.lost: a Scheduler's job
@@ -284,7 +289,6 @@ class Manager:
         if isinstance(record.service, AsyncService):
             self._leave(record, State.STOPPED, None, StoppedError())
         else:
-            self._registry.lose(record)
             self._lg.warning("service lost", extra={"service": record.name})
             self._leave(record, State.LOST, None, lost(record))
 

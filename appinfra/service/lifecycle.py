@@ -10,40 +10,22 @@ import asyncio
 import contextvars
 import functools
 import threading
-import weakref
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from ..runtime import Chan, Promise, Scope, StoppedError, Task, this_task
+from ..runtime import Chan, Promise, Scope, StoppedError, this_task
 from .base import _SPAWNER, AsyncService, Service
 from .errors import HealthCheckError, RunError, SetupError
 from .facts import Facts
 from .handles import Handle
 from .messages import Admitted, Op, aask, ask, atell, task_name, tell
 from .monitor import Watching, watch
+from .running import runs_as, still_runs
 from .state import State, Verdict
 from .verdicts import NEVER_STARTED
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
 _MAKING_A_SCOPE = threading.Lock()
-
-# Each child's task in this process, by its service. One alive after the
-# service left was lost: its thread still uses the object
-_CHILD_TASKS: weakref.WeakKeyDictionary[Service, Task] = weakref.WeakKeyDictionary()
-_CHILD_TASKS_LOCK = threading.Lock()
-
-
-def still_runs(service: Service) -> ValueError | None:
-    """Why *service* may not run again in this process: the task of an earlier
-    run of it as a child has not ended. Two runs of one object would share its
-    token and its state."""
-    with _CHILD_TASKS_LOCK:
-        earlier = _CHILD_TASKS.get(service)
-    if earlier is None or not earlier.alive():
-        return None
-    return ValueError(
-        f"service '{service.name}' still runs: its earlier run has not ended"
-    )
 
 
 def run_sync(
@@ -279,8 +261,7 @@ class ChildSpawner:
         task = self._children().spawn(
             job, child, facts, self._inbox, go, name=name, done=self._inbox
         )
-        with _CHILD_TASKS_LOCK:
-            _CHILD_TASKS[child] = task
+        runs_as(child, task)
         # Not home: the run may be in a worker, its facts copies
         return Handle._of(self._inbox, facts, task, home=False)
 

@@ -697,7 +697,7 @@ class TestOverdueStop:
             handle.ready(DUE)
             with pytest.raises(TimeoutError):
                 handle.stop(0)
-            with pytest.raises(ValueError, match="was lost, and still runs"):
+            with pytest.raises(ValueError, match="'a' still runs"):
                 services.spawn(deaf)
         finally:
             release.send(None)

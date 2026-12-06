@@ -20,7 +20,7 @@ import pytest
 
 from appinfra.log import Logger
 from appinfra.runtime import Chan, NotRunningError, Runtime, StoppedError
-from appinfra.service import AsyncService, Service, Services
+from appinfra.service import AsyncService, Service, Services, running
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.manager import Manager
 from appinfra.service.messages import Record
@@ -347,6 +347,35 @@ class LosesItsKid(Service):
 STILL_RUNS = "refused: service 'kid' still runs: its earlier run has not ended"
 
 
+class RunsKidsThatFail(Service):
+    """Spawns *count* kids one after another, each failing; logs "kids gone",
+    then parks until stopped."""
+
+    def __init__(self, lg: Logger, log: Chan[str], count: int) -> None:
+        self._lg, self._log, self._count = lg, log, count
+
+    @property
+    def name(self) -> str:
+        return "p"
+
+    def run(self) -> None:
+        for _ in range(self._count):
+            child = self.spawn(Fails(self._lg, "kid"))
+            with contextlib.suppress(RuntimeError):
+                child.result(DUE)
+        self._log.send("kids gone")
+        self.stopping.wait()
+
+
+class Equal(Node):
+    """Equal to every other of its kind, and so not hashable."""
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Equal)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
 def lines(log: Chan[str], n: int) -> list[str]:
     """The next *n* lines on *log*."""
     return [log.recv(DUE) for _ in range(n)]
@@ -433,6 +462,14 @@ class TestTree:
         assert sorted(lines(log, 2)) == ["k up", "p up"]
         parent.stop(DUE)
         assert lines(log, 2) == ["k torn", "p torn"]
+
+    def test_a_service_that_defines_equality_runs_as_any_other(self, services, lg, log):
+        """Not hashable: a service is told apart by what it is, at the top and
+        as a child."""
+        parent = services.spawn(Equal(lg, "p", log, (Equal(lg, "k", log),)))
+        assert sorted(lines(log, 2)) == ["k up", "p up"]
+        parent.stop(DUE)
+        assert parent.state == State.STOPPED
 
     def test_a_failing_child_leaves_its_parent_running(self, services, lg, log):
         """The parent sees the kid's error; it runs on."""
@@ -646,6 +683,16 @@ def test_a_childs_handle_works_after_its_parent_left(lg, log):
         gc.collect()  # the manager's records of both, held by nothing else
         check(kept[0])
     check(kept[0])  # and once the services have closed
+
+
+def test_nothing_is_kept_of_children_that_have_ended(lg, log):
+    """On the runtime, whose process the children's tasks are in: a run that
+    spawns children for as long as it lives holds none that failed."""
+    before = running.count()
+    with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+        services.spawn(RunsKidsThatFail(lg, log, 20))
+        assert lines(log, 1) == ["kids gone"]
+        assert running.count() == before
 
 
 def test_a_stop_of_a_parent_is_a_stop_of_its_children(lg, log):
