@@ -28,16 +28,14 @@ from .lifecycle import run_async, run_sync, still_runs
 from .messages import Call, Op, Record, Reply, key_of, task_name
 from .monitor import HealthConfig, start_monitor
 from .registry import Registry
-from .state import State
+from .state import State, Verdict
 from .verdicts import (
     NEVER_STARTED,
-    came_up,
     final,
     lost,
-    not_ended,
     not_stopped,
     not_up,
-    startup_error,
+    up_as_it_left,
 )
 
 
@@ -126,6 +124,8 @@ class Manager:
         for record in self._registry.records():
             for reply in record.replies():
                 self._answer(reply, error=error)
+            record.up.fail(error)  # no verdict will come: no wait is left on either
+            record.ended.fail(error)
 
     def _after(self, delay: float, fn: Callable[[], None]) -> None:
         """Have *fn* called *delay* seconds on, as a message: on the manager's
@@ -168,7 +168,8 @@ class Manager:
         self._answer(reply, record)
 
     def admit(self, parent_key: int, service: Service, reply: Reply) -> None:
-        """Take in a child its parent's run spawns; answer with its key."""
+        """Take in a child its parent's run spawns; answer with its key and
+        the promises of its coming up and of its end."""
         parent = self._registry.live(parent_key)
         refusal = self._refusal(service)
         if parent is None or parent.told:
@@ -182,7 +183,7 @@ class Manager:
         # it waits for a dependency, the task asks when to begin: see go()
         record.launched = True
         parent.children.append(record)
-        self._answer(reply, record.key)
+        self._answer(reply, (record.key, record.up, record.ended))
 
     def go(self, key: int, reply: Reply) -> None:
         """A child's task asks to begin: answered once its dependencies run."""
@@ -247,9 +248,7 @@ class Manager:
             return
         record.state = state
         if state == State.RUNNING:
-            for reply in record.on_up:
-                self._answer(reply, record.state)
-            record.on_up.clear()
+            record.up.settle(Verdict(state, None, None))
             self._release()
 
     def unhealthy(self, key: int, error: BaseException) -> None:
@@ -292,12 +291,10 @@ class Manager:
         record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)
-        for reply in record.on_result:
-            self._answer(reply, result, record.raised_error())
+        record.up.settle(up_as_it_left(record))  # ignored if it had come up
+        record.ended.settle(Verdict(state, result, error))
         for reply in record.on_left:
             self._answer(reply)
-        for reply in record.on_up:
-            self._answer_up(reply, record)
         self._refuse_go(record)
         record.replies()
         if record is self._target:
@@ -371,62 +368,21 @@ class Manager:
         self._lg.warning("service lost", extra={"service": record.name})
         self._leave(record, State.LOST, None, lost(record))
 
-    def result(self, key: int, timeout: float | None, reply: Reply) -> None:
-        """Answer with the outcome, now or once the service has left."""
+    def late(self, key: int, timeout: float, reply: Reply) -> None:
+        """A ready() wait of *timeout* seconds ran out: answer with why the
+        service is not up, as an error to raise; None if it is up, or has left,
+        by now."""
         record = self._find(key, reply)
         if record is None:
             return
-        if record.left:
-            self._answer(reply, record.result, record.raised_error())
-            return
-        self._await(record.on_result, reply, timeout, not_ended(record))
-
-    def ready(self, key: int, timeout: float | None, reply: Reply) -> None:
-        """Answer once the service has come up or left."""
-        record = self._find(key, reply)
-        if record is None:
-            return
-        if record.left or record.state == State.RUNNING:
-            self._answer_up(reply, record)
-            return
-        why = functools.partial(not_up, record)
-        self._await(record.on_up, reply, timeout, why)
+        settled = record.left or record.state == State.RUNNING
+        self._answer(reply, None if settled else not_up(record, timeout))
 
     def look(self, key: int, reply: Reply) -> None:
         """Answer with the service's state."""
         record = self._find(key, reply)
         if record is not None:
             self._answer(reply, record.state)
-
-    def _await(
-        self,
-        due: list[Reply],
-        reply: Reply,
-        timeout: float | None,
-        why: Callable[[float], Exception],
-    ) -> None:
-        """Keep *reply* in *due*; if still there at *timeout*, answer it with
-        why(timeout)."""
-        due.append(reply)
-        if timeout is not None:
-            judge = functools.partial(why, timeout)  # judged as it expires
-            expire = functools.partial(self._expire, due, reply, judge)
-            self._after(timeout, expire)
-
-    def _expire(
-        self, due: list[Reply], reply: Reply, why: Callable[[], Exception]
-    ) -> None:
-        """Answer *reply* with why(), unless it was answered already."""
-        if reply in due:
-            due.remove(reply)
-            self._answer(reply, error=why())
-
-    def _answer_up(self, reply: Reply, record: Record) -> None:
-        """Answer a ready() wait: the state if the service came up, else why not."""
-        if came_up(record):
-            self._answer(reply, record.state)
-        else:
-            self._answer(reply, error=startup_error(record))
 
     def _tell(self, record: Record) -> None:
         """Ask *record*'s service to stop; one not started yet leaves at once."""

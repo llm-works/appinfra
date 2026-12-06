@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, final
 
-from ..runtime import Chan, NotRunningError, Task
+from ..runtime import Chan, Promise, Task
 from .messages import Op, Record, aask, ask
-from .state import State
+from .state import State, Verdict
 
 
 @final
@@ -19,7 +20,11 @@ class Handle:
     The ``a``-prefixed methods are the same, awaited on an event loop.
     """
 
-    __slots__ = ("_inbox", "_key", "_task", "_record", "name")
+    __slots__ = ("_ended", "_inbox", "_key", "_task", "_record", "_up", "name")
+    # Settled by the manager as the service comes up and as it leaves: what
+    # ready() and result() wait on, here
+    _up: Promise[Verdict]
+    _ended: Promise[Verdict]
     _inbox: Chan[Any]
     _key: int
     _task: Task | None  # set by the run that spawned it: stopped from there
@@ -38,11 +43,14 @@ class Handle:
         name: str,
         task: Task | None,
         record: Record | None,
+        up: Promise[Verdict],
+        ended: Promise[Verdict],
     ) -> Handle:
         """The handle of service *key*; for the spawn() of Services and of a run."""
         self = object.__new__(cls)
         self._inbox, self._key, self.name = inbox, key, name
         self._task, self._record = task, record
+        self._up, self._ended = up, ended
         return self
 
     @property
@@ -63,23 +71,22 @@ class Handle:
     def result(self, timeout: float | None = None) -> Any:
         """Wait until the service has left; return what its run returned, or raise
         what it failed with (StoppedError if it was stopped). Read after the
-        services have closed too, by a handle of the manager's process."""
+        services have closed too.
+
+        Raises:
+            TimeoutError: If it has not left by *timeout*.
+            NotRunningError: If the services closed with it still running.
+        """
         check_timeout(timeout)
         try:
-            return ask(self._inbox, Op.RESULT, self._key, timeout)
-        except NotRunningError:
-            return self._outcome()
+            verdict = self._ended.wait(timeout)
+        except TimeoutError:
+            raise self._not_ended() from None
+        return verdict.outcome()
 
-    def _outcome(self) -> Any:
-        """The outcome of a service that has left, from its record; the
-        services having closed, NotRunningError if there is none to read."""
-        record = self._record
-        if record is None or not record.left:
-            raise NotRunningError("services are closed") from None
-        error = record.raised_error()
-        if error is not None:
-            raise error
-        return record.result
+    def _not_ended(self) -> TimeoutError:
+        """Why a wait for the service's end ran out."""
+        return TimeoutError(f"service '{self.name}' has not ended")
 
     def stop(self, timeout: float | None = None) -> None:
         """Stop the service; return once it has left.
@@ -114,16 +121,26 @@ class Handle:
             RunError: If it failed or was stopped while starting.
         """
         check_timeout(timeout)
-        state: State = ask(self._inbox, Op.READY, self._key, timeout)
-        return state
+        try:
+            verdict = self._up.wait(timeout)
+        except TimeoutError:
+            verdict = None
+        if verdict is None:  # asked outside the handler: no TimeoutError chained
+            why = ask(self._inbox, Op.LATE, self._key, timeout)
+            if why is not None:
+                raise why
+            verdict = self._up.wait()  # it settled meanwhile
+        verdict.outcome()
+        return verdict.state
 
     async def aresult(self, timeout: float | None = None) -> Any:
         """result(), awaited."""
         check_timeout(timeout)
         try:
-            return await aask(self._inbox, Op.RESULT, self._key, timeout)
-        except NotRunningError:
-            return self._outcome()
+            verdict = await _awaited(self._ended, timeout)
+        except TimeoutError:
+            raise self._not_ended() from None
+        return verdict.outcome()
 
     async def astop(self, timeout: float | None = None) -> None:
         """stop(), awaited."""
@@ -139,8 +156,31 @@ class Handle:
     async def aready(self, timeout: float | None = None) -> State:
         """ready(), awaited."""
         check_timeout(timeout)
-        state: State = await aask(self._inbox, Op.READY, self._key, timeout)
-        return state
+        try:
+            verdict = await _awaited(self._up, timeout)
+        except TimeoutError:
+            verdict = None
+        if verdict is None:
+            why = await aask(self._inbox, Op.LATE, self._key, timeout)
+            if why is not None:
+                raise why
+            verdict = await self._up  # it settled meanwhile
+        verdict.outcome()
+        return verdict.state
+
+
+async def _awaited(promise: Promise[Verdict], timeout: float | None) -> Verdict:
+    """*promise*'s value, awaited up to *timeout* seconds; TimeoutError past it."""
+    if timeout is None:
+        return await promise
+    if timeout == 0:
+        # asyncio.wait_for(…, 0) may give up before its first step: read at
+        # once where that is allowed, which a copy from another process is not
+        try:
+            return promise.wait(0)
+        except RuntimeError:
+            pass
+    return await asyncio.wait_for(promise, timeout)
 
 
 def check_timeout(timeout: float | None) -> None:

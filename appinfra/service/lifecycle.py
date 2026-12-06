@@ -14,13 +14,13 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from ..runtime import Chan, Scope, StoppedError, Task, this_task
+from ..runtime import Chan, Promise, Scope, StoppedError, Task, this_task
 from .base import _SPAWNER, AsyncService, Service
 from .errors import RunError, SetupError
 from .handles import Handle
 from .messages import Op, aask, ask, atell, task_name, tell
 from .monitor import unwatch, watch
-from .state import State
+from .state import State, Verdict
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
 _MAKING_A_SCOPE = threading.Lock()
@@ -221,9 +221,9 @@ class ChildSpawner:
                 "spawn() would block the event loop; await aspawn() there"
             )
         self._check(child)
-        key = ask(self._inbox, Op.ADMIT, self._key, child)
+        key, up, ended = ask(self._inbox, Op.ADMIT, self._key, child)
         try:
-            return self._start(child, key)
+            return self._start(child, key, up, ended)
         except Exception as e:
             tell(self._inbox, Op.UNSPAWNED, key, e)
             raise
@@ -231,9 +231,9 @@ class ChildSpawner:
     async def aspawn(self, child: Service) -> Handle:
         """spawn(), awaited on the event loop."""
         self._check(child)
-        key = await aask(self._inbox, Op.ADMIT, self._key, child)
+        key, up, ended = await aask(self._inbox, Op.ADMIT, self._key, child)
         try:
-            return self._start(child, key)
+            return self._start(child, key, up, ended)
         except Exception as e:
             await atell(self._inbox, Op.UNSPAWNED, key, e)
             raise
@@ -248,7 +248,9 @@ class ChildSpawner:
         if running is not None:
             raise running
 
-    def _start(self, child: Service, key: int) -> Handle:
+    def _start(
+        self, child: Service, key: int, up: Promise[Verdict], ended: Promise[Verdict]
+    ) -> Handle:
         """Spawn *child*'s lifecycle as a child task of the run."""
         job = run_async if isinstance(child, AsyncService) else run_sync
         name = task_name(child.name, key)
@@ -258,7 +260,7 @@ class ChildSpawner:
         )
         with _CHILD_TASKS_LOCK:
             _CHILD_TASKS[child] = task
-        return Handle._of(self._inbox, key, child.name, task, None)
+        return Handle._of(self._inbox, key, child.name, task, None, up, ended)
 
 
 def _on_a_loop() -> bool:

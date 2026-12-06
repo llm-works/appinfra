@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 from ..runtime import StoppedError, TaskDone
 from .errors import (
     DependencyNotRunningError,
@@ -16,7 +14,7 @@ from .errors import (
     SetupError,
 )
 from .messages import Record
-from .state import State
+from .state import State, Verdict
 
 # What a service stopped while it waited for its dependencies ends with
 NEVER_STARTED = "stopped before it started"
@@ -33,9 +31,12 @@ def final(record: Record, end: TaskDone) -> tuple[State, BaseException | None]:
     return State.FAILED, end.error
 
 
-def came_up(record: Record) -> bool:
-    """True if a ready() wait on *record* is answered with its state."""
-    return record.state in (State.RUNNING, State.DONE)
+def up_as_it_left(record: Record) -> Verdict:
+    """What *record*'s ``up`` is settled with as it leaves without having come
+    up: DONE if its run returned, else why it did not come up."""
+    if record.state == State.DONE:
+        return Verdict(State.DONE, None, None)
+    return Verdict(record.state, None, startup_error(record))
 
 
 def startup_error(record: Record) -> BaseException:
@@ -48,11 +49,6 @@ def startup_error(record: Record) -> BaseException:
     failure = RunError(record.name, f"exited during startup: {error}")
     failure.__cause__ = error
     return failure
-
-
-def not_ended(record: Record) -> Callable[[float], Exception]:
-    """Why a wait for *record*'s end ran out."""
-    return lambda _timeout: TimeoutError(f"service '{record.name}' has not ended")
 
 
 def not_stopped(record: Record, timeout: float) -> Exception:

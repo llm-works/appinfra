@@ -10,9 +10,9 @@ from enum import StrEnum
 from types import TracebackType
 from typing import Any, NamedTuple
 
-from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Task
+from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Promise, Task
 from .base import Service
-from .state import State
+from .state import State, Verdict
 
 # The reply a request carries: answered by the manager, which never waits for it
 Reply = ChanReply[Any]
@@ -26,8 +26,7 @@ class Op(StrEnum):
     ADMIT = "admit"
     GO = "go"
     STOP = "stop"
-    RESULT = "result"
-    READY = "ready"
+    LATE = "late"
     LOOK = "look"
     SHUTDOWN = "shutdown"
     # Reports from a service's task: nothing is answered
@@ -95,11 +94,13 @@ class Record:
     # The error's traceback as it left: each raise of it starts from there,
     # where raising the one object again and again would grow it
     error_tb: TracebackType | None = None
-    # Replies due once it has left: with its outcome, or with nothing (a stop)
-    on_result: list[Reply] = field(default_factory=list)
+    # Settled as it comes up, or as it leaves without having: what every wait
+    # for it to be up reads, in any process
+    up: Promise[Verdict] = field(default_factory=Promise)
+    # Settled as it leaves: what every wait for its end reads
+    ended: Promise[Verdict] = field(default_factory=Promise)
+    # Replies due once it has left (a stop)
     on_left: list[Reply] = field(default_factory=list)
-    # Replies due once it has come up, or has left
-    on_up: list[Reply] = field(default_factory=list)
     # A child's task, waiting to begin: due once its dependencies run
     on_go: list[Reply] = field(default_factory=list)
 
@@ -109,7 +110,7 @@ class Record:
 
     def replies(self) -> list[Reply]:
         """Every reply still due, taken out of the record."""
-        waits = (self.on_result, self.on_left, self.on_up, self.on_go)
+        waits = (self.on_left, self.on_go)
         due = [reply for wait in waits for reply in wait]
         for wait in waits:  # emptied, not replaced: a deadline holds its list
             wait.clear()

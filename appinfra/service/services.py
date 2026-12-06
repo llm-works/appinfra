@@ -15,7 +15,7 @@ from ..runtime import Chan, NotRunningError, Runtime, Scheduler, Spawner, Task
 from .base import Service
 from .handles import Handle, check_timeout
 from .manager import Manager
-from .messages import Op, aask, ask
+from .messages import Op, Record, aask, ask
 from .monitor import DEFAULT_HEALTH, HealthConfig
 
 
@@ -61,12 +61,12 @@ class Services:
             CycleError: If its dependencies lead back to it.
         """
         record = self._ask(Op.SPAWN, service)
-        return Handle._of(self._inbox, record.key, record.name, None, record)
+        return _handle(self._inbox, record)
 
     async def aspawn(self, service: Service) -> Handle:
         """spawn(), awaited."""
         record = await self._aask(Op.SPAWN, service)
-        return Handle._of(self._inbox, record.key, record.name, None, record)
+        return _handle(self._inbox, record)
 
     def _ask(self, op: Op, *args: Any) -> Any:
         """ask() the manager, unless it ended without closing its inbox."""
@@ -157,6 +157,13 @@ class Services:
             self.close()
         except Exception as e:  # the block's error is the one raised
             self._lg.warning("services close failed", extra={"exception": e})
+
+
+def _handle(inbox: Chan[Any], record: Record) -> Handle:
+    """The handle of a service the manager took in, as its record."""
+    return Handle._of(
+        inbox, record.key, record.name, None, record, record.up, record.ended
+    )
 
 
 def _deadline(timeout: float | None) -> float | None:

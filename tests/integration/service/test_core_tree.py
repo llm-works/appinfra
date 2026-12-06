@@ -12,13 +12,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import gc
 import threading
 from typing import Any
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, Runtime, StoppedError
+from appinfra.runtime import Chan, NotRunningError, Runtime, StoppedError
 from appinfra.service import AsyncService, Service, Services
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.manager import Manager
@@ -93,17 +94,19 @@ class AsyncNode(AsyncService):
 
 
 class Fails(Service):
-    """Its run raises."""
+    """Its run raises *error*."""
 
-    def __init__(self, lg: Logger, name: str) -> None:
-        self._lg, self._name = lg, name
+    def __init__(
+        self, lg: Logger, name: str, error: Exception = RuntimeError("kid broke")
+    ) -> None:
+        self._lg, self._name, self._error = lg, name, error
 
     @property
     def name(self) -> str:
         return self._name
 
     def run(self) -> None:
-        raise RuntimeError("kid broke")
+        raise self._error
 
 
 class Watches(Service):
@@ -200,6 +203,46 @@ class AwaitsItsKids(AsyncService):
         await parked.astop(DUE)  # returns once the kid has left
         await self._log.asend("parked stopped")
         await asyncio.Event().wait()
+
+
+class AwaitsWithTimeouts(AsyncService):
+    """aresult() with no timeout and with one of 0, on a kid still running
+    and on one that has left."""
+
+    def __init__(self, lg: Logger, log: Chan[str]) -> None:
+        self._lg, self._log = lg, log
+
+    @property
+    def name(self) -> str:
+        return "awaits"
+
+    async def run(self) -> None:
+        parked = await self.aspawn(leaf(self._lg, "parked", self._log))
+        try:
+            await parked.aresult(0)
+        except TimeoutError as e:
+            await self._log.asend(f"parked: {e}")
+        done = await self.aspawn(Node(self._lg, "done", self._log, returns=True))
+        await self._log.asend(f"no timeout: {await done.aresult()}")
+        await self._log.asend(f"at once: {await done.aresult(0)}")
+        await asyncio.Event().wait()
+
+
+class KeepsItsKidsHandle(Service):
+    """Spawns *kid*, puts its handle in *kept*, waits for it to end, and returns."""
+
+    def __init__(self, lg: Logger, kid: Service, kept: list[Any]) -> None:
+        self._lg, self._kid, self._kept = lg, kid, kept
+
+    @property
+    def name(self) -> str:
+        return "keeps"
+
+    def run(self) -> str:
+        child = self.spawn(self._kid)
+        self._kept.append(child)
+        child.result(DUE)
+        return "parent done"
 
 
 class SpawnsInSetup(Node):
@@ -366,6 +409,20 @@ class TestTree:
         assert lines(log, 1) == ["kid raised kid broke"]
         assert parent.state == State.RUNNING
 
+    def test_a_childs_own_not_running_error_is_the_one_raised(self, services, lg, log):
+        """What the kid's run raised, not a report that the services closed."""
+        kid = Fails(lg, "k", NotRunningError("mine"))
+        services.spawn(Watches(lg, "p", log, kid, "result"))
+        assert lines(log, 1) == ["kid raised mine"]
+
+    def test_an_async_parent_awaits_results_with_and_without_a_timeout(
+        self, services, lg, log
+    ):
+        services.spawn(AwaitsWithTimeouts(lg, log))
+        seen = lines(log, 6)
+        assert "parked: service 'parked' has not ended" in seen
+        assert seen[-2:] == ["no timeout: done", "at once: done"]
+
     def test_a_child_stopped_alone_leaves_its_parent_running(self, services, lg, log):
         """The kid is STOPPED; the parent runs on."""
         parent = services.spawn(Watches(lg, "p", log, leaf(lg, "k", log), "stop"))
@@ -487,6 +544,20 @@ def test_a_lost_child_is_not_spawned_at_the_top_while_it_runs(lg, log):
         finally:
             release.send(None)
             release.send(None)
+
+
+def test_a_childs_handle_reads_its_result_after_its_parent_left(lg, log):
+    """On the runtime, where the handle can be kept: the outcome is the
+    handle's to read, whatever the manager still holds of the child."""
+    kept: list[Any] = []
+    kid = Node(lg, "kid", log, returns=True)
+    with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+        parent = services.spawn(KeepsItsKidsHandle(lg, kid, kept))
+        assert parent.result(DUE) == "parent done"
+        del parent
+        gc.collect()  # the manager's records of both, held by nothing else
+        assert kept[0].result(DUE) == "done"
+    assert kept[0].result(DUE) == "done"  # and once the services have closed
 
 
 def test_a_child_its_parent_never_started_leaves_with_it(lg, log, monkeypatch):

@@ -174,6 +174,24 @@ class TestOutcomes:
         with pytest.raises(ValueError, match="running already"):
             services.spawn(Probe(lg, "a"))
 
+    def test_a_ready_wait_run_out_as_the_service_came_up_returns_its_state(
+        self, services, lg
+    ):
+        """The wait ran out, and the manager finds the service up by then."""
+        handle = services.spawn(Probe(lg, "a", park=True))
+        handle.ready(DUE)
+        handle._up = LateOnce(handle._up)
+        assert handle.ready(0) == State.RUNNING
+        handle._up = LateOnce(handle._up)
+        assert asyncio.run(handle.aready(0)) == State.RUNNING
+
+    def test_an_awaited_ready_wait_says_why_it_ran_out(self, services, lg):
+        handle = services.spawn(Probe(lg, "a", park=True, deps=("db",)))
+        with pytest.raises(DependencyNotRunningError):
+            asyncio.run(handle.aready(0))
+        with pytest.raises(DependencyNotRunningError):
+            asyncio.run(handle.aready(0.001))  # never up: the outcome is not timed
+
     def test_a_result_wait_on_a_running_service_times_out(self, services, lg):
         handle = services.spawn(Probe(lg, "a", park=True))
         with pytest.raises(TimeoutError, match="'a' has not ended"):
@@ -229,20 +247,15 @@ class TestOutcomes:
     def test_a_timed_wait_passing_after_its_answer_is_ignored(
         self, services, lg, monkeypatch
     ):
-        """A result() deadline passing once the service has left answered it
+        """A stop() deadline passing once the service has left answered it
         leaves the manager running."""
         deadlines: list[Callable[[], None]] = []
         monkeypatch.setattr(Manager, "_after", lambda _, __, fn: deadlines.append(fn))
         handle = services.spawn(Probe(lg, "a", park=True))
-        outcome: list[BaseException] = []
-        waiter = threading.Thread(target=_record_result, args=(handle, outcome))
-        waiter.start()
-        assert wait_until(lambda: len(deadlines) == 1, DUE)  # result() is due
+        handle.ready(DUE)
         handle.stop(DUE)
-        waiter.join(DUE)
-        assert isinstance(outcome[0], StoppedError)
-        for fn in deadlines:  # the result() deadline, and the stop()'s
-            services._inbox.send(Deadline(fn))
+        assert len(deadlines) == 1
+        services._inbox.send(Deadline(deadlines[0]))
         assert services.spawn(Probe(lg, "b", value=42)).result(DUE) == 42
 
 
@@ -484,6 +497,22 @@ class FalsyError(Exception):
 
     def __bool__(self) -> bool:
         return False
+
+
+class LateOnce:
+    """A promise whose first timed read runs out, though it is settled."""
+
+    def __init__(self, promise: Any) -> None:
+        self._promise, self._late = promise, True
+
+    def wait(self, timeout: float | None = None) -> Any:
+        if self._late:
+            self._late = False
+            raise TimeoutError
+        return self._promise.wait(timeout)
+
+    def __await__(self) -> Any:
+        return self._promise.__await__()
 
 
 def _record_result(handle: Any, outcome: list[BaseException]) -> None:
