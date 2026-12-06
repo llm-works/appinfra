@@ -7,8 +7,10 @@ patched task: no process, thread or loop is started."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -279,6 +281,72 @@ class TestSyncJobs:
         sync.close(stop)
         assert reported(events) == [(7, None, StoppedError)]
         assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
+
+
+async def acoroutine() -> None:
+    """A coroutine function, for a job a policy put on the sync lane."""
+
+
+def followed(sync: _SyncJobs) -> MagicMock:
+    """Start a coroutine job, 7, on *sync*; returns the spawner its follower
+    was spawned on, which runs nothing."""
+    spawner = MagicMock()
+    with patch.object(worker, "this_task", return_value=spawner):
+        sync.start((7, acoroutine, (), None))
+    return spawner
+
+
+def follow(sync: _SyncJobs, *, cancelled: bool) -> None:
+    """Run job 7's follower on a loop, awaiting a job that never ends; with
+    *cancelled*, cancel the follower as it awaits, else run it to its first
+    step only."""
+
+    async def run() -> None:
+        job = asyncio.get_running_loop().create_future()
+        follower = asyncio.ensure_future(sync._follow(7, cast(Any, job)))  # Private
+        await asyncio.sleep(0)  # a yield: the follower takes its first step
+        if not cancelled:
+            assert follower.done()
+            return
+        follower.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await follower
+
+    asyncio.run(run())
+
+
+class TestFollowedJobs:
+    def test_a_follower_cancelled_as_it_awaits_still_counts_its_job(self) -> None:
+        """Its own cancel ends it before the job does: the job is counted as
+        ended all the same, so the end goes once the sync jobs are closed."""
+        sync, _, _, ends = sync_jobs()
+        followed(sync)
+        follow(sync, cancelled=True)
+        sync.close(None)
+        assert [c.args[0].error for c in ends.send.call_args_list] == [None]
+
+    def test_the_workers_stop_ends_a_job_whose_follower_has_not_begun(self) -> None:
+        """A follower whose stop comes before its first step is never run:
+        the stop ends its job as stopped, and the follower, if it runs after
+        all, finds the job ended and reports nothing more."""
+        sync, _, events, ends = sync_jobs()
+        followed(sync)
+        stop = StoppedError("task stopped")
+        sync.close(stop)
+        assert reported(events) == [(7, None, StoppedError)]
+        assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
+        follow(sync, cancelled=False)
+        assert len(events.send.call_args_list) == 1
+
+    def test_a_follower_the_runtime_refuses_cancels_its_job(self) -> None:
+        """The job, started, is not left running once reported as failed."""
+        sync, running, events, _ = sync_jobs()
+        spawner = MagicMock()
+        spawner.spawn.side_effect = RuntimeError("no more tasks")
+        with patch.object(worker, "this_task", return_value=spawner):
+            sync.start((7, acoroutine, (), None))
+        assert running.spawn.return_value.cancel.mock_calls == [call()]
+        assert reported(events) == [(7, None, RuntimeError)]
 
 
 class Records(SchedulerHooks):

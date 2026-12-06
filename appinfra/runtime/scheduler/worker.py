@@ -217,6 +217,9 @@ class _SyncJobs:
         self._lock = threading.Lock()  # guards everything below
         # Started, the call not begun yet: a cancel then ends the job here
         self._unbegun: set[int] = set()
+        # Coroutine functions' jobs whose follower has not begun: the worker's
+        # stop then ends the job here, as it may keep the follower from running
+        self._unfollowed: set[int] = set()
         self._left = 0  # started, not reported yet
         self._closed = False
         self._error: BaseException | None = None  # what the end carries
@@ -234,24 +237,27 @@ class _SyncJobs:
         try:
             task = self._running.spawn(jid, self._call, (jid, fn, args), own)
         except Exception as e:
-            self._drop(jid, e)
+            self._drop(jid, e, self._unbegun)
             return
         if task is None:
-            self._drop(jid, StoppedError(f"job {jid} was cancelled"))
+            self._drop(jid, StoppedError(f"job {jid} was cancelled"), self._unbegun)
 
     def drop(self, jid: int) -> bool:
         """End job *jid*, cancelled or killed, as cancelled if its call has not
         begun, which it then never does; False if it has, or if *jid* is not a
         sync job here."""
-        return self._drop(jid, StoppedError(f"job {jid} was cancelled"))
+        cancelled = StoppedError(f"job {jid} was cancelled")
+        return self._drop(jid, cancelled, self._unbegun)
 
     def close(self, error: BaseException | None) -> None:
         """No job comes after: once none is left, the end is sent, with
         *error*. With an *error*, the jobs not begun end as stopped."""
-        with self._lock:
-            unbegun = list(self._unbegun) if error is not None else []
-        for jid in unbegun:
-            self._drop(jid, StoppedError(f"job {jid} was stopped"))
+        if error is not None:
+            for among in (self._unbegun, self._unfollowed):
+                with self._lock:
+                    unbegun = list(among)
+                for jid in unbegun:
+                    self._drop(jid, StoppedError(f"job {jid} was stopped"), among)
         with self._lock:
             if self._closed:
                 return
@@ -264,43 +270,56 @@ class _SyncJobs:
         jid = job[0]
         with self._lock:
             self._left += 1
+            self._unfollowed.add(jid)
+        task: Task | None = None
         try:
             task = self._running.spawn(*job)
             if task is None:
                 raise StoppedError(f"job {jid} was cancelled")
             this_task().spawn(self._follow, jid, task)
         except Exception as e:
-            self._done(jid, None, e)
+            if task is not None:  # Not left running, reported as ended
+                task.cancel()
+            self._drop(jid, e, self._unfollowed)
 
     @uninterrupted
     async def _follow(self, jid: int, task: Task) -> None:
-        """Await job *jid*'s task, and report its outcome."""
-        result, error = await _outcome_of(task)
-        self._running.finish(jid)
+        """Await job *jid*'s task, and report its outcome, unless the job was
+        ended before."""
+        if not self._claim(jid, self._unfollowed):
+            return
         try:
+            try:
+                result, error = await _outcome_of(task)
+            finally:
+                self._running.finish(jid)
             await _areport(self._events, jid, result, error)
-        finally:
+        finally:  # Its own cancel too: the job is counted as ended
             self._reported()
 
     def _call(self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         """Job *jid*'s task, on its thread: call it and report the outcome,
         unless it was dropped before."""
-        with self._lock:
-            if jid not in self._unbegun:
-                return
-            self._unbegun.discard(jid)
+        if not self._claim(jid, self._unbegun):
+            return
         try:
             result, error = fn(*args), None
         except BaseException as e:  # The job's outcome, not this thread's
             result, error = None, e
         self._done(jid, result, error)
 
-    def _drop(self, jid: int, error: BaseException) -> bool:
-        """Report job *jid* ended with *error*, if its call has not begun."""
+    def _claim(self, jid: int, among: set[int]) -> bool:
+        """Take *jid* out of *among*; False if it was not there."""
         with self._lock:
-            if jid not in self._unbegun:
+            if jid not in among:
                 return False
-            self._unbegun.discard(jid)
+            among.discard(jid)
+            return True
+
+    def _drop(self, jid: int, error: BaseException, among: set[int]) -> bool:
+        """Report job *jid* ended with *error*, if it is still in *among*."""
+        if not self._claim(jid, among):
+            return False
         self._done(jid, None, error)
         return True
 
