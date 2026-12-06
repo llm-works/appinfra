@@ -908,6 +908,10 @@ otherwise. Each method answers from the `SchedulerLoad` it is given, at once: it
 runtime's loop thread, `lane()` on the spawning thread. A worker a policy retires gets no more
 jobs, drains what it has, and exits; `place()` returning a worker without a free slot is refused.
 
+A known limit: `place()` is given the job's lane and the load, never the job. A policy cannot
+place by a job's function or its arguments, to keep the jobs of one key on one worker, say. The
+one choice a job has is `process=True`, a worker of its own.
+
 ```python
 class OneWorker(SchedulerPolicy):
     """Every job on one worker, however busy."""
