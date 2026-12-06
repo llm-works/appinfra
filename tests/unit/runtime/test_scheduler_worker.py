@@ -62,14 +62,14 @@ def ended(*ends: TaskDone) -> MagicMock:
 CONTROL_ID = 99
 
 
-def control() -> tuple[int, MagicMock]:
-    """The control task's id and the worker's sync jobs, as _wait_for() takes them."""
-    return CONTROL_ID, MagicMock(spec=_SyncJobs)
-
-
 def control_end(error: BaseException | None) -> TaskDone:
     """The control task's end as it comes on the channel."""
     return TaskDone(task_id=CONTROL_ID, name=None, result=None, error=error)
+
+
+def wait_for(chan: MagicMock, runners: int, token: StopToken) -> StoppedError | None:
+    """_wait_for() with the control task's id, its sync jobs a mock."""
+    return _wait_for(chan, runners, token, CONTROL_ID, MagicMock(spec=_SyncJobs))
 
 
 class TestWaitFor:
@@ -79,19 +79,26 @@ class TestWaitFor:
         sync jobs' own end, counted as a runner's."""
         stop = StoppedError("the control task was stopped")
         chan = ended(control_end(stop), end(StoppedError("the sync jobs stopped")))
-        ids_and_sync = control()
-        assert (
-            str(_wait_for(chan, 1, stopped(), ids_and_sync)) == "the sync jobs stopped"
-        )
-        assert ids_and_sync[1].close.mock_calls == [call(stop)]
+        sync = MagicMock(spec=_SyncJobs)
+        returned = _wait_for(chan, 1, stopped(), CONTROL_ID, sync)
+        assert str(returned) == "the sync jobs stopped"
+        assert sync.close.mock_calls == [call(stop)]
         assert chan.recv.call_count == 2
+
+    def test_a_control_task_failing_ends_the_wait_with_its_error(self) -> None:
+        """Not the worker's stop: a failure, as a runner's. The jobs it would
+        have started or stopped are its worker's, which fails with them."""
+        chan = ended(control_end(ValueError("control failed")), end())
+        with pytest.raises(ValueError, match="control failed"):
+            wait_for(chan, 1, running())
+        assert chan.recv.call_count == 1
 
     def test_a_control_task_that_returned_closes_them_with_why(self) -> None:
         """It returns only once its Chan is closed: no job comes any more."""
         chan = ended(control_end(None), end())
-        ids_and_sync = control()
-        assert _wait_for(chan, 1, running(), ids_and_sync) is None
-        (error,) = ids_and_sync[1].close.call_args.args
+        sync = MagicMock(spec=_SyncJobs)
+        assert _wait_for(chan, 1, running(), CONTROL_ID, sync) is None
+        (error,) = sync.close.call_args.args
         assert isinstance(error, RuntimeError)
 
     def test_a_runner_failing_ends_the_wait_with_its_error(self) -> None:
@@ -100,7 +107,7 @@ class TestWaitFor:
         end."""
         chan = ended(end(ValueError("runner failed")))
         with pytest.raises(ValueError, match="runner failed"):
-            _wait_for(chan, 3, running(), control())
+            wait_for(chan, 3, running())
         assert chan.recv.call_count == 1
 
     def test_a_runner_ending_as_stopped_does_not_end_the_wait(self) -> None:
@@ -112,7 +119,7 @@ class TestWaitFor:
             end(),
             end(StoppedError("the last runner was stopped")),
         )
-        stop = _wait_for(chan, 3, stopped(), control())
+        stop = wait_for(chan, 3, stopped())
         assert str(stop) == "the first runner was stopped"
         assert chan.recv.call_count == 3
 
@@ -121,7 +128,7 @@ class TestWaitFor:
         stopped by it: a failure as any, the other runners not waited for."""
         chan = ended(end(StoppedError("raised in the runner's receive")))
         with pytest.raises(StoppedError, match="raised in the runner's receive"):
-            _wait_for(chan, 3, running(), control())
+            wait_for(chan, 3, running())
         assert chan.recv.call_count == 1
 
     def test_a_runner_failing_after_one_was_stopped_gives_its_error(self) -> None:
@@ -130,11 +137,11 @@ class TestWaitFor:
             end(ValueError("runner failed")),
         )
         with pytest.raises(ValueError, match="runner failed"):
-            _wait_for(chan, 3, stopped(), control())
+            wait_for(chan, 3, stopped())
 
     def test_runners_that_all_return_raise_nothing(self) -> None:
         chan = ended(end(), end())
-        assert _wait_for(chan, 2, running(), control()) is None
+        assert wait_for(chan, 2, running()) is None
         assert chan.recv.call_count == 2
 
 
@@ -177,6 +184,17 @@ class TestControl:
         assert sync.drop.mock_calls == [call(7), call(8)]
         assert running.mock_calls == []
 
+    def test_a_message_of_an_unknown_kind_fails_it(self) -> None:
+        """Never taken for a cancel: no job is stopped for it."""
+        control = MagicMock()
+        running, sync = MagicMock(spec=_Running), MagicMock(spec=_SyncJobs)
+        sync.drop.return_value = False
+        control.__iter__.return_value = stopped_after(("ping", 7))
+        with pytest.raises(ValueError, match="ping"):
+            _control(control, running, sync)
+        assert running.mock_calls == []
+        assert sync.drop.mock_calls == []
+
     def test_it_starts_the_sync_jobs_sent_and_closes_when_told(self) -> None:
         job = (7, len, ("ab",), None)
         _, sync = controlled((JOB, job), (CLOSE, None))
@@ -192,7 +210,7 @@ def sync_jobs() -> tuple[_SyncJobs, MagicMock, MagicMock, MagicMock]:
 
 def call_of(running: MagicMock) -> None:
     """Make the call the last started job's task would, on its thread."""
-    _, fn, args, _ = running.start.call_args.args[0]
+    _, fn, args, _ = running.spawn.call_args.args
     fn(*args)
 
 
@@ -218,7 +236,7 @@ class TestSyncJobs:
 
     def test_a_job_the_runtime_refuses_fails_with_why(self) -> None:
         sync, running, events, _ = sync_jobs()
-        running.start.side_effect = RuntimeError("no more tasks")
+        running.spawn.side_effect = RuntimeError("no more tasks")
         sync.start((7, len, ("ab",), None))
         assert reported(events) == [(7, None, RuntimeError)]
 

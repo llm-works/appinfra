@@ -322,7 +322,7 @@ class Scheduler:
             return
         try:
             w.send(job.lane, (job.id, fn, args, job.lg_suffix))
-        except TimeoutError:  # A full lane
+        except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:
             self._finish(job, None, e)
