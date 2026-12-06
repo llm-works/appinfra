@@ -123,7 +123,7 @@ class TestService:
                 assert first.startswith("appinfra-rt-"), first
                 assert first.endswith("-health"), first
                 assert first == second
-                services.ready(a, b, timeout=DUE)
+                services.healthy(a, b, timeout=DUE)
 
 
 class TestCas:

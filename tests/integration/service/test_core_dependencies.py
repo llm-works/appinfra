@@ -24,11 +24,11 @@ class TestDependencyFailures:
         api = services.spawn(Probe(lg, "api", park=True, deps=("db",)))
         broken = services.spawn(Probe(lg, "db", setup_error=OSError("no disk")))
         with pytest.raises(SetupError):
-            broken.ready(DUE)
+            broken.healthy(DUE)
         with pytest.raises(DependencyNotRunningError):
-            api.ready(0)
+            api.healthy(0)
         services.spawn(Probe(lg, "db", park=True))
-        assert api.ready(DUE) == State.RUNNING
+        assert api.healthy(DUE) == State.RUNNING
 
     def test_a_dependent_starts_once_all_its_dependencies_run(self, services, lg, log):
         """Spawned first, it sets up only after each of them did."""
@@ -56,10 +56,10 @@ class TestNames:
         """A late stop() through the first run's handle stops nothing."""
         probe = Probe(lg, "a", park=True)
         first = services.spawn(probe)
-        first.ready(DUE)
+        first.healthy(DUE)
         first.stop(DUE)
         second = services.spawn(probe)
-        second.ready(DUE)
+        second.healthy(DUE)
         first.stop(DUE)  # has left: returns at once
         assert second.state == State.RUNNING
 
@@ -83,7 +83,7 @@ class TestCycles:
             services.spawn(Probe(lg, "c", park=True, deps=("a",))),
             services.spawn(Probe(lg, "a", park=True)),
         ]
-        services.ready(*handles, timeout=DUE)
+        services.healthy(*handles, timeout=DUE)
         assert all(handle.state == State.RUNNING for handle in handles)
 
 

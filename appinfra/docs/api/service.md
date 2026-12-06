@@ -19,7 +19,7 @@ Long-lived services, and the manager that runs them on an `appinfra.runtime` spa
 |-------|----------------|
 | `Service`, `AsyncService`, `ScheduledService` | What to run: `setup()`, `run()`, `teardown()` |
 | `Services` | Takes services in, starts each on its spawner once its dependencies run, stops them in order |
-| `Handle` | A spawned service, as its caller holds it: state, `ready()`, `result()`, `stop()` |
+| `Handle` | A spawned service, as its caller holds it: state, `healthy()`, `result()`, `stop()` |
 | `WorkerHooks`, `HealthConfig` | The health monitor in each `Scheduler` worker, and how it probes |
 
 Each service is one task of the spawner given as `on`: an [`appinfra.runtime`](runtime.md)
@@ -70,7 +70,7 @@ if __name__ == "__main__":
     with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=5.0) as services:
         api = services.spawn(Api(lg))  # waits: "database" is not running yet
         services.spawn(Database(lg))  # starts; api starts once it is RUNNING
-        api.ready(timeout=10.0)
+        api.healthy(timeout=10.0)
         # ... services are running ...
     # Leaving the block stops api, then database
 ```
@@ -110,11 +110,11 @@ A stop sets the token, the equivalent of SIGTERM; the service stops itself:
 - **An `AsyncService`** is cancelled at the `await` it is parked on. It does not swallow the
   `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop.
 
-A service that does not stop within its stop's timeout is given up on: a thread one leaves `LOST`
-(its thread is left to itself), an async one is killed and is `STOPPED`. Either has left at that
-moment, its children with it: nothing waits for a `setup()` or `teardown()` still running on a
-thread, or for the kill to take effect. Its name is free at once; its service object is not
-spawned again, with a `ValueError`, until the task of that run has ended.
+A service that does not stop within its stop's timeout is given up on: a thread one leaves
+`ABANDONED` (its thread is left to itself), an async one is killed and is `STOPPED`. Either has
+left at that moment, its children with it: nothing waits for a `setup()` or `teardown()` still
+running on a thread, or for the kill to take effect. Its name is free at once; its service object
+is not spawned again, with a `ValueError`, until the task of that run has ended.
 
 `state` and `result()` agree once a service has left. If the runtime stops before `close()`, the
 services end with it: both raise `NotRunningError` for a service that was still running.
@@ -137,14 +137,14 @@ CREATED → STARTING → RUNNING → STOPPING → STOPPED
 | `STOPPED` | Its run ended on a stop, or it was stopped before it started |
 | `FAILED` | Its setup, run or health check raised |
 | `DONE` | Its run returned by itself; `result()` returns what it returned |
-| `LOST` | On a thread, still running when its stop's timeout ran out |
+| `ABANDONED` | On a thread, still running when its stop's timeout ran out |
 
 A state is never stored: it is worked out, each time it is read, from four things that happen to
 a run at most one time each, in this order of precedence. It is over (ended, or given up on):
 the state it left in. It was asked to stop: `STOPPING`. It is healthy: `RUNNING`. It started:
 `STARTING`. None of these: `CREATED`.
 
-`STOPPED`, `FAILED`, `DONE` and `LOST` are final: the service has left `Services`, and its name
+`STOPPED`, `FAILED`, `DONE` and `ABANDONED` are final: the service has left `Services`, and its name
 is free again.
 
 ## Services and handles
@@ -157,18 +157,18 @@ stop.
 - `spawn(service)` takes a service in and returns its `Handle`. It starts once its dependencies
   run. Raises `ValueError` for a name in use, `CycleError` if its dependencies lead back to it,
   and `NotRunningError` once the services are closing.
-- `ready(*handles, timeout=None)` waits until each has come up, *timeout* seconds in all; with
+- `healthy(*handles, timeout=None)` waits until each has come up, *timeout* seconds in all; with
   no timeout, as long as it takes.
 
 These block, and are refused on an event loop's thread. A coroutine awaits `aspawn()`,
-`aready()` and `aclose()`, and uses `async with`.
+`ahealthy()` and `aclose()`, and uses `async with`.
 
-A `Handle` asks the manager; each method has an awaited twin (`aready()`, `aresult()`,
+A `Handle` asks the manager; each method has an awaited twin (`ahealthy()`, `aresult()`,
 `astop()`), and `astate()` reads the state. Each wait takes as long as it needs unless a
 *timeout*, in seconds, is given:
 
 - `state`: worked out, as it is read, from what has happened to the service.
-- `ready(timeout)`: returns the state once the service is `RUNNING`, or `DONE` if its run returned
+- `healthy(timeout)`: returns the state once the service is `RUNNING`, or `DONE` if its run returned
   while starting. Raises `SetupError` if `setup()` failed, `RunError` if it failed or was stopped
   while starting, `DependencyNotRunningError` if it still waits for a dependency at *timeout*,
   `NotStartedError` if it has not started by then (its spawner has not run its task, or its
@@ -253,7 +253,7 @@ if __name__ == "__main__":
   a `RuntimeError` naming them; services without one run as usual.
 - A `Service` holds one of its worker's sync slots for as long as it runs, and the default
   `SchedulerPolicy` has one such slot per worker and a worker per core but one: on four cores,
-  three run at once. One more waits for a worker, and its `ready(timeout)` raises
+  three run at once. One more waits for a worker, and its `healthy(timeout)` raises
   `NotStartedError`. A policy with `max_workers` or `sync_slots` for the services to run gives
   them room; an `AsyncService` takes an async slot, of which a worker has 100.
 - An application with hooks of its own subclasses `WorkerHooks`, calling `super()`.
@@ -262,12 +262,12 @@ if __name__ == "__main__":
 
 | Error | When Raised |
 |-------|-------------|
-| `SetupError` | `setup()` failed; from `ready()` |
-| `RunError` | The run failed or was stopped while starting; a `LOST` service's `result()` |
+| `SetupError` | `setup()` failed; from `healthy()` |
+| `RunError` | The run failed or was stopped while starting; a `ABANDONED` service's `result()` |
 | `HealthCheckError` | `is_healthy()` raised: what the service failed with; a `RunError` |
-| `HealthTimeoutError` | `ready()` timed out on a service not yet healthy; also a `TimeoutError` |
-| `DependencyNotRunningError` | `ready()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
-| `NotStartedError` | `ready()` timed out on a service not started: its task not run yet, or still in `setup()`; also a `TimeoutError` |
+| `HealthTimeoutError` | `healthy()` timed out on a service not yet healthy; also a `TimeoutError` |
+| `DependencyNotRunningError` | `healthy()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
+| `NotStartedError` | `healthy()` timed out on a service not started: its task not run yet, or still in `setup()`; also a `TimeoutError` |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
 | `NotRunningError` | A request once the services are closed or closing |
 
@@ -298,7 +298,7 @@ requests Chan crosses into the worker with the service, each reply Chan inside i
 - `ScheduledService` - Service whose run() calls tick() every interval seconds
 - `AsyncService` - Service whose run() is a coroutine, run as a task on an event loop
 - `Services` - Runs services on a spawner, in dependency order, and stops them in order
-- `Handle` - A spawned service: state, ready(), result(), stop(), and their awaited twins
+- `Handle` - A spawned service: state, healthy(), result(), stop(), and their awaited twins
 - `WorkerHooks` - Scheduler hooks starting a health monitor in each worker
 - `HealthConfig` - Tasks per monitor, and seconds between two probes of a service
 - `StopToken` - One-way stop signal; every service's `self.stopping`

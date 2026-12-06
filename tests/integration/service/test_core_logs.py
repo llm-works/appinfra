@@ -46,7 +46,7 @@ class TestFailures:
     def test_a_failed_setup_is_logged_as_a_failed_start(self, watched, lg):
         services, manager_lg = watched
         with pytest.raises(SetupError):
-            services.spawn(Probe(lg, "a", setup_error=OSError("no disk"))).ready(DUE)
+            services.spawn(Probe(lg, "a", setup_error=OSError("no disk"))).healthy(DUE)
         assert warnings(manager_lg) == [("service failed to start", "a")]
 
     def test_a_failed_teardown_is_logged_by_the_service(self, watched):
@@ -72,7 +72,7 @@ class TestFailures:
         services, manager_lg = watched
         assert services.spawn(Probe(lg, "a", value=1)).result(DUE) == 1
         stopped = services.spawn(Probe(lg, "b", park=True))
-        stopped.ready(DUE)
+        stopped.healthy(DUE)
         stopped.stop(DUE)
         services.close()
         manager_lg.warning.assert_not_called()
@@ -84,17 +84,17 @@ class TestLost:
         release: Chan[Any] = Chan(1)
         handle = services.spawn(Deaf(lg, "a", release))
         try:
-            handle.ready(DUE)
+            handle.healthy(DUE)
             with pytest.raises(TimeoutError):
                 handle.stop(0)
             services.close()  # the lost service is not stopped again
         finally:
             release.send(None)
-        assert warnings(manager_lg) == [("service lost", "a")]
+        assert warnings(manager_lg) == [("service abandoned", "a")]
 
     def test_a_tree_not_stopping_in_time_is_lost_whole(self, watched, lg):
         """Parent and child both ignore their stop: both are lost, the child
-        first, and the parent stays LOST."""
+        first, and the parent stays ABANDONED."""
         services, manager_lg = watched
         release: Chan[Any] = Chan(2)
         kids: Chan[Any] = Chan(None, process=False)
@@ -104,13 +104,13 @@ class TestLost:
             kids.recv(DUE)  # the child is up
             with pytest.raises(TimeoutError):
                 parent.stop(0)
-            assert parent.state == State.LOST
+            assert parent.state == State.ABANDONED
         finally:
             release.send(None)
             release.send(None)
         assert warnings(manager_lg) == [
-            ("service lost", "kid"),
-            ("service lost", "parent"),
+            ("service abandoned", "kid"),
+            ("service abandoned", "parent"),
         ]
 
 

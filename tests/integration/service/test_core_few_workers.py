@@ -30,14 +30,14 @@ class TestOneWorker:
         self, one_worker, lg
     ):
         """The second thread service is not up while the first holds the
-        worker: ready() says it has not started. It runs once the first left."""
+        worker: healthy() says it has not started. It runs once the first left."""
         first = one_worker.spawn(Probe(lg, "first", park=True))
-        first.ready(DUE)
+        first.healthy(DUE)
         second = one_worker.spawn(Probe(lg, "second", park=True))
         with pytest.raises(NotStartedError, match="second: not started"):
-            second.ready(timeout=0)
+            second.healthy(timeout=0)
         first.stop(DUE)
-        assert second.ready(DUE) == State.RUNNING
+        assert second.healthy(DUE) == State.RUNNING
 
     def test_async_services_share_the_worker_with_a_thread_one(self, one_worker, lg):
         """A thread service holds the worker's one sync slot; async services
@@ -48,14 +48,14 @@ class TestOneWorker:
             one_worker.spawn(AsyncProbe(lg, "cache", park=True)),
             one_worker.spawn(AsyncProbe(lg, "feed", park=True, deps=("api",))),
         ]
-        one_worker.ready(*handles, timeout=DUE)
+        one_worker.healthy(*handles, timeout=DUE)
         assert all(handle.state == State.RUNNING for handle in handles)
 
     def test_close_stops_a_service_still_waiting_for_a_worker(self, one_worker, lg):
         """It never ran: it leaves STOPPED, and the one holding the worker
         is stopped as any other."""
         first = one_worker.spawn(Probe(lg, "first", park=True))
-        first.ready(DUE)
+        first.healthy(DUE)
         second = one_worker.spawn(Probe(lg, "second", park=True))
         one_worker.close()
         assert (first.state, second.state) == (State.STOPPED, State.STOPPED)
@@ -66,12 +66,12 @@ class TestOneWorker:
         self, one_worker, lg
     ):
         """Both on threads: the dependent's dependency runs, so it is launched,
-        and waits for the worker; ready() names that, not the dependency."""
+        and waits for the worker; healthy() names that, not the dependency."""
         db = one_worker.spawn(Probe(lg, "db", park=True))
         api = one_worker.spawn(Probe(lg, "api", park=True, deps=("db",)))
-        db.ready(DUE)
+        db.healthy(DUE)
         with pytest.raises(NotStartedError):
-            api.ready(timeout=0)
+            api.healthy(timeout=0)
 
     @pytest.mark.parametrize("probe", [Probe, AsyncProbe], ids=["thread", "async"])
     def test_a_waiting_service_leaves_the_one_slot_to_its_dependency(self, lg, probe):
@@ -83,4 +83,4 @@ class TestOneWorker:
             with Services(lg, rt, on=on, stop_timeout=DUE) as services:
                 services.spawn(probe(lg, "api", park=True, deps=("db",)))
                 db = services.spawn(probe(lg, "db", park=True))
-                assert db.ready(DUE) == State.RUNNING
+                assert db.healthy(DUE) == State.RUNNING

@@ -58,7 +58,7 @@ _ENDS = {
     State.DONE: "returned",
     State.FAILED: "raised",
     State.STOPPED: "stopped",
-    State.LOST: "lost",
+    State.ABANDONED: "abandoned",
 }
 
 # Seconds a stop has to come back, whatever it stops
@@ -324,7 +324,7 @@ class ThreadStop(_Stress):
 
 
 class DeafStop(_Stress):
-    """Stop a service that ignores its stop: lost, and the stop back in time."""
+    """Stop a service that ignores its stop: abandoned, the stop back in time."""
 
     name = "deaf"
     help_text = "stop a service that ignores its stop"
@@ -334,7 +334,9 @@ class DeafStop(_Stress):
         deaf = _Deaf(lg, _steps(rng))
         delay, timeout = rng.random() * 0.0015, rng.random() * 0.002
         try:
-            end = _stop_service(lg, deaf, delay, timeout, (State.LOST, State.STOPPED))
+            end = _stop_service(
+                lg, deaf, delay, timeout, (State.ABANDONED, State.STOPPED)
+            )
             # Stopped only if the stop came before its run began to wait
             if end == "stopped" and deaf.ran:
                 return f"{_UNEXPECTED} stopped in its wait"

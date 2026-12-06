@@ -137,16 +137,16 @@ class TestOutcomes:
         assert handle.state == State.FAILED
 
     def test_a_failed_setup_fails_the_start(self, services, lg):
-        """ready() raises a SetupError naming the service; it never runs."""
+        """healthy() raises a SetupError naming the service; it never runs."""
         handle = services.spawn(Probe(lg, "a", setup_error=OSError("no disk")))
         with pytest.raises(SetupError, match="a: setup failed: no disk"):
-            handle.ready(DUE)
+            handle.healthy(DUE)
         assert handle.state == State.FAILED
 
     def test_a_stop_stops_it(self, services, lg):
         """stop() returns once it has left STOPPED; result() raises StoppedError."""
         handle = services.spawn(Probe(lg, "a", park=True))
-        handle.ready(DUE)
+        handle.healthy(DUE)
         handle.stop(DUE)
         assert handle.state == State.STOPPED
         with pytest.raises(StoppedError):
@@ -158,23 +158,23 @@ class TestOutcomes:
         with pytest.raises(ValueError, match="running already"):
             services.spawn(Probe(lg, "a"))
 
-    def test_a_ready_wait_run_out_as_the_service_came_up_returns_its_state(
+    def test_a_healthy_wait_run_out_as_the_service_came_up_returns_its_state(
         self, services, lg
     ):
         """The wait ran out, and the manager finds the service up by then."""
         handle = services.spawn(Probe(lg, "a", park=True))
-        handle.ready(DUE)
+        handle.healthy(DUE)
         handle._facts = late_once(handle._facts, "healthy")
-        assert handle.ready(0) == State.RUNNING
+        assert handle.healthy(0) == State.RUNNING
         handle._facts = late_once(handle._facts, "healthy")
-        assert asyncio.run(handle.aready(0)) == State.RUNNING
+        assert asyncio.run(handle.ahealthy(0)) == State.RUNNING
 
-    def test_an_awaited_ready_wait_says_why_it_ran_out(self, services, lg):
+    def test_an_awaited_healthy_wait_says_why_it_ran_out(self, services, lg):
         handle = services.spawn(Probe(lg, "a", park=True, deps=("db",)))
         with pytest.raises(DependencyNotRunningError):
-            asyncio.run(handle.aready(0))
+            asyncio.run(handle.ahealthy(0))
         with pytest.raises(DependencyNotRunningError):
-            asyncio.run(handle.aready(0.001))  # never up: the outcome is not timed
+            asyncio.run(handle.ahealthy(0.001))  # never up: the outcome is not timed
 
     def test_a_result_wait_on_a_running_service_times_out(self, services, lg):
         handle = services.spawn(Probe(lg, "a", park=True))
@@ -237,11 +237,11 @@ class TestRefusals:
             Handle()
         assert not hasattr(Handle, "of")
 
-    def test_ready_without_a_timeout_waits_until_each_is_up(self, services, lg):
-        """As Handle.ready() does: no bound unless one is given."""
+    def test_healthy_without_a_timeout_waits_until_each_is_up(self, services, lg):
+        """As Handle.healthy() does: no bound unless one is given."""
         a = services.spawn(Probe(lg, "a", park=True))
         b = services.spawn(Probe(lg, "b", park=True, deps=("a",)))
-        services.ready(a, b)
+        services.healthy(a, b)
         assert (a.state, b.state) == (State.RUNNING, State.RUNNING)
 
     def test_what_is_not_a_service_is_refused(self, services, lg):
@@ -268,15 +268,15 @@ class TestRefusals:
         with pytest.raises(TypeError, match="ScheduledService"):
             services.spawn(kind(lg))
 
-    @pytest.mark.parametrize("call", ["stop", "ready", "result"])
+    @pytest.mark.parametrize("call", ["stop", "healthy", "result"])
     def test_a_negative_timeout_is_refused(self, services, lg, call):
         """ValueError before the manager is asked: the service runs on."""
         handle = services.spawn(Probe(lg, "a", park=True))
-        handle.ready(DUE)
+        handle.healthy(DUE)
         with pytest.raises(ValueError, match="negative"):
             getattr(handle, call)(-1.0)
         with pytest.raises(ValueError, match="negative"):
-            services.ready(handle, timeout=-1.0)
+            services.healthy(handle, timeout=-1.0)
         assert handle.state == State.RUNNING
 
     def test_a_negative_stop_timeout_is_refused(self, lg):
@@ -290,10 +290,10 @@ class TestDependencies:
         """Spawned before its dependency, it starts once the dependency runs."""
         api = services.spawn(Probe(lg, "api", park=True, deps=("db",)))
         with pytest.raises(DependencyNotRunningError, match="'db'"):
-            api.ready(0)
+            api.healthy(0)
         assert api.state == State.CREATED
         services.spawn(Probe(lg, "db", park=True))
-        assert api.ready(DUE) == State.RUNNING
+        assert api.healthy(DUE) == State.RUNNING
 
     def test_shutdown_stops_dependents_first(self, services, lg):
         """Whatever the order they were spawned in."""
@@ -303,7 +303,7 @@ class TestDependencies:
             services.spawn(Probe(lg, "web", park=True, deps=("api",), torn=torn)),
             services.spawn(Probe(lg, "db", park=True, torn=torn)),
         ]
-        services.ready(*handles, timeout=DUE)
+        services.healthy(*handles, timeout=DUE)
         services.close()
         assert drain(torn, 3) == ["web", "api", "db"]
 
@@ -318,8 +318,8 @@ class TestDependencies:
             services.spawn(Probe(lg, "cache", park=True, torn=torn)),
             services.spawn(Probe(lg, "web", park=True, deps=("cache",), torn=torn)),
         ]
-        services.ready(*handles, timeout=DUE)
-        services.spawn(api).ready(DUE)
+        services.healthy(*handles, timeout=DUE)
+        services.spawn(api).healthy(DUE)
         closing = threading.Thread(target=services.close)
         closing.start()
         try:
@@ -338,12 +338,12 @@ class TestDependencies:
             services.spawn(Probe(lg, "b", park=True, deps=("a",)))
 
     def test_a_stop_before_its_start_ends_it_at_once(self, services, lg):
-        """A service still waiting leaves STOPPED, its ready() raising RunError."""
+        """A service still waiting leaves STOPPED, its healthy() raising RunError."""
         api = services.spawn(Probe(lg, "api", park=True, deps=("db",)))
         api.stop(DUE)
         assert api.state == State.STOPPED
         with pytest.raises(RunError, match="stopped during startup"):
-            api.ready(0)
+            api.healthy(0)
 
 
 class TestHealth:
@@ -356,19 +356,19 @@ class TestHealth:
                 Services(lg, rt, on=sched, stop_timeout=DUE, health=health)
 
     def test_a_stop_overtakes_a_service_not_yet_healthy(self, services, lg):
-        """ready() raises: stopped during startup; health later is not heard."""
+        """healthy() raises: stopped during startup; health later is not heard."""
         gate: Chan[Any] = Chan(None)
         handle = services.spawn(Gated(lg, "a", gate))
         handle.stop(DUE)
         with pytest.raises(RunError, match="stopped during startup"):
-            handle.ready(0)
+            handle.healthy(0)
         gate.send(True)
         assert handle.state == State.STOPPED
 
     def test_a_run_returning_before_it_is_healthy_is_done(self, services, lg):
-        """ready() returns DONE: it will not come up, nor did it fail."""
+        """healthy() returns DONE: it will not come up, nor did it fail."""
         handle = services.spawn(Gated(lg, "a", Chan(None), returns=True, value=7))
-        assert handle.ready(DUE) == State.DONE
+        assert handle.healthy(DUE) == State.DONE
         assert handle.result(DUE) == 7
 
     def test_running_waits_for_the_health_check(self, services, lg):
@@ -377,15 +377,15 @@ class TestHealth:
         handle = services.spawn(Gated(lg, "a", gate))
         assert wait_until(lambda: handle.state == State.STARTING, DUE)  # it began
         with pytest.raises(HealthTimeoutError):
-            handle.ready(0)
+            handle.healthy(0)
         gate.send(True)
-        assert handle.ready(DUE) == State.RUNNING
+        assert handle.healthy(DUE) == State.RUNNING
 
     def test_a_health_check_that_raises_fails_the_service(self, services, lg):
-        """The service is stopped and leaves FAILED; ready() names the cause."""
+        """The service is stopped and leaves FAILED; healthy() names the cause."""
         handle = services.spawn(Sick(lg, "a", Chan(None)))
         with pytest.raises(RunError, match="probe down"):
-            handle.ready(DUE)
+            handle.healthy(DUE)
         assert handle.state == State.FAILED
 
     def test_a_dependent_waits_for_its_dependencys_health(self, services, lg):
@@ -394,9 +394,9 @@ class TestHealth:
         services.spawn(Gated(lg, "db", gate))
         api = services.spawn(Probe(lg, "api", park=True, deps=("db",)))
         with pytest.raises(DependencyNotRunningError):
-            api.ready(0)
+            api.healthy(0)
         gate.send(True)
-        assert api.ready(DUE) == State.RUNNING
+        assert api.healthy(DUE) == State.RUNNING
 
     def test_a_scheduler_without_the_hooks_fails_a_health_check(self, lg):
         """Its workers have no monitor: a service with a health check fails,
@@ -406,7 +406,7 @@ class TestHealth:
             with Services(lg, rt, on=on, stop_timeout=DUE) as services:
                 handle = services.spawn(Gated(lg, "a", Chan(None)))
                 with pytest.raises(RunError, match="WorkerHooks"):
-                    handle.ready(DUE)
+                    handle.healthy(DUE)
                 assert services.spawn(Probe(lg, "b", value=1)).result(DUE) == 1
 
 
@@ -458,7 +458,7 @@ class TestClosing:
         with Runtime(lg) as rt:
             services = Services(lg, rt, on=rt, stop_timeout=DUE)
             held = Probe(lg, "a", park=True, torn=torn, torn_waits=release)
-            services.spawn(held).ready(DUE)
+            services.spawn(held).healthy(DUE)
             closing = threading.Thread(target=services.close, daemon=True)
             closing.start()
             torn.recv(DUE)
@@ -474,7 +474,7 @@ class TestClosing:
         with Runtime(lg) as rt:
             services = Services(lg, rt, on=rt, stop_timeout=DUE)
             handle = services.spawn(Probe(lg, "a", park=True))
-            handle.ready(DUE)
+            handle.healthy(DUE)
         for read in (lambda: handle.state, lambda: handle.result(0)):
             with pytest.raises(NotRunningError):
                 read()
@@ -492,7 +492,7 @@ class TestClosing:
         with Runtime(lg) as rt:
             services = Services(lg, rt, on=rt, stop_timeout=DUE)
             handle = services.spawn(Probe(lg, "a", park=True))
-            handle.ready(DUE)
+            handle.healthy(DUE)
             within_due(services.close)
             with pytest.raises(NotRunningError):
                 handle.result(DUE)
@@ -634,13 +634,13 @@ class StopsItsDeafKid(AsyncService):
 
 class TestAwaited:
     def test_services_are_run_from_a_coroutine(self, lg):
-        """aspawn(), aready() and ``async with``, as their blocking forms."""
+        """aspawn(), ahealthy() and ``async with``, as their blocking forms."""
 
         async def main(rt: Runtime) -> Any:
             async with Services(lg, rt, on=rt, stop_timeout=DUE) as services:
                 done = await services.aspawn(Probe(lg, "a", value=42))
                 parked = await services.aspawn(Probe(lg, "b", park=True))
-                await services.aready(parked, timeout=DUE)
+                await services.ahealthy(parked, timeout=DUE)
                 assert await done.aresult(DUE) == 42
                 assert await parked.astate() == State.RUNNING
             return parked
@@ -663,16 +663,16 @@ class TestAwaited:
 
 class TestOverdueStop:
     def test_a_thread_that_ignores_its_stop_is_lost(self, services, lg):
-        """stop() raises TimeoutError at its timeout; the service has left LOST,
+        """stop() raises TimeoutError at its timeout; the service has left ABANDONED,
         and result() says so."""
         release: Chan[Any] = Chan(1)
         handle = services.spawn(Deaf(lg, "a", release))
         try:
-            handle.ready(DUE)
+            handle.healthy(DUE)
             with pytest.raises(TimeoutError, match="'a' did not stop"):
                 handle.stop(0)
-            assert handle.state == State.LOST
-            with pytest.raises(RunError, match="lost: still running"):
+            assert handle.state == State.ABANDONED
+            with pytest.raises(RunError, match="abandoned: still running"):
                 handle.result(0)
         finally:
             release.send(None)
@@ -680,7 +680,7 @@ class TestOverdueStop:
     def test_a_stop_run_out_as_the_service_left_returns(self, services, lg):
         """The wait ran out, and the manager finds the service gone by then."""
         handle = services.spawn(Probe(lg, "a", park=True))
-        handle.ready(DUE)
+        handle.healthy(DUE)
         handle.stop(DUE)
         handle._facts = late_once(handle._facts, "over")
         handle.stop(0)
@@ -694,7 +694,7 @@ class TestOverdueStop:
         deaf = Deaf(lg, "a", release)
         handle = services.spawn(deaf)
         try:
-            handle.ready(DUE)
+            handle.healthy(DUE)
             with pytest.raises(TimeoutError):
                 handle.stop(0)
             with pytest.raises(ValueError, match="'a' still runs"):
@@ -708,7 +708,7 @@ class TestOverdueStop:
         deaf = Deaf(lg, "a", release)
         with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as svcs:
             handle = svcs.spawn(deaf)
-            handle.ready(DUE)
+            handle.healthy(DUE)
             with pytest.raises(TimeoutError):
                 handle.stop(0)
             release.send(None)
@@ -737,7 +737,7 @@ class TestOverdueStop:
         is STOPPED all the same, and nothing waits for it."""
         release: Chan[Any] = Chan(1)
         handle = services.spawn(AsyncProbe(lg, "a", park=True, torn_waits=release))
-        handle.ready(DUE)
+        handle.healthy(DUE)
         try:
             with pytest.raises(TimeoutError, match="'a' did not stop"):
                 handle.stop(0)
@@ -759,7 +759,7 @@ class TestOverdueStop:
             try:
                 with pytest.raises(TimeoutError):
                     parent.stop(0)
-                assert parent.state == State.LOST
+                assert parent.state == State.ABANDONED
                 with pytest.raises(StoppedError):
                     child.result(0)
             finally:
@@ -793,7 +793,7 @@ class TestOverdueStop:
             try:
                 with Services(lg, rt, on=spawner, stop_timeout=0) as services:
                     handle = services.spawn(Deaf(lg, "a", release))
-                    handle.ready(DUE)
-                assert handle.state == State.LOST
+                    handle.healthy(DUE)
+                assert handle.state == State.ABANDONED
             finally:
                 release.send(None)

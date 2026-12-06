@@ -40,15 +40,15 @@ if __name__ == "__main__":
             api = services.spawn(Probe(lg, "api", park=True, deps=("db", "cache")))
             db = services.spawn(AsyncProbe(lg, "db", park=True))
             cache = services.spawn(AsyncProbe(lg, "cache", park=True))
-            services.ready(api, db, cache, timeout=60.0)
+            services.healthy(api, db, cache, timeout=60.0)
             print("three run", flush=True)
             late = services.spawn(Probe(lg, "late", park=True))
             try:
-                late.ready(timeout=0)
+                late.healthy(timeout=0)
             except NotStartedError:
                 print("late waits for the worker", flush=True)
             api.stop(30.0)
-            print(f"late {late.ready(60.0).value}", flush=True)
+            print(f"late {late.healthy(60.0).value}", flush=True)
     print(f"closed, late {late.state.value}", flush=True)
 """
 

@@ -14,7 +14,6 @@ from .errors import (
     SetupError,
 )
 from .facts import Facts
-from .messages import Record
 from .state import State, Verdict
 
 # What a service stopped while it waited for its dependencies ends with
@@ -51,13 +50,13 @@ def startup_error(name: str, left: Verdict) -> BaseException:
     return failure
 
 
-def lost(record: Record) -> RunError:
+def abandoned(name: str) -> RunError:
     """What a service left to itself, its thread still running, ended with."""
-    return RunError(record.name, "lost: still running after its stop")
+    return RunError(name, "abandoned: still running after its stop")
 
 
 def not_up(facts: Facts, waiting_on: str | None, timeout: float) -> Exception:
-    """Why a ready() wait ran out: the dependency *waiting_on*, still waited
+    """Why a healthy() wait ran out: the dependency *waiting_on*, still waited
     for, a run not started yet, or health."""
     if waiting_on is not None:
         return DependencyNotRunningError(facts.name, waiting_on)

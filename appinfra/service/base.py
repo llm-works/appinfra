@@ -110,7 +110,7 @@ class Service(ABC):
         """Clean up once the run and its children have ended, however run() ended."""
 
     def is_healthy(self) -> bool:
-        """True once the service is ready: its state is RUNNING then."""
+        """True once the service is healthy: its state is RUNNING then."""
         return True
 
 

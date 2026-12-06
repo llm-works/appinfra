@@ -35,8 +35,8 @@ from .running import runs_as, still_runs
 from .state import State, Verdict
 from .verdicts import (
     NEVER_STARTED,
+    abandoned,
     final,
-    lost,
     not_up,
     up_as_it_left,
 )
@@ -274,7 +274,7 @@ class Manager:
     def _give_up(self, record: Record) -> None:
         """*record* did not stop in time: kill its task, and it leaves now, its
         children with it. One on a loop is STOPPED; one on a thread, which
-        nothing ends, is LOST. Its task's end, when it comes, is ignored."""
+        nothing ends, is ABANDONED. Its task's end, when it comes, is ignored."""
         if record.facts.over.is_settled():
             return
         if record.task is not None:  # a child's task is its parent's run's
@@ -289,11 +289,11 @@ class Manager:
         if isinstance(record.service, AsyncService):
             self._leave(record, State.STOPPED, None, StoppedError())
         else:
-            self._lg.warning("service lost", extra={"service": record.name})
-            self._leave(record, State.LOST, None, lost(record))
+            self._lg.warning("service abandoned", extra={"service": record.name})
+            self._leave(record, State.ABANDONED, None, abandoned(record.name))
 
     def late(self, key: int, timeout: float, reply: Reply) -> None:
-        """A ready() wait of *timeout* seconds ran out: answer with why the
+        """A healthy() wait of *timeout* seconds ran out: answer with why the
         service is not up, as an error to raise; None if it is up, or has left,
         by now."""
         record = self._registry.live(key)

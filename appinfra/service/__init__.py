@@ -14,7 +14,7 @@ Usage:
     with Runtime(lg) as rt:
         with Services(lg, rt, on=rt, stop_timeout=5.0) as services:
             svc = services.spawn(MyService(lg))  # starts once its depends_on run
-            svc.ready(timeout=10.0)
+            svc.healthy(timeout=10.0)
             run_application()
 """
 

@@ -68,7 +68,7 @@ class TestEveryKind:
         error = OSError("no disk")
         handle = services.spawn(kind(lg, "a", setup_error=error, steps=log))
         with pytest.raises(SetupError, match="a: setup failed: no disk"):
-            handle.ready(DUE)
+            handle.healthy(DUE)
         assert handle.state == State.FAILED
         assert drain(log, 1) == ["a setup"]
         assert nothing_more(log)
@@ -84,13 +84,13 @@ class TestEveryKind:
         assert nothing_more(log)
 
     def test_a_service_in_its_setup_has_not_started(self, services, lg, log, kind):
-        """Started is setup() complete: until then it is CREATED, and ready()
+        """Started is setup() complete: until then it is CREATED, and healthy()
         says so."""
         handle = services.spawn(kind(lg, "a", park=True, setup_waits=True, steps=log))
         assert drain(log, 1) == ["a setup"]
         assert handle.state == State.CREATED
         with pytest.raises(NotStartedError, match="a: not started"):
-            handle.ready(0)
+            handle.healthy(0)
         handle.stop(DUE)
 
 
@@ -103,14 +103,14 @@ class TestEveryKindsHealth:
         handle = services.spawn(gated(lg, "a", gate))
         assert wait_until(lambda: handle.state == State.STARTING, DUE)  # it began
         with pytest.raises(HealthTimeoutError):
-            handle.ready(0)
+            handle.healthy(0)
         gate.send(True)
-        assert handle.ready(DUE) == State.RUNNING
+        assert handle.healthy(DUE) == State.RUNNING
 
     def test_a_health_check_that_raises_fails_it(self, services, lg, gated, sick):
         handle = services.spawn(sick(lg, "a", Chan(None)))
         with pytest.raises(RunError, match="probe down"):
-            handle.ready(DUE)
+            handle.healthy(DUE)
         assert handle.state == State.FAILED
 
 

@@ -10,7 +10,7 @@ from typing import Any
 
 
 class State(Enum):
-    """Service lifecycle states; STOPPED, FAILED, DONE and LOST are final."""
+    """Service lifecycle states; STOPPED, FAILED, DONE and ABANDONED are final."""
 
     CREATED = "created"
     STARTING = "starting"
@@ -19,7 +19,7 @@ class State(Enum):
     STOPPED = "stopped"
     FAILED = "failed"
     DONE = "done"
-    LOST = "lost"
+    ABANDONED = "abandoned"
 
 
 class Verdict:

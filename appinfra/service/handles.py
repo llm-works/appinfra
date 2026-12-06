@@ -23,7 +23,7 @@ class Handle:
     """
 
     __slots__ = ("_facts", "_home", "_inbox", "_task", "name")
-    _facts: Facts  # what ready(), result(), stop() and state read and wait on
+    _facts: Facts  # what healthy(), result(), stop() and state read and wait on
     # In the process the facts were made in, the manager's: they are read
     # here. A copy in another process has the manager work the state out
     _home: bool
@@ -94,7 +94,7 @@ class Handle:
 
         Raises:
             TimeoutError: If it has not left by *timeout*; it is killed then,
-                and one on a thread is LOST.
+                and one on a thread is ABANDONED.
         """
         check_timeout(timeout)
         if self._task is not None:
@@ -115,7 +115,7 @@ class Handle:
             self._task.kill()
         return TimeoutError(f"service '{self.name}' did not stop in {timeout}s")
 
-    def ready(self, timeout: float | None = None) -> State:
+    def healthy(self, timeout: float | None = None) -> State:
         """Wait until the service has come up; return its state.
 
         Raises:
@@ -160,8 +160,8 @@ class Handle:
         if await aask(self._inbox, Op.GIVE_UP, self._facts.key):
             raise self._given_up(timeout)
 
-    async def aready(self, timeout: float | None = None) -> State:
-        """ready(), awaited."""
+    async def ahealthy(self, timeout: float | None = None) -> State:
+        """healthy(), awaited."""
         check_timeout(timeout)
         try:
             verdict = await awaited(self._facts.healthy, timeout)

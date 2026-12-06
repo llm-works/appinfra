@@ -245,5 +245,5 @@ def round_trip_rate(lg: Logger, count: int) -> float:
         Services(lg, rt, on=rt, stop_timeout=STOP_TIMEOUT) as services,
     ):
         services.spawn(_Caller(lg, requests, count, rate))
-        services.spawn(Doubler(lg, requests)).ready(timeout=5.0)
+        services.spawn(Doubler(lg, requests)).healthy(timeout=5.0)
         return rate.result(timeout=300.0)

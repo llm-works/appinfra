@@ -44,7 +44,7 @@ class TestStateOf:
         assert state_of(facts_with(*settled)) == state
 
     @pytest.mark.parametrize(
-        "final", [State.DONE, State.FAILED, State.STOPPED, State.LOST]
+        "final", [State.DONE, State.FAILED, State.STOPPED, State.ABANDONED]
     )
     @pytest.mark.parametrize(
         "settled", [(), ("started", "healthy"), ("started", "healthy", "stopping")]

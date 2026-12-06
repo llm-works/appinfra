@@ -210,7 +210,7 @@ class Deaf(Service):
     def run(self) -> None:
         if self._kid is not None and self._kids is not None:
             child = self.spawn(self._kid)
-            child.ready(DUE)
+            child.healthy(DUE)
             self._kids.send(child)
         # In an empty context, off the task's token: a stop does not end the wait
         contextvars.Context().run(self._release.recv, DUE)

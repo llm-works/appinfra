@@ -27,11 +27,11 @@ For API stability guarantees and deprecation policy, see
   thread, so a service waiting on an `await` holds no thread of its own.
 - `Services(lg, rt, on=, stop_timeout=)` runs services as tasks on a runtime or in a
   `Scheduler`'s workers: `spawn()` in any order, each started once its `depends_on` run; leaving
-  its `with` block stops them, dependents first. `spawn()` returns a `Handle`: `ready()`,
+  its `with` block stops them, dependents first. `spawn()` returns a `Handle`: `healthy()`,
   `result()`, `stop()` and `state`, with awaited forms. See `docs/api/service.md`.
 - A running service spawns children (`Service.spawn()`, `aspawn()`) that never outlive its run,
   stopped with it; a child's failure is its own. A service on a thread still running after its
-  stop's timeout ends `LOST`: logged and left to itself.
+  stop's timeout ends `ABANDONED`: logged and left to itself.
 - A service's `is_healthy()` is probed by one monitor per `Services`, set by `HealthConfig`; on
   a `Scheduler`, by one per worker, which `WorkerHooks` starts. A check that raises fails the
   service with `HealthCheckError`.
@@ -103,7 +103,7 @@ For API stability guarantees and deprecation policy, see
   and overriding it is refused with `TypeError`: override `tick()`, and `setup()` / `teardown()`
   for what goes around the loop. `teardown()` runs after the loop ends, on the service's task.
 - **Breaking:** `setup()` runs on the service's task after `spawn()` returns: a failure surfaces
-  from `ready()` as `SetupError`, no longer from `spawn()`. `setup()` and `teardown()` of an
+  from `healthy()` as `SetupError`, no longer from `spawn()`. `setup()` and `teardown()` of an
   `AsyncService` run off the event loop.
 - **Breaking:** the local dev server listens on `127.0.0.1` by default instead of every
   interface; `pgserver.bind: 0.0.0.0` lets other hosts reach it.
@@ -129,7 +129,7 @@ For API stability guarantees and deprecation policy, see
   `.subprocess.with_start_method()`): its subprocess starts as every process task does.
 - **Breaking:** `ThreadRunner`, `ProcessRunner`, `RunnerFactory` and `RunnerWithChannel` from
   `appinfra.service`, and `Runner` with its `start()`, `stop()`, `wait_healthy()` and `check()`:
-  `Services.spawn()` runs every service, and its `Handle` has `ready()`, `stop()` and `result()`.
+  `Services.spawn()` runs every service, and its `Handle` has `healthy()`, `stop()` and `result()`.
 - **Breaking:** `ServiceFactory` and `ServiceRegistration`: construct the service and spawn it.
 - **Breaking:** restarts (`RestartPolicy`), state hooks (`StateHook`, `on_state_change()`),
   `InvalidTransitionError` and the `INITD` and `IDLE` states: a service ends in a final state,

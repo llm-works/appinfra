@@ -60,7 +60,7 @@ class Node(Service):
     def run(self) -> Any:
         children = [self.spawn(kid) for kid in self._kids]
         for child in children:
-            child.ready(DUE)
+            child.healthy(DUE)
         self._log.send(f"{self._name} up")
         if self._returns:
             return "done"
@@ -72,7 +72,7 @@ class Node(Service):
 
 
 class AsyncNode(AsyncService):
-    """Node, on the loop: aspawn() and aready()."""
+    """Node, on the loop: aspawn() and ahealthy()."""
 
     def __init__(
         self, lg: Logger, name: str, log: Chan[str], kids: tuple[Service, ...]
@@ -86,7 +86,7 @@ class AsyncNode(AsyncService):
     async def run(self) -> None:
         for kid in self._kids:
             child = await self.aspawn(kid)
-            await child.aready(DUE)
+            await child.ahealthy(DUE)
         await self._log.asend(f"{self._name} up")
         await asyncio.Event().wait()
 
@@ -124,16 +124,16 @@ class Watches(Service):
     def run(self) -> None:
         child = self.spawn(self._kid)
         if self._act == "stop":
-            child.ready(DUE)
+            child.healthy(DUE)
             child.stop(DUE)
             self._log.send(f"kid {child.state.value}")
         elif self._act in ("wait", "stop waiting"):
             try:
-                child.ready(0)
+                child.healthy(0)
             except DependencyNotRunningError:
                 self._log.send("kid waits")
             if self._act == "wait":
-                child.ready(DUE)
+                child.healthy(DUE)
             else:
                 child.stop(DUE)
             self._log.send(f"kid {child.state.value}")
@@ -200,7 +200,7 @@ class AwaitsItsKids(AsyncService):
         done = await self.aspawn(Node(self._lg, "done", self._log, returns=True))
         await self._log.asend(f"result {await done.aresult(DUE)}")
         parked = await self.aspawn(leaf(self._lg, "parked", self._log))
-        await parked.aready(DUE)
+        await parked.ahealthy(DUE)
         await parked.astop(DUE)  # returns once the kid has left
         await self._log.asend("parked stopped")
         await asyncio.Event().wait()
@@ -300,7 +300,7 @@ class ReturnsWithAKid(AsyncService):
 
     async def run(self) -> str:
         child = await self.aspawn(self._kid)
-        await child.aready(DUE)
+        await child.ahealthy(DUE)
         await self._log.asend("parent up")
         await self._go.arecv(DUE)
         return "done"
@@ -314,7 +314,7 @@ class LooksAtItsKid(AsyncNode):
 
     async def run(self) -> None:
         child = await self.aspawn(self._kids[0])
-        await child.aready(DUE)
+        await child.ahealthy(DUE)
         await self._log.asend(f"kid {(await child.astate()).value}")
         await asyncio.Event().wait()
 
@@ -332,7 +332,7 @@ class LosesItsKid(Service):
 
     def run(self) -> None:
         child = self.spawn(self._kid)
-        child.ready(DUE)
+        child.healthy(DUE)
         with contextlib.suppress(TimeoutError):
             child.stop(0)
         try:
@@ -499,7 +499,7 @@ class TestTree:
 
     def test_setup_cannot_spawn(self, services, lg, log):
         """Service.spawn() in setup() raises RuntimeError."""
-        services.spawn(SpawnsInSetup(lg, "p", log)).ready(DUE)
+        services.spawn(SpawnsInSetup(lg, "p", log)).healthy(DUE)
         assert lines(log, 2) == ["setup refused", "p up"]
 
     def test_teardown_cannot_spawn(self, services, lg, log):
@@ -540,7 +540,7 @@ class TestTree:
 
     def test_a_childs_name_must_be_free(self, services, lg, log):
         """A kid named as a live service is refused; its parent's run fails."""
-        services.spawn(leaf(lg, "k", log)).ready(DUE)
+        services.spawn(leaf(lg, "k", log)).healthy(DUE)
         parent = services.spawn(Node(lg, "p", log, (leaf(lg, "k", log),)))
         with pytest.raises(ValueError, match="'k' is running already"):
             parent.result(DUE)
@@ -671,7 +671,7 @@ def test_a_childs_handle_works_after_its_parent_left(lg, log):
 
     def check(handle: Any) -> None:
         assert handle.result(DUE) == "done"
-        assert handle.ready(DUE) == State.RUNNING
+        assert handle.healthy(DUE) == State.RUNNING
         assert handle.state == asyncio.run(handle.astate()) == State.DONE
         handle.stop(DUE)
         asyncio.run(handle.astop(DUE))
@@ -705,7 +705,7 @@ def test_a_stop_of_a_parent_is_a_stop_of_its_children(lg, log):
     with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
         parent = services.spawn(KeepsItsKidsHandle(lg, kid, kept))
         assert wait_until(lambda: bool(kept), DUE)
-        assert kept[0].ready(DUE) == State.RUNNING
+        assert kept[0].healthy(DUE) == State.RUNNING
         stop = threading.Thread(target=parent.stop, args=(DUE,))
         stop.start()
         assert torn.recv(DUE) == "kid"  # in its teardown, which waits

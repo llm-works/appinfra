@@ -70,20 +70,20 @@ class Services:
         facts = await aask(self._inbox, Op.SPAWN, service)
         return Handle._of(self._inbox, facts, None, home=True)
 
-    def ready(self, *handles: Handle, timeout: float | None = None) -> None:
+    def healthy(self, *handles: Handle, timeout: float | None = None) -> None:
         """Wait until every one of *handles* has come up, *timeout* seconds in all;
-        raises as Handle.ready()."""
+        raises as Handle.healthy()."""
         check_timeout(timeout)
         deadline = _deadline(timeout)
         for handle in handles:
-            handle.ready(_left(deadline))
+            handle.healthy(_left(deadline))
 
-    async def aready(self, *handles: Handle, timeout: float | None = None) -> None:
-        """ready(), awaited."""
+    async def ahealthy(self, *handles: Handle, timeout: float | None = None) -> None:
+        """healthy(), awaited."""
         check_timeout(timeout)
         deadline = _deadline(timeout)
         for handle in handles:
-            await handle.aready(_left(deadline))
+            await handle.ahealthy(_left(deadline))
 
     def close(self) -> None:
         """Stop every service, dependents first; wait for the manager to end.

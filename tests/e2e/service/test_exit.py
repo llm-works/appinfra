@@ -49,7 +49,7 @@ rt.start()
 services = Services(lg, rt, on=rt, stop_timeout=5.0)
 api = services.spawn(Marks(lg, "api", deps=("db",)))
 services.spawn(Marks(lg, "db"))
-api.ready(timeout=30.0)
+api.healthy(timeout=30.0)
 print("running", flush=True)
 """
 
