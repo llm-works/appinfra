@@ -212,7 +212,6 @@ class Manager:
         record = self._registry.live(key)
         if record is None:
             return
-        record.began = True
         if record.told:
             return
         record.facts.started.settle(None)
@@ -242,9 +241,14 @@ class Manager:
         self._leave(record, state, end.result if error is None else None, error)
 
     def unspawned(self, key: int, error: BaseException) -> None:
-        """A parent's run admitted a child whose task it could not spawn."""
+        """A parent's run had a child taken in whose task it did not spawn:
+        stopped meanwhile, or the spawn failed with *error*."""
         record = self._registry.live(key)
-        if record is not None:
+        if record is None:
+            return
+        if isinstance(error, (StoppedError, asyncio.CancelledError)):
+            self._leave(record, State.STOPPED, None, StoppedError(NEVER_STARTED))
+        else:
             self._leave(record, State.FAILED, None, error)
 
     def _leave(
@@ -256,24 +260,12 @@ class Manager:
         self._registry.remove(record)
         if record.parent is not None:
             record.parent.children.pop(record, None)
-        self._leave_with(list(record.children))
-        record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)
         record.facts.over.settle(verdict)
         # Ignored if it had come up
         record.facts.healthy.settle(up_as_it_left(record.name, verdict))
         self._refuse_go(record)
-
-    def _leave_with(self, children: list[Record]) -> None:
-        """Children whose task was never heard from leave as their parent does:
-        taken in as its run's spawn() was cut short, or stopped before their
-        first step, no end of theirs comes. One that began leaves by its own
-        task's end, which may come after its parent's."""
-        for child in children:
-            if not (child.left or child.began):
-                error = StoppedError(NEVER_STARTED)
-                self._leave(child, State.STOPPED, None, error)
 
     def _log_failure(self, record: Record, error: BaseException | None) -> None:
         """Log why *record* failed."""

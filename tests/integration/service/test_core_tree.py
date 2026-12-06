@@ -648,18 +648,22 @@ def test_a_childs_handle_works_after_its_parent_left(lg, log):
     check(kept[0])  # and once the services have closed
 
 
-def test_a_child_its_parent_never_started_leaves_with_it(lg, log, monkeypatch):
-    """The parent stopped while its spawn() waited to be answered: the child,
-    taken in all the same, leaves as the parent does, and its name is free."""
+@pytest.mark.parametrize("node", [Node, AsyncNode], ids=["thread", "async"])
+def test_a_child_taken_in_as_its_parent_is_stopped_never_starts(
+    lg, log, monkeypatch, node
+):
+    """The parent is stopped while its spawn() waits to be answered: the
+    child, taken in all the same, is reported as never started by the run
+    itself, and its name is free by the time the parent has ended."""
     admit = Manager.admit
 
     def stopping_first(manager, parent_key, service, reply):
-        manager._registry.live(parent_key).task.cancel()  # its wait ends now
+        manager._registry.live(parent_key).task.cancel()
         admit(manager, parent_key, service, reply)
 
     monkeypatch.setattr(Manager, "admit", stopping_first)  # read as Services starts
     with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
-        parent = services.spawn(Node(lg, "p", log, (leaf(lg, "k", log),)))
+        parent = services.spawn(node(lg, "p", log, (leaf(lg, "k", log),)))
         with pytest.raises(StoppedError):
             parent.result(DUE)
         again = services.spawn(Node(lg, "k", log, returns=True))

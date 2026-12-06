@@ -61,6 +61,6 @@ def not_up(record: Record, timeout: float) -> Exception:
     spawner has not run yet, or health."""
     if record.waiting_on is not None:
         return DependencyNotRunningError(record.name, record.waiting_on)
-    if not record.began:
+    if not record.facts.started.is_settled():
         return NotStartedError(record.name)
     return HealthTimeoutError(record.name, timeout)

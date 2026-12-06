@@ -11,7 +11,7 @@ import contextvars
 import functools
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from ..runtime import Chan, Promise, Scope, StoppedError, StopToken, Task, this_task
@@ -21,6 +21,7 @@ from .handles import Handle
 from .messages import Admitted, Op, aask, ask, atell, task_name, tell
 from .monitor import watch
 from .state import State
+from .verdicts import NEVER_STARTED
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
 _MAKING_A_SCOPE = threading.Lock()
@@ -222,21 +223,27 @@ class ChildSpawner:
                 "spawn() would block the event loop; await aspawn() there"
             )
         self._check(child)
-        admitted: Admitted = ask(self._inbox, Op.ADMIT, self._key, child)
+        # Off the run's token: a stop landing now would end the wait with the
+        # child taken in, and nobody to say its task will never exist
+        admitted: Admitted = _off_token(ask, self._inbox, Op.ADMIT, self._key, child)
         try:
             return self._start(child, admitted)
-        except Exception as e:
-            tell(self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
+        except BaseException as e:
+            _off_token(tell, self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
             raise
 
     async def aspawn(self, child: Service) -> Handle:
         """spawn(), awaited on the event loop."""
         self._check(child)
-        admitted: Admitted = await aask(self._inbox, Op.ADMIT, self._key, child)
+        asking = aask(self._inbox, Op.ADMIT, self._key, child)
+        admitted, cancel = await _through_cancels(asking)
         try:
+            if cancel is not None:  # stopped as the child was taken in
+                raise cancel
             return self._start(child, admitted)
-        except Exception as e:
-            await atell(self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
+        except BaseException as e:
+            telling = atell(self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
+            await _through_cancels(telling)
             raise
 
     def _check(self, child: Service) -> None:
@@ -250,8 +257,11 @@ class ChildSpawner:
             raise running
 
     def _start(self, child: Service, admitted: Admitted) -> Handle:
-        """Spawn *child*'s lifecycle as a child task of the run."""
+        """Spawn *child*'s lifecycle as a child task of the run; StoppedError
+        if the run was stopped as the child was taken in."""
         facts, go = admitted
+        if self._run.token.is_set():
+            raise StoppedError(NEVER_STARTED)
         job = run_async if isinstance(child, AsyncService) else run_sync
         name = task_name(child.name, facts.key)
         task = self._children().spawn(
@@ -270,6 +280,34 @@ def _on_a_loop() -> bool:
     except RuntimeError:
         return False
     return True
+
+
+def _off_token(fn: Callable[..., Any], *args: Any) -> Any:
+    """*fn*(*args*) in an empty context: the calling task's stop does not end
+    a wait in it."""
+    return contextvars.Context().run(fn, *args)
+
+
+async def _through_cancels(
+    step: Coroutine[Any, Any, Any],
+) -> tuple[Any, asyncio.CancelledError | None]:
+    """Await *step* to its end, off the calling task's token and through every
+    cancel of the caller; returns what it returned, and the last cancel, for
+    the caller to raise. Raises what the step raised."""
+    running = asyncio.get_running_loop().create_task(
+        step, context=contextvars.Context()
+    )
+    cancel: asyncio.CancelledError | None = None
+    while not running.done():
+        try:
+            await asyncio.shield(running)
+        except asyncio.CancelledError as e:
+            if running.cancelled():  # not the caller's: the loop is ending
+                raise
+            cancel = e
+        except Exception:  # the step's own: raised by result() below
+            break
+    return running.result(), cancel
 
 
 async def _off_loop(fn: Callable[..., Any], *args: Any) -> Any:

@@ -82,7 +82,6 @@ class Record:
     depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
     children: dict[Record, None] = field(default_factory=dict)  # until each has left
     launched: bool = False  # its task was spawned
-    began: bool = False  # its task was heard from: it runs, or ran
     task: Task | None = None  # its task, if the manager spawned it
     waiting_on: str | None = None  # the dependency it waits for, if any
     told: bool = False  # asked to stop
