@@ -6,13 +6,14 @@ a name's reuse means, and a spawner that refuses a launch."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, Runtime, Task, TaskDone
+from appinfra.runtime import Chan, ChanClosedError, Runtime, Task, TaskDone
 from appinfra.service import Services, State
 from appinfra.service.errors import CycleError, DependencyNotRunningError, SetupError
 from tests.helpers.service.probes import DUE, Probe, drain
@@ -97,10 +98,11 @@ class TestClose:
 
 
 class Picky:
-    """A spawner refusing every service whose name starts with "bad"."""
+    """A spawner refusing every service whose name starts with "bad", with
+    *error*."""
 
-    def __init__(self, rt: Runtime) -> None:
-        self._rt = rt
+    def __init__(self, rt: Runtime, error: Exception = RuntimeError("refused")):
+        self._rt, self._error = rt, error
 
     def spawn(
         self,
@@ -112,7 +114,7 @@ class Picky:
         derive_lg: str | None = None,
     ) -> Task:
         if name is not None and name.startswith("bad"):
-            raise RuntimeError("refused")
+            raise self._error
         return self._rt.spawn(
             fn, *args, name=name, done=done, process=process, derive_lg=derive_lg
         )
@@ -127,6 +129,30 @@ class TestRefusedLaunch:
             for _ in range(2):  # the second is refused by the spawner, not the name
                 with pytest.raises(RuntimeError, match="refused"):
                     svcs.spawn(Probe(lg, "bad"))
+
+    def test_a_spawners_own_closed_error_is_the_one_raised(self, lg: Logger):
+        """Not a report that the services closed: they run on."""
+        refusal = ChanClosedError("the spawner's own")
+        with (
+            Runtime(lg) as rt,
+            Services(lg, rt, on=Picky(rt, refusal), stop_timeout=DUE) as svcs,
+        ):
+            with pytest.raises(ChanClosedError, match="the spawner's own"):
+                svcs.spawn(Probe(lg, "bad"))
+            assert svcs.spawn(Probe(lg, "good", value=1)).result(DUE) == 1
+
+    def test_an_awaited_spawn_raises_a_spawners_own_closed_error(self, lg: Logger):
+        refusal = ChanClosedError("the spawner's own")
+
+        async def spawn(svcs: Services) -> None:
+            await svcs.aspawn(Probe(lg, "bad"))
+
+        with (
+            Runtime(lg) as rt,
+            Services(lg, rt, on=Picky(rt, refusal), stop_timeout=DUE) as svcs,
+            pytest.raises(ChanClosedError, match="the spawner's own"),
+        ):
+            asyncio.run(spawn(svcs))
 
     def test_a_waiter_whose_launch_is_refused_fails(self, lg: Logger):
         """Released once its dependency runs, it cannot start: FAILED."""

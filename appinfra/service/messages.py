@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, NamedTuple
@@ -44,19 +45,37 @@ class Call(NamedTuple):
 
 def ask(inbox: Chan[Any], op: Op, *args: Any) -> Any:
     """Call the manager's *op*; return its answer, or raise the error it
-    answered with. NotRunningError once the services are closed."""
+    answered with. NotRunningError once the services are closed; RuntimeError
+    on an event loop's thread, before anything is sent."""
+    if on_a_loop():
+        raise RuntimeError(
+            f"{op.value}() would block the event loop; await its a-prefixed form"
+        )
+    reply: Reply = ChanReply()
     try:
-        return inbox.call(lambda reply: Call(op, args, reply))
-    except ChanClosedError:
+        inbox.send(Call(op, args, reply))
+    except ChanClosedError:  # the inbox's: an answer's own is raised as it is
         raise NotRunningError("services are closed") from None
+    return reply.wait()
 
 
 async def aask(inbox: Chan[Any], op: Op, *args: Any) -> Any:
     """ask(), awaited on an event loop."""
+    reply: Reply = ChanReply()
     try:
-        return await inbox.acall(lambda reply: Call(op, args, reply))
+        await inbox.asend(Call(op, args, reply))
     except ChanClosedError:
         raise NotRunningError("services are closed") from None
+    return await reply
+
+
+def on_a_loop() -> bool:
+    """True if the caller runs on an event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def tell(inbox: Chan[Any], op: Op, *args: Any) -> None:

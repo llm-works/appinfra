@@ -18,7 +18,7 @@ from .base import _SPAWNER, AsyncService, Service
 from .errors import HealthCheckError, RunError, SetupError
 from .facts import Facts
 from .handles import Handle
-from .messages import Admitted, Op, aask, ask, atell, task_name, tell
+from .messages import Admitted, Op, aask, ask, atell, on_a_loop, task_name, tell
 from .monitor import Watching, watch
 from .running import runs_as, still_runs
 from .state import State, Verdict
@@ -220,7 +220,7 @@ class ChildSpawner:
 
     def spawn(self, child: Service) -> Handle:
         """Have the manager take *child* in, then start its task."""
-        if _on_a_loop():
+        if on_a_loop():
             raise RuntimeError(
                 "spawn() would block the event loop; await aspawn() there"
             )
@@ -272,15 +272,6 @@ class ChildSpawner:
         runs_as(child, task)
         # Not home: the run may be in a worker, its facts copies
         return Handle._of(self._inbox, facts, task, home=False)
-
-
-def _on_a_loop() -> bool:
-    """True if the caller runs on an event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
 
 
 def _off_token(fn: Callable[..., Any], *args: Any) -> Any:
