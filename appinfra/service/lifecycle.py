@@ -34,7 +34,7 @@ def run_sync(
     """The lifecycle on a thread; returns what run() returned. It settles the
     run's own *facts*, started and healthy. With *go*, it begins once the
     manager settles that: its dependencies run."""
-    service.stopping = this_task().token
+    _begin(service)
     if go is not None:
         go.wait()
     _setup(service)
@@ -61,7 +61,7 @@ def run_sync(
 def _run_sync(service: Service, key: int, inbox: Chan[Any]) -> Any:
     """run(), spawning children through a spawner of its own: they are
     stopped and waited for as it ends, before the teardown."""
-    spawner = ChildSpawner(key, inbox)
+    spawner = ChildSpawner(service, key, inbox)
     _SPAWNER.set(spawner)  # in this task's context, which ends with the run
     try:
         return _unless_stopped(service, service.run())
@@ -81,7 +81,7 @@ async def run_async(
 ) -> Any:
     """The lifecycle on an event loop, setup() and teardown() on threads;
     *facts* and *go* as run_sync()."""
-    service.stopping = this_task().token
+    _begin(service)
     if go is not None:
         await go
     await _off_loop(_setup, service)
@@ -92,7 +92,7 @@ async def run_async(
             await atell(inbox, Op.CHANGED)  # a proxy's send() would block
         # As _run_sync(), inline: a coroutine of its own would cost every idle
         # service its frame. A cancel of the run is raised once the children ended
-        spawner = ChildSpawner(facts.key, inbox)
+        spawner = ChildSpawner(service, facts.key, inbox)
         _SPAWNER.set(spawner)
         try:
             return _unless_stopped(service, await service.run())
@@ -110,6 +110,13 @@ async def run_async(
         if watching is not None:
             watching.over.stop()
         await _off_loop(_teardown, service)
+
+
+def _begin(service: Service) -> None:
+    """A run of *service* begins on the calling task: its token is the task's,
+    and it has no spawner until its run() is called."""
+    service.stopping = this_task().token
+    _SPAWNER.set(None)  # a child's task copied its parent run's: not its own
 
 
 def _teardown(service: Service) -> None:
@@ -172,9 +179,10 @@ class ChildSpawner:
     and waits for. The scope is made by the first spawn: a run that spawns
     nothing, as most do, costs none."""
 
-    __slots__ = ("_closed", "_inbox", "_key", "_run", "_scope")
+    __slots__ = ("_closed", "_inbox", "_key", "_run", "_scope", "service")
 
-    def __init__(self, key: int, inbox: Chan[Any]) -> None:
+    def __init__(self, service: Service, key: int, inbox: Chan[Any]) -> None:
+        self.service = service  # the one whose run this is: no other spawns here
         self._key = key
         self._inbox = inbox
         self._run = this_task()  # the run's task: its children's spawner

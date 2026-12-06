@@ -256,6 +256,21 @@ class SpawnsInSetup(Node):
             self._log.send("setup refused")
 
 
+class SpawnsThroughAnother(Node):
+    """Its run calls spawn() on a service that is not running; logs whether
+    that was refused."""
+
+    def run(self) -> Any:
+        other = Node(self._lg, "other", self._log)
+        try:
+            other.spawn(Node(self._lg, "never", self._log))
+        except RuntimeError as e:
+            self._log.send(f"refused: {e}")
+        else:
+            self._log.send("spawned through another")
+        return super().run()
+
+
 class SpawnsInTeardown(Node):
     """Tries to spawn from its teardown(); logs what that raised."""
 
@@ -501,6 +516,19 @@ class TestTree:
         """Service.spawn() in setup() raises RuntimeError."""
         services.spawn(SpawnsInSetup(lg, "p", log)).healthy(DUE)
         assert lines(log, 2) == ["setup refused", "p up"]
+
+    def test_a_childs_setup_cannot_spawn(self, services, lg, log):
+        """Its parent's run is not its own: RuntimeError, as at the top."""
+        kid = SpawnsInSetup(lg, "k", log)
+        services.spawn(Node(lg, "p", log, (kid,))).healthy(DUE)
+        assert sorted(lines(log, 3)) == ["k up", "p up", "setup refused"]
+
+    def test_a_run_spawns_through_its_own_service_only(self, services, lg, log):
+        """spawn() on a service that is not the one running here is refused:
+        the child would be the caller's, not that service's."""
+        services.spawn(SpawnsThroughAnother(lg, "p", log)).healthy(DUE)
+        refused = "refused: service 'other' is not running here"
+        assert lines(log, 1)[0].startswith(refused)
 
     def test_teardown_cannot_spawn(self, services, lg, log):
         """Its run has ended: RuntimeError, and the service leaves DONE."""

@@ -87,7 +87,7 @@ _NOTES = [
     ("start", "spawn() of a task or a service, until each runs"),
     ("stop", "cancel() of each task, then wait(); Handle.stop() of a service"),
     ("Runtime spawn", "spawn() into a runtime of its own, until each runs"),
-    ("Runtime stop", "one stop() of that runtime"),
+    ("Runtime stop", "one stop() of that runtime; one Services.close() of its own"),
     ("request/reply", "round trips over Chans between two tasks, or two services"),
 ]
 # The columns, in the order printed

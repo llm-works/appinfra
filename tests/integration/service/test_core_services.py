@@ -436,6 +436,30 @@ class TestClosing:
             monkeypatch.undo()
             assert services.spawn(Probe(lg, "a", value=42)).result(DUE) == 42
 
+    def test_a_close_under_way_returns_when_the_manager_is_stopped(self, lg):
+        """The manager's task stopped while a close() waits on a service held
+        in its teardown: the close() returns, and the service's waits end."""
+        torn: Chan[str] = Chan(None)
+        release: Chan[Any] = Chan(1)
+        with Runtime(lg) as rt:
+            services = Services(lg, rt, on=rt, stop_timeout=DUE)
+            held = services.spawn(
+                Probe(lg, "a", park=True, torn=torn, torn_waits=release)
+            )
+            held.healthy(DUE)
+            outcome: list[Any] = []
+            closing = threading.Thread(target=_record_close, args=(services, outcome))
+            closing.start()
+            try:
+                assert torn.recv(DUE) == "a"  # in its teardown: the close waits
+                services._task.cancel()
+                closing.join(DUE)
+                assert not closing.is_alive()
+                with pytest.raises(NotRunningError):
+                    held.result(DUE)
+            finally:
+                release.send(None)
+
     def test_a_runtime_shutdown_first_leaves_no_caller_waiting(self, lg):
         """The runtime stopping the manager answers its open requests."""
         with Runtime(lg) as rt:
@@ -571,6 +595,16 @@ class LateOnce:
 def late_once(facts: Any, fact: str) -> Any:
     """*facts*, the first timed read of *fact* running out."""
     return facts._replace(**{fact: LateOnce(getattr(facts, fact))})
+
+
+def _record_close(services: Any, outcome: list[Any]) -> None:
+    """Call services.close(), keeping what it raises, or None."""
+    try:
+        services.close()
+    except BaseException as e:
+        outcome.append(e)
+    else:
+        outcome.append(None)
 
 
 def _record_result(handle: Any, outcome: list[BaseException]) -> None:

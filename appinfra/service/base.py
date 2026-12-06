@@ -19,6 +19,8 @@ if TYPE_CHECKING:  # handles.py's messages import this module: a plain import cy
 class _ChildSpawner(Protocol):
     """What a service's run spawns its children through."""
 
+    service: Service  # the one whose run it is
+
     def spawn(self, child: Service) -> Handle:
         """Spawn *child* as a child of the run."""
         ...
@@ -28,9 +30,10 @@ class _ChildSpawner(Protocol):
         ...
 
 
-# The run's spawner: set as each run begins, in its task's context, which the
-# tasks the run spawns copy. A plain thread the run starts has none
-_SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
+# The run's spawner: set as its run() is called, in its task's context, which
+# the tasks the run spawns copy. A plain thread the run starts has none, and
+# a child's own lifecycle clears the one it copied
+_SPAWNER: contextvars.ContextVar[_ChildSpawner | None] = contextvars.ContextVar(
     "appinfra_service_spawner"
 )
 
@@ -69,12 +72,13 @@ class Service(ABC):
         return await self._children_spawner().aspawn(child)
 
     def _children_spawner(self) -> _ChildSpawner:
-        """The current run's spawner; RuntimeError outside the run's tasks."""
+        """This service's run's spawner; RuntimeError outside its run's tasks."""
         spawner = _SPAWNER.get(None)
-        if spawner is None:
+        if spawner is None or spawner.service is not self:
             raise RuntimeError(
-                f"service '{self.name}' is not running here (never spawned, or "
-                "on a plain thread its run started): it cannot spawn children"
+                f"service '{self.name}' is not running here (never spawned, in "
+                "another service's run, or on a plain thread its run started): "
+                "it cannot spawn children"
             )
         return spawner
 
