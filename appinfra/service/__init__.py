@@ -25,6 +25,7 @@ from .errors import (
     DependencyNotRunningError,
     Error,
     HealthTimeoutError,
+    NotStartedError,
     RunError,
     SetupError,
 )
@@ -53,5 +54,6 @@ __all__ = [
     "RunError",
     "HealthTimeoutError",
     "DependencyNotRunningError",
+    "NotStartedError",
     "NotRunningError",
 ]

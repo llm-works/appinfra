@@ -12,6 +12,7 @@ from appinfra.service import (
     CycleError,
     DependencyNotRunningError,
     HealthTimeoutError,
+    NotStartedError,
     RunError,
     SetupError,
 )
@@ -21,6 +22,7 @@ ERRORS = [
     RunError("svc", "exited during startup"),
     HealthTimeoutError("svc", 1.5),
     DependencyNotRunningError("api", "db"),
+    NotStartedError("svc"),
     CycleError(["a", "b"]),
 ]
 

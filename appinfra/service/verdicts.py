@@ -8,7 +8,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..runtime import StoppedError, TaskDone
-from .errors import DependencyNotRunningError, HealthTimeoutError, RunError, SetupError
+from .errors import (
+    DependencyNotRunningError,
+    HealthTimeoutError,
+    NotStartedError,
+    RunError,
+    SetupError,
+)
 from .messages import Record
 from .state import State
 
@@ -60,7 +66,10 @@ def lost(record: Record) -> RunError:
 
 
 def not_up(record: Record, timeout: float) -> Exception:
-    """Why a ready() wait ran out: the dependency still waited for, or health."""
+    """Why a ready() wait ran out: the dependency still waited for, a task its
+    spawner has not run yet, or health."""
     if record.waiting_on is not None:
         return DependencyNotRunningError(record.name, record.waiting_on)
+    if not record.began:
+        return NotStartedError(record.name)
     return HealthTimeoutError(record.name, timeout)

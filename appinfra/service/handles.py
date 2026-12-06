@@ -108,6 +108,7 @@ class Handle:
 
         Raises:
             DependencyNotRunningError: If it still waits for a dependency at *timeout*.
+            NotStartedError: If its spawner has not run its task by *timeout*.
             HealthTimeoutError: If it is not healthy by *timeout*.
             SetupError: If its setup() failed.
             RunError: If it failed or was stopped while starting.

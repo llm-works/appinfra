@@ -365,6 +365,7 @@ class TestHealth:
         """STARTING until is_healthy() holds; RUNNING then."""
         gate: Chan[Any] = Chan(None)
         handle = services.spawn(Gated(lg, "a", gate))
+        assert wait_until(lambda: handle.state == State.STARTING, DUE)  # it began
         with pytest.raises(HealthTimeoutError):
             handle.ready(0)
         gate.send(True)

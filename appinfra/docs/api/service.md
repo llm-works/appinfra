@@ -161,8 +161,8 @@ A `Handle` asks the manager; each method has an awaited twin (`aready()`, `aresu
 - `ready(timeout)`: returns the state once the service is `RUNNING`, or `DONE` if its run returned
   while starting. Raises `SetupError` if `setup()` failed, `RunError` if it failed or was stopped
   while starting, `DependencyNotRunningError` if it still waits for a dependency at *timeout*,
-  and `HealthTimeoutError` if it is not healthy by then. A timeout only raises: the service goes
-  on.
+  `NotStartedError` if its spawner has not run its task by then, and `HealthTimeoutError` if it
+  is not healthy by then. A timeout only raises: the service goes on.
 - `result(timeout)`: waits until the service has left; returns what its run returned, or raises
   what it failed with, `StoppedError` if it was stopped, `TimeoutError` if it has not left.
 - `stop(timeout)`: stops the service, and returns once it has left. Raises `TimeoutError` if it
@@ -238,6 +238,11 @@ if __name__ == "__main__":
   creation goes under `if __name__ == "__main__":`.
 - On a `Scheduler` without `WorkerHooks`, a service with a health check fails as it starts, with
   a `RuntimeError` naming them; services without one run as usual.
+- A `Service` holds one of its worker's sync slots for as long as it runs, and the default
+  `SchedulerPolicy` has one such slot per worker and a worker per core but one: on four cores,
+  three run at once. One more waits for a worker, and its `ready(timeout)` raises
+  `NotStartedError`. A policy with `max_workers` or `sync_slots` for the services to run gives
+  them room; an `AsyncService` takes an async slot, of which a worker has 100.
 - An application with hooks of its own subclasses `WorkerHooks`, calling `super()`.
 
 ## Error Handling
@@ -248,6 +253,7 @@ if __name__ == "__main__":
 | `RunError` | The run failed or was stopped while starting; a `LOST` service's `result()` |
 | `HealthTimeoutError` | `ready()` timed out on a service not yet healthy; also a `TimeoutError` |
 | `DependencyNotRunningError` | `ready()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
+| `NotStartedError` | `ready()` timed out on a service whose task its spawner has not run yet; also a `TimeoutError` |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
 | `NotRunningError` | A request once the services are closed or closing |
 

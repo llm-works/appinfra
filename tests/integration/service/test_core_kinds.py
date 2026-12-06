@@ -24,6 +24,7 @@ from tests.helpers.service.probes import (
     Ticker,
     drain,
 )
+from tests.helpers.wait import wait_until
 
 KINDS = [Probe, AsyncProbe]
 
@@ -85,6 +86,7 @@ class TestEveryKindsHealth:
     def test_running_waits_for_the_health_check(self, services, lg, gated, sick):
         gate: Chan[Any] = Chan(None)
         handle = services.spawn(gated(lg, "a", gate))
+        assert wait_until(lambda: handle.state == State.STARTING, DUE)  # it began
         with pytest.raises(HealthTimeoutError):
             handle.ready(0)
         gate.send(True)

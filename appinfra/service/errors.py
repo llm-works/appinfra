@@ -68,6 +68,15 @@ class HealthTimeoutError(Error, TimeoutError):
         super().__init__(f"{name}: health check timed out after {timeout}s")
 
 
+class NotStartedError(Error, TimeoutError):
+    """A service's task had not begun when the wait for it ended: on a
+    Scheduler, no worker had a free slot for it."""
+
+    def __init__(self, name: str) -> None:
+        self.service_name = name
+        super().__init__(f"{name}: not started: its spawner has not run its task yet")
+
+
 class DependencyNotRunningError(Error, TimeoutError):
     """A service still waited for a dependency to run when the wait for it ended."""
 
