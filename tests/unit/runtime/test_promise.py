@@ -95,6 +95,14 @@ class TestPromise:
         with pytest.raises(ValueError, match="timeout"):
             Promise[int]().wait(-1)
 
+    def test_a_negative_timeout_is_refused_after_a_read(self) -> None:
+        """Whether a bad argument is refused does not depend on an earlier read."""
+        promise: Promise[int] = Promise()
+        promise.settle(42)
+        assert promise.wait(0) == 42
+        with pytest.raises(ValueError, match="timeout"):
+            promise.wait(-1)
+
     def test_it_pickles_only_to_cross_a_link(self) -> None:
         """As the Chan it holds: a copy made any other way could not reach it."""
         with pytest.raises(TypeError, match="only over a link"):

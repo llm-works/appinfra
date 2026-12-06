@@ -387,13 +387,15 @@ A `Promise` is built on a `Chan` and behaves as one where the two meet:
   settled in the promise's own process is kept as it is: if it cannot cross, each wait in
   another process raises the error pickling or unpickling it raised (`pickle.PicklingError` if
   it does not pickle there), and the waits in its own process still get it
-- once the process it was made in has ended, `wait()` and `is_settled()` raise
-  `ChanClosedError` and a settle is dropped
+- once the process it was made in has ended, `wait()` and `is_settled()` in a copy that has not
+  read the outcome yet raise `ChanClosedError`, and a settle is dropped; a copy that has read it
+  keeps it
 - in another process than its own, `is_settled()` and `wait(0)` are refused on an event loop's
   thread, as a `Chan`'s calls are: `await promise` is for there
 
-With `Task.on_end()` it holds an outcome decided by whichever comes first, a task's end or a
-deadline:
+With `Task.on_end()` it holds one outcome for every reader: whichever settles it first, the task's
+end or the code that gives up at a deadline. A task that ends just after `join()` times out can
+still settle it first:
 
 ```python
 ended = Promise[int]()
@@ -409,7 +411,7 @@ def settle(end: TaskDone) -> None:
 task.on_end(settle)
 task.cancel()
 if not task.join(5.0):
-    ended.fail(TimeoutError("gave up"))  # the task's later end is ignored
+    ended.fail(TimeoutError("gave up"))  # ignored if the task's end settled it first
 ```
 
 ### Spawn options

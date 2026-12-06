@@ -77,7 +77,8 @@ class Promise(Generic[T]):
         Raises:
             RuntimeError: On an event loop's thread, in another process than
                 the one the promise was made in.
-            ClosedError: If that process has ended.
+            ClosedError: If that process has ended before this copy read the
+                outcome.
         """
         return self._outcome is not _UNSET or len(self._chan) > 0
 
@@ -89,12 +90,13 @@ class Promise(Generic[T]):
             BaseException: The error it was failed with.
             TimeoutError: If it is not settled in time.
             StoppedError: If the calling task is told to stop meanwhile.
-            ClosedError: If the process it was made in has ended.
+            ClosedError: If the process it was made in has ended before this
+                copy read the outcome.
             RuntimeError: If the wait would block an event loop: ``await
                 promise`` is for there.
         """
+        _check_valid(timeout)
         if self._outcome is _UNSET:
-            _check_valid(timeout)
             self._outcome = self._received(timeout)
         return self._unpack()
 
