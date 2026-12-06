@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from typing import Any, cast
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -211,10 +211,14 @@ def sync_jobs() -> tuple[_SyncJobs, MagicMock, MagicMock, MagicMock]:
     return _SyncJobs(running, events, ends), running, events, ends
 
 
-def call_of(running: MagicMock) -> None:
-    """Make the call the last started job's task would, on its thread."""
+def call_of(running: MagicMock, *, stop_set: bool = False) -> None:
+    """Make the call the last started job's task would, on its thread, its
+    token stopped if *stop_set*."""
     _, fn, args, _ = running.spawn.call_args.args
-    fn(*args)
+    task = MagicMock()
+    task.token = stopped() if stop_set else StopToken()
+    with patch.object(worker, "this_task", return_value=task):
+        fn(*args)
 
 
 def reported(events: MagicMock) -> list[tuple[Any, ...]]:
@@ -230,6 +234,16 @@ class TestSyncJobs:
         call_of(running)
         assert reported(events) == [(7, 2, type(None))]
         assert running.finish.mock_calls == [call(7)]
+
+    def test_a_job_stopped_before_its_call_begins_is_not_called(self) -> None:
+        """Its stop came first: it ends as stopped, its function never
+        called, though its task claimed it before the stop's close did."""
+        sync, running, events, _ = sync_jobs()
+        fn = MagicMock()
+        sync.start((7, fn, (), None))
+        call_of(running, stop_set=True)
+        assert fn.mock_calls == []
+        assert reported(events) == [(7, None, StoppedError)]
 
     def test_a_jobs_call_reports_what_it_raised(self) -> None:
         sync, running, events, _ = sync_jobs()
@@ -297,67 +311,99 @@ def followed(sync: _SyncJobs) -> MagicMock:
     return spawner
 
 
-def follow(sync: _SyncJobs, *, cancelled: bool) -> None:
-    """Run job 7's follower on a loop, awaiting a job that never ends; with
-    *cancelled*, cancel the follower as it awaits, else run it to its first
-    step only."""
+def follower(spawner: MagicMock) -> Coroutine[Any, Any, None]:
+    """The coroutine of the follower last spawned on *spawner*."""
+    fn, *args = spawner.spawn.call_args.args
+    return cast(Coroutine[Any, Any, None], fn(*args))
 
-    async def run() -> None:
-        job = asyncio.get_running_loop().create_future()
-        follower = asyncio.ensure_future(sync._follow(7, cast(Any, job)))  # Private
-        await asyncio.sleep(0)  # a yield: the follower takes its first step
-        if not cancelled:
-            assert follower.done()
-            return
-        follower.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await follower
 
-    asyncio.run(run())
+def job_task(running: MagicMock) -> asyncio.Future[Any]:
+    """On a loop: the task the follower spawns for its job, a future that
+    ends once set."""
+    task: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    running.spawn.return_value = task
+    return task
+
+
+def end_errors(ends: MagicMock) -> list[BaseException | None]:
+    """The errors the sync jobs' ends sent so far carry."""
+    return [c.args[0].error for c in ends.send.call_args_list]
 
 
 class TestFollowedJobs:
+    def test_the_workers_stop_ends_a_job_whose_follower_has_not_begun(self) -> None:
+        """A follower whose stop comes before its first step is never run:
+        the stop ends its job as stopped, its task never started, and the
+        follower, if it runs after all, finds the job ended."""
+        sync, running, events, ends = sync_jobs()
+        spawner = followed(sync)
+        stop = StoppedError("task stopped")
+        sync.close(stop)
+        assert running.spawn.mock_calls == []
+        assert reported(events) == [(7, None, StoppedError)]
+        assert end_errors(ends) == [stop]
+        asyncio.run(follower(spawner))
+        assert running.spawn.mock_calls == []
+        assert len(events.send.call_args_list) == 1
+
+    def test_a_stop_once_the_follower_began_leaves_its_job_its_outcome(
+        self,
+    ) -> None:
+        """The job's call may have begun: the sync jobs end only once it
+        does, with what it returned."""
+        sync, running, events, ends = sync_jobs()
+        events.asend = AsyncMock()
+        spawner = followed(sync)
+        stop = StoppedError("task stopped")
+
+        async def run() -> None:
+            job = job_task(running)
+            following = asyncio.ensure_future(follower(spawner))
+            await asyncio.sleep(0)  # a yield: the follower begins, and awaits
+            sync.close(stop)
+            assert end_errors(ends) == []
+            job.set_result("done")
+            await following
+
+        asyncio.run(run())
+        assert events.asend.mock_calls == [call((worker.DONE, 7, "done", None))]
+        assert end_errors(ends) == [stop]
+
     def test_a_follower_cancelled_as_it_awaits_still_counts_its_job(self) -> None:
         """Its own cancel ends it before the job does: the job is counted as
         ended all the same, so the end goes once the sync jobs are closed."""
-        sync, _, _, ends = sync_jobs()
-        followed(sync)
-        follow(sync, cancelled=True)
+        sync, running, _, ends = sync_jobs()
+        spawner = followed(sync)
+
+        async def run() -> None:
+            job_task(running)
+            following = asyncio.ensure_future(follower(spawner))
+            await asyncio.sleep(0)  # a yield: the follower begins, and awaits
+            following.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await following
+
+        asyncio.run(run())
         sync.close(None)
-        assert [c.args[0].error for c in ends.send.call_args_list] == [None]
+        assert end_errors(ends) == [None]
 
-    def test_the_workers_stop_ends_a_job_whose_follower_has_not_begun(self) -> None:
-        """A follower whose stop comes before its first step is never run:
-        the stop ends its job as stopped, and the follower, if it runs after
-        all, finds the job ended and reports nothing more."""
-        sync, _, events, ends = sync_jobs()
-        followed(sync)
-        stop = StoppedError("task stopped")
-        sync.close(stop)
-        assert reported(events) == [(7, None, StoppedError)]
-        assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
-        follow(sync, cancelled=False)
-        assert len(events.send.call_args_list) == 1
-
-    def test_closed_with_an_error_a_job_whose_follower_has_not_begun_is_cancelled(
+    def test_a_cancel_before_the_follower_begins_ends_its_job_unstarted(
         self,
     ) -> None:
-        """Ended as stopped, its task is not left running: the control Chan
-        closed without the worker's stop does not stop it."""
         sync, running, events, _ = sync_jobs()
-        followed(sync)
-        sync.close(RuntimeError("the control Chan was closed"))
-        assert running.cancel.mock_calls == [call(7)]
+        spawner = followed(sync)
+        assert sync.drop(7)
         assert reported(events) == [(7, None, StoppedError)]
+        asyncio.run(follower(spawner))
+        assert running.spawn.mock_calls == []
 
-    def test_a_follower_the_runtime_refuses_cancels_its_job(self) -> None:
-        """The job, started, is not left running once reported as failed."""
+    def test_a_follower_the_runtime_refuses_fails_its_job_unstarted(self) -> None:
         sync, running, events, _ = sync_jobs()
         spawner = MagicMock()
         spawner.spawn.side_effect = RuntimeError("no more tasks")
         with patch.object(worker, "this_task", return_value=spawner):
             sync.start((7, acoroutine, (), None))
-        assert running.spawn.return_value.cancel.mock_calls == [call()]
+        assert running.spawn.mock_calls == []
         assert reported(events) == [(7, None, RuntimeError)]
 
 

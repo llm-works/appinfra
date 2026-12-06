@@ -919,8 +919,15 @@ class TestStop:
         """Its control task is never called, so the control loop never ends
         the sync jobs: the worker ends all the same, at once."""
         sched = StoppedWorkers(rt, SchedulerPolicy(max_workers=1))
-        until(lambda: bool(sched._workers))  # Private: the workers started
-        (first,) = list(sched._workers.values())[:1]  # Private
+        # Read once: the worker ends at once, and leaves _workers as it does
+        found: list[Any] = []
+
+        def started() -> bool:
+            found[:] = list(sched._workers.values())[:1]  # Private
+            return bool(found)
+
+        until(started)
+        (first,) = found
         assert first.task.join(DUE)
 
     def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
