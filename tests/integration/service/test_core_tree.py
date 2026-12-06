@@ -24,7 +24,7 @@ from appinfra.service import AsyncService, Service, Services
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.manager import Manager
 from appinfra.service.state import State
-from tests.helpers.service.probes import Deaf
+from tests.helpers.service.probes import AsyncProbe, Deaf, Probe
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take, a worker's start included
@@ -492,6 +492,32 @@ class TestTree:
         parent = services.spawn(Watches(lg, "p", log, kid, "stop waiting"))
         assert lines(log, 2) == ["kid waits", "kid stopped"]
         assert parent.state == State.RUNNING
+
+    def test_an_async_child_waits_for_its_dependencies(self, services, lg, log):
+        kid = AsyncProbe(lg, "k", park=True, deps=("db",), steps=log)
+        services.spawn(Watches(lg, "p", log, kid, "wait"))
+        assert lines(log, 1) == ["kid waits"]
+        services.spawn(leaf(lg, "db", log))
+        assert sorted(lines(log, 4)) == ["db up", "k run", "k setup", "kid running"]
+
+    def test_an_async_child_stopped_while_it_waits_never_starts(
+        self, services, lg, log
+    ):
+        kid = AsyncProbe(lg, "k", park=True, deps=("db",), steps=log)
+        parent = services.spawn(Watches(lg, "p", log, kid, "stop waiting"))
+        assert lines(log, 2) == ["kid waits", "kid stopped"]
+        assert parent.state == State.RUNNING
+
+    @pytest.mark.parametrize("probe", [Probe, AsyncProbe], ids=["thread", "async"])
+    def test_close_ends_a_child_still_waiting(self, services, lg, log, probe):
+        """It never starts, and its parent, waiting for it, leaves."""
+        kid = probe(lg, "k", park=True, deps=("db",), steps=log)
+        parent = services.spawn(Watches(lg, "p", log, kid, "wait"))
+        assert lines(log, 1) == ["kid waits"]
+        services.close()
+        assert parent.state in (State.STOPPED, State.FAILED)
+        with pytest.raises(TimeoutError):
+            log.recv(timeout=0)  # no step of the kid's
 
     def test_a_stop_of_an_async_parent_waiting_on_its_kid_is_answered(
         self, services, lg, log

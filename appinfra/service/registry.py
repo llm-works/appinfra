@@ -88,10 +88,6 @@ class Registry:
         """The records waiting for a dependency."""
         return list(self._waiting)
 
-    def is_waiting(self, record: Record) -> bool:
-        """True while *record* waits for a dependency."""
-        return record in self._waiting
-
     def unwait(self, record: Record) -> None:
         """*record* waits no longer: it was stopped before it began."""
         self._waiting.pop(record, None)

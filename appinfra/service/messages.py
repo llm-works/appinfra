@@ -23,7 +23,6 @@ class Op(StrEnum):
     # Requests: answered on a reply
     SPAWN = "spawn"
     ADMIT = "admit"
-    GO = "go"
     STOP = "stop"
     GIVE_UP = "give_up"
     LATE = "late"
@@ -94,8 +93,19 @@ class Record:
     up: Promise[Verdict] = field(default_factory=Promise)
     # Settled as it leaves: what every wait for its end reads
     ended: Promise[Verdict] = field(default_factory=Promise)
-    # A child's task, waiting to begin: due once its dependencies run
-    on_go: list[Reply] = field(default_factory=list)
+    # What the task of a child taken in before its dependencies run waits on:
+    # settled once they do, failed if it is stopped first
+    go: Promise[None] | None = None
+
+
+class Admitted(NamedTuple):
+    """A child the manager took in, as the run that spawns it is told: its key,
+    and its record's promises."""
+
+    key: int
+    up: Promise[Verdict]
+    ended: Promise[Verdict]
+    go: Promise[None] | None
 
 
 def task_name(name: str, key: int) -> str:

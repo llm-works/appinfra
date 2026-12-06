@@ -72,3 +72,15 @@ class TestOneWorker:
         db.ready(DUE)
         with pytest.raises(NotStartedError):
             api.ready(timeout=0)
+
+    @pytest.mark.parametrize("probe", [Probe, AsyncProbe], ids=["thread", "async"])
+    def test_a_waiting_service_leaves_the_one_slot_to_its_dependency(self, lg, probe):
+        """Spawned before it, the dependent would hold the slot and wait for
+        good: its dependency could not run."""
+        policy = SchedulerPolicy(max_workers=1, sync_slots=1, async_slots=1)
+        with Runtime(lg) as rt:
+            on = Scheduler(rt, policy, hooks=WorkerHooks())
+            with Services(lg, rt, on=on, stop_timeout=DUE) as services:
+                services.spawn(probe(lg, "api", park=True, deps=("db",)))
+                db = services.spawn(probe(lg, "db", park=True))
+                assert db.ready(DUE) == State.RUNNING

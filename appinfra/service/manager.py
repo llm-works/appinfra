@@ -17,6 +17,7 @@ from ..runtime import (
     Chan,
     ChanClosedError,
     NotRunningError,
+    Promise,
     Scheduler,
     Spawner,
     StoppedError,
@@ -25,7 +26,7 @@ from ..runtime import (
 from .base import AsyncService, Service
 from .errors import SetupError
 from .lifecycle import run_async, run_sync, still_runs
-from .messages import Call, Op, Record, Reply, key_of, task_name
+from .messages import Admitted, Call, Op, Record, Reply, key_of, task_name
 from .monitor import HealthConfig, start_monitor
 from .registry import Registry
 from .state import State, Verdict
@@ -121,10 +122,10 @@ class Manager:
             if isinstance(message, Call) and message.reply is not None:
                 self._answer(message.reply, error=error)
         for record in self._registry.records():
-            for reply in record.on_go:
-                self._answer(reply, error=error)
-            record.up.fail(error)  # no verdict will come: no wait is left on either
-            record.ended.fail(error)
+            # Nothing will settle them now: no wait is left on any
+            for promise in (record.go, record.up, record.ended):
+                if promise is not None:
+                    promise.fail(error)
 
     def _after(self, delay: float, fn: Callable[[], None]) -> None:
         """Have *fn* called *delay* seconds on, as a message: on the manager's
@@ -167,8 +168,7 @@ class Manager:
         self._answer(reply, record)
 
     def admit(self, parent_key: int, service: Service, reply: Reply) -> None:
-        """Take in a child its parent's run spawns; answer with its key and
-        the promises of its coming up and of its end."""
+        """Take in a child its parent's run spawns; answer with an Admitted."""
         parent = self._registry.live(parent_key)
         refusal = self._refusal(service)
         if parent is None or parent.told:
@@ -179,30 +179,18 @@ class Manager:
         assert parent is not None
         record = self._registry.add(service, parent)
         # Its task is its parent's run's to spawn, as this answer arrives; if
-        # it waits for a dependency, the task asks when to begin: see go()
+        # it waits for a dependency, the task waits to begin
         record.launched = True
+        if record.waiting_on is not None:
+            record.go = Promise()
         parent.children.append(record)
-        self._answer(reply, (record.key, record.up, record.ended))
-
-    def go(self, key: int, reply: Reply) -> None:
-        """A child's task asks to begin: answered once its dependencies run."""
-        record = self._registry.live(key)
-        if record is None:
-            self._answer(reply, error=StoppedError(NEVER_STARTED))
-            return
-        record.began = True
-        if record.told:
-            self._answer(reply, error=StoppedError(NEVER_STARTED))
-        elif self._registry.is_waiting(record):
-            record.on_go.append(reply)
-        else:
-            self._answer(reply)
+        told = Admitted(record.key, record.up, record.ended, record.go)
+        self._answer(reply, told)
 
     def _refuse_go(self, record: Record) -> None:
         """A child stopped while it waits to begin: its task is told, and ends."""
-        for reply in record.on_go:
-            self._answer(reply, error=StoppedError(NEVER_STARTED))
-        record.on_go.clear()
+        if record.go is not None:
+            record.go.fail(StoppedError(NEVER_STARTED))
         self._registry.unwait(record)
 
     def _refusal(self, service: Service) -> Exception | None:
@@ -226,10 +214,8 @@ class Manager:
     def _release(self) -> None:
         """Start every waiting service whose dependencies now run."""
         for record in self._registry.released():
-            if record.parent is not None:  # its task is there, waiting to begin
-                for reply in record.on_go:
-                    self._answer(reply)
-                record.on_go.clear()
+            if record.go is not None:  # a child: its task is there, waiting to begin
+                record.go.settle(None)
                 continue
             try:
                 self._launch(record)

@@ -18,9 +18,9 @@ from ..runtime import Chan, Promise, Scope, StoppedError, Task, this_task
 from .base import _SPAWNER, AsyncService, Service
 from .errors import RunError, SetupError
 from .handles import Handle
-from .messages import Op, aask, ask, atell, task_name, tell
+from .messages import Admitted, Op, aask, ask, atell, task_name, tell
 from .monitor import unwatch, watch
-from .state import State, Verdict
+from .state import State
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
 _MAKING_A_SCOPE = threading.Lock()
@@ -44,12 +44,14 @@ def still_runs(service: Service) -> ValueError | None:
     )
 
 
-def run_sync(service: Service, key: int, inbox: Chan[Any], gated: bool = False) -> Any:
-    """The lifecycle on a thread; returns what run() returned. *gated*, it
-    begins once the manager says its dependencies run."""
+def run_sync(
+    service: Service, key: int, inbox: Chan[Any], go: Promise[None] | None = None
+) -> Any:
+    """The lifecycle on a thread; returns what run() returned. With *go*, it
+    begins once the manager settles that: its dependencies run."""
     service.stopping = this_task().token
-    if gated:
-        ask(inbox, Op.GO, key)
+    if go is not None:
+        go.wait()
     tell(inbox, Op.MOVED, key, State.STARTING)
     _setup(service)
     try:
@@ -83,13 +85,13 @@ def _run_sync(service: Service, key: int, inbox: Chan[Any]) -> Any:
 
 
 async def run_async(
-    service: AsyncService, key: int, inbox: Chan[Any], gated: bool = False
+    service: AsyncService, key: int, inbox: Chan[Any], go: Promise[None] | None = None
 ) -> Any:
     """The lifecycle on an event loop, setup() and teardown() on threads;
-    *gated* as run_sync()."""
+    *go* as run_sync()."""
     service.stopping = this_task().token
-    if gated:
-        await aask(inbox, Op.GO, key)
+    if go is not None:
+        await go
     await atell(inbox, Op.MOVED, key, State.STARTING)  # a proxy's send() would block
     await _off_loop(_setup, service)
     try:
@@ -221,21 +223,21 @@ class ChildSpawner:
                 "spawn() would block the event loop; await aspawn() there"
             )
         self._check(child)
-        key, up, ended = ask(self._inbox, Op.ADMIT, self._key, child)
+        admitted: Admitted = ask(self._inbox, Op.ADMIT, self._key, child)
         try:
-            return self._start(child, key, up, ended)
+            return self._start(child, admitted)
         except Exception as e:
-            tell(self._inbox, Op.UNSPAWNED, key, e)
+            tell(self._inbox, Op.UNSPAWNED, admitted.key, e)
             raise
 
     async def aspawn(self, child: Service) -> Handle:
         """spawn(), awaited on the event loop."""
         self._check(child)
-        key, up, ended = await aask(self._inbox, Op.ADMIT, self._key, child)
+        admitted: Admitted = await aask(self._inbox, Op.ADMIT, self._key, child)
         try:
-            return self._start(child, key, up, ended)
+            return self._start(child, admitted)
         except Exception as e:
-            await atell(self._inbox, Op.UNSPAWNED, key, e)
+            await atell(self._inbox, Op.UNSPAWNED, admitted.key, e)
             raise
 
     def _check(self, child: Service) -> None:
@@ -248,15 +250,13 @@ class ChildSpawner:
         if running is not None:
             raise running
 
-    def _start(
-        self, child: Service, key: int, up: Promise[Verdict], ended: Promise[Verdict]
-    ) -> Handle:
+    def _start(self, child: Service, admitted: Admitted) -> Handle:
         """Spawn *child*'s lifecycle as a child task of the run."""
+        key, up, ended, go = admitted
         job = run_async if isinstance(child, AsyncService) else run_sync
         name = task_name(child.name, key)
-        gated = bool(child.depends_on)  # it asks the manager when to begin
         task = self._children().spawn(
-            job, child, key, self._inbox, gated, name=name, done=self._inbox
+            job, child, key, self._inbox, go, name=name, done=self._inbox
         )
         with _CHILD_TASKS_LOCK:
             _CHILD_TASKS[child] = task
