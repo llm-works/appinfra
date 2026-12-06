@@ -32,6 +32,7 @@ from .factory import Factory
 from .group import Group
 from .lazy import Lazy
 from .pool import Pool
+from .promise import Promise
 from .scheduler import Hooks as SchedulerHooks
 from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
@@ -53,6 +54,7 @@ __all__ = [
     "Group",
     "Lazy",
     "Pool",
+    "Promise",
     "ProcessConfig",
     "ProcessDetail",
     "Runtime",

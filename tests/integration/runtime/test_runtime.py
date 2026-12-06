@@ -566,6 +566,7 @@ class TestHandle:
             "alive",
             "lost",
             "detach",
+            "on_end",
             "kind",
             "process",
         }

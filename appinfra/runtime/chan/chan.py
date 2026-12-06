@@ -588,6 +588,45 @@ class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
             self.send(answer, timeout=0)
 
 
+class _KeepingChan(Chan[T]):
+    """A Chan that keeps the first value sent for good: a receive gives that
+    value and leaves it there, for any number of receivers, and a later send
+    is dropped. What a Promise is settled and read through.
+
+    For send and receive only: iterating it would never end, a select() on it
+    is untested, and close() is ignored."""
+
+    __slots__ = ()
+
+    def __init__(self) -> None:
+        """A channel holding no value yet."""
+        super().__init__(1)
+
+    def _put(self, value: T) -> bool:
+        """Keep *value* and hand it to every waiting receiver, unless one is
+        kept already; never has the sender wait."""
+        if not self._buffer:
+            seq = self._number()
+            self._buffered().append((seq, value))
+            while (receiver := _first(self._receivers)) is not None:
+                self._hand(receiver, value, seq)
+        return True
+
+    def _take(self) -> tuple[bool, Any, int]:
+        """(True, the value kept, 1), or (False, None, 0) to wait."""
+        if self._buffer:
+            seq, value = self._buffer[0]
+            return True, value, seq
+        return False, None, 0
+
+    def _return(self, value: Any, seq: int) -> None:
+        """A receiver left without the value handed to it, which is kept here."""
+        self._inflight -= 1
+
+    def close(self) -> None:
+        """Ignored: it is never closed, so the value kept stays readable."""
+
+
 class Reply(Generic[T]):
     """The one answer to one request: the caller sends it with the request and
     waits on it; whoever handles the request answers it once, never waiting.

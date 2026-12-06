@@ -270,6 +270,24 @@ class _Runtime:
         """Task._when_ended(): call *fn* as *t* ends, before it is marked ended."""
         return self._at_end(t, fn)
 
+    def _tell_end(self, t: _Task, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
+        """Task.on_end(): call *fn* with *t*'s end once it is marked ended."""
+
+        def tell() -> None:
+            # Whatever user code raises is kept from the wakes and the TaskDone
+            # that follow it. On the main thread, where only a task that has
+            # ended already is told, an interrupt is the caller's to see
+            try:
+                fn(TaskDone(t.id, t.name, t.result, _error(t)))
+            except Exception as e:
+                self._log_end_hook(t, e)
+            except BaseException as e:
+                if threading.current_thread() is threading.main_thread():
+                    raise
+                self._log_end_hook(t, e)
+
+        return self._at_end(t, _Wake(tell))
+
     def _at_end(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
         """Register *fn* for *t*'s end, calling it now if *t* has ended; returns
         what unregisters it."""
@@ -336,10 +354,14 @@ class _Runtime:
         try:
             fn()
         except Exception as e:
-            self._lg.warning(
-                "task end hook failed",
-                extra={"task_id": t.id, "task_name": t.name, "exception": e},
-            )
+            self._log_end_hook(t, e)
+
+    def _log_end_hook(self, t: _Task, error: BaseException) -> None:
+        """Log *error*, raised by a function registered for *t*'s end."""
+        self._lg.warning(
+            "task end hook failed",
+            extra={"task_id": t.id, "task_name": t.name, "exception": error},
+        )
 
     def _send_done(self, chan: Chan[TaskDone], end: TaskDone) -> None:
         """Send *end* without waiting: a full channel gets it from the loop."""
