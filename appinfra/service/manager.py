@@ -297,24 +297,23 @@ class Manager:
         self._answer(reply, record is not None)
 
     def _give_up(self, record: Record) -> None:
-        """*record* did not stop in time: kill its task. One on a loop ends by
-        that; one on a thread, which nothing ends, leaves LOST."""
+        """*record* did not stop in time: kill its task, and it leaves now, its
+        children with it. One on a loop is STOPPED; one on a thread, which
+        nothing ends, is LOST. Its task's end, when it comes, is ignored."""
         if record.left:
             return
         if record.task is not None:  # a child's task is its parent's run's
             record.task.kill()
-        # Judged by what the service is, not by Task.lost: a Scheduler's job
-        # is lost in its worker, and its Task here does not say so
-        if not isinstance(record.service, AsyncService):
-            self._lose(record)
-
-    def _lose(self, record: Record) -> None:
-        """*record* leaves LOST, its thread left to itself; its children with it."""
         for child in list(record.children):
             self._give_up(child)
-        self._registry.lose(record)
-        self._lg.warning("service lost", extra={"service": record.name})
-        self._leave(record, State.LOST, None, lost(record))
+        # Judged by what the service is, not by Task.lost: a Scheduler's job
+        # is lost in its worker, and its Task here does not say so
+        if isinstance(record.service, AsyncService):
+            self._leave(record, State.STOPPED, None, StoppedError())
+        else:
+            self._registry.lose(record)
+            self._lg.warning("service lost", extra={"service": record.name})
+            self._leave(record, State.LOST, None, lost(record))
 
     def late(self, key: int, timeout: float, reply: Reply) -> None:
         """A ready() wait of *timeout* seconds ran out: answer with why the

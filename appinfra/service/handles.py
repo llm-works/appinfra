@@ -56,18 +56,29 @@ class Handle:
 
     @property
     def state(self) -> State:
-        """The state the manager last recorded."""
+        """The service's state: the one it left in, once it has.
+
+        Raises:
+            NotRunningError: If the services closed with it still running.
+        """
         if self._record is not None:
-            return self._record.state
+            return self._seen(self._record)
         state: State | None = None
         with contextlib.suppress(NotRunningError):  # closed: `ended` is settled
             state = ask(self._inbox, Op.LOOK, self._key)
         return state if state is not None else self._ended.wait().state
 
+    def _seen(self, record: Record) -> State:
+        """The state in the manager's process: how it left, once it has, else
+        what *record* says now."""
+        with contextlib.suppress(TimeoutError):  # not left yet
+            return self._ended.wait(0).state
+        return record.state
+
     async def astate(self) -> State:
         """state, awaited: a child's handle asks the manager for it."""
         if self._record is not None:
-            return self._record.state
+            return self._seen(self._record)
         state: State | None = None
         with contextlib.suppress(NotRunningError):
             state = await aask(self._inbox, Op.LOOK, self._key)

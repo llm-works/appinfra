@@ -42,6 +42,7 @@ from appinfra.service.registry import Registry
 from appinfra.service.state import State
 from tests.helpers.service.probes import (
     DUE,
+    AsyncProbe,
     Deaf,
     Gated,
     Probe,
@@ -468,6 +469,19 @@ class TestClosing:
         gc.collect()  # a task dropped with its error unread complains here
         assert [r for r in caplog.records if r.name == "asyncio"] == []
 
+    def test_state_and_result_agree_once_the_runtime_stopped_first(self, lg):
+        """The manager ended with the service running: neither knows its end."""
+        with Runtime(lg) as rt:
+            services = Services(lg, rt, on=rt, stop_timeout=DUE)
+            handle = services.spawn(Probe(lg, "a", park=True))
+            handle.ready(DUE)
+        for read in (lambda: handle.state, lambda: handle.result(0)):
+            with pytest.raises(NotRunningError):
+                read()
+        with pytest.raises(NotRunningError):
+            asyncio.run(handle.astate())
+        services.close()
+
     def test_close_returns_when_the_stops_fail(self, lg, monkeypatch):
         """The manager fails with what broke them, and nothing waits on it."""
 
@@ -707,6 +721,42 @@ class TestOverdueStop:
         with pytest.raises(StoppedError):
             handle.result(DUE)
         assert handle.state == State.STOPPED
+
+    def test_an_async_service_held_in_its_teardown_leaves_at_the_timeout(
+        self, services, lg
+    ):
+        """The teardown is on a thread, which the kill cannot end: the service
+        is STOPPED all the same, and nothing waits for it."""
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(AsyncProbe(lg, "a", park=True, torn_waits=release))
+        handle.ready(DUE)
+        try:
+            with pytest.raises(TimeoutError, match="'a' did not stop"):
+                handle.stop(0)
+            assert handle.state == State.STOPPED
+            with pytest.raises(StoppedError):
+                handle.result(0)
+        finally:
+            release.send(None)
+
+    def test_a_given_up_parent_takes_its_children_with_it(self, lg):
+        """Nothing of its tree is left open past the timeout. On the runtime,
+        where the child's handle can be handed out."""
+        release: Chan[Any] = Chan(2)
+        kids: Chan[Any] = Chan(1, process=False)
+        kid = AsyncProbe(lg, "kid", park=True, torn_waits=release)
+        with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+            parent = services.spawn(Deaf(lg, "p", release, kid, kids))
+            child = kids.recv(DUE)
+            try:
+                with pytest.raises(TimeoutError):
+                    parent.stop(0)
+                assert parent.state == State.LOST
+                with pytest.raises(StoppedError):
+                    child.result(0)
+            finally:
+                release.send(None)
+                release.send(None)
 
     def test_an_async_child_that_ignores_its_stop_is_killed(self, services, lg):
         """As a service of Services is: the child's handle kills its task."""

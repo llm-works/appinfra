@@ -112,7 +112,11 @@ A stop sets the token, the equivalent of SIGTERM; the service stops itself:
 
 A service that does not stop within its stop's timeout is given up on: a thread one leaves `LOST`
 (its thread is left to itself; while it runs, its service object cannot be spawned again), an
-async one is killed and ends `STOPPED`.
+async one is killed and is `STOPPED`. Either has left at that moment, its children with it: nothing
+waits for a `setup()` or `teardown()` still running on a thread, or for the kill to take effect.
+
+`state` and `result()` agree once a service has left. If the runtime stops before `close()`, the
+services end with it: both raise `NotRunningError` for a service that was still running.
 
 ## States
 
