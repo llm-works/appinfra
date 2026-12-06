@@ -315,8 +315,8 @@ def gated_work(*args: Any) -> None:
     """A worker that starts serving only once the scheduler has closed it: its
     ready comes after anything done to it while it starts. A lane carries no
     job before the worker is ready, so it waits on one until it is closed."""
-    sync_lane = args[1][0]
-    for _ in sync_lane:  # until closed
+    async_lane = args[1]
+    for _ in async_lane:  # until closed
         pass
     work(*args)
 
@@ -329,8 +329,8 @@ class GatedWorkers(Scheduler):
 
 def dedicated_exits(*args: Any) -> None:
     """A worker that exits before it is ready if it is a process=True job's,
-    whose slots leave one lane empty, and serves as any other if shared."""
-    if 0 in args[4]:
+    and serves as any other if shared."""
+    if args[6]:  # dedicated
         os._exit(3)
     work(*args)
 
@@ -505,6 +505,98 @@ class TestScaling:
             t.wait(DUE)
         until(lambda: len(sched.load().workers) == 1)
         assert sched.spawn(pid).wait(DUE) > 0
+
+
+def threads() -> int:
+    """The threads of the process this runs in."""
+    return threading.active_count()
+
+
+async def athreads() -> int:
+    return threading.active_count()
+
+
+# Set in a worker by releases_loop(), for holds_loop() in the same worker
+_LOOP_RELEASED = threading.Event()
+
+
+async def holds_loop(report: Chan[str]) -> bool:
+    """Report it runs, then block its worker's loop until releases_loop() ran
+    in the same worker; False if it never did."""
+    await report.asend("holding")
+    return _LOOP_RELEASED.wait(DUE)  # blocks the loop on purpose
+
+
+def releases_loop() -> None:
+    _LOOP_RELEASED.set()
+
+
+def logs_a_warning() -> None:
+    this_task().lg.warning("a record for the scheduling process")
+
+
+class TestThreads:
+    def test_the_scheduling_process_holds_io_the_loop_and_then_the_log_thread(
+        self,
+    ) -> None:
+        """A runtime with a scheduler adds rt-io and the loop to its process,
+        whatever its workers run; the log thread once a worker has logged;
+        and a thread for each thread task spawned on it."""
+        before = set(threading.enumerate())
+
+        def added() -> list[str]:
+            """The runtime's threads started since: a test run has its own."""
+            new = set(threading.enumerate()) - before
+            return sorted(t.name for t in new if t.name.startswith("appinfra-rt"))
+
+        lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        with Runtime(lg) as rt:
+            sched = scheduler(rt, max_workers=1)
+            sched.spawn(pid).wait(DUE)
+            assert added() == ["appinfra-rt-io", "appinfra-rt-loop"]
+            sched.spawn(logs_a_warning).wait(DUE)
+            with_log = ["appinfra-rt-io", "appinfra-rt-log", "appinfra-rt-loop"]
+            until(lambda: added() == with_log)
+            release = threading.Event()
+            task = rt.spawn(release.wait, DUE)
+            assert len(added()) == len(with_log) + 1
+            release.set()
+            task.wait(DUE)
+
+    def test_a_sync_slot_holds_no_thread(self, rt: Runtime) -> None:
+        """A worker's threads do not grow with its sync slots: only a sync
+        job that runs holds one."""
+        one = scheduler(rt, max_workers=1, sync_slots=1)
+        eight = scheduler(rt, max_workers=1, sync_slots=8)
+        assert eight.spawn(threads).wait(DUE) == one.spawn(threads).wait(DUE)
+
+    def test_a_worker_holds_four_threads_and_one_per_sync_job(
+        self, rt: Runtime
+    ) -> None:
+        """Main, rt-io, the loop and control, with no sync job running: an
+        async job counts them from the loop. Each running sync job adds its
+        own, the one counting too."""
+        sched = scheduler(rt, max_workers=1, sync_slots=4)
+        assert sched.spawn(athreads).wait(DUE) == 4
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        tasks = [sched.spawn(held, report, gate) for _ in range(3)]
+        drain(report, 3)
+        busy = sched.spawn(threads).wait(DUE)
+        gate.close()
+        for t in tasks:
+            t.wait(DUE)
+        assert busy == 4 + 4
+
+    def test_a_sync_job_runs_while_the_workers_loop_is_held(self, rt: Runtime) -> None:
+        """An async job blocking its worker's loop holds back no sync job
+        there: one starts, runs and reports meanwhile."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[str] = Chan(None)
+        holding = sched.spawn(holds_loop, report)
+        assert report.recv(timeout=DUE) == "holding"
+        sched.spawn(releases_loop).wait(DUE)
+        assert holding.wait(DUE) is True
 
 
 class TestEnds:
@@ -1131,20 +1223,20 @@ class TestRefused:
     def test_arguments_changed_after_dispatch_are_not_what_is_sent(
         self, rt: Runtime
     ) -> None:
-        """The lane holds a copy made at dispatch: a caller changing its
+        """What is sent is a copy made at dispatch: a caller changing its
         arguments after, before a worker takes the job, changes nothing
         sent. Driven through _send() itself: the window between dispatch
         and a worker's take is too short to hit through spawn()."""
         sched = scheduler(rt, max_workers=1)
-        lane: Chan[Any] = Chan(1)
-        worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
+        control: Chan[Any] = Chan(None)
+        worker = _Worker(  # Private: a worker nobody takes a job from
+            0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
         job = _Job(1, identity, (items,), SchedulerLane.SYNC, False, None)  # Private
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, _, (sent,), _ = lane.recv(timeout=0)
+        _, (_, _, (sent,), _) = control.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1154,16 +1246,16 @@ class TestRefused:
         """As the arguments: a callable that carries state, a partial over a
         list here, goes as a copy made at dispatch too."""
         sched = scheduler(rt, max_workers=1)
-        lane: Chan[Any] = Chan(1)
-        worker = _Worker(  # Private: a worker whose lane nobody takes from
-            0, MagicMock(), {SchedulerLane.SYNC: lane}, Chan(None), {}, None
+        control: Chan[Any] = Chan(None)
+        worker = _Worker(  # Private: a worker nobody takes a job from
+            0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
         job = _Job(1, fn, (), SchedulerLane.SYNC, False, None)
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, sent, _, _ = lane.recv(timeout=0)
+        _, (_, sent, _, _) = control.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 

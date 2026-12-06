@@ -36,6 +36,7 @@ from .worker import (
     READY,
     TOLD_CANCEL,
     TOLD_KILL,
+    Control,
     Job,
     _Job,
     _Worker,
@@ -320,7 +321,7 @@ class Scheduler:
             self._finish(job, None, e)
             return
         try:
-            w.lanes[job.lane].send((job.id, fn, args, job.lg_suffix), timeout=0)
+            w.send(job.lane, (job.id, fn, args, job.lg_suffix))
         except TimeoutError:  # A full lane
             raise
         except Exception as e:
@@ -342,11 +343,15 @@ class Scheduler:
             slots = self._policy.slots()
         else:
             slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
-        lanes: dict[Lane, Chan[Job]] = {lane: Chan(slots[lane]) for lane in Lane}
-        control: Chan[tuple[str, int]] = Chan(None)
+        async_lane: Chan[Job] = Chan(slots[Lane.ASYNC])
+        control: Chan[Control] = Chan(None)
         dedicated = dedicated_job is not None
-        task = self._spawn_worker(wid, lanes, control, slots, dedicated)
-        self._workers[wid] = _Worker(wid, task, lanes, control, slots, dedicated_job)
+        task = self._spawn_worker(
+            wid, async_lane, control, slots[Lane.ASYNC], dedicated
+        )
+        self._workers[wid] = _Worker(
+            wid, task, async_lane, control, slots, dedicated_job
+        )
         self._by_task[task.id] = wid
         self._lg.trace(
             "worker started",
@@ -360,9 +365,9 @@ class Scheduler:
     def _spawn_worker(
         self,
         wid: int,
-        lanes: dict[Lane, Chan[Job]],
-        control: Chan[tuple[str, int]],
-        slots: dict[Lane, int],
+        async_lane: Chan[Job],
+        control: Chan[Control],
+        async_slots: int,
         dedicated: bool,
     ) -> Task:
         """Spawn worker *wid*'s process task on the scheduler's runtime."""
@@ -370,10 +375,10 @@ class Scheduler:
             return self._rt.spawn(
                 self._worker,
                 wid,
-                (lanes[Lane.SYNC], lanes[Lane.ASYNC]),
+                async_lane,
                 control,
                 self._events,
-                (slots[Lane.SYNC], slots[Lane.ASYNC]),
+                async_slots,
                 self._hooks,
                 dedicated,
                 name=f"{self._name}-worker-{wid}",

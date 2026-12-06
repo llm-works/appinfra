@@ -33,8 +33,15 @@ Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None]
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
 DONE = "done"  # (DONE, job id, result, error)
-CANCEL = "cancel"  # on its control Chan: (CANCEL, job id)
-KILL = "kill"  # on its control Chan: (KILL, job id), the job's hard stop
+
+# What the scheduling process sends a worker on its control Chan, each with
+# what it is about. An async job comes on the worker's lane instead, to its
+# runners on the loop
+Control = tuple[str, Any]
+JOB = "job"  # (JOB, job): a sync job to start
+CANCEL = "cancel"  # (CANCEL, job id)
+KILL = "kill"  # (KILL, job id), the job's hard stop
+CLOSE = "close"  # (CLOSE, None): no sync job comes after
 
 # How far a job was told to stop (_Job.told)
 TOLD_CANCEL, TOLD_KILL = 1, 2
@@ -92,14 +99,14 @@ class _Worker:
         self,
         wid: int,
         task: Task,
-        lanes: dict[Lane, Chan[Job]],
-        control: Chan[tuple[str, int]],
+        async_lane: Chan[Job],
+        control: Chan[Control],
         slots: dict[Lane, int],
         dedicated_job: _Job | None,
     ) -> None:
         self.id = wid
         self.task = task
-        self.lanes = lanes
+        self.async_lane = async_lane
         self.control = control
         self.slots = slots
         # The process=True job it was started for, which alone runs on it
@@ -120,10 +127,18 @@ class _Worker:
             dedicated=self.dedicated_job is not None,
         )
 
+    def send(self, lane: Lane, job: Job) -> None:
+        """Hand *job* over without waiting: a sync one on the control Chan,
+        an async one on the lane."""
+        if lane is Lane.SYNC:
+            self.control.send((JOB, job), timeout=0)
+        else:
+            self.async_lane.send(job, timeout=0)
+
     def close(self) -> None:
-        """Close its lanes: it drains the jobs it has, then exits."""
-        for lane in self.lanes.values():
-            lane.close()
+        """Send it no more jobs: it ends the jobs it has, then exits."""
+        self.async_lane.close()
+        self.control.send((CLOSE, None), timeout=0)
 
 
 # -- in the worker process ----------------------------------------------------
@@ -176,26 +191,121 @@ class _Running:
         task.kill()
 
 
+class _SyncJobs:
+    """A worker's sync jobs: each a task started on the control thread, which
+    reports its own outcome from its thread. Nothing waits for one."""
+
+    def __init__(
+        self, running: _Running, events: Chan[Any], ended: Chan[TaskDone]
+    ) -> None:
+        self._running = running
+        self._events = events
+        self._ended = ended  # gets one end, once closed with no job left
+        self._lock = threading.Lock()  # guards everything below
+        self._unbegun: set[int] = set()  # started, the call not begun yet
+        self._left = 0  # started, not reported yet
+        self._closed = False
+        self._error: BaseException | None = None  # what the end carries
+        self._sent = False  # the end, on _ended
+
+    def start(self, job: Job) -> None:
+        """Start *job* as a task; one the runtime refuses fails with why."""
+        jid, fn, args, own = job
+        with self._lock:
+            self._left += 1
+            self._unbegun.add(jid)
+        try:
+            task = self._running.start((jid, self._call, (jid, fn, args), own))
+        except Exception as e:
+            self._drop(jid, e)
+            return
+        if task is None:
+            self._drop(jid, StoppedError(f"job {jid} was cancelled"))
+
+    def drop(self, jid: int) -> bool:
+        """End job *jid* as cancelled if its call has not begun, which it then
+        never does; False if it has, or if *jid* is not a sync job here."""
+        return self._drop(jid, StoppedError(f"job {jid} was cancelled"))
+
+    def close(self, error: BaseException | None) -> None:
+        """No job comes after: once none is left, the end is sent, with
+        *error*. With an *error*, the jobs not begun end as stopped."""
+        with self._lock:
+            unbegun = list(self._unbegun) if error is not None else []
+        for jid in unbegun:
+            self._drop(jid, StoppedError(f"job {jid} was stopped"))
+        with self._lock:
+            if self._closed:
+                return
+            self._closed, self._error = True, error
+        self._settle()
+
+    def _call(self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+        """Job *jid*'s task, on its thread: call it and report the outcome,
+        unless it was dropped before."""
+        with self._lock:
+            if jid not in self._unbegun:
+                return
+            self._unbegun.discard(jid)
+        try:
+            result, error = fn(*args), None
+        except BaseException as e:  # The job's outcome, not this thread's
+            result, error = None, e
+        self._done(jid, result, error)
+
+    def _drop(self, jid: int, error: BaseException) -> bool:
+        """Report job *jid* ended with *error*, if its call has not begun."""
+        with self._lock:
+            if jid not in self._unbegun:
+                return False
+            self._unbegun.discard(jid)
+        self._done(jid, None, error)
+        return True
+
+    def _done(self, jid: int, result: Any, error: BaseException | None) -> None:
+        """Report job *jid*'s outcome, once per job."""
+        self._running.finish(jid)
+        try:
+            # In an empty context, no task's: in a stopped job's, its stop
+            # would end the send
+            contextvars.Context().run(_report, self._events, jid, result, error)
+        finally:
+            with self._lock:
+                self._left -= 1
+            self._settle()
+
+    def _settle(self) -> None:
+        """Send the end, once, if closed with no job left."""
+        with self._lock:
+            if not self._closed or self._left or self._sent:
+                return
+            self._sent = True
+            end = TaskDone(0, "sync-jobs", None, self._error)
+        contextvars.Context().run(self._ended.send, end)
+
+
 def work(
     wid: int,
-    lanes: tuple[Chan[Job], Chan[Job]],
-    control: Chan[tuple[str, int]],
+    async_lane: Chan[Job],
+    control: Chan[Control],
     events: Chan[Any],
-    slots: tuple[int, int],
+    async_slots: int,
     hooks: Hooks,
     dedicated: bool,
 ) -> None:
-    """Run a worker process: *slots* runners per lane (sync, async) take jobs
-    until both lanes are closed and drained, or the worker is stopped; *hooks*
-    is called before the first job and after the last."""
+    """Run a worker process: sync jobs start as *control* brings them, and
+    *async_slots* runners take the async ones from *async_lane*, until it is
+    closed with no job left, or stopped; *hooks* is called before the first
+    job and after the last."""
     me = this_task()
     worker = WorkerInfo(wid, dedicated, stopping=False)
-    # Before the runners start: each copies this task's context, and a job its
-    # runner's, so what the setup sets there is every job's
+    # Before the runners and the control thread start: each copies this
+    # task's context, and a job its starter's, so what the setup sets there is
+    # every job's
     hooks.on_worker_setup(worker)
     # A runner's failure raises here with other jobs still running: no
     # shutdown call then, as for a killed worker
-    stopped = _serve(me, wid, lanes, control, events, slots)
+    stopped = _serve(me, wid, async_lane, control, events, async_slots)
     # Runners that drained closed lanes end without the stop, which may be
     # set by then: the token tells, as the call starts
     stopping = stopped is not None or me.token.is_set()
@@ -208,23 +318,23 @@ def work(
 def _serve(
     me: TaskContext,
     wid: int,
-    lanes: tuple[Chan[Job], Chan[Job]],
-    control: Chan[tuple[str, int]],
+    async_lane: Chan[Job],
+    control: Chan[Control],
     events: Chan[Any],
-    slots: tuple[int, int],
+    async_slots: int,
 ) -> StoppedError | None:
-    """Start the runners, report ready, and wait until every runner has
-    ended; the worker's stop, if that ended them."""
+    """Start the runners and the control thread, report ready, and wait until
+    every runner and the sync jobs have ended; the worker's stop, if that
+    ended them."""
     running = _Running(f"worker-{wid}")
-    sync_lane, async_lane = lanes
-    ended: Chan[TaskDone] = Chan(None, process=False)  # each runner's end
-    for _ in range(slots[0]):
-        me.spawn(_run_sync, sync_lane, events, running, done=ended)
-    for _ in range(slots[1]):
+    # Each runner's end, and the sync jobs' one
+    ended: Chan[TaskDone] = Chan(None, process=False)
+    sync = _SyncJobs(running, events, ended)
+    for _ in range(async_slots):
         me.spawn(_run_async, async_lane, events, running, done=ended)
-    me.spawn(_control, control, running)
+    me.spawn(_control, control, running, sync)
     events.send((READY, wid))
-    return _wait_for(ended, sum(slots), me.token)
+    return _wait_for(ended, async_slots + 1, me.token)
 
 
 def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
@@ -254,30 +364,10 @@ def _wait_for(
     return stopped
 
 
-def _run_sync(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
-    """A sync runner: run each job from *lane* as a task and report its outcome."""
-    for job in lane:
-        jid = job[0]
-        try:
-            task = running.start(job)
-        except Exception as e:
-            _report(events, jid, None, e)
-            continue
-        if task is None:
-            _report(events, jid, None, StoppedError(f"job {jid} was cancelled"))
-            continue
-        try:
-            result, error = task.wait(), None
-        except BaseException as e:  # The job's outcome, not this thread's
-            result, error = None, e
-        finally:
-            running.finish(jid)
-        _report(events, jid, result, error)
-
-
 @uninterrupted
 async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
-    """An async runner, on the worker's loop: as _run_sync(), awaiting."""
+    """An async runner, on the worker's loop: run each job from *lane* as a
+    task and report its outcome."""
     async for job in lane:
         jid = job[0]
         try:
@@ -308,13 +398,23 @@ def _cancelling() -> bool:
     return current is not None and current.cancelling() > 0
 
 
-def _control(control: Chan[tuple[str, int]], running: _Running) -> None:
-    """Cancel or hard-stop the jobs the scheduler asks to, until the worker ends."""
-    for kind, jid in control:
-        if kind == CANCEL:
-            running.cancel(jid)
-        elif kind == KILL:
-            running.kill(jid)
+def _control(control: Chan[Control], running: _Running, sync: _SyncJobs) -> None:
+    """The control thread: start each sync job the scheduler sends, and cancel
+    or hard-stop the jobs it asks to, until the worker ends."""
+    error: BaseException | None = None
+    try:
+        for kind, what in control:
+            if kind == JOB:
+                sync.start(what)
+            elif kind == CLOSE:
+                sync.close(None)
+            elif not sync.drop(what):  # A sync job not begun ends there
+                (running.kill if kind == KILL else running.cancel)(what)
+    except BaseException as e:  # The worker's stop, most often
+        error = e
+        raise
+    finally:
+        sync.close(error or RuntimeError("the control Chan was closed"))
 
 
 def _report(
