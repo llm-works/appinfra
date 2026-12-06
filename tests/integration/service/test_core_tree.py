@@ -648,6 +648,26 @@ def test_a_childs_handle_works_after_its_parent_left(lg, log):
     check(kept[0])  # and once the services have closed
 
 
+def test_a_stop_of_a_parent_is_a_stop_of_its_children(lg, log):
+    """On the runtime, where the child's handle can be kept: the child, still
+    in its teardown, is STOPPING as its parent is."""
+    kept: list[Any] = []
+    torn: Chan[str] = Chan(None)
+    held: Chan[Any] = Chan(None)
+    kid = Probe(lg, "kid", park=True, torn=torn, torn_waits=held)
+    with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+        parent = services.spawn(KeepsItsKidsHandle(lg, kid, kept))
+        assert wait_until(lambda: bool(kept), DUE)
+        assert kept[0].ready(DUE) == State.RUNNING
+        stop = threading.Thread(target=parent.stop, args=(DUE,))
+        stop.start()
+        assert torn.recv(DUE) == "kid"  # in its teardown, which waits
+        assert (parent.state, kept[0].state) == (State.STOPPING, State.STOPPING)
+        held.send(True)
+        stop.join(DUE)
+        assert (parent.state, kept[0].state) == (State.STOPPED, State.STOPPED)
+
+
 @pytest.mark.parametrize("node", [Node, AsyncNode], ids=["thread", "async"])
 def test_a_child_taken_in_as_its_parent_is_stopped_never_starts(
     lg, log, monkeypatch, node

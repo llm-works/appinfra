@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, NamedTuple
 
@@ -71,7 +71,9 @@ async def atell(inbox: Chan[Any], op: Op, *args: Any) -> None:
 
 @dataclass(eq=False, slots=True)  # one per service: no dict
 class Record:
-    """A service as the manager keeps it; only the manager writes it."""
+    """A service as the manager keeps it, and nothing else reads: what is
+    fixed as it is taken in, its facts, and what the manager acts on it by.
+    Nothing here says how far it is: its facts do."""
 
     key: int
     service: Service
@@ -79,12 +81,7 @@ class Record:
     facts: Facts  # what has happened to it: what its state is worked out from
     parent: Record | None = None  # the service whose run spawned it
     depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
-    children: dict[Record, None] = field(default_factory=dict)  # until each has left
-    launched: bool = False  # its task was spawned
-    task: Task | None = None  # its task, if the manager spawned it
-    waiting_on: str | None = None  # the dependency it waits for, if any
-    told: bool = False  # asked to stop
-    left: bool = False
+    task: Task | None = None  # its task, once the manager spawned it
     # What the task of a child taken in before its dependencies run waits on:
     # settled once they do, failed if it is stopped first
     go: Promise[None] | None = None

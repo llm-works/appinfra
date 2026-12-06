@@ -143,7 +143,7 @@ class Manager:
             self._answer(reply, error=refusal)
             return
         record = self._registry.add(service, None)
-        if record.waiting_on is None:
+        if not self._registry.waits(record):
             try:
                 self._launch(record)
             except Exception as e:  # the spawner refused it
@@ -156,7 +156,7 @@ class Manager:
         """Take in a child its parent's run spawns; answer with an Admitted."""
         parent = self._registry.live(parent_key)
         refusal = self._refusal(service)
-        if parent is None or parent.told:
+        if parent is None or parent.facts.stopping.is_settled():
             refusal = StoppedError("its parent is stopping")
         if refusal is not None:
             self._answer(reply, error=refusal)
@@ -165,10 +165,8 @@ class Manager:
         record = self._registry.add(service, parent)
         # Its task is its parent's run's to spawn, as this answer arrives; if
         # it waits for a dependency, the task waits to begin
-        record.launched = True
-        if record.waiting_on is not None:
+        if self._registry.waits(record):
             record.go = Promise()
-        parent.children[record] = None
         self._answer(reply, Admitted(record.facts, record.go))
 
     def _refuse_go(self, record: Record) -> None:
@@ -192,7 +190,6 @@ class Manager:
         record.task = self._on.spawn(
             job, service, record.facts, self._inbox, name=name, done=self._inbox
         )
-        record.launched = True
 
     def _release(self) -> None:
         """Start every waiting service whose dependencies now run."""
@@ -219,7 +216,7 @@ class Manager:
         record = None if key is None else self._registry.live(key)
         if record is None:
             return
-        state, error = final(record, end)
+        state, error = final(record.facts, end)
         self._leave(record, state, end.result if error is None else None, error)
 
     def unspawned(self, key: int, error: BaseException) -> None:
@@ -238,10 +235,7 @@ class Manager:
     ) -> None:
         """*record* leaves in *state*: what waits for it is told."""
         verdict = Verdict(state, result, error)
-        record.left = True
         self._registry.remove(record)
-        if record.parent is not None:
-            record.parent.children.pop(record, None)
         if state == State.FAILED:
             self._log_failure(record, error)
         record.facts.over.settle(verdict)
@@ -279,11 +273,11 @@ class Manager:
         """*record* did not stop in time: kill its task, and it leaves now, its
         children with it. One on a loop is STOPPED; one on a thread, which
         nothing ends, is LOST. Its task's end, when it comes, is ignored."""
-        if record.left:
+        if record.facts.over.is_settled():
             return
         if record.task is not None:  # a child's task is its parent's run's
             record.task.kill()
-        for child in list(record.children):
+        for child in self._registry.children(record):
             self._give_up(child)
         # Judged by what the service is, not by Task.lost: a Scheduler's job
         # is lost in its worker, and its Task here does not say so
@@ -302,7 +296,8 @@ class Manager:
         if record is None or state_of(record.facts) == State.RUNNING:
             self._answer(reply)
         else:
-            self._answer(reply, not_up(record, timeout))
+            waiting_on = self._registry.waiting_on(record)
+            self._answer(reply, not_up(record.facts, waiting_on, timeout))
 
     def look(self, key: int, reply: Reply) -> None:
         """Answer with the service's state; None if it has left."""
@@ -310,17 +305,20 @@ class Manager:
         self._answer(reply, None if record is None else state_of(record.facts))
 
     def _tell(self, record: Record) -> None:
-        """Ask *record*'s service to stop; one not started yet leaves at once."""
-        if record.told or record.left:
+        """Ask *record*'s service to stop, its children with it; one with no
+        task yet, waiting for a dependency, leaves at once."""
+        facts = record.facts
+        if facts.stopping.is_settled() or facts.over.is_settled():
             return
-        record.told = True
-        if not record.launched:
+        if record.parent is None and record.task is None:
             self._leave(record, State.STOPPED, None, StoppedError(NEVER_STARTED))
             return
-        record.facts.stopping.settle(None)
+        facts.stopping.settle(None)
         self._refuse_go(record)
         if record.task is not None:  # a child's task is its parent's: stopped there
             record.task.cancel()
+        for child in self._registry.children(record):
+            self._tell(child)  # its run's token stops theirs: they are asked too
 
     # -- shutdown ----------------------------------------------------------------------
 

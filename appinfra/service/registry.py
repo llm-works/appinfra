@@ -29,6 +29,8 @@ class Registry:
             weakref.WeakKeyDictionary()
         )
         self._waiting: dict[Record, None] = {}  # on dependencies, in order
+        # Each parent's live children: absent for a service with none
+        self._children: dict[Record, dict[Record, None]] = {}
 
     def refusal(self, service: Service) -> Exception | None:
         """Why *service* may not be taken in; None if it may."""
@@ -50,15 +52,34 @@ class Registry:
         depends_on = tuple(service.depends_on)
         record = Record(key, service, name, new_facts(key, name), parent, depends_on)
         self._names[record.name] = self._live[record.key] = record
-        record.waiting_on = self._first_missing(service)
-        if record.waiting_on is not None:
+        if self._first_missing(record) is not None:
             self._waiting[record] = None
+        if parent is not None:
+            self._children.setdefault(parent, {})[record] = None
         return record
 
     def remove(self, record: Record) -> None:
         """*record* has left: its name is free again."""
         del self._names[record.name], self._live[record.key]
         self._waiting.pop(record, None)
+        parent = record.parent
+        siblings = None if parent is None else self._children.get(parent)
+        if parent is not None and siblings is not None:
+            siblings.pop(record, None)
+            if not siblings:
+                del self._children[parent]
+
+    def children(self, record: Record) -> list[Record]:
+        """The services *record*'s run spawned that have not left."""
+        return list(self._children.get(record, ()))
+
+    def waits(self, record: Record) -> bool:
+        """True while *record* waits for a dependency to run."""
+        return record in self._waiting
+
+    def waiting_on(self, record: Record) -> str | None:
+        """The dependency *record* waits for; None if it waits for none."""
+        return self._first_missing(record) if record in self._waiting else None
 
     def stop_order(self) -> graphlib.TopologicalSorter[Record]:
         """The live services no run spawned, in the order to stop them: each
@@ -116,17 +137,16 @@ class Registry:
         """The waiting records whose dependencies now run; they wait no longer."""
         free = []
         for record in list(self._waiting):
-            record.waiting_on = self._first_missing(record.service)
-            if record.waiting_on is None:
+            if self._first_missing(record) is None:
                 del self._waiting[record]
                 free.append(record)
         return free
 
-    def _first_missing(self, service: Service) -> str | None:
-        """The first of *service*'s dependencies not RUNNING; None once all are."""
-        for dep in service.depends_on:
-            record = self._names.get(dep)
-            if record is None or state_of(record.facts) != State.RUNNING:
+    def _first_missing(self, record: Record) -> str | None:
+        """The first of *record*'s dependencies not RUNNING; None once all are."""
+        for dep in record.depends_on:
+            needed = self._names.get(dep)
+            if needed is None or state_of(needed.facts) != State.RUNNING:
                 return dep
         return None
 

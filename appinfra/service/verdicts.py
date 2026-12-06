@@ -13,6 +13,7 @@ from .errors import (
     RunError,
     SetupError,
 )
+from .facts import Facts
 from .messages import Record
 from .state import State, Verdict
 
@@ -20,10 +21,11 @@ from .state import State, Verdict
 NEVER_STARTED = "stopped before it started"
 
 
-def final(record: Record, end: TaskDone) -> tuple[State, BaseException | None]:
+def final(facts: Facts, end: TaskDone) -> tuple[State, BaseException | None]:
     """The state a service leaves in, and its error, from how its task ended."""
     if end.error is None:
-        return (State.STOPPED, StoppedError()) if record.told else (State.DONE, None)
+        told = facts.stopping.is_settled()
+        return (State.STOPPED, StoppedError()) if told else (State.DONE, None)
     if isinstance(end.error, StoppedError):
         return State.STOPPED, end.error
     return State.FAILED, end.error
@@ -54,11 +56,11 @@ def lost(record: Record) -> RunError:
     return RunError(record.name, "lost: still running after its stop")
 
 
-def not_up(record: Record, timeout: float) -> Exception:
-    """Why a ready() wait ran out: the dependency still waited for, a task its
-    spawner has not run yet, or health."""
-    if record.waiting_on is not None:
-        return DependencyNotRunningError(record.name, record.waiting_on)
-    if not record.facts.started.is_settled():
-        return NotStartedError(record.name)
-    return HealthTimeoutError(record.name, timeout)
+def not_up(facts: Facts, waiting_on: str | None, timeout: float) -> Exception:
+    """Why a ready() wait ran out: the dependency *waiting_on*, still waited
+    for, a run not started yet, or health."""
+    if waiting_on is not None:
+        return DependencyNotRunningError(facts.name, waiting_on)
+    if not facts.started.is_settled():
+        return NotStartedError(facts.name)
+    return HealthTimeoutError(facts.name, timeout)
