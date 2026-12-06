@@ -332,9 +332,10 @@ def _serve(
     sync = _SyncJobs(running, events, ended)
     for _ in range(async_slots):
         me.spawn(_run_async, async_lane, events, running, done=ended)
-    me.spawn(_control, control, running, sync)
+    # Its end comes on *ended* too, even if its stop came before its call
+    controller = me.spawn(_control, control, running, sync, done=ended)
     events.send((READY, wid))
-    return _wait_for(ended, async_slots + 1, me.token)
+    return _wait_for(ended, async_slots + 1, me.token, (controller.id, sync))
 
 
 def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
@@ -348,15 +349,27 @@ def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
 
 
 def _wait_for(
-    ended: Chan[TaskDone], runners: int, token: StopToken
+    ended: Chan[TaskDone],
+    runners: int,
+    token: StopToken,
+    control: tuple[int, _SyncJobs],
 ) -> StoppedError | None:
-    """Wait for *runners* ends on *ended*; raise the first failure at once.
+    """Wait for *runners* ends on *ended*, the sync jobs' among them; raise the
+    first failure at once. The end of the control task, id and sync jobs in
+    *control*, is not counted: it closes the sync jobs with its error.
     Returns the worker's StoppedError if its stop ended them."""
+    control_id, sync = control
     stopped: StoppedError | None = None
-    for _ in range(runners):
+    left = runners
+    while left:
         # Received in an empty context, no task's: in this task's, its stop
         # would end the receive
-        error = contextvars.Context().run(ended.recv).error
+        end = contextvars.Context().run(ended.recv)
+        if end.task_id == control_id:
+            sync.close(end.error or RuntimeError("the control Chan was closed"))
+            continue
+        left -= 1
+        error = end.error
         if isinstance(error, StoppedError) and token.is_set():
             stopped = stopped or error
         elif error is not None:
@@ -400,21 +413,15 @@ def _cancelling() -> bool:
 
 def _control(control: Chan[Control], running: _Running, sync: _SyncJobs) -> None:
     """The control thread: start each sync job the scheduler sends, and cancel
-    or hard-stop the jobs it asks to, until the worker ends."""
-    error: BaseException | None = None
-    try:
-        for kind, what in control:
-            if kind == JOB:
-                sync.start(what)
-            elif kind == CLOSE:
-                sync.close(None)
-            elif not sync.drop(what):  # A sync job not begun ends there
-                (running.kill if kind == KILL else running.cancel)(what)
-    except BaseException as e:  # The worker's stop, most often
-        error = e
-        raise
-    finally:
-        sync.close(error or RuntimeError("the control Chan was closed"))
+    or hard-stop the jobs it asks to, until the worker ends. Its end, whatever
+    it is, is the worker's main thread's to act on (_wait_for())."""
+    for kind, what in control:
+        if kind == JOB:
+            sync.start(what)
+        elif kind == CLOSE:
+            sync.close(None)
+        elif not sync.drop(what):  # A sync job not begun ends there
+            (running.kill if kind == KILL else running.cancel)(what)
 
 
 def _report(

@@ -873,7 +873,29 @@ class TestCancel:
         assert still_running == [False]  # the end was handled before the cancel
 
 
+def stopped_then_works(*args: Any) -> None:
+    """A worker stopped before it starts its tasks: none of them is called."""
+    this_task().token.stop()
+    work(*args)
+
+
+class StoppedWorkers(Scheduler):
+    """Every worker is stopped as it starts, before its control thread runs."""
+
+    _worker = staticmethod(stopped_then_works)  # Private: the call each worker runs
+
+
 class TestStop:
+    def test_a_worker_stopped_before_its_control_thread_runs_ends(
+        self, rt: Runtime
+    ) -> None:
+        """Its control task is never called, so the control loop never ends
+        the sync jobs: the worker ends all the same, at once."""
+        sched = StoppedWorkers(rt, SchedulerPolicy(max_workers=1))
+        until(lambda: bool(sched._workers))  # Private: the workers started
+        (first,) = list(sched._workers.values())[:1]  # Private
+        assert first.task.join(DUE)
+
     def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
