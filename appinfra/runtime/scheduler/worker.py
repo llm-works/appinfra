@@ -260,14 +260,11 @@ class _SyncJobs:
         self._settle()
 
     def _stop_unbegun(self) -> None:
-        """End the jobs not begun as stopped, their tasks cancelled: not left
-        running, reported as ended."""
+        """End the jobs not begun as stopped: their calls never begin."""
         with self._lock:
             unbegun = list(self._unbegun)
         for jid in unbegun:
-            if self._claim(jid):
-                self._running.cancel(jid)  # One not spawned yet never is
-                self._done(jid, None, StoppedError(f"job {jid} was stopped"))
+            self._drop(jid, StoppedError(f"job {jid} was stopped"))
 
     def _start_followed(self, job: Job) -> None:
         """Start *job*, a coroutine function's, through a follower on the

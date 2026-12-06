@@ -35,6 +35,9 @@ from appinfra.runtime.scheduler.worker import (
     _wait_for,
 )
 
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 30.0
+
 
 def end(error: BaseException | None = None) -> TaskDone:
     """A runner's end as it comes on the channel, with *error* or none."""
@@ -340,6 +343,7 @@ class TestFollowedJobs:
         stop = StoppedError("task stopped")
         sync.close(stop)
         assert running.spawn.mock_calls == []
+        assert running.cancel.mock_calls == []  # No task to stop
         assert reported(events) == [(7, None, StoppedError)]
         assert end_errors(ends) == [stop]
         asyncio.run(follower(spawner))
@@ -363,7 +367,7 @@ class TestFollowedJobs:
             sync.close(stop)
             assert end_errors(ends) == []
             job.set_result("done")
-            await following
+            await asyncio.wait_for(following, DUE)
 
         asyncio.run(run())
         assert events.asend.mock_calls == [call((worker.DONE, 7, "done", None))]
@@ -381,7 +385,7 @@ class TestFollowedJobs:
             await asyncio.sleep(0)  # a yield: the follower begins, and awaits
             following.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await following
+                await asyncio.wait_for(following, DUE)
 
         asyncio.run(run())
         sync.close(None)
