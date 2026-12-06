@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import graphlib
 import itertools
 import weakref
 
@@ -27,8 +28,6 @@ class Registry:
             weakref.WeakKeyDictionary()
         )
         self._waiting: dict[Record, None] = {}  # on dependencies, in order
-        # By name: how many live services depend on it, children included
-        self._dependents: dict[str, int] = {}
 
     def refusal(self, service: Service) -> Exception | None:
         """Why *service* may not be taken in; None if it may."""
@@ -49,8 +48,6 @@ class Registry:
         depends_on = tuple(service.depends_on)
         record = Record(next(self._keys), service, service.name, parent, depends_on)
         self._names[record.name] = self._live[record.key] = record
-        for dep in record.depends_on:
-            self._dependents[dep] = self._dependents.get(dep, 0) + 1
         record.waiting_on = self._first_missing(service)
         if record.waiting_on is not None:
             self._waiting[record] = None
@@ -60,16 +57,37 @@ class Registry:
         """*record* has left: its name is free again."""
         del self._names[record.name], self._live[record.key]
         self._waiting.pop(record, None)
-        for dep in record.depends_on:
-            count = self._dependents[dep] - 1
-            if count:
-                self._dependents[dep] = count
-            else:
-                del self._dependents[dep]
 
-    def has_dependents(self, record: Record) -> bool:
-        """True while a live service depends on *record*'s name."""
-        return record.name in self._dependents
+    def stop_order(self) -> graphlib.TopologicalSorter[Record]:
+        """The live services no run spawned, in the order to stop them: each
+        after those that depend on it. A service stands for its children too,
+        which stop with it."""
+        users = self._users()
+        while True:
+            order = graphlib.TopologicalSorter(users)
+            try:
+                order.prepare()
+                return order
+            except graphlib.CycleError as e:
+                # Two trees, each with a child that depends on the other: no
+                # order fits both, so one of the two is stopped regardless
+                user, used = e.args[1][:2]
+                users[used].discard(user)
+
+    def _users(self) -> dict[Record, set[Record]]:
+        """Each live root, and the live roots that depend on its tree."""
+        live = self._live.values()
+        roots = {record: _root(record) for record in live}
+        users: dict[Record, set[Record]] = {r: set() for r in live if r.parent is None}
+        for record, root in roots.items():
+            for dep in record.depends_on:
+                used = self._names.get(dep)
+                # A child may outlive its parent's record: no root to stop then
+                if used is not None and root in users and roots[used] in users:
+                    users[roots[used]].add(root)
+        for root in users:
+            users[root].discard(root)  # what it and its children need of each other
+        return users
 
     def lose(self, record: Record) -> None:
         """Remember that *record*'s service was left running on its thread."""
@@ -124,6 +142,13 @@ class Registry:
             deps = self._names[name].service.depends_on
             stack.extend((dep, [*path, dep]) for dep in deps)
         return None
+
+
+def _root(record: Record) -> Record:
+    """The service whose tree *record* is in: itself, if no run spawned it."""
+    while record.parent is not None:
+        record = record.parent
+    return record
 
 
 def _kind_refusal(service: object) -> TypeError | None:

@@ -146,7 +146,7 @@ class Handle:
         """result(), awaited."""
         check_timeout(timeout)
         try:
-            verdict = await _awaited(self._ended, timeout)
+            verdict = await awaited(self._ended, timeout)
         except TimeoutError:
             raise self._not_ended() from None
         return verdict.outcome()
@@ -159,7 +159,7 @@ class Handle:
         with contextlib.suppress(NotRunningError):
             await aask(self._inbox, Op.STOP, self._key)
         with contextlib.suppress(TimeoutError):
-            await _awaited(self._ended, timeout)
+            await awaited(self._ended, timeout)
             return
         if await aask(self._inbox, Op.GIVE_UP, self._key):
             raise self._given_up(timeout)
@@ -168,7 +168,7 @@ class Handle:
         """ready(), awaited."""
         check_timeout(timeout)
         try:
-            verdict = await _awaited(self._up, timeout)
+            verdict = await awaited(self._up, timeout)
         except TimeoutError:
             verdict = None
         if verdict is None:
@@ -180,7 +180,7 @@ class Handle:
         return verdict.state
 
 
-async def _awaited(promise: Promise[Verdict], timeout: float | None) -> Verdict:
+async def awaited(promise: Promise[Verdict], timeout: float | None) -> Verdict:
     """*promise*'s value, awaited up to *timeout* seconds; TimeoutError past it."""
     if timeout is None:
         return await promise

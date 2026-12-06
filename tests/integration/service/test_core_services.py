@@ -13,6 +13,7 @@ import asyncio
 import atexit
 import contextlib
 import contextvars
+import gc
 import threading
 import traceback
 from typing import Any
@@ -37,6 +38,7 @@ from appinfra.service.errors import (
     RunError,
     SetupError,
 )
+from appinfra.service.registry import Registry
 from appinfra.service.state import State
 from tests.helpers.service.probes import (
     DUE,
@@ -48,23 +50,6 @@ from tests.helpers.service.probes import (
     within_due,
 )
 from tests.helpers.wait import wait_until
-
-
-class AsyncParked(AsyncService):
-    """Parks on the loop until cancelled; reports its teardown."""
-
-    def __init__(self, lg: Logger, name: str, torn: Chan[str]) -> None:
-        self._lg, self._name, self._torn = lg, name, torn
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    async def run(self) -> None:
-        await asyncio.Event().wait()
-
-    def teardown(self) -> None:
-        self._torn.send(self._name)
 
 
 class Nameless(Service):
@@ -309,15 +294,41 @@ class TestDependencies:
         services.spawn(Probe(lg, "db", park=True))
         assert api.ready(DUE) == State.RUNNING
 
-    def test_shutdown_stops_in_start_order_reversed(self, services, lg):
-        """A dependent spawned first started last, so it stops first."""
+    def test_shutdown_stops_dependents_first(self, services, lg):
+        """Whatever the order they were spawned in."""
         torn: Chan[str] = Chan(None)
-        api = services.spawn(Probe(lg, "api", park=True, deps=("db",), torn=torn))
-        db = services.spawn(Probe(lg, "db", park=True, torn=torn))
-        services.ready(api, db, timeout=DUE)
-        services.ready(services.spawn(AsyncParked(lg, "tail", torn)), timeout=DUE)
+        handles = [
+            services.spawn(Probe(lg, "api", park=True, deps=("db",), torn=torn)),
+            services.spawn(Probe(lg, "web", park=True, deps=("api",), torn=torn)),
+            services.spawn(Probe(lg, "db", park=True, torn=torn)),
+        ]
+        services.ready(*handles, timeout=DUE)
         services.close()
-        assert drain(torn, 3) == ["tail", "api", "db"]
+        assert drain(torn, 3) == ["web", "api", "db"]
+
+    def test_shutdown_stops_independent_services_at_the_same_time(self, services, lg):
+        """One held in its teardown holds up its own dependency, and nothing
+        else: the other two stop in their own order."""
+        torn: Chan[str] = Chan(None)
+        release: Chan[Any] = Chan(1)
+        api = Probe(lg, "api", park=True, deps=("db",), torn=torn, torn_waits=release)
+        handles = [
+            services.spawn(Probe(lg, "db", park=True, torn=torn)),
+            services.spawn(Probe(lg, "cache", park=True, torn=torn)),
+            services.spawn(Probe(lg, "web", park=True, deps=("cache",), torn=torn)),
+        ]
+        services.ready(*handles, timeout=DUE)
+        services.spawn(api).ready(DUE)
+        closing = threading.Thread(target=services.close)
+        closing.start()
+        try:
+            assert sorted(drain(torn, 3)) == ["api", "cache", "web"]
+            with pytest.raises(TimeoutError):
+                torn.recv(timeout=0)
+        finally:
+            release.send(None)
+            closing.join(DUE)
+        assert drain(torn, 1) == ["db"]
 
     def test_a_cycle_is_refused(self, services, lg):
         """A service whose dependencies lead back to it raises CycleError."""
@@ -437,6 +448,40 @@ class TestClosing:
             assert not waiter.is_alive()
             assert isinstance(outcome[0], NotRunningError)
             services.close()  # closed already: returns
+
+    def test_a_runtime_shutdown_during_close_ends_it(self, lg, caplog):
+        """The manager ends with the runtime, and nothing of the close is left
+        behind for the event loop to complain about."""
+        torn: Chan[str] = Chan(None)
+        release: Chan[Any] = Chan(1)
+        with Runtime(lg) as rt:
+            services = Services(lg, rt, on=rt, stop_timeout=DUE)
+            held = Probe(lg, "a", park=True, torn=torn, torn_waits=release)
+            services.spawn(held).ready(DUE)
+            closing = threading.Thread(target=services.close, daemon=True)
+            closing.start()
+            torn.recv(DUE)
+            rt.shutdown(0)
+            closing.join(DUE)
+            release.send(None)
+            assert not closing.is_alive()
+        gc.collect()  # a task dropped with its error unread complains here
+        assert [r for r in caplog.records if r.name == "asyncio"] == []
+
+    def test_close_returns_when_the_stops_fail(self, lg, monkeypatch):
+        """The manager fails with what broke them, and nothing waits on it."""
+
+        def broken(_: Registry) -> Any:
+            raise RuntimeError("no order")
+
+        monkeypatch.setattr(Registry, "stop_order", broken)
+        with Runtime(lg) as rt:
+            services = Services(lg, rt, on=rt, stop_timeout=DUE)
+            handle = services.spawn(Probe(lg, "a", park=True))
+            handle.ready(DUE)
+            within_due(services.close)
+            with pytest.raises(NotRunningError):
+                handle.result(DUE)
 
     def test_close_returns_when_the_manager_never_ran(self, lg):
         """The runtime stopped before the manager's first step: close() and
@@ -663,6 +708,17 @@ class TestOverdueStop:
         seen: Chan[str] = Chan(2)
         services.spawn(StopsItsDeafKid(lg, AsyncDeaf(lg, "kid", deaf), deaf, seen))
         assert [seen.recv(DUE), seen.recv(DUE)] == ["stop timed out", "kid stopped"]
+
+    def test_a_shutdown_kills_an_async_run_that_ignores_its_stop(self, lg):
+        """close() returns, not waiting for the kill to end it."""
+        deaf: Chan[Any] = Chan(1)
+        with Runtime(lg) as rt:
+            services = Services(lg, rt, on=rt, stop_timeout=0)
+            handle = services.spawn(AsyncDeaf(lg, "a", deaf))
+            deaf.recv(DUE)
+            within_due(services.close)
+            with pytest.raises((StoppedError, NotRunningError)):
+                handle.result(DUE)
 
     @pytest.mark.parametrize("on", ["runtime", "scheduler"])
     def test_a_shutdown_goes_on_past_a_lost_service(self, lg, on):

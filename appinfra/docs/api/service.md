@@ -173,8 +173,9 @@ A `Handle` asks the manager; each method has an awaited twin (`aready()`, `aresu
 - **Any order.** A service whose dependencies do not all run yet is `CREATED` and holds no task:
   the manager starts it once they do.
 - **Shutdown** refuses new services, stops those still waiting (they never start), then stops the
-  started ones in reverse start order, each within `stop_timeout`: dependents before what they
-  depend on. One that does not stop in time is given up on, and the rest stop regardless.
+  started ones in the reverse of the dependency order: each once every service that depends on it
+  is gone, and independent ones at the same time. Each has `stop_timeout` from its own stop on; one
+  that does not stop in time is given up on, and the rest stop regardless.
 - A runtime stopped before `close()` stops the manager too: every request still waiting is
   answered with `NotRunningError`.
 

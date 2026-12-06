@@ -24,7 +24,7 @@ from appinfra.service import AsyncService, Service, Services
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.manager import Manager
 from appinfra.service.state import State
-from tests.helpers.service.probes import AsyncProbe, Deaf, Probe
+from tests.helpers.service.probes import AsyncProbe, Deaf, Probe, within_due
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take, a worker's start included
@@ -387,6 +387,36 @@ class TestTree:
         assert sorted(lines(log, 3)) == ["kid up", "parent up", "provider up"]
         services.close()
         assert lines(log, 3) == ["kid torn", "parent torn", "provider torn"]
+
+    def test_shutdown_stops_a_root_before_the_parent_of_a_child_it_depends_on(
+        self, services, lg, log
+    ):
+        services.spawn(Node(lg, "p", log, kids=(leaf(lg, "k", log),)))
+        services.spawn(Node(lg, "user", log, deps=("k",)))
+        assert sorted(lines(log, 3)) == ["k up", "p up", "user up"]
+        services.close()
+        assert lines(log, 3) == ["user torn", "k torn", "p torn"]
+
+    def test_shutdown_orders_a_parent_its_own_child_depends_on(self, services, lg, log):
+        """The child's dependency on its parent does not hold the parent up."""
+        services.spawn(leaf(lg, "db", log))
+        kid = Node(lg, "k", log, deps=("p",))
+        services.spawn(Node(lg, "p", log, kids=(kid,), deps=("db",)))
+        assert sorted(lines(log, 3)) == ["db up", "k up", "p up"]
+        within_due(services.close)
+        assert lines(log, 3) == ["k torn", "p torn", "db torn"]
+
+    def test_shutdown_stops_trees_that_depend_on_each_other(self, services, lg, log):
+        """The provider needs the parent, whose child needs the provider: no
+        order fits, and all of them stop."""
+        kid = Node(lg, "k", log, deps=("provider",))
+        services.spawn(Node(lg, "p", log, kids=(kid,)))
+        services.spawn(Node(lg, "provider", log, deps=("p",)))
+        assert sorted(lines(log, 3)) == ["k up", "p up", "provider up"]
+        within_due(services.close)
+        torn = lines(log, 3)
+        assert sorted(torn) == ["k torn", "p torn", "provider torn"]
+        assert torn.index("k torn") < torn.index("p torn")
 
     def test_grandchildren_stop_before_their_parent(self, services, lg, log):
         """Torn down from the leaf up, as close() stops the root."""

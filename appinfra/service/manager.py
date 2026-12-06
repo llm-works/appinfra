@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
+import contextvars
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any
 
 from ..log import Logger
 from ..runtime import (
@@ -25,6 +25,7 @@ from ..runtime import (
 )
 from .base import AsyncService, Service
 from .errors import SetupError
+from .handles import awaited
 from .lifecycle import run_async, run_sync, still_runs
 from .messages import Admitted, Call, Op, Record, Reply, key_of, task_name
 from .monitor import HealthConfig, start_monitor
@@ -39,13 +40,6 @@ from .verdicts import (
 )
 
 
-class Deadline(NamedTuple):
-    """A deadline that has passed: the manager calls *fn*, which checks
-    whether it still applies."""
-
-    fn: Callable[[], None]
-
-
 class Manager:
     """What the manager task runs; built by Services, run by its task."""
 
@@ -56,24 +50,17 @@ class Manager:
         self._on = on
         self._inbox = inbox
         self._health = health
-        self._deadlines: set[asyncio.TimerHandle] = set()  # not passed yet
         self._registry = Registry()
-        self._order: dict[Record, None] = {}  # started and live, in start order
-        # A shutdown under way: each service's stop timeout, and its reply
-        self._closing: tuple[float, Reply] | None = None
-        self._target: Record | None = None  # the one a shutdown waits for
-        self._ended = False
+        self._closing: asyncio.Task[None] | None = None  # a shutdown under way
         # Each Op is done by the method of its name
         self._ops: dict[Op, Callable[..., None]] = {
             op: getattr(self, op.value) for op in Op
         }
 
-    def _act(self, message: Call | TaskDone | Deadline) -> None:
-        """Act on one message: a task's end, a deadline, or a call of an op."""
+    def _act(self, message: Call | TaskDone) -> None:
+        """Act on one message: a task's end, or a call of an op."""
         if isinstance(message, TaskDone):
             self._task_ended(message)
-        elif isinstance(message, Deadline):
-            message.fn()
         elif message.reply is None:
             self._ops[message.op](*message.args)
         else:
@@ -99,8 +86,10 @@ class Manager:
         if not isinstance(self._on, Scheduler):
             start_monitor(self._health)
         try:
-            while not self._ended:
-                self._act(await self._inbox.arecv())
+            async for message in self._inbox:  # closed once a shutdown is done
+                self._act(message)
+            if self._closing is not None:
+                await self._closing  # raises what it failed with
         except Exception as e:
             self._lg.warning("services manager failed", extra={"exception": e})
             raise
@@ -109,9 +98,8 @@ class Manager:
 
     def _close(self) -> None:
         """Refuse what was asked and not answered: the manager has ended."""
-        for deadline in self._deadlines:  # one passing now would send to a closed inbox
-            deadline.cancel()
-        self._deadlines.clear()
+        if self._closing is not None:
+            self._closing.cancel()  # ignored once it is done
         self._inbox.close()
         error = NotRunningError("services are closed")
         while True:
@@ -126,17 +114,6 @@ class Manager:
             for promise in (record.go, record.up, record.ended):
                 if promise is not None:
                     promise.fail(error)
-
-    def _after(self, delay: float, fn: Callable[[], None]) -> None:
-        """Have *fn* called *delay* seconds on, as a message: on the manager's
-        loop, between two others."""
-
-        def passed() -> None:
-            self._deadlines.discard(handle)
-            self._inbox.send(Deadline(fn))  # unbounded: never waits on the loop
-
-        handle = asyncio.get_running_loop().call_later(delay, passed)
-        self._deadlines.add(handle)
 
     def _answer(
         self, reply: Reply, value: Any = None, error: BaseException | None = None
@@ -209,7 +186,6 @@ class Manager:
             job, service, record.key, self._inbox, name=name, done=self._inbox
         )
         record.launched = True
-        self._order[record] = None
 
     def _release(self) -> None:
         """Start every waiting service whose dependencies now run."""
@@ -271,7 +247,6 @@ class Manager:
         verdict = Verdict(state, result, error)
         record.state, record.left = state, True
         self._registry.remove(record)
-        self._order.pop(record, None)
         self._leave_with(record.children)
         record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
@@ -280,8 +255,6 @@ class Manager:
         record.up.settle(up_as_it_left(record.name, verdict))
         record.ended.settle(verdict)
         self._refuse_go(record)
-        if record is self._target:
-            self._next_stop()
 
     def _leave_with(self, children: list[Record]) -> None:
         """Children whose task was never heard from leave as their parent does:
@@ -353,7 +326,7 @@ class Manager:
 
     def _tell(self, record: Record) -> None:
         """Ask *record*'s service to stop; one not started yet leaves at once."""
-        if record.told:
+        if record.told or record.left:
             return
         record.told = True
         if not record.launched:
@@ -367,44 +340,46 @@ class Manager:
     # -- shutdown ----------------------------------------------------------------------
 
     def shutdown(self, timeout: float, reply: Reply) -> None:
-        """Refuse new services, then stop the live ones, last started first,
-        *timeout* seconds each; answered once every one has left."""
+        """Refuse new services and stop the live ones, *timeout* seconds each;
+        answered at once: the manager ends once every one is gone."""
         if self._closing is not None:
             self._answer(reply, error=RuntimeError("a shutdown is under way"))
             return
-        self._closing = (timeout, reply)
         for record in self._registry.waiting():
             self._tell(record)
-        self._next_stop()
+        # In an empty context, off the manager's token: its stop would fail
+        # the waits in there. The manager's end cancels it instead
+        self._closing = asyncio.get_running_loop().create_task(
+            self._stop_all(timeout), context=contextvars.Context()
+        )
+        self._answer(reply)
 
-    def _next_stop(self) -> None:
-        """Stop the last started live service that no live service depends on,
-        children included; end once there is none."""
-        assert self._closing is not None
-        timeout, reply = self._closing
-        self._target = target = self._last_unneeded()
-        if target is None:
-            self._ended = True
-            self._answer(reply)
-            return
-        self._tell(target)
-        self._after(timeout, functools.partial(self._overdue, target))
+    async def _stop_all(self, timeout: float) -> None:
+        """Stop every service, each once those that depend on it are gone; then
+        close the inbox, which ends the manager."""
 
-    def _last_unneeded(self) -> Record | None:
-        """The last started live service no live one depends on: a child that
-        does keeps its dependency up until its parent stops. The last started,
-        if every one has a dependent; None if none is live."""
-        for record in reversed(self._order):
-            if not self._registry.has_dependents(record):
-                return record
-        return next(reversed(self._order), None)
+        def stop_ready() -> None:
+            for record in order.get_ready():
+                group.create_task(stop(record))
 
-    def _overdue(self, target: Record) -> None:
-        """The service a shutdown waits for did not stop in time: go on without it."""
-        if target is not self._target:
-            return
-        self._lg.warning("service did not stop in time", extra={"service": target.name})
-        self._give_up(target)  # lost, it has left: the next one's stop has begun
-        if not target.left:
-            del self._order[target]  # its end, when the kill brings it, makes it leave
-            self._next_stop()
+        async def stop(record: Record) -> None:
+            await self._stop_in(timeout, record)
+            order.done(record)
+            stop_ready()
+
+        try:
+            order = self._registry.stop_order()
+            async with asyncio.TaskGroup() as group:
+                stop_ready()
+        finally:
+            self._inbox.close()
+
+    async def _stop_in(self, timeout: float, record: Record) -> None:
+        """Stop *record*'s service; given up on if it has not left by *timeout*."""
+        self._tell(record)
+        try:
+            await awaited(record.ended, timeout)
+        except TimeoutError:
+            extra = {"service": record.name}
+            self._lg.warning("service did not stop in time", extra=extra)
+            self._give_up(record)
