@@ -58,6 +58,17 @@ def waiter(promise: Promise[int], got: Chan[object]) -> threading.Thread:
     return thread
 
 
+async def parked(promise: Promise[Any], turns: int = 5) -> None:
+    """Run the loop until one await is parked on *promise*, within *turns*
+    passes: asyncio.wait_for() runs what it bounds in a task of its own before
+    Python 3.12, which starts a pass later."""
+    for _ in range(turns):
+        if waiting(promise):
+            break
+        await asyncio.sleep(0)
+    assert waiting(promise) == 1
+
+
 def joined(thread: threading.Thread) -> None:
     """Join *thread*, which is to end now; fail if it has not by the deadline."""
     thread.join(DUE)
@@ -212,11 +223,12 @@ class TestAwait:
         advance = hold_clock(monkeypatch)
         promise: Promise[int] = Promise()
         awaiting = asyncio.ensure_future(asyncio.wait_for(promise, 1.0))
-        await asyncio.sleep(0)  # it waits by now
-        assert waiting(promise) == 1
+        await parked(promise)
         advance(1.0)
         with pytest.raises(asyncio.TimeoutError):
-            await settled(awaiting)
+            # Before Python 3.12, wait_for() cancels its own task and waits for
+            # it to end: 6 passes there, 3 after
+            await settled(awaiting, turns=10)
         assert waiting(promise) == 0
         assert not promise.is_settled()
 
