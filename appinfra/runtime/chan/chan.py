@@ -593,8 +593,8 @@ class _KeepingChan(Chan[T]):
     value and leaves it there, for any number of receivers, and a later send
     is dropped. What a Promise is settled and read through.
 
-    For send and receive only: iterating it would never end, a select() on it
-    is untested, and close() is ignored."""
+    For send, receive and a select()'s receive: iterating it would never end,
+    and close() is ignored."""
 
     __slots__ = ("_held",)
 
