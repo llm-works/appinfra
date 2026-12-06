@@ -576,6 +576,16 @@ class TestTree:
         services.spawn(LooksAtItsKid(lg, "p", log, (leaf(lg, "k", log),)))
         assert sorted(lines(log, 2)) == ["k up", "kid running"]
 
+    def test_a_running_parent_keeps_nothing_of_a_child_that_left(
+        self, services, lg, log
+    ):
+        """A parent that spawns a child per job does not grow with them."""
+        kid = Probe(lg, "kid", park=True)
+        parent = services.spawn(Watches(lg, "p", log, kid, "stop"))
+        assert lines(log, 1) == ["kid stopped"]
+        assert parent.state == State.RUNNING
+        assert not parent._record.children
+
     def test_a_lost_child_does_not_hold_its_parent_up(self, services, lg, log):
         """The parent complies with its stop, its lost child still running."""
         release: Chan[Any] = Chan(2)

@@ -97,9 +97,19 @@ class Manager:
             self._close()
 
     def _close(self) -> None:
-        """Refuse what was asked and not answered: the manager has ended."""
+        """The manager has ended: refuse what was asked, and fail every wait."""
         if self._closing is not None:
             self._closing.cancel()  # ignored once it is done
+        self.refuse()
+        error = NotRunningError("services are closed")
+        for record in self._registry.records():
+            # Nothing will settle them now: no wait is left on any
+            for promise in (record.go, record.up, record.ended):
+                if promise is not None:
+                    promise.fail(error)
+
+    def refuse(self) -> None:
+        """Close the inbox, and refuse what was asked there and not answered."""
         self._inbox.close()
         error = NotRunningError("services are closed")
         while True:
@@ -109,11 +119,6 @@ class Manager:
                 break
             if isinstance(message, Call) and message.reply is not None:
                 self._answer(message.reply, error=error)
-        for record in self._registry.records():
-            # Nothing will settle them now: no wait is left on any
-            for promise in (record.go, record.up, record.ended):
-                if promise is not None:
-                    promise.fail(error)
 
     def _answer(
         self, reply: Reply, value: Any = None, error: BaseException | None = None
@@ -160,7 +165,7 @@ class Manager:
         record.launched = True
         if record.waiting_on is not None:
             record.go = Promise()
-        parent.children.append(record)
+        parent.children[record] = None
         told = Admitted(record.key, record.up, record.ended, record.go)
         self._answer(reply, told)
 
@@ -247,7 +252,9 @@ class Manager:
         verdict = Verdict(state, result, error)
         record.state, record.left = state, True
         self._registry.remove(record)
-        self._leave_with(record.children)
+        if record.parent is not None:
+            record.parent.children.pop(record, None)
+        self._leave_with(list(record.children))
         record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)

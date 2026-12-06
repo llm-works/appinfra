@@ -79,7 +79,7 @@ class Record:
     name: str
     parent: Record | None = None  # the service whose run spawned it
     depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
-    children: list[Record] = field(default_factory=list)  # kept while it lives
+    children: dict[Record, None] = field(default_factory=dict)  # until each has left
     state: State = State.CREATED
     launched: bool = False  # its task was spawned
     began: bool = False  # its task was heard from: it runs, or ran

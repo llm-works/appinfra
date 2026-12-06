@@ -483,12 +483,13 @@ class TestClosing:
             with pytest.raises(NotRunningError):
                 handle.result(DUE)
 
-    def test_close_returns_when_the_manager_never_ran(self, lg):
-        """The runtime stopped before the manager's first step: close() and
-        spawn() find the services closed."""
+    def test_a_manager_that_never_ran_leaves_no_caller_waiting(self, lg):
+        """The runtime stopped before the manager's first step: a request sent
+        before that is refused, as are later ones, and close() returns."""
         made: list[Services] = []
         held, built = threading.Event(), threading.Event()
         waited: list[bool] = []
+        refused: list[BaseException] = []
 
         async def hold_the_loop() -> None:
             held.set()
@@ -496,21 +497,26 @@ class TestClosing:
             waited.append(built.wait(DUE))
             waited.append(wait_until(made[0]._task._t.token.is_set, DUE))
 
+        def ask() -> None:
+            try:
+                made[0].spawn(Probe(lg, "early"))
+            except BaseException as e:
+                refused.append(e)
+
+        early = threading.Thread(target=ask, daemon=True)
         with Runtime(lg) as rt:
             rt.spawn(hold_the_loop)
             assert held.wait(DUE)
             made.append(Services(lg, rt, on=rt, stop_timeout=DUE))
+            early.start()
+            assert wait_until(lambda: len(made[0]._inbox) == 1, DUE)
             built.set()
         assert waited == [True, True]  # the loop was held until the stop
-        closing = threading.Thread(target=made[0].close, daemon=True)
-        closing.start()
-        closing.join(DUE)
-        try:
-            assert not closing.is_alive()
-            with pytest.raises(NotRunningError):
-                made[0].spawn(Probe(lg, "a"))
-        finally:
-            atexit.unregister(made[0].close)
+        early.join(DUE)
+        assert [type(e) for e in refused] == [NotRunningError]
+        with pytest.raises(NotRunningError):
+            within_due(lambda: made[0].spawn(Probe(lg, "late")))
+        within_due(made[0].close)
 
 
 def _spawned(services: Services, service: Service, into: list[Any]) -> bool:

@@ -48,6 +48,8 @@ class Services:
         self._inbox: Chan[Any] = Chan(None)
         manager = Manager(lg, on, self._inbox, health)
         self._task: Task = rt.spawn(manager.run, name="services")
+        # One stopped before its first step never closed its inbox
+        self._task.on_end(lambda _: manager.refuse())
         # Registered after the runtime's own hook, so run before it: the
         # services stop in order before the runtime stops every task at once
         atexit.register(self.close)
@@ -60,29 +62,13 @@ class Services:
             ValueError: If its name is in use.
             CycleError: If its dependencies lead back to it.
         """
-        record = self._ask(Op.SPAWN, service)
+        record = ask(self._inbox, Op.SPAWN, service)
         return _handle(self._inbox, record)
 
     async def aspawn(self, service: Service) -> Handle:
         """spawn(), awaited."""
-        record = await self._aask(Op.SPAWN, service)
+        record = await aask(self._inbox, Op.SPAWN, service)
         return _handle(self._inbox, record)
-
-    def _ask(self, op: Op, *args: Any) -> Any:
-        """ask() the manager, unless it ended without closing its inbox."""
-        self._close_if_ended()
-        return ask(self._inbox, op, *args)
-
-    async def _aask(self, op: Op, *args: Any) -> Any:
-        """_ask(), awaited."""
-        self._close_if_ended()
-        return await aask(self._inbox, op, *args)
-
-    def _close_if_ended(self) -> None:
-        """A manager stopped before its first step ended with its inbox open:
-        it is closed here, so a request is refused, not left waiting."""
-        if not self._task.alive():
-            self._inbox.close()
 
     def ready(self, *handles: Handle, timeout: float | None = None) -> None:
         """Wait until every one of *handles* has come up, *timeout* seconds in all;
@@ -106,7 +92,7 @@ class Services:
             RuntimeError: On an event loop's thread, before anything is stopped.
         """
         try:
-            self._ask(Op.SHUTDOWN, self._stop_timeout)
+            ask(self._inbox, Op.SHUTDOWN, self._stop_timeout)
         except NotRunningError:
             atexit.unregister(self.close)
             return  # closed already
@@ -117,7 +103,7 @@ class Services:
     async def aclose(self) -> None:
         """close(), awaited."""
         try:
-            await self._aask(Op.SHUTDOWN, self._stop_timeout)
+            await aask(self._inbox, Op.SHUTDOWN, self._stop_timeout)
         except NotRunningError:
             atexit.unregister(self.close)
             return
