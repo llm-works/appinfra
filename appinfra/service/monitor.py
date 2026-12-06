@@ -16,7 +16,14 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from ..log import Logger
-from ..runtime import Chan, ChanClosedError, NotRunningError, StoppedError, this_task
+from ..runtime import (
+    Chan,
+    ChanClosedError,
+    NotRunningError,
+    StoppedError,
+    StopToken,
+    this_task,
+)
 from .base import Service
 from .messages import Op, tell
 from .state import State
@@ -40,22 +47,19 @@ DEFAULT_HEALTH = HealthConfig()
 
 
 class Watch(NamedTuple):
-    """Probe *service* until it is healthy, reporting to *inbox* as *key*."""
+    """Probe *service* until it is healthy, reporting to *inbox* as *key*: one
+    run of it, whose token is *stopping*. Probed until *over* is stopped."""
 
     service: Service
     key: int
     inbox: Chan[Any]
-
-
-class Unwatch(NamedTuple):
-    """Probe *service* no more: its run has ended."""
-
-    service: Service
+    stopping: StopToken
+    over: StopToken
 
 
 # The monitor of the calling task: set in the task that starts it, and copied by
 # every task spawned from there, a Scheduler worker's jobs included
-_MONITOR: contextvars.ContextVar[Chan[Watch | Unwatch]] = contextvars.ContextVar(
+_MONITOR: contextvars.ContextVar[Chan[Watch]] = contextvars.ContextVar(
     "appinfra_service_monitor"
 )
 
@@ -63,15 +67,17 @@ _MONITOR: contextvars.ContextVar[Chan[Watch | Unwatch]] = contextvars.ContextVar
 def start_monitor(config: HealthConfig) -> None:
     """Start a monitor as children of the calling task, and publish it to the
     tasks that task spawns from now on."""
-    watches: Chan[Watch | Unwatch] = Chan(None, process=False)
+    watches: Chan[Watch] = Chan(None, process=False)
     owner = this_task()
     for _ in range(config.tasks):
         owner.spawn(_monitor, watches, config.interval, name="health")
     _MONITOR.set(watches)
 
 
-def watch(service: Service, key: int, inbox: Chan[Any]) -> None:
-    """Have the calling task's monitor probe *service*; never waits.
+def watch(service: Service, key: int, inbox: Chan[Any]) -> StopToken:
+    """Have the calling task's monitor probe this run of *service*; never
+    waits. Returns the token that ends the probing: stopped with the run's
+    own, and by the caller once the run has ended.
 
     Raises:
         RuntimeError: If the process has no monitor.
@@ -83,29 +89,24 @@ def watch(service: Service, key: int, inbox: Chan[Any]) -> None:
             "health monitor: a Scheduler it runs on needs "
             "hooks=service.WorkerHooks()"
         )
-    watches.send(Watch(service, key, inbox))
+    over = service.stopping.child()
+    watches.send(Watch(service, key, inbox, service.stopping, over))
+    return over
 
 
-def unwatch(service: Service) -> None:
-    """Have the calling task's monitor drop *service*; never waits."""
-    watches = _MONITOR.get(None)
-    if watches is not None:
-        watches.send(Unwatch(service))
-
-
-def _monitor(watches: Chan[Watch | Unwatch], interval: float) -> None:
+def _monitor(watches: Chan[Watch], interval: float) -> None:
     """A monitor task: probe what *watches* brings until the task is stopped."""
     Monitor(this_task().lg, watches, interval, time.monotonic).run()
 
 
 class Monitor:
-    """Probes each watched service every *interval* seconds, by *clock*,
-    until it is healthy, fails its check, stops, or is unwatched."""
+    """Probes each watched run every *interval* seconds, by *clock*, until its
+    service is healthy or fails its check, or the watch is over."""
 
     def __init__(
         self,
         lg: Logger,
-        watches: Chan[Watch | Unwatch],
+        watches: Chan[Watch],
         interval: float,
         clock: Callable[[], float],
     ) -> None:
@@ -113,22 +114,20 @@ class Monitor:
         self._watches = watches
         self._interval = interval
         self._clock = clock
-        # By the service's id(): its watch, and the seq of its one live entry in
-        # _due; an entry with another seq is stale (unwatched, or the id reused)
-        self._watched: dict[int, tuple[Watch, int]] = {}
-        self._due: list[tuple[float, int, int]] = []  # (when, seq, id), a heap
-        self._seq = itertools.count()  # also orders two due at the same time
+        self._due: list[tuple[float, int, Watch]] = []  # (when, seq, watch), a heap
+        self._seq = itertools.count()  # orders two due at the same time
 
     def run(self) -> None:
         """Take watches and probe what is due; ends as the task is stopped."""
         while True:
-            message = self._next(self.wait_time())
-            if message is not None:
-                self.take(message)
+            watched = self._next(self.wait_time())
+            while watched is not None:  # every one there: a probe may be slow
+                self.take(watched)
+                watched = self._next(0)
             self.probe_due()
 
-    def _next(self, timeout: float | None) -> Watch | Unwatch | None:
-        """The next watch or unwatch, None if none comes by *timeout*."""
+    def _next(self, timeout: float | None) -> Watch | None:
+        """The next watch, None if none comes by *timeout*."""
         try:
             return self._watches.recv(timeout)
         except TimeoutError:
@@ -140,47 +139,36 @@ class Monitor:
             return None
         return max(0.0, self._due[0][0] - self._clock())
 
-    def take(self, message: Watch | Unwatch) -> None:
-        """Watch a service, probed at once; or drop one."""
-        ident = id(message.service)
-        if isinstance(message, Unwatch):
-            self._watched.pop(ident, None)  # its entry in the heap is skipped
-            return
-        self._schedule(ident, message, self._clock())
+    def take(self, watched: Watch) -> None:
+        """Watch a run, probed at once."""
+        self._schedule(watched, self._clock())
 
     def probe_due(self) -> None:
-        """Probe every service whose probe is due."""
-        while self._due and self._due[0][0] <= self._clock():
-            _, seq, ident = heapq.heappop(self._due)
-            entry = self._watched.get(ident)
-            if entry is not None and entry[1] == seq:
-                self._probe(ident, entry[0])
+        """Probe every run due now, once each: one due again by the time the
+        probes took waits for the next call, after the new watches."""
+        now = self._clock()
+        while self._due and self._due[0][0] <= now:
+            self._probe(heapq.heappop(self._due)[2])
 
-    def _schedule(self, ident: int, watched: Watch, when: float) -> None:
-        seq = next(self._seq)
-        self._watched[ident] = (watched, seq)
-        heapq.heappush(self._due, (when, seq, ident))
+    def _schedule(self, watched: Watch, when: float) -> None:
+        heapq.heappush(self._due, (when, next(self._seq), watched))
 
-    def _probe(self, ident: int, watched: Watch) -> None:
+    def _probe(self, watched: Watch) -> None:
         """Probe once: report the service up or failed, or probe it again later."""
-        service = watched.service
-        if service.stopping.is_set():
-            del self._watched[ident]
+        if watched.over.is_set():
             return
         try:
-            healthy = service.is_healthy()
+            healthy = watched.service.is_healthy()
         except Exception as e:
-            del self._watched[ident]
-            self._report(
-                watched, Op.UNHEALTHY, e
-            )  # before the stop, whose end fails it
-            service.stopping.stop()
+            if not watched.over.is_set():  # else its run ended meanwhile
+                # Before the stop, whose end fails it
+                self._report(watched, Op.UNHEALTHY, e)
+                watched.stopping.stop()
             return
         if healthy:
-            del self._watched[ident]
             self._report(watched, Op.MOVED, State.RUNNING)
         else:
-            self._schedule(ident, watched, self._clock() + self._interval)
+            self._schedule(watched, self._clock() + self._interval)
 
     def _report(self, watched: Watch, op: Op, arg: Any) -> None:
         """Tell the manager; one that has ended is told nothing."""

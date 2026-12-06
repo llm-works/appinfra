@@ -14,12 +14,12 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from ..runtime import Chan, Promise, Scope, StoppedError, Task, this_task
+from ..runtime import Chan, Promise, Scope, StoppedError, StopToken, Task, this_task
 from .base import _SPAWNER, AsyncService, Service
 from .errors import RunError, SetupError
 from .handles import Handle
 from .messages import Admitted, Op, aask, ask, atell, task_name, tell
-from .monitor import unwatch, watch
+from .monitor import watch
 from .state import State
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
@@ -54,14 +54,17 @@ def run_sync(
         go.wait()
     tell(inbox, Op.MOVED, key, State.STARTING)
     _setup(service)
+    watching: StopToken | None = None
     try:
         if service.stopping.is_set():  # stopped during setup(): it never runs
             raise StoppedError()
-        if _up_now(service, key, inbox):
+        watching = _watched(service, key, inbox)
+        if watching is None:
             tell(inbox, Op.MOVED, key, State.RUNNING)
         return _run_sync(service, key, inbox)
     finally:
-        _unwatch(service)
+        if watching is not None:
+            watching.stop()  # the run has ended: probed no more
         _teardown(service)
 
 
@@ -94,10 +97,12 @@ async def run_async(
         await go
     await atell(inbox, Op.MOVED, key, State.STARTING)  # a proxy's send() would block
     await _off_loop(_setup, service)
+    watching: StopToken | None = None
     try:
         if service.stopping.is_set():  # a cancel absorbed by setup(): it never runs
             raise StoppedError()
-        if _up_now(service, key, inbox):
+        watching = _watched(service, key, inbox)
+        if watching is None:
             await atell(inbox, Op.MOVED, key, State.RUNNING)
         # As _run_sync(), inline: a coroutine of its own would cost every idle
         # service its frame. A cancel of the run is raised once the children ended
@@ -112,7 +117,8 @@ async def run_async(
         finally:
             await spawner.aclose()
     finally:
-        _unwatch(service)  # an unbounded send: never waits on the loop
+        if watching is not None:
+            watching.stop()
         await _off_loop(_teardown, service)
 
 
@@ -154,19 +160,12 @@ def _checks_health(service: Service) -> bool:
     return type(service).is_healthy is not Service.is_healthy
 
 
-def _up_now(service: Service, key: int, inbox: Chan[Any]) -> bool:
-    """True if the service is up at once; else its monitor probes it and
-    reports it up."""
+def _watched(service: Service, key: int, inbox: Chan[Any]) -> StopToken | None:
+    """None if the service is up at once; else its monitor probes this run and
+    reports it up, until the token returned is stopped."""
     if not _checks_health(service):
-        return True
-    watch(service, key, inbox)
-    return False
-
-
-def _unwatch(service: Service) -> None:
-    """Have the monitor drop *service*, if it may probe it: the run has ended."""
-    if _checks_health(service):
-        unwatch(service)
+        return None
+    return watch(service, key, inbox)
 
 
 # -- children -----------------------------------------------------------------------
