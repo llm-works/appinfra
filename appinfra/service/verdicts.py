@@ -22,8 +22,6 @@ NEVER_STARTED = "stopped before it started"
 
 def final(record: Record, end: TaskDone) -> tuple[State, BaseException | None]:
     """The state a service leaves in, and its error, from how its task ended."""
-    if record.failure is not None:
-        return State.FAILED, record.failure
     if end.error is None:
         return (State.STOPPED, StoppedError()) if record.told else (State.DONE, None)
     if isinstance(end.error, StoppedError):

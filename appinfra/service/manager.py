@@ -24,7 +24,7 @@ from ..runtime import (
     TaskDone,
 )
 from .base import AsyncService, Service
-from .errors import SetupError
+from .errors import HealthCheckError, SetupError
 from .facts import state_of
 from .handles import awaited
 from .lifecycle import run_async, run_sync, still_runs
@@ -190,7 +190,7 @@ class Manager:
         job = run_async if isinstance(service, AsyncService) else run_sync
         name = task_name(record.name, record.key)
         record.task = self._on.spawn(
-            job, service, record.key, self._inbox, name=name, done=self._inbox
+            job, service, record.facts, self._inbox, name=name, done=self._inbox
         )
         record.launched = True
 
@@ -207,27 +207,9 @@ class Manager:
 
     # -- what the tasks report ---------------------------------------------------------
 
-    def moved(self, key: int, state: State) -> None:
-        """A task reached *state*; one told to stop stays STOPPING."""
-        record = self._registry.live(key)
-        if record is None:
-            return
-        if record.told:
-            return
-        record.facts.started.settle(None)
-        if state == State.RUNNING:
-            record.facts.healthy.settle(Verdict(state, None, None))
-            self._release()
-
-    def unhealthy(self, key: int, error: BaseException) -> None:
-        """A health check raised: the check stopped the service, which fails."""
-        record = self._registry.live(key)
-        if record is None or record.told:
-            return
-        record.failure = error
-        extra = {"service": record.name, "exception": error}
-        self._lg.warning("service health check failed", extra=extra)
-        self._tell(record)
+    def changed(self) -> None:
+        """A run settled a fact of its own: what waited on it may start."""
+        self._release()
 
     def _task_ended(self, end: TaskDone) -> None:
         """A service's task ended: it leaves, in the state its end gives."""
@@ -260,7 +242,7 @@ class Manager:
         self._registry.remove(record)
         if record.parent is not None:
             record.parent.children.pop(record, None)
-        if state == State.FAILED and record.failure is None:
+        if state == State.FAILED:
             self._log_failure(record, error)
         record.facts.over.settle(verdict)
         # Ignored if it had come up
@@ -269,8 +251,11 @@ class Manager:
 
     def _log_failure(self, record: Record, error: BaseException | None) -> None:
         """Log why *record* failed."""
-        failed_setup = isinstance(error, SetupError)
-        message = "service failed to start" if failed_setup else "service failed"
+        message = "service failed"
+        if isinstance(error, SetupError):
+            message = "service failed to start"
+        elif isinstance(error, HealthCheckError):
+            message = "service health check failed"
         self._lg.warning(message, extra={"service": record.name, "exception": error})
 
     # -- callers' requests -------------------------------------------------------------

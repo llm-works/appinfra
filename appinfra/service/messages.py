@@ -28,9 +28,8 @@ class Op(StrEnum):
     LATE = "late"
     LOOK = "look"
     SHUTDOWN = "shutdown"
-    # Reports from a service's task: nothing is answered
-    MOVED = "moved"
-    UNHEALTHY = "unhealthy"
+    # From a service's task: nothing is answered
+    CHANGED = "changed"  # a fact was settled: carries nothing, the facts say what
     UNSPAWNED = "unspawned"
 
 
@@ -85,7 +84,6 @@ class Record:
     task: Task | None = None  # its task, if the manager spawned it
     waiting_on: str | None = None  # the dependency it waits for, if any
     told: bool = False  # asked to stop
-    failure: BaseException | None = None  # its health check failed with it
     left: bool = False
     # What the task of a child taken in before its dependencies run waits on:
     # settled once they do, failed if it is stopped first

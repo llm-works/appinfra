@@ -14,13 +14,14 @@ import weakref
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from ..runtime import Chan, Promise, Scope, StoppedError, StopToken, Task, this_task
+from ..runtime import Chan, Promise, Scope, StoppedError, Task, this_task
 from .base import _SPAWNER, AsyncService, Service
-from .errors import RunError, SetupError
+from .errors import HealthCheckError, RunError, SetupError
+from .facts import Facts
 from .handles import Handle
 from .messages import Admitted, Op, aask, ask, atell, task_name, tell
-from .monitor import watch
-from .state import State
+from .monitor import Watching, watch
+from .state import State, Verdict
 from .verdicts import NEVER_STARTED
 
 # Taken as a run makes its scope, by its first spawn: rare, so one lock for all
@@ -46,26 +47,28 @@ def still_runs(service: Service) -> ValueError | None:
 
 
 def run_sync(
-    service: Service, key: int, inbox: Chan[Any], go: Promise[None] | None = None
+    service: Service, facts: Facts, inbox: Chan[Any], go: Promise[None] | None = None
 ) -> Any:
-    """The lifecycle on a thread; returns what run() returned. With *go*, it
-    begins once the manager settles that: its dependencies run."""
+    """The lifecycle on a thread; returns what run() returned. It settles the
+    run's own *facts*, started and healthy. With *go*, it begins once the
+    manager settles that: its dependencies run."""
     service.stopping = this_task().token
     if go is not None:
         go.wait()
-    tell(inbox, Op.MOVED, key, State.STARTING)
     _setup(service)
-    watching: StopToken | None = None
+    watching: Watching | None = None
     try:
-        if service.stopping.is_set():  # stopped during setup(): it never runs
-            raise StoppedError()
-        watching = _watched(service, key, inbox)
+        watching = _started(service, facts, inbox)
         if watching is None:
-            tell(inbox, Op.MOVED, key, State.RUNNING)
-        return _run_sync(service, key, inbox)
+            tell(inbox, Op.CHANGED)  # healthy: what waits for it may start
+        return _run_sync(service, facts.key, inbox)
+    except StoppedError:
+        if watching is None or watching.error is None:
+            raise
+        raise HealthCheckError(service.name, watching.error) from watching.error
     finally:
         if watching is not None:
-            watching.stop()  # the run has ended: probed no more
+            watching.over.stop()  # the run has ended: probed no more
         _teardown(service)
 
 
@@ -89,25 +92,25 @@ def _run_sync(service: Service, key: int, inbox: Chan[Any]) -> Any:
 
 
 async def run_async(
-    service: AsyncService, key: int, inbox: Chan[Any], go: Promise[None] | None = None
+    service: AsyncService,
+    facts: Facts,
+    inbox: Chan[Any],
+    go: Promise[None] | None = None,
 ) -> Any:
     """The lifecycle on an event loop, setup() and teardown() on threads;
-    *go* as run_sync()."""
+    *facts* and *go* as run_sync()."""
     service.stopping = this_task().token
     if go is not None:
         await go
-    await atell(inbox, Op.MOVED, key, State.STARTING)  # a proxy's send() would block
     await _off_loop(_setup, service)
-    watching: StopToken | None = None
+    watching: Watching | None = None
     try:
-        if service.stopping.is_set():  # a cancel absorbed by setup(): it never runs
-            raise StoppedError()
-        watching = _watched(service, key, inbox)
+        watching = _started(service, facts, inbox)
         if watching is None:
-            await atell(inbox, Op.MOVED, key, State.RUNNING)
+            await atell(inbox, Op.CHANGED)  # a proxy's send() would block
         # As _run_sync(), inline: a coroutine of its own would cost every idle
         # service its frame. A cancel of the run is raised once the children ended
-        spawner = ChildSpawner(key, inbox)
+        spawner = ChildSpawner(facts.key, inbox)
         _SPAWNER.set(spawner)
         try:
             return _unless_stopped(service, await service.run())
@@ -117,9 +120,13 @@ async def run_async(
             raise _foreign_stop(service, e) from e
         finally:
             await spawner.aclose()
+    except (StoppedError, asyncio.CancelledError):
+        if watching is None or watching.error is None:
+            raise
+        raise HealthCheckError(service.name, watching.error) from watching.error
     finally:
         if watching is not None:
-            watching.stop()
+            watching.over.stop()
         await _off_loop(_teardown, service)
 
 
@@ -161,12 +168,17 @@ def _checks_health(service: Service) -> bool:
     return type(service).is_healthy is not Service.is_healthy
 
 
-def _watched(service: Service, key: int, inbox: Chan[Any]) -> StopToken | None:
-    """None if the service is up at once; else its monitor probes this run and
-    reports it up, until the token returned is stopped."""
-    if not _checks_health(service):
-        return None
-    return watch(service, key, inbox)
+def _started(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching | None:
+    """setup() has returned: settle that the run started, and that it is
+    healthy if it has no check of its own; with one, return the watch its
+    monitor settles that by. StoppedError if it was stopped during setup()."""
+    if service.stopping.is_set():  # a cancel absorbed by setup() too
+        raise StoppedError()
+    facts.started.settle(None)
+    if _checks_health(service):
+        return watch(service, facts, inbox)
+    facts.healthy.settle(Verdict(State.RUNNING, None, None))
+    return None
 
 
 # -- children -----------------------------------------------------------------------
@@ -265,7 +277,7 @@ class ChildSpawner:
         job = run_async if isinstance(child, AsyncService) else run_sync
         name = task_name(child.name, facts.key)
         task = self._children().spawn(
-            job, child, facts.key, self._inbox, go, name=name, done=self._inbox
+            job, child, facts, self._inbox, go, name=name, done=self._inbox
         )
         with _CHILD_TASKS_LOCK:
             _CHILD_TASKS[child] = task

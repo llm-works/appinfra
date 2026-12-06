@@ -129,8 +129,8 @@ CREATED → STARTING → RUNNING → STOPPING → STOPPED
 
 | State | Description |
 |-------|-------------|
-| `CREATED` | Taken in, not started: waiting for its dependencies |
-| `STARTING` | In `setup()`, or running and not yet healthy |
+| `CREATED` | Taken in, not started: waiting for its dependencies or a worker, or in `setup()` |
+| `STARTING` | `setup()` returned and `run()` was called; not yet healthy |
 | `RUNNING` | Healthy and serving |
 | `STOPPING` | Told to stop, its task not ended yet |
 | `STOPPED` | Its run ended on a stop, or it was stopped before it started |
@@ -161,12 +161,13 @@ A `Handle` asks the manager; each method has an awaited twin (`aready()`, `aresu
 `astop()`), and `astate()` reads the state. Each wait takes as long as it needs unless a
 *timeout*, in seconds, is given:
 
-- `state`: the state the manager last recorded.
+- `state`: worked out, as it is read, from what has happened to the service.
 - `ready(timeout)`: returns the state once the service is `RUNNING`, or `DONE` if its run returned
   while starting. Raises `SetupError` if `setup()` failed, `RunError` if it failed or was stopped
   while starting, `DependencyNotRunningError` if it still waits for a dependency at *timeout*,
-  `NotStartedError` if its spawner has not run its task by then, and `HealthTimeoutError` if it
-  is not healthy by then. A timeout only raises: the service goes on.
+  `NotStartedError` if it has not started by then (its spawner has not run its task, or its
+  `setup()` has not returned), and `HealthTimeoutError` if it is not healthy by then. A timeout
+  only raises: the service goes on.
 - `result(timeout)`: waits until the service has left; returns what its run returned, or raises
   what it failed with, `StoppedError` if it was stopped, `TimeoutError` if it has not left.
 - `stop(timeout)`: stops the service, and returns once it has left. Raises `TimeoutError` if it
@@ -208,8 +209,8 @@ class Crawler(Service):
 ## Health
 
 A service that overrides `is_healthy()` is `STARTING` until it returns `True`; a check that raises
-stops the service, which leaves `FAILED` with that error. Services that do not override it are
-`RUNNING` as their run starts, and cost the monitor nothing.
+stops the service, which leaves `FAILED` with a `HealthCheckError` caused by what the check raised.
+Services that do not override it are `RUNNING` as their run starts, and cost the monitor nothing.
 
 The checks run on one monitor per `Services`, or per worker of a `Scheduler`, set by
 `Services(health=)` or by `WorkerHooks(health)`; with a `Scheduler`, `Services(health=)` is
@@ -256,9 +257,10 @@ if __name__ == "__main__":
 |-------|-------------|
 | `SetupError` | `setup()` failed; from `ready()` |
 | `RunError` | The run failed or was stopped while starting; a `LOST` service's `result()` |
+| `HealthCheckError` | `is_healthy()` raised: what the service failed with; a `RunError` |
 | `HealthTimeoutError` | `ready()` timed out on a service not yet healthy; also a `TimeoutError` |
 | `DependencyNotRunningError` | `ready()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
-| `NotStartedError` | `ready()` timed out on a service whose task its spawner has not run yet; also a `TimeoutError` |
+| `NotStartedError` | `ready()` timed out on a service not started: its task not run yet, or still in `setup()`; also a `TimeoutError` |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
 | `NotRunningError` | A request once the services are closed or closing |
 

@@ -11,6 +11,7 @@ import pytest
 from appinfra.service import (
     CycleError,
     DependencyNotRunningError,
+    HealthCheckError,
     HealthTimeoutError,
     NotStartedError,
     RunError,
@@ -20,6 +21,7 @@ from appinfra.service import (
 ERRORS = [
     SetupError("svc", "no database"),
     RunError("svc", "exited during startup"),
+    HealthCheckError("svc", OSError("probe down")),
     HealthTimeoutError("svc", 1.5),
     DependencyNotRunningError("api", "db"),
     NotStartedError("svc"),

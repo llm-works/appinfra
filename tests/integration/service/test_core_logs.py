@@ -15,7 +15,7 @@ import pytest
 from appinfra.log import Logger
 from appinfra.runtime import Chan, Runtime, TaskDone
 from appinfra.service import AsyncService, Services, State
-from appinfra.service.errors import SetupError
+from appinfra.service.errors import HealthCheckError, SetupError
 from appinfra.service.manager import Manager
 from tests.helpers.service.probes import DUE, Deaf, Probe, Sick
 
@@ -63,8 +63,9 @@ class TestFailures:
         """As the check's failure, not again as the run's."""
         services, manager_lg = watched
         handle = services.spawn(Sick(lg, "a", Chan(None)))
-        with pytest.raises(RuntimeError, match="probe down"):
+        with pytest.raises(HealthCheckError, match="probe down") as failed:
             handle.result(DUE)
+        assert isinstance(failed.value.__cause__, RuntimeError)
         assert warnings(manager_lg) == [("service health check failed", "a")]
 
     def test_a_clean_end_logs_no_warning(self, watched, lg):

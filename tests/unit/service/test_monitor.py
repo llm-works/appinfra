@@ -13,8 +13,9 @@ import pytest
 
 from appinfra.runtime import ChanClosedError, StopToken
 from appinfra.service import HealthConfig, Service
+from appinfra.service.facts import new_facts
 from appinfra.service.messages import Call, Op
-from appinfra.service.monitor import Monitor, Watch
+from appinfra.service.monitor import Monitor, Watch, Watching
 from appinfra.service.state import State
 
 INTERVAL = 0.5
@@ -66,7 +67,19 @@ def monitor(clock: Clock) -> Monitor:
 
 def watch_of(service: Service, key: int, inbox: MagicMock) -> Watch:
     """A watch of *service*'s current run, as monitor.watch() makes it."""
-    return Watch(service, key, inbox, service.stopping, service.stopping.child())
+    watching = Watching(service.stopping.child())
+    facts = new_facts(key, service.name)
+    return Watch(service, facts, inbox, service.stopping, watching)
+
+
+def healthy(watched: Watch) -> bool:
+    """True if the run's fact says it is healthy."""
+    fact = watched.facts.healthy
+    return fact.is_settled() and fact.wait(0).state == State.RUNNING
+
+
+# What the manager is told as a run is found healthy: nothing but to look
+WOKEN = [(Op.CHANGED, ())]
 
 
 def reports(inbox: MagicMock) -> list[tuple[Op, tuple[object, ...]]]:
@@ -76,12 +89,14 @@ def reports(inbox: MagicMock) -> list[tuple[Op, tuple[object, ...]]]:
 
 
 class TestProbing:
-    def test_a_healthy_service_is_reported_running_once(self, monitor):
+    def test_a_healthy_service_has_its_fact_settled_once(self, monitor):
+        """And the manager woken, told nothing."""
         service, inbox = Probed(True), MagicMock()
-        monitor.take(watch_of(service, 7, inbox))
+        watched = watch_of(service, 7, inbox)
+        monitor.take(watched)
         monitor.probe_due()
         monitor.probe_due()
-        assert reports(inbox) == [(Op.MOVED, (7, State.RUNNING))]
+        assert healthy(watched) and reports(inbox) == WOKEN
         assert service.probes == 1
         assert monitor.wait_time() is None  # nothing left to probe
 
@@ -89,24 +104,27 @@ class TestProbing:
         self, monitor, clock
     ):
         service, inbox = Probed(False, True), MagicMock()
-        monitor.take(watch_of(service, 7, inbox))
+        watched = watch_of(service, 7, inbox)
+        monitor.take(watched)
         monitor.probe_due()
         assert monitor.wait_time() == INTERVAL
         clock.now += INTERVAL / 2
         monitor.probe_due()
-        assert service.probes == 1  # not due yet
+        assert service.probes == 1 and not healthy(watched)  # not due yet
         clock.now += INTERVAL / 2
         monitor.probe_due()
         assert service.probes == 2
-        assert reports(inbox) == [(Op.MOVED, (7, State.RUNNING))]
+        assert healthy(watched) and reports(inbox) == WOKEN
 
-    def test_a_check_that_raises_reports_it_and_stops_the_service(self, monitor):
+    def test_a_check_that_raises_stops_the_service_for_its_run_to_read(self, monitor):
+        """The run fails with it; the manager is told nothing."""
         error = RuntimeError("probe down")
         service, inbox = Probed(error), MagicMock()
-        monitor.take(watch_of(service, 7, inbox))
+        watched = watch_of(service, 7, inbox)
+        monitor.take(watched)
         monitor.probe_due()
-        assert reports(inbox) == [(Op.UNHEALTHY, (7, error))]
-        assert service.stopping.is_set()
+        assert watched.watching.error is error and service.stopping.is_set()
+        assert reports(inbox) == [] and not watched.facts.healthy.is_settled()
         assert monitor.wait_time() is None
 
     def test_a_stopping_service_is_dropped_unprobed(self, monitor):
@@ -122,7 +140,7 @@ class TestProbing:
         watched = watch_of(service, 7, inbox)
         monitor.take(watched)
         monitor.probe_due()
-        watched.over.stop()
+        watched.watching.over.stop()
         clock.now += INTERVAL
         monitor.probe_due()
         assert service.probes == 1 and reports(inbox) == []
@@ -135,7 +153,7 @@ class TestProbing:
         first = watch_of(service, 7, inbox)
         monitor.take(first)
         monitor.probe_due()  # probe 1; the next due at +INTERVAL
-        first.over.stop()
+        first.watching.over.stop()
         clock.now += INTERVAL / 2
         service.stopping = StopToken()
         monitor.take(watch_of(service, 8, inbox))
@@ -154,7 +172,7 @@ class TestProbing:
         later = StopToken()
 
         def raises_late() -> bool:
-            watched.over.stop()
+            watched.watching.over.stop()
             service.stopping = later
             raise RuntimeError("late")
 
@@ -162,6 +180,7 @@ class TestProbing:
         monitor.take(watched)
         monitor.probe_due()
         assert not later.is_set() and reports(inbox) == []
+        assert watched.watching.error is None
 
     def test_slow_checks_are_probed_once_per_call(self, monitor, clock):
         """Each is due again by the time the other took: the call returns all
@@ -189,20 +208,20 @@ class TestProbing:
         clock.now += INTERVAL / 2
         monitor.take(watch_of(fast, 2, fast_inbox))  # probed at once
         monitor.probe_due()
-        assert reports(fast_inbox) == [(Op.MOVED, (2, State.RUNNING))]
+        assert reports(fast_inbox) == WOKEN
         assert slow.probes == 1
 
 
-class TestReports:
+class TestWakeUps:
     def test_a_closed_inbox_drops_the_service(self, monitor):
-        """The services have closed: the report is dropped, nothing raised."""
+        """The services have closed: the wake-up is dropped, nothing raised."""
         service, inbox = Probed(True), MagicMock()
         inbox.send.side_effect = ChanClosedError("closed")
         monitor.take(watch_of(service, 7, inbox))
         monitor.probe_due()
         assert monitor.wait_time() is None
 
-    def test_a_report_that_fails_is_logged_and_the_monitor_goes_on(self, clock):
+    def test_a_wake_up_that_fails_is_logged_and_the_monitor_goes_on(self, clock):
         lg = MagicMock()
         monitor = Monitor(lg, MagicMock(), INTERVAL, clock)
         broken, inbox = MagicMock(), MagicMock()
@@ -210,8 +229,8 @@ class TestReports:
         monitor.take(watch_of(Probed(True), 1, broken))
         monitor.take(watch_of(Probed(True), 2, inbox))
         monitor.probe_due()
-        assert reports(inbox) == [(Op.MOVED, (2, State.RUNNING))]
-        assert lg.warning.call_args.args[0] == "service health report failed"
+        assert reports(inbox) == WOKEN
+        assert lg.warning.call_args.args[0] == "service health wake-up failed"
 
 
 class TestConfig:

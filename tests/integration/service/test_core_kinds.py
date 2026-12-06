@@ -12,7 +12,12 @@ import pytest
 
 from appinfra.runtime import Chan
 from appinfra.service import State
-from appinfra.service.errors import HealthTimeoutError, RunError, SetupError
+from appinfra.service.errors import (
+    HealthTimeoutError,
+    NotStartedError,
+    RunError,
+    SetupError,
+)
 from tests.helpers.service.probes import (
     DUE,
     AsyncGated,
@@ -77,6 +82,16 @@ class TestEveryKind:
         assert handle.state == State.STOPPED
         assert drain(log, 1) == ["a torn"]
         assert nothing_more(log)
+
+    def test_a_service_in_its_setup_has_not_started(self, services, lg, log, kind):
+        """Started is setup() complete: until then it is CREATED, and ready()
+        says so."""
+        handle = services.spawn(kind(lg, "a", park=True, setup_waits=True, steps=log))
+        assert drain(log, 1) == ["a setup"]
+        assert handle.state == State.CREATED
+        with pytest.raises(NotStartedError, match="a: not started"):
+            handle.ready(0)
+        handle.stop(DUE)
 
 
 @pytest.mark.parametrize(

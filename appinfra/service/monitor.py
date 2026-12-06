@@ -25,8 +25,9 @@ from ..runtime import (
     this_task,
 )
 from .base import Service
+from .facts import Facts
 from .messages import Op, tell
-from .state import State
+from .state import State, Verdict
 
 
 @dataclass(frozen=True)
@@ -46,15 +47,27 @@ class HealthConfig:
 DEFAULT_HEALTH = HealthConfig()
 
 
+class Watching:
+    """One run's watch, as the run holds it: it stops *over* once it has
+    ended, and reads *error*, what its check raised, once it is stopped."""
+
+    __slots__ = ("error", "over")
+
+    def __init__(self, over: StopToken) -> None:
+        self.over = over
+        self.error: BaseException | None = None  # written by the monitor alone
+
+
 class Watch(NamedTuple):
-    """Probe *service* until it is healthy, reporting to *inbox* as *key*: one
-    run of it, whose token is *stopping*. Probed until *over* is stopped."""
+    """Probe *service* until it is healthy: one run of it, with *facts*, whose
+    token is *stopping*. Healthy, its fact is settled and the manager at
+    *inbox* woken; a check that raises stops the run."""
 
     service: Service
-    key: int
+    facts: Facts
     inbox: Chan[Any]
     stopping: StopToken
-    over: StopToken
+    watching: Watching
 
 
 # The monitor of the calling task: set in the task that starts it, and copied by
@@ -74,10 +87,10 @@ def start_monitor(config: HealthConfig) -> None:
     _MONITOR.set(watches)
 
 
-def watch(service: Service, key: int, inbox: Chan[Any]) -> StopToken:
+def watch(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching:
     """Have the calling task's monitor probe this run of *service*; never
-    waits. Returns the token that ends the probing: stopped with the run's
-    own, and by the caller once the run has ended.
+    waits. The probing ends with the token of what is returned: stopped with
+    the run's own, and by the caller once the run has ended.
 
     Raises:
         RuntimeError: If the process has no monitor.
@@ -89,9 +102,9 @@ def watch(service: Service, key: int, inbox: Chan[Any]) -> StopToken:
             "health monitor: a Scheduler it runs on needs "
             "hooks=service.WorkerHooks()"
         )
-    over = service.stopping.child()
-    watches.send(Watch(service, key, inbox, service.stopping, over))
-    return over
+    watching = Watching(service.stopping.child())
+    watches.send(Watch(service, facts, inbox, service.stopping, watching))
+    return watching
 
 
 def _monitor(watches: Chan[Watch], interval: float) -> None:
@@ -155,29 +168,31 @@ class Monitor:
 
     def _probe(self, watched: Watch) -> None:
         """Probe once: report the service up or failed, or probe it again later."""
-        if watched.over.is_set():
+        watching = watched.watching
+        if watching.over.is_set():
             return
         try:
             healthy = watched.service.is_healthy()
         except Exception as e:
-            if not watched.over.is_set():  # else its run ended meanwhile
-                # Before the stop, whose end fails it
-                self._report(watched, Op.UNHEALTHY, e)
+            if not watching.over.is_set():  # else its run ended meanwhile
+                watching.error = e  # before the stop: the run reads it then
                 watched.stopping.stop()
             return
         if healthy:
-            self._report(watched, Op.MOVED, State.RUNNING)
+            watched.facts.healthy.settle(Verdict(State.RUNNING, None, None))
+            self._wake(watched)
         else:
             self._schedule(watched, self._clock() + self._interval)
 
-    def _report(self, watched: Watch, op: Op, arg: Any) -> None:
-        """Tell the manager; one that has ended is told nothing."""
+    def _wake(self, watched: Watch) -> None:
+        """Wake the manager, for what waits on the service; one that has ended
+        is told nothing."""
         try:
-            tell(watched.inbox, op, watched.key, arg)
+            tell(watched.inbox, Op.CHANGED)
         except StoppedError:
             raise  # this monitor is stopping: the task ends
         except (ChanClosedError, NotRunningError):
             return  # the services are closed: nothing waits for the report
         except Exception as e:
             extra = {"service": watched.service.name, "exception": e}
-            self._lg.warning("service health report failed", extra=extra)
+            self._lg.warning("service health wake-up failed", extra=extra)

@@ -59,6 +59,14 @@ class RunError(Error):
         super().__init__(f"{name}: {message}")
 
 
+class HealthCheckError(RunError):
+    """A service's is_healthy() raised: the service is stopped, and fails
+    with this."""
+
+    def __init__(self, name: str, error: BaseException) -> None:
+        super().__init__(name, f"health check failed: {error}")
+
+
 class HealthTimeoutError(Error, TimeoutError):
     """Service health check timed out."""
 
@@ -69,12 +77,13 @@ class HealthTimeoutError(Error, TimeoutError):
 
 
 class NotStartedError(Error, TimeoutError):
-    """A service's task had not begun when the wait for it ended: on a
-    Scheduler, no worker had a free slot for it."""
+    """A service had not started when the wait for it ended: its spawner has
+    not run its task yet (on a Scheduler, no worker had a free slot for it),
+    or its setup() has not returned."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name
-        super().__init__(f"{name}: not started: its spawner has not run its task yet")
+        super().__init__(f"{name}: not started")
 
 
 class DependencyNotRunningError(Error, TimeoutError):
