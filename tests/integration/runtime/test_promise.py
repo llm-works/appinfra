@@ -24,9 +24,11 @@ from appinfra.runtime import (
     StoppedError,
     Task,
     TaskDone,
+    this_task,
 )
 from tests.helpers.lg import quiet_lg
 from tests.helpers.loop_clock import hold_clock, settled
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -35,6 +37,11 @@ DUE = 30.0
 def waiting(promise: Promise[Any]) -> int:
     """Private: how many waits are parked on *promise*, here and from afar."""
     return len(promise._chan._receivers)
+
+
+def in_flight(promise: Promise[Any]) -> int:
+    """Private: how many values handed to a wait are not yet confirmed kept."""
+    return promise._chan._inflight
 
 
 def waiter(promise: Promise[int], got: Chan[object]) -> threading.Thread:
@@ -49,6 +56,12 @@ def waiter(promise: Promise[int], got: Chan[object]) -> threading.Thread:
     thread = threading.Thread(target=wait)
     thread.start()
     return thread
+
+
+def joined(thread: threading.Thread) -> None:
+    """Join *thread*, which is to end now; fail if it has not by the deadline."""
+    thread.join(DUE)
+    assert not thread.is_alive()
 
 
 @pytest.fixture
@@ -66,8 +79,9 @@ class TestBlockingWaits:
         promise.settle(42)
         assert [got.recv(DUE) for _ in threads] == [42, 42, 42]
         for thread in threads:
-            thread.join(DUE)
+            joined(thread)
         assert waiting(promise) == 0
+        assert in_flight(promise) == 0
 
     def test_every_waiting_thread_has_the_error_raised(self) -> None:
         promise: Promise[int] = Promise()
@@ -77,7 +91,7 @@ class TestBlockingWaits:
         promise.fail(error)
         assert [got.recv(DUE) for _ in threads] == [error, error]
         for thread in threads:
-            thread.join(DUE)
+            joined(thread)
 
     def test_one_of_two_settles_at_once_wins_for_every_reader(self) -> None:
         """Two threads released together: one value is kept, and each of them
@@ -96,7 +110,7 @@ class TestBlockingWaits:
             thread.start()
         seen = {read.recv(DUE) for _ in threads}
         for thread in threads:
-            thread.join(DUE)
+            joined(thread)
         assert seen == {promise.wait(0)}
 
     def test_a_wait_timed_out_leaves_no_waiter(self) -> None:
@@ -110,8 +124,9 @@ class TestBlockingWaits:
         """As every wait on a Chan: the task is told to stop, and returns."""
         promise: Promise[int] = Promise()
         task = rt.spawn(promise.wait)
-        while not waiting(promise):  # until it waits; bounded by the test's timeout
-            threading.Event().wait(0.001)
+        # Nothing signals that a thread has parked in a wait: polled, to a deadline
+        assert wait_until(lambda: waiting(promise) > 0 or not task.alive(), DUE)
+        assert waiting(promise) == 1
         task.cancel()
         with pytest.raises(StoppedError):
             task.wait(DUE)
@@ -158,6 +173,7 @@ class TestAwait:
         promise.settle(42)
         assert await asyncio.wait_for(both, DUE) == [42, 42]
         assert waiting(promise) == 0
+        assert in_flight(promise) == 0
 
     @pytest.mark.asyncio
     async def test_an_await_has_the_error_raised(self) -> None:
@@ -174,7 +190,7 @@ class TestAwait:
         settler = threading.Thread(target=promise.settle, args=(42,))
         settler.start()
         assert await asyncio.wait_for(awaiting, DUE) == 42
-        settler.join(DUE)
+        joined(settler)
 
     @pytest.mark.asyncio
     async def test_an_await_timed_out_leaves_no_waiter(
@@ -294,6 +310,8 @@ class TestAcrossProcesses:
         promise.settle(42)
         assert [child.wait(DUE) for child in children] == [42, 42, 42]
         assert promise.wait(0) == 42  # still there, after three reads from afar
+        # Each child confirms its read over the link, or its link's end does
+        assert wait_until(lambda: in_flight(promise) == 0, DUE)
 
     def test_one_process_settles_it_for_another(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
@@ -344,8 +362,12 @@ class TestAcrossProcesses:
         lives: settled with that, so no wait is left for a value that never comes."""
         promise: Promise[Any] = Promise()
         rt.spawn(settles_with_a_value_from_here, promise, process=True)
-        with pytest.raises(RuntimeError, match="could not be settled.*not here"):
+        with pytest.raises(
+            RuntimeError, match="could not be settled.*not here"
+        ) as raised:
             promise.wait(DUE)
+        # The unpickling error itself, raised in this process: kept as the cause
+        assert isinstance(raised.value.__cause__, ValueError)
 
     def test_a_promise_whose_process_ended_raises_and_does_not_hang(
         self, rt: Runtime
@@ -383,6 +405,11 @@ def fails(*_: object) -> None:
     raise ValueError("broken")
 
 
+def exits(*_: object) -> None:
+    """Raise SystemExit, which is not an Exception."""
+    raise SystemExit("from on_end")
+
+
 def until_stopped(running: Chan[None]) -> None:
     """Report running, then wait on a channel nothing sends to: its stop ends
     the wait, and the function, with StoppedError."""
@@ -393,6 +420,13 @@ def until_stopped(running: Chan[None]) -> None:
 async def areturns(value: int) -> int:
     """Return *value*, on the loop."""
     return value
+
+
+def returns_once_stopped(running: Chan[None]) -> int:
+    """Report running, wait for the stop, then return a value."""
+    running.send(None)
+    this_task().token.wait()
+    return 42
 
 
 def outcome_of(task: Task) -> Promise[int]:
@@ -442,6 +476,23 @@ class TestTaskOnEnd:
         with pytest.raises(StoppedError):
             ended.wait(DUE)
 
+    @pytest.mark.parametrize("on", ["runtime", "scheduler"])
+    def test_a_cancelled_task_that_returns_settles_it_with_what_it_returned(
+        self, rt: Runtime, on: str
+    ) -> None:
+        """Its end is the function's, not the cancel's: no StoppedError in
+        place of the value, and none before the function has returned."""
+        running: Chan[None] = Chan(None)
+        spawner = (
+            rt if on == "runtime" else Scheduler(rt, SchedulerPolicy(max_workers=1))
+        )
+        task = spawner.spawn(returns_once_stopped, running)
+        ended = outcome_of(task)
+        running.recv(DUE)
+        assert not ended.is_settled()
+        task.cancel()
+        assert ended.wait(DUE) == 42
+
     def test_on_an_ended_task_it_calls_at_once(self, rt: Runtime) -> None:
         task = rt.spawn(returns, 42)
         assert task.join(DUE)
@@ -456,6 +507,17 @@ class TestTaskOnEnd:
         task.on_end(fails)
         assert outcome_of(task).wait(0) == 42
 
+    def test_on_an_ended_task_an_interrupt_reaches_a_caller_on_the_main_thread(
+        self, rt: Runtime
+    ) -> None:
+        """What is not an Exception is the caller's to see there: a Ctrl-C
+        landing in the function is not swallowed."""
+        assert threading.current_thread() is threading.main_thread()
+        task = rt.spawn(returns, 42)
+        assert task.join(DUE)
+        with pytest.raises(SystemExit, match="from on_end"):
+            task.on_end(exits)
+
     def test_an_unregistered_function_is_not_called(self, rt: Runtime) -> None:
         running: Chan[None] = Chan(None)
         task = rt.spawn(until_stopped, running)
@@ -469,12 +531,15 @@ class TestTaskOnEnd:
             ended.wait(DUE)
         assert calls == []
 
+    @pytest.mark.parametrize("raises", [fails, exits])
     def test_a_function_that_raises_does_not_keep_the_next_from_running(
-        self, rt: Runtime
+        self, rt: Runtime, raises: Any
     ) -> None:
+        """Whatever it raises, an Exception or not: what is told of the end
+        after it still is."""
         running: Chan[None] = Chan(None)
         task = rt.spawn(until_stopped, running)
-        task.on_end(fails)
+        task.on_end(raises)
         ended = outcome_of(task)
         running.recv(DUE)
         task.cancel()

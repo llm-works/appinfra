@@ -10,8 +10,11 @@ Example:
 
     done = Promise[int]()
     rt.spawn(index, done, process=True)
-    done.settle(0)  # ignored if the task settled it first
-    count = done.wait(timeout=30)  # the same value for every caller, every time
+    try:
+        count = done.wait(timeout=30)
+    except TimeoutError:
+        done.settle(0)  # gave up; ignored if the task settled it meanwhile
+        count = done.wait(0)  # whichever came first, the same for every caller
 """
 
 from __future__ import annotations
@@ -36,8 +39,10 @@ class _OutcomeChan(_KeepingChan[_Outcome]):
 
     def _undeliverable(self, error: BaseException) -> None:
         """Settle with _not_sent(*error*), unless settled already."""
+        outcome = _not_sent(error)
+        cast(BaseException, outcome[1]).__cause__ = error  # in this process: kept
         with self._lock:
-            self._put(_not_sent(error))
+            self._put(outcome)
 
 
 class Promise(Generic[T]):

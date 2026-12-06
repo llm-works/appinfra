@@ -91,6 +91,15 @@ class TestPromise:
         assert len(chan) == 1
         assert promise.wait(0) == 1
 
+    def test_its_chan_is_never_closed(self) -> None:
+        """Private: a close of the Chan is ignored, before a settle or after,
+        so it never refuses a read of what it keeps."""
+        promise: Promise[int] = Promise()
+        promise._chan.close()
+        promise.settle(1)
+        promise._chan.close()
+        assert promise_module._rebuilt(promise._chan).wait(0) == 1
+
     def test_a_negative_timeout_is_refused(self) -> None:
         with pytest.raises(ValueError, match="timeout"):
             Promise[int]().wait(-1)

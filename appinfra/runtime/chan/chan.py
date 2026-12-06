@@ -591,7 +591,10 @@ class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
 class _KeepingChan(Chan[T]):
     """A Chan that keeps the first value sent for good: a receive gives that
     value and leaves it there, for any number of receivers, and a later send
-    is dropped. What a Promise is settled and read through."""
+    is dropped. What a Promise is settled and read through.
+
+    For send and receive only: iterating it would never end, a select() on it
+    is untested, and close() is ignored."""
 
     __slots__ = ()
 
@@ -603,9 +606,10 @@ class _KeepingChan(Chan[T]):
         """Keep *value* and hand it to every waiting receiver, unless one is
         kept already; never has the sender wait."""
         if not self._buffer:
-            self._buffered().append((self._number(), value))
+            seq = self._number()
+            self._buffered().append((seq, value))
             while (receiver := _first(self._receivers)) is not None:
-                self._hand(receiver, value, 1)
+                self._hand(receiver, value, seq)
         return True
 
     def _take(self) -> tuple[bool, Any, int]:
@@ -618,6 +622,9 @@ class _KeepingChan(Chan[T]):
     def _return(self, value: Any, seq: int) -> None:
         """A receiver left without the value handed to it, which is kept here."""
         self._inflight -= 1
+
+    def close(self) -> None:
+        """Ignored: it is never closed, so the value kept stays readable."""
 
 
 class Reply(Generic[T]):

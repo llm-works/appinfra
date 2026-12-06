@@ -357,7 +357,9 @@ class Task:
 
         The task stays waited for as before, where spawn()'s *done* detaches
         it. *fn* runs on the thread the task ends on, or the caller's if it
-        has ended, and must not block; an exception it raises is logged.
+        has ended, and must not block; an exception it raises is logged. A
+        lost task has not ended: *fn* is called when its function returns.
+        Unregistering as the task ends may come too late to stop the call.
         """
         return self._rt._tell_end(self._t, fn)
 
