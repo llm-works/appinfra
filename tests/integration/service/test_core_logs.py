@@ -48,6 +48,16 @@ class TestFailures:
             services.spawn(Probe(lg, "a", setup_error=OSError("no disk"))).ready(DUE)
         assert warnings(manager_lg) == [("service failed to start", "a")]
 
+    def test_a_failed_teardown_is_logged_by_the_service(self, watched):
+        """On its own logger, as a teardown's failure; the manager logs none."""
+        services, manager_lg = watched
+        service_lg, error = MagicMock(), OSError("no disk")
+        probe = Probe(service_lg, "a", value=1, teardown_error=error)
+        assert services.spawn(probe).result(DUE) == 1
+        extra = {"service": "a", "exception": error}
+        service_lg.warning.assert_called_once_with("teardown failed", extra=extra)
+        assert warnings(manager_lg) == []
+
     def test_a_failed_health_check_is_logged_once(self, watched, lg):
         """As the check's failure, not again as the run's."""
         services, manager_lg = watched
@@ -100,3 +110,21 @@ class TestLost:
             ("service lost", "kid"),
             ("service lost", "parent"),
         ]
+
+
+def test_a_failing_close_does_not_replace_the_blocks_error(lg, monkeypatch):
+    """Leaving the block by an error raises that error; the close()'s is logged."""
+    manager_lg, failure = MagicMock(), RuntimeError("no close")
+
+    def failing() -> None:
+        raise failure
+
+    with Runtime(lg) as rt:
+        services = Services(manager_lg, rt, on=rt, stop_timeout=DUE)
+        monkeypatch.setattr(services, "close", failing)
+        with pytest.raises(ValueError, match="boom"), services:
+            raise ValueError("boom")
+        monkeypatch.undo()
+        services.close()
+    extra = {"exception": failure}
+    manager_lg.warning.assert_called_once_with("services close failed", extra=extra)

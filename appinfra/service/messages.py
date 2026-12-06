@@ -108,8 +108,10 @@ class Record:
 
     def replies(self) -> list[Reply]:
         """Every reply still due, taken out of the record."""
-        due = [*self.on_result, *self.on_left, *self.on_up, *self.on_go]
-        self.on_result, self.on_left, self.on_up, self.on_go = [], [], [], []
+        waits = (self.on_result, self.on_left, self.on_up, self.on_go)
+        due = [reply for wait in waits for reply in wait]
+        for wait in waits:  # emptied, not replaced: a deadline holds its list
+            wait.clear()
         return due
 
 

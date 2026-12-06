@@ -10,6 +10,7 @@ to them on a process Chan, as lines."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import threading
 from typing import Any
@@ -17,10 +18,13 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, StoppedError
-from appinfra.service import AsyncService, Service
+from appinfra.runtime import Chan, Runtime, StoppedError
+from appinfra.service import AsyncService, Service, Services
 from appinfra.service.errors import DependencyNotRunningError
+from appinfra.service.manager import Manager
 from appinfra.service.state import State
+from tests.helpers.service.probes import Deaf
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take, a worker's start included
 DUE = 30.0
@@ -158,7 +162,7 @@ class SpawnsFromAThread(Node):
             try:
                 self.spawn(leaf(self._lg, "never", self._log))
             except RuntimeError as e:
-                self._log.send(f"thread refused: {'not in a runtime' in str(e)}")
+                self._log.send(f"thread refused: {'not running here' in str(e)}")
 
         thread = threading.Thread(target=spawn)
         thread.start()
@@ -216,6 +220,87 @@ class SpawnsInTeardown(Node):
             self.spawn(Node(self._lg, "never", self._log))
         except RuntimeError:
             self._log.send("teardown refused")
+
+
+class HeldLeaf(Service):
+    """Parks until stopped; its teardown logs "kid tearing", then waits for
+    *release*, then logs "kid torn"."""
+
+    def __init__(self, lg: Logger, log: Chan[str], release: Chan[Any]) -> None:
+        self._lg, self._log, self._release = lg, log, release
+
+    @property
+    def name(self) -> str:
+        return "kid"
+
+    def run(self) -> None:
+        self.stopping.wait()
+
+    def teardown(self) -> None:
+        self._log.send("kid tearing")
+        # In an empty context, off the stopped token, which ends a Chan wait
+        contextvars.Context().run(self._release.recv, DUE)
+        self._log.send("kid torn")
+
+
+class ReturnsWithAKid(AsyncService):
+    """Spawns *kid*, then returns "done" once *go* has a value: its end waits
+    for the kid. Logs "parent up" and "parent torn"."""
+
+    def __init__(self, lg: Logger, log: Chan[str], kid: Service, go: Chan[Any]) -> None:
+        self._lg, self._log, self._kid, self._go = lg, log, kid, go
+
+    @property
+    def name(self) -> str:
+        return "parent"
+
+    async def run(self) -> str:
+        child = await self.aspawn(self._kid)
+        await child.aready(DUE)
+        await self._log.asend("parent up")
+        await self._go.arecv(DUE)
+        return "done"
+
+    def teardown(self) -> None:
+        self._log.send("parent torn")
+
+
+class LooksAtItsKid(AsyncNode):
+    """Spawns its one kid, and logs the state it reads once the kid is up."""
+
+    async def run(self) -> None:
+        child = await self.aspawn(self._kids[0])
+        await child.aready(DUE)
+        await self._log.asend(f"kid {(await child.astate()).value}")
+        await asyncio.Event().wait()
+
+
+class LosesItsKid(Service):
+    """Spawns *kid*, gives up on it at once, then spawns it again; logs what
+    that came to, then parks until stopped."""
+
+    def __init__(self, lg: Logger, name: str, log: Chan[str], kid: Service) -> None:
+        self._lg, self._name, self._log, self._kid = lg, name, log, kid
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        child = self.spawn(self._kid)
+        child.ready(DUE)
+        with contextlib.suppress(TimeoutError):
+            child.stop(0)
+        try:
+            self.spawn(self._kid)
+        except ValueError as e:
+            self._log.send(f"refused: {e}")
+        else:
+            self._log.send("spawned again")
+        self.stopping.wait()
+
+
+STILL_RUNS = "refused: service 'kid' still runs: its earlier run has not ended"
 
 
 def lines(log: Chan[str], n: int) -> list[str]:
@@ -306,7 +391,7 @@ class TestTree:
         assert lines(log, 1) == ["stopped run refused"]
 
     def test_a_plain_thread_the_run_started_cannot_spawn(self, services, lg, log):
-        """It has no spawner: RuntimeError, saying the service is not in a runtime."""
+        """It has no spawner: RuntimeError, saying the service is not running there."""
         services.spawn(SpawnsFromAThread(lg, "p", log))
         assert lines(log, 1) == ["thread refused: True"]
 
@@ -351,8 +436,78 @@ class TestTree:
         assert lines(log, 2) == ["kid waits", "kid stopped"]
         assert parent.state == State.RUNNING
 
+    def test_a_stop_of_an_async_parent_waiting_on_its_kid_is_answered(
+        self, services, lg, log
+    ):
+        """Its run returned by itself and its end waits for its kid: a stop
+        landing then is answered once the kid has left, and the parent is
+        torn down."""
+        release: Chan[Any] = Chan(1)
+        go: Chan[Any] = Chan(1)
+        kid = HeldLeaf(lg, log, release)
+        parent = services.spawn(ReturnsWithAKid(lg, log, kid, go))
+        assert lines(log, 1) == ["parent up"]
+        go.send(None)
+        assert lines(log, 1) == ["kid tearing"]  # the parent's end waits for it
+        stop = threading.Thread(target=parent.stop, args=(DUE,))
+        stop.start()
+        assert wait_until(lambda: parent.state == State.STOPPING, DUE)
+        release.send(None)
+        stop.join(DUE)
+        assert not stop.is_alive()
+        assert lines(log, 2) == ["kid torn", "parent torn"]
+        assert parent.state == State.STOPPED
+
+    def test_an_async_parent_reads_its_childs_state(self, services, lg, log):
+        """astate(), where the state property would block the loop."""
+        services.spawn(LooksAtItsKid(lg, "p", log, (leaf(lg, "k", log),)))
+        assert sorted(lines(log, 2)) == ["k up", "kid running"]
+
+    def test_a_lost_child_is_not_spawned_again_while_it_runs(self, services, lg, log):
+        """Two runs of one object would share its token and its state."""
+        release: Chan[Any] = Chan(2)
+        services.spawn(LosesItsKid(lg, "p", log, Deaf(lg, "kid", release)))
+        try:
+            assert lines(log, 1) == [STILL_RUNS]
+        finally:
+            release.send(None)
+            release.send(None)
+
+
+def test_a_lost_child_is_not_spawned_at_the_top_while_it_runs(lg, log):
+    """On the runtime, where the manager would run the very object."""
+    release: Chan[Any] = Chan(2)
+    kid = Deaf(lg, "kid", release)
+    with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+        services.spawn(LosesItsKid(lg, "p", log, kid))
+        try:
+            assert lines(log, 1) == [STILL_RUNS]
+            with pytest.raises(ValueError, match="'kid' still runs"):
+                services.spawn(kid)
+        finally:
+            release.send(None)
+            release.send(None)
+
+
+def test_a_child_its_parent_never_started_leaves_with_it(lg, log, monkeypatch):
+    """The parent stopped while its spawn() waited to be answered: the child,
+    taken in all the same, leaves as the parent does, and its name is free."""
+    admit = Manager.admit
+
+    def stopping_first(manager, parent_key, service, reply):
+        manager._registry.live(parent_key).task.cancel()  # its wait ends now
+        admit(manager, parent_key, service, reply)
+
+    monkeypatch.setattr(Manager, "admit", stopping_first)  # read as Services starts
+    with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+        parent = services.spawn(Node(lg, "p", log, (leaf(lg, "k", log),)))
+        with pytest.raises(StoppedError):
+            parent.result(DUE)
+        again = services.spawn(Node(lg, "k", log, returns=True))
+        assert again.result(DUE) == "done"
+
 
 def test_a_service_outside_a_runtime_cannot_spawn(lg: Logger) -> None:
     """Never spawned, it has no spawner: RuntimeError."""
-    with pytest.raises(RuntimeError, match="not in a runtime"):
+    with pytest.raises(RuntimeError, match="not running here"):
         leaf(lg, "p", Chan(None)).spawn(leaf(lg, "kid", Chan(None)))

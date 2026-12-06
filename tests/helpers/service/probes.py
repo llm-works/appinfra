@@ -39,10 +39,12 @@ class Probe(Service):
         steps: Chan[str] | None = None,
         setup_error: Exception | None = None,
         setup_waits: bool = False,
+        teardown_error: Exception | None = None,
     ) -> None:
         self._lg, self._name, self._value, self._park = lg, name, value, park
         self._deps, self._torn, self._steps = deps, torn, steps
         self._setup_error, self._setup_waits = setup_error, setup_waits
+        self._teardown_error = teardown_error
 
     @property
     def name(self) -> str:
@@ -76,6 +78,8 @@ class Probe(Service):
         self._step("torn")
         if self._torn is not None:
             self._torn.send(self._name)
+        if self._teardown_error is not None:
+            raise self._teardown_error
 
 
 class AsyncProbe(AsyncService):

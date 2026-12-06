@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The health monitor: one per process, it probes the is_healthy() of every
-service starting there until it holds, so no service has a task for it."""
+"""The health monitor: one per Services, or per worker of a Scheduler, it probes
+the is_healthy() of every service starting there until it holds, so no service
+has a task for it."""
 
 from __future__ import annotations
 

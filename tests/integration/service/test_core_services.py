@@ -10,10 +10,12 @@ and report over process Chans."""
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import contextvars
 import threading
 import traceback
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -22,9 +24,12 @@ from appinfra.log import Logger
 from appinfra.runtime import Chan, NotRunningError, Runtime, Scheduler, StoppedError
 from appinfra.service import (
     AsyncService,
+    Handle,
+    HealthConfig,
     ScheduledService,
     Service,
     Services,
+    WorkerHooks,
 )
 from appinfra.service.errors import (
     CycleError,
@@ -33,6 +38,7 @@ from appinfra.service.errors import (
     RunError,
     SetupError,
 )
+from appinfra.service.manager import Deadline, Manager
 from appinfra.service.state import State
 from tests.helpers.service.probes import (
     DUE,
@@ -209,8 +215,50 @@ class TestOutcomes:
         with pytest.raises(ValueError, match="boom"):
             failed.result(DUE)
 
+    def test_a_failed_teardown_leaves_the_runs_outcome(self, services, lg):
+        """What run() returned or raised stands; the teardown's error does not."""
+        torn = OSError("no disk")
+        done = services.spawn(Probe(lg, "a", value=42, teardown_error=torn))
+        assert done.result(DUE) == 42
+        assert done.state == State.DONE
+        boom = ValueError("boom")
+        failed = services.spawn(Probe(lg, "b", value=boom, teardown_error=torn))
+        with pytest.raises(ValueError, match="boom"):
+            failed.result(DUE)
+
+    def test_a_timed_wait_passing_after_its_answer_is_ignored(
+        self, services, lg, monkeypatch
+    ):
+        """A result() deadline passing once the service has left answered it
+        leaves the manager running."""
+        deadlines: list[Callable[[], None]] = []
+        monkeypatch.setattr(Manager, "_after", lambda _, __, fn: deadlines.append(fn))
+        handle = services.spawn(Probe(lg, "a", park=True))
+        outcome: list[BaseException] = []
+        waiter = threading.Thread(target=_record_result, args=(handle, outcome))
+        waiter.start()
+        assert wait_until(lambda: len(deadlines) == 1, DUE)  # result() is due
+        handle.stop(DUE)
+        waiter.join(DUE)
+        assert isinstance(outcome[0], StoppedError)
+        for fn in deadlines:  # the result() deadline, and the stop()'s
+            services._inbox.send(Deadline(fn))
+        assert services.spawn(Probe(lg, "b", value=42)).result(DUE) == 42
+
 
 class TestRefusals:
+    def test_a_handle_is_not_made_by_hand(self):
+        """It comes from spawn(): TypeError."""
+        with pytest.raises(TypeError, match="comes from spawn"):
+            Handle()
+
+    def test_ready_without_a_timeout_waits_until_each_is_up(self, services, lg):
+        """As Handle.ready() does: no bound unless one is given."""
+        a = services.spawn(Probe(lg, "a", park=True))
+        b = services.spawn(Probe(lg, "b", park=True, deps=("a",)))
+        services.ready(a, b)
+        assert (a.state, b.state) == (State.RUNNING, State.RUNNING)
+
     def test_what_is_not_a_service_is_refused(self, services, lg):
         """TypeError, and the services go on."""
         with pytest.raises(TypeError, match="not a Service"):
@@ -288,6 +336,14 @@ class TestDependencies:
 
 
 class TestHealth:
+    def test_health_given_with_a_scheduler_is_refused(self, lg):
+        """Its workers' monitors are set by their hooks: ValueError."""
+        health = HealthConfig(interval=5.0)
+        with Runtime(lg) as rt:
+            sched = Scheduler(rt, hooks=WorkerHooks())
+            with pytest.raises(ValueError, match="WorkerHooks"):
+                Services(lg, rt, on=sched, stop_timeout=DUE, health=health)
+
     def test_a_stop_overtakes_a_service_not_yet_healthy(self, services, lg):
         """ready() raises: stopped during startup; health later is not heard."""
         gate: Chan[Any] = Chan(None)
@@ -351,6 +407,23 @@ class TestClosing:
             with pytest.raises(NotRunningError):
                 services.spawn(Probe(lg, "a"))
 
+    def test_close_in_a_coroutine_is_refused_before_anything_changes(
+        self, lg, monkeypatch
+    ):
+        """Its stop at exit stays registered, and the services run on."""
+        with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+            unregistered: list[Any] = []
+            monkeypatch.setattr(atexit, "unregister", unregistered.append)
+
+            async def close() -> None:
+                services.close()
+
+            with pytest.raises(RuntimeError, match="event loop"):
+                asyncio.run(close())
+            assert unregistered == []
+            monkeypatch.undo()
+            assert services.spawn(Probe(lg, "a", value=42)).result(DUE) == 42
+
     def test_a_runtime_shutdown_first_leaves_no_caller_waiting(self, lg):
         """The runtime stopping the manager answers its open requests."""
         with Runtime(lg) as rt:
@@ -364,6 +437,32 @@ class TestClosing:
             assert not waiter.is_alive()
             assert isinstance(outcome[0], NotRunningError)
             services.close()  # closed already: returns
+
+    def test_close_returns_when_the_manager_never_ran(self, lg):
+        """The runtime stopped before the manager's first step: close() and
+        spawn() find the services closed."""
+        made: list[Services] = []
+        held, built = threading.Event(), threading.Event()
+
+        async def hold_the_loop() -> None:
+            held.set()
+            built.wait(DUE)  # the manager's launch waits behind this step
+            wait_until(made[0]._task._t.token.is_set, DUE)
+
+        with Runtime(lg) as rt:
+            rt.spawn(hold_the_loop)
+            assert held.wait(DUE)
+            made.append(Services(lg, rt, on=rt, stop_timeout=DUE))
+            built.set()
+        closing = threading.Thread(target=made[0].close, daemon=True)
+        closing.start()
+        closing.join(DUE)
+        try:
+            assert not closing.is_alive()
+            with pytest.raises(NotRunningError):
+                made[0].spawn(Probe(lg, "a"))
+        finally:
+            atexit.unregister(made[0].close)
 
 
 def _spawned(services: Services, service: Service, into: list[Any]) -> bool:
@@ -410,6 +509,64 @@ class AsyncDeaf(AsyncService):
             self._deaf.asend(None), context=contextvars.Context()
         )
         await asyncio.Event().wait()
+
+
+class StopsItsDeafKid(AsyncService):
+    """Spawns *kid*, an AsyncDeaf, stops it with no time to comply once it is
+    deaf, and sends on *seen* what the stop raised and how the kid then ended."""
+
+    def __init__(
+        self, lg: Logger, kid: AsyncDeaf, deaf: Chan[Any], seen: Chan[str]
+    ) -> None:
+        self._lg, self._kid, self._deaf, self._seen = lg, kid, deaf, seen
+
+    @property
+    def name(self) -> str:
+        return "parent"
+
+    async def run(self) -> None:
+        child = await self.aspawn(self._kid)
+        await self._deaf.arecv(DUE)
+        try:
+            await child.astop(0)
+        except TimeoutError:
+            await self._seen.asend("stop timed out")
+        try:
+            await child.aresult(DUE)
+        except StoppedError:
+            await self._seen.asend("kid stopped")
+        except TimeoutError:
+            await self._seen.asend("kid still runs")
+        await asyncio.Event().wait()
+
+
+class TestAwaited:
+    def test_services_are_run_from_a_coroutine(self, lg):
+        """aspawn(), aready() and ``async with``, as their blocking forms."""
+
+        async def main(rt: Runtime) -> Any:
+            async with Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+                done = await services.aspawn(Probe(lg, "a", value=42))
+                parked = await services.aspawn(Probe(lg, "b", park=True))
+                await services.aready(parked, timeout=DUE)
+                assert await done.aresult(DUE) == 42
+                assert await parked.astate() == State.RUNNING
+            return parked
+
+        with Runtime(lg) as rt:
+            parked = asyncio.run(main(rt))
+        assert parked.state == State.STOPPED
+
+    def test_an_async_block_left_by_an_error_raises_that_error(self, lg):
+        """As the blocking ``with``: the block's error, the services closed."""
+
+        async def main(rt: Runtime) -> None:
+            async with Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+                await services.aspawn(Probe(lg, "a", park=True))
+                raise ValueError("boom")
+
+        with Runtime(lg) as rt, pytest.raises(ValueError, match="boom"):
+            asyncio.run(main(rt))
 
 
 class TestOverdueStop:
@@ -469,6 +626,13 @@ class TestOverdueStop:
         with pytest.raises(StoppedError):
             handle.result(DUE)
         assert handle.state == State.STOPPED
+
+    def test_an_async_child_that_ignores_its_stop_is_killed(self, services, lg):
+        """As a service of Services is: the child's handle kills its task."""
+        deaf: Chan[Any] = Chan(1)
+        seen: Chan[str] = Chan(2)
+        services.spawn(StopsItsDeafKid(lg, AsyncDeaf(lg, "kid", deaf), deaf, seen))
+        assert [seen.recv(DUE), seen.recv(DUE)] == ["stop timed out", "kid stopped"]
 
     @pytest.mark.parametrize("on", ["runtime", "scheduler"])
     def test_a_shutdown_goes_on_past_a_lost_service(self, lg, on):

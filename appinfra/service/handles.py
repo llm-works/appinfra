@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 from ..runtime import Chan, NotRunningError, Task
 from .messages import Op, Record, aask, ask
 from .state import State
 
 
+@final
 class Handle:
     """A spawned service, as Services.spawn() or Service.spawn() returns it.
 
@@ -19,20 +20,31 @@ class Handle:
     """
 
     __slots__ = ("_inbox", "_key", "_task", "_record", "name")
+    _inbox: Chan[Any]
+    _key: int
+    _task: Task | None  # set by the run that spawned it: stopped from there
+    _record: Record | None  # set in the manager's process: read directly
+    name: str
 
-    def __init__(
-        self,
+    def __init__(self) -> None:
+        """Refused with TypeError: a Handle comes from spawn()."""
+        raise TypeError("a Handle comes from spawn()")
+
+    @classmethod
+    def of(
+        cls,
         inbox: Chan[Any],
         key: int,
         name: str,
         task: Task | None,
         record: Record | None,
-    ) -> None:
-        self._inbox = inbox
-        self._key = key
-        self.name = name
-        self._task = task  # set by the run that spawned it: stopped from there
-        self._record = record  # set in the manager's process: read directly
+    ) -> Handle:
+        """The handle of service *key*: for the spawn() of Services and of a
+        run, not for their callers."""
+        self = object.__new__(cls)
+        self._inbox, self._key, self.name = inbox, key, name
+        self._task, self._record = task, record
+        return self
 
     @property
     def state(self) -> State:
@@ -40,6 +52,13 @@ class Handle:
         if self._record is not None:
             return self._record.state
         state: State = ask(self._inbox, Op.LOOK, self._key)
+        return state
+
+    async def astate(self) -> State:
+        """state, awaited: a child's handle asks the manager for it."""
+        if self._record is not None:
+            return self._record.state
+        state: State = await aask(self._inbox, Op.LOOK, self._key)
         return state
 
     def result(self, timeout: float | None = None) -> Any:
@@ -73,7 +92,17 @@ class Handle:
         check_timeout(timeout)
         if self._task is not None:
             self._task.cancel()
-        ask(self._inbox, Op.STOP, self._key, timeout)
+        try:
+            ask(self._inbox, Op.STOP, self._key, timeout)
+        except TimeoutError:
+            self._kill()
+            raise
+
+    def _kill(self) -> None:
+        """Kill the task of a child not stopped in time: it is its spawning
+        run's, which the manager cannot reach."""
+        if self._task is not None:
+            self._task.kill()
 
     def ready(self, timeout: float | None = None) -> State:
         """Wait until the service has come up; return its state.
@@ -101,7 +130,11 @@ class Handle:
         check_timeout(timeout)
         if self._task is not None:
             self._task.cancel()
-        await aask(self._inbox, Op.STOP, self._key, timeout)
+        try:
+            await aask(self._inbox, Op.STOP, self._key, timeout)
+        except TimeoutError:
+            self._kill()
+            raise
 
     async def aready(self, timeout: float | None = None) -> State:
         """ready(), awaited."""

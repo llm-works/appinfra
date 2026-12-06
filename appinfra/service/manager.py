@@ -17,13 +17,14 @@ from ..runtime import (
     Chan,
     ChanClosedError,
     NotRunningError,
+    Scheduler,
     Spawner,
     StoppedError,
     TaskDone,
 )
 from .base import AsyncService, Service
 from .errors import SetupError
-from .lifecycle import run_async, run_sync
+from .lifecycle import run_async, run_sync, still_runs
 from .messages import Call, Op, Record, Reply, key_of, task_name
 from .monitor import HealthConfig, start_monitor
 from .registry import Registry
@@ -95,8 +96,10 @@ class Manager:
     async def run(self) -> None:
         """Take messages until a shutdown has stopped every service, or a stop."""
         # The services spawned on this process copy this task's context, and
-        # with it the monitor; it stops as this task ends
-        start_monitor(self._health)
+        # with it the monitor; it stops as this task ends. A Scheduler's
+        # services run in its workers, on the monitors its hooks start
+        if not isinstance(self._on, Scheduler):
+            start_monitor(self._health)
         try:
             while not self._ended:
                 self._act(await self._inbox.arecv())
@@ -204,7 +207,8 @@ class Manager:
         """Why *service* may not be taken in; None if it may."""
         if self._closing is not None:
             return NotRunningError("services are stopping")
-        return self._registry.refusal(service)
+        # A lost child's object, on the runtime: its thread is in this process
+        return self._registry.refusal(service) or still_runs(service)
 
     def _launch(self, record: Record) -> None:
         """Have the spawner run *record*'s lifecycle, its end sent to the inbox."""
@@ -280,6 +284,7 @@ class Manager:
         record.left = True
         self._registry.remove(record)
         self._order.pop(record, None)
+        self._leave_with(record.children)
         record.children.clear()  # its run is over: nothing asks for them now
         if state == State.FAILED and record.failure is None:
             self._log_failure(record, error)
@@ -293,6 +298,17 @@ class Manager:
         record.replies()
         if record is self._target:
             self._next_stop()
+
+    def _leave_with(self, children: list[Record]) -> None:
+        """Children still in as their parent leaves leave too, stopped. A run
+        waits for every task it spawned, whose end came first: one still in was
+        taken in as the run's spawn() was cut short, and has no task; or its
+        parent was lost, and its task is stopped with the parent's."""
+        for child in children:
+            if not child.left:
+                never = child.state == State.CREATED
+                error = StoppedError(NEVER_STARTED) if never else StoppedError()
+                self._leave(child, State.STOPPED, None, error)
 
     def _log_failure(self, record: Record, error: BaseException | None) -> None:
         """Log why *record* failed."""
