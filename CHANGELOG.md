@@ -33,7 +33,8 @@ For API stability guarantees and deprecation policy, see
   stopped with it; a child's failure is its own. A service on a thread still running after its
   stop's timeout ends `LOST`: logged and left to itself.
 - A service's `is_healthy()` is probed by one monitor per `Services`, set by `HealthConfig`; on
-  a `Scheduler`, by one per worker, which `WorkerHooks` starts.
+  a `Scheduler`, by one per worker, which `WorkerHooks` starts. A check that raises fails the
+  service with `HealthCheckError`.
 - `Service.stopping`: a `StopToken` set before `setup()` and stopped when the service is to
   stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a

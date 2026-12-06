@@ -111,9 +111,10 @@ A stop sets the token, the equivalent of SIGTERM; the service stops itself:
   `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop.
 
 A service that does not stop within its stop's timeout is given up on: a thread one leaves `LOST`
-(its thread is left to itself; while it runs, its service object cannot be spawned again), an
-async one is killed and is `STOPPED`. Either has left at that moment, its children with it: nothing
-waits for a `setup()` or `teardown()` still running on a thread, or for the kill to take effect.
+(its thread is left to itself), an async one is killed and is `STOPPED`. Either has left at that
+moment, its children with it: nothing waits for a `setup()` or `teardown()` still running on a
+thread, or for the kill to take effect. Its name is free at once; its service object is not
+spawned again, with a `ValueError`, until the task of that run has ended.
 
 `state` and `result()` agree once a service has left. If the runtime stops before `close()`, the
 services end with it: both raise `NotRunningError` for a service that was still running.
@@ -137,6 +138,11 @@ CREATED → STARTING → RUNNING → STOPPING → STOPPED
 | `FAILED` | Its setup, run or health check raised |
 | `DONE` | Its run returned by itself; `result()` returns what it returned |
 | `LOST` | On a thread, still running when its stop's timeout ran out |
+
+A state is never stored: it is worked out, each time it is read, from four things that happen to
+a run at most one time each, in this order of precedence. It is over (ended, or given up on):
+the state it left in. It was asked to stop: `STOPPING`. It is healthy: `RUNNING`. It started:
+`STARTING`. None of these: `CREATED`.
 
 `STOPPED`, `FAILED`, `DONE` and `LOST` are final: the service has left `Services`, and its name
 is free again.
