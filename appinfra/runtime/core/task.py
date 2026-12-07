@@ -26,8 +26,8 @@ from ..stop import StopToken
 
 
 class Spawner(Protocol):
-    """What can spawn tasks, and nothing else: a Runtime, this_task() or a
-    Scheduler."""
+    """What can spawn tasks, and nothing else: a Runtime, this_task(), a
+    Scheduler or a Scope."""
 
     def spawn(
         self,
@@ -94,8 +94,8 @@ class TaskContext:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
         The new task is a peer: this task's end or stop does not stop it,
-        unless *token* is this task's. A process task's child starts no
-        process.
+        unless *token* is this task's. In a process task's child it stops
+        with the process task, and cannot be a process.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn().

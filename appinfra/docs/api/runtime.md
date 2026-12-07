@@ -295,8 +295,8 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. With `token=this_task().token` it is told to stop when this task ends or is cancelled, and nothing waits for it to end; a `Scope` on `this_task()` does both. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
-cannot shut down the runtime it runs on. `Spawner` is the protocol both `Runtime` and
-`TaskContext` satisfy; code that only starts tasks takes a `Spawner`:
+cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
+`Scheduler` and a `Scope` satisfy; code that only starts tasks takes a `Spawner`:
 
 ```python
 from appinfra.runtime import Spawner
@@ -794,8 +794,8 @@ c.send(answer_to(request))
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
 most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler` or a `Scope`; each
-task is the spawner's own. A stop of the calling task does not stop them, except in a scope of
-that task: `with Scope(this_task()) as scope:`, then `Group(scope)`.
+task is the spawner's own, and stops as one. For a stop of the calling task to stop them, give the
+group a scope of that task: `with Scope(this_task()) as scope:`, then `Group(scope)`.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -1137,7 +1137,7 @@ scheduler's decisions alone.
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
 | `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` and given to `Task.on_end()`'s function |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks on its runtime |
-| `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
+| `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler` or a `Scope` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
