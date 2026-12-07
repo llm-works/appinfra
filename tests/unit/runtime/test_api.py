@@ -66,10 +66,12 @@ def test_the_runtime_exports_its_api() -> None:
         "WorkerInfo",
         "WorkerLoad",
         "aselect",
+        "is_uninterrupted",
         "process_context",
         "select",
         "this_task",
         "uninterrupted",
+        "was_killed",
     }
     for name in appinfra.runtime.__all__:
         assert hasattr(appinfra.runtime, name)

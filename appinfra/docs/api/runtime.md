@@ -523,10 +523,9 @@ runtime:
   applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/infra.yaml`
   declares a `default` runtime with every key, so `INFRA_RUNTIME_DEFAULT_...` works there out of
   the box
-- `rt.config` is what a runtime was configured with; a service `Runtime` takes the same `Config`
-  for the task runtime its services run on (`config=`), as an application that also uses
-  `appinfra.config.Config` imports it under another name: `from appinfra.runtime import Config as
-  RuntimeConfig`
+- `rt.config` is what a runtime was configured with. An application that also uses
+  `appinfra.config.Config` imports the runtime's under another name: `from appinfra.runtime import
+  Config as RuntimeConfig`
 
 ## Channels
 
@@ -848,6 +847,7 @@ def serve(listener: Listener) -> None:
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost and dropped from `tasks`
+- a lost task, whoever killed it, is not waited for, also if it is lost during the close
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 
@@ -1097,6 +1097,8 @@ scheduler's decisions alone.
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
+| `uninterrupted`, `is_uninterrupted()` | marks an async function a stop does not cancel, and tells one |
+| `was_killed()` | `True` in an async task that was hard-stopped: the `CancelledError` it sees is a kill's, not a stop's |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
@@ -1115,4 +1117,4 @@ scheduler's decisions alone.
 
 - [Runtime examples](../../examples/13_runtime/) - Tasks and channels, in one process and across
   processes, run as scripts
-- [Service](service.md) - Long-lived services with dependency ordering, restarts and state
+- [Service](service.md) - Long-lived services with dependency ordering, health checks and state

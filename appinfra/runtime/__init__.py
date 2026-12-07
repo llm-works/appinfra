@@ -14,6 +14,7 @@ from .chan import Reply as ChanReply
 from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
 from .config import Config, ProcessConfig
+from .core.loop import was_killed
 from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
@@ -26,7 +27,7 @@ from .core.task import (
     TaskStopError,
     this_task,
 )
-from .core.uninterrupted import uninterrupted
+from .core.uninterrupted import is_uninterrupted, uninterrupted
 from .errors import NotRunningError, ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
@@ -77,8 +78,10 @@ __all__ = [
     "TaskProcess",
     "TaskStopError",
     "aselect",
+    "is_uninterrupted",
     "process_context",
     "select",
     "this_task",
     "uninterrupted",
+    "was_killed",
 ]

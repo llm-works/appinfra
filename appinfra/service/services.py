@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Services: a manager of services on a runtime it is given."""
+
+from __future__ import annotations
+
+import atexit
+import time
+from types import TracebackType
+from typing import Any
+
+from ..log import Logger
+from ..runtime import Chan, NotRunningError, Runtime, Scheduler, Spawner, Task
+from .base import Service
+from .handles import Handle, check_timeout
+from .manager import Manager
+from .messages import Op, aask, ask, refuse_on_a_loop
+from .monitor import DEFAULT_HEALTH, HealthConfig
+
+
+class Services:
+    """Runs services on *on*, a spawner, each as one task; the manager is one more,
+    on *rt*. Leaving its ``with`` block stops them, dependents first.
+
+    A health check (is_healthy()) is probed by a monitor of these services, as
+    *health* says. A Scheduler given as *on* needs hooks=WorkerHooks(health)
+    instead, which starts one in each of its workers: *health* is refused there.
+    """
+
+    def __init__(
+        self,
+        lg: Logger,
+        rt: Runtime,
+        on: Spawner,
+        stop_timeout: float,
+        *,
+        health: HealthConfig = DEFAULT_HEALTH,
+    ) -> None:
+        check_timeout(stop_timeout)
+        if isinstance(on, Scheduler) and health != DEFAULT_HEALTH:
+            raise ValueError(
+                "health is set where the services run: on a Scheduler, by its "
+                "hooks, WorkerHooks(health)"
+            )
+        self._lg = lg
+        self._inbox: Chan[Any] = Chan(None)
+        manager = Manager(lg, on, self._inbox, stop_timeout, health)
+        self._task: Task = rt.spawn(manager.run, name="services")
+        # One stopped before its first step never closed its inbox
+        self._task.on_end(lambda _: manager.refuse())
+        # Registered after the runtime's own hook, so run before it: the
+        # services stop in order before the runtime stops every task at once
+        atexit.register(self.close)
+
+    def spawn(self, service: Service) -> Handle:
+        """Run *service*, started once its dependencies run.
+
+        Raises:
+            NotRunningError: Once the services are stopping.
+            ValueError: If its name is in use.
+            CycleError: If its dependencies lead back to it.
+        """
+        refuse_on_a_loop("spawn")
+        facts = ask(self._inbox, Op.SPAWN, service)
+        return Handle._of(self._inbox, facts, None, home=True)
+
+    async def aspawn(self, service: Service) -> Handle:
+        """spawn(), awaited."""
+        facts = await aask(self._inbox, Op.SPAWN, service)
+        return Handle._of(self._inbox, facts, None, home=True)
+
+    def healthy(self, *handles: Handle, timeout: float | None = None) -> None:
+        """Wait until every one of *handles* has come up, *timeout* seconds in all;
+        raises as Handle.healthy()."""
+        check_timeout(timeout)
+        deadline = _deadline(timeout)
+        for handle in handles:
+            handle.healthy(_left(deadline))
+
+    async def ahealthy(self, *handles: Handle, timeout: float | None = None) -> None:
+        """healthy(), awaited."""
+        check_timeout(timeout)
+        deadline = _deadline(timeout)
+        for handle in handles:
+            await handle.ahealthy(_left(deadline))
+
+    def close(self) -> None:
+        """Stop every service, dependents first; wait for the manager to end. A
+        second call waits for the first.
+
+        Raises:
+            RuntimeError: On an event loop's thread, before anything is stopped.
+        """
+        refuse_on_a_loop("close")
+        try:
+            ask(self._inbox, Op.SHUTDOWN)
+        except NotRunningError:
+            atexit.unregister(self.close)
+            return  # closed already
+        # Once the shutdown was taken: a refused call leaves the stop at exit
+        atexit.unregister(self.close)
+        self._task.join()
+
+    async def aclose(self) -> None:
+        """close(), awaited."""
+        try:
+            await aask(self._inbox, Op.SHUTDOWN)
+        except NotRunningError:
+            atexit.unregister(self.close)
+            return
+        atexit.unregister(self.close)
+        await self._task.ajoin()
+
+    def __enter__(self) -> Services:
+        return self
+
+    async def __aenter__(self) -> Services:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if exc is None:
+            await self.aclose()
+            return
+        try:
+            await self.aclose()
+        except Exception as e:  # the block's error is the one raised
+            self._lg.warning("services close failed", extra={"exception": e})
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if exc is None:
+            self.close()
+            return
+        try:
+            self.close()
+        except Exception as e:  # the block's error is the one raised
+            self._lg.warning("services close failed", extra={"exception": e})
+
+
+def _deadline(timeout: float | None) -> float | None:
+    """When a wait of *timeout* seconds from now runs out; None if it has no bound."""
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def _left(deadline: float | None) -> float | None:
+    """The seconds left until *deadline*, none below zero; None if it has no bound."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())

@@ -13,8 +13,6 @@ For API stability guarantees and deprecation policy, see
 ### Added
 - `LogQueueListener.close(wait)`: handles every record queued before it, then closes the queue,
   holding the caller `wait` seconds at most; later calls wait for the same close.
-- `Runner.task`: the runtime task a service runs on, its child process (`task.process`) when
-  isolated.
 - `pgserver.bind` sets the host address the port of the local dev server (`make pg.server.up`,
   `appinfra pg up`) listens on. `pgserver.pass`, set through `INFRA_PGSERVER_PASS`, makes the
   server require that password on its port; it takes effect on the next start, existing volumes
@@ -25,24 +23,20 @@ For API stability guarantees and deprecation policy, see
   `None` (any type) for a vector's elements. See `docs/api/cas.md`.
 - `Repo.batch()` stores several objects with one lock hold and one link lookup, through the new
   `Store.object_types` and `Store.write_objects`; their defaults loop over the single-object calls.
-- `AsyncService`: a service whose `run()` is a coroutine. The `Runtime` runs it as a task on one
-  shared event loop thread, so a service waiting on an `await` holds no thread of its own.
-  With `isolate=True` it runs on the loop of a process of its own.
-- `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
-  `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
-  `ready()` waits for health, `stop_service()` stops one; `shutdown()` goes in reverse start order
-  and raises `TaskStopError` for a task its hard stop did not end (`ashutdown()` and `async with`
-  in a coroutine). A service on a thread still running after its stop's timeout ends `LOST`:
-  logged, left to itself, and never restarted.
-  Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same
-  rules whether on a thread, the loop or in a process. What a run
-  returns by itself is its result, `Runner.result()` / `aresult()` once it has left. A running
-  service spawns children (`Service.spawn()`, `aspawn()`) that never outlive its run, stopped
-  with it; a child's failure is its own. A failed run is logged.
-- `Restarter`: spawns a failed service again, per a `RestartPolicy`; the `Runtime` restarts
-  nothing itself. `Restarter(self, policy)` in a run restarts a child of that run.
-- `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
-  is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
+- `AsyncService`: a service whose `setup()`, `run()` and `teardown()` are coroutines, run as a task
+  on a shared event loop thread, so a service waiting on an `await` holds no thread of its own.
+- `Services(lg, rt, on=, stop_timeout=)` runs services as tasks on a runtime or in a
+  `Scheduler`'s workers: `spawn()` in any order, each started once its `depends_on` run; leaving
+  its `with` block stops them, dependents first. `spawn()` returns a `Handle`: `healthy()`,
+  `result()`, `stop()` and `state`, with awaited forms. See `docs/api/service.md`.
+- A running service spawns children (`Service.spawn()`, `aspawn()`) that never outlive its run,
+  stopped with it; a child's failure is its own. A service on a thread still running after its
+  stop's timeout ends `ABANDONED`: logged and left to itself.
+- A service's `is_healthy()` is probed by one monitor per `Services`, set by `HealthConfig`; on
+  a `Scheduler`, by one per worker, which `WorkerHooks` starts. A check that raises fails the
+  service with `HealthCheckError`.
+- `Service.stopping`: a `StopToken` set before `setup()` and stopped when the service is to
+  stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
   shared event loop, a thread of its own or a child process (an async function too);
   `this_task()`, `StopToken`,
@@ -85,8 +79,8 @@ For API stability guarantees and deprecation policy, see
   convention appinfra's threads follow.
 - `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
   before `start()` does nothing. `stop()` closes the queue once its records are handled.
-- An isolated service and the FastAPI server's subprocess start through `forkserver` by default,
-  as every process task does, instead of multiprocessing's default (`fork` on Linux before Python
+- The FastAPI server's subprocess starts through `forkserver` by default, as every process task
+  does, instead of multiprocessing's default (`fork` on Linux before Python
   3.14). The runtime sets the fork server's process-wide preload.
 - **Breaking:** the FastAPI server's subprocess is a process task of an `appinfra.runtime.Runtime`
   (its own, or `.subprocess.with_runtime()`'s); `UvicornService` is removed. `start_subprocess()`
@@ -105,19 +99,11 @@ For API stability guarantees and deprecation policy, see
 - `make test.coverage` (and its `.v` / `.html` / `.json` variants) and `make check` measure with
   `sys.monitoring` on Python 3.12+ only where it can measure the run: not with coverage
   plugins, dynamic contexts, or branch measurement before Python 3.14.
-- **Breaking:** the `appinfra.service.runner` package is a module holding `Runner`; its `base`,
-  `thread` and `process` modules are gone. Imports from `appinfra.service` are unchanged.
-- **Breaking:** `RestartPolicy` is frozen: a `Restarter`'s runners share one policy. Derive a
-  variant with `dataclasses.replace()`.
 - **Breaking:** `Service.execute()` is renamed `run()`. `ScheduledService.run()` is its tick loop,
   and overriding it is refused with `TypeError`: override `tick()`, and `setup()` / `teardown()`
   for what goes around the loop. `teardown()` runs after the loop ends, on the service's task.
-- **Breaking:** `Runner` is a service's record in a `Runtime` (`state`, `exception`, `task`,
-  `on_state_change()`) and runs nothing: `start()`, `stop()`, `wait_healthy()` and `check()` are
-  gone. `Runtime.ready()` and `Runtime.stop_service()` take their place.
-- **Breaking:** `setup()` runs on a thread after `spawn()` returns: a failure surfaces from
-  `ready()` as `SetupError`, no longer from `spawn()`. `setup()` and `teardown()` of an
-  `AsyncService` run off the event loop.
+- **Breaking:** `setup()` runs on the service's task after `spawn()` returns: a failure surfaces
+  from `healthy()` as `SetupError`, no longer from `spawn()`.
 - **Breaking:** the local dev server listens on `127.0.0.1` by default instead of every
   interface; `pgserver.bind: 0.0.0.0` lets other hosts reach it.
 - **Breaking:** the `pg.*` targets load their config file when they run, as the application
@@ -141,17 +127,21 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** the FastAPI server's start method (`ApiConfig.start_method`,
   `.subprocess.with_start_method()`): its subprocess starts as every process task does.
 - **Breaking:** `ThreadRunner`, `ProcessRunner`, `RunnerFactory` and `RunnerWithChannel` from
-  `appinfra.service`: `Runtime.spawn()` runs every service, `isolate=True` in a process of its own.
-- **Breaking:** `ServiceFactory` and `ServiceRegistration`: construct the service and spawn it,
-  through a `Restarter` to restart it.
+  `appinfra.service`, and `Runner` with its `start()`, `stop()`, `wait_healthy()` and `check()`:
+  `Services.spawn()` runs every service, in another process with `on=Scheduler(...)`, and its
+  `Handle` has `healthy()`, `stop()` and `result()`.
+- **Breaking:** `ServiceFactory` and `ServiceRegistration`: construct the service and spawn it.
+- **Breaking:** restarts (`RestartPolicy`), state hooks (`StateHook`, `on_state_change()`),
+  `InvalidTransitionError` and the `INITD` and `IDLE` states: a service ends in a final state,
+  and its caller spawns one again.
 - **Breaking:** `appinfra.service`'s channels: `Channel`, `AsyncChannel`, `BufferedChannel`,
   `AsyncBufferedChannel`, `Message`, the transports, channel pairs and their factories,
   `ChannelConfig` and the `Channel*Error`s. Services talk over `appinfra.runtime` Chans, each
   request with the Chan its reply comes back on; over a transport of the caller's, `Correlator`.
-- **Breaking:** `appinfra.service.Manager`: `Runtime` replaces it. `rt.spawn(service)` takes the
-  place of `add_service()`/`add()`: a service whose dependency is not running yet waits for it
-  instead of being refused, and `DependencyFailedError`, which it raised, is gone.
-  `rt.services[name].state` replaces `is_running(name)`; a stopped `Runtime` is not started again.
+- **Breaking:** `appinfra.service.Manager`: `Services` replaces it. `services.spawn(service)`
+  takes the place of `add_service()`/`add()`: a service whose dependency is not running yet waits
+  for it instead of being refused, and `DependencyFailedError`, which it raised, is gone.
+  `Handle.state` replaces `is_running(name)`; closed `Services` are not started again.
 - **Breaking:** the MkDocs build: the `docs.serve`, `docs.build`, `docs.check` and `docs.deploy`
   Make targets, their `APPINFRA_DOCS_CONFIG_FILE` and `APPINFRA_DOCS_OUTPUT_DIR` settings (set in
   a makefile, either now stops make as unknown) and the `docs` extra.

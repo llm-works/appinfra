@@ -15,9 +15,12 @@ from typing import Any
 
 from .chan import Chan
 from .core.loop import was_killed
-from .core.task import Spawner, Task, TaskDone, _running
+from .core.task import Spawner, Task, TaskDone, TaskKind, _running
 from .deadline import _deadline, _left
 from .pool import Pool
+
+# Seconds between two looks at whether a task a close waits for has been lost
+_LOST_CHECK = 0.1
 
 
 class Scope:
@@ -63,10 +66,11 @@ class Scope:
 
     @property
     def tasks(self) -> tuple[Task, ...]:
-        """The tasks still running, in spawn order."""
+        """The tasks still running, in spawn order; a lost one is not among them."""
         with self._lock:
             # One marked ended is dropped by its wake just after: not running
-            return tuple(task for task in self._live.values() if task.alive())
+            live = self._live.values()
+            return tuple(task for task in live if task.alive() and not task.lost)
 
     def spawn(
         self,
@@ -116,7 +120,7 @@ class Scope:
             raise RuntimeError(
                 "close() may block the event loop; await aclose(), or pass timeout=0"
             )
-        return all(task.join(_left(deadline)) for task in tasks)
+        return all(_join(task, deadline) for task in tasks)
 
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile. A cancel of the
@@ -181,7 +185,7 @@ class Scope:
         self, tasks: tuple[Task, ...], deadline: float | None, kill_left: bool
     ) -> bool:
         """True once each of *tasks* has ended, False at *deadline*."""
-        ended = all([await task.ajoin(_left(deadline)) for task in tasks])
+        ended = all([await _ajoin(task, deadline) for task in tasks])
         if kill_left and not ended:
             self._kill_the_rest()
         return ended
@@ -222,3 +226,32 @@ class Scope:
         """A task's end hook: drop it; neither blocks nor raises."""
         with self._lock:
             self._live.pop(task.id, None)
+
+
+def _join(task: Task, deadline: float | None) -> bool:
+    """Wait until *task* has ended or is lost; False at *deadline*."""
+    while not task.join(_slice(task, deadline)):
+        if task.lost:
+            return True
+        if _left(deadline) == 0:
+            return False
+    return True
+
+
+async def _ajoin(task: Task, deadline: float | None) -> bool:
+    """_join(), awaited."""
+    while not await task.ajoin(_slice(task, deadline)):
+        if task.lost:
+            return True
+        if _left(deadline) == 0:
+            return False
+    return True
+
+
+def _slice(task: Task, deadline: float | None) -> float | None:
+    """Seconds to wait for *task* before seeing whether it is lost, which wakes
+    no wait; as long as there is for one that cannot be, not on a thread."""
+    left = _left(deadline)
+    if task.kind is not TaskKind.THREAD:
+        return left
+    return _LOST_CHECK if left is None else min(left, _LOST_CHECK)

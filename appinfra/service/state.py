@@ -1,79 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Service state and restart policy."""
+"""Service state, and the verdict on a service's start or end."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 
 class State(Enum):
-    """Service lifecycle states."""
+    """Service lifecycle states; STOPPED, FAILED, DONE and ABANDONED are final."""
 
     CREATED = "created"
-    INITD = "initd"
     STARTING = "starting"
     RUNNING = "running"
-    IDLE = "idle"
     STOPPING = "stopping"
     STOPPED = "stopped"
     FAILED = "failed"
     DONE = "done"
-    LOST = "lost"
+    ABANDONED = "abandoned"
 
 
-# Valid state transitions
-TRANSITIONS: dict[State, set[State]] = {
-    # STOPPED: stopped before it started, waiting for its dependencies
-    # LOST, from any state its thread can be in: still running after its stop,
-    # it was left to itself
-    State.CREATED: {State.INITD, State.FAILED, State.DONE, State.STOPPED, State.LOST},
-    State.INITD: {State.STARTING, State.DONE, State.LOST},
-    State.STARTING: {
-        State.RUNNING,
-        State.FAILED,
-        State.STOPPING,
-        State.DONE,
-        State.LOST,
-    },
-    State.RUNNING: {
-        State.IDLE,
-        State.STOPPING,
-        State.FAILED,
-        State.DONE,
-        State.LOST,
-    },
-    State.IDLE: {State.RUNNING, State.STOPPING, State.FAILED, State.LOST},
-    State.STOPPING: {State.STOPPED, State.FAILED, State.DONE, State.LOST},
-    # Terminal: a restart is a new runner
-    State.STOPPED: set(),
-    State.FAILED: set(),
-    State.DONE: set(),
-    State.LOST: set(),
-}
+class Verdict:
+    """How a service came up or left: its state then, and what its run returned
+    or failed with. What its ``healthy`` and ``over`` promises are settled with."""
 
-# Hook signature: (service_name, from_state, to_state) -> None
-StateHook = Callable[[str, State, State], None]
+    __slots__ = ("_traceback", "error", "result", "state")
 
+    def __init__(self, state: State, result: Any, error: BaseException | None) -> None:
+        """The verdict on a service, in *state* then."""
+        self.state = state
+        self.result = result
+        self.error = error
+        # As it is now: each raise starts from there, where raising the one
+        # object again and again would grow it
+        self._traceback = None if error is None else error.__traceback__
 
-@dataclass(frozen=True)
-class RestartPolicy:
-    """How a Restarter restarts a failed service.
+    def outcome(self) -> Any:
+        """What the run returned; or raise what the service failed with."""
+        if self.error is not None:
+            raise self.error.with_traceback(self._traceback)
+        return self.result
 
-    Attributes:
-        max_retries: Restart attempts after a failure, counted again once one
-            reaches RUNNING.
-        backoff: Seconds before the first attempt.
-        backoff_multiplier: What each further attempt's wait is multiplied by.
-        max_backoff: The longest wait before an attempt.
-        restart_on_failure: Whether to restart at all.
-    """
-
-    max_retries: int = 3
-    backoff: float = 1.0
-    backoff_multiplier: float = 2.0
-    max_backoff: float = 60.0
-    restart_on_failure: bool = True
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Cross to another process without the traceback, which does not pickle."""
+        return (Verdict, (self.state, self.result, self.error))

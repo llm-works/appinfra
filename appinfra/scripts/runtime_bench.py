@@ -49,8 +49,9 @@ from appinfra.runtime.bench import (  # noqa: E402
     thread_round_trip_rate,
     thread_runtime_rates,
 )
-from appinfra.service import Runtime as ServiceRuntime  # noqa: E402
+from appinfra.service import Services  # noqa: E402
 from appinfra.service.bench import (  # noqa: E402
+    STOP_TIMEOUT,
     parked_maker,
     round_trip_rate,
     runtime_rates,
@@ -84,9 +85,9 @@ _NOTES = [
     ("base", "a plain asyncio task, or a plain thread, parked the same way"),
     ("", "a thread's stack, mapped by the OS, is not counted"),
     ("start", "spawn() of a task or a service, until each runs"),
-    ("stop", "cancel() of each task, then wait(); stop_service() of a service"),
+    ("stop", "cancel() of each task, then wait(); Handle.stop() of a service"),
     ("Runtime spawn", "spawn() into a runtime of its own, until each runs"),
-    ("Runtime stop", "one stop() of that runtime"),
+    ("Runtime stop", "one stop() of that runtime; one Services.close() of its own"),
     ("request/reply", "round trips over Chans between two tasks, or two services"),
 ]
 # The columns, in the order printed
@@ -190,17 +191,24 @@ def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
 
 
 def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
-    """Memory per service, run on a service runtime's loop."""
-    with Runtime(lg) as tasks, ServiceRuntime(lg) as rt:
-        cost = service_cost(tasks, rt, lg, n)
+    """Memory per service, run on the loop of a runtime apart from the plain tasks'."""
+    with (
+        Runtime(lg) as tasks,
+        Runtime(lg) as rt,
+        Services(lg, rt, on=rt, stop_timeout=STOP_TIMEOUT) as services,
+    ):
+        cost = service_cost(tasks, services, lg, n)
     return {"net": cost.net, "base": cost.asyncio, "appinfra": cost.framework}
 
 
 def _service_rates(lg: Logger, n: int, trips: int) -> JobResult:
-    """Services spawned and stopped per second, by spawn() and stop_service()."""
-    with ServiceRuntime(lg) as rt:
-        runners, start = spawn_services(rt, parked_maker(lg), n)
-        stop = stop_services(rt, runners)
+    """Services spawned and stopped per second, by spawn() and Handle.stop()."""
+    with (
+        Runtime(lg) as rt,
+        Services(lg, rt, on=rt, stop_timeout=STOP_TIMEOUT) as services,
+    ):
+        handles, start = spawn_services(services, parked_maker(lg), n)
+        stop = stop_services(handles)
     return {"start": start, "stop": stop}
 
 

@@ -7,31 +7,31 @@ from __future__ import annotations
 
 import contextvars
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from ..log import Logger
 from ..runtime import StopToken
-
-if TYPE_CHECKING:  # runner.py imports this module: a plain import cycles
-    from .runner import Runner
+from .handles import Handle
 
 
 class _ChildSpawner(Protocol):
-    """What the runtime gives a service's run to spawn children through."""
+    """What a service's run spawns its children through."""
 
-    def spawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
-        """Spawn *child* as a child of *parent*'s run."""
+    service: Service  # the one whose run it is
+
+    def spawn(self, child: Service) -> Handle:
+        """Spawn *child* as a child of the run."""
         ...
 
-    async def aspawn(self, parent: Service, child: Service, isolate: bool) -> Runner:
+    async def aspawn(self, child: Service) -> Handle:
         """spawn(), awaited on the event loop."""
         ...
 
 
-# The runtime's spawn handle: set once, in the context its services' tasks are
-# spawned in and copy, as the tasks their runs spawn copy theirs; at no cost
-# per task. A plain thread the run starts, or a process of its own, has none
-_SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
+# The run's spawner: set as its run() is called, in its task's context, which
+# the tasks the run spawns copy. A plain thread the run starts has none, and
+# a child's own lifecycle clears the one it copied
+_SPAWNER: contextvars.ContextVar[_ChildSpawner | None] = contextvars.ContextVar(
     "appinfra_service_spawner"
 )
 
@@ -39,17 +39,18 @@ _SPAWNER: contextvars.ContextVar[_ChildSpawner] = contextvars.ContextVar(
 class Service(ABC):
     """Base class for service definitions: what to run.
 
-    The Runtime runs setup(), run() and teardown() in turn, as one
-    appinfra.runtime task, and keeps the service's state in a Runner.
+    Services runs setup(), run() and teardown() in turn, as one
+    appinfra.runtime task.
     """
 
     _lg: Logger
     """Logger instance, set by the subclass's __init__."""
 
     stopping: StopToken
-    """Set when this run of the service is to stop; a new token for each start."""
+    """Set when this run of the service is to stop, and once run() has ended; a
+    new token for each start."""
 
-    def spawn(self, child: Service, *, isolate: bool = False) -> Runner:
+    def spawn(self, child: Service) -> Handle:
         """Spawn *child* as a child of this service's current run.
 
         The child stops with this service, and the run waits for it before
@@ -57,24 +58,26 @@ class Service(ABC):
 
         Raises:
             StoppedError: Once this service's run is told to stop.
-            RuntimeError: Outside the run's tasks, in setup(), in a process
-                of its own, or on the event loop (await aspawn() there).
-            And as Runtime.spawn() raises.
+            RuntimeError: Outside the run's tasks, in setup() or teardown(),
+                or on the event loop (await aspawn() there).
+            ValueError: If *child*'s name is in use, or an earlier run of the
+                object has not ended.
+            CycleError: If its dependencies lead back to it.
         """
-        return self._children_spawner().spawn(self, child, isolate)
+        return self._children_spawner().spawn(child)
 
-    async def aspawn(self, child: Service, *, isolate: bool = False) -> Runner:
+    async def aspawn(self, child: Service) -> Handle:
         """spawn(), awaited on the event loop; raises as spawn()."""
-        return await self._children_spawner().aspawn(self, child, isolate)
+        return await self._children_spawner().aspawn(child)
 
     def _children_spawner(self) -> _ChildSpawner:
-        """The runtime's spawn handle; RuntimeError outside a runtime's tasks."""
+        """This service's run's spawner; RuntimeError outside its run's tasks."""
         spawner = _SPAWNER.get(None)
-        if spawner is None:
+        if spawner is None or spawner.service is not self:
             raise RuntimeError(
-                f"service '{self.name}' is not in a runtime here (never "
-                "spawned, isolated in a process of its own, or on a plain "
-                "thread its run started): it cannot spawn children"
+                f"service '{self.name}' is not running here (never spawned, in "
+                "another service's run, or on a plain thread its run started): "
+                "it cannot spawn children"
             )
         return spawner
 
@@ -99,7 +102,7 @@ class Service(ABC):
         """Do the service's work, returning once ``self.stopping`` is set.
 
         Returning before that ends the service DONE, with the return value
-        as its result (Runner.result()).
+        as its result (Handle.result()).
         """
         ...
 
@@ -110,23 +113,32 @@ class Service(ABC):
         """Clean up once the run and its children have ended, however run() ended."""
 
     def is_healthy(self) -> bool:
-        """True once the service is ready: the Runner reports RUNNING then."""
+        """True once the service is healthy: its state is RUNNING then.
+
+        Must return promptly: other services' checks wait behind it.
+        """
         return True
 
 
 class AsyncService(Service):
-    """Service whose run() is a coroutine, run as a task on an event loop.
+    """Service whose setup(), run() and teardown() are coroutines, run as a task
+    on an event loop.
 
-    Stopping it cancels the task. run() must not block without awaiting;
-    setup() and teardown() run on threads, off the loop.
+    Stopping it cancels setup() or run(), not teardown(), where only a Chan wait
+    ends on the stop. None of them may block without awaiting.
     """
 
-    # A coroutine, unlike Service.run(): it runs on an event loop, the
-    # runtime's or, isolated, its process's
+    # Coroutines, unlike Service's: they run on an event loop
     @abstractmethod
     async def run(self) -> Any:
         """Do the service's work until it returns or is cancelled."""
         ...
+
+    async def setup(self) -> None:  # type: ignore[override]
+        """Initialize the service before run(); raise SetupError to abort startup."""
+
+    async def teardown(self) -> None:  # type: ignore[override]
+        """Clean up once the run and its children have ended, however run() ended."""
 
 
 class ScheduledService(Service):

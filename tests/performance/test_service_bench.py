@@ -20,41 +20,43 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Runtime as Tasks
-from appinfra.service import Runtime
-from appinfra.service.bench import service_cost
+from appinfra.runtime import Runtime
+from appinfra.service import Services
+from appinfra.service.bench import STOP_TIMEOUT, service_cost
 
 SERVICES = 100_000 if os.environ.get("APPINFRA_SERVICE_BENCH") == "full" else 1_000
 # What the framework may add per idle service over a plain asyncio task: the runtime
-# task it runs as (bounded at 1 KiB by test_runtime_bench.py), its runner, token and
-# names, its share of the tables holding them, and the coroutine of its lifecycle
-# (main.run_loop, about 256 B), which runs setup(), run() and teardown() as one task.
-# About 1,450 B on Linux, measured alone (runs vary by about 250 B); the rest for
-# macOS and the tables other tests in this process have grown
-CEILING = 2048
+# task it runs as (bounded at 1 KiB by test_runtime_bench.py), the manager's record,
+# token and names, its share of the tables holding them, the coroutine of its
+# lifecycle (lifecycle.run_async), which runs setup(), run() and teardown() as one
+# task, the run's token and child spawner, and the four promises of its facts. About
+# 3,200 B on Linux; the rest is room, not a target
+CEILING = 4096
 LG = MagicMock()
 
 
 @pytest.fixture
-def tasks() -> Iterator[Tasks]:
-    tasks = Tasks(LG)
+def tasks() -> Iterator[Runtime]:
+    tasks = Runtime(LG)
     tasks.start()
     yield tasks
     tasks.shutdown(timeout=60.0)
 
 
 @pytest.fixture
-def rt() -> Iterator[Runtime]:
-    rt = Runtime(LG)
-    rt.start()
-    yield rt
-    rt.shutdown(timeout=60.0)
+def services() -> Iterator[Services]:
+    """Services on a runtime of their own, apart from the plain tasks'."""
+    with (
+        Runtime(LG) as rt,
+        Services(LG, rt, on=rt, stop_timeout=STOP_TIMEOUT) as services,
+    ):
+        yield services
 
 
-def test_memory_per_idle_service(tasks: Tasks, rt: Runtime) -> None:
+def test_memory_per_idle_service(tasks: Runtime, services: Services) -> None:
     """Only the framework's part of the net cost is bounded: asyncio's part
     varies with the Python version."""
-    cost = service_cost(tasks, rt, LG, SERVICES)
+    cost = service_cost(tasks, services, LG, SERVICES)
 
     print(
         f"\nnet cost of an idle service on the loop ({SERVICES:,}): "
