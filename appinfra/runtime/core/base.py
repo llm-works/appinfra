@@ -87,10 +87,11 @@ class _Runtime:
         self._next_task_id = 1
         self._started_runtime = False
         self._closing = False
-        # The thread of each end report under way that sends a TaskDone, for
-        # shutdown(), which waits for them
+        # What shutdown() waits for: the thread of each end report under way
+        # that sends a TaskDone, and how many of those the loop has yet to send
         self._reporting: list[int] = []
-        self._reported = threading.Condition(self._lock)
+        self._unsent = 0
+        self._reported = threading.Condition(self._lock)  # one of them is done
         # TaskDones awaiting room on a full done channel; loop thread only.
         # Held here: the loop keeps only a weak reference to a task
         self._sending: set[asyncio.Task[None]] = set()
@@ -463,9 +464,12 @@ class _Runtime:
         # empty context: the ending task's has its stopped token, which would
         # end the wait at once
         send = functools.partial(contextvars.Context().run, self._send_later, chan, end)
+        with self._lock:
+            self._unsent += 1
         try:
             self._host._schedule(send)
         except RuntimeError as e:
+            self._no_longer_unsent()
             self._lg.warning(
                 "task end not delivered",
                 extra={"task_id": end.task_id, "task_name": end.name, "exception": e},
@@ -475,53 +479,37 @@ class _Runtime:
         """On the loop: await room for *value* in an asyncio task of its own."""
         sending = asyncio.get_running_loop().create_task(_asend(chan, value))
         self._sending.add(sending)
-        sending.add_done_callback(self._sending.discard)
+        sending.add_done_callback(self._sent)
+
+    def _sent(self, sending: asyncio.Task[None]) -> None:
+        """On the loop: *sending* has ended."""
+        self._sending.discard(sending)
+        self._no_longer_unsent()
+
+    def _no_longer_unsent(self) -> None:
+        """The loop has sent one of the ends left to it, or will not."""
+        with self._reported:
+            self._unsent -= 1
+            self._reported.notify_all()
 
     def _drain_sends(self, deadline: float) -> None:
-        """Wait until *deadline*, and SEND_FLOOR seconds at least, for the ends
-        still being reported, and then as long for those the loop is sending:
-        its stop cancels those left, logged here."""
-        self._drain_reports(deadline)
-        try:
-            loop = self._host.loop
-        except RuntimeError:
-            return  # never started: it sends nothing
-        self._drain_loop(loop, deadline)
-        left = len(self._sending)
-        if left:
-            self._lg.warning("task ends not delivered", extra={"count": left})
-
-    def _drain_reports(self, deadline: float) -> None:
-        """Wait, as _drain_sends(), for the end reports under way on other
-        threads. This one's, if an end function called shutdown(), cannot
-        finish meanwhile."""
+        """Wait until *deadline*, and SEND_FLOOR seconds at least, until no end
+        is being reported or left to the loop, whose stop cancels those left to
+        it, logged here."""
         me = threading.get_ident()
+
+        def drained() -> bool:
+            # This thread's own report, if an end function called shutdown(),
+            # cannot finish meanwhile
+            return not self._unsent and all(ident == me for ident in self._reporting)
+
         with self._reported:
             self._reported.wait_for(
-                lambda: all(ident == me for ident in self._reporting),
-                max(SEND_FLOOR, deadline - time.monotonic()),
+                drained, max(SEND_FLOOR, deadline - time.monotonic())
             )
-
-    def _drain_loop(self, loop: asyncio.AbstractEventLoop, deadline: float) -> None:
-        """Wait, as _drain_sends(), for the ends *loop* is sending."""
-        drained = threading.Event()
-
-        def watch() -> None:
-            # After each _send_later() scheduled before it: all are in _sending
-            pending = set(self._sending)
-
-            def sent(sending: asyncio.Task[None]) -> None:
-                pending.discard(sending)
-                if not pending:
-                    drained.set()
-
-            for sending in list(pending):
-                sending.add_done_callback(sent)
-            if not pending:
-                drained.set()
-
-        loop.call_soon_threadsafe(watch)
-        drained.wait(max(SEND_FLOOR, deadline - time.monotonic()))
+            left = self._unsent
+        if left:
+            self._lg.warning("task ends not delivered", extra={"count": left})
 
     def _log_failure(self, t: _Task) -> None:
         """Log the failure of a task nobody waits for."""

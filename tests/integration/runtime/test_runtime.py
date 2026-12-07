@@ -1512,6 +1512,31 @@ class TestSpawnHooks:
         assert not stopper.is_alive()
         assert call("task ends not delivered", extra=ANY) not in lg.warning.mock_calls
 
+    def test_shutdown_waits_for_an_end_that_comes_as_it_waits(self):
+        """A lost task's second one, behind the first in a full channel."""
+        rt, done, fn = Runtime(MagicMock()), Chan[TaskDone](1), IgnoresItsToken()
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        t = rt.spawn(fn, done=done)
+        assert fn.entered.wait(5.0)
+        t.kill()
+        assert _wait_until(lambda: len(rt._sending) == 1)  # Private: for room
+        stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
+        stopper.start()
+        try:
+            assert _wait_until(lambda: rt._closing)  # Private: it waits
+            fn.release.set()
+            assert _wait_until(lambda: len(rt._sending) == 2)
+            assert done.recv(timeout=5.0).task_id == 0
+            assert _wait_until(lambda: len(rt._sending) == 1)  # the first is sent
+            assert isinstance(done.recv(timeout=5.0).error, TaskLostError)
+            assert done.recv(timeout=5.0).overdue is not None
+        finally:
+            fn.release.set()
+            done.close()  # the failure path: no send is left waiting
+            stopper.join(10.0)
+        assert not stopper.is_alive()
+
     @pytest.mark.parametrize("full", [False, True], ids=["room", "full"])
     def test_an_end_reported_after_the_shutdown_is_logged_if_dropped(self, full):
         """Sent at once if its channel has room; the loop that would wait for
