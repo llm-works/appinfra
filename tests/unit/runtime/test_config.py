@@ -22,6 +22,16 @@ class TestConfig:
         assert config.process.logs == "thread"
         assert config.process.task_ids == 1024
         assert config.stop_timeout == 5.0
+        assert config.kill_timeout == 1.0
+
+    def test_no_kill_timeout_is_allowed(self) -> None:
+        """A task its hard stop did not end at once is lost then."""
+        assert Config(kill_timeout=0).kill_timeout == 0
+
+    @pytest.mark.parametrize("bad", [-1.0, float("inf"), True])
+    def test_a_kill_timeout_must_be_finite_and_not_negative(self, bad: float) -> None:
+        with pytest.raises(ValueError, match="kill_timeout"):
+            Config(kill_timeout=bad)
 
     @pytest.mark.parametrize("bad", [0, -1, 1.5, True])
     def test_task_ids_must_be_a_positive_int(self, bad: object) -> None:
@@ -56,6 +66,13 @@ class TestFromConfig:
         )
         assert config == Config(process=ProcessConfig(method="spawn"), stop_timeout=0.5)
         assert Config.from_config({"stop_timeout": 12}).stop_timeout == 12.0
+
+    def test_the_kill_timeout_is_read_from_the_section(self) -> None:
+        config = Config.from_config({"kill_timeout": "250ms", "stop_timeout": 2})
+        assert config == Config(stop_timeout=2.0, kill_timeout=0.25)
+        assert Config.from_config({"kill_timeout": 0}).kill_timeout == 0.0
+        with pytest.raises(ValueError, match="kill_timeout"):
+            Config.from_config({"kill_timeout": "soon"})
 
     def test_logs_are_read_from_the_section(self) -> None:
         """Every key the section accepts reaches the config: none is checked

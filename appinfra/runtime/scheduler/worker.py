@@ -11,8 +11,10 @@ and sends each outcome back."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
+import functools
 import threading
 import traceback
 from collections.abc import Callable
@@ -21,6 +23,7 @@ from typing import Any
 from ...log import Logger
 from ..chan import Chan
 from ..core.args import _async_callable
+from ..core.ends import _late
 from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
@@ -35,6 +38,9 @@ Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None]
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
 DONE = "done"  # (DONE, job id, result, error)
+# (LOST, job id): the job was lost, and its call runs on. Also sent in the
+# scheduling process, as the job's Task there is lost
+LOST = "lost"
 
 # What the scheduling process sends a worker on its control Chan, each with
 # what it is about. An async job comes on the worker's lane instead, to its
@@ -119,6 +125,8 @@ class _Worker:
         self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
+        # Those of its jobs that were lost and run on: they keep their slots
+        self.lost: set[int] = set()
         self.ready = False
         self.retiring = False
         self.idle_since: float | None = None
@@ -154,7 +162,9 @@ class _Worker:
 class _Running:
     """The jobs a worker runs, by id, and the ids cancelled before they ran."""
 
-    def __init__(self, lg_suffix: str) -> None:
+    def __init__(self, me: TaskContext, events: Chan[Any], lg_suffix: str) -> None:
+        self._me = me  # the worker's own task
+        self._events = events
         # Each job logs as its worker does, or under its own suffix below it
         self._lg_suffix = lg_suffix
         self._lock = threading.Lock()  # guards everything below
@@ -180,6 +190,19 @@ class _Running:
                 fn, *args, name=f"job-{jid}", derive_lg=suffix
             )
             return task
+
+    def follow(self, jid: int, task: Task) -> None:
+        """Report how job *jid*'s *task* ended after all, should it be lost."""
+        task._when_returned(functools.partial(self._returned, jid, task))
+
+    def _returned(self, jid: int, task: Task) -> None:
+        """Job *jid*'s call has ended, on its thread or the loop."""
+        if task.lost:
+            end = _late(task._t)
+            # As the worker's own: the job's runner may have ended, and its stop
+            # would end the send
+            with contextlib.suppress(RuntimeError):  # the worker is ending
+                self._me.spawn(_areport, self._events, jid, end.result, end.error)
 
     def finish(self, jid: int) -> None:
         with self._lock:
@@ -282,30 +305,14 @@ class _SyncJobs:
     async def _follow(
         self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], own: str | None
     ) -> None:
-        """Job *jid*'s follower, on the loop: spawn its call as a task, await
-        it and report its outcome, unless the job was dropped before."""
+        """Job *jid*'s follower, on the loop: run it and report its outcome,
+        unless the job was dropped before."""
         if not self._claim(jid):
             return
         try:
-            try:
-                result, error = await self._spawned(jid, fn, args, own)
-            finally:
-                self._running.finish(jid)
-            await _areport(self._events, jid, result, error)
+            await _run_job((jid, fn, args, own), self._events, self._running)
         finally:  # Its own cancel too: the job is counted as ended
             self._reported()
-
-    async def _spawned(
-        self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], own: str | None
-    ) -> tuple[Any, BaseException | None]:
-        """Spawn job *jid*'s call as a task and await it: its outcome."""
-        try:
-            task = self._running.spawn(jid, fn, args, own)
-        except Exception as e:  # The runtime refused it
-            return None, e
-        if task is None:
-            return None, StoppedError(f"job {jid} was cancelled")
-        return await _outcome_of(task)
 
     def _call(self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         """Job *jid*'s task, on its thread: call it and report the outcome,
@@ -405,7 +412,7 @@ def _serve(
     """Start the runners and the control thread, report ready, and wait until
     every runner and the sync jobs have ended; the worker's stop, if that
     ended them."""
-    running = _Running(f"worker-{wid}")
+    running = _Running(me, events, f"worker-{wid}")
     # Each runner's end, and the sync jobs' one
     ended: Chan[TaskDone] = Chan(None, process=False)
     sync = _SyncJobs(running, events, ended)
@@ -467,19 +474,29 @@ async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> N
     """An async runner, on the worker's loop: run each job from *lane* as a
     task and report its outcome."""
     async for job in lane:
-        jid = job[0]
-        try:
-            task = running.spawn(*job)
-        except Exception as e:
-            await _areport(events, jid, None, e)
-            continue
-        if task is None:
-            await _areport(events, jid, None, StoppedError(f"job {jid} was cancelled"))
-            continue
-        try:
-            result, error = await _outcome_of(task)
-        finally:
-            running.finish(jid)
+        await _run_job(job, events, running)
+
+
+async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
+    """Spawn *job*'s call as a task, await it and report its outcome, or that
+    it was lost: its call runs on then, its outcome reported if it ends."""
+    jid = job[0]
+    try:
+        task = running.spawn(*job)
+    except Exception as e:  # The runtime refused it
+        await _areport(events, jid, None, e)
+        return
+    if task is None:
+        await _areport(events, jid, None, StoppedError(f"job {jid} was cancelled"))
+        return
+    running.follow(jid, task)
+    try:
+        result, error = await _outcome_of(task)
+    finally:
+        running.finish(jid)
+    if task.lost:
+        await events.asend((LOST, jid))
+    else:
         await _areport(events, jid, result, error)
 
 

@@ -580,7 +580,8 @@ server.stop()  # Stop subprocess
 The server subprocess exits when:
 
 - `server.stop()` stops the subprocess's task. A subprocess still running after `timeout`
-  (default 5s) gets SIGKILL; `stop()` waits up to 5s more for it to exit.
+  (default 5s) gets SIGKILL; `stop()` waits up to the runtime's `kill_timeout` (default 1s) more for
+  it to exit, and raises `TimeoutError` if it has not.
 - The parent process exits, including by SIGKILL. The subprocess checks for this every 0.1s, so an
   orphaned server releases its port instead of running on.
 - It receives SIGTERM or SIGINT (uvicorn's own signal handling). After SIGINT it ends cleanly and

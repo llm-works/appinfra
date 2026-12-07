@@ -136,8 +136,8 @@ class Group:
         Raises:
             TimeoutError: If a task is still running after *timeout*.
             RuntimeError: On an event loop's thread while a task runs.
-            BaseException: The first task's error; else a stopped task's
-                StoppedError.
+            BaseException: The first error of a task that failed; else a
+                stopped task's StoppedError, or a lost one's TaskLostError.
         """
         deadline = _deadline(timeout)
         joined = 0
@@ -193,7 +193,7 @@ class Group:
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: its failure cancels the others; neither blocks nor raises."""
-        if not task._failed():
+        if task.lost or not task._failed():  # lost, it may have raised since
             return
         with self._lock:
             # A later failure has none to cancel: the first cancelled the tasks

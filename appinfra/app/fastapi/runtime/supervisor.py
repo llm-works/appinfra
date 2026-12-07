@@ -16,8 +16,6 @@ from ....log import Logger
 from ....runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
 from ..errors import StartError, StartTimeoutError
 
-# Seconds a killed run is given to end: SIGKILL ends a process, this bounds the reaping
-KILL_TIMEOUT = 5.0
 # Seconds a cancelled watcher is given to end: it wakes at once, this bounds a hung one
 WATCHER_GRACE = 1.0
 
@@ -122,12 +120,12 @@ class Supervisor:
 
     def stop(self, timeout: float) -> None:
         """Start no run again, and stop the current one; one still running
-        after *timeout* seconds is killed, and waited for up to KILL_TIMEOUT
-        seconds more.
+        after *timeout* seconds is killed, and waited for up to the runtime's
+        kill_timeout more.
 
         Raises:
-            TimeoutError: If the run outlived its kill: it is kept, and a
-                later stop() tries again.
+            TimeoutError: If the run outlived its kill. It is lost: a later
+                stop() has none to stop.
         """
         deadline = time.monotonic() + timeout
         with self._lock:
@@ -137,11 +135,7 @@ class Supervisor:
         if watcher is not None:
             watcher.cancel()
         if task is not None:
-            try:
-                _end(task, timeout)
-            except TimeoutError:
-                self._task = task
-                raise
+            _end(task, timeout)
         # Cancelled first, it ends at once; one that has not keeps running true
         grace = max(_left(deadline), WATCHER_GRACE)
         if watcher is not None and not watcher.join(grace):
@@ -223,9 +217,9 @@ def _end(task: Task, timeout: float) -> None:
     """Stop *task*, killed if still running after *timeout* seconds.
 
     Raises:
-        TimeoutError: If it outlived its kill.
+        TimeoutError: If it outlived its kill, and is lost.
     """
-    if task.cancel().join(timeout):
-        return
-    if not task.kill().join(KILL_TIMEOUT):
+    if not task.cancel().join(timeout):
+        task.kill().join()  # it ends, or is lost after the runtime's kill_timeout
+    if task.lost:
         raise TimeoutError(f"{task.name}: still running after its kill")

@@ -26,13 +26,11 @@ from ..runtime import (
     StopToken,
     Task,
     TaskKind,
-    TaskStopError,
     this_task,
 )
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
-from ..runtime.core.base import KILL_SETTLE
 from ..runtime.core.uninterrupted import is_uninterrupted
 from .base import _SPAWNER, AsyncService, Service
 from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
@@ -176,7 +174,7 @@ class Runtime:
             each = tree.pop()
             task = each._task
             if task is not None and task.process is not None:
-                return KILL_SETTLE
+                return self._tasks.config.kill_timeout
             tree.extend(each.children)
         return 0.0
 
@@ -216,7 +214,6 @@ class Runtime:
         Each service is given up to *timeout* seconds, as by stop_service().
 
         Raises:
-            TaskStopError: Naming the tasks their hard stop did not end.
             RuntimeError: In a coroutine, before anything is stopped:
                 ashutdown() is for there.
         """
@@ -271,15 +268,8 @@ class Runtime:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Stop the runtime; left by an error, a task its hard stop did not end
-        is logged instead of raised for."""
-        if exc is None:
-            self.shutdown()
-            return
-        try:
-            self.shutdown()
-        except TaskStopError as e:
-            self._lg.warning("tasks did not stop", extra={"exception": e})
+        """Stop the runtime."""
+        self.shutdown()
 
     def _atexit_stop(self) -> None:
         """At interpreter exit: stop a runtime nothing stopped."""

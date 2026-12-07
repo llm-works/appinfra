@@ -355,8 +355,8 @@ class Api(Service):
   their parents, dependents before what they depend on. A service that does not end in time is
   logged and the rest stop regardless. `ready()` on a service stopped before it started raises
   `RunError`. The runtime's tasks are then shut down (`appinfra.runtime` `Runtime.shutdown()`):
-  an async one still running after *timeout* is hard-stopped, and `shutdown()` raises
-  `TaskStopError` for those that did not end.
+  an async one still running after *timeout* is hard-stopped, and one that does not end on that
+  is lost.
 - `shutdown()` blocks its caller, so in a coroutine it raises `RuntimeError` before anything is
   stopped. There, `await rt.ashutdown(timeout)` does the same while the loop runs on, and
   `async with Runtime(lg) as rt:` is the block to use.

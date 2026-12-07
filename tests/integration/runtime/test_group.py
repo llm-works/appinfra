@@ -283,8 +283,50 @@ class TestFailure:
             seen.append(g._first_failed())  # Private: what the waiter's check sees
             free()
 
+        release = threading.Event()
+
+        def fails_on_release() -> None:  # still running as both hooks register
+            assert release.wait(DUE)
+            raise ValueError("boom")
+
         monkeypatch.setattr(pool, "_free", records)
-        task = g.spawn(fails)
+        task = g.spawn(fails_on_release)
+        release.set()
+        assert task.join(DUE)
+        assert seen == [task]
+
+    def test_a_failure_as_the_hooks_register_is_recorded_before_its_slot_frees(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The task's function has returned, its end hooks have not run yet."""
+        g = Group(rt, limit=1)
+        pool = g._pool  # Private: the gate in front of the spawner
+        assert pool is not None
+        seen: list[Task | None] = []
+        free, report, spawn = pool._free, rt._report_end, rt.spawn  # Private
+        ending, registered = threading.Event(), threading.Event()
+
+        def records() -> None:
+            seen.append(g._first_failed())  # Private: what the waiter's check sees
+            free()
+
+        def reports_once_registered(t: Any) -> None:
+            ending.set()
+            registered.wait(DUE)
+            report(t)
+
+        def spawns_until_ending(*args: Any, **kwargs: Any) -> Task:
+            task = spawn(*args, **kwargs)
+            assert ending.wait(DUE)
+            return task
+
+        monkeypatch.setattr(pool, "_free", records)
+        monkeypatch.setattr(rt, "_report_end", reports_once_registered)
+        monkeypatch.setattr(rt, "spawn", spawns_until_ending)
+        try:
+            task = g.spawn(fails)
+        finally:
+            registered.set()
         assert task.join(DUE)
         assert seen == [task]
 

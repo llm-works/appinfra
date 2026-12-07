@@ -1,0 +1,570 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A lost task: still running after its hard stop, it has ended for the
+runtime, as every wait for it and every end report says."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import pickle
+import threading
+from collections.abc import Iterator
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from appinfra.runtime import (
+    Chan,
+    Config,
+    Group,
+    Pool,
+    Runtime,
+    Scope,
+    StoppedError,
+    Task,
+    TaskDone,
+    TaskLostError,
+)
+from appinfra.testing import FakeClock
+
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 5.0
+
+# What reads the time as a task is lost, and as its call ends after all
+END_CLOCKS = ["appinfra.runtime.core.base", "appinfra.runtime.core.ends"]
+
+
+class Deaf:
+    """Runs until *release* is set, whatever its token says, and returns
+    "late"; *entered* is set once it runs."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.returned = threading.Event()
+
+    def __call__(self) -> str:
+        self.entered.set()
+        try:
+            self.release.wait(DUE * 2)
+            return "late"
+        finally:
+            self.returned.set()
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    runtime = Runtime(MagicMock())
+    runtime.start()
+    yield runtime
+    runtime.shutdown()
+
+
+@pytest.fixture
+def deaf() -> Iterator[Deaf]:
+    """A function deaf to its stop, released as the test ends."""
+    fn = Deaf()
+    yield fn
+    fn.release.set()
+
+
+class TestAThreadTaskLost:
+    def test_it_has_ended_with_a_lost_error(self, rt: Runtime, deaf: Deaf) -> None:
+        task = rt.spawn(deaf, name="deaf")
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        assert task.lost and not task.alive()
+        assert task.join(0) is True
+        with pytest.raises(TaskLostError, match=f"task {task.id} "):
+            task.wait(0)
+
+    def test_a_wait_under_way_ends_as_it_is_lost(self, rt: Runtime, deaf: Deaf) -> None:
+        task = rt.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        waiting, joined = threading.Event(), []
+
+        def join() -> None:
+            waiting.set()
+            joined.append(task.join(DUE * 2))
+
+        joiner = threading.Thread(target=join, daemon=True)
+        joiner.start()
+        assert waiting.wait(DUE)
+        task.kill()
+        joiner.join(DUE)
+        assert joined == [True]
+
+    def test_an_await_under_way_ends_as_it_is_lost(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        task = rt.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        awaiting: Chan[str] = Chan(1)
+
+        async def awaits() -> str:
+            await awaiting.asend("awaiting")
+            try:
+                await task
+            except TaskLostError:
+                return "lost"
+            return "ended"
+
+        awaiter = rt.spawn(awaits)
+        assert awaiting.recv(DUE) == "awaiting"
+        task.kill()
+        assert awaiter.wait(DUE) == "lost"
+
+    def test_its_done_channel_gets_its_end(self, rt: Runtime, deaf: Deaf) -> None:
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(deaf, name="deaf", done=done)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        end = done.recv(DUE)
+        assert (end.task_id, end.name, end.result) == (task.id, "deaf", None)
+        assert isinstance(end.error, TaskLostError)
+
+    def test_its_end_functions_are_called(self, rt: Runtime, deaf: Deaf) -> None:
+        ends: list[TaskDone] = []
+        task = rt.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.on_end(ends.append)
+        task.kill()
+        assert len(ends) == 1
+        assert isinstance(ends[0].error, TaskLostError)
+
+    def test_a_flush_loses_it_the_same_way(self, rt: Runtime, deaf: Deaf) -> None:
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(deaf, done=done)
+        assert deaf.entered.wait(DUE)
+        task.cancel()
+        rt.flush(0)
+        assert task.lost and not task.alive()
+        assert isinstance(done.recv(DUE).error, TaskLostError)
+
+    @pytest.mark.parametrize("name", ["flush", "shutdown"])
+    def test_one_lost_meanwhile_is_not_waited_for(
+        self, rt: Runtime, deaf: Deaf, monkeypatch: pytest.MonkeyPatch, name: str
+    ) -> None:
+        waiting = threading.Event()
+        flush = rt._flush  # Private: what waits for the tasks told to stop
+
+        def flushes(told: list[Any], deadline: float) -> BaseException | None:
+            waiting.set()
+            return flush(told, deadline)
+
+        monkeypatch.setattr(rt, "_flush", flushes)
+        task = rt.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.cancel()
+        waiter = threading.Thread(target=getattr(rt, name), args=(DUE * 4,))
+        waiter.start()
+        try:
+            assert waiting.wait(DUE)
+            task.kill()
+            waiter.join(DUE)
+            assert not waiter.is_alive() and not deaf.returned.is_set()
+        finally:
+            deaf.release.set()
+            waiter.join(DUE)
+
+    def test_its_done_channel_hears_how_its_call_ended_after_all(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """A second TaskDone, for whoever listens; the runtime's stays the first."""
+        done: Chan[TaskDone] = Chan(2)
+        ends: list[TaskDone] = []
+        task = rt.spawn(deaf, name="deaf", done=done)
+        assert deaf.entered.wait(DUE)
+        task.on_end(ends.append)
+        with FakeClock(modules=END_CLOCKS) as clock:
+            task.kill()
+            lost = done.recv(DUE)
+            assert isinstance(lost.error, TaskLostError) and lost.overdue is None
+            clock.sleep(2.5)
+            deaf.release.set()
+            assert done.recv(DUE) == TaskDone(task.id, "deaf", "late", None, 2.5)
+        assert len(ends) == 1  # told of the loss, and of nothing after
+        late: list[TaskDone] = []
+        task.on_end(late.append)  # at once: it has ended
+        assert late[0].result is None
+        assert isinstance(late[0].error, TaskLostError)
+
+    def test_its_done_channel_hears_what_its_call_raised_after_all(
+        self, rt: Runtime
+    ) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        def fails_late() -> None:
+            entered.set()
+            release.wait(DUE * 2)
+            raise OSError("no disk")
+
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(fails_late, done=done)
+        assert entered.wait(DUE)
+        task.kill()
+        assert isinstance(done.recv(DUE).error, TaskLostError)
+        release.set()
+        end = done.recv(DUE)
+        assert end.task_id == task.id and isinstance(end.error, OSError)
+        rt.lg.warning.assert_called_once()  # "task lost": the late failure is not logged
+
+    def test_a_call_that_ends_as_it_is_lost_is_heard_after_the_loss(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """An end function lets the call end, before the loss is sent."""
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(deaf, done=done)
+        assert deaf.entered.wait(DUE)
+
+        def release(_: TaskDone) -> None:
+            deaf.release.set()
+            task._t.join(DUE)  # Private: the thread itself, until it has finished
+
+        task.on_end(release)
+        task.kill()
+        assert isinstance(done.recv(DUE).error, TaskLostError)
+        assert done.recv(DUE).result == "late"
+
+    def test_a_call_that_ends_as_it_is_lost_keeps_its_outcome_for_its_hooks(
+        self, rt: Runtime
+    ) -> None:
+        """One still to read it as the loss has been reported."""
+        entered, release = threading.Event(), threading.Event()
+        in_hook, reported = threading.Event(), threading.Event()
+        waited: list[bool] = []  # checked at the end: what a hook raises is logged
+        read: list[BaseException | None] = []
+
+        def fails_late() -> None:
+            entered.set()
+            release.wait(DUE)
+            raise OSError("no disk")
+
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(fails_late, done=done)
+
+        def hook() -> None:
+            in_hook.set()
+            waited.append(reported.wait(DUE))
+            read.append(task._t.exception)  # Private: its call's outcome
+
+        def ends_meanwhile(_: TaskDone) -> None:
+            release.set()
+            waited.append(in_hook.wait(DUE))
+
+        task._when_returned(hook)  # Private
+        task.on_end(ends_meanwhile)
+        assert entered.wait(DUE)
+        task.kill()
+        reported.set()
+        errors = [done.recv(DUE).error, done.recv(DUE).error]
+        assert isinstance(errors[0], TaskLostError)
+        assert isinstance(errors[1], OSError) and read == [errors[1]]
+        assert waited == [True, True]
+
+    def test_a_loss_that_waits_for_room_is_heard_before_how_its_call_ended(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """The loss is the held loop's to send, as room comes and the call ends."""
+        held, let_go = threading.Event(), threading.Event()
+
+        async def hold() -> None:
+            held.set()
+            let_go.wait(DUE)
+
+        done: Chan[TaskDone] = Chan(1)
+        done.send(TaskDone(0, None, None, None))  # full
+        task = rt.spawn(deaf, done=done)
+        rt.spawn(hold)
+        try:
+            assert deaf.entered.wait(DUE) and held.wait(DUE)
+            task.kill()
+            assert done.recv(DUE).task_id == 0  # room
+            deaf.release.set()
+            task._t.join(DUE)  # Private: the thread itself, until it has finished
+        finally:
+            let_go.set()
+        assert isinstance(done.recv(DUE).error, TaskLostError)
+        assert done.recv(DUE).result == "late"
+
+    def test_without_a_done_channel_what_it_does_later_reaches_nobody(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        task = rt.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        deaf.release.set()
+        assert deaf.returned.wait(DUE)
+        task._t.join(DUE)  # Private: the thread itself, until it has finished
+        with pytest.raises(TaskLostError):
+            task.wait(0)
+
+    def test_a_scope_lets_go_of_it(self, rt: Runtime, deaf: Deaf) -> None:
+        scope = Scope(rt)
+        task = scope.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        assert scope.tasks == ()
+        assert scope.close(DUE) is True
+
+
+class TestAnInterruptAsOneIsLost:
+    """Raised by an end function, on the main thread: the other tasks are lost
+    all the same, and it is raised after."""
+
+    @pytest.fixture
+    def tasks(self, rt: Runtime, deaf: Deaf) -> tuple[Task, Task]:
+        """Two tasks told to stop and deaf to it, the first interrupting."""
+        first, second = self._spawn(rt, deaf)
+        first.cancel()
+        second.cancel()
+        return first, second
+
+    def _spawn(self, spawner: Runtime | Scope, deaf: Deaf) -> tuple[Task, Task]:
+        """Two deaf tasks, the first interrupting as it ends."""
+        other = Deaf()
+        other.release = deaf.release
+        first, second = spawner.spawn(deaf), spawner.spawn(other)
+        assert deaf.entered.wait(DUE) and other.entered.wait(DUE)
+
+        def interrupt(_: TaskDone) -> None:
+            raise KeyboardInterrupt
+
+        first.on_end(interrupt)
+        return first, second
+
+    def test_in_a_scope(self, rt: Runtime, deaf: Deaf) -> None:
+        with pytest.raises(KeyboardInterrupt), Scope(rt, timeout=0) as scope:
+            tasks = self._spawn(scope, deaf)
+        assert all(task.lost and not task.alive() for task in tasks)
+
+    def test_in_a_flush(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
+        with pytest.raises(KeyboardInterrupt):
+            rt.flush(0)
+        assert all(task.lost and not task.alive() for task in tasks)
+
+    def test_in_a_flush_that_then_waits_for_an_async_task(
+        self, deaf: Deaf, swallows: Swallows
+    ) -> None:
+        """A thread is lost at once, before the kill_timeout of the others,
+        which are waited for despite the interrupt."""
+
+        def interrupt(_: TaskDone) -> None:
+            swallows.release()
+            raise KeyboardInterrupt
+
+        with Runtime(MagicMock(), Config(kill_timeout=DUE)) as rt:
+            thread, other = rt.spawn(deaf), rt.spawn(swallows.run)
+            assert deaf.entered.wait(DUE) and swallows.entered.wait(DUE)
+            thread.on_end(interrupt)
+            thread.cancel()
+            other.cancel()
+            with pytest.raises(KeyboardInterrupt):
+                rt.flush(0)
+            assert thread.lost and not thread.alive()
+            assert not other.lost and not other.alive()
+
+    def test_in_a_shutdown(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
+        """Whose pending ends are still sent, too."""
+        with pytest.MonkeyPatch.context() as patch:
+            drain = MagicMock()
+            patch.setattr(rt, "_drain_sends", drain)  # Private: the wait for them
+            with pytest.raises(KeyboardInterrupt):
+                rt.shutdown(0)
+        assert all(task.lost and not task.alive() for task in tasks)
+        drain.assert_called_once()
+
+
+class TestAGroupWithALostTask:
+    def test_its_wait_ends_and_raises_the_lost_error(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """Lost is no failure: the others are not cancelled for it."""
+        group = Group(rt)
+        other = group.spawn(lambda: "fine")
+        task = group.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        with pytest.raises(TaskLostError, match=f"task {task.id} "):
+            group.wait(DUE)
+        assert other.wait(DUE) == "fine"
+
+    def test_one_that_raises_as_it_is_lost_is_no_failure_either(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        def fails_late() -> None:
+            entered.set()
+            release.wait(DUE)
+            raise OSError("no disk")
+
+        group = Group(rt)
+        task, other = group.spawn(fails_late), group.spawn(deaf)
+        assert entered.wait(DUE) and deaf.entered.wait(DUE)
+
+        raised: list[BaseException | None] = []
+
+        def raise_now(*_: Any, **__: Any) -> None:
+            """As the loss is logged, before the group's end hook."""
+            release.set()
+            task._t.join(DUE)  # Private: its thread, until the function raised
+            raised.append(task._t.exception)
+
+        rt.lg.warning.side_effect = raise_now
+        task.kill()
+        assert [type(error) for error in raised] == [OSError]
+        assert not other._t.token.is_set()  # Private: not cancelled
+        assert group.spawn(lambda: "fine").wait(DUE) == "fine"
+
+
+class TestAPoolWithALostTask:
+    def test_its_slot_is_kept_until_its_function_returns(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """The limit bounds what runs, lost or not."""
+        pool = Pool(rt, limit=1)
+        task = pool.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        assert task.lost
+        assert pool.try_spawn(lambda: None) is None
+        deaf.release.set()
+        task._t.join(DUE)  # Private: its thread, until the function returned
+        after = pool.try_spawn(lambda: "next")
+        assert after is not None and after.wait(DUE) == "next"
+
+    def test_a_task_that_ends_frees_its_slot_before_a_wait_sees_the_end(
+        self, rt: Runtime
+    ) -> None:
+        pool = Pool(rt, limit=1)
+        assert pool.spawn(lambda: None).join(DUE)
+        assert pool.try_spawn(lambda: None) is not None
+
+
+class Swallows:
+    """An async function that swallows every interruption until released,
+    then returns "late"."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._released: asyncio.Event | None = None
+
+    async def run(self) -> str:
+        self._loop, self._released = asyncio.get_running_loop(), asyncio.Event()
+        self.entered.set()
+        while not self._released.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._released.wait()
+        return "late"
+
+    def release(self) -> None:
+        if self._loop is not None and self._released is not None:
+            with contextlib.suppress(RuntimeError):  # its loop has stopped
+                self._loop.call_soon_threadsafe(self._released.set)
+
+
+@pytest.fixture
+def swallows() -> Iterator[Swallows]:
+    """A function no hard stop ends, released as the test ends."""
+    fn = Swallows()
+    yield fn
+    fn.release()
+
+
+class TestAnAsyncTaskLost:
+    """One still running after its hard stop is lost, as a thread is."""
+
+    @pytest.fixture
+    def rt(self) -> Iterator[Runtime]:
+        """A runtime whose hard stops are given no time: what one did not
+        end at once is lost."""
+        runtime = Runtime(MagicMock(), Config(kill_timeout=0))
+        runtime.start()
+        yield runtime
+        runtime.shutdown()
+
+    def test_one_that_swallows_its_kill_has_ended_with_a_lost_error(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        task = rt.spawn(swallows.run, name="deaf")
+        assert swallows.entered.wait(DUE)
+        assert task.kill().join(DUE)
+        assert task.lost and not task.alive()
+        with pytest.raises(TaskLostError):
+            task.wait(0)
+        rt.lg.warning.assert_called_once_with(
+            "task lost", extra={"task_id": task.id, "task_name": "deaf"}
+        )
+
+    def test_its_done_channel_gets_its_end_then_how_its_call_ended(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(swallows.run, name="deaf", done=done)
+        assert swallows.entered.wait(DUE)
+        task.kill()
+        end = done.recv(DUE)
+        assert end.task_id == task.id and isinstance(end.error, TaskLostError)
+        swallows.release()
+        late = done.recv(DUE)
+        assert (late.task_id, late.result) == (task.id, "late")
+
+    def test_flush_loses_it_and_raises_for_nothing(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        task = rt.spawn(swallows.run, name="deaf")
+        assert swallows.entered.wait(DUE)
+        task.cancel()
+        rt.flush(0)
+        assert task.lost and not task.alive()
+        rt.lg.warning.assert_called_once_with(
+            "task lost", extra={"task_id": task.id, "task_name": "deaf"}
+        )
+        rt.flush(0)  # nothing left of it
+        rt.lg.warning.assert_called_once()
+
+    def test_shutdown_loses_it_and_raises_for_nothing(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        task = rt.spawn(swallows.run)
+        assert swallows.entered.wait(DUE)
+        rt.shutdown(0)
+        assert task.lost
+        with pytest.raises(RuntimeError, match="runtime is not running"):
+            rt.spawn(swallows.run)
+
+    def test_a_scope_lets_go_of_it(self, rt: Runtime, swallows: Swallows) -> None:
+        with Scope(rt, timeout=0) as scope:
+            task = scope.spawn(swallows.run)
+            assert swallows.entered.wait(DUE)
+        assert task.join(DUE)
+        assert task.lost and scope.tasks == ()
+
+
+class TestATaskItsHardStopEnded:
+    def test_it_is_not_lost(self, rt: Runtime) -> None:
+        """The settle time passes for none that ended within it."""
+        entered = threading.Event()
+
+        async def parks() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        task = rt.spawn(parks)
+        assert entered.wait(DUE)
+        assert task.kill().join(DUE)
+        assert not task.lost
+        with pytest.raises(StoppedError):
+            task.wait(0)
+        rt.lg.warning.assert_not_called()
+
+
+def test_the_lost_error_names_its_task_across_a_pickle() -> None:
+    error = pickle.loads(pickle.dumps(TaskLostError(7)))
+    assert error.task_id == 7
+    assert str(error) == "task 7 was lost: still running after its hard stop"

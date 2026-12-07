@@ -31,3 +31,17 @@ class ProcessExitError(Exception):
     def __str__(self) -> str:
         """``task 7's process exited with code -9``."""
         return f"task {self.task_id}'s process exited with code {self.exitcode}"
+
+
+class TaskLostError(Exception):
+    """A task was still running after its hard stop, and the runtime let go
+    of it: what Task.wait() raises for it, and its TaskDone carries. Its
+    function runs on, and the runtime waits for it no more."""
+
+    def __init__(self, task_id: int) -> None:
+        super().__init__(task_id)  # in args: pickling passes it back
+        self.task_id = task_id
+
+    def __str__(self) -> str:
+        """``task 7 was lost: still running after its hard stop``."""
+        return f"task {self.task_id} was lost: still running after its hard stop"

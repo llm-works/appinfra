@@ -31,9 +31,8 @@ For API stability guarantees and deprecation policy, see
 - `Runtime`: `spawn()` takes services in any order, from any thread, and runs each once its
   `depends_on` run: on a shared event loop, a thread, or a process of its own (`isolate=True`).
   `ready()` waits for health, `stop_service()` stops one; `shutdown()` goes in reverse start order
-  and raises `TaskStopError` for a task its hard stop did not end (`ashutdown()` and `async with`
-  in a coroutine). A service on a thread still running after its stop's timeout ends `LOST`:
-  logged, left to itself, and never restarted.
+  (`ashutdown()` and `async with` in a coroutine). A service on a thread still running after
+  its stop's timeout ends `LOST`: logged, left to itself, and never restarted.
   Each service is one task running `setup()`, `run()` and `teardown()` in turn, under the same
   rules whether on a thread, the loop or in a process. What a run
   returns by itself is its result, `Runner.result()` / `aresult()` once it has left. A running
@@ -48,10 +47,10 @@ For API stability guarantees and deprecation policy, see
   `this_task()`, `StopToken`,
   `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
-  stop; nothing interrupts a thread, which is declared lost),
-  `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
-  `TaskStopError` for those still running; a thread still running is left to itself and
-  declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,
+  stop; one still running after it, as a thread is, is declared lost, `Task.lost`: it has
+  ended for the runtime, with a `TaskLostError`, and is left running),
+  `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, and loses those
+  still running), `Runtime.shutdown()` (tells every task, flushes,
   closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
   `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;

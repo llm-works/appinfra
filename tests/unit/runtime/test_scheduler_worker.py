@@ -21,6 +21,7 @@ from appinfra.runtime import (
     StoppedError,
     StopToken,
     TaskDone,
+    TaskLostError,
     WorkerInfo,
 )
 from appinfra.runtime.scheduler import worker
@@ -320,10 +321,16 @@ def follower(spawner: MagicMock) -> Coroutine[Any, Any, None]:
     return cast(Coroutine[Any, Any, None], fn(*args))
 
 
-def job_task(running: MagicMock) -> asyncio.Future[Any]:
+class JobTask(asyncio.Future):  # type: ignore[type-arg]
+    """A job's task as the worker awaits it: a future, lost or not."""
+
+    lost = False
+
+
+def job_task(running: MagicMock) -> JobTask:
     """On a loop: the task the follower spawns for its job, a future that
     ends once set."""
-    task: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    task = JobTask()
     running.spawn.return_value = task
     return task
 
@@ -372,6 +379,24 @@ class TestFollowedJobs:
         asyncio.run(run())
         assert events.asend.mock_calls == [call((worker.DONE, 7, "done", None))]
         assert end_errors(ends) == [stop]
+
+    @pytest.mark.parametrize("lost", [True, False])
+    def test_only_a_job_whose_task_was_lost_is_reported_lost(self, lost: bool) -> None:
+        """Not one that raises a TaskLostError, some other task's."""
+        sync, running, events, _ = sync_jobs()
+        events.asend = AsyncMock()
+        spawner = followed(sync)
+        error = TaskLostError(3)
+
+        async def run() -> None:
+            job = job_task(running)
+            job.lost = lost
+            job.set_exception(error)
+            await asyncio.wait_for(follower(spawner), DUE)
+
+        asyncio.run(run())
+        report = (worker.LOST, 7) if lost else (worker.DONE, 7, None, error)
+        assert events.asend.mock_calls == [call(report)]
 
     def test_a_follower_cancelled_as_it_awaits_still_counts_its_job(self) -> None:
         """Its own cancel ends it before the job does: the job is counted as

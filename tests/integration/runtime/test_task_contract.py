@@ -26,6 +26,7 @@ from appinfra.runtime import (
     StopToken,
     Task,
     TaskDone,
+    TaskLostError,
     this_task,
     uninterrupted,
 )
@@ -408,24 +409,29 @@ class TestKill:
         assert task.wait(DUE) == "finished"
 
     def test_a_function_on_a_thread_is_lost(self, rt: Runtime) -> None:
-        """Nothing is raised in it: its token is stopped, it is declared lost
-        at once, and it runs on until it returns by itself."""
+        """Nothing is raised in it: its token is stopped, and it is declared
+        lost at once. It has ended then, whatever it goes on to return."""
         entered, release = threading.Event(), threading.Event()
+        told: list[bool] = []
 
         def deaf() -> str:
             entered.set()
             release.wait()
-            return "finished" if this_task().token.is_set() else "not told"
+            told.append(this_task().token.is_set())
+            return "finished"
 
         task = rt.spawn(deaf)
         assert entered.wait(DUE)
         try:
             task.kill()
             assert task.lost
-            assert task.join(0) is False
+            assert task.join(0) is True
         finally:
             release.set()
-        assert task.wait(DUE) == "finished"
+        task._t.join(DUE)  # Private: its thread, until the function returned
+        assert told == [True]
+        with pytest.raises(TaskLostError):
+            task.wait(0)
 
     def test_it_interrupts_the_handling_of_a_cancel(self, async_ways: Ways) -> None:
         """A cancel reaches an async function once; a kill interrupts it
@@ -469,7 +475,7 @@ class TestShutdown:
         assert entered.wait(DUE)
         try:
             rt.shutdown(0)
-            assert task.lost and task.alive()
+            assert task.lost and not task.alive()
         finally:
             release.set()
         assert task.join(DUE)

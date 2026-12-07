@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import inspect
 import itertools
 import pickle
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
-from ..chan import Chan
+from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
 from ..core.args import _lg_suffix
 from ..core.loop import was_killed
@@ -33,6 +34,7 @@ from .worker import (
     CANCEL,
     DONE,
     KILL,
+    LOST,
     READY,
     TOLD_CANCEL,
     TOLD_KILL,
@@ -143,7 +145,8 @@ class Scheduler:
         """Run *fn*(*args*) as a job in a worker, and return its Task.
 
         The Task's cancel() stops the job and its kill() hard-stops it; it
-        ends with the job's outcome. *name*, *token* and *done* are as for
+        ends with the job's outcome. A job lost by its kill keeps its slot,
+        and its worker takes no more jobs: see Task.lost. *name*, *token* and *done* are as for
         Runtime.spawn(). With *process*, the job gets a worker process of
         its own, outside the policy's max_workers, which kill() kills.
         *derive_lg* is the suffix of the job's logger below its worker's.
@@ -157,7 +160,16 @@ class Scheduler:
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
-        return self._rt.spawn(self._run, job, name=name, token=token, done=done)
+        task = self._rt.spawn(self._run, job, name=name, token=token, done=done)
+        task.on_end(functools.partial(self._task_ended, task, job.id))
+        return task
+
+    def _task_ended(self, task: Task, jid: int, _: TaskDone) -> None:
+        """*task*, job *jid*'s, ended, on any thread: one that was lost is the
+        serving task's to act on."""
+        if task.lost:
+            with contextlib.suppress(ClosedError):  # drained: no worker is left
+                self._events.send((LOST, jid), timeout=0)
 
     def load(self) -> Load:
         """The jobs waiting and the live workers, as last seen on the loop."""
@@ -399,6 +411,8 @@ class Scheduler:
         elif event[0] == DONE:
             _, jid, result, error = event
             self._job_done(jid, result, error)
+        elif event[0] == LOST:
+            self._job_lost(event[1])
         if not self._down:
             self._dispatch()
 
@@ -428,11 +442,13 @@ class Scheduler:
         w = self._workers.get(job.worker) if job.worker is not None else None
         if w is not None:
             w.jobs.discard(jid)
+            w.lost.discard(jid)
             w.running[job.lane] -= 1
             if not any(w.running.values()):
                 w.idle_since = time.monotonic()
             if w.dedicated_job is not None:
                 self._close(w)
+            self._kill_if_only_lost(w)
         self._lg.trace(
             "job ended",
             extra={
@@ -442,6 +458,23 @@ class Scheduler:
             },
         )
         self._finish(job, result, error)
+
+    def _job_lost(self, jid: int) -> None:
+        """Job *jid* was lost, and runs on in its worker: it keeps its slot,
+        and the worker is retired, and killed once its other jobs have ended."""
+        job = self._jobs.get(jid)
+        w = None if job is None or job.worker is None else self._workers.get(job.worker)
+        if w is None or jid in w.lost:
+            return
+        w.lost.add(jid)
+        self._lg.warning("job lost", extra={"job": jid, "worker": w.id})
+        self._close(w)
+        self._kill_if_only_lost(w)
+
+    def _kill_if_only_lost(self, w: _Worker) -> None:
+        """Kill *w* if lost jobs are all it still runs: nothing else ends them."""
+        if w.lost and w.jobs <= w.lost:
+            w.task.kill()
 
     def _worker_ended(self, end: TaskDone) -> None:
         """Fail the ended worker's unfinished jobs; raise _WorkersNeverReadyError

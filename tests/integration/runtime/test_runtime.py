@@ -12,7 +12,7 @@ import time
 import traceback
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock, call
 
 import pytest
 
@@ -25,7 +25,7 @@ from appinfra.runtime import (
     StopToken,
     Task,
     TaskDone,
-    TaskStopError,
+    TaskLostError,
     this_task,
     uninterrupted,
 )
@@ -147,6 +147,40 @@ class IgnoresItsToken:
 
 def _boom() -> None:
     raise ValueError("boom")
+
+
+class _HeldReport:
+    """An end function that holds its task's end report until *release*."""
+
+    def __init__(self) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def __call__(self, _: TaskDone) -> None:
+        self.entered.set()
+        self.release.wait(10.0)
+
+    def release_as_waited_for(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Release it once *rt*'s shutdown waits for it, or has closed *rt*."""
+        wait_for, close = rt._reported.wait_for, rt._close  # Private
+
+        def waiting(*args: object) -> bool:
+            self.release.set()
+            return wait_for(*args)
+
+        def closing(deadline: float) -> None:
+            close(deadline)
+            self.release.set()  # the failure path: too late for its end
+
+        monkeypatch.setattr(rt._reported, "wait_for", waiting)
+        monkeypatch.setattr(rt, "_close", closing)
+
+
+def _dropped(t: Task) -> object:
+    """The warning that *t*'s end was dropped."""
+    extra = {"task_id": t.id, "task_name": t.name, "exception": ANY}
+    return call("task end not delivered", extra=extra)
 
 
 class _Held:
@@ -1378,17 +1412,17 @@ class TestSpawnHooks:
     ):
         """Scheduled past the host's gate, its send would start after the loop
         took the tasks to cancel, and outlive the loop. The loop is held, so
-        its stop is under way when the task ends, one the shutdown gave up
-        on; the send is never scheduled."""
-        sends: list[tuple] = []
-        monkeypatch.setattr(Runtime, "_send_later", lambda _, *a: sends.append(a))
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        rt, done, finish = Runtime(MagicMock()), Chan[TaskDone](1), threading.Event()
+        its stop is under way when the lost task's call ends: its loss was
+        scheduled before that, and this end's send never is."""
+        ends: list[TaskDone] = []
+        monkeypatch.setattr(Runtime, "_send_later", lambda *a: ends.append(a[-1]))
+        rt, finish = Runtime(MagicMock(), Config(kill_timeout=0)), threading.Event()
+        done = Chan[TaskDone](1)
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         t = rt.spawn(finish.wait, 10.0, done=done)  # ends when told, not on stop
-        release = _hold_loop(rt)
-        stopper = threading.Thread(target=rt._shutdown, args=(0,))
+        release, loop_thread = _hold_loop(rt), rt._host._thread  # Private
+        stopper = threading.Thread(target=rt.shutdown, args=(0,))
         stopper.start()
         try:
             assert _wait_until(lambda: rt._host._closing)  # Private: its stop begun
@@ -1397,7 +1431,156 @@ class TestSpawnHooks:
         finally:
             release.set()
             stopper.join(10.0)
-        assert sends == []
+        loop_thread.join(10.0)  # it has run all it was given
+        assert not loop_thread.is_alive()
+        assert [type(end.error) for end in ends] == [TaskLostError]
+
+    def test_shutdown_waits_for_an_end_still_waiting_for_room(self):
+        """A task its stop ended finds its channel full: the loop is kept,
+        within the shutdown's timeout, until that end is sent."""
+        rt, done, waits = Runtime(MagicMock()), Chan[TaskDone](1), WaitsForStop()
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        t = rt.spawn(waits, done=done)
+        assert waits.entered.wait(5.0)
+        stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
+        stopper.start()
+        try:
+            assert _wait_until(lambda: rt._sending)  # Private: it waits for room
+            assert done.recv(timeout=5.0).task_id == 0
+            assert done.recv(timeout=5.0).task_id == t.id
+        finally:
+            done.close()  # the failure path: no send is left waiting
+            stopper.join(10.0)
+        assert not stopper.is_alive()
+
+    def test_shutdown_gives_up_on_an_end_nobody_makes_room_for(self):
+        """At its timeout: the runtime is closed, and the end is dropped."""
+        rt, done, waits = Runtime(MagicMock()), Chan[TaskDone](1), WaitsForStop()
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        rt.spawn(waits, done=done)
+        assert waits.entered.wait(5.0)
+        rt.shutdown(0)
+        # Out of time, it does not wait for the loop, which drops the end
+        if (loop_thread := rt._host._thread) is not None:  # Private
+            loop_thread.join(5.0)
+            assert not loop_thread.is_alive()
+        assert done.recv(timeout=5.0).task_id == 0
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
+    def test_the_ends_a_shutdown_gives_up_on_are_logged(self):
+        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt.start()
+        for _ in range(3):
+            assert rt.spawn(int, done=done).join(5.0)
+        assert _wait_until(lambda: len(rt._sending) == 2)  # Private: for room
+        rt.shutdown(0)
+        assert lg.warning.mock_calls == [
+            call("task ends not delivered", extra={"count": 2})
+        ]
+
+    def test_a_shutdown_that_delivers_every_end_logs_nothing(self):
+        done = Chan[TaskDone](1)
+        with Runtime(lg := MagicMock()) as rt:
+            assert rt.spawn(int, done=done).join(5.0)
+        assert lg.warning.mock_calls == []
+
+    @pytest.mark.parametrize("lost", [False, True], ids=["ended", "lost"])
+    def test_shutdown_waits_for_an_end_still_being_reported(self, monkeypatch, lost):
+        """One whose end function runs: it is not on its way to the full
+        channel yet, and its task is the runtime's no more."""
+        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        finish, reporting = threading.Event(), _HeldReport()
+        t = rt.spawn(finish.wait, 10.0, done=done)
+        t.on_end(reporting)
+        threading.Thread(target=t.kill if lost else finish.set).start()
+        assert reporting.entered.wait(5.0)
+        reporting.release_as_waited_for(rt, monkeypatch)
+        stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
+        stopper.start()
+        try:
+            assert _wait_until(lambda: rt._sending)  # Private: it waits for room
+            assert done.recv(timeout=5.0).task_id == 0
+            assert done.recv(timeout=5.0).task_id == t.id
+        finally:
+            done.close()  # the failure path: no send is left waiting
+            stopper.join(10.0)
+            finish.set()  # not before: a lost task's second end could be counted
+        assert not stopper.is_alive()
+        assert call("task ends not delivered", extra=ANY) not in lg.warning.mock_calls
+
+    def test_shutdown_waits_for_an_end_that_comes_as_it_waits(self):
+        """A lost task's second one, behind the first in a full channel."""
+        rt, done, fn = Runtime(MagicMock()), Chan[TaskDone](1), IgnoresItsToken()
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        t = rt.spawn(fn, done=done)
+        assert fn.entered.wait(5.0)
+        t.kill()
+        assert _wait_until(lambda: len(rt._sending) == 1)  # Private: for room
+        stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
+        stopper.start()
+        try:
+            assert _wait_until(lambda: rt._closing)  # Private: it waits
+            fn.release.set()
+            assert _wait_until(lambda: len(rt._sending) == 2)
+            assert done.recv(timeout=5.0).task_id == 0
+            assert _wait_until(lambda: len(rt._sending) == 1)  # the first is sent
+            assert isinstance(done.recv(timeout=5.0).error, TaskLostError)
+            assert done.recv(timeout=5.0).overdue is not None
+        finally:
+            fn.release.set()
+            done.close()  # the failure path: no send is left waiting
+            stopper.join(10.0)
+        assert not stopper.is_alive()
+
+    @pytest.mark.parametrize("full", [False, True], ids=["room", "full"])
+    def test_an_end_reported_after_the_shutdown_is_logged_if_dropped(self, full):
+        """Sent at once if its channel has room; the loop that would wait for
+        room is closed."""
+        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt.start()
+        if full:
+            done.send(TaskDone(0, None, None, None))
+        finish, reporting = threading.Event(), _HeldReport()
+        t = rt.spawn(finish.wait, 10.0, name="slow", done=done)
+        t.on_end(reporting)
+        finish.set()
+        assert reporting.entered.wait(5.0)
+        try:
+            rt.shutdown(0)
+            assert lg.warning.mock_calls == []
+        finally:
+            reporting.release.set()
+        assert t._t.join(5.0)  # Private: its thread, until it has reported
+        assert lg.warning.mock_calls == ([_dropped(t)] if full else [])
+        assert done.recv(timeout=0).task_id == (0 if full else t.id)
+
+    @pytest.mark.parametrize("full", [False, True], ids=["room", "full"])
+    def test_an_end_function_can_shut_down(self, full):
+        """It does not wait for the end it is itself called for, which is
+        reported after."""
+        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt.start()
+        if full:
+            done.send(TaskDone(0, None, None, None))
+        release, shut = threading.Event(), threading.Event()
+        t = rt.spawn(release.wait, 10.0, name="last", done=done)
+
+        def shut_down(_: TaskDone) -> None:
+            rt.shutdown(30.0)
+            shut.set()
+
+        t.on_end(shut_down)
+        release.set()
+        assert shut.wait(5.0)
+        assert t._t.join(5.0)  # Private: its thread, until it has reported
+        assert lg.warning.mock_calls == ([_dropped(t)] if full else [])
+        assert done.recv(timeout=0).task_id == (0 if full else t.id)
 
     def test_stop_sends_the_end_of_each_task_it_ends(self):
         parked, waits = Parked(), WaitsForStop()
@@ -1701,7 +1884,7 @@ class TestKillInterrupted:
 
 class TestFlush:
     """flush() waits for the tasks told to stop, hard-stops those still
-    running, and raises for those the hard stop did not end."""
+    running, and loses those the hard stop did not end."""
 
     def test_a_task_that_complies_is_waited_for(self, rt: Runtime) -> None:
         entered = threading.Event()
@@ -1731,20 +1914,20 @@ class TestFlush:
         """It ended as it was given up on: it is not flagged, and nothing is logged."""
         t = rt.spawn(lambda: None)  # a plain function: on a thread
         assert t.join(5.0)
-        assert t._rt._lose(t._t) is False  # Private: the runtime's lose step
+        rt._lose(t._t)  # Private: the runtime's lose step
         assert not t.lost
         rt.lg.warning.assert_not_called()
 
     def test_a_thread_still_running_is_lost(self, rt: Runtime) -> None:
-        """Nothing ends a thread: it is left running, leaves the runtime, and
-        is logged; flush() raises for none, and a second one finds none."""
+        """Nothing ends a thread: it is left running, has ended for the runtime,
+        and is logged; flush() raises for none, and a second one finds none."""
         fn = IgnoresItsToken()
         t = rt.spawn(fn, name="deaf")
         assert fn.entered.wait(5.0)
         t.cancel()
         try:
             rt.flush(0)
-            assert t.lost and t.alive()
+            assert t.lost and not t.alive()
             rt.lg.warning.assert_called_once_with(
                 "task lost", extra={"task_id": t.id, "task_name": "deaf"}
             )
@@ -1762,7 +1945,7 @@ class TestFlush:
         assert fn.entered.wait(5.0)
         try:
             t.cancel().kill()
-            assert t.lost and t.alive()
+            assert t.lost and not t.alive()
             rt.lg.warning.assert_called_once_with(
                 "task lost", extra={"task_id": t.id, "task_name": "deaf"}
             )
@@ -1780,15 +1963,12 @@ class TestFlush:
         fn = IgnoresItsToken()
         t = rt.spawn(fn, name="deaf")
         assert fn.entered.wait(5.0)
-        lost = threading.Event()
-        rt.lg.warning.side_effect = lambda *_, **__: lost.set()
         try:
             t.cancel()._kill_after(0)  # Private: the delayed kill
-            assert lost.wait(5.0)
-            assert t.lost and t.alive()
+            assert t.join(5.0)
+            assert t.lost and not t.alive()
         finally:
             fn.release.set()
-        assert t.join(5.0)
 
     def test_a_task_not_told_to_stop_is_left_alone(self, rt: Runtime) -> None:
         parked = Parked()
@@ -1797,24 +1977,6 @@ class TestFlush:
         rt.flush(0)
         assert t.alive()
         assert not parked.cancelled
-
-    def test_a_task_the_hard_stop_did_not_end_is_raised_for(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """TaskStopError carries the tasks and names them."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        swallows = Swallows()
-        t = rt.spawn(swallows.run, name="deaf")
-        assert swallows.entered.wait(5.0)
-        t.cancel()
-        with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
-            rt.flush(0)
-        try:
-            rt.flush(0)
-        except TaskStopError as e:
-            assert [task.id for task in e.tasks] == [t.id]
-        swallows.release = True
-        assert t.kill().join(5.0)
 
     def test_it_refuses_a_negative_timeout(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="timeout must not be negative"):
@@ -1829,7 +1991,7 @@ class TestFlush:
 
 
 # A runtime whose shutdown, called without a timeout, hard-stops at once
-_SHORT_STOP = Config(stop_timeout=0.01)
+_SHORT_STOP = Config(stop_timeout=0.01, kill_timeout=0)
 
 
 class TestShutdown:
@@ -1857,39 +2019,21 @@ class TestShutdown:
             "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
         )
 
-    def test_a_task_its_hard_stop_did_not_end_is_raised_for(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Once the runtime is closed all the same."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        swallows = Swallows()
-        t = rt.spawn(swallows.run, name="deaf")
-        assert swallows.entered.wait(5.0)
-        with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
-            rt.shutdown(0)
-        with pytest.raises(RuntimeError, match="runtime is not running"):
-            rt.spawn(_returns_on_its_stop, threading.Event())
-
     def test_a_second_one_returns_at_once(self, rt: Runtime) -> None:
         rt.shutdown(0)
         rt.shutdown(0)
 
-    def test_leaving_the_with_block_shuts_down(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """And raises for a task that did not stop, as shutdown() does."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+    def test_leaving_the_with_block_shuts_down(self) -> None:
+        """And loses a task that did not stop, as shutdown() does."""
         swallows = Swallows()
-        with pytest.raises(TaskStopError), Runtime(MagicMock(), _SHORT_STOP) as rt:
-            rt.spawn(swallows.run)
+        with Runtime(MagicMock(), _SHORT_STOP) as rt:
+            t = rt.spawn(swallows.run)
             assert swallows.entered.wait(5.0)
+        assert t.lost
 
-    def test_an_error_leaving_the_with_block_goes_through(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_an_error_leaving_the_with_block_goes_through(self) -> None:
         """The block's own error is the one raised: a task that did not stop
-        is only logged."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        is lost all the same."""
         swallows = Swallows()
         lg = MagicMock()
         with (
@@ -1900,7 +2044,7 @@ class TestShutdown:
             assert swallows.entered.wait(5.0)
             raise ValueError("the block's")
         lg.warning.assert_called_once_with(
-            "task did not stop", extra={"task_id": t.id, "task_name": "deaf"}
+            "task lost", extra={"task_id": t.id, "task_name": "deaf"}
         )
 
 
@@ -2078,17 +2222,15 @@ class TestStop:
         loop_waits: list[float | None] = []
         with FakeClock(modules=STOP_CLOCKS) as clock:
 
-            def thread_join(task: _ThreadTask, timeout: float | None = None) -> bool:
+            def ends_within(task: _ThreadTask | _LoopTask, timeout: float) -> bool:
+                if isinstance(task, _LoopTask):
+                    loop_waits.append(timeout)
+                    return True
                 thread_waits.append(timeout)
-                clock.sleep(timeout or 0.0)
+                clock.sleep(timeout)
                 return False  # still running: the budget is used up
 
-            def loop_join(task: _LoopTask, timeout: float | None = None) -> bool:
-                loop_waits.append(timeout)
-                return True
-
-            monkeypatch.setattr(_ThreadTask, "join", thread_join)
-            monkeypatch.setattr(_LoopTask, "join", loop_join)
+            monkeypatch.setattr(rt, "_ends_within", ends_within)  # Private: the wait
             try:
                 rt.shutdown(timeout=1.0)
             finally:

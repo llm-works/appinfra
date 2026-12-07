@@ -23,11 +23,10 @@ from .core.task import (
     TaskDone,
     TaskKind,
     TaskProcess,
-    TaskStopError,
     this_task,
 )
 from .core.uninterrupted import uninterrupted
-from .errors import NotRunningError, ProcessExitError, StoppedError
+from .errors import NotRunningError, ProcessExitError, StoppedError, TaskLostError
 from .factory import Factory
 from .group import Group
 from .lazy import Lazy
@@ -74,8 +73,8 @@ __all__ = [
     "TaskContext",
     "TaskDone",
     "TaskKind",
+    "TaskLostError",
     "TaskProcess",
-    "TaskStopError",
     "aselect",
     "process_context",
     "select",

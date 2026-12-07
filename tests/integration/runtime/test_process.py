@@ -35,7 +35,7 @@ from appinfra.runtime import (
     StopToken,
     TaskDone,
     TaskKind,
-    TaskStopError,
+    TaskLostError,
     this_task,
 )
 from appinfra.runtime.chan import ClosedError
@@ -523,11 +523,12 @@ class TestStop:
             t = rt.spawn(ignores_everything, started, process=True)
             assert held.wait(30.0)  # the timeouts are the failure path
             assert started.wait(30.0)  # in its call, ignoring stop and SIGTERM
-            with pytest.raises(TaskStopError):  # not published: nothing to kill yet
-                rt.shutdown(timeout=0.1)  # forces the task before it is published
+            rt.shutdown(timeout=0.1)  # forces the task before it is published
+            assert t.lost  # not published: nothing to kill yet
+            with pytest.raises(TaskLostError):
+                t.wait(0)
             release.set()
-            with pytest.raises(StoppedError):
-                t.wait(timeout=10.0)
+            assert t._t.join(10.0)  # Private: its child, killed once published
         finally:
             release.set()
             for child in mp.active_children():  # a failing run leaves it running
@@ -545,11 +546,10 @@ class TestStop:
         try:
             t = rt.spawn(holds_its_argument, slow, process=True)
             assert slow.entered.wait(30.0)  # the timeout is the failure path
-            with pytest.raises(TaskStopError):  # not started: nothing to kill yet
-                rt.shutdown(timeout=0.1)  # gives up while start() still pickles
+            rt.shutdown(timeout=0.1)  # gives up while start() still pickles
+            assert t.lost  # not started: nothing to kill yet
             slow.release.set()
-            with pytest.raises(StoppedError):
-                t.wait(timeout=30.0)
+            assert t._t.join(30.0)  # Private: its child, killed once started
         finally:
             slow.release.set()
             for child in mp.active_children():  # a failing run leaves it running

@@ -75,7 +75,7 @@ class Runtime(_Runtime):
     def _atexit_stop(self) -> None:
         """At interpreter exit: shut down a runtime nothing shut down."""
         try:
-            self._shutdown_logging()
+            self.shutdown()
         except Exception as e:
             self._lg.warning("runtime shutdown at exit failed", extra={"exception": e})
 
@@ -155,12 +155,8 @@ class Runtime(_Runtime):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Shut the runtime down; left by an error, a task its hard stop did not
-        end is logged instead of raised for."""
-        if exc is None:
-            self.shutdown()
-        else:
-            self._shutdown_logging()
+        """Shut the runtime down."""
+        self.shutdown()
 
     async def __aenter__(self) -> Runtime:
         """Start the runtime."""
@@ -174,10 +170,7 @@ class Runtime(_Runtime):
         tb: TracebackType | None,
     ) -> None:
         """As __exit__(), in a coroutine: the event loop runs meanwhile."""
-        if exc is None:
-            await self.ashutdown()
-        else:
-            await self._ashutdown_logging()
+        await self.ashutdown()
 
 
 def process_context() -> BaseContext:
