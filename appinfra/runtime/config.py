@@ -61,20 +61,28 @@ class Config:
         process: How its process tasks start and log.
         stop_timeout: Seconds shutdown() and flush() wait for the tasks when
             called without a timeout.
+        kill_timeout: Seconds a task has to end after its hard stop, before
+            it is lost; a task on a thread is lost at once.
     """
 
     process: ProcessConfig = field(default_factory=ProcessConfig)
     stop_timeout: float = 5.0
+    kill_timeout: float = 1.0
 
     def __post_init__(self) -> None:
-        """Validate stop_timeout; ValueError unless a positive number of seconds."""
+        """Validate the timeouts; ValueError if one is invalid."""
         _check_positive("stop_timeout", self.stop_timeout)
+        if isinstance(self.kill_timeout, bool) or not 0 <= self.kill_timeout < math.inf:
+            raise ValueError(
+                "kill_timeout must be a finite number of seconds, 0 or more, "
+                f"not {self.kill_timeout!r}"
+            )
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:
         """The config a section gives, a key left out keeping its default.
 
-        stop_timeout is seconds, or a duration string such as "500ms" or "1m30s".
+        A timeout is seconds, or a duration string such as "500ms" or "1m30s".
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
@@ -82,10 +90,12 @@ class Config:
         _check_keys("runtime", section, {f.name for f in fields(cls)})
         process = section.get("process") or {}
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})
-        if "stop_timeout" not in section:
-            return cls(process=ProcessConfig(**process))
-        stop_timeout = _seconds("stop_timeout", section["stop_timeout"])
-        return cls(process=ProcessConfig(**process), stop_timeout=stop_timeout)
+        timeouts = {
+            name: _seconds(name, section[name])
+            for name in ("stop_timeout", "kill_timeout")
+            if name in section
+        }
+        return cls(process=ProcessConfig(**process), **timeouts)
 
 
 def _check_positive(name: str, value: float) -> None:

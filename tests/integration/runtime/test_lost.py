@@ -17,6 +17,7 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    Config,
     Group,
     Pool,
     Runtime,
@@ -267,15 +268,17 @@ def swallows() -> Iterator[Swallows]:
     fn.release()
 
 
-@pytest.fixture
-def no_settle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A hard stop is given no time: what it did not end at once is lost."""
-    monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.0)
-
-
-@pytest.mark.usefixtures("no_settle")
 class TestAnAsyncTaskLost:
     """One still running after its hard stop is lost, as a thread is."""
+
+    @pytest.fixture
+    def rt(self) -> Iterator[Runtime]:
+        """A runtime whose hard stops are given no time: what one did not
+        end at once is lost."""
+        runtime = Runtime(MagicMock(), Config(kill_timeout=0))
+        runtime.start()
+        yield runtime
+        runtime.shutdown()
 
     def test_one_that_swallows_its_kill_has_ended_with_a_lost_error(
         self, rt: Runtime, swallows: Swallows

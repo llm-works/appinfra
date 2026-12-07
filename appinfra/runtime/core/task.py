@@ -323,7 +323,7 @@ class Task:
         """The hard stop: stop the task's token and end its call; returns at once.
 
         A process is sent SIGKILL, and an async function is interrupted where
-        it awaits. One still running a second later is declared lost (see
+        it awaits. One still running kill_timeout later is declared lost (see
         lost); a function on a thread, which nothing interrupts, at once.
         Returns the task.
         """

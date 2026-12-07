@@ -1381,7 +1381,6 @@ class TestSpawnHooks:
         on; the send is never scheduled."""
         sends: list[tuple] = []
         monkeypatch.setattr(Runtime, "_send_later", lambda _, *a: sends.append(a))
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
         rt, done, finish = Runtime(MagicMock()), Chan[TaskDone](1), threading.Event()
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
@@ -1841,7 +1840,7 @@ class TestFlush:
 
 
 # A runtime whose shutdown, called without a timeout, hard-stops at once
-_SHORT_STOP = Config(stop_timeout=0.01)
+_SHORT_STOP = Config(stop_timeout=0.01, kill_timeout=0)
 
 
 class TestShutdown:
@@ -1873,23 +1872,17 @@ class TestShutdown:
         rt.shutdown(0)
         rt.shutdown(0)
 
-    def test_leaving_the_with_block_shuts_down(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_leaving_the_with_block_shuts_down(self) -> None:
         """And loses a task that did not stop, as shutdown() does."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.0)
         swallows = Swallows()
         with Runtime(MagicMock(), _SHORT_STOP) as rt:
             t = rt.spawn(swallows.run)
             assert swallows.entered.wait(5.0)
         assert t.lost
 
-    def test_an_error_leaving_the_with_block_goes_through(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_an_error_leaving_the_with_block_goes_through(self) -> None:
         """The block's own error is the one raised: a task that did not stop
         is lost all the same."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.0)
         swallows = Swallows()
         lg = MagicMock()
         with (

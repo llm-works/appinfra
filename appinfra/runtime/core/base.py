@@ -38,11 +38,6 @@ from .shutdown import IO_STOP_FLOOR, _unjoined
 from .task import Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
 
-# Seconds flush() gives a hard-stopped task to end: a killed process is reaped,
-# an interruption lands, well within it. One still running then intercepted
-# its hard stop
-KILL_SETTLE = 1.0
-
 # Seconds shutdown() waits at least for the ends still being sent, once its
 # budget is spent: one that crosses to another process arrives well within it
 SEND_FLOOR = 0.1
@@ -498,14 +493,15 @@ class _Runtime:
 
     def _flush(self, told: list[_Task], deadline: float) -> None:
         """Wait until *deadline* for *told*, then hard-stop those still running:
-        one still running KILL_SETTLE seconds later is lost, a thread at once."""
+        one still running the config's kill_timeout later is lost, a thread at
+        once."""
         # One lost meanwhile, by a kill, is not waited for either
         late = [t for t in _unjoined(told, deadline) if not t.lost]
         for t in late:
             t.hard_stop()
         threads = [t for t in late if t.kind is TaskKind.THREAD]
         others = [t for t in late if t.kind is not TaskKind.THREAD]
-        left = _unjoined(others, time.monotonic() + KILL_SETTLE)
+        left = _unjoined(others, time.monotonic() + self._config.kill_timeout)
         for t in others:
             if t not in left and not t.lost:
                 self._lg.warning(
@@ -535,8 +531,8 @@ class _Runtime:
         self._at_end(t, forget)
 
     def _kill(self, t: _Task) -> None:
-        """Task.kill(): hard-stop *t*. One still running KILL_SETTLE seconds
-        later is lost; a thread, which nothing ends, at once."""
+        """Task.kill(): hard-stop *t*. One still running the config's
+        kill_timeout later is lost; a thread, which nothing ends, at once."""
         t.hard_stop()
 
         def lose() -> None:
@@ -545,7 +541,7 @@ class _Runtime:
         if t.kind is TaskKind.THREAD:
             lose()
         else:  # once rt-io has stopped, shutdown() loses it
-            self._unless_ended(t, KILL_SETTLE, lose)
+            self._unless_ended(t, self._config.kill_timeout, lose)
 
     def _lose(self, t: _Task) -> bool:
         """Declare *t*, still running after its hard stop, lost: it has ended

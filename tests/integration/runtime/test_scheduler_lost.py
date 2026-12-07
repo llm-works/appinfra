@@ -16,28 +16,42 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from appinfra.log import LogConfig, LoggerFactory
+from appinfra.log import LogConfig, Logger, LoggerFactory
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
+    Config,
     Runtime,
     Scheduler,
-    SchedulerHooks,
     SchedulerPolicy,
     TaskDone,
     TaskLostError,
-    WorkerInfo,
 )
-from appinfra.runtime.core import base
+from appinfra.runtime.scheduler.worker import DONE
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
 
 
+def _lg() -> Logger:
+    """A real logger: it is carried into each worker, which a mock cannot be."""
+    return LoggerFactory.create_root(LogConfig.from_params(level="error"))
+
+
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    """A runtime with a real logger: it is carried into each worker."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="error")))
+    """A runtime, and so its workers', whose hard stops are given no time:
+    what one did not end at once is lost."""
+    runtime = Runtime(_lg(), Config(kill_timeout=0))
+    runtime.start()
+    yield runtime
+    runtime.shutdown(timeout=DUE)
+
+
+@pytest.fixture
+def patient_rt() -> Iterator[Runtime]:
+    """A runtime with the default kill_timeout: none is lost during a test."""
+    runtime = Runtime(_lg())
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -49,14 +63,6 @@ def gate() -> Iterator[Chan[None]]:
     chan: Chan[None] = Chan(None)
     yield chan
     chan.close()
-
-
-class NoSettle(SchedulerHooks):
-    """A worker whose hard stops are given no time: what one did not end at
-    once is lost."""
-
-    def on_worker_setup(self, worker: WorkerInfo) -> None:
-        base.KILL_SETTLE = 0.0
 
 
 # -- jobs: module level, so a worker imports them -----------------------------
@@ -151,10 +157,9 @@ class TestASyncJobLost:
         until(lambda: worker.id not in sched._workers)  # Private
 
     def test_its_done_channel_hears_how_its_function_ended_after_all(
-        self, rt: Runtime, gate: Chan[None], monkeypatch: pytest.MonkeyPatch
+        self, rt: Runtime, gate: Chan[None]
     ) -> None:
         """Its worker is kept by another job, so the function can return."""
-        monkeypatch.setattr(base, "KILL_SETTLE", 0.0)  # lost as it is killed
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
         done: Chan[TaskDone] = Chan(2)
@@ -173,12 +178,10 @@ class TestASyncJobLost:
 
 
 class TestAnAsyncJobLost:
-    def test_one_its_worker_reports_lost_retires_the_worker(
+    def test_its_worker_is_retired_and_ends_its_other_job_first(
         self, rt: Runtime, gate: Chan[None]
     ) -> None:
-        """Lost in its worker, where no hard stop is given time: the worker
-        says so, and is killed once its other job has ended."""
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), hooks=NoSettle())
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
         other = sched.spawn(aheld, report, gate)
         task = sched.spawn(swallows, report)
@@ -195,9 +198,27 @@ class TestAnAsyncJobLost:
     def test_one_alone_on_its_worker_ends_as_the_worker_is_killed(
         self, rt: Runtime
     ) -> None:
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), hooks=NoSettle())
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
         task = sched.spawn(swallows, report)
         worker_pid = report.recv(timeout=DUE)
         assert task.kill().join(DUE)
         assert sched.spawn(pid).wait(DUE) != worker_pid
+
+
+class TestALossTheWorkerReports:
+    def test_it_retires_the_worker_as_one_seen_here_does(
+        self, patient_rt: Runtime, gate: Chan[None]
+    ) -> None:
+        """The worker's report comes before the job's Task is lost here:
+        alone on its worker, the job ends as that worker is killed."""
+        sched = Scheduler(patient_rt, SchedulerPolicy(max_workers=1))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(deaf, report, gate)
+        report.recv(timeout=DUE)
+        (worker,) = sched._workers.values()  # Private
+        (jid,) = worker.jobs
+        sched._events.send((DONE, jid, None, TaskLostError(1)))  # Private
+        until(lambda: worker.id not in sched._workers)  # Private
+        assert worker.retiring and worker.lost == {jid}
+        assert task.join(DUE)

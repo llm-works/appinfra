@@ -31,7 +31,6 @@ from ..runtime import (
 from ..runtime import Config as TasksConfig
 from ..runtime import Runtime as Tasks
 from ..runtime.config import DEFAULT_CONFIG
-from ..runtime.core.base import KILL_SETTLE
 from ..runtime.core.uninterrupted import is_uninterrupted
 from .base import _SPAWNER, AsyncService, Service
 from .errors import CycleError, DependencyNotRunningError, HealthTimeoutError
@@ -175,7 +174,7 @@ class Runtime:
             each = tree.pop()
             task = each._task
             if task is not None and task.process is not None:
-                return KILL_SETTLE
+                return self._tasks.config.kill_timeout
             tree.extend(each.children)
         return 0.0
 

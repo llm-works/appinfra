@@ -200,7 +200,7 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running a second later is declared lost, a thread at once; returns the task |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
@@ -246,7 +246,8 @@ logged. The runtime is done with it then. If its function returns after all, a `
 gets a second `TaskDone` for it, with what it returned or raised; nothing else hears of that. A
 function that must be killable for certain is spawned with `process=True`.
 
-A task of another kind is lost the same way if it is still running a second after its hard stop:
+A task of another kind is lost the same way if it is still running the config's `kill_timeout`
+after its hard stop, 1 second unless set:
 an async function that swallows every interruption, or a process task whose child has not
 started yet, which is killed once it has.
 
@@ -463,14 +464,14 @@ its tasks' ends this way on a Chan of the parent.
 config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as `Task.kill()`
 does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
 once. A task its hard stop did not end is [lost](#the-task-handle), with a warning: a thread at
-once, any other a second later. Nothing is raised for it, and the runtime is closed all the
+once, any other `kill_timeout` later. Nothing is raised for it, and the runtime is closed all the
 same. Leaving a `with Runtime(lg) as rt:` block calls it. A runtime left running is shut down
 at interpreter exit, the same way.
 
 `Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
 keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then
 hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at once. A task that
-ended on its hard stop is logged as a warning. One still running a second after it is lost, a
+ended on its hard stop is logged as a warning. One still running `kill_timeout` after it is lost, a
 thread at once. Tasks not told to stop are left alone.
 
 Both block their caller, so both raise `RuntimeError` in a coroutine, on any event loop. There,
@@ -512,6 +513,7 @@ runtime:
       method: spawn   # forkserver or spawn
       logs: thread    # thread or rt-io
     stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
+    kill_timeout: 2s
 ```
 
 | Key | Default | Meaning |
@@ -520,6 +522,7 @@ runtime:
 | `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
 | `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
 | `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
+| `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
@@ -958,8 +961,8 @@ if __name__ == "__main__":
   kind: an interruption for a coroutine function; a plain function is told. A `process=True`
   job has its worker killed. A job no worker has yet ends at once. The `Task` ends once the
   function has
-- a job still running a second after its kill is [lost](#the-task-handle): its `Task` ends with
-  a `TaskLostError`, and a `job lost` warning is logged. The job keeps its slot, and its worker
+- a job still running `kill_timeout` after its kill is [lost](#the-task-handle): its `Task` ends
+  with a `TaskLostError`, and a `job lost` warning is logged. The job keeps its slot, and its worker
   takes no more jobs: it ends the other jobs it has, and is killed once the lost ones are all it
   still runs, at once if there is no other. A `done` channel then hears how the job ended after
   all: with its function's outcome, or with its worker
