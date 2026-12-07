@@ -413,12 +413,14 @@ class TestKindAndDetail:
         [
             (double, Target.LOCAL, TaskKind.THREAD),
             (returns_on_the_loop, Target.LOCAL, TaskKind.LOOP),
+            (double, Target.GLOBAL, TaskKind.THREAD),
+            (double, None, TaskKind.THREAD),
             (double, Target.ISOLATED, TaskKind.PROCESS),
         ],
-        ids=["thread", "loop", "process"],
+        ids=["thread", "loop", "global", "default", "process"],
     )
     def test_a_task_tells_its_kind(
-        self, rt: Runtime, fn: Any, target: Target, kind: TaskKind
+        self, rt: Runtime, fn: Any, target: Target | None, kind: TaskKind
     ) -> None:
         args = () if fn is returns_on_the_loop else (1,)
         task = rt.spawn(fn, *args, target=target)
@@ -740,8 +742,8 @@ def spawns_ids(count: int) -> list[int]:
     return [t.id for t in tasks]
 
 
-def spawns_a_process() -> None:
-    this_task().spawn(int, target=Target.ISOLATED)
+def spawns_with(target: Target) -> None:
+    this_task().spawn(int, target=target)
 
 
 class TestLocalRuntime:
@@ -795,8 +797,9 @@ class TestLocalRuntime:
         t = rt.spawn(thread_names, target=Target.ISOLATED)
         assert t.wait(timeout=30.0) == ["MainThread", "appinfra-rt-io"]
 
-    def test_a_child_starts_no_process(self, rt: Runtime) -> None:
-        t = rt.spawn(spawns_a_process, target=Target.ISOLATED)
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    def test_a_child_spawns_local_tasks_only(self, rt: Runtime, target: Target) -> None:
+        t = rt.spawn(spawns_with, target, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="only the root runtime"):
             t.wait(timeout=30.0)
 

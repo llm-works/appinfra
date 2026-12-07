@@ -218,10 +218,9 @@ class Ways:
         return pool.try_spawn(fn, *args, target=self.target)
 
     @property
-    def target(self) -> Target:
-        """The target of the way's tasks."""
-        isolated = self.way.endswith("-process")
-        return Target.ISOLATED if isolated else Target.LOCAL
+    def target(self) -> Target | None:
+        """The target of the way's tasks; None for its spawner's own."""
+        return Target.ISOLATED if self.way.endswith("-process") else None
 
     def spawner(self) -> Runtime | Scheduler:
         """What the way spawns on: the runtime, or its scheduler."""

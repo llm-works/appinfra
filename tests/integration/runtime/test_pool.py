@@ -101,7 +101,7 @@ class Refusing:
         raise RuntimeError("refused to spawn")
 
 
-class EmptyTarget:
+class EmptySpawner:
     """A spawner that is falsey, as one counting its tasks is with none; its
     spawn() fails, saying it was the one called."""
 
@@ -109,7 +109,7 @@ class EmptyTarget:
         return 0
 
     def spawn(self, fn: Callable[..., Any], *args: Any, **options: Any) -> Task:
-        raise RuntimeError("spawned on the target")
+        raise RuntimeError("spawned on that spawner")
 
 
 class TestLimit:
@@ -220,12 +220,12 @@ class TestSpawn:
         with pytest.raises(RuntimeError, match="refused to spawn"):
             pool.spawn(double, 1)
 
-    def test_a_falsey_target_is_still_the_target(self) -> None:
+    def test_a_falsey_spawner_named_by_on_is_used(self) -> None:
         """on= names the spawner whatever its truth value: one with no tasks,
         whose len() is 0, is used, not the pool's own."""
         pool = Pool(Refusing(), 1)
-        with pytest.raises(RuntimeError, match="spawned on the target"):
-            pool.try_spawn(double, 1, on=EmptyTarget())
+        with pytest.raises(RuntimeError, match="spawned on that spawner"):
+            pool.try_spawn(double, 1, on=EmptySpawner())
 
 
 class TestTrySpawn:

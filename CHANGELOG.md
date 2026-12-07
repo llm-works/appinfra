@@ -67,8 +67,8 @@ For API stability guarantees and deprecation policy, see
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(target=Target.ISOLATED)` gives a job a worker of its own, outside
   `max_workers`; `SchedulerHooks` are called in each worker, before its first job and after its
-  last), `Target` (where `spawn()` runs a task: `LOCAL`, or `ISOLATED` in a process of its
-  own),
+  last), `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where
+  the spawner puts it, `ISOLATED` in a process of its own),
   and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
   config. See `docs/api/runtime.md`.
 

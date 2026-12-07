@@ -29,6 +29,7 @@ class Target(enum.StrEnum):
     """Where spawn() runs a task."""
 
     LOCAL = "local"  # the caller's process: on its loop, or a thread
+    GLOBAL = "global"  # where the spawner puts it, in whichever process
     ISOLATED = "isolated"  # a process of its own
 
 
@@ -42,7 +43,7 @@ class Spawner(Protocol):
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task; as Runtime.spawn()."""
@@ -59,7 +60,7 @@ class _TokenSpawner(Spawner, Protocol):
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task, derived from *token*."""
@@ -95,14 +96,14 @@ class TaskContext:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
         The new task is a peer: this task's end or stop does not stop it,
         unless *token* is this task's. In a process task's child it stops
-        with the process task, and cannot be ISOLATED.
+        with the process task, and can only be LOCAL.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn().

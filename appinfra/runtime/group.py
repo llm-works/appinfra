@@ -55,7 +55,7 @@ class Group:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) in the group, waiting while *limit* tasks run.
@@ -87,7 +87,7 @@ class Group:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """spawn() for a coroutine, on any event loop.
@@ -118,7 +118,7 @@ class Group:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task | None:
         """spawn(), unless *limit* tasks run: then None, at once. It never waits."""

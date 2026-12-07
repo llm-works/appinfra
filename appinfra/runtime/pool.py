@@ -52,7 +52,7 @@ class Pool:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
         on: Spawner | None = None,
     ) -> Task:
@@ -76,7 +76,7 @@ class Pool:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
         on: Spawner | None = None,
     ) -> Task:
@@ -94,7 +94,7 @@ class Pool:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
         on: Spawner | None = None,
     ) -> Task | None:
@@ -112,7 +112,7 @@ class Pool:
         args: tuple[Any, ...],
         name: str | None,
         done: Chan[TaskDone] | None,
-        target: Target,
+        target: Target | None,
         derive_lg: str | None,
     ) -> Task:
         """Spawn the task a slot was taken for, *on* it or on the pool's

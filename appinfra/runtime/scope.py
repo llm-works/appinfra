@@ -122,7 +122,7 @@ class Scope:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        target: Target = Target.LOCAL,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) in the scope, as the spawner's spawn() does.

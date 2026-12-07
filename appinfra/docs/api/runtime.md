@@ -56,17 +56,18 @@ with Runtime(lg) as rt:
 ### Spawning
 
 ```python
-t = rt.spawn(
-    fn, *args, name=None, token=None, done=None, target=Target.LOCAL, derive_lg=None
-)
+t = rt.spawn(fn, *args, name=None, token=None, done=None, target=None, derive_lg=None)
 ```
 
 `target` says where the task runs:
 
 | `Target` | The task runs |
 |----------|---------------|
-| `LOCAL` | in the caller's process, the default |
+| `LOCAL` | in the caller's process; the default of a `Runtime` and `this_task()` |
+| `GLOBAL` | where the spawner puts it, in whichever process; the default of a [`Scheduler`](#scheduler), which picks a worker. On a `Runtime` it is `LOCAL` |
 | `ISOLATED` | in a process of its own |
+
+`None` is the spawner's default, and what is neither a `Target` nor `None` raises `TypeError`.
 
 Whether it is a coroutine or a thread there is the function's:
 
@@ -117,8 +118,9 @@ if __name__ == "__main__":
   thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
   from an `atexit` handler say, is dropped
 - `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
-  child's own, made on the first spawn; `Target.ISOLATED` raises, as only the root runtime
-  starts processes. Their ids come from the root's counter in ranges of
+  child's own, made on the first spawn; `Target.GLOBAL` and `Target.ISOLATED` raise
+  `RuntimeError`, as only the root runtime spawns outside the child. Their ids come from the
+  root's counter in ranges of
   [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
@@ -822,8 +824,8 @@ def versions_of(names: list[str]) -> list[str]:
     return g.wait(timeout=30.0)  # results in spawn order
 ```
 
-- `spawn(fn, *args, name=None, target=Target.LOCAL, derive_lg=None)` adds a task and returns
-  its `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
+- `spawn(fn, *args, name=None, target=None, derive_lg=None)` adds a task and returns its
+  `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
   instead of waiting, and `await aspawn()` is `spawn()` in a coroutine
 - `wait(timeout=None)` waits for every task and returns their results in spawn order; `await g`
   is the same in a coroutine, and `await asyncio.wait_for(g, timeout)` bounds it there: at the
@@ -869,8 +871,8 @@ def serve(listener: Listener) -> None:
             scope.spawn(handle, conn, name=conn.peer)
 ```
 
-- `spawn(fn, *args, name=None, done=None, target=Target.LOCAL, derive_lg=None)` spawns through
-  the spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
+  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
   waits, so a spawn racing a close is either refused or its task is waited for by the close. A
   task spawned once the owner is stopped is stopped from the start: its function is not called,
   and it ends with a `StoppedError`
@@ -918,13 +920,13 @@ tasks = [pool.spawn(fetch, url) for url in urls]  # waits while 8 run
 pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, target=Target.LOCAL, derive_lg=None)` has the spawner
-  spawn the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` has the spawner spawn
+  the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
   which is the backpressure. On an event loop's thread it raises `RuntimeError`: the wait would
   block the loop
 - `on=` names another spawner for that one call, once the slot is taken: one pool then bounds
   the tasks of several [scopes](#scope), `pool.spawn(handle, conn, on=scope)`, each task
-  ending with its own scope. A spawn the target refuses gives its slot back
+  ending with its own scope. A spawn that spawner refuses gives its slot back
 - `await aspawn(...)` is `spawn()` for a coroutine, on any event loop
 - `try_spawn(...)` never waits: it returns `None` at once if `limit` tasks run, and may be
   called from any thread
@@ -966,9 +968,11 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, token=None, done=None, target=Target.LOCAL, derive_lg=None)`
-  takes `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling
-  runtime: `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
+- `spawn(fn, *args, name=None, token=None, done=None, target=None, derive_lg=None)` takes
+  `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling
+  runtime: `wait()`, `await`, `done=` as any. A job is `Target.GLOBAL` unless told otherwise:
+  the policy picks its worker. `Target.LOCAL` raises `ValueError`, as a job never runs in the
+  scheduling process: `rt.spawn()` runs a task there. The job's logger with `derive_lg` is
   `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job is a
   peer of the task that spawned it and runs on past it, unless that task made the scheduler,
   which stops with it. `token=` is the token the job's derives from, as for `Runtime.spawn()`,
@@ -1145,7 +1149,7 @@ scheduler's decisions alone.
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
 | `Factory` | runtimes by name from a runtime section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
-| `Target` | where `spawn()` runs a task: `LOCAL`, `ISOLATED` |
+| `Target` | where `spawn()` runs a task: `LOCAL`, `GLOBAL`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |

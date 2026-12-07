@@ -385,7 +385,7 @@ class TestDeriveLg:
     """spawn(derive_lg=): the job's logger, below its worker's."""
 
     @pytest.mark.parametrize("fn", [lg_name, alg_name])
-    @pytest.mark.parametrize("target", [Target.LOCAL, Target.ISOLATED])
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
     def test_a_job_logs_under_its_suffix_below_its_workers(
         self, rt: Runtime, fn: Callable[..., Any], target: Target
     ) -> None:
@@ -416,6 +416,28 @@ class TestDeriveLg:
 class TestProcessJobs:
     """spawn(target=Target.ISOLATED): a worker process of the job's own, as
     Runtime.spawn(target=Target.ISOLATED) gives a task one, outside max_workers."""
+
+    def test_what_is_no_target_is_refused_at_the_spawn(self, rt: Runtime) -> None:
+        """As Runtime.spawn() refuses it: by the caller, before any worker."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="target must be a Target"):
+            sched.spawn(pid, target="isolated")  # type: ignore[arg-type]
+
+    def test_a_job_is_not_local(self, rt: Runtime) -> None:
+        """It runs in another process, always: LOCAL is refused."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(ValueError, match="LOCAL"):
+            sched.spawn(pid, target=Target.LOCAL)
+
+    def test_a_job_is_global_unless_told(self, rt: Runtime) -> None:
+        """Through a Pool too, which passes on that it was not told."""
+        sched = scheduler(rt, max_workers=1)
+        pids = {
+            sched.spawn(pid).wait(DUE),
+            sched.spawn(pid, target=Target.GLOBAL).wait(DUE),
+            Pool(sched, 1).spawn(pid).wait(DUE),
+        }
+        assert len(pids) == 1 and os.getpid() not in pids
 
     def test_it_starts_beyond_max_workers(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
@@ -968,7 +990,7 @@ class TestStop:
         spawn = rt.spawn
 
         def refuses_workers(
-            fn: Any, *args: Any, target: Target = Target.LOCAL, **kw: Any
+            fn: Any, *args: Any, target: Target | None = None, **kw: Any
         ) -> Any:
             if target is Target.ISOLATED:  # a worker: refused as by a shutdown
                 raise NotRunningError("runtime is not running")
@@ -1036,7 +1058,7 @@ class TestStop:
     # did once it was told to stop: the cases below
 
     @pytest.mark.parametrize(
-        "target", [Target.LOCAL, Target.ISOLATED], ids=["shared", "dedicated"]
+        "target", [Target.GLOBAL, Target.ISOLATED], ids=["shared", "dedicated"]
     )
     def test_stop_gives_the_result_of_a_function_that_returns(
         self, rt: Runtime, target: Target
