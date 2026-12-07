@@ -35,7 +35,7 @@ from .args import (
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
-from .task import Task, TaskDone, TaskKind, TaskStopError, _in_task, _Task
+from .task import Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
 
 # Seconds flush() gives a hard-stopped task to end: a killed process is reaped,
@@ -238,9 +238,8 @@ class _Runtime:
                 f"waiting for task {t.id} would block the event loop; "
                 "await task, or await task.ajoin()"
             )
-        if t.kind is not TaskKind.THREAD:
-            return t.join(timeout)
-        # Not its thread's join, which a task lost meanwhile would outlast
+        # Not the join of its thread, loop task or child, which a task lost
+        # meanwhile would outlast
         ended_now = threading.Event()
         forget = self._wake_when_ended(t, ended_now.set)
         try:
@@ -436,8 +435,9 @@ class _Runtime:
         Waits up to *timeout* seconds, the config's stop_timeout if None. Tasks
         not told to stop are left alone.
 
+        One a hard stop did not end is lost: see Task.lost.
+
         Raises:
-            TaskStopError: Naming the tasks their hard stop did not end.
             RuntimeError: If called in a coroutine, on any event loop.
         """
         _check_off_loop("flush")
@@ -447,37 +447,44 @@ class _Runtime:
             raise ValueError(f"timeout must not be negative: {timeout}")
         with self._lock:
             told = [t for t in self._tasks.values() if t.token.is_set()]
-        self._raise_for(self._flush(told, time.monotonic() + timeout))
+        self._flush(told, time.monotonic() + timeout)
 
     async def aflush(self, timeout: float | None = None) -> None:
         """flush(), on any event loop, which runs meanwhile."""
         await asyncio.to_thread(self.flush, timeout)
 
-    def _flush(self, told: list[_Task], deadline: float) -> list[_Task]:
-        """Wait until *deadline* for *told*. One on a thread still running then
-        is lost; the others are hard-stopped, and those still running
-        KILL_SETTLE seconds later are returned."""
+    def _flush(self, told: list[_Task], deadline: float) -> None:
+        """Wait until *deadline* for *told*, then hard-stop those still running:
+        one still running KILL_SETTLE seconds later is lost, a thread at once."""
         # One lost meanwhile, by a kill, is not waited for either
-        late = [t for t in _unjoined(told, deadline) if not (self._lose(t) or t.lost)]
+        late = [t for t in _unjoined(told, deadline) if not t.lost]
         for t in late:
             t.hard_stop()
-        left = _unjoined(late, time.monotonic() + KILL_SETTLE)
-        for t in late:
-            if t not in left:
+        threads = [t for t in late if t.kind is TaskKind.THREAD]
+        others = [t for t in late if t.kind is not TaskKind.THREAD]
+        left = _unjoined(others, time.monotonic() + KILL_SETTLE)
+        for t in others:
+            if t not in left and not t.lost:
                 self._lg.warning(
                     "task ended by its hard stop",
                     extra={"task_id": t.id, "task_name": t.name},
                 )
-        return left
+        for t in [*threads, *left]:
+            self._lose(t)
 
     def _kill_after(self, t: _Task, timeout: float) -> None:
         """Task._kill_after(): kill *t* if still running *timeout* seconds on,
         on an rt-io timer, which a held loop does not delay. Dropped once rt-io
         has stopped: shutdown() hard-stops instead."""
+        self._unless_ended(t, timeout, functools.partial(self._kill, t))
+
+    def _unless_ended(self, t: _Task, delay: float, fn: Callable[[], None]) -> None:
+        """Call *fn* on rt-io *delay* seconds on, unless *t* has ended by then.
+        Dropped once rt-io has stopped."""
         io = self._io
         if io is None:
             return
-        timer = io.call_at(time.monotonic() + timeout, functools.partial(self._kill, t))
+        timer = io.call_at(time.monotonic() + delay, fn)
 
         def forget() -> None:
             timer.cancel()
@@ -485,18 +492,24 @@ class _Runtime:
         self._at_end(t, forget)
 
     def _kill(self, t: _Task) -> None:
-        """Task.kill(): hard-stop *t*; one on a thread still running is lost."""
+        """Task.kill(): hard-stop *t*. One still running KILL_SETTLE seconds
+        later is lost; a thread, which nothing ends, at once."""
         t.hard_stop()
-        self._lose(t)
+
+        def lose() -> None:
+            self._lose(t)
+
+        if t.kind is TaskKind.THREAD:
+            lose()
+        else:  # once rt-io has stopped, shutdown() loses it
+            self._unless_ended(t, KILL_SETTLE, lose)
 
     def _lose(self, t: _Task) -> bool:
-        """Declare *t* lost if it runs on a thread, which nothing can end: it
-        has ended for the runtime, with a TaskLostError, and its thread is left
-        running. False for any other."""
-        if t.kind is not TaskKind.THREAD:
-            return False
+        """Declare *t*, still running after its hard stop, lost: it has ended
+        for the runtime, with a TaskLostError, and its call is left running.
+        False for one that ended meanwhile, or is lost already."""
         with self._lock:
-            if self._tasks.pop(t.id, None) is not t:  # ended meanwhile, or lost
+            if self._tasks.pop(t.id, None) is not t:
                 return False
             t.lost = True
         self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
@@ -504,46 +517,17 @@ class _Runtime:
         self._report_end(t)
         return True
 
-    def _raise_for(self, left: list[_Task]) -> None:
-        """Raise TaskStopError for *left*, if there are any."""
-        if left:
-            raise TaskStopError(tuple(Task._of(self, t) for t in left))
-
     # -- shutdown -----------------------------------------------------------
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Tell every task to stop, flush(*timeout*), and close the runtime.
 
-        The runtime is closed whatever the tasks did. A second call returns at
-        once.
+        The runtime is closed whatever the tasks did, and one a hard stop did
+        not end is lost: see Task.lost. A second call returns at once.
 
         Raises:
-            TaskStopError: Naming the tasks their hard stop did not end.
             RuntimeError: If called in a coroutine, on any event loop.
         """
-        self._raise_for(self._shutdown(timeout))
-
-    async def ashutdown(self, timeout: float | None = None) -> None:
-        """shutdown(), on an event loop other than the runtime's, which runs meanwhile.
-
-        Raises:
-            TaskStopError: Naming the tasks their hard stop did not end.
-            RuntimeError: If called by a task on the runtime's own loop.
-        """
-        await asyncio.to_thread(self._off_own_loop().shutdown, timeout)
-
-    async def _ashutdown_logging(self) -> None:
-        """_shutdown_logging(), as ashutdown() is shutdown()."""
-        await asyncio.to_thread(self._off_own_loop()._shutdown_logging)
-
-    def _off_own_loop(self) -> _Runtime:
-        """This runtime; RuntimeError on its own loop, which its shutdown stops."""
-        if self._host.on_loop_thread():
-            raise RuntimeError("a task cannot await the shutdown of its own loop")
-        return self
-
-    def _shutdown(self, timeout: float | None) -> list[_Task]:
-        """shutdown(), returning the tasks left running instead of raising."""
         _check_off_loop("shutdown")
         if timeout is None:
             timeout = self._config.stop_timeout
@@ -552,15 +536,14 @@ class _Runtime:
         deadline = time.monotonic() + timeout
         with self._lock:
             if not self._started_runtime or self._closing:
-                return []
+                return
             self._closing = True
             running = list(self._tasks.values())
         self._on_close()
         interrupt: BaseException | None = None
-        left: list[_Task] = []
         try:
             interrupt = self._stop_tokens(running)
-            left = self._flush(running, deadline)
+            self._flush(running, deadline)
         finally:
             # A second shutdown() returns at once: the runtime is closed
             # whatever the stops and the flush raised
@@ -570,7 +553,16 @@ class _Runtime:
                 raise interrupt
             finally:
                 del interrupt  # its traceback holds this frame
-        return left
+
+    async def ashutdown(self, timeout: float | None = None) -> None:
+        """shutdown(), on an event loop other than the runtime's, which runs meanwhile.
+
+        Raises:
+            RuntimeError: If called by a task on the runtime's own loop.
+        """
+        if self._host.on_loop_thread():
+            raise RuntimeError("a task cannot await the shutdown of its own loop")
+        await asyncio.to_thread(self.shutdown, timeout)
 
     def _close(self, deadline: float) -> None:
         """Stop the loop, then rt-io, then the relay, each however the last ended."""
@@ -581,13 +573,6 @@ class _Runtime:
                 self._stop_io(deadline)
             finally:
                 self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
-
-    def _shutdown_logging(self) -> None:
-        """shutdown() that logs the tasks left running instead of raising for them."""
-        for t in self._shutdown(None):
-            self._lg.warning(
-                "task did not stop", extra={"task_id": t.id, "task_name": t.name}
-            )
 
     def _on_close(self) -> None:
         """Called once as shutdown() begins. Nothing here."""

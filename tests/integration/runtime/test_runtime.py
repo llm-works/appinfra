@@ -25,7 +25,6 @@ from appinfra.runtime import (
     StopToken,
     Task,
     TaskDone,
-    TaskStopError,
     this_task,
     uninterrupted,
 )
@@ -1388,7 +1387,7 @@ class TestSpawnHooks:
         done.send(TaskDone(0, None, None, None))  # full
         t = rt.spawn(finish.wait, 10.0, done=done)  # ends when told, not on stop
         release = _hold_loop(rt)
-        stopper = threading.Thread(target=rt._shutdown, args=(0,))
+        stopper = threading.Thread(target=rt.shutdown, args=(0,))
         stopper.start()
         try:
             assert _wait_until(lambda: rt._host._closing)  # Private: its stop begun
@@ -1701,7 +1700,7 @@ class TestKillInterrupted:
 
 class TestFlush:
     """flush() waits for the tasks told to stop, hard-stops those still
-    running, and raises for those the hard stop did not end."""
+    running, and loses those the hard stop did not end."""
 
     def test_a_task_that_complies_is_waited_for(self, rt: Runtime) -> None:
         entered = threading.Event()
@@ -1798,24 +1797,6 @@ class TestFlush:
         assert t.alive()
         assert not parked.cancelled
 
-    def test_a_task_the_hard_stop_did_not_end_is_raised_for(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """TaskStopError carries the tasks and names them."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        swallows = Swallows()
-        t = rt.spawn(swallows.run, name="deaf")
-        assert swallows.entered.wait(5.0)
-        t.cancel()
-        with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
-            rt.flush(0)
-        try:
-            rt.flush(0)
-        except TaskStopError as e:
-            assert [task.id for task in e.tasks] == [t.id]
-        swallows.release = True
-        assert t.kill().join(5.0)
-
     def test_it_refuses_a_negative_timeout(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="timeout must not be negative"):
             rt.flush(-1)
@@ -1857,19 +1838,6 @@ class TestShutdown:
             "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
         )
 
-    def test_a_task_its_hard_stop_did_not_end_is_raised_for(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Once the runtime is closed all the same."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
-        swallows = Swallows()
-        t = rt.spawn(swallows.run, name="deaf")
-        assert swallows.entered.wait(5.0)
-        with pytest.raises(TaskStopError, match=rf"1 task did not stop: {t.id} deaf"):
-            rt.shutdown(0)
-        with pytest.raises(RuntimeError, match="runtime is not running"):
-            rt.spawn(_returns_on_its_stop, threading.Event())
-
     def test_a_second_one_returns_at_once(self, rt: Runtime) -> None:
         rt.shutdown(0)
         rt.shutdown(0)
@@ -1877,19 +1845,20 @@ class TestShutdown:
     def test_leaving_the_with_block_shuts_down(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """And raises for a task that did not stop, as shutdown() does."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        """And loses a task that did not stop, as shutdown() does."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.0)
         swallows = Swallows()
-        with pytest.raises(TaskStopError), Runtime(MagicMock(), _SHORT_STOP) as rt:
-            rt.spawn(swallows.run)
+        with Runtime(MagicMock(), _SHORT_STOP) as rt:
+            t = rt.spawn(swallows.run)
             assert swallows.entered.wait(5.0)
+        assert t.lost
 
     def test_an_error_leaving_the_with_block_goes_through(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The block's own error is the one raised: a task that did not stop
-        is only logged."""
-        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.05)
+        is lost all the same."""
+        monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.0)
         swallows = Swallows()
         lg = MagicMock()
         with (
@@ -1900,7 +1869,7 @@ class TestShutdown:
             assert swallows.entered.wait(5.0)
             raise ValueError("the block's")
         lg.warning.assert_called_once_with(
-            "task did not stop", extra={"task_id": t.id, "task_name": "deaf"}
+            "task lost", extra={"task_id": t.id, "task_name": "deaf"}
         )
 
 

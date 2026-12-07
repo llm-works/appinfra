@@ -200,8 +200,8 @@ if __name__ == "__main__":
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told, and one still running is declared lost; returns the task |
-| `t.lost` | `True` for a task on a thread still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its thread is left running |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running a second later is declared lost, a thread at once; returns the task |
+| `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged, but on the main thread, for a task that has ended already, one that is not an `Exception` (`KeyboardInterrupt`) is raised to the caller. A lost task (`t.lost`) has ended: `fn` gets its `TaskLostError`, on the thread that lost it. Unregistering as the task ends may come too late to stop the call |
@@ -245,6 +245,10 @@ left running and declared lost: for the runtime it has ended, with a `TaskLostEr
 logged. The runtime is done with it then. If its function returns after all, a `done` channel
 gets a second `TaskDone` for it, with what it returned or raised; nothing else hears of that. A
 function that must be killable for certain is spawned with `process=True`.
+
+A task of another kind is lost the same way if it is still running a second after its hard stop:
+an async function that swallows every interruption, or a process task whose child has not
+started yet, which is killed once it has.
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.
@@ -456,18 +460,16 @@ its tasks' ends this way on a Chan of the parent.
 `Runtime.shutdown(timeout=None)` tells every task to stop, waits up to `timeout` for them (the
 config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as `Task.kill()`
 does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
-once; a thread still running then is lost, with a warning, and not raised for. A task its hard
-stop did not end is raised for, with `TaskStopError`, once the runtime is
-closed. Leaving a `with Runtime(lg) as rt:` block calls it; left by an error, that error is the
-one raised, and such a task is logged instead. A runtime left running is shut down at
-interpreter exit, the same way.
+once. A task its hard stop did not end is [lost](#the-task-handle), with a warning: a thread at
+once, any other a second later. Nothing is raised for it, and the runtime is closed all the
+same. Leaving a `with Runtime(lg) as rt:` block calls it. A runtime left running is shut down
+at interpreter exit, the same way.
 
 `Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
 keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then
 hard-stops those still running, as `Task.kill()` does; `flush(0)` hard-stops at once. A task that
-ended on its hard stop is logged as a warning. One still running a second after it is raised for:
-`TaskStopError` carries those tasks (`.tasks`) and names them. A thread still running at the
-timeout is lost instead. Tasks not told to stop are left alone.
+ended on its hard stop is logged as a warning. One still running a second after it is lost, a
+thread at once. Tasks not told to stop are left alone.
 
 Both block their caller, so both raise `RuntimeError` in a coroutine, on any event loop. There,
 `await rt.aflush(timeout)` and `await rt.ashutdown(timeout)` do the same while the loop runs on,
@@ -477,7 +479,7 @@ await `ashutdown()`: that is the loop the shutdown stops.
 ```python
 for t in batch:
     t.cancel()
-rt.flush(5.0)  # each has ended, is lost (a thread), or is named by TaskStopError
+rt.flush(5.0)  # each has ended: by itself, by its hard stop, or lost
 ```
 
 ### Configuration
@@ -852,7 +854,7 @@ def serve(listener: Listener) -> None:
   child when it has to ask the root runtime for a range of [task ids](#configuration)
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
-  thread is declared lost and dropped from `tasks`
+  thread is declared lost. A lost task has ended, and is dropped from `tasks`
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 
@@ -1104,8 +1106,7 @@ scheduler's decisions alone.
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
-| `TaskLostError` | a task on a thread was still running after its hard stop: what it ended with, for the runtime; `task_id` |
-| `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
+| `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |

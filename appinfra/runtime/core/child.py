@@ -115,4 +115,4 @@ class _ChildRuntime:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
-            runtime._shutdown_logging()
+            runtime.shutdown()

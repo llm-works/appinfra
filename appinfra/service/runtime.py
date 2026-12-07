@@ -26,7 +26,6 @@ from ..runtime import (
     StopToken,
     Task,
     TaskKind,
-    TaskStopError,
     this_task,
 )
 from ..runtime import Config as TasksConfig
@@ -216,7 +215,6 @@ class Runtime:
         Each service is given up to *timeout* seconds, as by stop_service().
 
         Raises:
-            TaskStopError: Naming the tasks their hard stop did not end.
             RuntimeError: In a coroutine, before anything is stopped:
                 ashutdown() is for there.
         """
@@ -271,15 +269,8 @@ class Runtime:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Stop the runtime; left by an error, a task its hard stop did not end
-        is logged instead of raised for."""
-        if exc is None:
-            self.shutdown()
-            return
-        try:
-            self.shutdown()
-        except TaskStopError as e:
-            self._lg.warning("tasks did not stop", extra={"exception": e})
+        """Stop the runtime."""
+        self.shutdown()
 
     def _atexit_stop(self) -> None:
         """At interpreter exit: stop a runtime nothing stopped."""

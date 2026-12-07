@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from ....log import Logger
-from ....runtime import Chan, Runtime, StoppedError, Task, TaskProcess, TaskStopError
+from ....runtime import Chan, Runtime, StoppedError, Task, TaskProcess
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
@@ -303,9 +303,8 @@ class Server:
         that exception being the one raised."""
         try:
             self.stop()
-        # A child that outlived its kill, or a task its runtime's
-        except (TaskStopError, TimeoutError) as e:
-            self._lg.warning("tasks did not stop", extra={"exception": e})
+        except TimeoutError as e:  # a child that outlived its kill
+            self._lg.warning("subprocess did not stop", extra={"exception": e})
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the subprocess's first run on *rt*, under a new supervisor."""
@@ -347,8 +346,6 @@ class Server:
             ValueError: If *timeout* is negative, before anything is stopped.
             TimeoutError: If the subprocess outlived its kill. In a given
                 runtime the server keeps it, and a later stop() tries again.
-            TaskStopError: If a task of the server's own runtime outlived
-                its hard stop.
             RuntimeError: In a coroutine, before anything is stopped: run it
                 with asyncio.to_thread() there
         """
@@ -359,28 +356,14 @@ class Server:
         self._stop_asked = True
         supervisor = self._supervisor
         own, self._own_runtime = self._own_runtime, None
-        failed = True
         try:
             if supervisor is not None:
                 self._lg.debug("stopping server...", extra={"server": self._name})
                 supervisor.stop(timeout)
                 self._lg.info("server stopped", extra={"server": self._name})
-            failed = False
         finally:
             if own is not None:  # it kills a subprocess its stop could not end
-                left = max(0.0, deadline - time.monotonic())
-                self._stop_own(own, left, failed)
-
-    def _stop_own(self, own: Runtime, timeout: float, failed: bool) -> None:
-        """Stop the server's own runtime; after a *failed* stop of the
-        subprocess, a task left running is logged, that failure being the one
-        raised."""
-        try:
-            own.shutdown(timeout=timeout)
-        except TaskStopError as e:
-            if not failed:
-                raise
-            self._lg.warning("tasks did not stop", extra={"exception": e})
+                own.shutdown(timeout=max(0.0, deadline - time.monotonic()))
 
     def _run_direct(self) -> None:
         """Run uvicorn directly in current process (blocking)."""

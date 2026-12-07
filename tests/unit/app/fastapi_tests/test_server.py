@@ -12,7 +12,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError
-from appinfra.runtime import Chan, StoppedError, TaskStopError
+from appinfra.runtime import Chan, StoppedError
 
 
 class TestServer:
@@ -359,24 +359,6 @@ class TestServerSubprocessMode:
             server.stop()
 
         runtime_deps["runtime"].shutdown.assert_called_once()
-
-    def test_a_failed_stop_is_the_error_raised(self, runtime_deps):
-        """Its own runtime's stop failing too does not replace it."""
-        runtime_deps["supervisor"].stop.side_effect = TimeoutError("outlived its kill")
-        runtime_deps["runtime"].shutdown.side_effect = TaskStopError(())
-        server = _subprocess_server()
-        server.start_subprocess()
-
-        with pytest.raises(TimeoutError):
-            server.stop()
-
-    def test_its_own_runtimes_failed_stop_is_raised(self, runtime_deps):
-        runtime_deps["runtime"].shutdown.side_effect = TaskStopError(())
-        server = _subprocess_server()
-        server.start_subprocess()
-
-        with pytest.raises(TaskStopError):
-            server.stop()
 
     def test_a_failed_stop_in_a_given_runtime_is_retried(self, runtime_deps):
         """The child outlived its kill: the server keeps its supervisor, and a

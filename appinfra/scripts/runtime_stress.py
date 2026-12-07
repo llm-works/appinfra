@@ -48,7 +48,6 @@ from appinfra.runtime import (  # noqa: E402
     Runtime,
     StoppedError,
     Task,
-    TaskStopError,
     this_task,
 )
 from appinfra.service import Runtime as ServiceRuntime  # noqa: E402
@@ -70,13 +69,12 @@ _HUNG = 60.0
 
 # How a round that went wrong is reported
 _STUCK = "stuck"
-_GAVE_UP = "stop gave up"
 _RAISED = "stop raised"
 _UNEXPECTED = "unexpected:"
 
 # A command's own options, which follow its name
 _OWN_OPTIONS = ("-n", "--rounds", "-s", "--seed")
-_WRONG = (_STUCK, _GAVE_UP, _RAISED, _UNEXPECTED)
+_WRONG = (_STUCK, _RAISED, _UNEXPECTED)
 
 
 def _spin(steps: int) -> None:
@@ -188,8 +186,6 @@ def _stop_service(
     began = time.monotonic()
     try:
         rt.shutdown(timeout=timeout)
-    except TaskStopError:
-        return _GAVE_UP
     except Exception as e:
         return f"{_RAISED} {type(e).__name__}: {e}"
     state = runner.state
@@ -315,10 +311,7 @@ class ThreadStop(_Stress):
         time.sleep(rng.random() * 0.0005)
         task.cancel()
         end = _ended(task)
-        try:
-            rt.shutdown(1.0)
-        except TaskStopError:
-            return _GAVE_UP
+        rt.shutdown(1.0)
         return _UNEXPECTED + " lost" if task.lost else end
 
 

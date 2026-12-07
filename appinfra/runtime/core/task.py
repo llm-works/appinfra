@@ -321,8 +321,9 @@ class Task:
         """The hard stop: stop the task's token and end its call; returns at once.
 
         A process is sent SIGKILL, and an async function is interrupted where
-        it awaits. Nothing interrupts a function on a thread: one still running
-        is declared lost (see lost). Returns the task.
+        it awaits. One still running a second later is declared lost (see
+        lost); a function on a thread, which nothing interrupts, at once.
+        Returns the task.
         """
         self._rt._kill(self._t)
         return self
@@ -333,9 +334,9 @@ class Task:
 
     @property
     def lost(self) -> bool:
-        """True for a task on a thread still running after its hard stop, by
-        kill(), Runtime.flush() or shutdown(): it has ended for the runtime,
-        with a TaskLostError, and its thread is left running."""
+        """True for a task still running after its hard stop, by kill(),
+        Runtime.flush() or shutdown(): it has ended for the runtime, with a
+        TaskLostError, and its call is left running."""
         return self._t.lost
 
     @property
@@ -391,23 +392,6 @@ class Task:
         """``<Task 7 running>``, or ``<Task 7 db running>`` with its name."""
         who = self.id if self.name is None else f"{self.id} {self.name}"
         return f"<Task {who} {'running' if self.alive() else 'ended'}>"
-
-
-class TaskStopError(Exception):
-    """Tasks still running after their hard stop, as Runtime.flush() found
-    them: *tasks* holds them, and the message names each by id and name."""
-
-    def __init__(self, tasks: tuple[Task, ...]) -> None:
-        super().__init__(tasks)
-        self.tasks = tasks
-
-    def __str__(self) -> str:
-        """``2 tasks did not stop: 7 db, 9``."""
-        names = ", ".join(
-            str(t.id) if t.name is None else f"{t.id} {t.name}" for t in self.tasks
-        )
-        noun = "task" if len(self.tasks) == 1 else "tasks"
-        return f"{len(self.tasks)} {noun} did not stop: {names}"
 
 
 @final

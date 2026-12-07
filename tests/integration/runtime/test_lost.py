@@ -6,6 +6,8 @@ runtime, as every wait for it and every end report says."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import pickle
 import threading
 from collections.abc import Iterator
@@ -13,7 +15,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Chan, Runtime, Scope, TaskDone, TaskLostError
+from appinfra.runtime import (
+    Chan,
+    Runtime,
+    Scope,
+    StoppedError,
+    TaskDone,
+    TaskLostError,
+)
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -184,6 +193,123 @@ class TestAThreadTaskLost:
         task.kill()
         assert scope.tasks == ()
         assert scope.close(DUE) is True
+
+
+class Swallows:
+    """An async function that swallows every interruption until released,
+    then returns "late"."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._released: asyncio.Event | None = None
+
+    async def run(self) -> str:
+        self._loop, self._released = asyncio.get_running_loop(), asyncio.Event()
+        self.entered.set()
+        while not self._released.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._released.wait()
+        return "late"
+
+    def release(self) -> None:
+        if self._loop is not None and self._released is not None:
+            with contextlib.suppress(RuntimeError):  # its loop has stopped
+                self._loop.call_soon_threadsafe(self._released.set)
+
+
+@pytest.fixture
+def swallows() -> Iterator[Swallows]:
+    """A function no hard stop ends, released as the test ends."""
+    fn = Swallows()
+    yield fn
+    fn.release()
+
+
+@pytest.fixture
+def no_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hard stop is given no time: what it did not end at once is lost."""
+    monkeypatch.setattr("appinfra.runtime.core.base.KILL_SETTLE", 0.0)
+
+
+@pytest.mark.usefixtures("no_settle")
+class TestAnAsyncTaskLost:
+    """One still running after its hard stop is lost, as a thread is."""
+
+    def test_one_that_swallows_its_kill_has_ended_with_a_lost_error(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        task = rt.spawn(swallows.run, name="deaf")
+        assert swallows.entered.wait(DUE)
+        assert task.kill().join(DUE)
+        assert task.lost and not task.alive()
+        with pytest.raises(TaskLostError):
+            task.wait(0)
+        rt.lg.warning.assert_called_once_with(
+            "task lost", extra={"task_id": task.id, "task_name": "deaf"}
+        )
+
+    def test_its_done_channel_gets_its_end_then_how_its_call_ended(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(swallows.run, name="deaf", done=done)
+        assert swallows.entered.wait(DUE)
+        task.kill()
+        end = done.recv(DUE)
+        assert end.task_id == task.id and isinstance(end.error, TaskLostError)
+        swallows.release()
+        late = done.recv(DUE)
+        assert (late.task_id, late.result) == (task.id, "late")
+
+    def test_flush_loses_it_and_raises_for_nothing(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        task = rt.spawn(swallows.run, name="deaf")
+        assert swallows.entered.wait(DUE)
+        task.cancel()
+        rt.flush(0)
+        assert task.lost and not task.alive()
+        rt.lg.warning.assert_called_once_with(
+            "task lost", extra={"task_id": task.id, "task_name": "deaf"}
+        )
+        rt.flush(0)  # nothing left of it
+        rt.lg.warning.assert_called_once()
+
+    def test_shutdown_loses_it_and_raises_for_nothing(
+        self, rt: Runtime, swallows: Swallows
+    ) -> None:
+        task = rt.spawn(swallows.run)
+        assert swallows.entered.wait(DUE)
+        rt.shutdown(0)
+        assert task.lost
+        with pytest.raises(RuntimeError, match="runtime is not running"):
+            rt.spawn(swallows.run)
+
+    def test_a_scope_lets_go_of_it(self, rt: Runtime, swallows: Swallows) -> None:
+        with Scope(rt, timeout=0) as scope:
+            task = scope.spawn(swallows.run)
+            assert swallows.entered.wait(DUE)
+        assert task.join(DUE)
+        assert task.lost and scope.tasks == ()
+
+
+class TestATaskItsHardStopEnded:
+    def test_it_is_not_lost(self, rt: Runtime) -> None:
+        """The settle time passes for none that ended within it."""
+        entered = threading.Event()
+
+        async def parks() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        task = rt.spawn(parks)
+        assert entered.wait(DUE)
+        assert task.kill().join(DUE)
+        assert not task.lost
+        with pytest.raises(StoppedError):
+            task.wait(0)
+        rt.lg.warning.assert_not_called()
 
 
 def test_the_lost_error_names_its_task_across_a_pickle() -> None:
