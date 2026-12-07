@@ -265,7 +265,7 @@ if __name__ == "__main__":
 | Error | When Raised |
 |-------|-------------|
 | `SetupError` | `setup()` failed; from `healthy()` |
-| `RunError` | The run failed or was stopped while starting; a `ABANDONED` service's `result()` |
+| `RunError` | The run failed or was stopped while starting; a `ABANDONED` service's `result()`; a run that raised a `CancelledError` or `StoppedError` without being stopped |
 | `HealthCheckError` | `is_healthy()` raised: what the service failed with; a `RunError` |
 | `HealthTimeoutError` | `healthy()` timed out on a service not yet healthy; also a `TimeoutError` |
 | `DependencyNotRunningError` | `healthy()` timed out on a service still waiting for a dependency; also a `TimeoutError` |

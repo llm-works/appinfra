@@ -6,6 +6,7 @@ the loop, and a ScheduledService's ticks. On the runtime and on a Scheduler."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -132,6 +133,15 @@ class TestEveryKind:
             handle.result(DUE)
         assert handle.state == State.FAILED
         assert drain(log, 3) == ["a setup", "a run", "a torn"]
+
+    def test_a_cancel_it_was_not_given_fails_it_as_an_error(self, services, lg, kind):
+        """Something the run waited for was cancelled, not the run: what waits
+        for the service sees a failure, not a cancel of its own."""
+        handle = services.spawn(kind(lg, "a", value=asyncio.CancelledError("theirs")))
+        with pytest.raises(RunError, match="a: raised a cancel it was not given") as e:
+            handle.result(DUE)
+        assert isinstance(e.value.__cause__, asyncio.CancelledError)
+        assert handle.state == State.FAILED
 
     def test_a_failed_setup_fails_the_start_and_never_runs(
         self, services, lg, log, kind

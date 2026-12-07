@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..runtime import StoppedError, TaskDone
 from .errors import (
     DependencyNotRunningError,
@@ -28,7 +30,17 @@ def final(facts: Facts, end: TaskDone) -> tuple[State, BaseException | None]:
         return (State.STOPPED, StoppedError()) if told else (State.DONE, None)
     if isinstance(end.error, StoppedError):
         return State.STOPPED, end.error
+    if isinstance(end.error, asyncio.CancelledError):
+        return State.FAILED, _foreign_cancel(facts.name, end.error)
     return State.FAILED, end.error
+
+
+def _foreign_cancel(name: str, cancel: asyncio.CancelledError) -> RunError:
+    """The failure of service *name*, which ended on a *cancel* not its own.
+    Raised as it is, it would pass for a cancel of whoever waits for the service."""
+    failure = RunError(name, f"raised a cancel it was not given: {message_of(cancel)}")
+    failure.__cause__ = cancel
+    return failure
 
 
 def up_as_it_left(name: str, left: Verdict) -> Verdict:
