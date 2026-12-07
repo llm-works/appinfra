@@ -299,15 +299,18 @@ cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, 
 `Scheduler` and a `Scope` satisfy; code that only starts tasks takes a `Spawner`:
 
 ```python
-from appinfra.runtime import Spawner
+from appinfra.runtime import Scope, Spawner, this_task
 
 
 def start_workers(spawner: Spawner, jobs: Chan[int]) -> list[Task]:
     return [spawner.spawn(worker, jobs, name=f"worker-{i}") for i in range(4)]
 
 
-start_workers(rt, jobs)  # top level: tasks under the runtime's root
-start_workers(this_task(), jobs)  # in a task: told to stop when that task ends
+start_workers(rt, jobs)  # they stop with the runtime
+
+with Scope(this_task()) as scope:  # in a task: they stop with it
+    start_workers(scope, jobs)
+    feed(jobs)  # the task's own work; leaving the block stops the workers
 ```
 
 `spawn(..., derive_lg="worker")` derives a logger named `<runtime lg>/worker` for the task. The
