@@ -10,8 +10,9 @@ from typing import Any
 
 import pytest
 
+from appinfra.log import Logger
 from appinfra.runtime import Chan
-from appinfra.service import State
+from appinfra.service import AsyncService, Service, State
 from appinfra.service.errors import (
     HealthTimeoutError,
     NotStartedError,
@@ -36,6 +37,76 @@ KINDS = [Probe, AsyncProbe]
 
 class Boom(BaseException):
     """Not an Exception: what a run may still raise."""
+
+
+class TellsItsToken(Service):
+    """Its run returns, or raises *error*, by itself; its teardown sends whether
+    its token, and one derived from it, were stopped by then."""
+
+    def __init__(self, lg: Logger, log: Chan[str], error: Exception | None) -> None:
+        self._lg, self._log, self._error = lg, log, error
+
+    @property
+    def name(self) -> str:
+        return "a"
+
+    def setup(self) -> None:
+        self._work = self.stopping.child()
+
+    def run(self) -> int:
+        if self._error is not None:
+            raise self._error
+        return 42
+
+    def teardown(self) -> None:
+        stopped = self.stopping.is_set() and self._work.is_set()
+        self._log.send("stopped" if stopped else "not stopped")
+
+
+class AsyncTellsItsToken(AsyncService):
+    """TellsItsToken, its run() a coroutine."""
+
+    def __init__(self, lg: Logger, log: Chan[str], error: Exception | None) -> None:
+        self._lg, self._log, self._error = lg, log, error
+
+    @property
+    def name(self) -> str:
+        return "a"
+
+    def setup(self) -> None:
+        self._work = self.stopping.child()
+
+    async def run(self) -> int:
+        if self._error is not None:
+            raise self._error
+        return 42
+
+    def teardown(self) -> None:
+        stopped = self.stopping.is_set() and self._work.is_set()
+        self._log.send("stopped" if stopped else "not stopped")
+
+
+@pytest.mark.parametrize(
+    "kind", [TellsItsToken, AsyncTellsItsToken], ids=["thread", "async"]
+)
+class TestTheToken:
+    """A run that ends by itself stops its token before its teardown, which may
+    join work that waits on it."""
+
+    def test_a_run_that_returns_stops_it_and_keeps_its_result(
+        self, services, lg, log, kind
+    ):
+        handle = services.spawn(kind(lg, log, None))
+        assert handle.result(DUE) == 42
+        assert handle.state == State.DONE
+        assert drain(log, 1) == ["stopped"]
+
+    def test_a_run_that_raises_stops_it_and_fails(self, services, lg, log, kind):
+        handle = services.spawn(kind(lg, log, OSError("broke")))
+        with pytest.raises(OSError, match="broke"):
+            handle.result(DUE)
+        assert handle.state == State.FAILED
+        assert drain(log, 1) == ["stopped"]
 
 
 def nothing_more(log: Chan[str]) -> bool:

@@ -49,7 +49,8 @@ class Service(ABC):
     """Logger instance, set by the subclass's __init__."""
 
     stopping: StopToken
-    """Set when this run of the service is to stop; a new token for each start."""
+    """Set when this run of the service is to stop, and once run() has ended; a
+    new token for each start."""
 
     def spawn(self, child: Service) -> Handle:
         """Spawn *child* as a child of this service's current run.

@@ -49,8 +49,6 @@ def run_sync(
             raise
         raise HealthCheckError(service.name, watching.error) from watching.error
     finally:
-        if watching is not None:
-            watching.over.stop()  # the run has ended: probed no more
         _teardown(service)
 
 
@@ -70,6 +68,7 @@ def _run_sync(service: Service, key: int, inbox: Chan[Any]) -> Any:
             raise
         raise _foreign_stop(service, e) from e
     finally:
+        service.stopping.stop()  # however it ended: teardown() may join its work
         spawner.close()  # teardown() still finds it: closed, it refuses
 
 
@@ -101,21 +100,22 @@ async def run_async(
                 raise
             raise _foreign_stop(service, e) from e
         finally:
+            service.stopping.stop()
             await spawner.aclose()
     except (StoppedError, asyncio.CancelledError):
         if watching is None or watching.error is None:
             raise
         raise HealthCheckError(service.name, watching.error) from watching.error
     finally:
-        if watching is not None:
-            watching.over.stop()
         await _off_loop(_teardown, service)
 
 
 def _begin(service: Service) -> None:
-    """A run of *service* begins on the calling task: its token is the task's,
-    and it has no spawner until its run() is called."""
-    service.stopping = this_task().token
+    """A run of *service* begins on the calling task, with a token of its own
+    and no spawner until its run() is called."""
+    # Derived, not the task's own: the run's end stops it, and the task's would
+    # cancel a coroutine closing its children, and end teardown()'s Chan waits
+    service.stopping = this_task().token.child()
     _SPAWNER.set(None)  # a child's task copied its parent run's: not its own
 
 

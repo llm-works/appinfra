@@ -21,7 +21,14 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, NotRunningError, Runtime, Scheduler, StoppedError
+from appinfra.runtime import (
+    Chan,
+    NotRunningError,
+    Runtime,
+    Scheduler,
+    StoppedError,
+    this_task,
+)
 from appinfra.service import (
     AsyncService,
     Handle,
@@ -627,7 +634,7 @@ class AsyncDeaf(AsyncService):
         return self._name
 
     async def run(self) -> None:
-        self.stopping.stop()  # the run's one cancel, taken here
+        this_task().token.stop()  # the task's one cancel, taken here
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.Event().wait()
         # In an empty context, off the stopped token, which ends a Chan wait

@@ -96,8 +96,9 @@ is a coroutine, run as a task on an event loop.
   `teardown()` is logged on the service's logger, and the outcome of `run()` stands.
 - `is_healthy()`, if overridden, decides when a started service is `RUNNING`: see
   [Health](#health). Without it, a service is `RUNNING` once `run()` starts.
-- `self.stopping` is the service task's `StopToken`, set when the service is to stop. A run
-  that returns after it is set ends `STOPPED`, whatever it returned.
+- `self.stopping` is the run's `StopToken`, set when the service is to stop. A run that returns
+  after it is set ends `STOPPED`, whatever it returned. It is also set once `run()` has ended by
+  itself, before `teardown()`, which can therefore join a thread that waits on it.
 
 ### Stopping a service
 

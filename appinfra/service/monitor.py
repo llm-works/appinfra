@@ -48,8 +48,8 @@ DEFAULT_HEALTH = HealthConfig()
 
 
 class Watching:
-    """One run's watch, as the run holds it: it stops *over* once it has
-    ended, and reads *error*, what its check raised, once it is stopped."""
+    """One run's watch, as the run holds it: *over*, its token, is stopped once
+    it has ended, and *error* is what its check raised, read once it is stopped."""
 
     __slots__ = ("error", "over")
 
@@ -60,7 +60,7 @@ class Watching:
 
 class Watch(NamedTuple):
     """Probe *service* until it is healthy: one run of it, with *facts*, whose
-    token is *stopping*. Healthy, its fact is settled and the manager at
+    task's token is *stopping*. Healthy, its fact is settled and the manager at
     *inbox* woken; a check that raises stops the run."""
 
     service: Service
@@ -89,8 +89,7 @@ def start_monitor(config: HealthConfig) -> None:
 
 def watch(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching:
     """Have the calling task's monitor probe this run of *service*; never
-    waits. The probing ends with the token of what is returned: stopped with
-    the run's own, and by the caller once the run has ended.
+    waits. The probing ends with the run's token.
 
     Raises:
         RuntimeError: If the process has no monitor.
@@ -102,8 +101,9 @@ def watch(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching:
             "health monitor: a Scheduler it runs on needs "
             "hooks=service.WorkerHooks()"
         )
-    watching = Watching(service.stopping.child())
-    watches.send(Watch(service, facts, inbox, service.stopping, watching))
+    watching = Watching(service.stopping)
+    # A failed check stops the task: the run's own token would not cancel it
+    watches.send(Watch(service, facts, inbox, this_task().token, watching))
     return watching
 
 
