@@ -235,6 +235,7 @@ class TestAThreadTaskLost:
         """One still to read it as the loss has been reported."""
         entered, release = threading.Event(), threading.Event()
         in_hook, reported = threading.Event(), threading.Event()
+        waited: list[bool] = []  # checked at the end: what a hook raises is logged
         read: list[BaseException | None] = []
 
         def fails_late() -> None:
@@ -247,12 +248,12 @@ class TestAThreadTaskLost:
 
         def hook() -> None:
             in_hook.set()
-            reported.wait(DUE)
+            waited.append(reported.wait(DUE))
             read.append(task._t.exception)  # Private: its call's outcome
 
         def ends_meanwhile(_: TaskDone) -> None:
             release.set()
-            in_hook.wait(DUE)
+            waited.append(in_hook.wait(DUE))
 
         task._when_returned(hook)  # Private
         task.on_end(ends_meanwhile)
@@ -262,6 +263,7 @@ class TestAThreadTaskLost:
         errors = [done.recv(DUE).error, done.recv(DUE).error]
         assert isinstance(errors[0], TaskLostError)
         assert isinstance(errors[1], OSError) and read == [errors[1]]
+        assert waited == [True, True]
 
     def test_a_loss_that_waits_for_room_is_heard_before_how_its_call_ended(
         self, rt: Runtime, deaf: Deaf
