@@ -643,7 +643,7 @@ class TestTaskEnds:
 
     def test_ends_nobody_receives_are_dropped_at_stop(self) -> None:
         """The ends wait on the loop, not on the ending tasks; a stop drops
-        them and leaves nothing waiting."""
+        them at its timeout and leaves nothing waiting."""
         rt = Runtime(quiet_lg())
         rt.start()
         done: Chan[TaskDone] = Chan(0)
@@ -651,7 +651,7 @@ class TestTaskEnds:
         for i in range(count):
             rt.spawn((_ends_with, _aends_with)[i % 2], i, done=done)
         assert wait_until(lambda: len(rt._sending) == count)  # Private
-        stopper = threading.Thread(target=rt.shutdown, args=(DUE,), daemon=True)
+        stopper = threading.Thread(target=rt.shutdown, args=(0,), daemon=True)
         stopper.start()
         stopper.join(DUE)
         assert not stopper.is_alive(), "stop() did not return"

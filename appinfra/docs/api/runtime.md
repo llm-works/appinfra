@@ -448,8 +448,10 @@ for _ in urls:
 sends one end. A [lost](#the-task-handle) task's carries a `TaskLostError`, and one more follows
 if its function returns after all: a loop that counts ends counts that task's first only. The
 ending task never waits for room: an end that finds the channel full is sent from the loop once
-there is room, an end on a closed channel is dropped, and one still waiting when the runtime
-stops is lost. A Chan in the runtime's own process gets the end as is, its result the object the
+there is room, and an end on a closed channel is dropped. `shutdown()` waits for the ends still
+on their way, for the rest of its timeout; one still waiting then is dropped, so a channel
+nobody receives on any more is closed first. A Chan in the runtime's own process gets the end as
+is, its result the object the
 task returned. A Chan homed in another process, through a child's proxy of it, gets the end as it
 was when the task ended; an end that does not survive a pickle round trip arrives with a
 `RuntimeError` naming why, in place of its result and error. A child's own runtime can report
@@ -891,7 +893,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 - a task holds its slot until it has ended, however it ends. The slot comes back as the runtime
   sees the end, not through code in the task: a process that was killed frees its slot as well.
   It is back by the time `join()`, `wait()` or `alive()` report the end; a spawn that takes it
-  may still see the task alive for a moment
+  may still see the task alive for a moment. A [lost](#the-task-handle) task is the exception:
+  it has ended, and keeps its slot until its function returns, so `limit` bounds what really
+  runs
 - the pool has no stop, close or wait of its own. A task is waited for, cancelled and stopped
   as any task of its spawner's is, and a stop of the spawner stops it
 

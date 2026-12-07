@@ -18,7 +18,8 @@ class Pool:
     """At most *limit* of the tasks spawned through it run at once: spawn()
     waits while that many do, aspawn() awaits, try_spawn() refuses instead.
     Each has the *spawner* spawn the task and returns that Task unchanged.
-    A task holds its slot until it has ended, however it ends.
+    A task holds its slot until it has ended, however it ends; a lost one,
+    until its function returns.
 
     With ``on=``, a call spawns on that spawner instead, once it has its
     slot: one pool then bounds the tasks of several scopes,
@@ -123,7 +124,8 @@ class Pool:
         except BaseException:
             self._free()
             raise
-        task._when_ended(self._free)
+        # Not at its end: a lost task keeps its slot while its function runs
+        task._when_returned(self._free)
         return task
 
     def _free(self) -> None:

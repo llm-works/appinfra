@@ -1398,6 +1398,37 @@ class TestSpawnHooks:
             stopper.join(10.0)
         assert sends == []
 
+    def test_shutdown_waits_for_an_end_still_waiting_for_room(self):
+        """A task its stop ended finds its channel full: the loop is kept,
+        within the shutdown's timeout, until that end is sent."""
+        rt, done, waits = Runtime(MagicMock()), Chan[TaskDone](1), WaitsForStop()
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        t = rt.spawn(waits, done=done)
+        assert waits.entered.wait(5.0)
+        stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
+        stopper.start()
+        try:
+            assert _wait_until(lambda: rt._sending)  # Private: it waits for room
+            assert done.recv(timeout=5.0).task_id == 0
+            assert done.recv(timeout=5.0).task_id == t.id
+        finally:
+            done.close()  # the failure path: no send is left waiting
+            stopper.join(10.0)
+        assert not stopper.is_alive()
+
+    def test_shutdown_gives_up_on_an_end_nobody_makes_room_for(self):
+        """At its timeout: the runtime is closed, and the end is dropped."""
+        rt, done, waits = Runtime(MagicMock()), Chan[TaskDone](1), WaitsForStop()
+        rt.start()
+        done.send(TaskDone(0, None, None, None))  # full
+        rt.spawn(waits, done=done)
+        assert waits.entered.wait(5.0)
+        rt.shutdown(0)
+        assert done.recv(timeout=5.0).task_id == 0
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
     def test_stop_sends_the_end_of_each_task_it_ends(self):
         parked, waits = Parked(), WaitsForStop()
         done = Chan[TaskDone](2)

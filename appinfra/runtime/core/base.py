@@ -43,6 +43,10 @@ from .thread import _ThreadTask
 # its hard stop
 KILL_SETTLE = 1.0
 
+# Seconds shutdown() waits at least for the ends still being sent, once its
+# budget is spent: one that crosses to another process arrives well within it
+SEND_FLOOR = 0.1
+
 
 def _check_off_loop(call: str) -> None:
     """Refuse Runtime.*call*(), which blocks, in a coroutine on any event loop."""
@@ -277,6 +281,16 @@ class _Runtime:
         """Task._when_ended(): call *fn* as *t* ends, before it is marked ended."""
         return self._at_end(t, fn)
 
+    def _when_returned(self, t: _Task, fn: Callable[[], None]) -> None:
+        """Task._when_returned(): call *fn* once *t*'s call itself has ended."""
+        with self._lock:
+            if not t.returned:
+                if t.seats is None:
+                    t.seats = []
+                t.seats.append(fn)
+                return
+        fn()
+
     def _tell_end(self, t: _Task, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
         """Task.on_end(): call *fn* with *t*'s end once it is marked ended."""
 
@@ -330,7 +344,10 @@ class _Runtime:
         then: its done channel alone hears how the call ended after all."""
         with self._lock:
             self._tasks.pop(t.id, None)
-            lost = t.lost
+            lost, t.returned = t.lost, True
+            seats, t.seats = t.seats or (), None
+        for free in seats:  # before the end is seen: a wait finds the seat free
+            self._call_end_hook(t, free)
         if not lost:
             self._report_end(t)
             return
@@ -418,6 +435,32 @@ class _Runtime:
         sending = asyncio.get_running_loop().create_task(_asend(chan, value))
         self._sending.add(sending)
         sending.add_done_callback(self._sending.discard)
+
+    def _drain_sends(self, deadline: float) -> None:
+        """Wait until *deadline*, and SEND_FLOOR seconds at least, for the ends
+        the loop is still sending: its stop would cancel them."""
+        try:
+            loop = self._host.loop
+        except RuntimeError:
+            return  # never started: it sends nothing
+        drained = threading.Event()
+
+        def watch() -> None:
+            # After each _send_later() scheduled before it: all are in _sending
+            pending = set(self._sending)
+
+            def sent(sending: asyncio.Task[None]) -> None:
+                pending.discard(sending)
+                if not pending:
+                    drained.set()
+
+            for sending in list(pending):
+                sending.add_done_callback(sent)
+            if not pending:
+                drained.set()
+
+        loop.call_soon_threadsafe(watch)
+        drained.wait(max(SEND_FLOOR, deadline - time.monotonic()))
 
     def _log_failure(self, t: _Task) -> None:
         """Log the failure of a task nobody waits for."""
@@ -544,6 +587,7 @@ class _Runtime:
         try:
             interrupt = self._stop_tokens(running)
             self._flush(running, deadline)
+            self._drain_sends(deadline)
         finally:
             # A second shutdown() returns at once: the runtime is closed
             # whatever the stops and the flush raised

@@ -215,6 +215,8 @@ class _TaskOps(Protocol):
 
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]: ...
 
+    def _when_returned(self, t: _Task, fn: Callable[[], None]) -> None: ...
+
     def _wake_when_ended(
         self, t: _Task, wake: Callable[[], None]
     ) -> Callable[[], None]: ...
@@ -374,6 +376,12 @@ class Task:
         waits see the end, or at once if it has ended; returns its unregister."""
         return self._rt._when_ended(self._t, fn)
 
+    def _when_returned(self, fn: Callable[[], None]) -> None:
+        """Call *fn*, which must not block or raise, once the task's call has
+        ended: as it ends, before its waits see the end, but for a lost task
+        only when its function returns after all. At once if it has."""
+        self._rt._when_returned(self._t, fn)
+
     def _once_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Call *fn*, which must not block or raise, once the task is marked
         ended, as its waits are woken, or at once if it has ended; returns its
@@ -443,8 +451,10 @@ class _Task(ABC):
         "stopped",
         "ended",
         "lost",
+        "returned",
         "detached",
         "wakes",
+        "seats",
         "done_chan",
         "__weakref__",  # its context's _Running holds it weakly
     )
@@ -466,9 +476,7 @@ class _Task(ABC):
         token: StopToken,
     ) -> None:
         """Initialize task; *on_end* is called once the call has ended."""
-        self.id = task_id
-        self.name = name
-        self.token = token
+        self.id, self.name, self.token = task_id, name, token
         self._on_end = on_end
         # Until the call takes them (_take_call())
         self._fn: Callable[..., Any] | None = fn
@@ -484,13 +492,17 @@ class _Task(ABC):
         self.exception_tb: TracebackType | None = None
         self.stopped = False
         # The runtime's
-        self.ended = False  # the call has ended
-        self.lost = False  # on a thread, still running after its hard stop
+        self.ended = False  # the task has ended: its call has, or it is lost
+        self.lost = False  # still running after its hard stop
+        self.returned = False  # the call itself has ended, lost or not
         self.detached = False  # nobody waits: a failure is logged or sent
         # What is called as the task ends: its end hooks, before it is marked
         # ended, and the wakes of the awaits waiting for it, after; created
         # by the first, as most tasks have none
         self.wakes: list[Callable[[], None]] | None = None
+        # What is called once the call itself has ended: a lost task keeps
+        # its seat in what limits how many run, until then
+        self.seats: list[Callable[[], None]] | None = None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None
 

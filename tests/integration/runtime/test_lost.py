@@ -17,6 +17,8 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    Group,
+    Pool,
     Runtime,
     Scope,
     StoppedError,
@@ -193,6 +195,45 @@ class TestAThreadTaskLost:
         task.kill()
         assert scope.tasks == ()
         assert scope.close(DUE) is True
+
+
+class TestAGroupWithALostTask:
+    def test_its_wait_ends_and_raises_the_lost_error(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """Lost is no failure: the others are not cancelled for it."""
+        group = Group(rt)
+        other = group.spawn(lambda: "fine")
+        task = group.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        with pytest.raises(TaskLostError, match=f"task {task.id} "):
+            group.wait(DUE)
+        assert other.wait(DUE) == "fine"
+
+
+class TestAPoolWithALostTask:
+    def test_its_slot_is_kept_until_its_function_returns(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """The limit bounds what runs, lost or not."""
+        pool = Pool(rt, limit=1)
+        task = pool.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.kill()
+        assert task.lost
+        assert pool.try_spawn(lambda: None) is None
+        deaf.release.set()
+        task._t.join(DUE)  # Private: its thread, until the function returned
+        after = pool.try_spawn(lambda: "next")
+        assert after is not None and after.wait(DUE) == "next"
+
+    def test_a_task_that_ends_frees_its_slot_before_a_wait_sees_the_end(
+        self, rt: Runtime
+    ) -> None:
+        pool = Pool(rt, limit=1)
+        assert pool.spawn(lambda: None).join(DUE)
+        assert pool.try_spawn(lambda: None) is not None
 
 
 class Swallows:
