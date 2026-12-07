@@ -177,6 +177,12 @@ class _HeldReport:
         monkeypatch.setattr(rt, "_close", closing)
 
 
+def _dropped(t: Task) -> object:
+    """The warning that *t*'s end was dropped."""
+    extra = {"task_id": t.id, "task_name": t.name, "exception": ANY}
+    return call("task end not delivered", extra=extra)
+
+
 class _Held:
     """A call's argument, its release seen through a weakref."""
 
@@ -1503,27 +1509,38 @@ class TestSpawnHooks:
         assert not stopper.is_alive()
         assert call("task ends not delivered", extra=ANY) not in lg.warning.mock_calls
 
-    def test_an_end_still_being_reported_at_the_timeout_is_logged(self):
+    @pytest.mark.parametrize("full", [False, True], ids=["room", "full"])
+    def test_an_end_reported_after_the_shutdown_is_logged_if_dropped(self, full):
+        """Sent at once if its channel has room; the loop that would wait for
+        room is closed."""
         rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
         rt.start()
+        if full:
+            done.send(TaskDone(0, None, None, None))
         finish, reporting = threading.Event(), _HeldReport()
-        rt.spawn(finish.wait, 10.0, done=done).on_end(reporting)
+        t = rt.spawn(finish.wait, 10.0, name="slow", done=done)
+        t.on_end(reporting)
         finish.set()
         assert reporting.entered.wait(5.0)
         try:
             rt.shutdown(0)
+            assert lg.warning.mock_calls == []
         finally:
             reporting.release.set()
-        assert lg.warning.mock_calls == [
-            call("task ends not delivered", extra={"count": 1})
-        ]
+        assert t._t.join(5.0)  # Private: its thread, until it has reported
+        assert lg.warning.mock_calls == ([_dropped(t)] if full else [])
+        assert done.recv(timeout=0).task_id == (0 if full else t.id)
 
-    def test_an_end_function_can_shut_down(self):
-        """It does not wait for the end it is itself called for."""
-        rt, done = Runtime(MagicMock()), Chan[TaskDone](1)
+    @pytest.mark.parametrize("full", [False, True], ids=["room", "full"])
+    def test_an_end_function_can_shut_down(self, full):
+        """It does not wait for the end it is itself called for, which is
+        reported after."""
+        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
         rt.start()
+        if full:
+            done.send(TaskDone(0, None, None, None))
         release, shut = threading.Event(), threading.Event()
-        t = rt.spawn(release.wait, 10.0, done=done)
+        t = rt.spawn(release.wait, 10.0, name="last", done=done)
 
         def shut_down(_: TaskDone) -> None:
             rt.shutdown(30.0)
@@ -1532,7 +1549,9 @@ class TestSpawnHooks:
         t.on_end(shut_down)
         release.set()
         assert shut.wait(5.0)
-        assert done.recv(timeout=5.0).task_id == t.id
+        assert t._t.join(5.0)  # Private: its thread, until it has reported
+        assert lg.warning.mock_calls == ([_dropped(t)] if full else [])
+        assert done.recv(timeout=0).task_id == (0 if full else t.id)
 
     def test_stop_sends_the_end_of_each_task_it_ends(self):
         parked, waits = Parked(), WaitsForStop()

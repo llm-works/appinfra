@@ -8,7 +8,6 @@ own, reports their ends, and stops them."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import functools
 import threading
@@ -457,16 +456,19 @@ class _Runtime:
         self._send_on_loop(chan, end)
 
     def _send_on_loop(self, chan: Chan[TaskDone], end: TaskDone) -> None:
-        """Send *end* from the loop, once *chan* has room."""
+        """Send *end* from the loop, once *chan* has room; dropped, and logged,
+        if the loop is stopping."""
         # Through the host's gate: once it is stopping, the send would start
-        # after the loop took the tasks to cancel, and outlive the loop; the
-        # end is dropped instead. An empty context: the ending task's has its
-        # stopped token, which would end the wait at once
-        with contextlib.suppress(RuntimeError):  # the loop is stopping
-            self._host._schedule(
-                functools.partial(
-                    contextvars.Context().run, self._send_later, chan, end
-                )
+        # after the loop took the tasks to cancel, and outlive the loop. An
+        # empty context: the ending task's has its stopped token, which would
+        # end the wait at once
+        send = functools.partial(contextvars.Context().run, self._send_later, chan, end)
+        try:
+            self._host._schedule(send)
+        except RuntimeError as e:
+            self._lg.warning(
+                "task end not delivered",
+                extra={"task_id": end.task_id, "task_name": end.name, "exception": e},
             )
 
     def _send_later(self, chan: Chan[Any], value: Any) -> None:
@@ -479,30 +481,26 @@ class _Runtime:
         """Wait until *deadline*, and SEND_FLOOR seconds at least, for the ends
         still being reported, and then as long for those the loop is sending:
         its stop cancels those left, logged here."""
-        left = self._drain_reports(deadline)
+        self._drain_reports(deadline)
         try:
             loop = self._host.loop
         except RuntimeError:
-            pass  # never started: it sends nothing
-        else:
-            self._drain_loop(loop, deadline)
-        left += len(self._sending)
+            return  # never started: it sends nothing
+        self._drain_loop(loop, deadline)
+        left = len(self._sending)
         if left:
             self._lg.warning("task ends not delivered", extra={"count": left})
 
-    def _drain_reports(self, deadline: float) -> int:
+    def _drain_reports(self, deadline: float) -> None:
         """Wait, as _drain_sends(), for the end reports under way on other
-        threads; returns how many are left. This one's, if an end function
-        called shutdown(), cannot finish meanwhile."""
+        threads. This one's, if an end function called shutdown(), cannot
+        finish meanwhile."""
         me = threading.get_ident()
-
-        def left() -> int:
-            return sum(ident != me for ident in self._reporting)
-
         with self._reported:
-            timeout = max(SEND_FLOOR, deadline - time.monotonic())
-            self._reported.wait_for(lambda: not left(), timeout)
-            return left()
+            self._reported.wait_for(
+                lambda: all(ident == me for ident in self._reporting),
+                max(SEND_FLOOR, deadline - time.monotonic()),
+            )
 
     def _drain_loop(self, loop: asyncio.AbstractEventLoop, deadline: float) -> None:
         """Wait, as _drain_sends(), for the ends *loop* is sending."""
