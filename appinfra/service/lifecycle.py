@@ -7,6 +7,7 @@ and the children its run spawns, as child tasks of that task."""
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import functools
 import threading
@@ -83,7 +84,8 @@ async def run_async(
     _begin(service)
     if go is not None:
         await go
-    await _off_loop(_setup, service)
+    if _overrides(service, "setup"):
+        await _off_loop(_setup, service)
     watching: Watching | None = None
     try:
         watching = _started(service, facts, inbox)
@@ -107,7 +109,8 @@ async def run_async(
             raise
         raise HealthCheckError(service.name, watching.error) from watching.error
     finally:
-        await _off_loop(_teardown, service)
+        if _overrides(service, "teardown"):
+            await _off_loop(_teardown, service)
 
 
 def _begin(service: Service) -> None:
@@ -153,9 +156,9 @@ def _unless_stopped(service: Service, result: Any) -> Any:
     return result
 
 
-def _checks_health(service: Service) -> bool:
-    """True if *service* has a health check of its own."""
-    return type(service).is_healthy is not Service.is_healthy
+def _overrides(service: Service, method: str) -> bool:
+    """True if *service* has a *method* of its own, not the base class's."""
+    return getattr(type(service), method) is not getattr(Service, method)
 
 
 def _started(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching | None:
@@ -165,7 +168,7 @@ def _started(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching | Non
     if service.stopping.is_set():  # a cancel absorbed by setup() too
         raise StoppedError()
     facts.started.settle(None)
-    if _checks_health(service):
+    if _overrides(service, "is_healthy"):
         return watch(service, facts, inbox)
     facts.healthy.settle(Verdict(State.RUNNING, None, None))
     return None
@@ -303,13 +306,31 @@ async def _through_cancels(
     return running.result(), cancel
 
 
-async def _off_loop(fn: Callable[..., Any], *args: Any) -> Any:
-    """*fn*(*args*) on a thread, awaited to its end even if this task is cancelled."""
-    call = functools.partial(contextvars.copy_context().run, fn, *args)
-    step = asyncio.get_running_loop().run_in_executor(None, call)
+async def _off_loop(step: Callable[[Service], None], service: Service) -> None:
+    """*step*(*service*) on a thread, awaited to its end even if this task is
+    cancelled."""
+    # A daemon of its own, not the loop's executor: the exit of the process joins
+    # an executor's threads, stuck ones too, and refuses it work from then on,
+    # before the services left open are stopped
+    ended: concurrent.futures.Future[None] = concurrent.futures.Future()
+    call = functools.partial(contextvars.copy_context().run, step, service)
+    threading.Thread(
+        target=_settle, args=(ended, call), name=service.name, daemon=True
+    ).start()
+    awaited = asyncio.wrap_future(ended)
     while True:
         try:
-            return await asyncio.shield(step)
+            return await asyncio.shield(awaited)
         except asyncio.CancelledError:
-            if step.done():
-                return step.result()
+            if awaited.done():
+                return awaited.result()
+
+
+def _settle(ended: concurrent.futures.Future[None], call: Callable[[], None]) -> None:
+    """Call *call*, and settle *ended* with its outcome."""
+    try:
+        call()
+    except BaseException as e:
+        ended.set_exception(e)
+    else:
+        ended.set_result(None)
