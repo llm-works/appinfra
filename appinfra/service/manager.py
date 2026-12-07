@@ -335,10 +335,11 @@ class Manager:
     # -- shutdown ----------------------------------------------------------------------
 
     def shutdown(self, timeout: float, reply: Reply) -> None:
-        """Refuse new services and stop the live ones, *timeout* seconds each;
-        answered at once: the manager ends once every one is gone."""
+        """Refuse new services and stop the live ones, *timeout* seconds each,
+        unless a shutdown does already; answered at once: the manager ends once
+        every one is gone."""
         if self._closing is not None:
-            self._answer(reply, error=RuntimeError("a shutdown is under way"))
+            self._answer(reply)
             return
         for record in self._registry.waiting():
             self._tell(record)

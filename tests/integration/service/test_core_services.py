@@ -45,6 +45,7 @@ from appinfra.service.errors import (
     RunError,
     SetupError,
 )
+from appinfra.service.manager import Manager
 from appinfra.service.registry import Registry
 from appinfra.service.state import State
 from tests.helpers.service.probes import (
@@ -451,6 +452,38 @@ class TestClosing:
             assert unregistered == []
             monkeypatch.undo()
             assert services.spawn(Probe(lg, "a", value=42)).result(DUE) == 42
+
+    def test_a_second_close_waits_for_the_one_under_way(self, lg, monkeypatch):
+        """Both return, once the services have stopped."""
+        asked: Chan[Any] = Chan(None)
+        shutdown = Manager.shutdown
+
+        def counted(*args: Any) -> None:
+            shutdown(*args)
+            asked.send(None, timeout=0)
+
+        monkeypatch.setattr(Manager, "shutdown", counted)
+        release: Chan[Any] = Chan(1)
+        outcome: list[Any] = []
+        with Runtime(lg) as rt:
+            services = Services(lg, rt, on=rt, stop_timeout=DUE)
+            held = services.spawn(Probe(lg, "a", park=True, torn_waits=release))
+            held.healthy(DUE)
+            closes = [
+                threading.Thread(target=_record_close, args=(services, outcome))
+                for _ in range(2)
+            ]
+            try:
+                for close in closes:
+                    close.start()
+                    asked.recv(DUE)
+                assert outcome == []  # both wait for the service
+            finally:
+                release.send(None)
+            for close in closes:
+                close.join(DUE)
+        assert outcome == [None, None]
+        assert held.state == State.STOPPED
 
     def test_a_close_under_way_returns_when_the_manager_is_stopped(self, lg):
         """The manager's task stopped while a close() waits on a service held

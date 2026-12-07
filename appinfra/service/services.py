@@ -86,7 +86,8 @@ class Services:
             await handle.ahealthy(_left(deadline))
 
     def close(self) -> None:
-        """Stop every service, dependents first; wait for the manager to end.
+        """Stop every service, dependents first; wait for the manager to end. A
+        second call waits for the first.
 
         Raises:
             RuntimeError: On an event loop's thread, before anything is stopped.
