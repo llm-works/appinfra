@@ -135,7 +135,7 @@ CREATED → STARTING → RUNNING → STOPPING → STOPPED
 | `CREATED` | Taken in, not started: waiting for its dependencies or a worker, or in `setup()` |
 | `STARTING` | `setup()` returned and `run()` was called; not yet healthy |
 | `RUNNING` | Healthy and serving |
-| `STOPPING` | Told to stop, its task not ended yet |
+| `STOPPING` | Told to stop, or its health check raised; its task not ended yet |
 | `STOPPED` | Its run ended on a stop, or it was stopped before it started |
 | `FAILED` | Its setup, run or health check raised |
 | `DONE` | Its run returned by itself; `result()` returns what it returned |
@@ -143,8 +143,8 @@ CREATED → STARTING → RUNNING → STOPPING → STOPPED
 
 A state is never stored: it is worked out, each time it is read, from four things that happen to
 a run at most one time each, in this order of precedence. It is over (ended, or given up on):
-the state it left in. It was asked to stop: `STOPPING`. It is healthy: `RUNNING`. It started:
-`STARTING`. None of these: `CREATED`.
+the state it left in. It was asked to stop: `STOPPING`. It is healthy: `RUNNING`, or its health
+check raised: `STOPPING`. It started: `STARTING`. None of these: `CREATED`.
 
 `STOPPED`, `FAILED`, `DONE` and `ABANDONED` are final: the service has left `Services`, and its name
 is free again.
@@ -218,8 +218,9 @@ class Crawler(Service):
 
 ## Health
 
-A service that overrides `is_healthy()` is `STARTING` until it returns `True`; a check that raises
-stops the service, which leaves `FAILED` with a `HealthCheckError` caused by what the check raised.
+A service that overrides `is_healthy()` is `STARTING` until it returns `True`. A check that raises
+stops the service: `healthy()` raises a `HealthCheckError` at once, the service is `STOPPING`, and
+once its run has ended it leaves `FAILED` with that error, whatever the run raised as it stopped.
 Services that do not override it are `RUNNING` as their run starts, and cost the monitor nothing.
 
 The checks run on one monitor per `Services`, or per worker of a `Scheduler`, set by

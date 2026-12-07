@@ -19,7 +19,8 @@ class Facts(NamedTuple):
     key: int
     name: str
     started: Promise[None]
-    # With how it runs; or, as it leaves without having come up, how it left
+    # With how it runs; or why it did not come up: its check failed, and it is
+    # STOPPING, or it left, and how
     healthy: Promise[Verdict]
     stopping: Promise[None]  # it was asked to stop
     over: Promise[Verdict]  # it ended, or was given up on

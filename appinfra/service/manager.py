@@ -245,6 +245,13 @@ class Manager:
         record.facts.healthy.settle(up_as_it_left(record.name, verdict))
         self._refuse_go(record)
 
+    def _log_failed_check(self, record: Record) -> None:
+        """Log that *record*, which has not left, failed its health check, if it did."""
+        healthy = record.facts.healthy
+        error = healthy.wait(0).error if healthy.is_settled() else None
+        if error is not None:
+            self._log_failure(record, error)
+
     def _log_failure(self, record: Record, error: BaseException | None) -> None:
         """Log why *record* failed."""
         message = "service failed"
@@ -284,6 +291,7 @@ class Manager:
             runs_as(record.service, record.task)
         for child in self._registry.children(record):
             self._give_up(child)
+        self._log_failed_check(record)
         # Judged by what the service is, not by Task.lost: a Scheduler's job
         # is lost in its worker, and its Task here does not say so
         if isinstance(record.service, AsyncService):

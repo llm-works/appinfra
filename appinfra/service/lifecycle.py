@@ -45,10 +45,10 @@ def run_sync(
         if watching is None:
             tell(inbox, Op.CHANGED)  # healthy: what waits for it may start
         return _run_sync(service, facts.key, inbox)
-    except StoppedError:
+    except BaseException as e:
         if watching is None or watching.error is None:
             raise
-        raise HealthCheckError(service.name, watching.error) from watching.error
+        raise _failed_check(service, watching.error, e) from watching.error
     finally:
         _teardown(service)
 
@@ -104,10 +104,10 @@ async def run_async(
         finally:
             service.stopping.stop()
             await spawner.aclose()
-    except (StoppedError, asyncio.CancelledError):
+    except BaseException as e:
         if watching is None or watching.error is None:
             raise
-        raise HealthCheckError(service.name, watching.error) from watching.error
+        raise _failed_check(service, watching.error, e) from watching.error
     finally:
         if _overrides(service, "teardown"):
             await _off_loop(_teardown, service)
@@ -148,6 +148,17 @@ def _foreign_stop(service: Service, stop: StoppedError) -> RunError:
     with: another service's wait raised it, and the run let it through."""
     why = f"raised a stop it was not given: {message_of(stop)}"
     return RunError(service.name, why)
+
+
+def _failed_check(
+    service: Service, error: BaseException, ended: BaseException
+) -> HealthCheckError:
+    """The failure of a run stopped as its health check raised *error*, which
+    ended on *ended*: logged, if it is more than the stop."""
+    if not isinstance(ended, (StoppedError, asyncio.CancelledError)):
+        extra = {"service": service.name, "exception": ended}
+        service.lg.warning("run failed as it was stopped", extra=extra)
+    return HealthCheckError(service.name, error)
 
 
 def _unless_stopped(service: Service, result: Any) -> Any:

@@ -25,6 +25,7 @@ from ..runtime import (
     this_task,
 )
 from .base import Service
+from .errors import HealthCheckError
 from .facts import Facts
 from .messages import Op, tell
 from .state import State, Verdict
@@ -175,8 +176,7 @@ class Monitor:
             healthy = watched.service.is_healthy()
         except Exception as e:
             if not watching.over.is_set():  # else its run ended meanwhile
-                watching.error = e  # before the stop: the run reads it then
-                watched.stopping.stop()
+                self._fail(watched, e)
             return
         if watching.over.is_set():  # ended, or told to stop, during the check
             return
@@ -185,6 +185,14 @@ class Monitor:
             self._wake(watched)
         else:
             self._schedule(watched, self._clock() + self._interval)
+
+    def _fail(self, watched: Watch, error: Exception) -> None:
+        """The check raised *error*: stop the run, and tell what waits for it to
+        be healthy, which the run's end may be long in doing."""
+        watched.watching.error = error  # before the stop: the run reads it then
+        watched.stopping.stop()
+        failure = HealthCheckError(watched.facts.name, error)
+        watched.facts.healthy.settle(Verdict(State.STOPPING, None, failure))
 
     def _wake(self, watched: Watch) -> None:
         """Wake the manager, for what waits on the service; one that has ended

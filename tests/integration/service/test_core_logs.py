@@ -17,7 +17,14 @@ from appinfra.runtime import Chan, Runtime, TaskDone
 from appinfra.service import AsyncService, Services, State
 from appinfra.service.errors import HealthCheckError, SetupError
 from appinfra.service.manager import Manager
-from tests.helpers.service.probes import DUE, Deaf, Probe, Sick
+from tests.helpers.service.probes import (
+    DUE,
+    Deaf,
+    DeafSick,
+    Probe,
+    Sick,
+    SickToTheEnd,
+)
 
 
 @pytest.fixture
@@ -68,6 +75,20 @@ class TestFailures:
         assert isinstance(failed.value.__cause__, RuntimeError)
         assert warnings(manager_lg) == [("service health check failed", "a")]
 
+    def test_what_a_run_stopped_by_its_check_raises_is_logged_by_the_service(
+        self, watched
+    ):
+        """On its own logger: the check's failure is what the service left with."""
+        services, manager_lg = watched
+        service_lg = MagicMock()
+        handle = services.spawn(SickToTheEnd(service_lg, "a", Chan(None)))
+        with pytest.raises(HealthCheckError):
+            handle.result(DUE)
+        assert warnings(service_lg) == [("run failed as it was stopped", "a")]
+        error = service_lg.warning.call_args.kwargs["extra"]["exception"]
+        assert isinstance(error, OSError)
+        assert warnings(manager_lg) == [("service health check failed", "a")]
+
     def test_a_clean_end_logs_no_warning(self, watched, lg):
         services, manager_lg = watched
         assert services.spawn(Probe(lg, "a", value=1)).result(DUE) == 1
@@ -91,6 +112,24 @@ class TestLost:
         finally:
             release.send(None)
         assert warnings(manager_lg) == [("service abandoned", "a")]
+
+    def test_one_lost_after_its_check_failed_has_the_check_logged_too(
+        self, watched, lg
+    ):
+        services, manager_lg = watched
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(DeafSick(lg, "a", release))
+        try:
+            with pytest.raises(HealthCheckError):
+                handle.healthy(DUE / 2)  # less than the run takes to end by itself
+            with pytest.raises(TimeoutError):
+                handle.stop(0)
+        finally:
+            release.send(None)
+        assert warnings(manager_lg) == [
+            ("service health check failed", "a"),
+            ("service abandoned", "a"),
+        ]
 
     def test_a_tree_not_stopping_in_time_is_lost_whole(self, watched, lg):
         """Parent and child both ignore their stop: both are lost, the child

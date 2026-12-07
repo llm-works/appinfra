@@ -73,6 +73,7 @@ class HealthCheckError(RunError):
 
     def __init__(self, name: str, error: BaseException) -> None:
         super().__init__(name, f"health check failed: {message_of(error)}")
+        self.__cause__ = error
 
 
 class HealthTimeoutError(Error, TimeoutError):

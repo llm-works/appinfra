@@ -221,6 +221,31 @@ class Deaf(Service):
         contextvars.Context().run(self._release.recv, DUE)
 
 
+class DeafSick(Deaf):
+    """Deaf, its health check raising."""
+
+    def is_healthy(self) -> bool:
+        raise RuntimeError("probe down")
+
+
+class SickToTheEnd(Sick):
+    """Sick, its run raising as it is stopped."""
+
+    def run(self) -> Any:
+        self.stopping.wait()
+        raise OSError("closing")
+
+
+class AsyncSickToTheEnd(AsyncSick):
+    """SickToTheEnd, its run() a coroutine."""
+
+    async def run(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise OSError("closing")
+
+
 class Ticker(ScheduledService):
     """Sends each tick's count on *ticks*; the tick numbered *fail_at* raises."""
 

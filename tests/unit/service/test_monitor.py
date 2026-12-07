@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import ChanClosedError, StopToken
-from appinfra.service import HealthConfig, Service
+from appinfra.service import HealthCheckError, HealthConfig, Service
 from appinfra.service.facts import new_facts
 from appinfra.service.messages import Call, Op
 from appinfra.service.monitor import Monitor, Watch, Watching
@@ -117,15 +117,19 @@ class TestProbing:
         assert healthy(watched) and reports(inbox) == WOKEN
 
     def test_a_check_that_raises_stops_the_service_for_its_run_to_read(self, monitor):
-        """The run fails with it; the manager is told nothing."""
+        """The run fails with it, and its healthy fact says so before it has
+        ended; the manager is told nothing."""
         error = RuntimeError("probe down")
         service, inbox = Probed(error), MagicMock()
         watched = watch_of(service, 7, inbox)
         monitor.take(watched)
         monitor.probe_due()
         assert watched.watching.error is error and service.stopping.is_set()
-        assert reports(inbox) == [] and not watched.facts.healthy.is_settled()
-        assert monitor.wait_time() is None
+        assert reports(inbox) == [] and monitor.wait_time() is None
+        fact = watched.facts.healthy.wait(0)
+        assert fact.state == State.STOPPING
+        assert isinstance(fact.error, HealthCheckError)
+        assert fact.error.__cause__ is error
 
     def test_a_stopping_service_is_dropped_unprobed(self, monitor):
         service, inbox = Probed(True), MagicMock()

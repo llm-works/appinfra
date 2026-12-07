@@ -15,6 +15,7 @@ from appinfra.log import Logger
 from appinfra.runtime import Chan, StoppedError
 from appinfra.service import AsyncService, Service, State
 from appinfra.service.errors import (
+    HealthCheckError,
     HealthTimeoutError,
     NotStartedError,
     RunError,
@@ -25,9 +26,12 @@ from tests.helpers.service.probes import (
     AsyncGated,
     AsyncProbe,
     AsyncSick,
+    AsyncSickToTheEnd,
+    DeafSick,
     Gated,
     Probe,
     Sick,
+    SickToTheEnd,
     Ticker,
     drain,
 )
@@ -208,9 +212,40 @@ class TestEveryKindsHealth:
 
     def test_a_health_check_that_raises_fails_it(self, services, lg, gated, sick):
         handle = services.spawn(sick(lg, "a", Chan(None)))
-        with pytest.raises(RunError, match="probe down"):
+        with pytest.raises(HealthCheckError, match="probe down"):
             handle.healthy(DUE)
+        with pytest.raises(HealthCheckError, match="probe down"):
+            handle.result(DUE)
         assert handle.state == State.FAILED
+
+
+@pytest.mark.parametrize(
+    "kind", [SickToTheEnd, AsyncSickToTheEnd], ids=["thread", "async"]
+)
+def test_a_run_raising_as_its_failed_check_stops_it_fails_with_the_check(
+    services, lg, kind
+):
+    """The check failed first, and is why the run was stopped."""
+    handle = services.spawn(kind(lg, "a", Chan(None)))
+    with pytest.raises(HealthCheckError, match="probe down"):
+        handle.result(DUE)
+    assert handle.state == State.FAILED
+
+
+def test_a_failed_check_is_known_while_the_run_ignores_its_stop(services, lg):
+    """healthy() raises it at once, and the service is STOPPING; it fails as
+    the run ends."""
+    release: Chan[Any] = Chan(1)
+    handle = services.spawn(DeafSick(lg, "a", release))
+    try:
+        with pytest.raises(HealthCheckError, match="probe down"):
+            handle.healthy(DUE / 2)  # less than the run takes to end by itself
+        assert handle.state == State.STOPPING
+    finally:
+        release.send(None)
+    with pytest.raises(HealthCheckError, match="probe down"):
+        handle.result(DUE)
+    assert handle.state == State.FAILED
 
 
 class TestAsync:

@@ -400,6 +400,8 @@ class TestHealth:
         handle = services.spawn(Sick(lg, "a", Chan(None)))
         with pytest.raises(RunError, match="probe down"):
             handle.healthy(DUE)
+        with pytest.raises(RunError, match="probe down"):
+            handle.result(DUE)
         assert handle.state == State.FAILED
 
     def test_a_dependent_waits_for_its_dependencys_health(self, services, lg):
