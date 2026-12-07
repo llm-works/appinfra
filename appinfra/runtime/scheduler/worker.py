@@ -186,8 +186,10 @@ class _Running:
             if jid in self._cancelled:
                 self._cancelled.discard(jid)
                 return None
+            # With its runner's token, the worker's below it: the worker's
+            # stop is the job's
             task = self._tasks[jid] = spawner.spawn(
-                fn, *args, name=f"job-{jid}", derive_lg=suffix
+                fn, *args, name=f"job-{jid}", token=spawner.token, derive_lg=suffix
             )
             return task
 
@@ -202,7 +204,14 @@ class _Running:
             # As the worker's own: the job's runner may have ended, and its stop
             # would end the send
             with contextlib.suppress(RuntimeError):  # the worker is ending
-                self._me.spawn(_areport, self._events, jid, end.result, end.error)
+                self._me.spawn(
+                    _areport,
+                    self._events,
+                    jid,
+                    end.result,
+                    end.error,
+                    token=self._me.token,
+                )
 
     def finish(self, jid: int) -> None:
         with self._lock:
@@ -297,7 +306,8 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            this_task().spawn(self._follow, *job)
+            me = this_task()
+            me.spawn(self._follow, *job, token=me.token)
         except Exception as e:
             self._drop(jid, e)
 
@@ -416,10 +426,11 @@ def _serve(
     # Each runner's end, and the sync jobs' one
     ended: Chan[TaskDone] = Chan(None, process=False)
     sync = _SyncJobs(running, events, ended)
+    # Each with the worker's token: its stop is theirs
     for _ in range(async_slots):
-        me.spawn(_run_async, async_lane, events, running, done=ended)
+        me.spawn(_run_async, async_lane, events, running, token=me.token, done=ended)
     # Its end comes on *ended* too, even if its stop came before its call
-    controller = me.spawn(_control, control, running, sync, done=ended)
+    controller = me.spawn(_control, control, running, sync, token=me.token, done=ended)
     events.send((READY, wid))
     # The async runners' ends, and the sync jobs' one
     return _wait_for(ended, async_slots + 1, me.token, controller.id, sync)

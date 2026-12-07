@@ -9,8 +9,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   thread, and returns its `Task`
 - **Two kinds of task**, picked from the function: an async function runs on the runtime's
   shared event loop, any other function on a thread of its own
-- **One stop signal**: each task has a `StopToken`, derived from the token of the task that
-  spawned it; cancelling a task stops every task it spawned
+- **One stop signal**: each task has a `StopToken`, derived from the runtime's or from the token
+  it is spawned with. A spawned task is a peer of the task that spawned it: it stops with that
+  task only when given its token, as a `Scope` gives it
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
   operations and completes one; a `Chan` handed to a process task crosses into it
 - **Groups, scopes and pools**, built on the above: a `Group` waits for tasks spawned together,
@@ -291,7 +292,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `token` | the task's `StopToken` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: without `token=` the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. With `token=this_task().token` it is told to stop when this task ends or is cancelled, and nothing waits for it to end; a `Scope` on `this_task()` does both. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol both `Runtime` and
@@ -331,8 +332,9 @@ sets stays its own. A process task's child starts with a fresh context (see Proc
 
 A thread task cannot be interrupted: it checks its token or waits on it. A loop task is also
 cancelled, with `CancelledError` at the `await` it is parked on, once, however its token was
-stopped: by its own `cancel()`, or through the token it derives from, as its parent ends or is
-cancelled. Every channel wait ends with `StoppedError` when the waiting task's token is stopped.
+stopped: by its own `cancel()`, or through the token it derives from, as that token's task ends
+or is cancelled. Every channel wait ends with `StoppedError` when the waiting task's token is
+stopped.
 
 `@uninterrupted` marks an async function that a stop does not cancel. It is told as a plain
 function is, by its token alone, and returns at a point it chooses, so a step it has begun is
@@ -430,7 +432,7 @@ if not task.join(5.0):
 **`name=`** names the task: its thread, asyncio task or child process (`appinfra-rt-7-db`),
 the `task_name` field of its log records, and its `TaskDone`.
 
-**`token=`** derives the task's token from the given one instead of the spawner's. A layer that
+**`token=`** derives the task's token from the given one instead of the runtime's. A layer that
 runs its own units as tasks stops them with its own tokens; `Runtime.shutdown()` still stops them.
 
 **`done=`** takes a `Chan`, local or process. The task is detached, and its end is sent there as
@@ -792,7 +794,8 @@ c.send(answer_to(request))
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
 most `limit` at once. The spawner is a `Runtime`, `this_task()` or a `Scheduler`; each task is
-the spawner's own, so on `this_task()` a stop of the caller stops them.
+the spawner's own. A stop of the calling task does not stop them, except on a scope of that
+task: `Group(Scope(this_task()))`.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -920,7 +923,7 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   it has ended, and keeps its slot until its function returns, so `limit` bounds what really
   runs
 - the pool has no stop, close or wait of its own. A task is waited for, cancelled and stopped
-  as any task of its spawner's is, and a stop of the spawner stops it
+  as any task of its spawner's is
 
 The slots are a `Chan(limit)` holding one value for each free slot: a receive takes one, a send
 gives it back. A slot handed to an `aspawn()` that was cancelled before it resumed is free again:
@@ -952,11 +955,11 @@ if __name__ == "__main__":
 - `spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)` takes
   `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling runtime:
   `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
-  `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job spawned
-  in a task stops with it, when that task ends or is stopped; `token=` is the token the job's
-  derives from instead, as for `Runtime.spawn()`, for a job to run on past the task that spawned
-  it. Its `cancel()` ends the `Task` at once if no worker has the job yet (queued, or
-  `process=True` with its worker still starting): it never runs. Otherwise it tells the worker to
+  `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job is a
+  peer of the task that spawned it and runs on past it; `token=` is the token the job's derives
+  from, as for `Runtime.spawn()`, for a job to stop with that token. Its `cancel()` ends the
+  `Task` at once if no worker has the job yet (queued, or `process=True` with its worker still
+  starting): it never runs. Otherwise it tells the worker to
   stop the job, and the `Task` ends once the job has, as any task ends with its call, and with
   what the function did: its result, its error, or `StoppedError` if its stop ended it. A
   `cancel()` ends no job by force, a `process=True` one included; `kill()`, below, does

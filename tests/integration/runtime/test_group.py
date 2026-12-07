@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime import Group, Runtime, StoppedError, Task, this_task
+from appinfra.runtime import Group, Runtime, Scope, StoppedError, Task, this_task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service.runner import wait_until
 
@@ -367,10 +367,10 @@ class TestFailure:
         with pytest.raises(ValueError, match="refused"):
             Group(Refusing()).spawn(double, 1)  # type: ignore[arg-type]
 
-    def test_a_stopped_caller_stops_the_group(self, rt: Runtime) -> None:
-        """The tasks derive from the spawning task's token: a stop of the
-        caller reaches them. The wait gives what they end with: here a
-        member's own StoppedError."""
+    def test_a_stopped_caller_stops_a_group_on_its_scope(self, rt: Runtime) -> None:
+        """On a Scope of the calling task the tasks derive from its token: a
+        stop of the caller reaches them. The wait gives what they end with:
+        here a member's own StoppedError."""
         started = threading.Event()
         raised: list[BaseException] = []
 
@@ -380,7 +380,7 @@ class TestFailure:
             raise StoppedError("stopped")
 
         def caller() -> None:
-            g = Group(this_task())
+            g = Group(Scope(this_task()))
             g.spawn(parked)
             try:
                 g.wait(timeout=DUE)
@@ -392,6 +392,30 @@ class TestFailure:
         task.cancel()
         task.wait(timeout=DUE)
         assert len(raised) == 1 and isinstance(raised[0], StoppedError)
+
+    def test_a_stopped_caller_does_not_stop_a_group_on_this_task(
+        self, rt: Runtime
+    ) -> None:
+        """Its tasks are peers of the caller: its stop does not reach them."""
+        started, release = threading.Event(), threading.Event()
+        stopped: list[bool] = []
+
+        def member() -> None:
+            started.set()
+            release.wait(DUE)
+            stopped.append(this_task().token.is_set())
+
+        def caller() -> list[None]:
+            g = Group(this_task())
+            g.spawn(member)
+            assert this_task().token.wait(DUE)
+            release.set()
+            return g.wait(timeout=DUE)
+
+        task = rt.spawn(caller)
+        assert started.wait(DUE)
+        task.cancel().wait(timeout=DUE)
+        assert stopped == [False]
 
     def test_a_stopped_callers_wait_gives_what_the_members_return(
         self, rt: Runtime
@@ -406,7 +430,7 @@ class TestFailure:
             return "stopped"
 
         def caller() -> list[str]:
-            g = Group(this_task())
+            g = Group(Scope(this_task()))
             g.spawn(returns_on_stop)
             return g.wait(timeout=DUE)
 

@@ -18,7 +18,6 @@ from typing import TypeVar
 from ...log import Logger
 from ..core.runtime import Runtime
 from ..core.task import Task
-from ..current import _current_token
 from ..errors import StoppedError
 from ..stop import StopToken
 
@@ -165,8 +164,7 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
 
 def _spawn_parent(tasks: Runtime) -> StopToken:
     """The token a task spawned now on *tasks* derives from."""
-    parent = _current_token()
-    return tasks._root if parent is None else parent
+    return tasks._root
 
 
 @contextlib.contextmanager

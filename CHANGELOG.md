@@ -71,6 +71,10 @@ For API stability guarantees and deprecation policy, see
   config. See `docs/api/runtime.md`.
 
 ### Changed
+- **Breaking:** a task spawned from a task is a peer: it no longer stops when the spawning task
+  ends or is cancelled, on `Runtime.spawn()`, `this_task().spawn()`, a `Scheduler`, or a `Group`
+  or `Pool` on `this_task()`. A `Scope` on `this_task()`, or `token=this_task().token`, ties it
+  to that task; `Scope(spawner, token=...)` and `this_task().spawn(token=...)` are new.
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
   OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
   FastAPI 0.142 or later.

@@ -24,6 +24,7 @@ from appinfra.runtime import (
     Chan,
     ChanRecv,
     Runtime,
+    Scope,
     StoppedError,
     StopToken,
     Task,
@@ -107,8 +108,8 @@ def error_group(lg: Logger, rt: Runtime) -> None:
 
 
 def cancellation_tree(lg: Logger, rt: Runtime) -> None:
-    """Cancellation tree: the tasks a task spawns derive from its token, so
-    cancelling it stops them all."""
+    """Cancellation tree: the tasks of a task's Scope derive from its token,
+    so cancelling it stops them all."""
     spawned = threading.Event()
 
     def child() -> None:
@@ -116,8 +117,9 @@ def cancellation_tree(lg: Logger, rt: Runtime) -> None:
         this_task().token.wait()
 
     def parent() -> list[Task]:
-        """Spawn three children, then run until stopped."""
-        children = [rt.spawn(child) for _ in range(3)]
+        """Spawn three children it owns, then run until stopped."""
+        scope = Scope(this_task())
+        children = [scope.spawn(child) for _ in range(3)]
         spawned.set()
         this_task().token.wait()
         return children

@@ -22,8 +22,8 @@ class Group:
     at once, as through a Pool. The first task to fail cancels the others,
     and the wait raises its error once all have ended.
 
-    Each task is the spawner's own, returned by spawn(): on this_task(), a
-    stop of the calling task stops them. A group keeps its tasks until it is
+    Each task is the spawner's own, returned by spawn(): on a Scope of
+    this_task(), a stop of the calling task stops them. A group keeps its tasks until it is
     dropped: it is for a batch; a Pool, which keeps nothing, for a stream.
 
     Example:
@@ -127,8 +127,8 @@ class Group:
 
     def wait(self, timeout: float | None = None) -> list[Any]:
         """Wait up to *timeout* seconds for every task to end. As Task.wait(),
-        it does not watch the caller's stop: on this_task() that stop reaches
-        the tasks, and the wait gives what they end with.
+        it does not watch the caller's stop: on a Scope of this_task() that
+        stop reaches the tasks, and the wait gives what they end with.
 
         Returns:
             Each task's result, in spawn order.

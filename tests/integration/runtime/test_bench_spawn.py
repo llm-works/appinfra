@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Chan, Runtime, Task, this_task
+from appinfra.runtime import Chan, Runtime, Task
 from appinfra.runtime.bench import loop as bench_loop
 from appinfra.runtime.bench import process as bench_process
 from appinfra.runtime.bench import thread as bench_thread
@@ -126,8 +126,8 @@ class TestSpawnParent:
     def test_outside_a_task_it_is_the_root(self, rt: Runtime) -> None:
         assert _spawn_parent(rt) is rt._root
 
-    def test_inside_a_task_it_is_that_tasks_token(self, rt: Runtime) -> None:
-        def parent_is_mine() -> bool:
-            return _spawn_parent(rt) is this_task().token
+    def test_inside_a_task_it_is_the_root_too(self, rt: Runtime) -> None:
+        def parent_is_the_root() -> bool:
+            return _spawn_parent(rt) is rt._root
 
-        assert rt.spawn(parent_is_mine).wait(timeout=DUE)
+        assert rt.spawn(parent_is_the_root).wait(timeout=DUE)

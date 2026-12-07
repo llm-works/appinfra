@@ -698,15 +698,15 @@ class TestPool:
 
 
 def returns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
-    """Ends once its child runs: its end stops the child's token."""
-    child = this_task().spawn(fn, report)
+    """Ends once its child, given its token, runs: its end stops the child's."""
+    child = this_task().spawn(fn, report, token=this_task().token)
     assert report.recv(timeout=DUE) == "running"
     return child
 
 
 async def areturns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
     """returns_its_child(), on the loop."""
-    child = this_task().spawn(fn, report)
+    child = this_task().spawn(fn, report, token=this_task().token)
     assert await report.arecv(timeout=DUE) == "running"
     return child
 
@@ -714,8 +714,8 @@ async def areturns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
 def keeps_its_child(
     fn: Callable[..., Any], report: Chan[Any], children: Chan[Task]
 ) -> None:
-    """Hands out its child, then runs until stopped."""
-    children.send(this_task().spawn(fn, report))
+    """Hands out its child, given its token, then runs until stopped."""
+    children.send(this_task().spawn(fn, report, token=this_task().token))
     this_task().token.wait(DUE)
 
 
@@ -723,7 +723,7 @@ async def akeeps_its_child(
     fn: Callable[..., Any], report: Chan[Any], children: Chan[Task]
 ) -> None:
     """keeps_its_child(), on the loop: parks until cancelled."""
-    await children.asend(this_task().spawn(fn, report))
+    await children.asend(this_task().spawn(fn, report, token=this_task().token))
     await asyncio.Event().wait()
 
 
@@ -806,11 +806,32 @@ def returns_its_job(
     return job
 
 
+def returns_its_own_job(
+    sched: Scheduler, fn: Callable[..., Any], report: Chan[Any]
+) -> Task:
+    """returns_its_job(), the job given this task's token."""
+    return returns_its_job(sched, this_task().token, fn, report)
+
+
 class TestSchedulerJobParent:
-    def test_a_job_stops_when_the_task_that_spawned_it_ends(self, rt: Runtime) -> None:
+    def test_a_job_runs_on_when_the_task_that_spawned_it_ends(
+        self, rt: Runtime
+    ) -> None:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[Any] = Chan(None)
-        job = rt.spawn(returns_its_job, sched, None, cooperative, report).wait(DUE)
+        gate: Chan[str] = Chan(None)
+        job = rt.spawn(
+            returns_its_job, sched, None, returns_what_it_gets, report, gate
+        ).wait(DUE)
+        gate.send("go")
+        assert job.wait(DUE) == "go"
+
+    def test_a_job_given_its_spawning_tasks_token_stops_when_it_ends(
+        self, rt: Runtime
+    ) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[Any] = Chan(None)
+        job = rt.spawn(returns_its_own_job, sched, cooperative, report).wait(DUE)
         assert next_on(report) == "stopping"
         job.wait(DUE)
 
