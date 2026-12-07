@@ -11,7 +11,7 @@ from typing import Any
 
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
-from ..errors import StoppedError
+from ..errors import StoppedError, TaskLostError
 from .task import TaskDone, _Task
 
 
@@ -21,7 +21,7 @@ def _noop() -> None:
 
 def _outcome(t: _Task) -> Any:
     """What *t*, ended, returned; or raise its error."""
-    if t.exception is not None:
+    if t.exception is not None and not t.lost:
         raise t.exception.with_traceback(t.exception_tb)
     error = _error(t)
     if error is not None:
@@ -29,8 +29,24 @@ def _outcome(t: _Task) -> Any:
     return t.result
 
 
+def _done(t: _Task) -> TaskDone:
+    """*t*'s end as it is reported; a lost task's has no result."""
+    return TaskDone(t.id, t.name, None if t.lost else t.result, _error(t))
+
+
+def _late(t: _Task) -> TaskDone:
+    """How the call of *t*, lost before, ended after all: for its done channel."""
+    return TaskDone(t.id, t.name, t.result, _call_error(t))
+
+
 def _error(t: _Task) -> BaseException | None:
-    """*t*'s end as an error: what it raised, StoppedError if stopped, else None."""
+    """*t*'s end as an error: TaskLostError if it was lost, whatever its call
+    did since; else as its call ended."""
+    return TaskLostError(t.id) if t.lost else _call_error(t)
+
+
+def _call_error(t: _Task) -> BaseException | None:
+    """What *t*'s call raised, StoppedError if its stop ended it, else None."""
     if t.exception is not None:
         return t.exception
     if t.stopped:

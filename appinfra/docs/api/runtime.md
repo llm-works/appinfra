@@ -201,10 +201,10 @@ if __name__ == "__main__":
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told, and one still running is declared lost; returns the task |
-| `t.lost` | `True` for a task on a thread given up on by `kill()`, `flush()` or `shutdown()`: still running after its stop, and no longer the runtime's |
+| `t.lost` | `True` for a task on a thread still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its thread is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
-| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged, but on the main thread, for a task that has ended already, one that is not an `Exception` (`KeyboardInterrupt`) is raised to the caller. A lost task (`t.lost`) has not ended: `fn` is called when its function returns, so an outcome that must not wait for that is also settled at a deadline, as in the [Promise](#promise) example. Unregistering as the task ends may come too late to stop the call |
+| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged, but on the main thread, for a task that has ended already, one that is not an `Exception` (`KeyboardInterrupt`) is raised to the caller. A lost task (`t.lost`) has ended: `fn` gets its `TaskLostError`, on the thread that lost it. Unregistering as the task ends may come too late to stop the call |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -240,8 +240,11 @@ if not t.cancel().join(5.0):
 Nothing interrupts a function on a thread: the runtime raises nothing in it, so `with` and
 `try`/`finally` are all its cleanup needs. It is expected to look at its token more often than
 its stop is given time, and to keep every blocking call shorter than that. One that does not is
-left running and declared lost: it leaves the runtime, `t.lost` is `True`, and a `task lost`
-warning is logged. A function that must be killable for certain is spawned with `process=True`.
+left running and declared lost: for the runtime it has ended, with a `TaskLostError`, which
+`wait()` raises and its `TaskDone` carries; `t.lost` is `True`, and a `task lost` warning is
+logged. The runtime is done with it then. If its function returns after all, a `done` channel
+gets a second `TaskDone` for it, with what it returned or raised; nothing else hears of that. A
+function that must be killable for certain is spawned with `process=True`.
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.
@@ -437,14 +440,16 @@ for _ in urls:
         lg.warning("fetch failed", extra={"url": end.name, "exception": end.error})
 ```
 
-`error` is what `wait()` would raise: the exception, or `StoppedError` for a stop. The ending
-task never waits for room: an end that finds the channel full is sent from the loop once there
-is room, an end on a closed channel is dropped, and one still waiting when the runtime stops is
-lost. A Chan in the runtime's own process gets the end as is, its result the object the task
-returned. A Chan homed in another process, through a child's proxy of it, gets the end as it was
-when the task ended; an end that does not survive a pickle round trip arrives with a
-`RuntimeError` naming why, in place of its result and error. A child's own runtime can report its
-tasks' ends this way on a Chan of the parent.
+`error` is what `wait()` would raise: the exception, or `StoppedError` for a stop. Each task
+sends one end. A [lost](#the-task-handle) task's carries a `TaskLostError`, and one more follows
+if its function returns after all: a loop that counts ends counts that task's first only. The
+ending task never waits for room: an end that finds the channel full is sent from the loop once
+there is room, an end on a closed channel is dropped, and one still waiting when the runtime
+stops is lost. A Chan in the runtime's own process gets the end as is, its result the object the
+task returned. A Chan homed in another process, through a child's proxy of it, gets the end as it
+was when the task ended; an end that does not survive a pickle round trip arrives with a
+`RuntimeError` naming why, in place of its result and error. A child's own runtime can report
+its tasks' ends this way on a Chan of the parent.
 
 ### Stopping
 
@@ -1099,6 +1104,7 @@ scheduler's decisions alone.
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
+| `TaskLostError` | a task on a thread was still running after its hard stop: what it ended with, for the runtime; `task_id` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |

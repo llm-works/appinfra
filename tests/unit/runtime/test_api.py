@@ -61,6 +61,7 @@ def test_the_runtime_exports_its_api() -> None:
         "TaskContext",
         "TaskDone",
         "TaskKind",
+        "TaskLostError",
         "TaskProcess",
         "TaskStopError",
         "WorkerInfo",

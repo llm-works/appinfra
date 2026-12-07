@@ -172,6 +172,8 @@ class TaskDone:
 
     *result* is what its call returned; *error*, what wait() would raise: what
     the call raised, or StoppedError when its stop ended it without a result.
+    A lost task's has a TaskLostError; if its call ends after all, *done* gets
+    a second one, with how.
     """
 
     task_id: int
@@ -331,8 +333,9 @@ class Task:
 
     @property
     def lost(self) -> bool:
-        """True for a task on a thread given up on by kill(), Runtime.flush()
-        or shutdown(): still running after its stop, no longer the runtime's."""
+        """True for a task on a thread still running after its hard stop, by
+        kill(), Runtime.flush() or shutdown(): it has ended for the runtime,
+        with a TaskLostError, and its thread is left running."""
         return self._t.lost
 
     @property
@@ -360,8 +363,8 @@ class Task:
         has ended, and must not block; an exception it raises is logged, but
         on the main thread, for a task that has ended already, one that is
         not an Exception (KeyboardInterrupt) is raised to the caller. A
-        lost task has not ended: *fn* is called when its function returns.
-        Unregistering as the task ends may come too late to stop the call.
+        lost task has ended: *fn* gets its TaskLostError, on the thread that
+        lost it. Unregistering as the task ends may come too late to stop the call.
         """
         return self._rt._tell_end(self._t, fn)
 

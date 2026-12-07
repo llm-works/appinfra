@@ -32,7 +32,7 @@ from .args import (
     _makes_coroutine,
     _task_name,
 )
-from .ends import _asend, _error, _noop, _outcome, _snapshot
+from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
 from .task import Task, TaskDone, TaskKind, TaskStopError, _in_task, _Task
@@ -238,7 +238,15 @@ class _Runtime:
                 f"waiting for task {t.id} would block the event loop; "
                 "await task, or await task.ajoin()"
             )
-        return t.join(timeout)
+        if t.kind is not TaskKind.THREAD:
+            return t.join(timeout)
+        # Not its thread's join, which a task lost meanwhile would outlast
+        ended_now = threading.Event()
+        forget = self._wake_when_ended(t, ended_now.set)
+        try:
+            return ended_now.wait(timeout)
+        finally:
+            forget()
 
     async def _await(self, t: _Task) -> Any:
         """``await task``: as _wait(), on the caller's loop."""
@@ -278,7 +286,7 @@ class _Runtime:
             # that follow it. On the main thread, where only a task that has
             # ended already is told, an interrupt is the caller's to see
             try:
-                fn(TaskDone(t.id, t.name, t.result, _error(t)))
+                fn(_done(t))
             except Exception as e:
                 self._log_end_hook(t, e)
             except BaseException as e:
@@ -319,19 +327,37 @@ class _Runtime:
     # -- a task's end -------------------------------------------------------
 
     def _on_end(self, t: _Task) -> None:
-        """Once *t*'s call has ended: run its end hooks, mark it ended, wake its
-        waits and, if it is detached, send its TaskDone or log its failure."""
+        """Once *t*'s call has ended: report its end. One lost before ended
+        then: its done channel alone hears how the call ended after all."""
         with self._lock:
             self._tasks.pop(t.id, None)
+            lost = t.lost
+        if not lost:
+            self._report_end(t)
+            return
+        if t.done_chan is not None:
+            self._send_done(t.done_chan, _late(t))
+        t.result = t.exception = t.exception_tb = None  # the task keeps neither
+
+    def _report_end(self, t: _Task) -> None:
+        """*t* has ended, or is lost: run its end hooks, mark it ended, wake its
+        waits and, if it is detached, send its TaskDone or log its failure. An
+        interrupt a wake raised, on the main thread, is raised after all that."""
         wakes, detached = self._end_after_hooks(t)
+        interrupt: BaseException | None = None
         for wake in wakes:
-            self._call_end_hook(t, wake)
-        if not detached:
-            return
-        if t.done_chan is None:
+            try:
+                wake()
+            except Exception as e:
+                self._log_end_hook(t, e)
+            except BaseException as e:
+                interrupt = interrupt or e
+        if detached and t.done_chan is None:
             self._log_failure(t)
-            return
-        self._send_done(t.done_chan, TaskDone(t.id, t.name, t.result, _error(t)))
+        elif detached and t.done_chan is not None:
+            self._send_done(t.done_chan, _done(t))
+        if interrupt is not None:
+            raise interrupt
 
     def _end_after_hooks(self, t: _Task) -> tuple[list[_Wake], bool]:
         """Call *t*'s hooks, then mark it ended; returns the wakes of its waits
@@ -431,7 +457,8 @@ class _Runtime:
         """Wait until *deadline* for *told*. One on a thread still running then
         is lost; the others are hard-stopped, and those still running
         KILL_SETTLE seconds later are returned."""
-        late = [t for t in _unjoined(told, deadline) if not self._lose(t)]
+        # One lost meanwhile, by a kill, is not waited for either
+        late = [t for t in _unjoined(told, deadline) if not (self._lose(t) or t.lost)]
         for t in late:
             t.hard_stop()
         left = _unjoined(late, time.monotonic() + KILL_SETTLE)
@@ -464,7 +491,8 @@ class _Runtime:
 
     def _lose(self, t: _Task) -> bool:
         """Declare *t* lost if it runs on a thread, which nothing can end: it
-        leaves the runtime, its thread left running. False for any other."""
+        has ended for the runtime, with a TaskLostError, and its thread is left
+        running. False for any other."""
         if t.kind is not TaskKind.THREAD:
             return False
         with self._lock:
@@ -472,6 +500,8 @@ class _Runtime:
                 return False
             t.lost = True
         self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
+        t.token.detach()  # stopped by now: its parent's tree lets go of it
+        self._report_end(t)
         return True
 
     def _raise_for(self, left: list[_Task]) -> None:

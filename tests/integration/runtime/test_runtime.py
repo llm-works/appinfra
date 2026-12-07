@@ -1736,15 +1736,15 @@ class TestFlush:
         rt.lg.warning.assert_not_called()
 
     def test_a_thread_still_running_is_lost(self, rt: Runtime) -> None:
-        """Nothing ends a thread: it is left running, leaves the runtime, and
-        is logged; flush() raises for none, and a second one finds none."""
+        """Nothing ends a thread: it is left running, has ended for the runtime,
+        and is logged; flush() raises for none, and a second one finds none."""
         fn = IgnoresItsToken()
         t = rt.spawn(fn, name="deaf")
         assert fn.entered.wait(5.0)
         t.cancel()
         try:
             rt.flush(0)
-            assert t.lost and t.alive()
+            assert t.lost and not t.alive()
             rt.lg.warning.assert_called_once_with(
                 "task lost", extra={"task_id": t.id, "task_name": "deaf"}
             )
@@ -1762,7 +1762,7 @@ class TestFlush:
         assert fn.entered.wait(5.0)
         try:
             t.cancel().kill()
-            assert t.lost and t.alive()
+            assert t.lost and not t.alive()
             rt.lg.warning.assert_called_once_with(
                 "task lost", extra={"task_id": t.id, "task_name": "deaf"}
             )
@@ -1785,7 +1785,7 @@ class TestFlush:
         try:
             t.cancel()._kill_after(0)  # Private: the delayed kill
             assert lost.wait(5.0)
-            assert t.lost and t.alive()
+            assert t.lost and not t.alive()
         finally:
             fn.release.set()
         assert t.join(5.0)

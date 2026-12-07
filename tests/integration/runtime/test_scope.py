@@ -126,7 +126,7 @@ class TestClose:
             task = scope.spawn(stubborn, entered, release)
             assert entered.wait(DUE)
         try:
-            assert task.lost and task.alive()
+            assert task.lost and not task.alive()
             assert scope.tasks == ()
         finally:
             release.set()

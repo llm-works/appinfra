@@ -212,11 +212,10 @@ class Scope:
         return ended
 
     def _kill_the_rest(self) -> None:
-        """Kill each task still running past the close; drop those lost, as a
-        thread is, which stay alive until they return by themselves."""
+        """Kill each task still running past the close; one lost by it, as a
+        thread is, has ended, and is dropped as any ended task."""
         for task in self.tasks:
-            if task.kill().lost:
-                self._ended(task)
+            task.kill()
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: drop it; neither blocks nor raises."""

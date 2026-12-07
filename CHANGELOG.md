@@ -48,10 +48,11 @@ For API stability guarantees and deprecation policy, see
   `this_task()`, `StopToken`,
   `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
-  stop; nothing interrupts a thread, which is declared lost),
+  stop; nothing interrupts a thread, which is declared lost: it has ended for the runtime,
+  with a `TaskLostError`, and is left running),
   `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, raises
-  `TaskStopError` for those still running; a thread still running is left to itself and
-  declared lost, `Task.lost`), `Runtime.shutdown()` (tells every task, flushes,
+  `TaskStopError` for those still running; a thread still running is lost, `Task.lost`),
+  `Runtime.shutdown()` (tells every task, flushes,
   closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
   `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
