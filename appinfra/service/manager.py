@@ -43,6 +43,10 @@ from .verdicts import (
     up_as_it_left,
 )
 
+# Seconds the reports of children that have ended are given at least, however
+# short the time services are given to stop: they are on their way
+_REPORTS_TAKE = 1.0
+
 
 class Manager:
     """What the manager task runs; built by Services, run by its task."""
@@ -242,13 +246,13 @@ class Manager:
         elif self._registry.has_children(record):
             # They ended before it did, but a worker's reports come in any order
             record.ended = verdict
-            loop = asyncio.get_running_loop()
-            loop.call_later(self._stop_timeout, self._overdue, record)
+            wait = max(self._stop_timeout, _REPORTS_TAKE)
+            asyncio.get_running_loop().call_later(wait, self._overdue, record)
         else:
             self._leave(record, verdict)
 
     def _overdue(self, record: Record) -> None:
-        """*record* ended a stop timeout ago: give up on the children whose ends
+        """*record* ended long enough ago: give up on the children whose ends
         have not come, if any."""
         if not record.facts.over.is_settled():
             extra = {"service": record.name}

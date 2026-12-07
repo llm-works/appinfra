@@ -365,15 +365,48 @@ def deaf_to_the_kid(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
     return parent_heard
 
 
-def returns_before_its_kid(lg: Logger, services: Services) -> tuple[Handle, Handle]:
-    """A parent whose run has returned, and its kid."""
+def returns_before_its_kid(
+    lg: Logger, services: Services, value: Any = None
+) -> tuple[Handle, Handle]:
+    """A parent whose run has returned, and its kid, which ends with *value*."""
     release: Chan[Any] = Chan(1)
     kids: Chan[Any] = Chan(None, process=False)
-    kid = Probe(lg, "kid", park=True)
+    kid = Probe(lg, "kid", park=True, value=value)
     parent = services.spawn(Deaf(lg, "parent", release, kid=kid, kids=kids))
     child = kids.recv(DUE)
     release.send(None)
     return parent, child
+
+
+def test_a_childs_late_end_is_waited_for_with_no_time_to_stop(lg, monkeypatch):
+    """What is on its way is no service slow to stop."""
+    heard, parent_heard = Manager._task_ended, threading.Event()
+    sent_again: list[asyncio.Task[None]] = []
+
+    async def send_again(manager: Manager, end: TaskDone) -> None:
+        while not parent_heard.is_set():
+            await asyncio.sleep(0)
+        for _ in range(50):  # more than giving up at once takes
+            await asyncio.sleep(0)
+        manager._inbox.send(end, timeout=0)
+
+    def kid_later(manager: Manager, end: TaskDone) -> None:
+        if (end.name or "").startswith("kid") and not sent_again:
+            sending = send_again(manager, end)
+            sent_again.append(asyncio.get_running_loop().create_task(sending))
+            return
+        heard(manager, end)
+        if (end.name or "").startswith("parent"):
+            parent_heard.set()
+
+    monkeypatch.setattr(Manager, "_task_ended", kid_later)
+    manager_lg = MagicMock()
+    with Runtime(lg) as rt, Services(manager_lg, rt, on=rt, stop_timeout=0) as svcs:
+        parent, child = returns_before_its_kid(lg, svcs, OSError("no disk"))
+        assert parent.result(5) is None
+        with pytest.raises(OSError, match="no disk"):
+            child.result(0)
+    assert warnings(manager_lg) == [("service failed", "kid")]
 
 
 class TestChildsEndNeverHeard:
@@ -389,7 +422,8 @@ class TestChildsEndNeverHeard:
         assert (child.state, parent.state) == (State.ABANDONED, State.DONE)
         assert warnings(manager_lg) == [("service abandoned", "kid")]
 
-    def test_it_is_given_up_on_at_the_stop_timeout(self, lg, deaf_to_the_kid):
+    def test_it_is_given_up_on_in_time(self, lg, deaf_to_the_kid, monkeypatch):
+        monkeypatch.setattr("appinfra.service.manager._REPORTS_TAKE", 0)
         manager_lg = MagicMock()
         with Runtime(lg) as rt, Services(manager_lg, rt, on=rt, stop_timeout=0) as svcs:
             parent, child = returns_before_its_kid(lg, svcs)

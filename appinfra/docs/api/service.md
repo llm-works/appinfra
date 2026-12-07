@@ -115,8 +115,9 @@ A stop sets the token, the equivalent of SIGTERM; the service stops itself:
 - **A `ScheduledService`** stops between ticks: a long `tick()` delays its stop by that long.
 - **An `AsyncService`** is cancelled at the `await` its `setup()` or `run()` is parked on. It does
   not swallow the `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop.
-  Its `teardown()` is not cancelled by a stop, only by being given up on. On the runtime, that loop
-  is the manager's too: while a service blocks it, every request waits, a `stop(timeout)` past its
+  Its `teardown()` is not cancelled by a stop, only by being given up on while it runs. After a run
+  that was given up on, it runs to its end, so it bounds its own waits. On the runtime, that loop is
+  the manager's too: while a service blocks it, every request waits, a `stop(timeout)` past its
   timeout.
 
 Blocking work in an `AsyncService` goes through `asyncio.to_thread()`, in its `teardown()` too.
@@ -224,8 +225,8 @@ class Crawler(Service):
 - **Its lifetime is the run's.** A child's task runs in its parent run's process, and the run,
   once it ends however it ended, stops its children and waits for each before its `teardown()`.
   A stop of a service is a stop of its children: each is `STOPPING` with it. A service leaves
-  after its children: one whose end is not reported within `stop_timeout` of its parent's, because
-  its worker died say, is given up on.
+  after its children: one whose end is not reported within `stop_timeout` of its parent's (one
+  second at least), because its worker died say, is given up on.
 - **A child's failure is its own.** It leaves `FAILED`, logged, as any service does; its parent
   and siblings run on. A child stopped alone leaves its parent running.
 - **Who may spawn.** Only a run under way, through its own service: in `setup()`, a child's too,

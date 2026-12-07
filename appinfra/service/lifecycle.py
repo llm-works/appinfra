@@ -143,7 +143,8 @@ def _tearing_down(service: Service) -> Iterator[None]:
 
 
 async def _teardown_to_its_end(service: AsyncService) -> None:
-    """Run teardown() through a stop of the calling task; a kill cuts it short."""
+    """Run teardown() through a stop of the calling task; a kill that comes
+    while it runs cuts it short."""
     running = asyncio.get_running_loop().create_task(_teardown(service))
     while not running.done():
         try:
