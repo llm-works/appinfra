@@ -25,7 +25,8 @@ class Probe(Service):
 
     *torn* gets its name as it is torn down; *steps* gets "<name> <step>" for
     setup, run and teardown. *setup_waits*: its setup() waits for its stop.
-    *torn_waits*: its teardown() then waits for a value there.
+    *setup_takes*: its setup() waits for a value there. *torn_waits*: its
+    teardown() then waits for a value there.
     """
 
     def __init__(
@@ -40,12 +41,14 @@ class Probe(Service):
         steps: Chan[str] | None = None,
         setup_error: Exception | None = None,
         setup_waits: bool = False,
+        setup_takes: Chan[Any] | None = None,
         teardown_error: Exception | None = None,
         torn_waits: Chan[Any] | None = None,
     ) -> None:
         self._lg, self._name, self._value, self._park = lg, name, value, park
         self._deps, self._torn, self._steps = deps, torn, steps
         self._setup_error, self._setup_waits = setup_error, setup_waits
+        self._setup_takes = setup_takes
         self._teardown_error, self._torn_waits = teardown_error, torn_waits
 
     @property
@@ -64,6 +67,8 @@ class Probe(Service):
         self._step("setup")
         if self._setup_waits:
             self.stopping.wait(DUE)
+        if self._setup_takes is not None:
+            self._setup_takes.recv(DUE)
         if self._setup_error is not None:
             raise self._setup_error
 

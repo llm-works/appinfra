@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan
+from appinfra.runtime import Chan, StoppedError
 from appinfra.service import AsyncService, Service, State
 from appinfra.service.errors import (
     HealthTimeoutError,
@@ -163,6 +163,24 @@ class TestEveryKind:
         assert handle.state == State.STOPPED
         assert drain(log, 1) == ["a torn"]
         assert nothing_more(log)
+
+    def test_a_stop_ending_a_wait_in_setup_stops_it(self, services, lg, log, kind):
+        """The wait raises the stop out of setup(): the service leaves STOPPED,
+        neither run nor torn down, as after any setup() that raises."""
+        waits = kind(lg, "a", park=True, setup_takes=Chan(None), steps=log)
+        handle = services.spawn(waits)
+        assert drain(log, 1) == ["a setup"]
+        handle.stop(DUE)
+        assert handle.state == State.STOPPED
+        with pytest.raises(StoppedError):
+            handle.result(0)
+        assert nothing_more(log)
+
+    def test_a_stop_it_was_not_given_fails_its_setup(self, services, lg, kind):
+        handle = services.spawn(kind(lg, "a", setup_error=StoppedError("theirs")))
+        with pytest.raises(SetupError, match="a: setup failed: theirs"):
+            handle.result(DUE)
+        assert handle.state == State.FAILED
 
     def test_a_service_in_its_setup_has_not_started(self, services, lg, log, kind):
         """Started is setup() complete: until then it is CREATED, and healthy()

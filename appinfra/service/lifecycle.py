@@ -132,12 +132,14 @@ def _teardown(service: Service) -> None:
 
 
 def _setup(service: Service) -> None:
-    """Run setup(); its failure as a SetupError."""
+    """Run setup(); its failure as a SetupError, the service's own stop as it is."""
     try:
         service.setup()
     except SetupError:
         raise
     except Exception as e:
+        if isinstance(e, StoppedError) and service.stopping.is_set():
+            raise  # a wait in there ended on the stop
         raise SetupError.of(service.name, e) from e
 
 

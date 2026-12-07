@@ -93,7 +93,8 @@ is a coroutine, run as a task on an event loop.
 - `setup()` and `teardown()` run on the service's task, before and after `run()`; for an
   `AsyncService`, on threads off the loop. `teardown()` follows `run()` however it ended. A
   failure in `setup()` fails the start with a `SetupError`, caused by it; a failure in
-  `teardown()` is logged on the service's logger, and the outcome of `run()` stands.
+  `teardown()` is logged on the service's logger, and the outcome of `run()` stands. A `setup()`
+  that raises, on a failure or as a stop ends a Chan wait in it, is not followed by `teardown()`.
 - `is_healthy()`, if overridden, decides when a started service is `RUNNING`: see
   [Health](#health). Without it, a service is `RUNNING` once `run()` starts.
 - `self.stopping` is the run's `StopToken`, set when the service is to stop. A run that returns
