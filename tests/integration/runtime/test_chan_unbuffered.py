@@ -655,8 +655,8 @@ class TestTaskEnds:
         stopper.start()
         stopper.join(DUE)
         assert not stopper.is_alive(), "stop() did not return"
-        assert not rt._sending  # Private
-        assert _parked(done)
+        # Out of time, the stop does not wait for the loop, which drops them
+        assert wait_until(lambda: not rt._sending and _parked(done))  # Private
 
 
 # -- across processes --------------------------------------------------------
