@@ -24,8 +24,14 @@ from .stop import StopToken
 
 def _check_takes_token(spawner: Spawner) -> None:
     """Raise TypeError unless *spawner*'s spawn() takes a token."""
-    params = inspect.signature(spawner.spawn).parameters.values()
-    if not any(p.name == "token" or p.kind is p.VAR_KEYWORD for p in params):
+    params = inspect.signature(spawner.spawn).parameters
+    token = params.get("token")
+    by_keyword = (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    taken = token is not None and token.kind in by_keyword
+    if not taken and all(p.kind is not p.VAR_KEYWORD for p in params.values()):
         raise TypeError(
             f"{type(spawner).__name__}.spawn() takes no token: token= needs a "
             "Runtime, this_task() or a Scheduler"

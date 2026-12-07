@@ -47,10 +47,10 @@ def parked(entered: threading.Event) -> bool:
     return this_task().token.wait(DUE)
 
 
-def parked_on(entered: Chan[bool]) -> None:
+def parked_on(entered: Chan[bool]) -> bool:
     """parked(), signalling on a Chan: for a task in another process."""
     entered.send(True)
-    this_task().token.wait(DUE)
+    return this_task().token.wait(DUE)
 
 
 def stubborn(entered: threading.Event, release: threading.Event) -> None:
@@ -433,6 +433,19 @@ class TestOwner:
         with pytest.raises(TypeError, match="takes no token"):
             Scope(Scope(rt), token=StopToken())
 
+    def test_a_token_only_a_positional_takes_is_refused(self, rt: Runtime) -> None:
+        class TakesItByPosition:
+            def spawn(self, fn: Any, *token: Any, **kwargs: Any) -> Task:
+                return rt.spawn(fn, **kwargs)
+
+        class NamesItsRest:
+            def spawn(self, fn: Any, *token: Any) -> Task:
+                return rt.spawn(fn)
+
+        Scope(TakesItByPosition(), token=StopToken())  # its **kwargs takes it
+        with pytest.raises(TypeError, match="takes no token"):
+            Scope(NamesItsRest(), token=StopToken())
+
     def test_a_task_of_a_given_token_is_not_its_spawning_tasks(
         self, rt: Runtime
     ) -> None:
@@ -494,7 +507,7 @@ class TestOwner:
         job = Scope(Scheduler(rt), token=token).spawn(parked_on, entered)
         assert entered.recv(DUE)
         token.stop()
-        assert job.join(DUE)
+        assert job.wait(DUE) is True  # it saw its stop
 
 
 def test_a_pool_in_front_bounds_the_scope(rt: Runtime) -> None:
