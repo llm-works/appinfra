@@ -33,7 +33,7 @@ from .args import (
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
-from .task import Task, TaskDone, TaskKind, _in_task, _Task
+from .task import Target, Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
 
 # Seconds shutdown() waits at least for the ends still being sent, once its
@@ -116,7 +116,7 @@ class _Runtime:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target = Target.LOCAL,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task: on the loop if async, else on a thread.
@@ -124,7 +124,8 @@ class _Runtime:
         Args:
             token: The token the task's derives from, if not the runtime's.
             done: A channel the task's TaskDone is sent on; detaches the task.
-            process: Call *fn* in a child process; arguments and outcome are pickled.
+            target: ISOLATED calls *fn* in a child process: arguments and
+                outcome are pickled.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
@@ -132,6 +133,7 @@ class _Runtime:
         """
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
+        process = target is Target.ISOLATED
         reserved = self._reserved_id(fn, process)
         token = (self._root if token is None else token).child()
         with self._lock:

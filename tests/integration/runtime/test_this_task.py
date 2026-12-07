@@ -22,6 +22,7 @@ from appinfra.runtime import (
     Runtime,
     Spawner,
     StopToken,
+    Target,
     Task,
     TaskContext,
     TaskDone,
@@ -161,7 +162,7 @@ def spawns_a_logging_child(message: str) -> str:
     """In a child: a runtime of its own on this task's logger, and a process
     task on it that logs *message* under a derived name; returns that name."""
     with Runtime(this_task().lg) as rt:
-        task = rt.spawn(logs, message, derive_lg="grand", process=True)
+        task = rt.spawn(logs, message, derive_lg="grand", target=Target.ISOLATED)
         name: str = task.wait(timeout=DUE)
         return name
 
@@ -176,7 +177,7 @@ class TestThisTask:
         assert task.wait(timeout=DUE) == (task.id, "loop", lg.name, True)
 
     def test_a_process_task_knows_itself(self, rt: Runtime, lg: Logger) -> None:
-        task = rt.spawn(who_am_i, name="process", process=True)
+        task = rt.spawn(who_am_i, name="process", target=Target.ISOLATED)
         assert task.wait(timeout=DUE) == (task.id, "process", lg.name, True)
 
     def test_thread_tasks_share_the_runtimes_logger(
@@ -322,7 +323,7 @@ class TestSpawner:
         assert spawned[0].wait(timeout=DUE) is True
 
     def test_a_process_tasks_child_spawns_in_the_child(self, rt: Runtime) -> None:
-        t = rt.spawn(spawn_in_child, process=True)
+        t = rt.spawn(spawn_in_child, target=Target.ISOLATED)
         spawned_id, result = t.wait(timeout=DUE)
         assert spawned_id > t.id
         assert result == (1, 2)
@@ -357,7 +358,9 @@ class TestDeriveLg:
         self, rt: Runtime, lg: Logger
     ) -> None:
         """Derived in the child; emitted here, under the derived name."""
-        name = rt.spawn(logs, "from the child", derive_lg="proc", process=True)
+        name = rt.spawn(
+            logs, "from the child", derive_lg="proc", target=Target.ISOLATED
+        )
         assert name.wait(timeout=DUE) == f"{lg.name.rstrip('/')}/proc"
         assert captured(lg).arrived.wait(DUE)
         record = captured(lg).records[0]
@@ -369,7 +372,7 @@ class TestDeriveLg:
     def test_without_one_a_process_task_logs_under_the_runtimes_name(
         self, rt: Runtime, lg: Logger
     ) -> None:
-        rt.spawn(logs, "plain", process=True).wait(timeout=DUE)
+        rt.spawn(logs, "plain", target=Target.ISOLATED).wait(timeout=DUE)
         assert captured(lg).arrived.wait(DUE)
         assert captured(lg).records[0].name == lg.name
 
@@ -379,7 +382,7 @@ class TestDeriveLg:
         """A field the runtime's logger adds to every record is on a process
         task's records too, as on a thread task's."""
         lg.set_extra({"service": "api"})
-        rt.spawn(logs, "with extra", process=True).wait(timeout=DUE)
+        rt.spawn(logs, "with extra", target=Target.ISOLATED).wait(timeout=DUE)
         assert captured(lg).arrived.wait(DUE)
         assert getattr(captured(lg).records[0], "service", None) == "api"
 
@@ -389,7 +392,7 @@ class TestDeriveLg:
         """The logger the Chan's link carries and the task's are one in the
         child: both its records and its sends arrive."""
         out: Chan[str] = Chan(1)
-        rt.spawn(logs_and_sends, "both", out, derive_lg="chan", process=True)
+        rt.spawn(logs_and_sends, "both", out, derive_lg="chan", target=Target.ISOLATED)
         assert out.recv(timeout=DUE) == "both"
         assert captured(lg).arrived.wait(DUE)
         assert captured(lg).records[0].name == f"{lg.name.rstrip('/')}/chan"
@@ -399,7 +402,7 @@ class TestDeriveLg:
     ) -> None:
         """A process task's runtime, built on its task's logger, carries that
         logger on: the grandchild's records cross both processes."""
-        task = rt.spawn(spawns_a_logging_child, "two hops", process=True)
+        task = rt.spawn(spawns_a_logging_child, "two hops", target=Target.ISOLATED)
         name = task.wait(timeout=DUE)
         assert name == f"{lg.name.rstrip('/')}/grand"
         assert captured(lg).arrived.wait(DUE)
@@ -411,7 +414,7 @@ class TestDeriveLg:
     ) -> None:
         """Every record the child logged is handled here, in order, by the
         time its task ends: they come before its Report on the link."""
-        rt.spawn(logs_many, 50, process=True).wait(timeout=DUE)
+        rt.spawn(logs_many, 50, target=Target.ISOLATED).wait(timeout=DUE)
         messages = [r.getMessage() for r in captured(lg).records]
         assert messages == [f"record {i}" for i in range(50)]
 
@@ -422,11 +425,11 @@ class TestDeriveLg:
         held = Held()
         lg.addHandler(held)
         with Runtime(lg) as rt:
-            rt.spawn(logs, "held", process=True)
+            rt.spawn(logs, "held", target=Target.ISOLATED)
             assert held.entered.wait(DUE)  # the log thread is in the handler
             out: Chan[str] = Chan(1)
             try:
-                rt.spawn(sends, "through", out, process=True)
+                rt.spawn(sends, "through", out, target=Target.ISOLATED)
                 assert out.recv(timeout=DUE) == "through"
             finally:
                 held.release.set()
@@ -444,4 +447,4 @@ class TestDeriveLg:
 
     def test_without_it_the_arguments_are_unchanged(self, rt: Runtime) -> None:
         assert rt.spawn(echoes, 1, "two").wait(timeout=DUE) == (1, "two")
-        assert rt.spawn(echoes, 1, process=True).wait(timeout=DUE) == (1,)
+        assert rt.spawn(echoes, 1, target=Target.ISOLATED).wait(timeout=DUE) == (1,)

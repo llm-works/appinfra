@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from appinfra.runtime import Chan, Runtime
+from appinfra.runtime import Chan, Runtime, Target
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan.home import Home
 from appinfra.runtime.chan.link import (
@@ -206,7 +206,7 @@ class TestLink:
             rt = Runtime(quiet_lg())
             rt.start()
             try:
-                rt.spawn(child, far, process=True)
+                rt.spawn(child, far, target=Target.ISOLATED)
                 assert frames.get(timeout=30.0) == Release(1, 1)  # the child has it
                 far.release()  # EOF needs every copy of the child's end closed
                 # The ack sends_then_exits waits for; sends_then_closes may

@@ -56,14 +56,25 @@ with Runtime(lg) as rt:
 ### Spawning
 
 ```python
-t = rt.spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)
+t = rt.spawn(
+    fn, *args, name=None, token=None, done=None, target=Target.LOCAL, derive_lg=None
+)
 ```
+
+`target` says where the task runs:
+
+| `Target` | The task runs |
+|----------|---------------|
+| `LOCAL` | in the caller's process, the default |
+| `ISOLATED` | in a process of its own |
+
+Whether it is a coroutine or a thread there is the function's:
 
 | Function | Runs as |
 |----------|---------|
 | `async def` | a task on the runtime's event loop, shared by every async task; its thread starts with the first |
 | any other callable | a daemon thread of its own |
-| any callable, `process=True` | a child process of its own; an `async def` runs on an event loop of the child's |
+| any callable, `Target.ISOLATED` | a child process of its own; an `async def` runs on an event loop of the child's |
 
 `spawn()` raises `NotRunningError`, a `RuntimeError`, once the runtime is not running.
 `derive_lg` gives the task a logger of its own (see [Inside a task](#inside-a-task)); a suffix
@@ -71,12 +82,12 @@ that is not a string raises `TypeError`, an empty one `ValueError`.
 
 ### Processes
 
-`process=True` calls the function in a child process, started with the runtime's start method
-(`forkserver` unless [configured](#configuration) otherwise); the returned `Task` is waited for
-and cancelled like any other.
+`target=Target.ISOLATED` calls the function in a child process, started with the runtime's
+start method (`forkserver` unless [configured](#configuration) otherwise); the returned `Task`
+is waited for and cancelled like any other.
 
 ```python
-from appinfra.runtime import Runtime, this_task
+from appinfra.runtime import Runtime, Target, this_task
 
 
 def index(path: str) -> int:  # module level: the child imports it
@@ -92,7 +103,7 @@ def index(path: str) -> int:  # module level: the child imports it
 
 if __name__ == "__main__":
     with Runtime(lg) as rt:
-        t = rt.spawn(index, "/data", process=True)
+        t = rt.spawn(index, "/data", target=Target.ISOLATED)
         print(t.wait(timeout=60.0))
 ```
 
@@ -106,8 +117,8 @@ if __name__ == "__main__":
   thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
   from an `atexit` handler say, is dropped
 - `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
-  child's own, made on the first spawn; `process=True` raises, as only the root runtime starts
-  processes. Their ids come from the root's counter in ranges of
+  child's own, made on the first spawn; `Target.ISOLATED` raises, as only the root runtime
+  starts processes. Their ids come from the root's counter in ranges of
   [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
@@ -155,7 +166,7 @@ A value that cannot be pickled (a nested closure, a live resource) cannot cross 
 picklable config. The child imports the factory and calls it, so the value is made there.
 
 ```python
-from appinfra.runtime import Lazy, Runtime
+from appinfra.runtime import Lazy, Runtime, Target
 
 
 def build_tick(config: TickConfig):  # module level: the child imports it
@@ -176,7 +187,7 @@ def run(lazy: Lazy) -> int:
 if __name__ == "__main__":
     with Runtime(lg) as rt:
         lazy = Lazy("myapp.workers:build_tick", TickConfig(start=0))
-        print(rt.spawn(run, lazy, process=True).wait(timeout=10.0))
+        print(rt.spawn(run, lazy, target=Target.ISOLATED).wait(timeout=10.0))
 ```
 
 - `factory` is `"module.path:attr"`; `resolve()` raises `ValueError` for one without both parts
@@ -246,7 +257,7 @@ left running and declared lost: for the runtime it has ended, with a `TaskLostEr
 `wait()` raises and its `TaskDone` carries; `t.lost` is `True`, and a `task lost` warning is
 logged. The runtime is done with it then. If its function returns after all, a `done` channel
 gets a second `TaskDone` for it, with what it returned or raised; nothing else hears of that. A
-function that must be killable for certain is spawned with `process=True`.
+function that must be killable for certain is spawned with `target=Target.ISOLATED`.
 
 A task of another kind is lost the same way if it is still running the config's `kill_timeout`
 after its hard stop, 1 second unless set:
@@ -661,7 +672,7 @@ in the child as a proxy of the same channel, used there as here: `send`, `recv`,
 `close`, and the coroutine forms.
 
 ```python
-from appinfra.runtime import Chan, Runtime
+from appinfra.runtime import Chan, Runtime, Target
 
 
 def squares(out: Chan[int], n: int) -> None:  # module level: the child imports it
@@ -673,7 +684,7 @@ def squares(out: Chan[int], n: int) -> None:  # module level: the child imports 
 if __name__ == "__main__":
     with Runtime(lg) as rt:
         out: Chan[int] = Chan(4)
-        child = rt.spawn(squares, out, 3, process=True)
+        child = rt.spawn(squares, out, 3, target=Target.ISOLATED)
         assert list(out) == [0, 1, 4]
         child.wait(timeout=10.0)
 ```
@@ -683,7 +694,7 @@ Request and reply needs no ids: each request carries the Chan its reply comes ba
 ```python
 requests: Chan[tuple[int, Chan[int]]] = Chan(16)
 rt.spawn(
-    serve, requests, process=True
+    serve, requests, target=Target.ISOLATED
 )  # def serve(requests): for n, reply in requests: ...
 reply: Chan[int] = Chan(1)
 requests.send((21, reply), timeout=5.0)
@@ -811,8 +822,8 @@ def versions_of(names: list[str]) -> list[str]:
     return g.wait(timeout=30.0)  # results in spawn order
 ```
 
-- `spawn(fn, *args, name=None, process=False, derive_lg=None)` adds a task and returns its
-  `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
+- `spawn(fn, *args, name=None, target=Target.LOCAL, derive_lg=None)` adds a task and returns
+  its `Task`; while `limit` tasks run, it waits for one to end first. `try_spawn()` returns `None`
   instead of waiting, and `await aspawn()` is `spawn()` in a coroutine
 - `wait(timeout=None)` waits for every task and returns their results in spawn order; `await g`
   is the same in a coroutine, and `await asyncio.wait_for(g, timeout)` bounds it there: at the
@@ -858,8 +869,8 @@ def serve(listener: Listener) -> None:
             scope.spawn(handle, conn, name=conn.peer)
 ```
 
-- `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
-  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
+- `spawn(fn, *args, name=None, done=None, target=Target.LOCAL, derive_lg=None)` spawns through
+  the spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
   waits, so a spawn racing a close is either refused or its task is waited for by the close. A
   task spawned once the owner is stopped is stopped from the start: its function is not called,
   and it ends with a `StoppedError`
@@ -897,7 +908,7 @@ for tasks that live as long as their owner, each on its own.
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`
 or a `Scheduler`, each a `Spawner`. At most `limit` of the tasks spawned through it run at once.
 It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`, `done`,
-`process` and `derive_lg` go to the spawner as given.
+`target` and `derive_lg` go to the spawner as given.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -907,8 +918,8 @@ tasks = [pool.spawn(fetch, url) for url in urls]  # waits while 8 run
 pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` has the spawner spawn
-  the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
+- `spawn(fn, *args, name=None, done=None, target=Target.LOCAL, derive_lg=None)` has the spawner
+  spawn the task, as its own `spawn()` does; while `limit` tasks run, it waits for one to end first,
   which is the backpressure. On an event loop's thread it raises `RuntimeError`: the wait would
   block the loop
 - `on=` names another spawner for that one call, once the slot is taken: one pool then bounds
@@ -955,22 +966,22 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, token=None, done=None, process=False, derive_lg=None)` takes
-  `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling runtime:
-  `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
+- `spawn(fn, *args, name=None, token=None, done=None, target=Target.LOCAL, derive_lg=None)`
+  takes `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling
+  runtime: `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
   `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job is a
   peer of the task that spawned it and runs on past it, unless that task made the scheduler,
   which stops with it. `token=` is the token the job's derives from, as for `Runtime.spawn()`,
   for a job to stop with that token. Its `cancel()` ends the `Task` at once if no worker has the
-  job yet (queued, or `process=True` with its worker still starting): it never runs. Otherwise
-  it tells the worker to stop the job, and the `Task` ends once the job has, as any task ends
-  with its call, and with what the function did: its result, its error, or `StoppedError` if its
-  stop ended it. A `cancel()` ends no job by force, a `process=True` one included; `kill()`,
-  below, does
-- `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
-  a task one: started for it at once, outside `max_workers`, given no other job, and retired as
-  the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
-  `dedicated` set and no free slot
+  job yet (queued, or `Target.ISOLATED` with its worker still starting): it never runs.
+  Otherwise it tells the worker to stop the job, and the `Task` ends once the job has, as any
+  task ends with its call, and with what the function did: its result, its error, or
+  `StoppedError` if its stop ended it. A `cancel()` ends no job by force, a `Target.ISOLATED`
+  one included; `kill()`, below, does
+- `target=Target.ISOLATED` gives the job a worker process of its own, as it gives a task of
+  `Runtime.spawn()` one: started for it at once, outside `max_workers`, given no other job, and
+  retired as the job ends. Its death fails that job alone. The policy sees it in `load()` as a
+  worker with `dedicated` set and no free slot
 - in its worker, a job is a task on the worker's runtime: a plain function on a thread there, a
   coroutine function on its loop. Its error comes back with the worker's traceback as a note
 - a worker that dies fails the jobs it was running with `ProcessExitError`; the policy starts
@@ -985,9 +996,9 @@ if __name__ == "__main__":
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
-  kind: an interruption for a coroutine function; a plain function is told. A `process=True`
-  job has its worker killed. A job no worker has yet ends at once. The `Task` ends once the
-  function has
+  kind: an interruption for a coroutine function; a plain function is told. A
+  `Target.ISOLATED` job has its worker killed. A job no worker has yet ends at once. The `Task`
+  ends once the function has
 - a job still running `kill_timeout` after its kill is [lost](#the-task-handle): its `Task` ends
   with a `TaskLostError`, and a `job lost` warning is logged. The job keeps its slot, and its worker
   takes no more jobs: it ends the other jobs it has, and is killed once the lost ones are all it
@@ -1014,8 +1025,8 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no job coming or ending; 1 ms at least |
 
-The counts are of the shared workers, `SchedulerLoad.shared`: a `process=True` job's worker is
-the scheduler's to start and retire, and the default answers leave it out.
+The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` job's worker
+is the scheduler's to start and retire, and the default answers leave it out.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once: it runs on the
@@ -1024,7 +1035,7 @@ jobs, drains what it has, and exits; `place()` returning a worker without a free
 
 A known limit: `place()` is given the job's lane and the load, never the job. A policy cannot
 place by a job's function or its arguments, to keep the jobs of one key on one worker, say. The
-one choice a job has is `process=True`, a worker of its own.
+one choice a job has is `target=Target.ISOLATED`, a worker of its own.
 
 ```python
 class OneWorker(SchedulerPolicy):
@@ -1043,9 +1054,9 @@ class OneWorker(SchedulerPolicy):
 `Scheduler(rt, policy, hooks=...)` takes a `SchedulerHooks`, called in every worker process:
 `on_worker_setup(worker)` as the worker starts, before it takes a job, and
 `on_worker_shutdown(worker)` after its last job has ended, before it exits. `worker` is a
-`WorkerInfo`: its `id`, `dedicated` for a `process=True` job's worker, and `stopping` when it
-ends by a stop rather than retiring. A hook runs in the worker's main task, so it can start work
-of its own there that every job of the worker reaches:
+`WorkerInfo`: its `id`, `dedicated` for a `Target.ISOLATED` job's worker, and `stopping` when
+it ends by a stop rather than retiring. A hook runs in the worker's main task, so it can start
+work of its own there that every job of the worker reaches:
 
 ```python
 from contextvars import ContextVar
@@ -1105,7 +1116,7 @@ if __name__ == "__main__":
   each in turn
 - the worker takes no job until `on_worker_setup()` returns, and the scheduler starts none in its
   place: a setup that waits holds the worker's jobs back for as long
-- `on_worker_setup()` raising fails the worker's start: no job runs on it, a `process=True`
+- `on_worker_setup()` raising fails the worker's start: no job runs on it, a `Target.ISOLATED`
   job fails with the error, and shared workers failing in a row stop the scheduler, as any
   worker that never becomes ready does. `on_worker_shutdown()` raising is logged; the worker
   exits as it would have. It is not called in a worker that was killed or failed (a job it could
@@ -1134,6 +1145,7 @@ scheduler's decisions alone.
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
 | `Factory` | runtimes by name from a runtime section: `create(name)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
+| `Target` | where `spawn()` runs a task: `LOCAL`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |

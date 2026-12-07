@@ -21,6 +21,7 @@ from appinfra.runtime import (
     Runtime,
     Scope,
     StoppedError,
+    Target,
     Task,
     TaskDone,
     TaskKind,
@@ -318,7 +319,7 @@ class TestTheTask:
 
     def test_a_process_task_is_spawned_as_one(self, rt: Runtime) -> None:
         pool = Pool(rt, 1)
-        task = pool.spawn(os.getpid, process=True)
+        task = pool.spawn(os.getpid, target=Target.ISOLATED)
         assert task.kind is TaskKind.PROCESS
         assert task.wait(DUE) != os.getpid()
 
@@ -327,7 +328,7 @@ class TestTheTask:
         the end, and the slot comes back through it."""
         pool = Pool(rt, 1)
         report: Chan[int] = Chan(None)
-        task = pool.spawn(parks, report, process=True)
+        task = pool.spawn(parks, report, target=Target.ISOLATED)
         assert report.recv(timeout=DUE) != os.getpid()
         assert pool.try_spawn(double, 1) is None
         process = task.process

@@ -15,7 +15,15 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime import Group, Runtime, Scope, StoppedError, Task, this_task
+from appinfra.runtime import (
+    Group,
+    Runtime,
+    Scope,
+    StoppedError,
+    Target,
+    Task,
+    this_task,
+)
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service.runner import wait_until
 
@@ -84,7 +92,7 @@ class TestResults:
 
     def test_a_process_task_returns_its_result(self, rt: Runtime) -> None:
         g = Group(rt)
-        g.spawn(double, 21, process=True)
+        g.spawn(double, 21, target=Target.ISOLATED)
         assert g.wait(timeout=DUE) == [42]
 
     def test_spawn_returns_the_spawners_task(self, rt: Runtime) -> None:
@@ -175,10 +183,11 @@ class TestLimit:
 
 class TestFailure:
     @pytest.mark.parametrize(
-        ("fn", "process"), [(fails, False), (afails, False), (fails, True)]
+        ("fn", "target"),
+        [(fails, Target.LOCAL), (afails, Target.LOCAL), (fails, Target.ISOLATED)],
     )
     def test_the_first_error_cancels_the_rest_and_wait_raises_it(
-        self, rt: Runtime, fn: Callable[..., Any], process: bool
+        self, rt: Runtime, fn: Callable[..., Any], target: Target
     ) -> None:
         """Whatever the failing task runs as: a thread, the loop, a process."""
         g = Group(rt)
@@ -186,7 +195,7 @@ class TestFailure:
         other = g.spawn(until_stopped_after, entered)
         # Running before the failure: a thread task stopped before it starts skips its function
         assert entered.wait(DUE)
-        g.spawn(fn, process=process)
+        g.spawn(fn, target=target)
         # The other task is cancelled as the failure ends, before any wait()
         assert other.wait(DUE) is True
         with pytest.raises(ValueError, match="boom"):

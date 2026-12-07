@@ -20,6 +20,7 @@ from appinfra.runtime import (
     ProcessExitError,
     Runtime,
     StoppedError,
+    Target,
     TaskDone,
     this_task,
 )
@@ -168,7 +169,7 @@ def _parked(chan: Chan[Any], receivers: int) -> bool:
 class TestCrossing:
     def test_a_child_sends_on_a_chan_of_the_parent(self, rt: Runtime) -> None:
         out: Chan[str] = Chan(1)
-        t = rt.spawn(greet, out, process=True)
+        t = rt.spawn(greet, out, target=Target.ISOLATED)
         assert out.recv(timeout=DUE) == "hello"
         t.wait(timeout=DUE)
 
@@ -177,7 +178,7 @@ class TestCrossing:
     ) -> None:
         """Capacity 0: each request handed straight to the child's receive."""
         requests: Chan[tuple[int, Chan[int]]] = Chan(0)
-        t = rt.spawn(double_each, requests, process=True)
+        t = rt.spawn(double_each, requests, target=Target.ISOLATED)
         for x in (1, 21):
             reply: Chan[int] = Chan(1)
             requests.send((x, reply), timeout=DUE)
@@ -189,7 +190,7 @@ class TestCrossing:
         self, rt: Runtime
     ) -> None:
         requests: Chan[tuple[str, Chan[str]]] = Chan(1)
-        t = rt.spawn(ask, requests, process=True)
+        t = rt.spawn(ask, requests, target=Target.ISOLATED)
         message, reply = requests.recv(timeout=DUE)
         reply.send(message + "-pong", timeout=DUE)
         assert t.wait(timeout=DUE) == "ping-pong"
@@ -201,7 +202,7 @@ class TestCrossing:
         is sent from the loop, where a proxy cannot send without waiting."""
         done: Chan[TaskDone] = Chan(2)
         quit_: Chan[bool] = Chan(1)
-        t = rt.spawn(report_ends, done, quit_, process=True)
+        t = rt.spawn(report_ends, done, quit_, target=Target.ISOLATED)
         ends = {end.name: end for end in (done.recv(timeout=DUE) for _ in range(2))}
         quit_.send(True, timeout=DUE)
         t.wait(timeout=DUE)
@@ -216,7 +217,7 @@ class TestCrossing:
         room for one, so most are still waiting for room as it shuts down."""
         count = 20
         done: Chan[TaskDone] = Chan(1)
-        t = rt.spawn(leaves_with_tasks_running, done, count, process=True)
+        t = rt.spawn(leaves_with_tasks_running, done, count, target=Target.ISOLATED)
         ends = [done.recv(timeout=DUE) for _ in range(2 * count)]
         t.wait(timeout=DUE)
         assert len({end.task_id for end in ends}) == 2 * count
@@ -231,7 +232,7 @@ class TestCrossing:
         unpickled, still arrives, as a RuntimeError naming why."""
         done: Chan[TaskDone] = Chan(1)
         quit_: Chan[bool] = Chan(1)
-        t = rt.spawn(report_end, kind, done, quit_, process=True)
+        t = rt.spawn(report_end, kind, done, quit_, target=Target.ISOLATED)
         end = done.recv(timeout=DUE)
         quit_.send(True, timeout=DUE)
         t.wait(timeout=DUE)
@@ -246,7 +247,7 @@ class TestCrossing:
         starts: the Chan's link does not change that."""
         event = rt.process_context.Event()
         out: Chan[int] = Chan(1)
-        t = rt.spawn(set_and_send, event, out, process=True)
+        t = rt.spawn(set_and_send, event, out, target=Target.ISOLATED)
         assert out.recv(timeout=DUE) == 1
         t.wait(timeout=DUE)
         assert event.is_set()
@@ -264,7 +265,7 @@ class TestMany:
     ) -> None:
         out: Chan[int] = Chan(0)
         tasks = [
-            rt.spawn(send_range, out, i * VALUES, VALUES, process=True)
+            rt.spawn(send_range, out, i * VALUES, VALUES, target=Target.ISOLATED)
             for i in range(CHILDREN)
         ]
         got = [out.recv(timeout=DUE) for _ in range(CHILDREN * VALUES)]
@@ -278,7 +279,9 @@ class TestMany:
         """Capacity 0: a send completes only once a child took the value, so
         the close after the last one leaves none behind."""
         inbox: Chan[int] = Chan(0)
-        tasks = [rt.spawn(collect, inbox, process=True) for _ in range(CHILDREN)]
+        tasks = [
+            rt.spawn(collect, inbox, target=Target.ISOLATED) for _ in range(CHILDREN)
+        ]
         for x in range(CHILDREN * VALUES):
             inbox.send(x, timeout=DUE)
         inbox.close()  # ends every child's iteration
@@ -292,7 +295,7 @@ class TestEnds:
         and a send after, both raise ClosedError, not wait out their timeout."""
         out: Chan[Chan[int]] = Chan(1)
         parked: Chan[bool] = Chan(1)
-        t = rt.spawn(home_and_wait, out, parked, process=True)
+        t = rt.spawn(home_and_wait, out, parked, target=Target.ISOLATED)
         theirs = out.recv(timeout=DUE)
         errors: list[type[BaseException]] = []
 
@@ -318,7 +321,7 @@ class TestEnds:
         """Posted, not waited for, then the child ends: the run's end here
         still applies it before dropping what it handed the child."""
         chan: Chan[int] = Chan(1)
-        t = rt.spawn(close_it, chan, process=True)
+        t = rt.spawn(close_it, chan, target=Target.ISOLATED)
         t.wait(timeout=DUE)
         with pytest.raises(ClosedError):
             chan.recv(timeout=0)
@@ -327,7 +330,7 @@ class TestEnds:
         """Its waiting receive goes with its link; a value sent after is
         kept for the next receiver."""
         inbox: Chan[int] = Chan(1)
-        t = rt.spawn(wait_forever, inbox, process=True)
+        t = rt.spawn(wait_forever, inbox, target=Target.ISOLATED)
         assert _parked(inbox, receivers=1)
         assert t.process is not None
         crash(t.process)
@@ -338,7 +341,7 @@ class TestEnds:
         assert inbox.recv(timeout=0) == 5
 
     def test_a_chan_that_stays_local_cannot_cross(self, rt: Runtime) -> None:
-        t = rt.spawn(greet, Chan(1, process=False), process=True)
+        t = rt.spawn(greet, Chan(1, process=False), target=Target.ISOLATED)
         with pytest.raises(TypeError, match="process=False"):
             t.wait(timeout=DUE)
 
@@ -368,6 +371,6 @@ class TestCopies:
         crosses. The child's receive takes it and fails; the value is lost."""
         inbox: Chan[Any] = Chan(1)
         inbox.send(value, timeout=0)
-        t = rt.spawn(receive_error, inbox, process=True)
+        t = rt.spawn(receive_error, inbox, target=Target.ISOLATED)
         assert t.wait(timeout=DUE) == "PicklingError"
         assert len(inbox) == 0

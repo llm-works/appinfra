@@ -24,6 +24,7 @@ from ..runtime import (
     NotRunningError,
     StoppedError,
     StopToken,
+    Target,
     Task,
     TaskKind,
     this_task,
@@ -428,7 +429,7 @@ class Runtime:
                 config,
                 name=runner.name,
                 token=self._root,
-                process=True,
+                target=Target.ISOLATED,
                 done=reports,
             )
             runner._task = task

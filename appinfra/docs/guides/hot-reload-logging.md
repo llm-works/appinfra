@@ -224,7 +224,7 @@ watcher.remove_section_callback("proxy.plugins", on_plugins_changed)
 ## Hot-Reload in Child Processes
 
 The watcher runs in the application's process and reloads that process's loggers. A runtime
-process task (`spawn(..., process=True)`) logs through the runtime's logger,
+process task (`spawn(..., target=Target.ISOLATED)`) logs through the runtime's logger,
 which crosses to the child as it starts:
 
 - formatting follows a reload: the child's records are formatted by the parent's handlers

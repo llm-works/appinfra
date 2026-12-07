@@ -17,7 +17,7 @@ from ..io import IO
 from ..stop import StopToken
 from .base import _Runtime
 from .ids import TaskIds
-from .task import Task, TaskDone
+from .task import Target, Task, TaskDone
 
 
 class _InChildRuntime(_Runtime):
@@ -72,7 +72,7 @@ class _ChildRuntime:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target = Target.LOCAL,
         derive_lg: str | None = None,
     ) -> Task:
         """Runtime.spawn() on the child's runtime, made on the first."""
@@ -82,7 +82,7 @@ class _ChildRuntime:
             name=name,
             token=token,
             done=done,
-            process=process,
+            target=target,
             derive_lg=derive_lg,
         )
 

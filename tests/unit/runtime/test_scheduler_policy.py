@@ -34,7 +34,7 @@ def worker(
 
 
 def own(wid: int, **kwargs: object) -> WorkerLoad:
-    """A dedicated worker: started for one process=True job, idle here."""
+    """A dedicated worker: started for one target=Target.ISOLATED job, idle here."""
     return worker(wid, slots=(1, 0), dedicated=True, **kwargs)  # type: ignore[arg-type]
 
 
@@ -152,7 +152,7 @@ class TestRetire:
 
 
 class TestDedicatedWorkers:
-    """A process=True job's worker is the scheduler's to start and retire:
+    """A target=Target.ISOLATED job's worker is the scheduler's to start and retire:
     the default decisions leave it out of every count."""
 
     def test_no_free_slot_for_any_other_job(self) -> None:

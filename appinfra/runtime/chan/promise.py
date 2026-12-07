@@ -9,7 +9,7 @@ Example:
         done.settle(build_index())
 
     done = Promise[int]()
-    rt.spawn(index, done, process=True)
+    rt.spawn(index, done, target=Target.ISOLATED)
     try:
         count = done.wait(timeout=30)
     except TimeoutError:

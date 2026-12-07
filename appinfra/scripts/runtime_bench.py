@@ -34,7 +34,7 @@ for _ancestor in (_script_dir, *_script_dir.parents):
 from appinfra import size_str  # noqa: E402
 from appinfra.app import App, AppBuilder  # noqa: E402
 from appinfra.log import Logger  # noqa: E402
-from appinfra.runtime import Chan, Runtime, TaskDone, this_task  # noqa: E402
+from appinfra.runtime import Chan, Runtime, Target, TaskDone, this_task  # noqa: E402
 from appinfra.runtime.bench import (  # noqa: E402
     loop_cost,
     loop_rates,
@@ -254,7 +254,7 @@ def _job(name: str, count: int, trips: int) -> JobResult:
         # The fork server starts with this process's first process task: a
         # cost paid once, not by every task, so not in what is measured
         with Runtime(lg) as rt:
-            rt.spawn(int, process=True).wait(timeout=120.0)
+            rt.spawn(int, target=Target.ISOLATED).wait(timeout=120.0)
     lg.debug("measuring", extra={"job": name, "items": count, "round_trips": trips})
     return _JOBS[name](lg, count, trips)
 
@@ -310,7 +310,7 @@ def _spawn_job(rt: Runtime, job: tuple[str, int, int], ends: Chan[TaskDone]) -> 
         trips,
         name=name,
         done=ends,
-        process=True,
+        target=Target.ISOLATED,
         derive_lg=name.replace(" ", "-"),
     )
 

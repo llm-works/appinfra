@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Chan, ChanClosedError, Runtime
+from appinfra.runtime import Chan, ChanClosedError, Runtime, Target
 from tests.helpers.interleave import DUE, Round, rounds
 
 SENDERS = 3
@@ -159,7 +159,11 @@ class TestAcrossProcesses:
                 def send() -> None:
                     try:
                         task = rt.spawn(
-                            send_tagged, ch, sender, r.seed + sender, process=True
+                            send_tagged,
+                            ch,
+                            sender,
+                            r.seed + sender,
+                            target=Target.ISOLATED,
                         )
                         assert task.wait(DUE) == PER_SENDER
                         book.sent[sender] = [(sender, s) for s in range(PER_SENDER)]

@@ -30,6 +30,7 @@ from appinfra.runtime import (
     ChanSend,
     Runtime,
     StoppedError,
+    Target,
     Task,
     TaskDone,
     aselect,
@@ -680,7 +681,7 @@ def child_receiver(
     in *got*; registered with *stoppable* if given."""
 
     def run() -> None:
-        task = rt.spawn(receive_until_closed, ch, process=True)
+        task = rt.spawn(receive_until_closed, ch, target=Target.ISOLATED)
         if stoppable is not None:
             with stoppable._lock:
                 stoppable.tasks.append(task)
@@ -739,7 +740,10 @@ class TestAcrossProcesses:
 
     def test_process_task_ends_on_an_unbuffered_done(self, prt: Runtime) -> None:
         done: Chan[TaskDone] = Chan(0)
-        ids = {prt.spawn(doubled, i, process=True, done=done).id: i for i in range(3)}
+        ids = {
+            prt.spawn(doubled, i, target=Target.ISOLATED, done=done).id: i
+            for i in range(3)
+        }
         ends = [done.recv(timeout=DUE) for _ in range(3)]
         assert {e.task_id: e.result for e in ends} == {t: i * 2 for t, i in ids.items()}
         assert wait_until(lambda: not prt._sending)  # Private

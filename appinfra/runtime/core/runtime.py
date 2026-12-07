@@ -37,7 +37,7 @@ from .task import _Task
 class Runtime(_Runtime):
     """Runs tasks: spawn() calls a function once and returns its Task. An
     async function runs on the runtime's event loop, any other on a thread
-    of its own, either in a process of its own with ``process=True``.
+    of its own, either in a process of its own with ``target=Target.ISOLATED``.
 
     Inside a task, ``this_task()`` gives its id, name, token and logger.
     shutdown() tells every task to stop, waits, and hard-stops those still

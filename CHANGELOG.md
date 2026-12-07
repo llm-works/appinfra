@@ -65,8 +65,10 @@ For API stability guarantees and deprecation policy, see
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
-  subclassing; `spawn(process=True)` gives a job a worker of its own, outside `max_workers`;
-  `SchedulerHooks` are called in each worker, before its first job and after its last),
+  subclassing; `spawn(target=Target.ISOLATED)` gives a job a worker of its own, outside
+  `max_workers`; `SchedulerHooks` are called in each worker, before its first job and after its
+  last), `Target` (where `spawn()` runs a task: `LOCAL`, or `ISOLATED` in a process of its
+  own),
   and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
   config. See `docs/api/runtime.md`.
 
