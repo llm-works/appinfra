@@ -86,14 +86,16 @@ class TaskContext:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
+        token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         process: bool = False,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
-        Its token derives from this task's: it is told to stop when this task
-        ends or is cancelled. A process task's child starts no process.
+        Its token derives from *token*, or from this task's without one: it is
+        then told to stop when this task ends or is cancelled. A process
+        task's child starts no process.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn().
@@ -104,7 +106,7 @@ class TaskContext:
             fn,
             *args,
             name=name,
-            token=self.token,
+            token=self.token if token is None else token,
             done=done,
             process=process,
             derive_lg=derive_lg,

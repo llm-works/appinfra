@@ -257,6 +257,27 @@ class TestSpawner:
         inner = rt.spawn(spawner).wait(timeout=DUE)
         assert inner.wait(timeout=DUE) is True
 
+    def test_a_task_spawned_with_a_token_stops_with_that_token(
+        self, rt: Runtime
+    ) -> None:
+        """Not with its spawner, which has returned by then."""
+        token, started = StopToken(), threading.Event()
+        tokens: list[StopToken] = []
+
+        def notes_its_token() -> bool:
+            tokens.append(this_task().token)
+            return stops_with_its_spawner(started)
+
+        def spawner() -> Task:
+            inner = this_task().spawn(notes_its_token, token=token)
+            assert started.wait(DUE)
+            return inner
+
+        inner = rt.spawn(spawner).wait(timeout=DUE)
+        assert not tokens[0].is_set()
+        token.stop()
+        assert inner.wait(timeout=DUE) is True
+
     def test_a_context_used_elsewhere_spawns_under_its_own_task(
         self, rt: Runtime
     ) -> None:
