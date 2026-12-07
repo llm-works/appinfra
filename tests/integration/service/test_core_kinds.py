@@ -7,13 +7,14 @@ the loop, and a ScheduledService's ticks. On the runtime and on a Scheduler."""
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, StoppedError
-from appinfra.service import AsyncService, Service, State
+from appinfra.runtime import Chan, Runtime, StoppedError
+from appinfra.service import AsyncService, Service, Services, State
 from appinfra.service.errors import (
     HealthCheckError,
     HealthTimeoutError,
@@ -34,6 +35,7 @@ from tests.helpers.service.probes import (
     SickToTheEnd,
     Ticker,
     drain,
+    off_token,
 )
 from tests.helpers.wait import wait_until
 
@@ -78,7 +80,7 @@ class AsyncTellsItsToken(AsyncService):
     def name(self) -> str:
         return "a"
 
-    def setup(self) -> None:
+    async def setup(self) -> None:
         self._work = self.stopping.child()
 
     async def run(self) -> int:
@@ -86,9 +88,9 @@ class AsyncTellsItsToken(AsyncService):
             raise self._error
         return 42
 
-    def teardown(self) -> None:
+    async def teardown(self) -> None:
         stopped = self.stopping.is_set() and self._work.is_set()
-        self._log.send("stopped" if stopped else "not stopped")
+        await self._log.asend("stopped" if stopped else "not stopped")
 
 
 @pytest.mark.parametrize(
@@ -247,6 +249,111 @@ def test_a_failed_check_is_known_while_the_run_ignores_its_stop(services, lg):
     with pytest.raises(HealthCheckError, match="probe down"):
         handle.result(DUE)
     assert handle.state == State.FAILED
+
+
+class Meeting:
+    """Where *count* coroutines wait until all are there, and the threads they
+    were on."""
+
+    def __init__(self, count: int) -> None:
+        self.missing, self.threads = count, set[int]()
+        self._complete = asyncio.Event()
+
+    async def join(self) -> None:
+        self.threads.add(threading.get_ident())
+        self.missing -= 1
+        if self.missing == 0:
+            self._complete.set()
+        await self._complete.wait()
+
+
+class Meets(AsyncService):
+    """Its setup() joins *starting*, its teardown() *ending*."""
+
+    def __init__(
+        self, lg: Logger, name: str, starting: Meeting, ending: Meeting
+    ) -> None:
+        self._lg, self._name = lg, name
+        self._starting, self._ending = starting, ending
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def setup(self) -> None:
+        await self._starting.join()
+
+    async def run(self) -> None:
+        await asyncio.Event().wait()
+
+    async def teardown(self) -> None:
+        await self._ending.join()
+
+
+class TearsSlowly(AsyncService):
+    """Its run returns at once. Its teardown logs "tearing", then "torn" once
+    *release* has a value, or "cut short"."""
+
+    def __init__(self, lg: Logger, log: Chan[str], release: Chan[Any]) -> None:
+        self._lg, self._log, self._release = lg, log, release
+
+    @property
+    def name(self) -> str:
+        return "a"
+
+    async def run(self) -> None:
+        """Returns."""
+
+    async def teardown(self) -> None:
+        await self._log.asend("tearing")
+        try:
+            await off_token(self._release.arecv(DUE))
+        except asyncio.CancelledError:
+            await self._log.asend("cut short")
+            raise
+        await self._log.asend("torn")
+
+
+class TestAsyncSteps:
+    """An AsyncService's setup() and teardown() run on the loop, as its run()."""
+
+    def test_no_thread_is_started_for_them(self, lg):
+        """As many at once as there are services, all on the loop's thread."""
+        starting, ending = Meeting(20), Meeting(20)
+        with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+            made = (Meets(lg, f"a{i}", starting, ending) for i in range(20))
+            handles = [services.spawn(service) for service in made]
+            services.healthy(*handles, timeout=DUE)
+        assert starting.missing == ending.missing == 0
+        assert len(starting.threads | ending.threads) == 1
+
+    def test_a_stop_does_not_cut_a_teardown_short(self, services, lg, log):
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(TearsSlowly(lg, log, release))
+        assert drain(log, 1) == ["tearing"]
+        stopper = threading.Thread(target=handle.stop, args=(DUE,), daemon=True)
+        stopper.start()
+        assert wait_until(lambda: handle.state == State.STOPPING, DUE)
+        with pytest.raises(TypeError):  # answered once the manager's stop is done
+            services.spawn(None)
+        release.send(None)
+        assert drain(log, 1) == ["torn"]
+        stopper.join(DUE)
+        assert handle.state == State.STOPPED
+
+    def test_giving_up_on_it_cuts_a_teardown_short(self, services, lg, log):
+        handle = services.spawn(TearsSlowly(lg, log, Chan(1)))
+        assert drain(log, 1) == ["tearing"]
+        with pytest.raises(TimeoutError):
+            handle.stop(0)
+        assert drain(log, 1) == ["cut short"]
+
+    @pytest.mark.parametrize(
+        "error", [OSError("no disk"), asyncio.CancelledError("theirs")]
+    )
+    def test_a_failed_teardown_leaves_the_runs_outcome(self, services, lg, error):
+        handle = services.spawn(AsyncProbe(lg, "a", value=42, teardown_error=error))
+        assert handle.result(DUE) == 42
 
 
 class TestAsync:

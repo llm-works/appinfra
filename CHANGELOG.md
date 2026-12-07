@@ -23,8 +23,8 @@ For API stability guarantees and deprecation policy, see
   `None` (any type) for a vector's elements. See `docs/api/cas.md`.
 - `Repo.batch()` stores several objects with one lock hold and one link lookup, through the new
   `Store.object_types` and `Store.write_objects`; their defaults loop over the single-object calls.
-- `AsyncService`: a service whose `run()` is a coroutine, run as a task on a shared event loop
-  thread, so a service waiting on an `await` holds no thread of its own.
+- `AsyncService`: a service whose `setup()`, `run()` and `teardown()` are coroutines, run as a task
+  on a shared event loop thread, so a service waiting on an `await` holds no thread of its own.
 - `Services(lg, rt, on=, stop_timeout=)` runs services as tasks on a runtime or in a
   `Scheduler`'s workers: `spawn()` in any order, each started once its `depends_on` run; leaving
   its `with` block stops them, dependents first. `spawn()` returns a `Handle`: `healthy()`,
@@ -103,8 +103,7 @@ For API stability guarantees and deprecation policy, see
   and overriding it is refused with `TypeError`: override `tick()`, and `setup()` / `teardown()`
   for what goes around the loop. `teardown()` runs after the loop ends, on the service's task.
 - **Breaking:** `setup()` runs on the service's task after `spawn()` returns: a failure surfaces
-  from `healthy()` as `SetupError`, no longer from `spawn()`. `setup()` and `teardown()` of an
-  `AsyncService` run off the event loop.
+  from `healthy()` as `SetupError`, no longer from `spawn()`.
 - **Breaking:** the local dev server listens on `127.0.0.1` by default instead of every
   interface; `pgserver.bind: 0.0.0.0` lets other hosts reach it.
 - **Breaking:** the `pg.*` targets load their config file when they run, as the application
@@ -129,7 +128,8 @@ For API stability guarantees and deprecation policy, see
   `.subprocess.with_start_method()`): its subprocess starts as every process task does.
 - **Breaking:** `ThreadRunner`, `ProcessRunner`, `RunnerFactory` and `RunnerWithChannel` from
   `appinfra.service`, and `Runner` with its `start()`, `stop()`, `wait_healthy()` and `check()`:
-  `Services.spawn()` runs every service, and its `Handle` has `healthy()`, `stop()` and `result()`.
+  `Services.spawn()` runs every service, in another process with `on=Scheduler(...)`, and its
+  `Handle` has `healthy()`, `stop()` and `result()`.
 - **Breaking:** `ServiceFactory` and `ServiceRegistration`: construct the service and spawn it.
 - **Breaking:** restarts (`RestartPolicy`), state hooks (`StateHook`, `on_state_change()`),
   `InvalidTransitionError` and the `INITD` and `IDLE` states: a service ends in a final state,

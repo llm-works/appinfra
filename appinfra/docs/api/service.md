@@ -7,8 +7,8 @@ Long-lived services, and the manager that runs them on an `appinfra.runtime` spa
 - **One entry point**: `Services.spawn()` takes services in any order, from any thread, and runs
   each as one task
 - **Dependency ordering**: a service starts as soon as the services it depends on run
-- **One manager**: a single task holds every service's state and acts on one message at a time;
-  nothing else writes that state, so nothing locks it
+- **One manager**: a single task starts and stops every service, acting on one message at a time;
+  nothing else uses its records, so nothing locks them
 - **Any spawner**: services run on the runtime itself, or on a `Scheduler`'s worker processes
 - **Health checks without a task per service**: one monitor per `Services`, or per worker of a
   `Scheduler`, probes the services starting there
@@ -23,10 +23,11 @@ Long-lived services, and the manager that runs them on an `appinfra.runtime` spa
 | `WorkerHooks`, `HealthConfig` | The health monitor in each `Scheduler` worker, and how it probes |
 
 Each service is one task of the spawner given as `on`: an [`appinfra.runtime`](runtime.md)
-`Runtime`, or a `Scheduler`, which places the task in a worker process. That task runs the
-service's lifecycle in order: it waits until the manager says its dependencies run, calls
-`setup()`, then `run()`, waits for the children its run spawned, then calls `teardown()`,
-reporting each step to the manager. A stop only signals the task; the task ends the lifecycle.
+`Runtime`, or a `Scheduler`, which places the task in a worker process. The task is spawned once the
+service's dependencies run; a child's, which its parent's run spawns, is there at once and waits
+for them. It runs the service's lifecycle in order: it calls `setup()`, then `run()`, waits for the
+children its run spawned, then calls `teardown()`. A stop only signals the task; the task ends the
+lifecycle.
 
 ## Quick Start
 
@@ -90,11 +91,12 @@ is a coroutine, run as a task on an event loop.
 
 - `name` is unique among the services in `Services`; `depends_on` names the services that must be
   `RUNNING` before this one starts.
-- `setup()` and `teardown()` run on the service's task, before and after `run()`; for an
-  `AsyncService`, on threads off the loop. `teardown()` follows `run()` however it ended. A
-  failure in `setup()` fails the start with a `SetupError`, caused by it; a failure in
-  `teardown()` is logged on the service's logger, and the outcome of `run()` stands. A `setup()`
-  that raises, on a failure or as a stop ends a Chan wait in it, is not followed by `teardown()`.
+- `setup()` and `teardown()` run on the service's task, before and after `run()`; an
+  `AsyncService`'s are coroutines too (`async def`), and a plain function is refused with
+  `TypeError`. `teardown()` follows `run()` however it ended. A failure in `setup()` fails the
+  start with a `SetupError`, caused by it; a failure in `teardown()` is logged on the service's
+  logger, and the outcome of `run()` stands. A `setup()` that raises, on a failure or as a stop
+  ends a wait in it, is not followed by `teardown()`.
 - `is_healthy()`, if overridden, decides when a started service is `RUNNING`: see
   [Health](#health). Without it, a service is `RUNNING` once `run()` starts.
 - `self.stopping` is the run's `StopToken`, set when the service is to stop. A run that returns
@@ -109,15 +111,23 @@ A stop sets the token, the equivalent of SIGTERM; the service stops itself:
   between units of work. A call that does not see the token (a socket's `accept()`) gets a timeout,
   and the run checks the token between attempts.
 - **A `ScheduledService`** stops between ticks: a long `tick()` delays its stop by that long.
-- **An `AsyncService`** is cancelled at the `await` it is parked on. It does not swallow the
-  `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop. On the runtime,
-  that loop is the manager's too: while a run blocks it, every request waits, a `stop(timeout)` past
-  its timeout.
+- **An `AsyncService`** is cancelled at the `await` its `setup()` or `run()` is parked on. It does
+  not swallow the `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop.
+  Its `teardown()` is not cancelled by a stop, only by being given up on. On the runtime, that loop
+  is the manager's too: while a service blocks it, every request waits, a `stop(timeout)` past its
+  timeout.
+
+Blocking work in an `AsyncService` goes through `asyncio.to_thread()`, in its `teardown()` too.
+Python shuts down the threads behind that as the interpreter exits, before services still open
+then are stopped: one whose teardown needs them is stopped before, by a `close()`.
+
+A run that raises an error of its own as it stops ends `FAILED`, and `result()` raises that error.
+One that expects an error then, from a socket closed under it say, catches it and returns.
 
 A service that does not stop within its stop's timeout is given up on: a thread one leaves
 `ABANDONED` (its thread is left to itself), an async one is killed and is `STOPPED`. Either has
 left at that moment, its children with it: nothing waits for a `setup()` or `teardown()` still
-running on a thread, or for the kill to take effect. Its name is free at once; its service object
+running, or for the kill to take effect. Its name is free at once; its service object
 is not spawned again, with a `ValueError`, until the task of that run has ended.
 
 `state` and `result()` agree once a service has left. If the runtime stops before `close()`, the
@@ -233,6 +243,10 @@ No service has a task for its check. `HealthConfig(tasks=N)` gives a monitor N t
 sharing the probes, so a slow check holds back only its share. A check is a readiness probe: once
 a service is `RUNNING`, it is not probed again.
 
+A check must return promptly, with a timeout on anything it waits for. One that never returns
+blocks its monitor task: the checks waiting behind it are not probed, and those services do not
+come up.
+
 ### Services on a Scheduler
 
 `on` may be a `Scheduler`, which runs each service in one of its worker processes. A worker then
@@ -269,13 +283,14 @@ if __name__ == "__main__":
 | Error | When Raised |
 |-------|-------------|
 | `SetupError` | `setup()` failed; from `healthy()` |
-| `RunError` | The run failed or was stopped while starting; a `ABANDONED` service's `result()`; a run that raised a `CancelledError` or `StoppedError` without being stopped |
+| `RunError` | The run failed or was stopped while starting; an `ABANDONED` service's `result()`; a run that raised a `CancelledError` or `StoppedError` without being stopped |
 | `HealthCheckError` | `is_healthy()` raised: what the service failed with; a `RunError` |
 | `HealthTimeoutError` | `healthy()` timed out on a service not yet healthy; also a `TimeoutError` |
 | `DependencyNotRunningError` | `healthy()` timed out on a service still waiting for a dependency; also a `TimeoutError` |
 | `NotStartedError` | `healthy()` timed out on a service not started: its task not run yet, or still in `setup()`; also a `TimeoutError` |
 | `CycleError` | A `spawn()` whose dependencies lead back to the service |
 | `NotRunningError` | A request once the services are closed or closing |
+| `StoppedError` | `result()` of a service that was stopped; a `spawn()` by a run told to stop |
 
 ## Talking to a Service
 
@@ -302,7 +317,8 @@ requests Chan crosses into the worker with the service, each reply Chan inside i
 
 - `Service` - Base class for service definitions; its run() holds its thread until stopped
 - `ScheduledService` - Service whose run() calls tick() every interval seconds
-- `AsyncService` - Service whose run() is a coroutine, run as a task on an event loop
+- `AsyncService` - Service whose setup(), run() and teardown() are coroutines, run as a task on an
+  event loop
 - `Services` - Runs services on a spawner, in dependency order, and stops them in order
 - `Handle` - A spawned service: state, healthy(), result(), stop(), and their awaited twins
 - `WorkerHooks` - Scheduler hooks starting a health monitor in each worker

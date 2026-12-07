@@ -174,7 +174,7 @@ class Monitor:
             return
         try:
             healthy = watched.service.is_healthy()
-        except Exception as e:
+        except BaseException as e:  # a cancel too: the other services' checks go on
             if not watching.over.is_set():  # else its run ended meanwhile
                 self._fail(watched, e)
             return
@@ -182,27 +182,29 @@ class Monitor:
             return
         if healthy:
             watched.facts.healthy.settle(Verdict(State.RUNNING, None, None))
-            self._wake(watched)
+            self._tell(watched, Op.CHANGED)  # what waits on it may start
         else:
             self._schedule(watched, self._clock() + self._interval)
 
-    def _fail(self, watched: Watch, error: Exception) -> None:
+    def _fail(self, watched: Watch, error: BaseException) -> None:
         """The check raised *error*: stop the run, and tell what waits for it to
         be healthy, which the run's end may be long in doing."""
+        failure = HealthCheckError(watched.facts.name, error)
+        # First, so that the manager logs it before the run's end gets there
+        self._tell(watched, Op.CHECK_FAILED, watched.facts.key, failure)
         watched.watching.error = error  # before the stop: the run reads it then
         watched.stopping.stop()
-        failure = HealthCheckError(watched.facts.name, error)
         watched.facts.healthy.settle(Verdict(State.STOPPING, None, failure))
 
-    def _wake(self, watched: Watch) -> None:
-        """Wake the manager, for what waits on the service; one that has ended
-        is told nothing."""
+    def _tell(self, watched: Watch, op: Op, *args: Any) -> None:
+        """Tell the manager of the service *op*; one that has ended is told
+        nothing."""
         try:
-            tell(watched.inbox, Op.CHANGED)
+            tell(watched.inbox, op, *args)
         except StoppedError:
             raise  # this monitor is stopping: the task ends
         except (ChanClosedError, NotRunningError):
             return  # the services are closed: nothing waits for the report
         except Exception as e:
             extra = {"service": watched.service.name, "exception": e}
-            self._lg.warning("service health wake-up failed", extra=extra)
+            self._lg.warning("service health report failed", extra=extra)

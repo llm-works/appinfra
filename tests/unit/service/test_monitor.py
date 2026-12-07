@@ -6,6 +6,7 @@ probes again, and what it drops."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from unittest.mock import MagicMock
 
@@ -34,9 +35,9 @@ class Clock:
 class Probed(Service):
     """Its health check answers from *answers* in turn, each call counted."""
 
-    def __init__(self, *answers: bool | Exception) -> None:
+    def __init__(self, *answers: bool | BaseException) -> None:
         self._lg = MagicMock()
-        self._answers: Iterator[bool | Exception] = iter(answers)
+        self._answers: Iterator[bool | BaseException] = iter(answers)
         self.probes = 0
         self.stopping = StopToken()
 
@@ -47,7 +48,7 @@ class Probed(Service):
     def is_healthy(self) -> bool:
         self.probes += 1
         answer = next(self._answers)
-        if isinstance(answer, Exception):
+        if isinstance(answer, BaseException):
             raise answer
         return answer
 
@@ -116,18 +117,22 @@ class TestProbing:
         assert service.probes == 2
         assert healthy(watched) and reports(inbox) == WOKEN
 
-    def test_a_check_that_raises_stops_the_service_for_its_run_to_read(self, monitor):
+    @pytest.mark.parametrize(
+        "error", [RuntimeError("probe down"), asyncio.CancelledError(), SystemExit(1)]
+    )
+    def test_a_check_that_raises_stops_the_service_for_its_run_to_read(
+        self, monitor, error
+    ):
         """The run fails with it, and its healthy fact says so before it has
-        ended; the manager is told nothing."""
-        error = RuntimeError("probe down")
+        ended, as the manager is told. The monitor goes on, whatever it is."""
         service, inbox = Probed(error), MagicMock()
         watched = watch_of(service, 7, inbox)
         monitor.take(watched)
         monitor.probe_due()
         assert watched.watching.error is error and service.stopping.is_set()
-        assert reports(inbox) == [] and monitor.wait_time() is None
         fact = watched.facts.healthy.wait(0)
-        assert fact.state == State.STOPPING
+        assert reports(inbox) == [(Op.CHECK_FAILED, (7, fact.error))]
+        assert fact.state == State.STOPPING and monitor.wait_time() is None
         assert isinstance(fact.error, HealthCheckError)
         assert fact.error.__cause__ is error
 
@@ -252,7 +257,7 @@ class TestWakeUps:
         monitor.take(watch_of(Probed(True), 2, inbox))
         monitor.probe_due()
         assert reports(inbox) == WOKEN
-        assert lg.warning.call_args.args[0] == "service health wake-up failed"
+        assert lg.warning.call_args.args[0] == "service health report failed"
 
 
 class TestConfig:

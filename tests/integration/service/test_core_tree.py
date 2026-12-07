@@ -13,6 +13,8 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import os
+import signal
 import sys
 import threading
 from typing import Any
@@ -20,11 +22,19 @@ from typing import Any
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, NotRunningError, Runtime, StoppedError
-from appinfra.service import AsyncService, Service, Services, running
+from appinfra.runtime import (
+    Chan,
+    NotRunningError,
+    ProcessExitError,
+    Runtime,
+    Scheduler,
+    SchedulerPolicy,
+    StoppedError,
+)
+from appinfra.service import AsyncService, Service, Services, WorkerHooks, running
 from appinfra.service.errors import DependencyNotRunningError
 from appinfra.service.manager import Manager
-from appinfra.service.messages import Record
+from appinfra.service.registry import Record
 from appinfra.service.state import State
 from tests.helpers.service.probes import AsyncProbe, Deaf, Probe, within_due
 from tests.helpers.wait import wait_until
@@ -91,8 +101,8 @@ class AsyncNode(AsyncService):
         await self._log.asend(f"{self._name} up")
         await asyncio.Event().wait()
 
-    def teardown(self) -> None:
-        self._log.send(f"{self._name} torn")
+    async def teardown(self) -> None:
+        await self._log.asend(f"{self._name} torn")
 
 
 class Fails(Service):
@@ -321,8 +331,8 @@ class ReturnsWithAKid(AsyncService):
         await self._go.arecv(DUE)
         return "done"
 
-    def teardown(self) -> None:
-        self._log.send("parent torn")
+    async def teardown(self) -> None:
+        await self._log.asend("parent torn")
 
 
 class LooksAtItsKid(AsyncNode):
@@ -332,6 +342,21 @@ class LooksAtItsKid(AsyncNode):
         child = await self.aspawn(self._kids[0])
         await child.ahealthy(DUE)
         await self._log.asend(f"kid {(await child.astate()).value}")
+        await asyncio.Event().wait()
+
+
+class StopsBlockingOnTheLoop(AsyncNode):
+    """Calls its one kid's blocking stop() on the loop; logs whether the kid
+    was told to stop."""
+
+    async def run(self) -> None:
+        kid = self._kids[0]
+        child = await self.aspawn(kid)
+        await child.ahealthy(DUE)
+        try:
+            child.stop(DUE)
+        except RuntimeError:
+            await self._log.asend(f"refused, kid told: {kid.stopping.is_set()}")
         await asyncio.Event().wait()
 
 
@@ -381,6 +406,14 @@ class RunsKidsThatFail(Service):
                 child.result(DUE)
         self._log.send("kids gone")
         self.stopping.wait()
+
+
+class SaysItsPid(Node):
+    """Logs the id of the process it runs in first."""
+
+    def run(self) -> Any:
+        self._log.send(str(os.getpid()))
+        return super().run()
 
 
 class Equal(Node):
@@ -554,6 +587,11 @@ class TestTree:
         services.spawn(SpawnsBlockingOnTheLoop(lg, "p", log, ()))
         assert lines(log, 1) == ["loop refused: True"]
 
+    def test_a_stop_refused_on_the_loop_stops_nothing(self, services, lg, log):
+        kid = Probe(lg, "k", park=True)
+        services.spawn(StopsBlockingOnTheLoop(lg, "p", log, (kid,)))
+        assert lines(log, 1) == ["refused, kid told: False"]
+
     def test_an_async_parent_awaits_a_kids_result_and_stops_another(
         self, services, lg, log
     ):
@@ -722,6 +760,24 @@ def test_nothing_is_kept_of_children_that_have_ended(lg, log):
         services.spawn(RunsKidsThatFail(lg, log, 20))
         assert lines(log, 1) == ["kids gone"]
         assert running.count() == before
+
+
+def test_a_worker_that_dies_takes_its_services_children_with_it(lg, log):
+    """Nothing in the dead worker reports how they ended: they leave with
+    their parent, and by the time it has, their names are free."""
+    kid = Node(lg, "k", log, (SaysItsPid(lg, "g", log),))
+    with Runtime(lg) as rt:
+        on = Scheduler(rt, SchedulerPolicy(max_workers=1), hooks=WorkerHooks())
+        with Services(lg, rt, on=on, stop_timeout=DUE) as services:
+            parent = services.spawn(Node(lg, "p", log, (kid,)))
+            pid, *up = sorted(lines(log, 4))
+            assert up == ["g up", "k up", "p up"]
+            os.kill(int(pid), signal.SIGKILL)
+            with pytest.raises(ProcessExitError):
+                parent.result(DUE)
+            for name in ("g", "k", "p"):
+                again = services.spawn(Node(lg, name, log, returns=True))
+                assert again.result(DUE) == "done"
 
 
 def test_a_stop_of_a_parent_is_a_stop_of_its_children(lg, log):

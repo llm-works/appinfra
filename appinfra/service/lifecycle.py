@@ -7,11 +7,10 @@ and the children its run spawns, as child tasks of that task."""
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
+import contextlib
 import contextvars
-import functools
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from typing import Any
 
 from ..runtime import Chan, Promise, Scope, StoppedError, this_task
@@ -19,7 +18,16 @@ from .base import _SPAWNER, AsyncService, Service
 from .errors import HealthCheckError, RunError, SetupError, message_of
 from .facts import Facts
 from .handles import Handle
-from .messages import Admitted, Op, aask, ask, atell, on_a_loop, task_name, tell
+from .messages import (
+    Admitted,
+    Op,
+    aask,
+    ask,
+    atell,
+    refuse_on_a_loop,
+    task_name,
+    tell,
+)
 from .monitor import Watching, watch
 from .running import runs_as, still_runs
 from .state import State, Verdict
@@ -38,7 +46,8 @@ def run_sync(
     _begin(service)
     if go is not None:
         go.wait()
-    _setup(service)
+    with _setting_up(service):
+        service.setup()
     watching: Watching | None = None
     try:
         watching = _started(service, facts, inbox)
@@ -50,11 +59,13 @@ def run_sync(
             raise
         raise _failed_check(service, watching.error, e) from watching.error
     finally:
-        _teardown(service)
+        with _tearing_down(service):
+            service.teardown()
 
 
-# Here and in run_async(), on an idle service's stack: plain try blocks, where
-# a context manager's generator would stay alive, and cost, for every service
+# Here and in run_async(), around the run, on an idle service's stack: plain try
+# blocks, where a context manager's generator would stay alive, and cost, for
+# every service
 
 
 def _run_sync(service: Service, key: int, inbox: Chan[Any]) -> Any:
@@ -79,13 +90,12 @@ async def run_async(
     inbox: Chan[Any],
     go: Promise[None] | None = None,
 ) -> Any:
-    """The lifecycle on an event loop, setup() and teardown() on threads;
-    *facts* and *go* as run_sync()."""
+    """The lifecycle on an event loop; *facts* and *go* as run_sync()."""
     _begin(service)
     if go is not None:
         await go
-    if _overrides(service, "setup"):
-        await _off_loop(_setup, service)
+    with _setting_up(service):
+        await service.setup()
     watching: Watching | None = None
     try:
         watching = _started(service, facts, inbox)
@@ -110,7 +120,7 @@ async def run_async(
         raise _failed_check(service, watching.error, e) from watching.error
     finally:
         if _overrides(service, "teardown"):
-            await _off_loop(_teardown, service)
+            await _teardown_to_its_end(service)
 
 
 def _begin(service: Service) -> None:
@@ -122,19 +132,51 @@ def _begin(service: Service) -> None:
     _SPAWNER.set(None)  # a child's task copied its parent run's: not its own
 
 
-def _teardown(service: Service) -> None:
-    """Run teardown(); its failure is logged, and the run's outcome stands."""
+@contextlib.contextmanager
+def _tearing_down(service: Service) -> Iterator[None]:
+    """Around teardown(): its failure is logged, and the run's outcome stands."""
     try:
-        service.teardown()
+        yield
     except Exception as e:
         extra = {"service": service.name, "exception": e}
         service.lg.warning("teardown failed", extra=extra)
 
 
-def _setup(service: Service) -> None:
-    """Run setup(); its failure as a SetupError, the service's own stop as it is."""
+async def _teardown_to_its_end(service: AsyncService) -> None:
+    """Run teardown() through a stop of the calling task; a kill cuts it short."""
+    caller = asyncio.current_task()
+    assert caller is not None  # in a coroutine
+    running = asyncio.get_running_loop().create_task(_teardown(service))
+    while not running.done():
+        try:
+            await asyncio.wait([running])
+        except asyncio.CancelledError:
+            if caller.cancelling() > 1:  # a stop cancels one time: a kill did
+                running.cancel()
+    running.result()  # raises the cancel that cut it short
+
+
+async def _teardown(service: AsyncService) -> None:
+    """Run teardown(), as _tearing_down(): a cancel that is not this task's own,
+    out of something it waited for, is a failure as any other."""
+    current = asyncio.current_task()
+    assert current is not None  # in a coroutine
+    with _tearing_down(service):
+        try:
+            await service.teardown()
+        except asyncio.CancelledError as e:
+            if current.cancelling():
+                raise
+            why = f"raised a cancel it was not given: {message_of(e)}"
+            raise RunError(service.name, why) from e
+
+
+@contextlib.contextmanager
+def _setting_up(service: Service) -> Iterator[None]:
+    """Around setup(): its failure as a SetupError, the service's own stop as
+    it is."""
     try:
-        service.setup()
+        yield
     except SetupError:
         raise
     except Exception as e:
@@ -171,7 +213,8 @@ def _unless_stopped(service: Service, result: Any) -> Any:
 
 def _overrides(service: Service, method: str) -> bool:
     """True if *service* has a *method* of its own, not the base class's."""
-    return getattr(type(service), method) is not getattr(Service, method)
+    base = AsyncService if isinstance(service, AsyncService) else Service
+    return getattr(type(service), method) is not getattr(base, method)
 
 
 def _started(service: Service, facts: Facts, inbox: Chan[Any]) -> Watching | None:
@@ -237,10 +280,7 @@ class ChildSpawner:
 
     def spawn(self, child: Service) -> Handle:
         """Have the manager take *child* in, then start its task."""
-        if on_a_loop():
-            raise RuntimeError(
-                "spawn() would block the event loop; await aspawn() there"
-            )
+        refuse_on_a_loop("spawn")
         self._check(child)
         # Off the run's token: a stop landing now would end the wait with the
         # child taken in, and nobody to say its task will never exist
@@ -322,33 +362,3 @@ async def _through_cancels(
     if cancel is not None and running.exception() is not None:
         raise cancel from running.exception()
     return running.result(), cancel
-
-
-async def _off_loop(step: Callable[[Service], None], service: Service) -> None:
-    """*step*(*service*) on a thread, awaited to its end even if this task is
-    cancelled."""
-    # A daemon of its own, not the loop's executor: the exit of the process joins
-    # an executor's threads, stuck ones too, and refuses it work from then on,
-    # before the services left open are stopped
-    ended: concurrent.futures.Future[None] = concurrent.futures.Future()
-    call = functools.partial(contextvars.copy_context().run, step, service)
-    threading.Thread(
-        target=_settle, args=(ended, call), name=service.name, daemon=True
-    ).start()
-    awaited = asyncio.wrap_future(ended)
-    while True:
-        try:
-            return await asyncio.shield(awaited)
-        except asyncio.CancelledError:
-            if awaited.done():
-                return awaited.result()
-
-
-def _settle(ended: concurrent.futures.Future[None], call: Callable[[], None]) -> None:
-    """Call *call*, and settle *ended* with its outcome."""
-    try:
-        call()
-    except BaseException as e:
-        ended.set_exception(e)
-    else:
-        ended.set_result(None)

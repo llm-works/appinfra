@@ -1,17 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""How the manager is asked and told, and what it keeps of each service."""
+"""How the manager is asked and told."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, NamedTuple
 
-from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Promise, Task
-from .base import Service
+from ..runtime import Chan, ChanClosedError, ChanReply, NotRunningError, Promise
 from .facts import Facts
 
 # The reply a request carries: answered by the manager, which never waits for it
@@ -31,6 +29,7 @@ class Op(StrEnum):
     SHUTDOWN = "shutdown"
     # From a service's task: nothing is answered
     CHANGED = "changed"  # a fact was settled: carries nothing, the facts say what
+    CHECK_FAILED = "check_failed"
     UNSPAWNED = "unspawned"
 
 
@@ -45,12 +44,8 @@ class Call(NamedTuple):
 
 def ask(inbox: Chan[Any], op: Op, *args: Any) -> Any:
     """Call the manager's *op*; return its answer, or raise the error it
-    answered with. NotRunningError once the services are closed; RuntimeError
-    on an event loop's thread, before anything is sent."""
-    if on_a_loop():
-        raise RuntimeError(
-            f"{op.value}() would block the event loop; await its a-prefixed form"
-        )
+    answered with. NotRunningError once the services are closed. It blocks:
+    its caller calls refuse_on_a_loop() first."""
     reply: Reply = ChanReply()
     try:
         inbox.send(Call(op, args, reply))
@@ -69,13 +64,13 @@ async def aask(inbox: Chan[Any], op: Op, *args: Any) -> Any:
     return await reply
 
 
-def on_a_loop() -> bool:
-    """True if the caller runs on an event loop."""
+def refuse_on_a_loop(call: str) -> None:
+    """RuntimeError on an event loop, which *call* would block."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return False
-    return True
+        return
+    raise RuntimeError(f"{call} would block the event loop; await a{call}() there")
 
 
 def tell(inbox: Chan[Any], op: Op, *args: Any) -> None:
@@ -86,24 +81,6 @@ def tell(inbox: Chan[Any], op: Op, *args: Any) -> None:
 async def atell(inbox: Chan[Any], op: Op, *args: Any) -> None:
     """tell(), awaited on an event loop."""
     await inbox.asend(Call(op, args, None))
-
-
-@dataclass(eq=False, slots=True)  # one per service: no dict
-class Record:
-    """A service as the manager keeps it, and nothing else reads: what is
-    fixed as it is taken in, its facts, and what the manager acts on it by.
-    Nothing here says how far it is: its facts do."""
-
-    key: int
-    service: Service
-    name: str
-    facts: Facts  # what has happened to it: what its state is worked out from
-    parent: Record | None = None  # the service whose run spawned it
-    depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
-    task: Task | None = None  # its task, once the manager spawned it
-    # What the task of a child taken in before its dependencies run waits on:
-    # settled once they do, failed if it is stopped first
-    go: Promise[None] | None = None
 
 
 class Admitted(NamedTuple):

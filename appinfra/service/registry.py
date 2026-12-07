@@ -6,14 +6,33 @@
 from __future__ import annotations
 
 import graphlib
+import inspect
 import itertools
+from dataclasses import dataclass
 
-from ..runtime import is_uninterrupted
+from ..runtime import Promise, Task, is_uninterrupted
 from .base import AsyncService, ScheduledService, Service
 from .errors import CycleError
-from .facts import new_facts, state_of
-from .messages import Record
+from .facts import Facts, new_facts, state_of
 from .state import State
+
+
+@dataclass(eq=False, slots=True)  # one per service: no dict
+class Record:
+    """A service as the manager keeps it, and nothing else reads: what is
+    fixed as it is taken in, its facts, and what the manager acts on it by.
+    Nothing here says how far it is: its facts do."""
+
+    key: int
+    service: Service
+    name: str
+    facts: Facts  # what has happened to it: what its state is worked out from
+    parent: Record | None = None  # the service whose run spawned it
+    depends_on: tuple[str, ...] = ()  # its service's, as it was taken in
+    task: Task | None = None  # its task, once the manager spawned it
+    # What the task of a child taken in before its dependencies run waits on:
+    # settled once they do, failed if it is stopped first
+    go: Promise[None] | None = None
 
 
 class Registry:
@@ -151,7 +170,7 @@ class Registry:
             if name in seen or name not in self._names:
                 continue
             seen.add(name)
-            deps = self._names[name].service.depends_on
+            deps = self._names[name].depends_on
             stack.extend((dep, [*path, dep]) for dep in deps)
         return None
 
@@ -172,6 +191,14 @@ def _kind_refusal(service: object) -> TypeError | None:
             return TypeError("a ScheduledService cannot be an AsyncService")
         if type(service).run is not ScheduledService.run:
             return TypeError("a ScheduledService implements tick(), not run()")
-    if isinstance(service, AsyncService) and is_uninterrupted(service.run):
+    return _async_refusal(service) if isinstance(service, AsyncService) else None
+
+
+def _async_refusal(service: AsyncService) -> TypeError | None:
+    """Why *service* is no async service that can run; None if it can."""
+    if is_uninterrupted(service.run):
         return TypeError("an AsyncService's run() cannot be @uninterrupted")
+    for step in ("setup", "teardown"):
+        if not inspect.iscoroutinefunction(getattr(service, step)):
+            return TypeError(f"an AsyncService's {step}() is a coroutine: async def")
     return None

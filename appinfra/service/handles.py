@@ -11,7 +11,7 @@ from typing import Any, final
 
 from ..runtime import Chan, NotRunningError, Promise, Task
 from .facts import Facts, state_of
-from .messages import Op, aask, ask
+from .messages import Op, aask, ask, refuse_on_a_loop
 from .state import State, Verdict
 
 
@@ -46,6 +46,10 @@ class Handle:
         self._task, self._home = task, home
         return self
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickled as it crosses to another process: a copy is not home."""
+        return (Handle._of, (self._inbox, self._facts, self._task, False))
+
     @property
     def state(self) -> State:
         """The service's state: the one it left in, once it has.
@@ -55,6 +59,7 @@ class Handle:
         """
         if self._home:
             return state_of(self._facts)
+        refuse_on_a_loop("state")
         state: State | None = None
         with contextlib.suppress(NotRunningError):  # closed: `over` is settled
             state = ask(self._inbox, Op.LOOK, self._facts.key)
@@ -97,9 +102,10 @@ class Handle:
                 and one on a thread is ABANDONED.
         """
         check_timeout(timeout)
+        refuse_on_a_loop("stop")  # before anything is stopped
         if self._task is not None:
             self._task.cancel()
-        with contextlib.suppress(NotRunningError):  # closed: `ended` is settled
+        with contextlib.suppress(NotRunningError):  # closed: `over` is settled
             ask(self._inbox, Op.STOP, self._facts.key)
         with contextlib.suppress(TimeoutError):
             self._facts.over.wait(timeout)
@@ -131,6 +137,7 @@ class Handle:
         except TimeoutError:
             verdict = None
         if verdict is None:  # asked outside the handler: no TimeoutError chained
+            refuse_on_a_loop("healthy")
             why = ask(self._inbox, Op.LATE, self._facts.key, timeout)
             if why is not None:
                 raise why
@@ -185,6 +192,8 @@ async def awaited(promise: Promise[Verdict], timeout: float | None) -> Verdict:
         # once where that is allowed, which a copy from another process is not
         try:
             return promise.wait(0)
+        except NotRunningError:  # a RuntimeError too: the services are closed
+            raise
         except RuntimeError:
             pass
     return await asyncio.wait_for(promise, timeout)

@@ -75,6 +75,22 @@ class TestFailures:
         assert isinstance(failed.value.__cause__, RuntimeError)
         assert warnings(manager_lg) == [("service health check failed", "a")]
 
+    def test_a_failed_health_check_is_logged_before_its_run_has_ended(
+        self, watched, lg
+    ):
+        services, manager_lg = watched
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(DeafSick(lg, "a", release))
+        try:
+            with pytest.raises(HealthCheckError):
+                handle.healthy(DUE / 2)  # less than the run takes to end by itself
+            # Answered after what the manager was told before it
+            services.spawn(Probe(lg, "b", value=1))
+            assert warnings(manager_lg) == [("service health check failed", "a")]
+            assert handle.state == State.STOPPING
+        finally:
+            release.send(None)
+
     def test_what_a_run_stopped_by_its_check_raises_is_logged_by_the_service(
         self, watched
     ):

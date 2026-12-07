@@ -5,7 +5,7 @@
 
 - Service: what to run (also ScheduledService, AsyncService)
 - Services: runs each service spawned into it, as a task on a spawner, once
-  its ``depends_on`` run; one manager task keeps their state
+  its ``depends_on`` run; one manager task starts and stops them
 - Handle: a spawned service, as its caller or the run that spawned it holds it
 - WorkerHooks: a Scheduler's hooks for services on its workers; HealthConfig,
   how a monitor probes health checks
@@ -18,7 +18,7 @@ Usage:
             run_application()
 """
 
-from ..runtime import NotRunningError, StopToken
+from ..runtime import NotRunningError, StoppedError, StopToken
 from .base import AsyncService, ScheduledService, Service
 from .errors import (
     CycleError,
@@ -58,4 +58,5 @@ __all__ = [
     "DependencyNotRunningError",
     "NotStartedError",
     "NotRunningError",
+    "StoppedError",
 ]

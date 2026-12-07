@@ -75,7 +75,7 @@ class Marks(AsyncService):
     async def run(self):
         await asyncio.Event().wait()
 
-    def teardown(self):
+    async def teardown(self):
         print("a torn", flush=True)
 
 
@@ -87,10 +87,11 @@ services.spawn(Marks(lg)).healthy(timeout=30.0)
 print("running", flush=True)
 """
 
-# Exits with an async service blocked for good in the step argv names, and
-# given no time to stop
+# Exits with an async service stuck for good in the step argv names, and given
+# no time to stop
 STUCK_SCRIPT = """
 import asyncio
+import contextlib
 import sys
 import threading
 
@@ -110,19 +111,22 @@ class Stuck(AsyncService):
     def name(self):
         return "a"
 
-    def setup(self):
-        self._block("setup")
+    async def setup(self):
+        await self._stick("setup")
 
     async def run(self):
         await asyncio.Event().wait()
 
-    def teardown(self):
-        self._block("teardown")
+    async def teardown(self):
+        await self._stick("teardown")
 
-    def _block(self, where):
-        if where == step:
-            stuck.set()
-            threading.Event().wait()
+    async def _stick(self, where):
+        if where != step:
+            return
+        stuck.set()
+        while True:  # whatever cancels it
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
 
 
 lg = quiet_lg()
@@ -169,7 +173,7 @@ def test_an_async_service_left_open_is_torn_down_at_exit() -> None:
 
 @pytest.mark.parametrize("step", ["setup", "teardown"])
 def test_an_async_service_that_does_not_stop_does_not_hold_the_exit(step: str) -> None:
-    """Given up on while it blocks its thread, which the exit leaves behind."""
+    """Given up on while it ignores every cancel, the kill's too."""
     result = run_to_exit(STUCK_SCRIPT, step)
 
     assert result.returncode == 0, result.stderr

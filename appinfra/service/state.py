@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Service state, and the verdict a service leaves with."""
+"""Service state, and the verdict on a service's start or end."""
 
 from __future__ import annotations
 
@@ -23,17 +23,17 @@ class State(Enum):
 
 
 class Verdict:
-    """How a service left: its final state, and what its run returned or
-    failed with. What a service's ``ended`` promise is settled with."""
+    """How a service came up or left: its state then, and what its run returned
+    or failed with. What its ``healthy`` and ``over`` promises are settled with."""
 
     __slots__ = ("_traceback", "error", "result", "state")
 
     def __init__(self, state: State, result: Any, error: BaseException | None) -> None:
-        """The verdict of a service that left in *state*."""
+        """The verdict on a service, in *state* then."""
         self.state = state
         self.result = result
         self.error = error
-        # As it left: each raise starts from there, where raising the one
+        # As it is now: each raise starts from there, where raising the one
         # object again and again would grow it
         self._traceback = None if error is None else error.__traceback__
 

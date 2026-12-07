@@ -15,7 +15,7 @@ from ..runtime import Chan, NotRunningError, Runtime, Scheduler, Spawner, Task
 from .base import Service
 from .handles import Handle, check_timeout
 from .manager import Manager
-from .messages import Op, aask, ask
+from .messages import Op, aask, ask, refuse_on_a_loop
 from .monitor import DEFAULT_HEALTH, HealthConfig
 
 
@@ -62,6 +62,7 @@ class Services:
             ValueError: If its name is in use.
             CycleError: If its dependencies lead back to it.
         """
+        refuse_on_a_loop("spawn")
         facts = ask(self._inbox, Op.SPAWN, service)
         return Handle._of(self._inbox, facts, None, home=True)
 
@@ -92,6 +93,7 @@ class Services:
         Raises:
             RuntimeError: On an event loop's thread, before anything is stopped.
         """
+        refuse_on_a_loop("close")
         try:
             ask(self._inbox, Op.SHUTDOWN, self._stop_timeout)
         except NotRunningError:

@@ -44,8 +44,8 @@ def _foreign_cancel(name: str, cancel: asyncio.CancelledError) -> RunError:
 
 
 def up_as_it_left(name: str, left: Verdict) -> Verdict:
-    """What a service's ``up`` is settled with as it leaves by *left* without
-    having come up: DONE if its run returned, else why it did not come up."""
+    """What a service's ``healthy`` is settled with as it leaves by *left*
+    without having come up: DONE if its run returned, else why it did not come up."""
     if left.state == State.DONE:
         return Verdict(State.DONE, None, None)
     return Verdict(left.state, None, startup_error(name, left))

@@ -104,11 +104,11 @@ def test_an_error_that_does_not_print_is_named_by_its_type(
     assert str(wrap(UnprintableError())).endswith(": UnprintableError")
 
 
-def test_the_runtime_refusal_is_the_task_runtimes_own() -> None:
-    """spawn() on a service runtime not running raises it: caught by service
-    code without reaching into appinfra.runtime."""
+@pytest.mark.parametrize("name", ["NotRunningError", "StoppedError"])
+def test_a_runtime_error_services_raise_is_exported_with_them(name: str) -> None:
+    """Caught by service code without reaching into appinfra.runtime."""
     import appinfra.runtime
     import appinfra.service
 
-    assert appinfra.service.NotRunningError is appinfra.runtime.NotRunningError
-    assert "NotRunningError" in appinfra.service.__all__
+    assert getattr(appinfra.service, name) is getattr(appinfra.runtime, name)
+    assert name in appinfra.service.__all__

@@ -7,9 +7,10 @@ Scheduler's workers, and reporting over process Chans."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from appinfra.log import Logger
@@ -21,7 +22,7 @@ DUE = 30.0
 
 
 class Probe(Service):
-    """Returns *value*, raises it if an exception, or parks until stopped.
+    """Returns *value*, or raises it if an exception; with *park*, once stopped.
 
     *torn* gets its name as it is torn down; *steps* gets "<name> <step>" for
     setup, run and teardown. *setup_waits*: its setup() waits for its stop.
@@ -42,7 +43,7 @@ class Probe(Service):
         setup_error: Exception | None = None,
         setup_waits: bool = False,
         setup_takes: Chan[Any] | None = None,
-        teardown_error: Exception | None = None,
+        teardown_error: BaseException | None = None,
         torn_waits: Chan[Any] | None = None,
     ) -> None:
         self._lg, self._name, self._value, self._park = lg, name, value, park
@@ -76,7 +77,6 @@ class Probe(Service):
         self._step("run")
         if self._park:
             self.stopping.wait()
-            return None
         if isinstance(self._value, BaseException):
             raise self._value
         return self._value
@@ -93,7 +93,7 @@ class Probe(Service):
 
 
 class AsyncProbe(AsyncService):
-    """Probe, its run() a coroutine on the loop: parked, it awaits its cancel."""
+    """Probe, its steps coroutines on the loop: parked, it awaits its cancel."""
 
     def __init__(self, lg: Logger, name: str, **kwargs: Any) -> None:
         self._probe = Probe(lg, name, **kwargs)
@@ -107,22 +107,39 @@ class AsyncProbe(AsyncService):
     def depends_on(self) -> list[str]:
         return self._probe.depends_on
 
-    def setup(self) -> None:
-        self._probe.stopping = self.stopping
-        self._probe.setup()
+    async def _step(self, step: str) -> None:
+        if self._probe._steps is not None:
+            await self._probe._steps.asend(f"{self._name} {step}")
+
+    async def setup(self) -> None:
+        probe = self._probe
+        await self._step("setup")
+        if probe._setup_waits:
+            with contextlib.suppress(asyncio.CancelledError):  # its stop
+                await asyncio.Event().wait()
+        if probe._setup_takes is not None:
+            await probe._setup_takes.arecv(DUE)
+        if probe._setup_error is not None:
+            raise probe._setup_error
 
     async def run(self) -> Any:
         probe = self._probe
-        if probe._steps is not None:  # on the loop: a blocking send() is refused
-            await probe._steps.asend(f"{self._name} run")
+        await self._step("run")
         if probe._park:
             await asyncio.Event().wait()
         if isinstance(probe._value, BaseException):
             raise probe._value
         return probe._value
 
-    def teardown(self) -> None:
-        self._probe.teardown()
+    async def teardown(self) -> None:
+        probe = self._probe
+        await self._step("torn")
+        if probe._torn is not None:
+            await probe._torn.asend(self._name)
+        if probe._torn_waits is not None:
+            await off_token(probe._torn_waits.arecv(DUE))
+        if probe._teardown_error is not None:
+            raise probe._teardown_error
 
 
 class Gated(Service):
@@ -274,6 +291,12 @@ class Ticker(ScheduledService):
     def teardown(self) -> None:
         if self._steps is not None:
             self._steps.send("ticker torn")
+
+
+def off_token(wait: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+    """*wait*, in an empty context: the calling task's stop does not end it."""
+    loop = asyncio.get_running_loop()
+    return loop.create_task(wait, context=contextvars.Context())
 
 
 def within_due(fn: Callable[[], Any]) -> Any:

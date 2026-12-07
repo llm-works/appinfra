@@ -147,6 +147,23 @@ class TestClose:
             release.set()
         assert task.join(DUE)
 
+    @pytest.mark.parametrize("close", ["close", "aclose"])
+    def test_a_task_lost_during_the_close_is_waited_for_no_longer(
+        self, rt: Runtime, close: str
+    ) -> None:
+        stopped, release = threading.Event(), threading.Event()
+        scope = Scope(rt)
+        task = scope.spawn(held_once_stopped, stopped, release)
+        try:
+            closing = rt.spawn(getattr(scope, close))
+            assert stopped.wait(DUE)  # only the close stops it: it has begun
+            assert task.kill().lost
+            assert closing.wait(DUE) is True
+            assert task.alive() and scope.tasks == ()
+        finally:
+            release.set()
+        assert task.join(DUE)
+
     def test_async_with_kills_what_ignores_its_stop(self, rt: Runtime) -> None:
         entered, release = threading.Event(), threading.Event()
 

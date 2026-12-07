@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The manager: one task that holds every service's state and acts on one message
-at a time, from one inbox. Nothing else writes that state, so nothing locks it."""
+"""The manager: one task that starts and stops every service, acting on one message
+at a time, from one inbox. Nothing else uses its records, so nothing locks them."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from ..runtime import (
     Chan,
     ChanClosedError,
     NotRunningError,
+    ProcessExitError,
     Promise,
     Scheduler,
     Spawner,
@@ -28,9 +29,9 @@ from .errors import HealthCheckError, SetupError
 from .facts import state_of
 from .handles import awaited
 from .lifecycle import run_async, run_sync
-from .messages import Admitted, Call, Op, Record, Reply, key_of, task_name
+from .messages import Admitted, Call, Op, Reply, key_of, task_name
 from .monitor import HealthConfig, start_monitor
-from .registry import Registry
+from .registry import Record, Registry
 from .running import runs_as, still_runs
 from .state import State, Verdict
 from .verdicts import (
@@ -210,6 +211,13 @@ class Manager:
         """A run settled a fact of its own: what waited on it may start."""
         self._release()
 
+    def check_failed(self, key: int, error: HealthCheckError) -> None:
+        """A service's health check failed with *error*, and its run is being
+        stopped: logged now, as that may take long."""
+        record = self._registry.live(key)
+        if record is not None:
+            self._log_failure(record, error)
+
     def _task_ended(self, end: TaskDone) -> None:
         """A service's task ended: it leaves, in the state its end gives."""
         # Matched by the key in its name: a child's task is spawned by its
@@ -219,7 +227,16 @@ class Manager:
         if record is None:
             return
         state, error = final(record.facts, end)
-        self._leave(record, state, end.result if error is None else None, error)
+        if isinstance(error, ProcessExitError):
+            self._worker_died(record, error)
+        else:
+            self._leave(record, state, end.result if error is None else None, error)
+
+    def _worker_died(self, record: Record, error: ProcessExitError) -> None:
+        """*record*'s worker died, and with it its children, whose ends nothing
+        is left to report: they fail with it."""
+        for each in reversed(self._registry.tree(record)):  # children first
+            self._leave(each, State.FAILED, None, error)
 
     def unspawned(self, key: int, error: BaseException) -> None:
         """A parent's run had a child taken in whose task it did not spawn:
@@ -238,19 +255,12 @@ class Manager:
         """*record* leaves in *state*: what waits for it is told."""
         verdict = Verdict(state, result, error)
         self._registry.remove(record)
-        if state == State.FAILED:
+        if state == State.FAILED and not _own_check(record, error):
             self._log_failure(record, error)
         record.facts.over.settle(verdict)
         # Ignored if it had come up
         record.facts.healthy.settle(up_as_it_left(record.name, verdict))
         self._refuse_go(record)
-
-    def _log_failed_check(self, record: Record) -> None:
-        """Log that *record*, which has not left, failed its health check, if it did."""
-        healthy = record.facts.healthy
-        error = healthy.wait(0).error if healthy.is_settled() else None
-        if error is not None:
-            self._log_failure(record, error)
 
     def _log_failure(self, record: Record, error: BaseException | None) -> None:
         """Log why *record* failed."""
@@ -294,7 +304,6 @@ class Manager:
 
     def _given_up(self, record: Record) -> None:
         """*record* leaves without having stopped."""
-        self._log_failed_check(record)
         # Judged by what the service is, not by Task.lost: a Scheduler's job
         # is lost in its worker, and its Task here does not say so
         if isinstance(record.service, AsyncService):
@@ -382,3 +391,9 @@ class Manager:
             extra = {"service": record.name}
             self._lg.warning("service did not stop in time", extra=extra)
             self._give_up(record)
+
+
+def _own_check(record: Record, error: BaseException | None) -> bool:
+    """True if *error* is *record*'s own failed health check, logged as it
+    failed; not another service's, which its run let through."""
+    return isinstance(error, HealthCheckError) and error.service_name == record.name

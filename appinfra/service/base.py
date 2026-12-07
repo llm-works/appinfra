@@ -7,13 +7,11 @@ from __future__ import annotations
 
 import contextvars
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from ..log import Logger
 from ..runtime import StopToken
-
-if TYPE_CHECKING:  # handles.py's messages import this module: a plain import cycles
-    from .handles import Handle
+from .handles import Handle
 
 
 class _ChildSpawner(Protocol):
@@ -42,7 +40,7 @@ class Service(ABC):
     """Base class for service definitions: what to run.
 
     Services runs setup(), run() and teardown() in turn, as one
-    appinfra.runtime task, and its manager keeps the service's state.
+    appinfra.runtime task.
     """
 
     _lg: Logger
@@ -115,22 +113,32 @@ class Service(ABC):
         """Clean up once the run and its children have ended, however run() ended."""
 
     def is_healthy(self) -> bool:
-        """True once the service is healthy: its state is RUNNING then."""
+        """True once the service is healthy: its state is RUNNING then.
+
+        Must return promptly: other services' checks wait behind it.
+        """
         return True
 
 
 class AsyncService(Service):
-    """Service whose run() is a coroutine, run as a task on an event loop.
+    """Service whose setup(), run() and teardown() are coroutines, run as a task
+    on an event loop.
 
-    Stopping it cancels the task. run() must not block without awaiting;
-    setup() and teardown() run on threads, off the loop.
+    Stopping it cancels setup() or run(); teardown() runs to its end. None of
+    them may block without awaiting.
     """
 
-    # A coroutine, unlike Service.run(): it runs on an event loop
+    # Coroutines, unlike Service's: they run on an event loop
     @abstractmethod
     async def run(self) -> Any:
         """Do the service's work until it returns or is cancelled."""
         ...
+
+    async def setup(self) -> None:  # type: ignore[override]
+        """Initialize the service before run(); raise SetupError to abort startup."""
+
+    async def teardown(self) -> None:  # type: ignore[override]
+        """Clean up once the run and its children have ended, however run() ended."""
 
 
 class ScheduledService(Service):

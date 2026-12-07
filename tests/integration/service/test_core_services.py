@@ -176,6 +176,15 @@ class TestOutcomes:
         with pytest.raises(StoppedError):
             handle.result(0)
 
+    def test_a_run_raising_as_it_is_stopped_fails(self, services, lg):
+        """Its error is not taken for the stop: result() raises it."""
+        handle = services.spawn(Probe(lg, "a", park=True, value=OSError("closed")))
+        handle.healthy(DUE)
+        handle.stop(DUE)
+        assert handle.state == State.FAILED
+        with pytest.raises(OSError, match="closed"):
+            handle.result(0)
+
     def test_a_name_in_use_is_refused(self, services, lg):
         """A second service with a live one's name raises ValueError."""
         services.spawn(Probe(lg, "a", park=True))
@@ -304,6 +313,17 @@ class TestRefusals:
         with pytest.raises(TypeError, match="@uninterrupted"):
             services.spawn(UninterruptedRun(lg))
 
+    @pytest.mark.parametrize("step", ["setup", "teardown"])
+    def test_a_plain_function_as_an_async_services_step_is_refused(self, lg, step):
+        """It would block the loop, and what it returned could not be awaited."""
+        kind = type("PlainStep", (AsyncProbe,), {step: lambda self: None})
+        with (
+            Runtime(lg) as rt,
+            Services(lg, rt, on=rt, stop_timeout=DUE) as services,
+            pytest.raises(TypeError, match=rf"{step}\(\) is a coroutine"),
+        ):
+            services.spawn(kind(lg, "a", deps=("never-spawned",)))
+
     @pytest.mark.parametrize("call", ["stop", "healthy", "result"])
     def test_a_negative_timeout_is_refused(self, services, lg, call):
         """ValueError before the manager is asked: the service runs on."""
@@ -314,6 +334,29 @@ class TestRefusals:
         with pytest.raises(ValueError, match="negative"):
             services.healthy(handle, timeout=-1.0)
         assert handle.state == State.RUNNING
+
+    @pytest.mark.parametrize(
+        ("call", "awaited"),
+        [
+            (lambda services, handle: services.spawn(None), "aspawn"),
+            (lambda services, handle: services.close(), "aclose"),
+            (lambda services, handle: handle.stop(), "astop"),
+            (lambda services, handle: handle.healthy(0), "ahealthy"),
+            (lambda services, handle: handle.state, "astate"),
+        ],
+        ids=["spawn", "close", "stop", "healthy", "state"],
+    )
+    def test_a_blocking_call_on_a_loop_is_told_what_to_await(self, lg, call, awaited):
+        with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+            # Not up: healthy() asks why. Not home, as a child's: state asks too
+            spawned = services.spawn(Probe(lg, "a", deps=("none",)))
+            handle = Handle._of(spawned._inbox, spawned._facts, None, home=False)
+
+            async def on_a_loop() -> None:
+                call(services, handle)
+
+            with pytest.raises(RuntimeError, match=rf"await {awaited}\(\)"):
+                asyncio.run(on_a_loop())
 
     def test_a_negative_stop_timeout_is_refused(self, lg):
         with Runtime(lg) as rt, pytest.raises(ValueError, match="negative"):
@@ -372,6 +415,14 @@ class TestDependencies:
         services.spawn(Probe(lg, "a", park=True, deps=("b",)))
         with pytest.raises(CycleError, match="b → a → b"):
             services.spawn(Probe(lg, "b", park=True, deps=("a",)))
+
+    def test_dependencies_changed_after_the_spawn_make_no_cycle(self, services, lg):
+        """What a service depends on is read as it is taken in."""
+        a = Probe(lg, "a", park=True)
+        services.spawn(a).healthy(DUE)
+        a._deps = ("b",)
+        b = services.spawn(Probe(lg, "b", park=True, deps=("a",)))
+        assert b.healthy(DUE) == State.RUNNING
 
     def test_a_stop_before_its_start_ends_it_at_once(self, services, lg):
         """A service still waiting leaves STOPPED, its healthy() raising RunError."""
@@ -572,8 +623,9 @@ class TestClosing:
         for read in (lambda: handle.state, lambda: handle.result(0)):
             with pytest.raises(NotRunningError):
                 read()
-        with pytest.raises(NotRunningError):
-            asyncio.run(handle.astate())
+        for aread in (handle.astate, lambda: handle.aresult(0)):
+            with pytest.raises(NotRunningError):
+                asyncio.run(aread())
         services.close()
 
     def test_close_returns_when_the_stops_fail(self, lg, monkeypatch):
@@ -743,7 +795,28 @@ class StopsItsDeafKid(AsyncService):
         await asyncio.Event().wait()
 
 
+class ReadsState(AsyncService):
+    """Returns the state *handle* gives."""
+
+    def __init__(self, lg: Logger, handle: Handle) -> None:
+        self._lg, self._handle = lg, handle
+
+    @property
+    def name(self) -> str:
+        return "reads-state"
+
+    async def run(self) -> State:
+        return await self._handle.astate()
+
+
 class TestAwaited:
+    def test_a_handle_given_to_a_service_gives_the_state(self, services, lg):
+        """In a worker too, where its facts are proxies, unreadable on a loop."""
+        parked = services.spawn(AsyncProbe(lg, "a", park=True))
+        parked.healthy(DUE)
+        reads = services.spawn(ReadsState(lg, parked))
+        assert reads.result(DUE) == State.RUNNING
+
     def test_services_are_run_from_a_coroutine(self, lg):
         """aspawn(), ahealthy() and ``async with``, as their blocking forms."""
 
@@ -844,8 +917,7 @@ class TestOverdueStop:
     def test_an_async_service_held_in_its_teardown_leaves_at_the_timeout(
         self, services, lg
     ):
-        """The teardown is on a thread, which the kill cannot end: the service
-        is STOPPED all the same, and nothing waits for it."""
+        """The service is STOPPED, and nothing waits for the kill to end it."""
         release: Chan[Any] = Chan(1)
         handle = services.spawn(AsyncProbe(lg, "a", park=True, torn_waits=release))
         handle.healthy(DUE)
