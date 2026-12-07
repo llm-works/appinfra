@@ -25,6 +25,14 @@ def _restore(cls: type[Error], args: tuple[Any, ...], state: dict[str, Any]) -> 
     return error
 
 
+def message_of(error: BaseException) -> str:
+    """*error*'s message; its type's name if it cannot say, its __str__ raising."""
+    try:
+        return str(error)
+    except Exception:
+        return type(error).__name__
+
+
 class CycleError(Error):
     """Dependency cycle detected in service graph."""
 
@@ -46,7 +54,7 @@ class SetupError(Error):
         """Return *error* if it is a SetupError, else one for *name* caused by it."""
         if isinstance(error, SetupError):
             return error
-        wrapped = cls(name, str(error))
+        wrapped = cls(name, message_of(error))
         wrapped.__cause__ = error
         return wrapped
 
@@ -64,7 +72,7 @@ class HealthCheckError(RunError):
     with this."""
 
     def __init__(self, name: str, error: BaseException) -> None:
-        super().__init__(name, f"health check failed: {error}")
+        super().__init__(name, f"health check failed: {message_of(error)}")
 
 
 class HealthTimeoutError(Error, TimeoutError):

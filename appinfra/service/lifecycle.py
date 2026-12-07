@@ -15,7 +15,7 @@ from typing import Any
 
 from ..runtime import Chan, Promise, Scope, StoppedError, this_task
 from .base import _SPAWNER, AsyncService, Service
-from .errors import HealthCheckError, RunError, SetupError
+from .errors import HealthCheckError, RunError, SetupError, message_of
 from .facts import Facts
 from .handles import Handle
 from .messages import Admitted, Op, aask, ask, atell, on_a_loop, task_name, tell
@@ -141,7 +141,8 @@ def _setup(service: Service) -> None:
 def _foreign_stop(service: Service, stop: StoppedError) -> RunError:
     """The failure a StoppedError out of a run never told to stop ends it
     with: another service's wait raised it, and the run let it through."""
-    return RunError(service.name, f"raised a stop it was not given: {stop}")
+    why = f"raised a stop it was not given: {message_of(stop)}"
+    return RunError(service.name, why)
 
 
 def _unless_stopped(service: Service, result: Any) -> Any:

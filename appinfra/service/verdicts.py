@@ -12,6 +12,7 @@ from .errors import (
     NotStartedError,
     RunError,
     SetupError,
+    message_of,
 )
 from .facts import Facts
 from .state import State, Verdict
@@ -45,7 +46,8 @@ def startup_error(name: str, left: Verdict) -> BaseException:
         return error
     if left.state != State.FAILED:
         return RunError(name, "stopped during startup")
-    failure = RunError(name, f"exited during startup: {error}")
+    assert error is not None  # it failed
+    failure = RunError(name, f"exited during startup: {message_of(error)}")
     failure.__cause__ = error
     return failure
 

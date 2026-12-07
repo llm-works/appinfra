@@ -194,6 +194,13 @@ class TestOutcomes:
         with pytest.raises(FalsyError):
             handle.result(DUE)
 
+    def test_a_failure_that_does_not_print_fails_its_service_alone(self, services, lg):
+        """result() raises it, and the manager goes on."""
+        handle = services.spawn(Probe(lg, "a", value=UnprintableError()))
+        with pytest.raises(UnprintableError):
+            handle.result(DUE)
+        assert services.spawn(Probe(lg, "b", value=42)).result(DUE) == 42
+
     def test_a_run_raising_a_stop_it_was_not_given_fails(self, services, lg):
         """A StoppedError from a run nothing stopped is a failure, not a stop."""
         handle = services.spawn(RaisesForeignStop(lg))
@@ -578,6 +585,13 @@ class FalsyError(Exception):
 
     def __bool__(self) -> bool:
         return False
+
+
+class UnprintableError(Exception):
+    """An error whose message cannot be read."""
+
+    def __str__(self) -> str:
+        raise ValueError("no message")
 
 
 class LateOnce:
