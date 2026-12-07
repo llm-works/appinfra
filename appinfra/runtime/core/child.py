@@ -23,8 +23,12 @@ from .task import Task, TaskDone
 class _InChildRuntime(_Runtime):
     """A process task's child's runtime: running as made; starts no process."""
 
-    def __init__(self, lg: Logger, config: Config, io: IO, ids: TaskIds) -> None:
+    def __init__(
+        self, lg: Logger, config: Config, io: IO, ids: TaskIds, token: StopToken
+    ) -> None:
         super().__init__(lg, config)
+        # The process task's stop is its runtime's: no task here outlives it
+        self._root = token.child()
         self._io = io
         self._ids = ids
         self._started_runtime = True
@@ -49,7 +53,7 @@ class _ChildRuntime:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._lock = threading.Lock()  # guards everything below
-        self._parts: tuple[Logger, IO] | None = None  # set by open()
+        self._parts: tuple[Logger, IO, StopToken] | None = None  # set by open()
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
@@ -57,9 +61,9 @@ class _ChildRuntime:
         """Pickled as its config alone."""
         return (_ChildRuntime, (self._config,))
 
-    def open(self, lg: Logger, io: IO) -> None:
-        """In the child, before its call: set its logger and rt-io."""
-        self._parts = (lg, io)
+    def open(self, lg: Logger, io: IO, token: StopToken) -> None:
+        """In the child, before its call: set its logger, rt-io and token."""
+        self._parts = (lg, io, token)
 
     def spawn(
         self,
@@ -104,9 +108,9 @@ class _ChildRuntime:
                 raise NotRunningError("runtime is not running")
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
-                lg, io = self._parts
+                lg, io, token = self._parts
                 ids = TaskIds(self._config.process.task_ids)
-                self._runtime = _InChildRuntime(lg, self._config, io, ids)
+                self._runtime = _InChildRuntime(lg, self._config, io, ids, token)
             return self._runtime
 
     def stop(self) -> None:

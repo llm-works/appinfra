@@ -372,16 +372,16 @@ class TestLoopTask:
                 t.wait(timeout=5.0)
 
     def test_a_task_stopped_before_its_first_step_never_runs(self, rt):
-        """A parent that returns right after spawning stops its token, and
-        with it the child's, after the child's task is created but before its
-        first step: the child is a stop, its function never called."""
+        """A parent that returns right after spawning with its token stops it,
+        and with it the child's, after the child's task is created but before
+        its first step: the child is a stop, its function never called."""
         ran = threading.Event()
 
         async def child() -> None:
             ran.set()
 
         async def spawns_and_returns() -> Task:
-            return rt.spawn(child)
+            return rt.spawn(child, token=this_task().token)
 
         t = rt.spawn(spawns_and_returns).wait(timeout=5.0)
         with pytest.raises(StoppedError):
@@ -835,8 +835,8 @@ class TestOutcomes:
 
 class TestTokens:
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_a_task_spawned_by_a_task_derives_from_its_token(self, rt, on_loop):
-        """Cancelling a task stops every task it spawned."""
+    def test_a_task_spawned_by_a_task_derives_from_the_root(self, rt, on_loop):
+        """A peer: cancelling a task leaves a task it spawned running."""
         children: list[Task] = []
         child, spawned = WaitsForStop(), threading.Event()
 
@@ -855,9 +855,10 @@ class TestTokens:
         assert spawned.wait(5.0)
         assert child.entered.wait(5.0)
 
-        t.cancel()
+        assert t.cancel().join(5.0)
 
-        assert children[0].wait(timeout=5.0).is_set()
+        assert not children[0]._t.token.is_set()  # Private: its token, as it runs
+        assert children[0].cancel().wait(timeout=5.0).is_set()
 
     def test_an_ended_task_leaves_the_token_tree(self, rt):
         """A runtime running many short tasks keeps no token for each one."""
@@ -899,8 +900,9 @@ class TestTokens:
             entered.set()
 
         def parent() -> Task:
-            this_task().token.stop()  # the parent's token: the child derives from it
-            return rt.spawn(async_marks if on_loop else marks)
+            token = this_task().token
+            token.stop()
+            return rt.spawn(async_marks if on_loop else marks, token=token)
 
         child = rt.spawn(parent).wait(timeout=5.0)
         with pytest.raises(StoppedError):  # it produced no result

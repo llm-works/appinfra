@@ -85,8 +85,8 @@ class Scope:
             _check_takes_token(spawner)
         elif isinstance(spawner, TaskContext):
             token = spawner.token
-        # The owner's token is passed by the scope, not left to the spawner's
-        # default: a Runtime's is the token of the task that calls spawn()
+        # The owner's token is passed by the scope: without one a spawner's
+        # tasks derive from the runtime's, and stop with no task
         self._spawn: Callable[..., Task] = (
             spawner.spawn
             if token is None

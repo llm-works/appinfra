@@ -124,10 +124,8 @@ class Scheduler:
         self._down_error: BaseException | None = None
         self._drained = False  # shut down, and every worker has ended
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
-        # What the serving task and every worker derive from, given
-        # explicitly: a worker started from a job's task would otherwise derive
-        # from that task's token, and stop as the job ends. A scheduler made in
-        # a task stops with it
+        # What the serving task and every worker derive from: a scheduler made
+        # in a task stops with it
         parent = _current_token()
         self._token = StopToken() if parent is None else parent.child()
         self._serving = rt.spawn(self._serve, name=name, token=self._token)

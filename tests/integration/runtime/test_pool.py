@@ -19,6 +19,7 @@ from appinfra.runtime import (
     Chan,
     Pool,
     Runtime,
+    Scope,
     StoppedError,
     Task,
     TaskDone,
@@ -352,15 +353,15 @@ class TestTheTask:
         tried, awaited = rt.spawn(parent).wait(DUE)
         assert tried.endswith("/tried") and awaited.endswith("/awaited")
 
-    def test_in_front_of_this_task_its_tasks_stop_with_the_caller(
+    def test_in_front_of_a_scope_of_this_task_its_tasks_stop_with_the_caller(
         self, rt: Runtime
     ) -> None:
-        """They derive from the calling task's token, as this_task().spawn()
-        derives them: the caller's end stops them."""
+        """They derive from the calling task's token, as the scope derives
+        them: the caller's end stops them."""
         held = Held()
 
         def parent() -> Task:
-            child = Pool(this_task(), 2).spawn(held)
+            child = Pool(Scope(this_task()), 2).spawn(held)
             assert held.entered.wait(DUE)
             return child
 

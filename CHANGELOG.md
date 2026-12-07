@@ -43,8 +43,8 @@ For API stability guarantees and deprecation policy, see
 - `Service.stopping`: a `StopToken` the runtime sets before `setup()` and stops when the service
   is to stop; `run()` returns on it. `stopping.child()` derives a token stopped with it.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
-  shared event loop, a thread of its own or a child process (an async function too);
-  `this_task()`, `StopToken`,
+  shared event loop, a thread of its own or a child process (an async function too), a peer of
+  the task that spawned it unless given that task's token; `this_task()`, `StopToken`,
   `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
   stop; one still running after it, as a thread is, is declared lost, `Task.lost`: it has

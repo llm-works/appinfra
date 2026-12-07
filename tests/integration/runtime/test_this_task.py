@@ -145,6 +145,12 @@ def stops_with_its_spawner(started: threading.Event) -> bool:
     return this_task().token.wait(DUE)
 
 
+def notes_its_token(tokens: list[StopToken], started: threading.Event) -> bool:
+    """stops_with_its_spawner(), leaving the task's token in *tokens* first."""
+    tokens.append(this_task().token)
+    return stops_with_its_spawner(started)
+
+
 def spawn_through(spawner: Spawner) -> Task:
     """Spawn through anything that spawns: typed, so mypy checks that both a
     Runtime and this_task() are a Spawner."""
@@ -226,31 +232,45 @@ class TestSpawner:
         rt.spawn(lambda: spawns_detached(this_task())).wait(timeout=DUE)
         assert ends.recv(timeout=DUE).result == ("detached",)
 
-    def test_a_spawned_task_stops_with_its_spawner(self, rt: Runtime) -> None:
-        """No orphans: cancelling the spawner stops what it spawned."""
+    def test_a_spawned_task_is_not_stopped_with_its_spawner(self, rt: Runtime) -> None:
+        """A peer: cancelling the spawner leaves what it spawned running."""
         spawned: Chan[Task] = Chan(1)
         started = threading.Event()
+        tokens: list[StopToken] = []
 
         def spawner() -> None:
             me = this_task()
-            spawned.send(me.spawn(stops_with_its_spawner, started))
+            spawned.send(me.spawn(notes_its_token, tokens, started))
             me.token.wait()
 
         outer = rt.spawn(spawner)
         inner = spawned.recv(timeout=DUE)
         assert started.wait(DUE)
-        outer.cancel()
-        assert inner.wait(timeout=DUE) is True
+        assert outer.cancel().join(DUE)
+        assert not tokens[0].is_set()
+        assert inner.cancel().wait(timeout=DUE) is True
 
-    def test_a_spawned_task_is_told_to_stop_when_its_spawner_returns(
+    def test_a_spawned_task_runs_on_when_its_spawner_returns(self, rt: Runtime) -> None:
+        started = threading.Event()
+        tokens: list[StopToken] = []
+
+        def spawner() -> Task:
+            inner = this_task().spawn(notes_its_token, tokens, started)
+            assert started.wait(DUE)
+            return inner
+
+        inner = rt.spawn(spawner).wait(timeout=DUE)
+        assert not tokens[0].is_set()
+        assert inner.cancel().wait(timeout=DUE) is True
+
+    def test_a_task_spawned_with_this_tasks_token_stops_with_it(
         self, rt: Runtime
     ) -> None:
-        """A spawner that ends by itself stops the token of what it spawned;
-        it does not wait for it."""
         started = threading.Event()
 
         def spawner() -> Task:
-            inner = this_task().spawn(stops_with_its_spawner, started)
+            me = this_task()
+            inner = me.spawn(stops_with_its_spawner, started, token=me.token)
             assert started.wait(DUE)
             return inner
 
@@ -264,12 +284,8 @@ class TestSpawner:
         token, started = StopToken(), threading.Event()
         tokens: list[StopToken] = []
 
-        def notes_its_token() -> bool:
-            tokens.append(this_task().token)
-            return stops_with_its_spawner(started)
-
         def spawner() -> Task:
-            inner = this_task().spawn(notes_its_token, token=token)
+            inner = this_task().spawn(notes_its_token, tokens, started, token=token)
             assert started.wait(DUE)
             return inner
 
@@ -278,11 +294,11 @@ class TestSpawner:
         token.stop()
         assert inner.wait(timeout=DUE) is True
 
-    def test_a_context_used_elsewhere_spawns_under_its_own_task(
+    def test_a_context_used_elsewhere_spawns_with_the_token_it_is_given(
         self, rt: Runtime
     ) -> None:
-        """The token comes from the context, not from the calling thread: a
-        context handed to a plain thread still spawns under its task."""
+        """A context handed to a plain thread spawns on its task's runtime,
+        and a task given the context's token stops with that task."""
         contexts: Chan[TaskContext] = Chan(1)
 
         def holder() -> None:
@@ -296,7 +312,7 @@ class TestSpawner:
         started = threading.Event()
         caller = threading.Thread(
             target=lambda: spawned.append(
-                context.spawn(stops_with_its_spawner, started)
+                context.spawn(stops_with_its_spawner, started, token=context.token)
             )
         )
         caller.start()

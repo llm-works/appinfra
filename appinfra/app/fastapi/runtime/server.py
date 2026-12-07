@@ -224,7 +224,8 @@ class Server:
             # the server already
             supervisor = self._supervisor
             if supervisor is not None:
-                with contextlib.suppress(StoppedError):  # a stop() ended it
+                # A stop() ended it, or a stop of the calling task
+                with contextlib.suppress(StoppedError):
                     supervisor.wait()
         except BaseException:  # Ctrl-C included; a runtime of its own stops too
             self._stop_after_failure()

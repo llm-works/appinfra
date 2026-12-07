@@ -401,8 +401,8 @@ class TestStop:
         assert _waiting(ch)
 
     def test_a_waiting_loop_task_ends_cleanly_when_its_token_stops(self, rt: Runtime):
-        """Its parent ends, which stops its token: @uninterrupted, it is not
-        cancelled, and the wait itself ends."""
+        """The task whose token it was given ends, which stops its own:
+        @uninterrupted, it is not cancelled, and the wait itself ends."""
         ch = Chan[int](0)
         stopped = threading.Event()
 
@@ -415,7 +415,7 @@ class TestStop:
                 raise
 
         async def parent() -> int:
-            child = rt.spawn(consume)
+            child = rt.spawn(consume, token=this_task().token)
             while not _waiting(ch, receivers=1):  # until the child waits
                 await asyncio.sleep(0)
             return child

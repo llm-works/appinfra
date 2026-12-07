@@ -19,7 +19,6 @@ from ...log import Logger, LoggerFactory
 from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
 from ..config import Config
-from ..current import _current_token
 from ..errors import NotRunningError
 from ..io import IO
 from ..relay import relay
@@ -123,7 +122,7 @@ class _Runtime:
         """Call *fn*(*args*) as a task: on the loop if async, else on a thread.
 
         Args:
-            token: The token the task's derives from, if not the spawner's.
+            token: The token the task's derives from, if not the runtime's.
             done: A channel the task's TaskDone is sent on; detaches the task.
             process: Call *fn* in a child process; arguments and outcome are pickled.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
@@ -134,10 +133,7 @@ class _Runtime:
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         reserved = self._reserved_id(fn, process)
-        if token is None:
-            parent = _current_token()
-            token = self._root if parent is None else parent
-        token = token.child()
+        token = (self._root if token is None else token).child()
         with self._lock:
             if not self._started_runtime or self._closing:
                 token.detach()

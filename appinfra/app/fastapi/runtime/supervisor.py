@@ -73,8 +73,8 @@ class Supervisor:
         return self._live() is not None or (watcher is not None and watcher.alive())
 
     def _live(self) -> Task | None:
-        """The current run's task while it is alive: one ended with the task
-        that started the server is never seen ending by its stopped watcher."""
+        """The current run's task while it is alive: one ended with the
+        runtime is never seen ending by its stopped watcher."""
         task = self._task
         return task if task is not None and task.alive() else None
 
@@ -112,11 +112,20 @@ class Supervisor:
         """Wait until no run will start again.
 
         Raises:
+            StoppedError: If the calling task is stopped; the runs go on.
             Exception: The last run's failure, once no restart was left.
         """
         watcher = self._watcher
-        if watcher is not None:
-            watcher.wait()
+        if watcher is None:
+            return
+        # On a Chan: a stop of the calling task ends its wait, not a Task's
+        ended: Chan[TaskDone] = Chan(None)
+        forget = watcher.on_end(ended.send)
+        try:
+            ended.recv()
+        finally:
+            forget()
+        watcher.wait()
 
     def stop(self, timeout: float) -> None:
         """Start no run again, and stop the current one; one still running
