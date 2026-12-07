@@ -17,7 +17,7 @@ from ..io import IO
 from ..stop import StopToken
 from .base import _Runtime
 from .ids import TaskIds
-from .task import Task, TaskDone
+from .task import Target, Task, TaskDone
 
 
 class _InChildRuntime(_Runtime):
@@ -34,13 +34,13 @@ class _InChildRuntime(_Runtime):
         self._started_runtime = True
         self.own_id: int | None = None  # the next spawn's id, set by spawn_own()
 
-    def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int:
-        """The new task's id, from the root's ranges; refuses a process task."""
-        super()._reserved_id(fn, process)
-        if process:
+    def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int:
+        """The new task's id, from the root's ranges; refuses one not LOCAL."""
+        super()._reserved_id(fn, target)
+        if target is not Target.LOCAL:
             raise RuntimeError(
-                "only the root runtime starts processes: a process task's child "
-                "runs thread and async tasks"
+                f"only the root runtime spawns a task {target.name}: a process "
+                "task's child runs LOCAL ones"
             )
         own, self.own_id = self.own_id, None
         return self._ids.take() if own is None else own
@@ -72,7 +72,7 @@ class _ChildRuntime:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Runtime.spawn() on the child's runtime, made on the first."""
@@ -82,7 +82,7 @@ class _ChildRuntime:
             name=name,
             token=token,
             done=done,
-            process=process,
+            target=target,
             derive_lg=derive_lg,
         )
 

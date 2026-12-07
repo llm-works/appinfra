@@ -16,7 +16,15 @@ from typing import Any, cast
 
 from .chan import Chan
 from .core.loop import was_killed
-from .core.task import Spawner, Task, TaskContext, TaskDone, _running, _TokenSpawner
+from .core.task import (
+    Spawner,
+    Target,
+    Task,
+    TaskContext,
+    TaskDone,
+    _running,
+    _TokenSpawner,
+)
 from .deadline import _deadline, _left
 from .pool import Pool
 from .stop import StopToken
@@ -114,7 +122,7 @@ class Scope:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) in the scope, as the spawner's spawn() does.
@@ -130,7 +138,7 @@ class Scope:
                 *args,
                 name=name or self._name,
                 done=done,
-                process=process,
+                target=target,
                 derive_lg=derive_lg,
             )
             with self._lock:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Tests for tasks spawned with process=True: a call in a child process."""
+"""Tests for tasks spawned with target=Target.ISOLATED: a call in a child process."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from appinfra.runtime import (
     Runtime,
     StoppedError,
     StopToken,
+    Target,
     TaskDone,
     TaskKind,
     TaskLostError,
@@ -172,15 +173,18 @@ def _until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
 
 class TestOutcome:
     def test_the_result_comes_back(self, rt: Runtime) -> None:
-        assert rt.spawn(double, 21, process=True).wait(timeout=30.0) == 42
+        assert rt.spawn(double, 21, target=Target.ISOLATED).wait(timeout=30.0) == 42
 
     def test_it_runs_in_another_process(self, rt: Runtime) -> None:
-        assert rt.spawn(child_pid, process=True).wait(timeout=30.0) != os.getpid()
+        assert (
+            rt.spawn(child_pid, target=Target.ISOLATED).wait(timeout=30.0)
+            != os.getpid()
+        )
 
     def test_an_exception_comes_back_with_the_childs_traceback(
         self, rt: Runtime
     ) -> None:
-        t = rt.spawn(fails, "no", process=True)
+        t = rt.spawn(fails, "no", target=Target.ISOLATED)
         with pytest.raises(ValueError, match="no") as caught:
             t.wait(timeout=30.0)
         assert any("in fails" in note for note in caught.value.__notes__)
@@ -189,32 +193,32 @@ class TestOutcome:
         """The outcome comes back from the child pickled: the traceback, a
         note on the error, comes along to the end on the done Chan."""
         done: Chan[TaskDone] = Chan(1)
-        rt.spawn(fails, "no", done=done, process=True)
+        rt.spawn(fails, "no", done=done, target=Target.ISOLATED)
         end = done.recv(timeout=30.0)
         assert isinstance(end.error, ValueError)
         assert any("in fails" in note for note in getattr(end.error, "__notes__", ()))
 
     def test_an_unpicklable_result_is_named(self, rt: Runtime) -> None:
-        t = rt.spawn(returns_unpicklable, process=True)
+        t = rt.spawn(returns_unpicklable, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="unpicklable"):
             t.wait(timeout=30.0)
 
     def test_an_outcome_the_parent_cannot_unpickle_is_named(self, rt: Runtime) -> None:
         """The child's round trip passes, the parent's load fails: a RuntimeError
         naming the task, caused by the load's error."""
-        t = rt.spawn(returns_a_child_only_class, process=True)
+        t = rt.spawn(returns_a_child_only_class, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match=f"task {t.id}") as caught:
             t.wait(timeout=30.0)
         assert isinstance(caught.value.__cause__, ModuleNotFoundError)
 
     def test_an_exit_without_an_outcome_names_the_exit_code(self, rt: Runtime) -> None:
-        t = rt.spawn(exits_hard, 3, process=True)
+        t = rt.spawn(exits_hard, 3, target=Target.ISOLATED)
         with pytest.raises(ProcessExitError) as caught:
             t.wait(timeout=30.0)
         assert caught.value.exitcode == 3
 
     def test_a_killed_child_names_the_signal(self, rt: Runtime) -> None:
-        t = rt.spawn(killed, process=True)
+        t = rt.spawn(killed, target=Target.ISOLATED)
         with pytest.raises(ProcessExitError) as caught:
             t.wait(timeout=30.0)
         assert caught.value.exitcode == -signal.SIGKILL
@@ -230,7 +234,7 @@ class TestOutcome:
         done: Chan[TaskDone] = Chan(1)
         gc.disable()
         try:
-            rt.spawn(exits_hard_holding, held, done=done, process=True)
+            rt.spawn(exits_hard_holding, held, done=done, target=Target.ISOLATED)
             del held
             end = done.recv(timeout=30.0)
             assert isinstance(end.error, ProcessExitError)
@@ -245,7 +249,7 @@ class TestOutcome:
         """The receiver of the end gets the same ProcessExitError, with its
         exit code, as a waiter would."""
         done: Chan[TaskDone] = Chan(1)
-        rt.spawn(exits_hard, 3, done=done, process=True)
+        rt.spawn(exits_hard, 3, done=done, target=Target.ISOLATED)
         end = done.recv(timeout=30.0)
         assert isinstance(end.error, ProcessExitError)
         assert end.error.exitcode == 3
@@ -269,7 +273,7 @@ class TestOutcome:
         monkeypatch.setattr(crossing_module, "link", recorded)
         monkeypatch.setattr(crossing_module, "Endpoint", refused)
         with pytest.raises(OSError, match="no more descriptors"):
-            rt.spawn(double, 1, process=True).wait(timeout=30.0)
+            rt.spawn(double, 1, target=Target.ISOLATED).wait(timeout=30.0)
         assert len(made) == 2
         assert all(end._sock is None for end in made)  # Private: released
 
@@ -291,7 +295,7 @@ class TestOutcome:
                 return process
 
         monkeypatch.setattr(process_module.mp, "get_context", lambda _: KeepsProcess())
-        t = rt.spawn(double, 2, process=True)
+        t = rt.spawn(double, 2, target=Target.ISOLATED)
         assert t.wait(timeout=30.0) == 4
         with pytest.raises(ValueError, match="closed"):
             started[0].is_alive()
@@ -299,7 +303,7 @@ class TestOutcome:
 
     def test_its_end_is_sent_on_done(self, rt: Runtime) -> None:
         done: Chan[TaskDone] = Chan(1)
-        t = rt.spawn(double, 4, name="d", done=done, process=True)
+        t = rt.spawn(double, 4, name="d", done=done, target=Target.ISOLATED)
         end = done.recv(timeout=30.0)
         assert (end.task_id, end.name, end.result, end.error) == (t.id, "d", 8, None)
 
@@ -390,7 +394,7 @@ class TestKill:
     def test_a_child_ignoring_sigterm_is_killed(self, rt: Runtime) -> None:
         """SIGKILL at once: the exit code says so."""
         started = rt.process_context.Event()
-        task = rt.spawn(ignores_everything, started, process=True)
+        task = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
         assert task.process is not None
         assert started.wait(30.0)
         assert task.kill().join(30.0)
@@ -405,19 +409,21 @@ class TestKindAndDetail:
     the child's pid, exit code and liveness."""
 
     @pytest.mark.parametrize(
-        ("fn", "process", "kind"),
+        ("fn", "target", "kind"),
         [
-            (double, False, TaskKind.THREAD),
-            (returns_on_the_loop, False, TaskKind.LOOP),
-            (double, True, TaskKind.PROCESS),
+            (double, Target.LOCAL, TaskKind.THREAD),
+            (returns_on_the_loop, Target.LOCAL, TaskKind.LOOP),
+            (double, Target.GLOBAL, TaskKind.THREAD),
+            (double, None, TaskKind.THREAD),
+            (double, Target.ISOLATED, TaskKind.PROCESS),
         ],
-        ids=["thread", "loop", "process"],
+        ids=["thread", "loop", "global", "default", "process"],
     )
     def test_a_task_tells_its_kind(
-        self, rt: Runtime, fn: Any, process: bool, kind: TaskKind
+        self, rt: Runtime, fn: Any, target: Target | None, kind: TaskKind
     ) -> None:
         args = () if fn is returns_on_the_loop else (1,)
-        task = rt.spawn(fn, *args, process=process)
+        task = rt.spawn(fn, *args, target=target)
         task.wait(timeout=30.0)
         assert task.kind is kind
         assert (task.process is not None) is (kind is TaskKind.PROCESS)
@@ -426,7 +432,7 @@ class TestKindAndDetail:
         """While the child runs: its pid, alive, no exit code; once it has
         ended and been reaped: the same pid and its exit code."""
         started = rt.process_context.Event()
-        task = rt.spawn(returns_on_stop, started, process=True)
+        task = rt.spawn(returns_on_stop, started, target=Target.ISOLATED)
         assert task.process is not None
         assert started.wait(30.0)
 
@@ -444,7 +450,7 @@ class TestKindAndDetail:
         """Killed from outside, not by its task: its exit code names the
         signal."""
         started = rt.process_context.Event()
-        task = rt.spawn(returns_on_stop, started, process=True)
+        task = rt.spawn(returns_on_stop, started, target=Target.ISOLATED)
         assert task.process is not None
         assert started.wait(30.0)
 
@@ -461,7 +467,7 @@ class TestKindAndDetail:
         config = Config(process=ProcessConfig(method="spawn"))
         with Runtime(quiet_lg(), config) as rt:
             assert rt.process_context.get_start_method() == "spawn"
-            assert rt.spawn(double, 3, process=True).wait(timeout=30.0) == 6
+            assert rt.spawn(double, 3, target=Target.ISOLATED).wait(timeout=30.0) == 6
 
 
 class TestStop:
@@ -469,14 +475,14 @@ class TestStop:
         """The child sees its stop and returns: the task's result, with the
         task's id as the child knows it."""
         started = mp.get_context("spawn").Event()
-        t = rt.spawn(returns_on_stop, started, process=True)
+        t = rt.spawn(returns_on_stop, started, target=Target.ISOLATED)
         assert started.wait(30.0)  # the timeout is the failure path
         t.cancel()
         assert t.wait(timeout=30.0) == t.id
 
     def test_a_child_ending_on_its_stop_is_stopped(self, rt: Runtime) -> None:
         started = mp.get_context("spawn").Event()
-        t = rt.spawn(raises_on_stop, started, process=True)
+        t = rt.spawn(raises_on_stop, started, target=Target.ISOLATED)
         assert started.wait(30.0)
         t.cancel()
         with pytest.raises(StoppedError):
@@ -489,7 +495,7 @@ class TestStop:
         rt = Runtime(quiet_lg())
         rt.start()
         started = mp.get_context("spawn").Event()
-        t = rt.spawn(ignores_everything, started, process=True)
+        t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
         assert started.wait(30.0)  # the timeout is the failure path
         rt.shutdown(timeout=0.5)
         assert not t.alive()
@@ -520,7 +526,7 @@ class TestStop:
         rt = Runtime(quiet_lg())
         rt.start()
         try:
-            t = rt.spawn(ignores_everything, started, process=True)
+            t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
             assert held.wait(30.0)  # the timeouts are the failure path
             assert started.wait(30.0)  # in its call, ignoring stop and SIGTERM
             rt.shutdown(timeout=0.1)  # forces the task before it is published
@@ -544,7 +550,7 @@ class TestStop:
         rt = Runtime(quiet_lg())
         rt.start()
         try:
-            t = rt.spawn(holds_its_argument, slow, process=True)
+            t = rt.spawn(holds_its_argument, slow, target=Target.ISOLATED)
             assert slow.entered.wait(30.0)  # the timeout is the failure path
             rt.shutdown(timeout=0.1)  # gives up while start() still pickles
             assert t.lost  # not started: nothing to kill yet
@@ -633,7 +639,7 @@ class TestAsk:
     answer: its tasks' ids come from the parent's one counter."""
 
     def test_a_childs_task_ids_come_from_the_parents_counter(self, rt: Runtime) -> None:
-        t = rt.spawn(asks_for_task_ids, process=True)
+        t = rt.spawn(asks_for_task_ids, target=Target.ISOLATED)
         ids = t.wait(timeout=30.0)
         after = rt.spawn(lambda: None)
         assert t.id < ids[0]
@@ -643,13 +649,13 @@ class TestAsk:
     def test_an_op_the_parent_does_not_serve_fails_in_the_child(
         self, rt: Runtime
     ) -> None:
-        t = rt.spawn(asks_for_nothing_known, process=True)
+        t = rt.spawn(asks_for_nothing_known, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="no-such-op"):
             t.wait(timeout=30.0)
 
     def test_an_op_failing_in_the_parent_fails_in_the_child(self, rt: Runtime) -> None:
         """The parent's error is the answer: an empty range reserves nothing."""
-        t = rt.spawn(asks_for_no_ids, process=True)
+        t = rt.spawn(asks_for_no_ids, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="positive int, not 0"):
             t.wait(timeout=30.0)
 
@@ -736,8 +742,8 @@ def spawns_ids(count: int) -> list[int]:
     return [t.id for t in tasks]
 
 
-def spawns_a_process() -> None:
-    this_task().spawn(int, process=True)
+def spawns_with(target: Target) -> None:
+    this_task().spawn(int, target=target)
 
 
 class TestLocalRuntime:
@@ -746,7 +752,7 @@ class TestLocalRuntime:
     from the parent's counter."""
 
     def test_thread_and_async_tasks_run_in_the_child(self, rt: Runtime) -> None:
-        t = rt.spawn(spawns_a_thread_and_an_async_task, process=True)
+        t = rt.spawn(spawns_a_thread_and_an_async_task, target=Target.ISOLATED)
         child, on_thread, on_loop, loop_thread = t.wait(timeout=30.0)
         assert child != os.getpid()
         assert on_thread == on_loop == child
@@ -756,20 +762,20 @@ class TestLocalRuntime:
         """The call returns: its tasks are told to stop and waited for before
         the child reports, so what they sent is here once the task ends."""
         said: Chan[str] = Chan(1)
-        t = rt.spawn(leaves_a_task_running, said, process=True)
+        t = rt.spawn(leaves_a_task_running, said, target=Target.ISOLATED)
         t.wait(timeout=30.0)
         assert said.recv(timeout=0) == "stopped"
 
     def test_a_cancel_of_the_task_tells_the_childs_tasks(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)
-        t = rt.spawn(waits_for_a_task, up, process=True)
+        t = rt.spawn(waits_for_a_task, up, target=Target.ISOLATED)
         up.recv(timeout=30.0)
         assert t.cancel().wait(timeout=30.0) is True
 
     def test_the_runtimes_stop_tells_the_childs_tasks(self) -> None:
         with Runtime(quiet_lg()) as rt:
             up: Chan[None] = Chan(None)
-            t = rt.spawn(waits_for_a_task, up, process=True)
+            t = rt.spawn(waits_for_a_task, up, target=Target.ISOLATED)
             up.recv(timeout=30.0)
             rt.shutdown(timeout=30.0)
             assert t.wait(timeout=0) is True
@@ -778,7 +784,9 @@ class TestLocalRuntime:
         """Ranges of 4: each child takes several, and no id repeats."""
         config = Config(process=ProcessConfig(task_ids=4))
         with Runtime(quiet_lg(), config) as rt:
-            children = [rt.spawn(spawns_ids, 10, process=True) for _ in range(2)]
+            children = [
+                rt.spawn(spawns_ids, 10, target=Target.ISOLATED) for _ in range(2)
+            ]
             here = [rt.spawn(int) for _ in range(3)]
             ids = [i for c in children for i in c.wait(timeout=30.0)]
             ids += [c.id for c in children] + [t.id for t in here]
@@ -786,11 +794,12 @@ class TestLocalRuntime:
 
     def test_a_child_that_spawns_nothing_runs_no_runtime(self, rt: Runtime) -> None:
         """Its main runs the call; rt-io serves the link, nothing more."""
-        t = rt.spawn(thread_names, process=True)
+        t = rt.spawn(thread_names, target=Target.ISOLATED)
         assert t.wait(timeout=30.0) == ["MainThread", "appinfra-rt-io"]
 
-    def test_a_child_starts_no_process(self, rt: Runtime) -> None:
-        t = rt.spawn(spawns_a_process, process=True)
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    def test_a_child_spawns_local_tasks_only(self, rt: Runtime, target: Target) -> None:
+        t = rt.spawn(spawns_with, target, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="only the root runtime"):
             t.wait(timeout=30.0)
 
@@ -800,12 +809,14 @@ class TestThreads:
         """The stop signal and the outcome are frames on the child's link,
         served by rt-io: no thread waits for either. The task runs inline on
         main; it logs nothing, so the log queue starts no feeder."""
-        names = rt.spawn(thread_names, process=True).wait(timeout=30.0)
+        names = rt.spawn(thread_names, target=Target.ISOLATED).wait(timeout=30.0)
         assert names == ["MainThread", "appinfra-rt-io"]
 
     def test_a_child_that_logs_runs_main_and_rt_io_alone(self, rt: Runtime) -> None:
         """Its records are frames on the link too: no feeder thread."""
-        names = rt.spawn(logs_then_thread_names, process=True).wait(timeout=30.0)
+        names = rt.spawn(logs_then_thread_names, target=Target.ISOLATED).wait(
+            timeout=30.0
+        )
         assert names == ["MainThread", "appinfra-rt-io"]
 
     def test_idle_process_tasks_hold_no_thread_here(self, rt: Runtime) -> None:
@@ -814,7 +825,10 @@ class TestThreads:
         ends once it has handed its child to rt-io, which nothing signals."""
         ready: Chan[int] = Chan(IDLE)
         before = set(thread_names())
-        tasks = [rt.spawn(idle_until_stopped, ready, process=True) for _ in range(IDLE)]
+        tasks = [
+            rt.spawn(idle_until_stopped, ready, target=Target.ISOLATED)
+            for _ in range(IDLE)
+        ]
         for _ in range(IDLE):
             ready.recv(timeout=30.0)
         assert _until(lambda: set(thread_names()) <= before, timeout=30.0), sorted(

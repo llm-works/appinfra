@@ -121,7 +121,7 @@ class _Worker:
         self.async_lane = async_lane
         self.control = control
         self.slots = slots
-        # The process=True job it was started for, which alone runs on it
+        # The target=Target.ISOLATED job it was started for, which alone runs on it
         self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()

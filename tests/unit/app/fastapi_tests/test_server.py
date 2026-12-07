@@ -12,7 +12,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError
-from appinfra.runtime import Chan, StoppedError
+from appinfra.runtime import Chan, StoppedError, Target
 
 
 class TestServer:
@@ -238,7 +238,7 @@ class TestServerSubprocessMode:
             events,
         )
         rt.spawn.assert_called_once_with(
-            serve, *args, name="uvicorn-test", process=True, done=events
+            serve, *args, name="uvicorn-test", target=Target.ISOLATED, done=events
         )
 
     def test_start_subprocess_sets_default_ipc_config(self, runtime_deps):

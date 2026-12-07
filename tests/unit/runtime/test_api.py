@@ -57,6 +57,7 @@ def test_the_runtime_exports_its_api() -> None:
         "Spawner",
         "StopToken",
         "StoppedError",
+        "Target",
         "Task",
         "TaskContext",
         "TaskDone",

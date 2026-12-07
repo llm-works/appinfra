@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable, Generator
 from typing import Any
 
-from .core.task import Spawner, Task
+from .core.task import Spawner, Target, Task
 from .deadline import _deadline, _left
 from .pool import Pool
 
@@ -55,7 +55,7 @@ class Group:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) in the group, waiting while *limit* tasks run.
@@ -71,11 +71,15 @@ class Group:
         if self._pool is None:
             return self._add(
                 self._spawner.spawn(
-                    fn, *args, name=name, process=process, derive_lg=derive_lg
+                    fn,
+                    *args,
+                    name=name,
+                    target=target,
+                    derive_lg=derive_lg,
                 )
             )
         return self._pool.spawn(  # joins the group in _Checked
-            fn, *args, name=name, process=process, derive_lg=derive_lg
+            fn, *args, name=name, target=target, derive_lg=derive_lg
         )
 
     async def aspawn(
@@ -83,7 +87,7 @@ class Group:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """spawn() for a coroutine, on any event loop.
@@ -98,11 +102,15 @@ class Group:
         if self._pool is None:
             return self._add(
                 self._spawner.spawn(
-                    fn, *args, name=name, process=process, derive_lg=derive_lg
+                    fn,
+                    *args,
+                    name=name,
+                    target=target,
+                    derive_lg=derive_lg,
                 )
             )
         return await self._pool.aspawn(  # joins the group in _Checked
-            fn, *args, name=name, process=process, derive_lg=derive_lg
+            fn, *args, name=name, target=target, derive_lg=derive_lg
         )
 
     def try_spawn(
@@ -110,7 +118,7 @@ class Group:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task | None:
         """spawn(), unless *limit* tasks run: then None, at once. It never waits."""
@@ -119,11 +127,15 @@ class Group:
         if self._pool is None:
             return self._add(
                 self._spawner.spawn(
-                    fn, *args, name=name, process=process, derive_lg=derive_lg
+                    fn,
+                    *args,
+                    name=name,
+                    target=target,
+                    derive_lg=derive_lg,
                 )
             )
         return self._pool.try_spawn(  # joins the group in _Checked
-            fn, *args, name=name, process=process, derive_lg=derive_lg
+            fn, *args, name=name, target=target, derive_lg=derive_lg
         )
 
     def wait(self, timeout: float | None = None) -> list[Any]:

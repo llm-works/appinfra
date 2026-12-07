@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from ...log import Logger
 from ..chan import Chan
 from ..core.runtime import Runtime
-from ..core.task import Task, this_task
+from ..core.task import Target, Task, this_task
 from .measure import (
     cancel_all,
     check_count,
@@ -53,7 +53,7 @@ def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
 
     began = time.perf_counter()
     spawned = spawn_parked(
-        lambda: tasks.spawn(parked, arrivals, process=True), count, arrived
+        lambda: tasks.spawn(parked, arrivals, target=Target.ISOLATED), count, arrived
     )
     return spawned, count / (time.perf_counter() - began)
 
@@ -126,7 +126,7 @@ def process_round_trip_rate(tasks: Runtime, count: int) -> float:
     check_count(count)
     inbox: Chan[int] = Chan(1)
     outbox: Chan[int] = Chan(1)
-    doubling = tasks.spawn(doubler, inbox, outbox, process=True)
+    doubling = tasks.spawn(doubler, inbox, outbox, target=Target.ISOLATED)
     try:
         rate: float = tasks.spawn(round_trips, inbox, outbox, count).wait(timeout=600.0)
         return rate

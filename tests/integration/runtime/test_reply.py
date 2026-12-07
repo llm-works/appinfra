@@ -18,7 +18,14 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime import Chan, ChanClosedError, ChanReply, Runtime, StoppedError
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ChanReply,
+    Runtime,
+    StoppedError,
+    Target,
+)
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -203,7 +210,7 @@ class TestCall:
         """The request crosses out, the answer is posted back to the child."""
         requests: Chan[Double] = Chan(None)
         rt.spawn(serve, requests, 1)
-        child = rt.spawn(caller, requests, 5, process=True)
+        child = rt.spawn(caller, requests, 5, target=Target.ISOLATED)
         assert child.wait(DUE) == 10
 
 
@@ -336,19 +343,19 @@ class TestAcrossProcesses:
         """The answer crosses back without the child's loop waiting on it: a
         waiting send on a proxy is refused there."""
         reply: ChanReply[dict[str, int]] = ChanReply()
-        rt.spawn(answer_on_the_loop, reply, {"n": 1}, process=True)
+        rt.spawn(answer_on_the_loop, reply, {"n": 1}, target=Target.ISOLATED)
         assert reply.wait(DUE) == {"n": 1}
 
     def test_failed_from_a_process_task(self, rt: Runtime) -> None:
         reply: ChanReply[int] = ChanReply()
-        rt.spawn(fail_on_the_loop, reply, process=True)
+        rt.spawn(fail_on_the_loop, reply, target=Target.ISOLATED)
         with pytest.raises(KeyError, match="missing"):
             reply.wait(DUE)
 
     def test_an_answer_that_cannot_cross_fails_the_wait(self, rt: Runtime) -> None:
         """An unpicklable answer reaches the caller as a RuntimeError naming why."""
         reply: ChanReply[Any] = ChanReply()
-        rt.spawn(answer_unpicklable, reply, process=True)
+        rt.spawn(answer_unpicklable, reply, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="could not be sent"):
             reply.wait(DUE)
 
@@ -362,14 +369,14 @@ class TestAcrossProcesses:
         """Pickling raising TimeoutError or ClosedError is still a pickling
         failure, not a full or closed reply."""
         reply: ChanReply[Any] = ChanReply()
-        rt.spawn(answer_unpicklable_with, reply, error, process=True)
+        rt.spawn(answer_unpicklable_with, reply, error, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="could not be sent.*pickling"):
             reply.wait(DUE)
 
     def test_an_error_that_cannot_be_rebuilt_fails_the_wait(self, rt: Runtime) -> None:
         """One that pickles but does not unpickle here: a RuntimeError naming why."""
         reply: ChanReply[int] = ChanReply()
-        rt.spawn(fail_with_a_coded_error, reply, process=True)
+        rt.spawn(fail_with_a_coded_error, reply, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="could not be sent"):
             reply.wait(DUE)
 
@@ -377,7 +384,7 @@ class TestAcrossProcesses:
         """Pickled in the answerer's process, not unpickled in the caller's: a
         RuntimeError naming why, not a wait that never ends."""
         reply: ChanReply[Any] = ChanReply()
-        rt.spawn(answer_with_a_value_from_here, reply, process=True)
+        rt.spawn(answer_with_a_value_from_here, reply, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="could not be sent.*not here"):
             reply.wait(DUE)
 
@@ -385,7 +392,7 @@ class TestAcrossProcesses:
         """The link carries a Chan inside an error, as inside a value."""
         reply: ChanReply[int] = ChanReply()
         chan: Chan[int] = Chan(1)
-        rt.spawn(fail_with_a_chan, reply, chan, process=True)
+        rt.spawn(fail_with_a_chan, reply, chan, target=Target.ISOLATED)
         with pytest.raises(ChanError) as caught:
             reply.wait(DUE)
         assert caught.value.chan is chan

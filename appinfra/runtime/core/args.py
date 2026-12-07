@@ -9,6 +9,8 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from .task import Target
+
 
 def _async_callable(fn: Callable[..., Any]) -> bool:
     """True if calling *fn* makes a coroutine or an async generator."""
@@ -40,6 +42,16 @@ def _task_name(name: object) -> str | None:
     if not isinstance(name, str):
         raise TypeError(f"task name must be a string, not {type(name).__name__}")
     return str.__str__(name)
+
+
+def _task_target(target: object, default: Target) -> Target:
+    """spawn()'s *target*, *default* for None; TypeError if not a Target, a
+    member's value included."""
+    if target is None:
+        return default
+    if not isinstance(target, Target):
+        raise TypeError(f"target must be a Target, not {type(target).__name__}")
+    return target
 
 
 def _lg_suffix(suffix: object) -> str | None:

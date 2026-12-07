@@ -18,6 +18,7 @@ from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
     Spawner,
+    Target,
     Task,
     TaskContext,
     TaskDone,
@@ -69,6 +70,7 @@ __all__ = [
     "ProcessExitError",
     "Spawner",
     "StoppedError",
+    "Target",
     "Task",
     "TaskContext",
     "TaskDone",

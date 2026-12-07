@@ -22,6 +22,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     StoppedError,
+    Target,
     Task,
     TaskDone,
     aselect,
@@ -387,7 +388,7 @@ class TestSelect:
 
     def test_a_copy_in_another_process_is_refused(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
-        child = rt.spawn(selects_on, promise, process=True)
+        child = rt.spawn(selects_on, promise, target=Target.ISOLATED)
         assert "Promise from a process other than its home" in child.wait(DUE)
 
 
@@ -474,12 +475,12 @@ def settles_what_it_receives(promises: Chan[Promise[int]]) -> None:
 class TestAcrossProcesses:
     def test_a_process_task_settles_it(self, rt: Runtime) -> None:
         promise: Promise[dict[str, int]] = Promise()
-        rt.spawn(settles, promise, {"n": 1}, process=True)
+        rt.spawn(settles, promise, {"n": 1}, target=Target.ISOLATED)
         assert promise.wait(DUE) == {"n": 1}
 
     def test_a_process_task_fails_it(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
-        rt.spawn(fails_it, promise, process=True)
+        rt.spawn(fails_it, promise, target=Target.ISOLATED)
         with pytest.raises(ValueError, match="broken"):
             promise.wait(DUE)
 
@@ -491,14 +492,14 @@ class TestAcrossProcesses:
     @pytest.mark.parametrize("reads", [waits, awaits])
     def test_a_process_task_waits_for_it(self, rt: Runtime, reads: Any) -> None:
         promise: Promise[int] = Promise()
-        child = rt.spawn(reads, promise, process=True)
+        child = rt.spawn(reads, promise, target=Target.ISOLATED)
         promise.settle(42)
         assert child.wait(DUE) == 42
 
     def test_every_process_waiting_gets_the_value(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
-        children = [rt.spawn(waits, promise, process=True) for _ in range(2)]
-        children.append(rt.spawn(awaits, promise, process=True))
+        children = [rt.spawn(waits, promise, target=Target.ISOLATED) for _ in range(2)]
+        children.append(rt.spawn(awaits, promise, target=Target.ISOLATED))
         promise.settle(42)
         assert [child.wait(DUE) for child in children] == [42, 42, 42]
         assert promise.wait(0) == 42  # still there, after three reads from afar
@@ -507,8 +508,8 @@ class TestAcrossProcesses:
 
     def test_one_process_settles_it_for_another(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
-        reader = rt.spawn(waits, promise, process=True)
-        rt.spawn(settles, promise, 42, process=True)
+        reader = rt.spawn(waits, promise, target=Target.ISOLATED)
+        rt.spawn(settles, promise, 42, target=Target.ISOLATED)
         assert reader.wait(DUE) == 42
 
     def test_a_second_settle_from_a_process_is_ignored(self, rt: Runtime) -> None:
@@ -516,21 +517,27 @@ class TestAcrossProcesses:
         child reads the first one too."""
         promise: Promise[int] = Promise()
         promise.settle(1)
-        child = rt.spawn(settles_then_reads, promise, 2, process=True)
+        child = rt.spawn(settles_then_reads, promise, 2, target=Target.ISOLATED)
         assert child.wait(DUE) == (True, 1)
         assert promise.wait(0) == 1
 
     def test_a_process_asks_whether_it_is_settled(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
-        assert rt.spawn(tells_whether_settled, promise, process=True).wait(DUE) is False
+        assert (
+            rt.spawn(tells_whether_settled, promise, target=Target.ISOLATED).wait(DUE)
+            is False
+        )
         promise.settle(1)
-        assert rt.spawn(tells_whether_settled, promise, process=True).wait(DUE) is True
+        assert (
+            rt.spawn(tells_whether_settled, promise, target=Target.ISOLATED).wait(DUE)
+            is True
+        )
 
     def test_a_value_that_does_not_pickle_settles_it_with_why(
         self, rt: Runtime
     ) -> None:
         promise: Promise[Any] = Promise()
-        rt.spawn(settles_unpicklable, promise, process=True)
+        rt.spawn(settles_unpicklable, promise, target=Target.ISOLATED)
         with pytest.raises(RuntimeError, match="could not be settled"):
             promise.wait(DUE)
 
@@ -542,7 +549,7 @@ class TestAcrossProcesses:
         promise: Promise[Any] = Promise()
         value = lambda: None  # noqa: E731
         promise.settle(value)
-        child = rt.spawn(waits, promise, process=True)
+        child = rt.spawn(waits, promise, target=Target.ISOLATED)
         with pytest.raises(Exception, match="pickle"):
             child.wait(DUE)
         assert promise.wait(0) is value
@@ -553,7 +560,7 @@ class TestAcrossProcesses:
         """It pickled in the child and fails to unpickle where the promise
         lives: settled with that, so no wait is left for a value that never comes."""
         promise: Promise[Any] = Promise()
-        rt.spawn(settles_with_a_value_from_here, promise, process=True)
+        rt.spawn(settles_with_a_value_from_here, promise, target=Target.ISOLATED)
         with pytest.raises(
             RuntimeError, match="could not be settled.*not here"
         ) as raised:
@@ -567,7 +574,7 @@ class TestAcrossProcesses:
         """Made in a child that then ended: nothing can settle it any more. A
         read says so, and a settle is dropped."""
         made: Chan[Promise[int]] = Chan(None)
-        child = rt.spawn(makes_one, made, process=True)
+        child = rt.spawn(makes_one, made, target=Target.ISOLATED)
         promise = made.recv(DUE)
         child.wait(DUE)
         promise.settle(1)
@@ -578,7 +585,7 @@ class TestAcrossProcesses:
 
     def test_it_crosses_inside_a_value_sent_on_a_chan(self, rt: Runtime) -> None:
         promises: Chan[Promise[int]] = Chan(None)
-        rt.spawn(settles_what_it_receives, promises, process=True)
+        rt.spawn(settles_what_it_receives, promises, target=Target.ISOLATED)
         promise: Promise[int] = Promise()
         promises.send(promise)
         assert promise.wait(DUE) == 42
@@ -651,7 +658,7 @@ class TestTaskOnEnd:
     def test_it_settles_a_promise_with_a_process_tasks_result(
         self, rt: Runtime
     ) -> None:
-        task = rt.spawn(returns, 42, process=True)
+        task = rt.spawn(returns, 42, target=Target.ISOLATED)
         assert outcome_of(task).wait(DUE) == 42
 
     def test_it_settles_a_promise_with_the_tasks_error(self, rt: Runtime) -> None:

@@ -24,6 +24,7 @@ from appinfra.runtime import (
     SchedulerPolicy,
     StoppedError,
     StopToken,
+    Target,
     Task,
     TaskDone,
     TaskLostError,
@@ -205,16 +206,21 @@ class Ways:
         if self.way == "runtime":
             return self.rt.spawn(fn, *args, done=done)
         if self.way == "runtime-process":
-            return self.rt.spawn(fn, *args, done=done, process=True)
+            return self.rt.spawn(fn, *args, done=done, target=Target.ISOLATED)
         if self.way == "scheduler":
             return self.sched.spawn(fn, *args, done=done)
-        return self.sched.spawn(fn, *args, done=done, process=True)
+        return self.sched.spawn(fn, *args, done=done, target=Target.ISOLATED)
 
     def gated(self, pool: Pool, what: str, *args: Any) -> Task | None:
         """As spawn(), through *pool*, which is in front of what the way
         spawns on (spawner()): None if it has no slot free."""
         fn = FUNCTIONS[what][self.flavor]
-        return pool.try_spawn(fn, *args, process=self.way.endswith("-process"))
+        return pool.try_spawn(fn, *args, target=self.target)
+
+    @property
+    def target(self) -> Target | None:
+        """The target of the way's tasks; None for its spawner's own."""
+        return Target.ISOLATED if self.way.endswith("-process") else None
 
     def spawner(self) -> Runtime | Scheduler:
         """What the way spawns on: the runtime, or its scheduler."""
@@ -647,7 +653,7 @@ class TestEndHook:
     def test_it_is_called_for_a_process_that_was_killed(self, rt: Runtime) -> None:
         """No code of the function's runs then: the runtime sees the end."""
         report: Chan[Any] = Chan(None)
-        task = rt.spawn(cooperative, report, process=True)
+        task = rt.spawn(cooperative, report, target=Target.ISOLATED)
         assert next_on(report) == "running"
         task._when_ended(lambda: report.send("ended", timeout=0))
         process = task.process
@@ -685,8 +691,7 @@ class TestPool:
         under it, whatever runs it."""
         pool = Pool(ways.spawner(), 1)
         fn = FUNCTIONS["lg_name"][ways.flavor]
-        process = ways.way.endswith("-process")
-        task = pool.spawn(fn, derive_lg="fetch", process=process)
+        task = pool.spawn(fn, derive_lg="fetch", target=ways.target)
         assert task.wait(DUE).endswith("/fetch")
 
 

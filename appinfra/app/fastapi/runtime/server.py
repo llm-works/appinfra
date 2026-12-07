@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from ....log import Logger
-from ....runtime import Chan, Runtime, StoppedError, Task, TaskProcess
+from ....runtime import Chan, Runtime, StoppedError, Target, Task, TaskProcess
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
@@ -268,7 +268,7 @@ class Server:
         on, then its end, on *events*."""
         name = self.subprocess_name
         args = (name, self._adapter, self._config, self._requests, events)
-        return rt.spawn(serve, *args, name=name, process=True, done=events)
+        return rt.spawn(serve, *args, name=name, target=Target.ISOLATED, done=events)
 
     def start_subprocess(self) -> None:
         """

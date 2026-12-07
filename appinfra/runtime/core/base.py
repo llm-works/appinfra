@@ -29,11 +29,12 @@ from .args import (
     _makes_async_gen,
     _makes_coroutine,
     _task_name,
+    _task_target,
 )
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
-from .task import Task, TaskDone, TaskKind, _in_task, _Task
+from .task import Target, Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
 
 # Seconds shutdown() waits at least for the ends still being sent, once its
@@ -116,7 +117,7 @@ class _Runtime:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task: on the loop if async, else on a thread.
@@ -124,7 +125,8 @@ class _Runtime:
         Args:
             token: The token the task's derives from, if not the runtime's.
             done: A channel the task's TaskDone is sent on; detaches the task.
-            process: Call *fn* in a child process; arguments and outcome are pickled.
+            target: LOCAL if None; GLOBAL is the same. ISOLATED calls *fn* in a
+                child process: arguments and outcome are pickled.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
@@ -132,7 +134,8 @@ class _Runtime:
         """
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
-        reserved = self._reserved_id(fn, process)
+        target = _task_target(target, Target.LOCAL)
+        reserved = self._reserved_id(fn, target)
         token = (self._root if token is None else token).child()
         with self._lock:
             if not self._started_runtime or self._closing:
@@ -140,7 +143,7 @@ class _Runtime:
                 raise NotRunningError("runtime is not running")
             task_id = self._take_task_id() if reserved is None else reserved
             try:
-                t = self._task_for(task_id, name, fn, args, token, process, derive_lg)
+                t = self._task_for(task_id, name, fn, args, token, target, derive_lg)
             except BaseException:  # e.g. derive_lg's name held by a library's logger
                 token.detach()
                 raise
@@ -152,7 +155,7 @@ class _Runtime:
             self._launch(t)
         return Task._of(self, t)
 
-    def _reserved_id(self, fn: Callable[..., Any], process: bool) -> int | None:
+    def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int | None:
         """The new task's id if taken before spawn() holds the lock, else None;
         TypeError for an async generator function."""
         if _makes_async_gen(fn):
@@ -169,11 +172,11 @@ class _Runtime:
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         token: StopToken,
-        process: bool,
+        target: Target,
         derive_lg: str | None,
     ) -> _Task:
         """The task for *fn*: on the loop if it makes a coroutine, else on a thread."""
-        assert not process, "refused by _reserved_id()"
+        assert target is not Target.ISOLATED, "refused by _reserved_id()"
         lg = (
             self._lg if derive_lg is None else LoggerFactory.derive(self._lg, derive_lg)
         )

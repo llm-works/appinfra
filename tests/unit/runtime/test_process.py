@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""spawn(process=True) refusals, checked before any task or process exists, and
-the errors a process task ends with."""
+"""spawn(target=Target.ISOLATED) refusals, checked before any task or process
+exists, and the errors a process task ends with."""
 
 import pickle
 from collections.abc import AsyncIterator
@@ -12,7 +12,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import ProcessConfig, ProcessExitError, Runtime, StopToken
+from appinfra.runtime import (
+    ProcessConfig,
+    ProcessExitError,
+    Runtime,
+    StopToken,
+    Target,
+)
 from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.process import _payload, _preload, _ProcessTask
 
@@ -25,7 +31,7 @@ async def ticks() -> AsyncIterator[int]:
 def test_an_async_generator_function_is_refused_a_process() -> None:
     """Refused by spawn() itself: the runtime here is not even running."""
     with pytest.raises(TypeError, match="async generator"):
-        Runtime(MagicMock()).spawn(ticks, process=True)
+        Runtime(MagicMock()).spawn(ticks, target=Target.ISOLATED)
 
 
 class LockChecking:

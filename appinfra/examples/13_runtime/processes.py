@@ -28,6 +28,7 @@ from appinfra.runtime import (
     ChanClosedError,
     ChanRecv,
     Runtime,
+    Target,
     TaskDone,
     select,
 )
@@ -76,7 +77,7 @@ def greet(out: Chan[str]) -> None:
 def from_a_child(lg: Logger, rt: Runtime) -> None:
     """A child sends; the parent receives until the child closes."""
     out: Chan[int] = Chan(4)
-    child = rt.spawn(squares, out, 10, process=True)
+    child = rt.spawn(squares, out, 10, target=Target.ISOLATED)
     lg.info("received", extra={"values": list(out)})
     child.wait(timeout=10.0)
 
@@ -85,7 +86,7 @@ def request_and_reply(lg: Logger, rt: Runtime) -> None:
     """Each request carries the Chan its reply comes back on: no ids, no
     second channel to match replies against."""
     requests: Chan[tuple[int, Chan[int]]] = Chan(4)
-    child = rt.spawn(square_server, requests, process=True)
+    child = rt.spawn(square_server, requests, target=Target.ISOLATED)
     answers = []
     for n in (3, 4, 5):
         reply: Chan[int] = Chan(1)
@@ -101,7 +102,7 @@ def a_childs_task_ends(lg: Logger, rt: Runtime) -> None:
     learns of each end, errors included, as a TaskDone."""
     done: Chan[TaskDone] = Chan(3)
     go: Chan[bool] = Chan(1)
-    child = rt.spawn(run_jobs, done, go, process=True)
+    child = rt.spawn(run_jobs, done, go, target=Target.ISOLATED)
     for _ in range(3):
         end = done.recv(timeout=10.0)
         if end.error is None:
@@ -119,7 +120,7 @@ def select_in_the_home(lg: Logger, rt: Runtime) -> None:
     """A Chan handed to a child takes part in select in its home, next to
     one that never left; the child's proxy of it cannot."""
     remote: Chan[str] = Chan(1)
-    child = rt.spawn(greet, remote, process=True)
+    child = rt.spawn(greet, remote, target=Target.ISOLATED)
     local: Chan[str] = Chan(1)
     local.send("hello from this process")
     local.close()

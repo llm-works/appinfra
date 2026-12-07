@@ -20,10 +20,10 @@ from typing import Any
 from ...log import Logger, LoggerFactory
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
-from ..core.args import _lg_suffix
+from ..core.args import _lg_suffix, _task_target
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
-from ..core.task import Task, TaskDone
+from ..core.task import Target, Task, TaskDone
 from ..core.uninterrupted import uninterrupted
 from ..current import _current_token
 from ..errors import NotRunningError, StoppedError
@@ -137,27 +137,30 @@ class Scheduler:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Run *fn*(*args*) as a job in a worker, and return its Task.
 
         The Task's cancel() stops the job and its kill() hard-stops it; it
         ends with the job's outcome. A job lost by its kill keeps its slot,
-        and its worker takes no more jobs: see Task.lost. *name*, *token* and *done* are as for
-        Runtime.spawn(). With *process*, the job gets a worker process of
-        its own, outside the policy's max_workers, which kill() kills.
-        *derive_lg* is the suffix of the job's logger below its worker's.
+        and its worker takes no more jobs: see Task.lost. *name*, *token* and
+        *done* are as for Runtime.spawn(). *target* is GLOBAL if None: the
+        policy picks the worker. An ISOLATED job gets one of its own, outside
+        max_workers, which kill() kills. *derive_lg* is the suffix of the
+        job's logger below its worker's.
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
+            ValueError: If *target* is LOCAL.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
         if self._stopped():
             raise NotRunningError("the scheduler is stopped")
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
-        job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
+        isolated = _job_target(target) is Target.ISOLATED
+        job = _Job(next(self._job_ids), fn, args, lane, isolated, suffix)
         task = self._rt.spawn(self._run, job, name=name, token=token, done=done)
         task.on_end(functools.partial(self._task_ended, task, job.id))
         return task
@@ -281,7 +284,7 @@ class Scheduler:
         return outcome is not None and not isinstance(outcome[1], _STOPS)
 
     def _submit(self, job: _Job) -> None:
-        """Queue *job*, or start its own worker for a process=True one, and dispatch."""
+        """Queue *job*, or start an ISOLATED one's own worker, and dispatch."""
         if self._stopped():
             self._finish(job, None, StoppedError("the scheduler is stopped"))
             return
@@ -392,7 +395,7 @@ class Scheduler:
                 self._hooks,
                 dedicated,
                 name=f"{self._name}-worker-{wid}",
-                process=True,
+                target=Target.ISOLATED,
                 done=self._events,
                 derive_lg=f"worker-{wid}",
                 token=self._token,
@@ -614,6 +617,14 @@ def _refuse_async(name: str, hook: Callable[..., Any]) -> None:
     else:
         return
     raise TypeError(f"hooks are called as functions: {name} is {kind}")
+
+
+def _job_target(target: object) -> Target:
+    """Scheduler.spawn()'s *target*, GLOBAL for None; ValueError if LOCAL."""
+    checked = _task_target(target, Target.GLOBAL)
+    if checked is Target.LOCAL:
+        raise ValueError("a job runs in a worker process: it cannot be LOCAL")
+    return checked
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

@@ -14,7 +14,8 @@ class WorkerInfo:
     """The worker process a hook is called in."""
 
     id: int
-    dedicated: bool  # started for one spawn(process=True) job, which alone runs on it
+    # Started for one spawn(target=Target.ISOLATED) job, which alone runs on it
+    dedicated: bool
     # Ending by a stop, not retiring: its waits end at once, and its tasks are
     # stopping. As the call starts: a stop can still come during it. False in
     # on_worker_setup()

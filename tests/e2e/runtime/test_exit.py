@@ -22,7 +22,7 @@ DUE = 60
 
 SCRIPT = """
 import sys
-from appinfra.runtime import Chan, Runtime, Scheduler
+from appinfra.runtime import Chan, Runtime, Scheduler, Target
 from tests.e2e.runtime.jobs import parked
 from tests.helpers.lg import quiet_lg
 
@@ -30,7 +30,7 @@ rt = Runtime(quiet_lg())
 rt.start()
 started = Chan(None)
 if sys.argv[1] == "process":
-    rt.spawn(parked, started, process=True)
+    rt.spawn(parked, started, target=Target.ISOLATED)
 else:
     Scheduler(rt).spawn(parked, started)
 started.recv(60)

@@ -23,6 +23,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerHooks,
     SchedulerPolicy,
+    Target,
     Task,
     TaskDone,
     WorkerInfo,
@@ -287,7 +288,7 @@ class TestSetup:
 
     def test_a_dedicated_worker_runs_it(self, rt: Runtime, report: Chan[Call]) -> None:
         sched = one_worker(rt, Reports(report), min_workers=0)
-        _, seen = sched.spawn(published, process=True).wait(DUE)
+        _, seen = sched.spawn(published, target=Target.ISOLATED).wait(DUE)
         _, _, wid, dedicated = report.recv(DUE)
         assert dedicated and seen == f"worker-{wid}"
 
@@ -303,7 +304,7 @@ class TestSetup:
     def test_one_that_raises_fails_a_dedicated_job_alone(self, rt: Runtime) -> None:
         sched = one_worker(rt, SetupRaises(), min_workers=0)
         with pytest.raises(ValueError, match="no setup"):
-            sched.spawn(published, process=True).wait(DUE)
+            sched.spawn(published, target=Target.ISOLATED).wait(DUE)
 
 
 class TestShutdown:

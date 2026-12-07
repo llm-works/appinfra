@@ -33,7 +33,7 @@ class WorkerLoad:
     slots: Mapping[Lane, int]  # jobs it runs at once, per lane
     running: Mapping[Lane, int]  # jobs it runs now, per lane
     idle_since: float | None  # when it last ran no job; None while it runs one
-    # Started for one spawn(process=True) job, which alone runs on it: outside
+    # Started for one spawn(target=Target.ISOLATED) job, which alone runs on it: outside
     # max_workers, never placed on, retired as its job ends
     dedicated: bool = False
 
@@ -86,7 +86,7 @@ class Policy:
     each job no slot takes, up to *max_workers*; *min_workers* always run; a
     worker idle for *idle_timeout* seconds beyond those retires. A sync job
     takes one of *sync_slots* per worker, an async job one of *async_slots*.
-    The counts are of the shared workers: a spawn(process=True) job's worker
+    The counts are of the shared workers: a spawn(target=Target.ISOLATED) job's worker
     is outside them. The methods must answer at once, without blocking.
     """
 

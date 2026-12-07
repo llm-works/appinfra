@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.task import Spawner, Task, TaskDone
+from .core.task import Spawner, Target, Task, TaskDone
 
 
 class Pool:
@@ -52,7 +52,7 @@ class Pool:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
         on: Spawner | None = None,
     ) -> Task:
@@ -68,7 +68,7 @@ class Pool:
                 "spawn() may block the event loop; await aspawn(), or use try_spawn()"
             )
         self._slots.recv()
-        return self._spawn(on, fn, args, name, done, process, derive_lg)
+        return self._spawn(on, fn, args, name, done, target, derive_lg)
 
     async def aspawn(
         self,
@@ -76,7 +76,7 @@ class Pool:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
         on: Spawner | None = None,
     ) -> Task:
@@ -86,7 +86,7 @@ class Pool:
             StoppedError: If the calling task is told to stop while waiting.
         """
         await self._slots.arecv()
-        return self._spawn(on, fn, args, name, done, process, derive_lg)
+        return self._spawn(on, fn, args, name, done, target, derive_lg)
 
     def try_spawn(
         self,
@@ -94,7 +94,7 @@ class Pool:
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
         on: Spawner | None = None,
     ) -> Task | None:
@@ -103,7 +103,7 @@ class Pool:
             self._slots.recv(timeout=0)
         except TimeoutError:
             return None
-        return self._spawn(on, fn, args, name, done, process, derive_lg)
+        return self._spawn(on, fn, args, name, done, target, derive_lg)
 
     def _spawn(
         self,
@@ -112,14 +112,19 @@ class Pool:
         args: tuple[Any, ...],
         name: str | None,
         done: Chan[TaskDone] | None,
-        process: bool,
+        target: Target | None,
         derive_lg: str | None,
     ) -> Task:
         """Spawn the task a slot was taken for, *on* it or on the pool's
         spawner; the slot goes back as it ends, or if the spawn fails."""
         try:
             task = (self._spawner if on is None else on).spawn(
-                fn, *args, name=name, done=done, process=process, derive_lg=derive_lg
+                fn,
+                *args,
+                name=name,
+                done=done,
+                target=target,
+                derive_lg=derive_lg,
             )
         except BaseException:
             self._free()

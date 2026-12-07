@@ -20,7 +20,7 @@ from appinfra.cas import conformance
 from appinfra.config.watcher import ConfigWatcher
 from appinfra.log import Logger
 from appinfra.log.mp.queue_listener import LogQueueListener
-from appinfra.runtime import Chan, Runtime
+from appinfra.runtime import Chan, Runtime, Target
 from appinfra.service import Runtime as ServiceRuntime
 from appinfra.service import Service
 from tests.helpers.lg import quiet_lg
@@ -78,7 +78,7 @@ class TestRuntime:
 
     def test_a_process_tasks_child(self, rt: Runtime) -> None:
         """The child process carries the task's label, as its thread would."""
-        t = rt.spawn(process_name, name="db", process=True)
+        t = rt.spawn(process_name, name="db", target=Target.ISOLATED)
         assert t.wait(timeout=DUE) == f"appinfra-rt-{t.id}-db"
 
 

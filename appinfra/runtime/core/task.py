@@ -25,6 +25,14 @@ from ..errors import StoppedError
 from ..stop import StopToken
 
 
+class Target(enum.StrEnum):
+    """Where spawn() runs a task."""
+
+    LOCAL = "local"  # the caller's process: on its loop, or a thread
+    GLOBAL = "global"  # where the spawner puts it, in whichever process
+    ISOLATED = "isolated"  # a process of its own
+
+
 class Spawner(Protocol):
     """What can spawn tasks, and nothing else: a Runtime, this_task(), a
     Scheduler or a Scope."""
@@ -35,7 +43,7 @@ class Spawner(Protocol):
         *args: Any,
         name: str | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task; as Runtime.spawn()."""
@@ -52,7 +60,7 @@ class _TokenSpawner(Spawner, Protocol):
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task, derived from *token*."""
@@ -88,14 +96,14 @@ class TaskContext:
         name: str | None = None,
         token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
-        process: bool = False,
+        target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
         The new task is a peer: this task's end or stop does not stop it,
         unless *token* is this task's. In a process task's child it stops
-        with the process task, and cannot be a process.
+        with the process task, and can only be LOCAL.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn().
@@ -108,7 +116,7 @@ class TaskContext:
             name=name,
             token=token,
             done=done,
-            process=process,
+            target=target,
             derive_lg=derive_lg,
         )
 
@@ -350,7 +358,7 @@ class Task:
 
     @property
     def process(self) -> TaskProcess | None:
-        """The child of a task spawned with process=True; None for any other."""
+        """The child of a task spawned as Target.ISOLATED; None for any other."""
         if self._t.kind is not TaskKind.PROCESS:
             return None
         return TaskProcess._of(self._t)

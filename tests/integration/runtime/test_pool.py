@@ -21,6 +21,7 @@ from appinfra.runtime import (
     Runtime,
     Scope,
     StoppedError,
+    Target,
     Task,
     TaskDone,
     TaskKind,
@@ -100,7 +101,7 @@ class Refusing:
         raise RuntimeError("refused to spawn")
 
 
-class EmptyTarget:
+class EmptySpawner:
     """A spawner that is falsey, as one counting its tasks is with none; its
     spawn() fails, saying it was the one called."""
 
@@ -108,7 +109,7 @@ class EmptyTarget:
         return 0
 
     def spawn(self, fn: Callable[..., Any], *args: Any, **options: Any) -> Task:
-        raise RuntimeError("spawned on the target")
+        raise RuntimeError("spawned on that spawner")
 
 
 class TestLimit:
@@ -219,12 +220,12 @@ class TestSpawn:
         with pytest.raises(RuntimeError, match="refused to spawn"):
             pool.spawn(double, 1)
 
-    def test_a_falsey_target_is_still_the_target(self) -> None:
+    def test_a_falsey_spawner_named_by_on_is_used(self) -> None:
         """on= names the spawner whatever its truth value: one with no tasks,
         whose len() is 0, is used, not the pool's own."""
         pool = Pool(Refusing(), 1)
-        with pytest.raises(RuntimeError, match="spawned on the target"):
-            pool.try_spawn(double, 1, on=EmptyTarget())
+        with pytest.raises(RuntimeError, match="spawned on that spawner"):
+            pool.try_spawn(double, 1, on=EmptySpawner())
 
 
 class TestTrySpawn:
@@ -318,7 +319,7 @@ class TestTheTask:
 
     def test_a_process_task_is_spawned_as_one(self, rt: Runtime) -> None:
         pool = Pool(rt, 1)
-        task = pool.spawn(os.getpid, process=True)
+        task = pool.spawn(os.getpid, target=Target.ISOLATED)
         assert task.kind is TaskKind.PROCESS
         assert task.wait(DUE) != os.getpid()
 
@@ -327,7 +328,7 @@ class TestTheTask:
         the end, and the slot comes back through it."""
         pool = Pool(rt, 1)
         report: Chan[int] = Chan(None)
-        task = pool.spawn(parks, report, process=True)
+        task = pool.spawn(parks, report, target=Target.ISOLATED)
         assert report.recv(timeout=DUE) != os.getpid()
         assert pool.try_spawn(double, 1) is None
         process = task.process

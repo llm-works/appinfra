@@ -36,6 +36,7 @@ from appinfra.runtime import (
     SchedulerPolicy,
     Spawner,
     StoppedError,
+    Target,
     Task,
     TaskDone,
     this_task,
@@ -325,12 +326,12 @@ class TestPlacement:
 
 
 def dedicated(sched: Scheduler) -> list[Any]:
-    """The workers of process=True jobs, as the scheduler's load shows them."""
+    """The workers of Target.ISOLATED jobs, as the scheduler's load shows them."""
     return [w for w in sched.load().workers if w.dedicated]
 
 
 def dedicated_alive(sched: Scheduler) -> list[Any]:
-    """The workers of process=True jobs whose process task has not ended yet:
+    """The workers of target=Target.ISOLATED jobs whose process task has not ended yet:
     a retiring one is gone from the load at once, but stays until it exits."""
     # Private: the load omits retiring workers. Copied in one call, as the
     # runtime loop may pop a worker while this thread reads them
@@ -355,7 +356,7 @@ class GatedWorkers(Scheduler):
 
 
 def dedicated_exits(*args: Any) -> None:
-    """A worker that exits before it is ready if it is a process=True job's,
+    """A worker that exits before it is ready if it is a target=Target.ISOLATED job's,
     and serves as any other if shared."""
     if args[6]:  # dedicated
         os._exit(3)
@@ -371,7 +372,7 @@ class DedicatedWorkersExit(Scheduler):
 class RetiresEveryWorker(SchedulerPolicy):
     """A policy of one's own that names every worker to retire, dedicated
     ones included, and asks again every 10 ms: the scheduler retires while a
-    process=True job's worker still starts, which takes far longer."""
+    target=Target.ISOLATED job's worker still starts, which takes far longer."""
 
     def retire(self, load: SchedulerLoad) -> list[int]:
         return [w.id for w in load.workers]
@@ -384,12 +385,12 @@ class TestDeriveLg:
     """spawn(derive_lg=): the job's logger, below its worker's."""
 
     @pytest.mark.parametrize("fn", [lg_name, alg_name])
-    @pytest.mark.parametrize("process", [False, True])
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
     def test_a_job_logs_under_its_suffix_below_its_workers(
-        self, rt: Runtime, fn: Callable[..., Any], process: bool
+        self, rt: Runtime, fn: Callable[..., Any], target: Target
     ) -> None:
         sched = scheduler(rt, max_workers=1)
-        name = sched.spawn(fn, derive_lg="fetch", process=process).wait(DUE)
+        name = sched.spawn(fn, derive_lg="fetch", target=target).wait(DUE)
         assert re.fullmatch(r".*/worker-\d+/fetch", name), name
 
     def test_without_one_a_job_logs_as_its_worker(self, rt: Runtime) -> None:
@@ -413,8 +414,30 @@ class TestDeriveLg:
 
 
 class TestProcessJobs:
-    """spawn(process=True): a worker process of the job's own, as
-    Runtime.spawn(process=True) gives a task one, outside max_workers."""
+    """spawn(target=Target.ISOLATED): a worker process of the job's own, as
+    Runtime.spawn(target=Target.ISOLATED) gives a task one, outside max_workers."""
+
+    def test_what_is_no_target_is_refused_at_the_spawn(self, rt: Runtime) -> None:
+        """As Runtime.spawn() refuses it: by the caller, before any worker."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="target must be a Target"):
+            sched.spawn(pid, target="isolated")  # type: ignore[arg-type]
+
+    def test_a_job_is_not_local(self, rt: Runtime) -> None:
+        """It runs in another process, always: LOCAL is refused."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(ValueError, match="LOCAL"):
+            sched.spawn(pid, target=Target.LOCAL)
+
+    def test_a_job_is_global_unless_told(self, rt: Runtime) -> None:
+        """Through a Pool too, which passes on that it was not told."""
+        sched = scheduler(rt, max_workers=1)
+        pids = {
+            sched.spawn(pid).wait(DUE),
+            sched.spawn(pid, target=Target.GLOBAL).wait(DUE),
+            Pool(sched, 1).spawn(pid).wait(DUE),
+        }
+        assert len(pids) == 1 and os.getpid() not in pids
 
     def test_it_starts_beyond_max_workers(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
@@ -422,7 +445,7 @@ class TestProcessJobs:
         gate: Chan[None] = Chan(0)
         shared = sched.spawn(held, report, gate)
         (shared_pid,) = drain(report, 1)
-        own = sched.spawn(pid, process=True).wait(DUE)
+        own = sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
         assert own not in (shared_pid, os.getpid())
         gate.close()
         assert shared.wait(DUE) == shared_pid
@@ -431,7 +454,7 @@ class TestProcessJobs:
         sched = scheduler(rt, max_workers=2)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
-        own = sched.spawn(held, report, gate, process=True)
+        own = sched.spawn(held, report, gate, target=Target.ISOLATED)
         (own_pid,) = drain(report, 1)
         others = [sched.spawn(aheld, report, gate) for _ in range(3)]
         assert own_pid not in drain(report, 3)
@@ -443,13 +466,13 @@ class TestProcessJobs:
 
     def test_its_worker_exits_once_its_job_ends(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
-        assert sched.spawn(apid, process=True).wait(DUE) != os.getpid()
+        assert sched.spawn(apid, target=Target.ISOLATED).wait(DUE) != os.getpid()
         until(lambda: not dedicated_alive(sched))
 
     def test_cancelled_running_its_worker_goes_with_it(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
         report: Chan[int] = Chan(None)
-        task = sched.spawn(until_stopped, report, process=True)
+        task = sched.spawn(until_stopped, report, target=Target.ISOLATED)
         drain(report, 1)
         task.cancel()
         # It saw its stop and returned: its result, as any task's
@@ -461,7 +484,7 @@ class TestProcessJobs:
     ) -> None:
         sched = GatedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=0))
         report: Chan[int] = Chan(None)
-        task = sched.spawn(until_stopped, report, process=True)
+        task = sched.spawn(until_stopped, report, target=Target.ISOLATED)
         until(lambda: bool(dedicated(sched)))
         task.cancel()
         with pytest.raises(StoppedError):
@@ -474,7 +497,7 @@ class TestProcessJobs:
     ) -> None:
         sched = GatedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=0))
         report: Chan[int] = Chan(None)
-        task = sched.spawn(until_stopped, report, process=True)
+        task = sched.spawn(until_stopped, report, target=Target.ISOLATED)
         until(lambda: bool(dedicated(sched)))
         task.kill()
         with pytest.raises(StoppedError):
@@ -484,13 +507,13 @@ class TestProcessJobs:
 
     def test_a_policy_cannot_retire_its_worker(self, rt: Runtime) -> None:
         sched = Scheduler(rt, RetiresEveryWorker(max_workers=1, min_workers=0))
-        assert sched.spawn(pid, process=True).wait(DUE) != os.getpid()
+        assert sched.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
 
     def test_its_worker_dead_before_ready_fails_it(self, rt: Runtime) -> None:
         """Never sent, the job is in no worker's jobs: it fails all the same."""
         sched = NoWorkerStarts(rt, SchedulerPolicy(max_workers=1, min_workers=0))
         with pytest.raises(ProcessExitError):
-            sched.spawn(pid, process=True).wait(DUE)
+            sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
 
     def test_dedicated_deaths_before_ready_leave_the_scheduler_running(
         self, rt: Runtime
@@ -501,7 +524,7 @@ class TestProcessJobs:
         until(lambda: any(w.ready for w in sched.load().workers))
         for _ in range(3):
             with pytest.raises(ProcessExitError):
-                sched.spawn(pid, process=True).wait(DUE)
+                sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
 
     def test_its_death_fails_only_its_job(self, rt: Runtime) -> None:
@@ -511,7 +534,7 @@ class TestProcessJobs:
         shared = sched.spawn(held, report, gate)
         (shared_pid,) = drain(report, 1)
         with pytest.raises(ProcessExitError):
-            sched.spawn(dies, process=True).wait(DUE)
+            sched.spawn(dies, target=Target.ISOLATED).wait(DUE)
         gate.close()
         assert shared.wait(DUE) == shared_pid
 
@@ -967,15 +990,15 @@ class TestStop:
         spawn = rt.spawn
 
         def refuses_workers(
-            fn: Any, *args: Any, process: bool = False, **kw: Any
+            fn: Any, *args: Any, target: Target | None = None, **kw: Any
         ) -> Any:
-            if process:  # a worker: refused as a runtime shutting down does
+            if target is Target.ISOLATED:  # a worker: refused as by a shutdown
                 raise NotRunningError("runtime is not running")
-            return spawn(fn, *args, process=process, **kw)
+            return spawn(fn, *args, target=target, **kw)
 
         monkeypatch.setattr(rt, "spawn", refuses_workers)
         with pytest.raises(StoppedError):  # its own worker: started by _submit() alone
-            sched.spawn(pid, process=True).wait(DUE)
+            sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
         assert "scheduler failed" not in warned
 
     def test_a_policys_refusal_is_its_failure_not_a_stop(
@@ -1034,13 +1057,15 @@ class TestStop:
     # A stopped scheduler's running job ends its Task with what its function
     # did once it was told to stop: the cases below
 
-    @pytest.mark.parametrize("process", [False, True], ids=["shared", "dedicated"])
+    @pytest.mark.parametrize(
+        "target", [Target.GLOBAL, Target.ISOLATED], ids=["shared", "dedicated"]
+    )
     def test_stop_gives_the_result_of_a_function_that_returns(
-        self, rt: Runtime, process: bool
+        self, rt: Runtime, target: Target
     ) -> None:
         sched, owner = owned(rt)
         report: Chan[int] = Chan(None)
-        task = sched.spawn(until_stopped, report, process=process)
+        task = sched.spawn(until_stopped, report, target=target)
         drain(report, 1)
         owner.cancel()
         assert task.wait(DUE) is True  # until_stopped() returns its token's wait
@@ -1135,7 +1160,7 @@ class TestStop:
             sched, owner = owned(quick)
             report: Chan[int] = Chan(None)
             returning = sched.spawn(until_stopped, report)
-            sched.spawn(spins, report, process=True)  # on a worker of its own
+            sched.spawn(spins, report, target=Target.ISOLATED)  # on a worker of its own
             drain(report, 2)
             assert len(sched.load().workers) == 2
             owner.cancel()
@@ -1183,7 +1208,13 @@ class TestStop:
         jobs left, as stopped: none waits on an end nobody will report. It is
         logged: nothing waits for the serving task, to see it there."""
 
+        gate: Chan[None] = Chan(0)
+
         class FailsDraining(Scheduler):
+            def _shut_down(self, error: BaseException) -> None:  # Private
+                super()._shut_down(error)
+                gate.close()  # the job's end comes after it, while draining
+
             def _on(self, event: Any) -> None:  # Private: each worker event
                 if self._down:
                     raise ValueError("drain failed")
@@ -1191,7 +1222,7 @@ class TestStop:
 
         sched = FailsDraining(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
-        task = sched.spawn(until_stopped, report)
+        task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
         rt.shutdown(timeout=DUE)
         with pytest.raises(StoppedError):

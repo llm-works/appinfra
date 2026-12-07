@@ -30,14 +30,14 @@ from .base import _Runtime
 from .child import _ChildRuntime
 from .process import _ProcessTask
 from .shutdown import IO_STOP_FLOOR
-from .task import _Task
+from .task import Target, _Task
 
 
 @final
 class Runtime(_Runtime):
     """Runs tasks: spawn() calls a function once and returns its Task. An
     async function runs on the runtime's event loop, any other on a thread
-    of its own, either in a process of its own with ``process=True``.
+    of its own, either in a process of its own with ``target=Target.ISOLATED``.
 
     Inside a task, ``this_task()`` gives its id, name, token and logger.
     shutdown() tells every task to stop, waits, and hard-stops those still
@@ -92,12 +92,12 @@ class Runtime(_Runtime):
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         token: StopToken,
-        process: bool,
+        target: Target,
         derive_lg: str | None,
     ) -> _Task:
-        """The task that calls *fn*: in a process if *process*, else as _Runtime's."""
-        if not process:
-            return super()._task_for(task_id, name, fn, args, token, False, derive_lg)
+        """The task that calls *fn*: in a process if ISOLATED, else as _Runtime's."""
+        if target is not Target.ISOLATED:
+            return super()._task_for(task_id, name, fn, args, token, target, derive_lg)
         assert self._io is not None  # started: spawn() checked it
         return _ProcessTask(
             self._lg,
