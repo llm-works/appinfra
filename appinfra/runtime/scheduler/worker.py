@@ -36,6 +36,9 @@ Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None]
 READY = "ready"  # (READY, worker id): it takes jobs from now on
 DONE = "done"  # (DONE, job id, result, error)
 
+# What a job's Task sends the serving task, in the scheduling process
+LOST = "lost"  # (LOST, job id): it was lost, and its job runs on
+
 # What the scheduling process sends a worker on its control Chan, each with
 # what it is about. An async job comes on the worker's lane instead, to its
 # runners on the loop
@@ -119,6 +122,8 @@ class _Worker:
         self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
+        # Those of its jobs that were lost and run on: they keep their slots
+        self.lost: set[int] = set()
         self.ready = False
         self.retiring = False
         self.idle_since: float | None = None

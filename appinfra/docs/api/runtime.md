@@ -955,10 +955,14 @@ if __name__ == "__main__":
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
   `StoppedError`
 - `kill()` on a job's `Task` hard-stops that one job in its worker, as it does a task of its
-  kind: an interruption for a coroutine function; a plain function is declared lost in its
-  worker, with a warning, and runs on until it returns. A `process=True` job has its worker
-  killed. A job no worker has yet ends at once. The `Task` ends once the function has, and a
-  shared worker is never killed for one job
+  kind: an interruption for a coroutine function; a plain function is told. A `process=True`
+  job has its worker killed. A job no worker has yet ends at once. The `Task` ends once the
+  function has
+- a job still running a second after its kill is [lost](#the-task-handle): its `Task` ends with
+  a `TaskLostError`, and a `job lost` warning is logged. The job keeps its slot, and its worker
+  takes no more jobs: it ends the other jobs it has, and is killed once the lost ones are all it
+  still runs, at once if there is no other. A `done` channel then hears how the job ended after
+  all: with its function's outcome, or with its worker
 - `load()` is a `SchedulerLoad` snapshot: the jobs queued per lane, and each worker's load
 
 A job's function is pickled to its worker by name: it is defined at module level, and `spawn()`
