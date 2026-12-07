@@ -7,6 +7,8 @@ and the TaskDone sent on its done channel."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import time
 from typing import Any
 
 from ..chan import Chan, ClosedError
@@ -36,7 +38,8 @@ def _done(t: _Task) -> TaskDone:
 
 def _late(t: _Task) -> TaskDone:
     """How the call of *t*, lost before, ended after all: for its done channel."""
-    return TaskDone(t.id, t.name, t.result, _call_error(t))
+    overdue = time.monotonic() - t.lost_at
+    return TaskDone(t.id, t.name, t.result, _call_error(t), overdue)
 
 
 def _error(t: _Task) -> BaseException | None:
@@ -61,7 +64,7 @@ def _snapshot(end: TaskDone) -> TaskDone:
         copy: TaskDone = _copied(end)
     except Exception as e:
         error = RuntimeError(f"task {end.task_id} ended unpicklable: {e!r}")
-        return TaskDone(end.task_id, end.name, None, error)
+        return dataclasses.replace(end, result=None, error=error)
     return copy
 
 

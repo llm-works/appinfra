@@ -36,7 +36,7 @@ class ProcessExitError(Exception):
 class TaskLostError(Exception):
     """A task was still running after its hard stop, and the runtime let go
     of it: what Task.wait() raises for it, and its TaskDone carries. Its
-    function runs on, and nothing it does reaches the runtime."""
+    function runs on, and the runtime waits for it no more."""
 
     def __init__(self, task_id: int) -> None:
         super().__init__(task_id)  # in args: pickling passes it back

@@ -173,13 +173,14 @@ class TaskDone:
     *result* is what its call returned; *error*, what wait() would raise: what
     the call raised, or StoppedError when its stop ended it without a result.
     A lost task's has a TaskLostError; if its call ends after all, *done* gets
-    a second one, with how.
+    a second one, with how, and *overdue* set: the seconds since the loss.
     """
 
     task_id: int
     name: str | None
     result: Any
     error: BaseException | None
+    overdue: float | None = None
 
 
 class TaskKind(enum.Enum):
@@ -226,8 +227,6 @@ class _TaskOps(Protocol):
     ) -> Callable[[], None]: ...
 
     def _detach(self, t: _Task) -> None: ...
-
-    def _lose(self, t: _Task) -> bool: ...
 
     def _kill(self, t: _Task) -> None: ...
 
@@ -278,6 +277,7 @@ class Task:
                 event loop (await the task there) or the task's own thread.
             TimeoutError: If the task is still running after *timeout*.
             StoppedError: If the task was stopped before it returned.
+            TaskLostError: If the task is lost: see lost.
             BaseException: Whatever the task's function raised.
         """
         return self._rt._wait(self._t, timeout)
@@ -363,11 +363,11 @@ class Task:
 
         The task stays waited for as before, where spawn()'s *done* detaches
         it. *fn* runs on the thread the task ends on, or the caller's if it
-        has ended, and must not block; an exception it raises is logged, but
-        on the main thread, for a task that has ended already, one that is
-        not an Exception (KeyboardInterrupt) is raised to the caller. A
-        lost task has ended: *fn* gets its TaskLostError, on the thread that
-        lost it. Unregistering as the task ends may come too late to stop the call.
+        has ended, and must not block. A lost task has ended: *fn* gets its
+        TaskLostError, on the thread that lost it. An exception it raises is
+        logged; on the main thread, one that is not an Exception
+        (KeyboardInterrupt) is raised there, by on_end() or the call that lost
+        the task. Unregistering as the task ends may come too late to stop the call.
         """
         return self._rt._tell_end(self._t, fn)
 
@@ -451,11 +451,14 @@ class _Task(ABC):
         "stopped",
         "ended",
         "lost",
+        "lost_at",
+        "lost_told",
         "returned",
         "detached",
         "wakes",
-        "seats",
+        "on_returned",
         "done_chan",
+        "done_on_loop",
         "__weakref__",  # its context's _Running holds it weakly
     )
 
@@ -464,6 +467,9 @@ class _Task(ABC):
 
     # What this kind of task runs as; each kind sets its own
     kind: TaskKind
+
+    # When it was lost, in monotonic seconds; set only then
+    lost_at: float
 
     def __init__(
         self,
@@ -476,15 +482,14 @@ class _Task(ABC):
         token: StopToken,
     ) -> None:
         """Initialize task; *on_end* is called once the call has ended."""
-        self.id, self.name, self.token = task_id, name, token
-        self._on_end = on_end
+        self.id, self.name, self.token, self._on_end = task_id, name, token, on_end
         # Until the call takes them (_take_call())
         self._fn: Callable[..., Any] | None = fn
         self._args = args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
-        context = TaskContext(task_id, name, lg, token)
-        self._context.run(_current.set, _Running(context, weakref.ref(self)))
+        running = _Running(TaskContext(task_id, name, lg, token), weakref.ref(self))
+        self._context.run(_current.set, running)
         # The outcome
         self.result: Any = None
         self.exception: BaseException | None = None
@@ -493,7 +498,7 @@ class _Task(ABC):
         self.stopped = False
         # The runtime's
         self.ended = False  # the task has ended: its call has, or it is lost
-        self.lost = False  # still running after its hard stop
+        self.lost = self.lost_told = False  # running after its hard stop; reported so
         self.returned = False  # the call itself has ended, lost or not
         self.detached = False  # nobody waits: a failure is logged or sent
         # What is called as the task ends: its end hooks, before it is marked
@@ -501,10 +506,12 @@ class _Task(ABC):
         # by the first, as most tasks have none
         self.wakes: list[Callable[[], None]] | None = None
         # What is called once the call itself has ended: a lost task keeps
-        # its seat in what limits how many run, until then
-        self.seats: list[Callable[[], None]] | None = None
+        # its slot in what limits how many run, until then
+        self.on_returned: list[Callable[[], None]] | None = None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None
+        # The loop was left to send the end, which found the Chan full
+        self.done_on_loop = False
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""

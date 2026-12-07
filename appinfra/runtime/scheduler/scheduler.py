@@ -26,7 +26,7 @@ from ..core.runtime import Runtime
 from ..core.task import Task, TaskDone
 from ..core.uninterrupted import uninterrupted
 from ..current import _current_token
-from ..errors import NotRunningError, StoppedError, TaskLostError
+from ..errors import NotRunningError, StoppedError
 from ..stop import StopToken
 from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
@@ -161,13 +161,13 @@ class Scheduler:
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         job = _Job(next(self._job_ids), fn, args, lane, process, suffix)
         task = self._rt.spawn(self._run, job, name=name, token=token, done=done)
-        task.on_end(functools.partial(self._task_ended, job.id))
+        task.on_end(functools.partial(self._task_ended, task, job.id))
         return task
 
-    def _task_ended(self, jid: int, end: TaskDone) -> None:
-        """Job *jid*'s Task ended, on any thread: one that was lost is the
+    def _task_ended(self, task: Task, jid: int, _: TaskDone) -> None:
+        """*task*, job *jid*'s, ended, on any thread: one that was lost is the
         serving task's to act on."""
-        if isinstance(end.error, TaskLostError):
+        if task.lost:
             with contextlib.suppress(ClosedError):  # drained: no worker is left
                 self._events.send((LOST, jid), timeout=0)
 
@@ -436,11 +436,6 @@ class Scheduler:
         """Free job *jid*'s slot and end its Task with the outcome."""
         job = self._jobs.get(jid)
         if job is None:
-            return
-        if isinstance(error, TaskLostError):
-            # Lost in its worker, where it runs on: its Task, killed for that,
-            # is lost by the runtime, and ends with the function or the worker
-            self._job_lost(jid)
             return
         if self._down_error is not None and isinstance(error, _STOPS):
             error = self._down_error

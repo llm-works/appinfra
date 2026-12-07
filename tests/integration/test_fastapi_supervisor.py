@@ -7,6 +7,7 @@ ending as the test tells it."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
@@ -171,6 +172,35 @@ class TestStart:
             supervisor.start(DUE)
         with pytest.raises(TimeoutError):
             runs.launched.recv(timeout=0)
+
+
+class TestStop:
+    @pytest.fixture
+    def release(self) -> Iterator[threading.Event]:
+        """Ends the test's deaf run."""
+        event = threading.Event()
+        yield event
+        event.set()
+
+    def test_a_run_lost_to_it_fails_it_once(
+        self, rt: Runtime, release: threading.Event
+    ) -> None:
+        """Nothing is left to stop for a later one: the run was killed, and
+        the runtime has given up on it."""
+
+        def deaf(events: Chan[Any]) -> None:
+            events.send(8001)
+            release.wait(DUE)
+
+        def launch(events: Chan[Any]) -> Task:
+            return rt.spawn(deaf, events, name="run", done=events)
+
+        supervisor = Supervisor(rt.lg, rt, "srv", launch, Restarts(True, 0, 0.0))
+        supervisor.start(DUE)
+        with pytest.raises(TimeoutError, match="run: still running after its kill"):
+            supervisor.stop(0)
+        supervisor.stop(DUE)
+        assert supervisor.task is None and not supervisor.running
 
 
 class TestRestarts:

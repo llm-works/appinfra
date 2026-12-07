@@ -204,7 +204,7 @@ if __name__ == "__main__":
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
-| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block; an exception it raises is logged, but on the main thread, for a task that has ended already, one that is not an `Exception` (`KeyboardInterrupt`) is raised to the caller. A lost task (`t.lost`) has ended: `fn` gets its `TaskLostError`, on the thread that lost it. Unregistering as the task ends may come too late to stop the call |
+| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block. A lost task (`t.lost`) has ended: `fn` gets its `TaskLostError`, on the thread that lost it. An exception `fn` raises is logged; on the main thread, one that is not an `Exception` (`KeyboardInterrupt`) is raised there, by `on_end()` or the call that lost the task. Unregistering as the task ends may come too late to stop the call |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -226,6 +226,7 @@ How a wait ends:
 | returned | returns the result |
 | raised | raises that exception |
 | was stopped before it returned | raises `StoppedError` |
+| is lost (`t.lost`) | raises `TaskLostError` |
 | is still running after `timeout` | raises `TimeoutError` (`asyncio.wait_for` bounds an `await`) |
 
 `join()` and `ajoin()` wait for the end alone and say whether it came, which makes a deadline of
@@ -447,16 +448,17 @@ for _ in urls:
 
 `error` is what `wait()` would raise: the exception, or `StoppedError` for a stop. Each task
 sends one end. A [lost](#the-task-handle) task's carries a `TaskLostError`, and one more follows
-if its function returns after all: a loop that counts ends counts that task's first only. The
-ending task never waits for room: an end that finds the channel full is sent from the loop once
+if its function returns after all. That one alone has `overdue` set, the seconds since the loss:
+a loop that counts ends skips it, `if end.overdue is not None: continue`.
+
+The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `shutdown()` waits for the ends still
-on their way, for the rest of its timeout; one still waiting then is dropped, so a channel
-nobody receives on any more is closed first. A Chan in the runtime's own process gets the end as
-is, its result the object the
-task returned. A Chan homed in another process, through a child's proxy of it, gets the end as it
-was when the task ended; an end that does not survive a pickle round trip arrives with a
-`RuntimeError` naming why, in place of its result and error. A child's own runtime can report
-its tasks' ends this way on a Chan of the parent.
+on their way, for the rest of its timeout; one still waiting then is dropped, with a warning, so a
+channel nobody receives on any more is closed first. A Chan in the runtime's own process gets the
+end as is, its result the object the task returned. A Chan homed in another process, through a
+child's proxy of it, gets the end as it was when the task ended; an end that does not survive a
+pickle round trip arrives with a `RuntimeError` naming why, in place of its result and error. A
+child's own runtime can report its tasks' ends this way on a Chan of the parent.
 
 ### Stopping
 
@@ -806,8 +808,9 @@ def versions_of(names: list[str]) -> list[str]:
   `this_task()` that stop reaches the tasks, and the wait gives what they end with: a task that
   returns on its stop gives its result
 - the first task to fail cancels the others as it ends, not at `wait()`, which raises its error
-  once all have ended; `spawn()` raises `RuntimeError` from then on. A task that was stopped is
-  no failure: the wait raises its `StoppedError` if nothing failed
+  once all have ended; `spawn()` raises `RuntimeError` from then on. A task that was stopped or
+  lost is no failure: the others run on, and the wait raises its `StoppedError` or
+  `TaskLostError` if nothing failed
 - a task the spawner refuses to start fails that `spawn()`, not the group
 
 A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
@@ -1111,7 +1114,7 @@ scheduler's decisions alone.
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
-| `TaskDone` | `(task_id, name, result, error)`, sent on `done` and given to `Task.on_end()`'s function |
+| `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` and given to `Task.on_end()`'s function |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |

@@ -12,7 +12,7 @@ import time
 import traceback
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -1428,6 +1428,23 @@ class TestSpawnHooks:
         with pytest.raises(TimeoutError):
             done.recv(timeout=0)
 
+    def test_the_ends_a_shutdown_gives_up_on_are_logged(self):
+        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt.start()
+        for _ in range(3):
+            assert rt.spawn(int, done=done).join(5.0)
+        assert _wait_until(lambda: len(rt._sending) == 2)  # Private: for room
+        rt.shutdown(0)
+        assert lg.warning.mock_calls == [
+            call("task ends not delivered", extra={"count": 2})
+        ]
+
+    def test_a_shutdown_that_delivers_every_end_logs_nothing(self):
+        done = Chan[TaskDone](1)
+        with Runtime(lg := MagicMock()) as rt:
+            assert rt.spawn(int, done=done).join(5.0)
+        assert lg.warning.mock_calls == []
+
     def test_stop_sends_the_end_of_each_task_it_ends(self):
         parked, waits = Parked(), WaitsForStop()
         done = Chan[TaskDone](2)
@@ -1760,7 +1777,7 @@ class TestFlush:
         """It ended as it was given up on: it is not flagged, and nothing is logged."""
         t = rt.spawn(lambda: None)  # a plain function: on a thread
         assert t.join(5.0)
-        assert t._rt._lose(t._t) is False  # Private: the runtime's lose step
+        rt._lose(t._t)  # Private: the runtime's lose step
         assert not t.lost
         rt.lg.warning.assert_not_called()
 
@@ -2071,17 +2088,15 @@ class TestStop:
         loop_waits: list[float | None] = []
         with FakeClock(modules=STOP_CLOCKS) as clock:
 
-            def thread_join(task: _ThreadTask, timeout: float | None = None) -> bool:
+            def ends_within(task: _ThreadTask | _LoopTask, timeout: float) -> bool:
+                if isinstance(task, _LoopTask):
+                    loop_waits.append(timeout)
+                    return True
                 thread_waits.append(timeout)
-                clock.sleep(timeout or 0.0)
+                clock.sleep(timeout)
                 return False  # still running: the budget is used up
 
-            def loop_join(task: _LoopTask, timeout: float | None = None) -> bool:
-                loop_waits.append(timeout)
-                return True
-
-            monkeypatch.setattr(_ThreadTask, "join", thread_join)
-            monkeypatch.setattr(_LoopTask, "join", loop_join)
+            monkeypatch.setattr(rt, "_ends_within", ends_within)  # Private: the wait
             try:
                 rt.shutdown(timeout=1.0)
             finally:

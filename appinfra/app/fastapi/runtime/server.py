@@ -336,16 +336,17 @@ class Server:
         Gracefully stop the server.
 
         Stops the subprocess and waits up to ``timeout`` for it to exit; one
-        still running then is killed, and waited for up to 5s more. A runtime
-        of the server's own is stopped too; a given one keeps running.
+        still running then is killed, and waited for up to the runtime's
+        kill_timeout more. A runtime of the server's own is stopped too; a
+        given one keeps running.
 
         Args:
             timeout: Seconds to wait for graceful shutdown
 
         Raises:
             ValueError: If *timeout* is negative, before anything is stopped.
-            TimeoutError: If the subprocess outlived its kill. In a given
-                runtime the server keeps it, and a later stop() tries again.
+            TimeoutError: If the subprocess outlived its kill. It is lost: a
+                later stop() has none to stop.
             RuntimeError: In a coroutine, before anything is stopped: run it
                 with asyncio.to_thread() there
         """

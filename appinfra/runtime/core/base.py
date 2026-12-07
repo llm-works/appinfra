@@ -280,9 +280,12 @@ class _Runtime:
         """Task._when_returned(): call *fn* once *t*'s call itself has ended."""
         with self._lock:
             if not t.returned:
-                if t.seats is None:
-                    t.seats = []
-                t.seats.append(fn)
+                if t.on_returned is None:
+                    t.on_returned = []
+                t.on_returned.append(fn)
+                return
+            if not t.lost and not t.ended:  # as _on_end() queues them
+                t.wakes = [*(t.wakes or ()), fn]
                 return
         fn()
 
@@ -291,8 +294,8 @@ class _Runtime:
 
         def tell() -> None:
             # Whatever user code raises is kept from the wakes and the TaskDone
-            # that follow it. On the main thread, where only a task that has
-            # ended already is told, an interrupt is the caller's to see
+            # that follow it. On the main thread, told by on_end() itself or by
+            # what lost the task, an interrupt is the caller's to see
             try:
                 fn(_done(t))
             except Exception as e:
@@ -339,19 +342,23 @@ class _Runtime:
         then: its done channel alone hears how the call ended after all."""
         with self._lock:
             self._tasks.pop(t.id, None)
-            lost, t.returned = t.lost, True
-            seats, t.seats = t.seats or [], None
-            if not lost and seats:
-                # As end hooks, after those registered: what a freed seat lets
+            lost, told, t.returned = t.lost, t.lost_told, True
+            on_returned, t.on_returned = t.on_returned or [], None
+            if not lost and on_returned:
+                # As end hooks, after those registered: what a freed slot lets
                 # run finds what they recorded. Before the end is seen
-                t.wakes = [*(t.wakes or ()), *seats]
+                t.wakes = [*(t.wakes or ()), *on_returned]
         if not lost:
             self._report_end(t)
             return
-        for free in seats:
-            self._call_end_hook(t, free)
-        if t.done_chan is not None:
-            self._send_done(t.done_chan, _late(t))
+        for fn in on_returned:
+            self._call_end_hook(t, fn)
+        if told:  # else _lose() sends it, after the loss
+            self._send_late(t)
+
+    def _send_late(self, t: _Task) -> None:
+        """Send how the call of *t*, lost and told so, ended after all."""
+        self._send_done(t, _late(t))
         t.result = t.exception = t.exception_tb = None  # the task keeps neither
 
     def _report_end(self, t: _Task) -> None:
@@ -369,8 +376,8 @@ class _Runtime:
                 interrupt = interrupt or e
         if detached and t.done_chan is None:
             self._log_failure(t)
-        elif detached and t.done_chan is not None:
-            self._send_done(t.done_chan, _done(t))
+        elif detached:
+            self._send_done(t, _done(t))
         if interrupt is not None:
             raise interrupt
 
@@ -404,17 +411,24 @@ class _Runtime:
             extra={"task_id": t.id, "task_name": t.name, "exception": error},
         )
 
-    def _send_done(self, chan: Chan[TaskDone], end: TaskDone) -> None:
-        """Send *end* without waiting: a full channel gets it from the loop."""
+    def _send_done(self, t: _Task, end: TaskDone) -> None:
+        """Send *end* on *t*'s done channel, if it has one, without waiting: a
+        full one gets it from the loop, as it does any end after that one."""
+        chan = t.done_chan
+        if chan is None:
+            return
         if isinstance(chan, _ChanProxy):
             self._send_on_loop(chan, _snapshot(end))
             return
-        try:
-            chan.send(end, timeout=0)
-        except TimeoutError:
-            self._send_on_loop(chan, end)
-        except ClosedError:
-            pass  # nobody receives any more
+        if not t.done_on_loop:
+            try:
+                chan.send(end, timeout=0)
+                return
+            except ClosedError:
+                return  # nobody receives any more
+            except TimeoutError:
+                t.done_on_loop = True
+        self._send_on_loop(chan, end)
 
     def _send_on_loop(self, chan: Chan[TaskDone], end: TaskDone) -> None:
         """Send *end* from the loop, once *chan* has room."""
@@ -437,7 +451,7 @@ class _Runtime:
 
     def _drain_sends(self, deadline: float) -> None:
         """Wait until *deadline*, and SEND_FLOOR seconds at least, for the ends
-        the loop is still sending: its stop would cancel them."""
+        the loop is still sending: its stop cancels those left, logged here."""
         try:
             loop = self._host.loop
         except RuntimeError:
@@ -460,6 +474,9 @@ class _Runtime:
 
         loop.call_soon_threadsafe(watch)
         drained.wait(max(SEND_FLOOR, deadline - time.monotonic()))
+        left = len(self._sending)
+        if left:
+            self._lg.warning("task ends not delivered", extra={"count": left})
 
     def _log_failure(self, t: _Task) -> None:
         """Log the failure of a task nobody waits for."""
@@ -489,31 +506,52 @@ class _Runtime:
             raise ValueError(f"timeout must not be negative: {timeout}")
         with self._lock:
             told = [t for t in self._tasks.values() if t.token.is_set()]
-        self._flush(told, time.monotonic() + timeout)
+        interrupt = self._flush(told, time.monotonic() + timeout)
+        if interrupt is not None:
+            try:
+                raise interrupt
+            finally:
+                del interrupt  # its traceback holds this frame
 
     async def aflush(self, timeout: float | None = None) -> None:
         """flush(), on any event loop, which runs meanwhile."""
         await asyncio.to_thread(self.flush, timeout)
 
-    def _flush(self, told: list[_Task], deadline: float) -> None:
+    def _flush(self, told: list[_Task], deadline: float) -> BaseException | None:
         """Wait until *deadline* for *told*, then hard-stop those still running:
         one still running the config's kill_timeout later is lost, a thread at
-        once."""
-        # One lost meanwhile, by a kill, is not waited for either
-        late = [t for t in _unjoined(told, deadline) if not t.lost]
+        once. Returns the first interrupt an end function raised as one was."""
+        # One lost meanwhile, by a kill, has ended: it is not waited for either
+        late = _unjoined(told, deadline, self._ends_within)
         for t in late:
             t.hard_stop()
         threads = [t for t in late if t.kind is TaskKind.THREAD]
         others = [t for t in late if t.kind is not TaskKind.THREAD]
-        left = _unjoined(others, time.monotonic() + self._config.kill_timeout)
+        killed_by = time.monotonic() + self._config.kill_timeout
+        left = _unjoined(others, killed_by, self._ends_within)
         for t in others:
             if t not in left and not t.lost:
                 self._lg.warning(
                     "task ended by its hard stop",
                     extra={"task_id": t.id, "task_name": t.name},
                 )
-        for t in [*threads, *left]:
-            self._lose(t)
+        return self._lose_each([*threads, *left])
+
+    def _ends_within(self, t: _Task, timeout: float) -> bool:
+        """Block up to *timeout* seconds until *t* has ended, or is lost; False
+        if it has not."""
+        return self._block(t, t.ended, timeout)
+
+    def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
+        """Lose each of *tasks*; returns the first exception one raised, an
+        interrupt from an end function, None if none did."""
+        interrupt: BaseException | None = None
+        for t in tasks:
+            try:
+                self._lose(t)
+            except BaseException as e:
+                interrupt = interrupt or e
+        return interrupt
 
     def _kill_after(self, t: _Task, timeout: float) -> None:
         """Task._kill_after(): kill *t* if still running *timeout* seconds on,
@@ -538,27 +576,29 @@ class _Runtime:
         """Task.kill(): hard-stop *t*. One still running the config's
         kill_timeout later is lost; a thread, which nothing ends, at once."""
         t.hard_stop()
-
-        def lose() -> None:
-            self._lose(t)
-
         if t.kind is TaskKind.THREAD:
-            lose()
+            self._lose(t)
         else:  # once rt-io has stopped, shutdown() loses it
+            lose = functools.partial(self._lose, t)
             self._unless_ended(t, self._config.kill_timeout, lose)
 
-    def _lose(self, t: _Task) -> bool:
+    def _lose(self, t: _Task) -> None:
         """Declare *t*, still running after its hard stop, lost: it has ended
         for the runtime, with a TaskLostError, and its call is left running.
-        False for one that ended meanwhile, or is lost already."""
+        Not one that ended meanwhile, or is lost already."""
         with self._lock:
             if self._tasks.pop(t.id, None) is not t:
-                return False
-            t.lost = True
+                return
+            t.lost, t.lost_at = True, time.monotonic()
         self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
         t.token.detach()  # stopped by now: its parent's tree lets go of it
-        self._report_end(t)
-        return True
+        try:
+            self._report_end(t)
+        finally:  # whatever it raises: an end function's Ctrl-C
+            with self._lock:
+                t.lost_told, returned = True, t.returned
+            if returned:  # meanwhile
+                self._send_late(t)
 
     # -- shutdown -----------------------------------------------------------
 
@@ -586,7 +626,8 @@ class _Runtime:
         interrupt: BaseException | None = None
         try:
             interrupt = self._stop_tokens(running)
-            self._flush(running, deadline)
+            losing = self._flush(running, deadline)
+            interrupt = interrupt or losing
             self._drain_sends(deadline)
         finally:
             # A second shutdown() returns at once: the runtime is closed

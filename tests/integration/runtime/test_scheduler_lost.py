@@ -24,10 +24,13 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    StoppedError,
     TaskDone,
     TaskLostError,
+    this_task,
 )
-from appinfra.runtime.scheduler.worker import DONE
+from appinfra.runtime.core.task import _running
+from appinfra.runtime.scheduler.worker import LOST
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -74,10 +77,11 @@ def pid() -> int:
 
 def deaf(report: Chan[int], gate: Chan[None]) -> str:
     """Report this worker's pid, then wait for the gate to close, in an empty
-    context: its stop does not end the wait."""
-    report.send(os.getpid(), timeout=DUE)
+    context: its stop ends neither."""
+    empty = contextvars.Context()
+    empty.run(report.send, os.getpid(), DUE)
     with contextlib.suppress(ChanClosedError):
-        contextvars.Context().run(gate.recv, DUE)
+        empty.run(gate.recv, DUE)
     return "late"
 
 
@@ -89,11 +93,62 @@ async def aheld(report: Chan[int], gate: Chan[None]) -> int:
 
 
 async def swallows(report: Chan[int]) -> None:
-    """Report this worker's pid, then swallow every interruption, for ever."""
-    await report.asend(os.getpid(), timeout=DUE)
+    """Report this worker's pid, and swallow every interruption, for ever."""
+    # The send too: its kill can come as the pid has arrived, before it returns
+    with contextlib.suppress(asyncio.CancelledError, StoppedError):
+        await report.asend(os.getpid(), timeout=DUE)
     while True:
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.Event().wait()
+
+
+async def adeaf(report: Chan[int], gate: Chan[None]) -> str:
+    """deaf(), on the worker's loop: it swallows every interruption, and waits
+    to be lost there too, which signals nothing."""
+    running = _running()  # Private
+    assert running is not None
+    wait = gate.arecv(timeout=DUE)
+    closed = asyncio.create_task(wait, context=contextvars.Context())
+    with contextlib.suppress(asyncio.CancelledError, StoppedError):
+        await report.asend(os.getpid(), timeout=DUE)
+    while not (closed.done() and running.task().lost):
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0.01)
+    assert isinstance(closed.exception(), ChanClosedError)
+    return "late"
+
+
+def waits(entered: threading.Event, release: threading.Event) -> None:
+    """Wait for *release*, whatever its token says."""
+    entered.set()
+    release.wait(DUE)
+
+
+def loses_a_task(report: Chan[int]) -> None:
+    """Report this worker's pid and a task's id, then kill that task, which
+    is lost, and raise its TaskLostError."""
+    entered, release = threading.Event(), threading.Event()
+    task = this_task().spawn(waits, entered, release)
+    try:
+        assert entered.wait(DUE)
+        report.send(os.getpid(), timeout=DUE)
+        report.send(task.id, timeout=DUE)
+        task.kill().wait(DUE)
+    finally:
+        release.set()
+
+
+async def aloses_a_task(report: Chan[int]) -> None:
+    """loses_a_task(), on the worker's loop."""
+    entered, release = threading.Event(), threading.Event()
+    task = this_task().spawn(waits, entered, release)
+    try:
+        assert await asyncio.to_thread(entered.wait, DUE)
+        await report.asend(os.getpid(), timeout=DUE)
+        await report.asend(task.id, timeout=DUE)
+        await task.kill()
+    finally:
+        release.set()
 
 
 def until(predicate: Callable[[], bool]) -> None:
@@ -156,8 +211,14 @@ class TestASyncJobLost:
         assert other.wait(DUE) == worker_pid
         until(lambda: worker.id not in sched._workers)  # Private
 
-    def test_its_done_channel_hears_how_its_function_ended_after_all(
-        self, rt: Runtime, gate: Chan[None]
+
+class TestALostJobWhoseFunctionReturnsAfterAll:
+    @pytest.mark.parametrize("job", [deaf, adeaf])
+    def test_its_done_channel_hears_how(
+        self,
+        rt: Runtime,
+        gate: Chan[None],
+        job: Callable[[Chan[int], Chan[None]], object],
     ) -> None:
         """Its worker is kept by another job, so the function can return."""
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
@@ -165,13 +226,15 @@ class TestASyncJobLost:
         done: Chan[TaskDone] = Chan(2)
         other_gate: Chan[None] = Chan(None)
         other = sched.spawn(aheld, report, other_gate)
-        task = sched.spawn(deaf, report, gate, done=done)
+        task = sched.spawn(job, report, gate, done=done)
         report.recv(timeout=DUE), report.recv(timeout=DUE)
         try:
             assert task.kill().join(DUE)
             assert isinstance(done.recv(timeout=DUE).error, TaskLostError)
             gate.close()
-            assert done.recv(timeout=DUE) == TaskDone(task.id, None, "late", None)
+            end = done.recv(timeout=DUE)
+            assert end.task_id == task.id and end.error is None
+            assert end.result == "late" and end.overdue is not None
         finally:
             other_gate.close()
         other.wait(DUE)
@@ -206,6 +269,22 @@ class TestAnAsyncJobLost:
         assert sched.spawn(pid).wait(DUE) != worker_pid
 
 
+class TestAJobThatRaisesATasksLostError:
+    @pytest.mark.parametrize("job", [loses_a_task, aloses_a_task])
+    def test_it_is_the_jobs_own_error(
+        self, rt: Runtime, job: Callable[[Chan[int]], object]
+    ) -> None:
+        """The job has ended, and was not lost: its worker runs on."""
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(job, report)
+        worker_pid, lost_id = report.recv(timeout=DUE), report.recv(timeout=DUE)
+        with pytest.raises(TaskLostError, match=f"task {lost_id} "):
+            task.wait(DUE)
+        assert not task.lost
+        assert sched.spawn(pid).wait(DUE) == worker_pid
+
+
 class TestALossTheWorkerReports:
     def test_it_retires_the_worker_as_one_seen_here_does(
         self, patient_rt: Runtime, gate: Chan[None]
@@ -218,7 +297,7 @@ class TestALossTheWorkerReports:
         report.recv(timeout=DUE)
         (worker,) = sched._workers.values()  # Private
         (jid,) = worker.jobs
-        sched._events.send((DONE, jid, None, TaskLostError(1)))  # Private
+        sched._events.send((LOST, jid))  # Private
         until(lambda: worker.id not in sched._workers)  # Private
         assert worker.retiring and worker.lost == {jid}
         assert task.join(DUE)

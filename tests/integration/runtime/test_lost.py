@@ -11,6 +11,7 @@ import contextlib
 import pickle
 import threading
 from collections.abc import Iterator
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -23,12 +24,17 @@ from appinfra.runtime import (
     Runtime,
     Scope,
     StoppedError,
+    Task,
     TaskDone,
     TaskLostError,
 )
+from appinfra.testing import FakeClock
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 5.0
+
+# What reads the time as a task is lost, and as its call ends after all
+END_CLOCKS = ["appinfra.runtime.core.base", "appinfra.runtime.core.ends"]
 
 
 class Deaf:
@@ -138,6 +144,32 @@ class TestAThreadTaskLost:
         assert task.lost and not task.alive()
         assert isinstance(done.recv(DUE).error, TaskLostError)
 
+    @pytest.mark.parametrize("name", ["flush", "shutdown"])
+    def test_one_lost_meanwhile_is_not_waited_for(
+        self, rt: Runtime, deaf: Deaf, monkeypatch: pytest.MonkeyPatch, name: str
+    ) -> None:
+        waiting = threading.Event()
+        flush = rt._flush  # Private: what waits for the tasks told to stop
+
+        def flushes(told: list[Any], deadline: float) -> BaseException | None:
+            waiting.set()
+            return flush(told, deadline)
+
+        monkeypatch.setattr(rt, "_flush", flushes)
+        task = rt.spawn(deaf)
+        assert deaf.entered.wait(DUE)
+        task.cancel()
+        waiter = threading.Thread(target=getattr(rt, name), args=(DUE * 4,))
+        waiter.start()
+        try:
+            assert waiting.wait(DUE)
+            task.kill()
+            waiter.join(DUE)
+            assert not waiter.is_alive() and not deaf.returned.is_set()
+        finally:
+            deaf.release.set()
+            waiter.join(DUE)
+
     def test_its_done_channel_hears_how_its_call_ended_after_all(
         self, rt: Runtime, deaf: Deaf
     ) -> None:
@@ -147,10 +179,13 @@ class TestAThreadTaskLost:
         task = rt.spawn(deaf, name="deaf", done=done)
         assert deaf.entered.wait(DUE)
         task.on_end(ends.append)
-        task.kill()
-        assert isinstance(done.recv(DUE).error, TaskLostError)
-        deaf.release.set()
-        assert done.recv(DUE) == TaskDone(task.id, "deaf", "late", None)
+        with FakeClock(modules=END_CLOCKS) as clock:
+            task.kill()
+            lost = done.recv(DUE)
+            assert isinstance(lost.error, TaskLostError) and lost.overdue is None
+            clock.sleep(2.5)
+            deaf.release.set()
+            assert done.recv(DUE) == TaskDone(task.id, "deaf", "late", None, 2.5)
         assert len(ends) == 1  # told of the loss, and of nothing after
         late: list[TaskDone] = []
         task.on_end(late.append)  # at once: it has ended
@@ -177,6 +212,48 @@ class TestAThreadTaskLost:
         assert end.task_id == task.id and isinstance(end.error, OSError)
         rt.lg.warning.assert_called_once()  # "task lost": the late failure is not logged
 
+    def test_a_call_that_ends_as_it_is_lost_is_heard_after_the_loss(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """An end function lets the call end, before the loss is sent."""
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(deaf, done=done)
+        assert deaf.entered.wait(DUE)
+
+        def release(_: TaskDone) -> None:
+            deaf.release.set()
+            task._t.join(DUE)  # Private: the thread itself, until it has finished
+
+        task.on_end(release)
+        task.kill()
+        assert isinstance(done.recv(DUE).error, TaskLostError)
+        assert done.recv(DUE).result == "late"
+
+    def test_a_loss_that_waits_for_room_is_heard_before_how_its_call_ended(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """The loss is the held loop's to send, as room comes and the call ends."""
+        held, let_go = threading.Event(), threading.Event()
+
+        async def hold() -> None:
+            held.set()
+            let_go.wait(DUE)
+
+        done: Chan[TaskDone] = Chan(1)
+        done.send(TaskDone(0, None, None, None))  # full
+        task = rt.spawn(deaf, done=done)
+        rt.spawn(hold)
+        try:
+            assert deaf.entered.wait(DUE) and held.wait(DUE)
+            task.kill()
+            assert done.recv(DUE).task_id == 0  # room
+            deaf.release.set()
+            task._t.join(DUE)  # Private: the thread itself, until it has finished
+        finally:
+            let_go.set()
+        assert isinstance(done.recv(DUE).error, TaskLostError)
+        assert done.recv(DUE).result == "late"
+
     def test_without_a_done_channel_what_it_does_later_reaches_nobody(
         self, rt: Runtime, deaf: Deaf
     ) -> None:
@@ -196,6 +273,42 @@ class TestAThreadTaskLost:
         task.kill()
         assert scope.tasks == ()
         assert scope.close(DUE) is True
+
+
+class TestAnInterruptAsOneIsLost:
+    """Raised by an end function, on the main thread: the other tasks are lost
+    all the same, and it is raised after."""
+
+    @pytest.fixture
+    def tasks(self, rt: Runtime, deaf: Deaf) -> tuple[Task, Task]:
+        """Two tasks told to stop and deaf to it, the first interrupting."""
+        other = Deaf()
+        other.release = deaf.release
+        first, second = rt.spawn(deaf), rt.spawn(other)
+        assert deaf.entered.wait(DUE) and other.entered.wait(DUE)
+
+        def interrupt(_: TaskDone) -> None:
+            raise KeyboardInterrupt
+
+        first.on_end(interrupt)
+        first.cancel()
+        second.cancel()
+        return first, second
+
+    def test_in_a_flush(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
+        with pytest.raises(KeyboardInterrupt):
+            rt.flush(0)
+        assert all(task.lost and not task.alive() for task in tasks)
+
+    def test_in_a_shutdown(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
+        """Whose pending ends are still sent, too."""
+        with pytest.MonkeyPatch.context() as patch:
+            drain = MagicMock()
+            patch.setattr(rt, "_drain_sends", drain)  # Private: the wait for them
+            with pytest.raises(KeyboardInterrupt):
+                rt.shutdown(0)
+        assert all(task.lost and not task.alive() for task in tasks)
+        drain.assert_called_once()
 
 
 class TestAGroupWithALostTask:

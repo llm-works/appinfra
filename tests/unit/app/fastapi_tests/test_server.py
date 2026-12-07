@@ -360,9 +360,9 @@ class TestServerSubprocessMode:
 
         runtime_deps["runtime"].shutdown.assert_called_once()
 
-    def test_a_failed_stop_in_a_given_runtime_is_retried(self, runtime_deps):
-        """The child outlived its kill: the server keeps its supervisor, and a
-        later stop() asks it again."""
+    def test_a_stop_after_a_failed_one_in_a_given_runtime_returns(self, runtime_deps):
+        """The child outlived its kill: a later stop() asks the supervisor
+        again, which has none left to stop."""
         given = MagicMock()
         supervisor = runtime_deps["supervisor"]
         supervisor.stop.side_effect = [TimeoutError("outlived its kill"), None]

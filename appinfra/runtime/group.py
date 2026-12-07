@@ -136,8 +136,8 @@ class Group:
         Raises:
             TimeoutError: If a task is still running after *timeout*.
             RuntimeError: On an event loop's thread while a task runs.
-            BaseException: The first task's error; else a stopped task's
-                StoppedError.
+            BaseException: The first error of a task that failed; else a
+                stopped task's StoppedError, or a lost one's TaskLostError.
         """
         deadline = _deadline(timeout)
         joined = 0
