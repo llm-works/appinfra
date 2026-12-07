@@ -1208,7 +1208,13 @@ class TestStop:
         jobs left, as stopped: none waits on an end nobody will report. It is
         logged: nothing waits for the serving task, to see it there."""
 
+        gate: Chan[None] = Chan(0)
+
         class FailsDraining(Scheduler):
+            def _shut_down(self, error: BaseException) -> None:  # Private
+                super()._shut_down(error)
+                gate.close()  # the job's end comes after it, while draining
+
             def _on(self, event: Any) -> None:  # Private: each worker event
                 if self._down:
                     raise ValueError("drain failed")
@@ -1216,7 +1222,7 @@ class TestStop:
 
         sched = FailsDraining(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
-        task = sched.spawn(until_stopped, report)
+        task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
         rt.shutdown(timeout=DUE)
         with pytest.raises(StoppedError):
