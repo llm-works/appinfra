@@ -1462,6 +1462,9 @@ class TestSpawnHooks:
         rt.spawn(waits, done=done)
         assert waits.entered.wait(5.0)
         rt.shutdown(0)
+        # Out of time, it does not wait for the loop, which drops the end
+        if (loop_thread := rt._host._thread) is not None:  # Private
+            loop_thread.join(5.0)
         assert done.recv(timeout=5.0).task_id == 0
         with pytest.raises(TimeoutError):
             done.recv(timeout=0)
@@ -1503,9 +1506,9 @@ class TestSpawnHooks:
             assert done.recv(timeout=5.0).task_id == 0
             assert done.recv(timeout=5.0).task_id == t.id
         finally:
-            finish.set()
             done.close()  # the failure path: no send is left waiting
             stopper.join(10.0)
+            finish.set()  # not before: a lost task's second end could be counted
         assert not stopper.is_alive()
         assert call("task ends not delivered", extra=ANY) not in lg.warning.mock_calls
 
