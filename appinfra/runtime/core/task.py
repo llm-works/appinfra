@@ -26,8 +26,8 @@ from ..stop import StopToken
 
 
 class Spawner(Protocol):
-    """What can spawn tasks, and nothing else: a Runtime, or this_task(),
-    whose tasks derive from the calling task's token."""
+    """What can spawn tasks, and nothing else: a Runtime, this_task() or a
+    Scheduler."""
 
     def spawn(
         self,

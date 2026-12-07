@@ -56,8 +56,8 @@ def _nothing() -> None:
 class _ChildSpawner(_TokenSpawner, Protocol):
     """What a process task's child spawns on, pickled to it."""
 
-    def open(self, lg: Logger, io: IO) -> None:
-        """In the child, before the call: its logger and rt-io."""
+    def open(self, lg: Logger, io: IO, token: StopToken) -> None:
+        """In the child, before the call: its logger, rt-io and token."""
         ...
 
     def spawn_own(
@@ -389,7 +389,7 @@ def _child(
     _, token = open_child(linked)
     read_sent()
     carried, _ = lg_carry
-    spawner.open(child_lg(*carried), child_io())
+    spawner.open(child_lg(*carried), child_io(), token)
     end = functools.partial(_end, spawner)
     task_id, name, fn, args = call
     if _makes_coroutine(fn):

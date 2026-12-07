@@ -23,8 +23,9 @@ class Group:
     and the wait raises its error once all have ended.
 
     Each task is the spawner's own, returned by spawn(): on a Scope of
-    this_task(), a stop of the calling task stops them. A group keeps its tasks until it is
-    dropped: it is for a batch; a Pool, which keeps nothing, for a stream.
+    this_task(), a stop of the calling task stops them. A group keeps its
+    tasks until it is dropped: it is for a batch; a Pool, which keeps nothing,
+    for a stream.
 
     Example:
         g = Group(this_task(), limit=8)

@@ -25,7 +25,6 @@ from appinfra.runtime import (
     ChanRecv,
     Runtime,
     Scope,
-    StoppedError,
     StopToken,
     Task,
     TaskDone,
@@ -108,8 +107,8 @@ def error_group(lg: Logger, rt: Runtime) -> None:
 
 
 def cancellation_tree(lg: Logger, rt: Runtime) -> None:
-    """Cancellation tree: the tasks of a task's Scope derive from its token,
-    so cancelling it stops them all."""
+    """Cancellation tree: cancelling a task stops the tasks of its Scope, and
+    leaving the Scope's block waits for them."""
     spawned = threading.Event()
 
     def child() -> None:
@@ -118,21 +117,15 @@ def cancellation_tree(lg: Logger, rt: Runtime) -> None:
 
     def parent() -> list[Task]:
         """Spawn three children it owns, then run until stopped."""
-        scope = Scope(this_task())
-        children = [scope.spawn(child) for _ in range(3)]
-        spawned.set()
-        this_task().token.wait()
+        with Scope(this_task()) as scope:
+            children = [scope.spawn(child) for _ in range(3)]
+            spawned.set()
+            this_task().token.wait()
         return children
 
     p = rt.spawn(parent)
     spawned.wait(5.0)  # cancelled before it started, its call would be skipped
-    p.cancel()
-    children = p.wait(timeout=5.0)
-    for c in children:
-        try:
-            c.wait(timeout=5.0)
-        except StoppedError:
-            pass  # cancelled before it started: no result
+    children = p.cancel().wait(timeout=5.0)
     lg.info("children stopped with it", extra={"alive": [c.alive() for c in children]})
 
 

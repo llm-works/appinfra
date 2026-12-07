@@ -782,8 +782,8 @@ class TestParentStop:
 
 # -- a Scheduler job and the task that spawned it ------------------------------
 #
-# A job is a task as any other: its token derives from the spawning task's,
-# or from the token given to spawn().
+# A job is a task as any other: a peer of the task that spawned it, which stops
+# with that task only if spawn() is given its token.
 
 
 def returns_what_it_gets(report: Chan[Any], gate: Chan[str]) -> str:
@@ -813,7 +813,28 @@ def returns_its_own_job(
     return returns_its_job(sched, this_task().token, fn, report)
 
 
+def told_to_stop(report: Chan[Any]) -> bool:
+    """Reports once running, then: True once told to stop."""
+    report.send("running")
+    return this_task().token.wait(DUE / 3)
+
+
+def waits_for_a_task(report: Chan[Any]) -> bool:
+    """What the told_to_stop() it spawns returns: a Task's wait does not end
+    with this task's own stop."""
+    told: bool = this_task().spawn(told_to_stop, report).wait(DUE)
+    return told
+
+
 class TestSchedulerJobParent:
+    def test_the_runtimes_stop_tells_a_task_a_job_spawned(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[Any] = Chan(None)
+        job = sched.spawn(waits_for_a_task, report)
+        assert next_on(report) == "running"
+        rt.shutdown(timeout=DUE)
+        assert job.wait(0) is True
+
     def test_a_job_runs_on_when_the_task_that_spawned_it_ends(
         self, rt: Runtime
     ) -> None:

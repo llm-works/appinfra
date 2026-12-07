@@ -857,7 +857,7 @@ class TestTokens:
 
         assert t.cancel().join(5.0)
 
-        assert children[0].alive()
+        assert not children[0]._t.token.is_set()  # Private: its token, as it runs
         assert children[0].cancel().wait(timeout=5.0).is_set()
 
     def test_an_ended_task_leaves_the_token_tree(self, rt):

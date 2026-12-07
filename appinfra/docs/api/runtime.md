@@ -109,8 +109,8 @@ if __name__ == "__main__":
   child's own, made on the first spawn; `process=True` raises, as only the root runtime starts
   processes. Their ids come from the root's counter in ranges of
   [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
-  As the call ends, its tasks are told to stop and waited for, `stop_timeout` at most, before the
-  outcome goes back
+  They stop with the process task: told as it is stopped or its call ends, and then waited for,
+  `stop_timeout` at most, before the outcome goes back
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` Chan in another process too; an outcome that does not
   survive a pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
@@ -292,7 +292,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `token` | the task's `StopToken` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. With `token=this_task().token` it is told to stop when this task ends or is cancelled, and nothing waits for it to end; a `Scope` on `this_task()` does both. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. With `token=this_task().token` it is told to stop when this task ends or is cancelled, and nothing waits for it to end; a `Scope` on `this_task()` does both. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol both `Runtime` and
@@ -793,9 +793,9 @@ c.send(answer_to(request))
 ## Group
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
-most `limit` at once. The spawner is a `Runtime`, `this_task()` or a `Scheduler`; each task is
-the spawner's own. A stop of the calling task does not stop them, except on a scope of that
-task: `Group(Scope(this_task()))`.
+most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler` or a `Scope`; each
+task is the spawner's own. A stop of the calling task does not stop them, except in a scope of
+that task: `with Scope(this_task()) as scope:`, then `Group(scope)`.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -816,9 +816,9 @@ def versions_of(names: list[str]) -> list[str]:
   timeout it raises `TimeoutError`, and the tasks run on. A task spawned while it waits is
   waited for too, and a group that was waited for takes more tasks: a later wait gives every
   result again
-- the wait joins the tasks, as `Task.wait()` does: a stop of the caller does not end it. On
-  `this_task()` that stop reaches the tasks, and the wait gives what they end with: a task that
-  returns on its stop gives its result
+- the wait joins the tasks, as `Task.wait()` does: a stop of the caller does not end it. On a
+  `Scope` of `this_task()` that stop reaches the tasks, and the wait gives what they end with: a
+  task that returns on its stop gives its result
 - the first task to fail cancels the others as it ends, not at `wait()`, which raises its error
   once all have ended; `spawn()` raises `RuntimeError` from then on. A task that was stopped or
   lost is no failure: the others run on, and the wait raises its `StoppedError` or
@@ -956,13 +956,14 @@ if __name__ == "__main__":
   `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling runtime:
   `wait()`, `await`, `done=` as any. The job's logger with `derive_lg` is
   `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job is a
-  peer of the task that spawned it and runs on past it; `token=` is the token the job's derives
-  from, as for `Runtime.spawn()`, for a job to stop with that token. Its `cancel()` ends the
-  `Task` at once if no worker has the job yet (queued, or `process=True` with its worker still
-  starting): it never runs. Otherwise it tells the worker to
-  stop the job, and the `Task` ends once the job has, as any task ends with its call, and with
-  what the function did: its result, its error, or `StoppedError` if its stop ended it. A
-  `cancel()` ends no job by force, a `process=True` one included; `kill()`, below, does
+  peer of the task that spawned it and runs on past it, unless that task made the scheduler,
+  which stops with it. `token=` is the token the job's derives from, as for `Runtime.spawn()`,
+  for a job to stop with that token. Its `cancel()` ends the `Task` at once if no worker has the
+  job yet (queued, or `process=True` with its worker still starting): it never runs. Otherwise
+  it tells the worker to stop the job, and the `Task` ends once the job has, as any task ends
+  with its call, and with what the function did: its result, its error, or `StoppedError` if its
+  stop ended it. A `cancel()` ends no job by force, a `process=True` one included; `kill()`,
+  below, does
 - `process=True` gives the job a worker process of its own, as `Runtime.spawn(process=True)` gives
   a task one: started for it at once, outside `max_workers`, given no other job, and retired as
   the job ends. Its death fails that job alone. The policy sees it in `load()` as a worker with
@@ -1135,7 +1136,7 @@ scheduler's decisions alone.
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
 | `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` and given to `Task.on_end()`'s function |
-| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
+| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks on its runtime |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |

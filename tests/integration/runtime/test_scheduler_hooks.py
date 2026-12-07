@@ -23,6 +23,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerHooks,
     SchedulerPolicy,
+    Task,
     TaskDone,
     WorkerInfo,
     this_task,
@@ -73,6 +74,28 @@ class StartsATask(SchedulerHooks):
         requests: Chan[ChanReply[str]] = Chan(None, process=False)
         this_task().spawn(answer, requests, name="answers")
         REQUESTS.set(requests)
+
+
+def waits_for_its_stop() -> None:
+    this_task().token.wait()
+
+
+class JoinsItsTask(SchedulerHooks):
+    """Its setup spawns a task that runs until stopped; its shutdown reports
+    on *report* whether the worker was stopped, and whether that task ended."""
+
+    def __init__(self, report: Chan[tuple[bool, bool]]) -> None:
+        self._report = report
+        self._task: Task | None = None
+
+    def on_worker_setup(self, worker: WorkerInfo) -> None:
+        self._task = this_task().spawn(waits_for_its_stop)
+
+    def on_worker_shutdown(self, worker: WorkerInfo) -> None:
+        assert self._task is not None
+        # Shorter than the test's wait for the report, for a failure to say why
+        ended = self._task.join(DUE / 3)
+        self._report.send((worker.stopping, ended))
 
 
 class SetupRaises(SchedulerHooks):
@@ -309,6 +332,15 @@ class TestShutdown:
         up.recv(DUE)
         holder.cancel()
         assert ends.recv(DUE) == (True, "StoppedError")
+
+    def test_a_stopped_workers_task_is_stopping_too(self, rt: Runtime) -> None:
+        """The task the setup spawned was told with the worker: the hook joins it."""
+        ends: Chan[tuple[bool, bool]] = Chan(None)
+        up: Chan[None] = Chan(None, process=False)
+        holder = rt.spawn(holds_a_scheduler, rt, JoinsItsTask(ends), up)
+        up.recv(DUE)
+        holder.cancel()
+        assert ends.recv(DUE) == (True, True)
 
     def test_a_failed_worker_does_not_call_it(self, rt: Runtime) -> None:
         """A runner's failure ends the worker with its other jobs still

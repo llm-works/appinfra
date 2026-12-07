@@ -715,6 +715,19 @@ def leaves_a_task_running(said: Chan[str]) -> None:
     assert started.wait(30.0)  # the deadline is the failure path
 
 
+def told_to_stop(up: Chan[None]) -> bool:
+    """Reports on *up* once running, then: True once told to stop."""
+    up.send(None)
+    return this_task().token.wait(DUE)
+
+
+def waits_for_a_task(up: Chan[None]) -> bool:
+    """What the told_to_stop() it spawns returns: a Task's wait does not end
+    with this task's own stop."""
+    told: bool = this_task().spawn(told_to_stop, up).wait(timeout=30.0)
+    return told
+
+
 def spawns_ids(count: int) -> list[int]:
     """The ids of *count* tasks it spawns here."""
     tasks = [this_task().spawn(int) for _ in range(count)]
@@ -746,6 +759,20 @@ class TestLocalRuntime:
         t = rt.spawn(leaves_a_task_running, said, process=True)
         t.wait(timeout=30.0)
         assert said.recv(timeout=0) == "stopped"
+
+    def test_a_cancel_of_the_task_tells_the_childs_tasks(self, rt: Runtime) -> None:
+        up: Chan[None] = Chan(None)
+        t = rt.spawn(waits_for_a_task, up, process=True)
+        up.recv(timeout=30.0)
+        assert t.cancel().wait(timeout=30.0) is True
+
+    def test_the_runtimes_stop_tells_the_childs_tasks(self) -> None:
+        with Runtime(quiet_lg()) as rt:
+            up: Chan[None] = Chan(None)
+            t = rt.spawn(waits_for_a_task, up, process=True)
+            up.recv(timeout=30.0)
+            rt.shutdown(timeout=30.0)
+            assert t.wait(timeout=0) is True
 
     def test_ids_are_unique_across_children_and_ranges(self) -> None:
         """Ranges of 4: each child takes several, and no id repeats."""
