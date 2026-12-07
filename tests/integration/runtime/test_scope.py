@@ -427,6 +427,12 @@ class TestOwner:
         token.stop()
         assert [task.wait(DUE) for task in tasks] == [True, True]
 
+    def test_a_token_for_a_spawner_that_takes_none_is_refused(
+        self, rt: Runtime
+    ) -> None:
+        with pytest.raises(TypeError, match="takes no token"):
+            Scope(Scope(rt), token=StopToken())
+
     def test_a_task_of_a_given_token_is_not_its_spawning_tasks(
         self, rt: Runtime
     ) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import inspect
 import threading
 from collections.abc import Callable, Coroutine
 from types import TracebackType
@@ -21,15 +22,26 @@ from .pool import Pool
 from .stop import StopToken
 
 
+def _check_takes_token(spawner: Spawner) -> None:
+    """Raise TypeError unless *spawner*'s spawn() takes a token."""
+    params = inspect.signature(spawner.spawn).parameters.values()
+    if not any(p.name == "token" or p.kind is p.VAR_KEYWORD for p in params):
+        raise TypeError(
+            f"{type(spawner).__name__}.spawn() takes no token: token= needs a "
+            "Runtime, this_task() or a Scheduler"
+        )
+
+
 class Scope:
     """Tasks that do not outlive their owner: close(), or leaving its ``with``
     block, stops every task still running and waits for each to end.
 
     A task's failure stays with it: the others run on, and the scope keeps no
     outcome. It keeps a task only while it runs, so it suits work that keeps
-    coming, such as a task per connection. Each task is the spawner's own, and
-    derives from the owner's token, whichever task spawns it: on this_task(),
-    a stop of that task stops them, and close() still waits.
+    coming, such as a task per connection. Each task is the spawner's own. On
+    this_task(), or with a token, it derives from that owner's token, whichever
+    task spawns it: a stop of the owner stops them, and close() still waits.
+    Without either there is no owner, and only close() stops them together.
 
     Example:
         with Scope(this_task()) as scope:
@@ -55,17 +67,20 @@ class Scope:
 
         Raises:
             TypeError: For a Pool, whose spawn() waits: it goes in front,
-                Pool(scope, limit), or spawns onto the scope with on=.
+                Pool(scope, limit), or spawns onto the scope with on=. For a
+                *token* with a spawner whose spawn() takes none.
         """
         if isinstance(spawner, Pool):
             raise TypeError(
                 "a Pool waits inside spawn(): put it in front, Pool(scope, limit), "
                 "or pass on=scope to its spawn()"
             )
-        if token is None and isinstance(spawner, TaskContext):
+        if token is not None:
+            _check_takes_token(spawner)
+        elif isinstance(spawner, TaskContext):
             token = spawner.token
-        # With the owner's token, if there is one: the spawner's own choice,
-        # the token of the task that calls spawn(), is not the owner's
+        # The owner's token is passed by the scope, not left to the spawner's
+        # default: a Runtime's is the token of the task that calls spawn()
         self._spawn: Callable[..., Task] = (
             spawner.spawn
             if token is None
