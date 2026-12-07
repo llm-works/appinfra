@@ -337,6 +337,18 @@ class AbsorbsItsStop(TearsSlowly):
             running.uncancel()
 
 
+class IgnoresItsStop(TearsSlowly):
+    """TearsSlowly, its run logging "ignored" at its stop, and ended by its kill
+    alone."""
+
+    async def run(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await self._log.asend("ignored")
+        await asyncio.Event().wait()
+
+
 class TestAsyncSteps:
     """An AsyncService's setup() and teardown() run on the loop, as its run()."""
 
@@ -382,6 +394,19 @@ class TestAsyncSteps:
         with pytest.raises(TimeoutError):
             handle.stop(0)
         assert drain(log, 1) == ["cut short"]
+
+    def test_giving_up_before_it_began_leaves_a_teardown_whole(self, services, lg, log):
+        """The run was killed; what it leaves behind is cleaned up all the same."""
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(IgnoresItsStop(lg, log, release))
+        handle.healthy(DUE)
+        ask(handle._inbox, Op.STOP, handle._facts.key)  # told, and not waited for
+        assert drain(log, 1) == ["ignored"]
+        with pytest.raises(TimeoutError):
+            handle.stop(0)
+        assert log.recv(5) == "tearing"
+        release.send(None)
+        assert log.recv(5) == "torn"
 
     @pytest.mark.parametrize(
         "error", [OSError("no disk"), asyncio.CancelledError("theirs")]

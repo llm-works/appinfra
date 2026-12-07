@@ -223,7 +223,9 @@ class Crawler(Service):
 
 - **Its lifetime is the run's.** A child's task runs in its parent run's process, and the run,
   once it ends however it ended, stops its children and waits for each before its `teardown()`.
-  A stop of a service is a stop of its children: each is `STOPPING` with it.
+  A stop of a service is a stop of its children: each is `STOPPING` with it. A service leaves
+  after its children: one whose end is not reported within `stop_timeout` of its parent's, because
+  its worker died say, is given up on.
 - **A child's failure is its own.** It leaves `FAILED`, logged, as any service does; its parent
   and siblings run on. A child stopped alone leaves its parent running.
 - **Who may spawn.** Only a run under way, through its own service: in `setup()`, a child's too,

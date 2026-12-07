@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -24,7 +25,7 @@ from appinfra.runtime import (
     StoppedError,
     TaskDone,
 )
-from appinfra.service import AsyncService, Services, State
+from appinfra.service import AsyncService, Handle, Services, State
 from appinfra.service.errors import HealthCheckError, SetupError
 from appinfra.service.manager import Manager
 from appinfra.service.messages import Op, key_of
@@ -120,6 +121,29 @@ class TestFailures:
             handle.result(DUE)
         services.close()
         assert warnings(manager_lg) == [("service health check failed", "a")]
+
+    def test_another_failure_after_a_failed_check_is_logged_too(
+        self, watched, lg, monkeypatch
+    ):
+        """As a worker's that dies before the run it stops has ended."""
+        services, manager_lg = watched
+        heard = Manager._task_ended
+
+        def as_its_worker_died(manager: Manager, end: TaskDone) -> None:
+            heard(manager, dataclasses.replace(end, error=ProcessExitError(1, -9)))
+
+        monkeypatch.setattr(Manager, "_task_ended", as_its_worker_died)
+        release: Chan[Any] = Chan(1)
+        handle = services.spawn(DeafSick(lg, "a", release))
+        with pytest.raises(HealthCheckError):
+            handle.healthy(DUE / 2)  # less than the run takes to end by itself
+        release.send(None)
+        with pytest.raises(ProcessExitError):
+            handle.result(5)
+        assert warnings(manager_lg) == [
+            ("service health check failed", "a"),
+            ("service failed", "a"),
+        ]
 
     def test_what_a_run_stopped_by_its_check_raises_is_logged_by_the_service(
         self, watched
@@ -223,7 +247,7 @@ def test_a_childs_end_heard_after_its_parents_is_still_its_own(
     parent after it."""
     services, manager_lg = watched
     heard, held = Manager._task_ended, []
-    parent_left: list[bool] = []  # as its end was heard, its child's held back
+    parent_left: list[bool] = []  # as its end was heard, its child's not yet
 
     def parent_first(manager: Manager, end: TaskDone) -> None:
         name = end.name or ""
@@ -243,7 +267,7 @@ def test_a_childs_end_heard_after_its_parents_is_still_its_own(
     services.spawn(ReturnsOnceItsKidRuns(lg, kid, steps)).result(DUE)
     services.close()  # every message before it is handled
     assert warnings(manager_lg) == [("service failed", "kid")]
-    assert parent_left == [not held]
+    assert parent_left == [False]
 
 
 class LosesAProcess(AsyncService):
@@ -326,30 +350,55 @@ def test_a_close_waits_for_a_childs_end_heard_after_its_parents(
     assert parent.state in (State.DONE, State.STOPPED)  # STOPPED: the close was first
 
 
-def test_a_parent_whose_childs_end_never_comes_is_given_up_on(watched, lg, monkeypatch):
-    """The parent has ended all the same: it leaves as it did."""
-    services, manager_lg = watched
-    heard = Manager._task_ended
-    parent_ended = threading.Event()
+@pytest.fixture
+def deaf_to_the_kid(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """The manager hears nothing of the kid's end; set once it has heard the
+    parent's."""
+    heard, parent_heard = Manager._task_ended, threading.Event()
 
-    def without_the_kids(manager: Manager, end: TaskDone) -> None:
+    def without_the_kid(manager: Manager, end: TaskDone) -> None:
         if not (end.name or "").startswith("kid"):
             heard(manager, end)
-            parent_ended.set()
+            parent_heard.set()
 
-    monkeypatch.setattr(Manager, "_task_ended", without_the_kids)
+    monkeypatch.setattr(Manager, "_task_ended", without_the_kid)
+    return parent_heard
+
+
+def returns_before_its_kid(lg: Logger, services: Services) -> tuple[Handle, Handle]:
+    """A parent whose run has returned, and its kid."""
     release: Chan[Any] = Chan(1)
     kids: Chan[Any] = Chan(None, process=False)
     kid = Probe(lg, "kid", park=True)
     parent = services.spawn(Deaf(lg, "parent", release, kid=kid, kids=kids))
     child = kids.recv(DUE)
     release.send(None)
-    assert parent_ended.wait(DUE)
-    assert parent.state == State.RUNNING  # until its child has left
-    with pytest.raises(TimeoutError):
-        parent.stop(0)
-    assert (child.state, parent.state) == (State.ABANDONED, State.DONE)
-    assert warnings(manager_lg) == [("service abandoned", "kid")]
+    return parent, child
+
+
+class TestChildsEndNeverHeard:
+    """The kid is given up on; its parent leaves as it ended."""
+
+    def test_it_is_given_up_on_by_a_stop(self, watched, lg, deaf_to_the_kid):
+        services, manager_lg = watched
+        parent, child = returns_before_its_kid(lg, services)
+        assert deaf_to_the_kid.wait(DUE)
+        assert parent.state == State.RUNNING  # until its child has left
+        with pytest.raises(TimeoutError):
+            parent.stop(0)
+        assert (child.state, parent.state) == (State.ABANDONED, State.DONE)
+        assert warnings(manager_lg) == [("service abandoned", "kid")]
+
+    def test_it_is_given_up_on_at_the_stop_timeout(self, lg, deaf_to_the_kid):
+        manager_lg = MagicMock()
+        with Runtime(lg) as rt, Services(manager_lg, rt, on=rt, stop_timeout=0) as svcs:
+            parent, child = returns_before_its_kid(lg, svcs)
+            assert parent.result(5) is None
+            assert (child.state, parent.state) == (State.ABANDONED, State.DONE)
+        assert warnings(manager_lg) == [
+            ("service's children did not report in time", "parent"),
+            ("service abandoned", "kid"),
+        ]
 
 
 def test_a_failing_close_does_not_replace_the_blocks_error(lg, monkeypatch):

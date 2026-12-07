@@ -44,9 +44,8 @@ class Services:
                 "hooks, WorkerHooks(health)"
             )
         self._lg = lg
-        self._stop_timeout = stop_timeout
         self._inbox: Chan[Any] = Chan(None)
-        manager = Manager(lg, on, self._inbox, health)
+        manager = Manager(lg, on, self._inbox, stop_timeout, health)
         self._task: Task = rt.spawn(manager.run, name="services")
         # One stopped before its first step never closed its inbox
         self._task.on_end(lambda _: manager.refuse())
@@ -95,7 +94,7 @@ class Services:
         """
         refuse_on_a_loop("close")
         try:
-            ask(self._inbox, Op.SHUTDOWN, self._stop_timeout)
+            ask(self._inbox, Op.SHUTDOWN)
         except NotRunningError:
             atexit.unregister(self.close)
             return  # closed already
@@ -106,7 +105,7 @@ class Services:
     async def aclose(self) -> None:
         """close(), awaited."""
         try:
-            await aask(self._inbox, Op.SHUTDOWN, self._stop_timeout)
+            await aask(self._inbox, Op.SHUTDOWN)
         except NotRunningError:
             atexit.unregister(self.close)
             return

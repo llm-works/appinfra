@@ -48,11 +48,17 @@ class Manager:
     """What the manager task runs; built by Services, run by its task."""
 
     def __init__(
-        self, lg: Logger, on: Spawner, inbox: Chan[Any], health: HealthConfig
+        self,
+        lg: Logger,
+        on: Spawner,
+        inbox: Chan[Any],
+        stop_timeout: float,
+        health: HealthConfig,
     ) -> None:
         self._lg = lg
         self._on = on
         self._inbox = inbox
+        self._stop_timeout = stop_timeout
         self._health = health
         self._registry = Registry()
         self._closing: asyncio.Task[None] | None = None  # a shutdown under way
@@ -236,8 +242,18 @@ class Manager:
         elif self._registry.has_children(record):
             # They ended before it did, but a worker's reports come in any order
             record.ended = verdict
+            loop = asyncio.get_running_loop()
+            loop.call_later(self._stop_timeout, self._overdue, record)
         else:
             self._leave(record, verdict)
+
+    def _overdue(self, record: Record) -> None:
+        """*record* ended a stop timeout ago: give up on the children whose ends
+        have not come, if any."""
+        if not record.facts.over.is_settled():
+            extra = {"service": record.name}
+            self._lg.warning("service's children did not report in time", extra=extra)
+            self._give_up(record)
 
     def _worker_died(self, record: Record, error: ProcessExitError) -> None:
         """*record*'s worker died, and with it its children, whose ends nothing
@@ -277,7 +293,8 @@ class Manager:
     def _left(self, record: Record, verdict: Verdict) -> None:
         """*record* has left with *verdict*: what waits for it is told."""
         self._registry.remove(record)
-        if verdict.state == State.FAILED and not record.check_logged:
+        logged = record.check_logged and isinstance(verdict.error, HealthCheckError)
+        if verdict.state == State.FAILED and not logged:
             self._log_failure(record, verdict.error)
         record.facts.over.settle(verdict)
         # Ignored if it had come up
@@ -369,10 +386,9 @@ class Manager:
 
     # -- shutdown ----------------------------------------------------------------------
 
-    def shutdown(self, timeout: float, reply: Reply) -> None:
-        """Refuse new services and stop the live ones, *timeout* seconds each,
-        unless a shutdown does already; answered at once: the manager ends once
-        every one is gone."""
+    def shutdown(self, reply: Reply) -> None:
+        """Refuse new services and stop the live ones, unless a shutdown does
+        already; answered at once: the manager ends once every one is gone."""
         if self._closing is not None:
             self._answer(reply)
             return
@@ -381,11 +397,11 @@ class Manager:
         # In an empty context, off the manager's token: its stop would fail
         # the waits in there. The manager's end cancels it instead
         self._closing = asyncio.get_running_loop().create_task(
-            self._stop_all(timeout), context=contextvars.Context()
+            self._stop_all(), context=contextvars.Context()
         )
         self._answer(reply)
 
-    async def _stop_all(self, timeout: float) -> None:
+    async def _stop_all(self) -> None:
         """Stop every service, each once those that depend on it are gone; then
         close the inbox, which ends the manager."""
 
@@ -394,7 +410,7 @@ class Manager:
                 group.create_task(stop(record))
 
         async def stop(record: Record) -> None:
-            await self._stop_in(timeout, record)
+            await self._stop_in_time(record)
             order.done(record)
             stop_ready()
 
@@ -405,11 +421,11 @@ class Manager:
         finally:
             self._inbox.close()
 
-    async def _stop_in(self, timeout: float, record: Record) -> None:
-        """Stop *record*'s service; given up on if it has not left by *timeout*."""
+    async def _stop_in_time(self, record: Record) -> None:
+        """Stop *record*'s service; given up on if it has not left by its timeout."""
         self._tell(record)
         try:
-            await awaited(record.facts.over, timeout)
+            await awaited(record.facts.over, self._stop_timeout)
         except TimeoutError:
             extra = {"service": record.name}
             self._lg.warning("service did not stop in time", extra=extra)

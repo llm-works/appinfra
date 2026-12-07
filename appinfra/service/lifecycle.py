@@ -145,8 +145,6 @@ def _tearing_down(service: Service) -> Iterator[None]:
 async def _teardown_to_its_end(service: AsyncService) -> None:
     """Run teardown() through a stop of the calling task; a kill cuts it short."""
     running = asyncio.get_running_loop().create_task(_teardown(service))
-    if was_killed():  # before it began: it gets to its first await
-        running.cancel()
     while not running.done():
         try:
             await asyncio.wait([running])
