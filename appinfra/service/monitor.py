@@ -178,6 +178,8 @@ class Monitor:
                 watching.error = e  # before the stop: the run reads it then
                 watched.stopping.stop()
             return
+        if watching.over.is_set():  # ended, or told to stop, during the check
+            return
         if healthy:
             watched.facts.healthy.settle(Verdict(State.RUNNING, None, None))
             self._wake(watched)

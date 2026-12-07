@@ -182,6 +182,24 @@ class TestProbing:
         assert not later.is_set() and reports(inbox) == []
         assert watched.watching.error is None
 
+    @pytest.mark.parametrize("how", ["ended", "stopped"])
+    def test_a_check_passing_after_its_run_is_over_settles_nothing(self, monitor, how):
+        """The check was under way as the run ended, or was told to stop: the
+        service is not up, and what depends on it does not start."""
+        service, inbox = Probed(), MagicMock()
+        watched = watch_of(service, 7, inbox)
+        token = watched.watching.over if how == "ended" else service.stopping
+
+        def passes_late() -> bool:
+            token.stop()
+            return True
+
+        service.is_healthy = passes_late  # type: ignore[method-assign]
+        monitor.take(watched)
+        monitor.probe_due()
+        assert not watched.facts.healthy.is_settled() and reports(inbox) == []
+        assert monitor.wait_time() is None
+
     def test_slow_checks_are_probed_once_per_call(self, monitor, clock):
         """Each is due again by the time the other took: the call returns all
         the same, so the monitor gets to its new watches."""
