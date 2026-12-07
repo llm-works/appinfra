@@ -155,15 +155,18 @@ class TestStart:
             supervisor.start(DUE)
         assert not supervisor.running
 
-    def test_a_run_ended_with_the_task_that_started_it_reads_ended(
-        self, rt: Runtime
-    ) -> None:
-        """The run and its watcher are the owner's: once it returns, nothing
-        runs, and no stop() is needed for the supervisor to say so."""
+    def test_a_run_outlives_the_task_that_started_it(self, rt: Runtime) -> None:
+        """The run and its watcher are peers of the task that called start():
+        they run on once it returns, until stop()."""
         supervisor, _ = _supervisor(rt, [8001])
-        rt.spawn(supervisor.start, DUE, name="owner").wait()
-        assert wait_until(lambda: not supervisor.running, DUE)
-        assert supervisor.task is None and supervisor.port == 0
+        assert rt.spawn(supervisor.start, DUE, name="starter").join(DUE)
+        # Private: the task that follows the runs, and each task's token
+        watcher, run = supervisor._watcher, supervisor.task
+        assert watcher is not None and not watcher._t.token.is_set()
+        assert run is not None and not run._t.token.is_set()
+        assert supervisor.running and supervisor.port == 8001
+        supervisor.stop(DUE)
+        assert not supervisor.running
 
     def test_a_stop_first_starts_no_run(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001])

@@ -73,8 +73,8 @@ class Supervisor:
         return self._live() is not None or (watcher is not None and watcher.alive())
 
     def _live(self) -> Task | None:
-        """The current run's task while it is alive: one ended with the task
-        that started the server is never seen ending by its stopped watcher."""
+        """The current run's task while it is alive: one ended with the
+        runtime is never seen ending by its stopped watcher."""
         task = self._task
         return task if task is not None and task.alive() else None
 
