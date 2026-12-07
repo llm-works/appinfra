@@ -213,9 +213,19 @@ class Scope:
 
     def _kill_the_rest(self) -> None:
         """Kill each task still running past the close; one lost by it, as a
-        thread is, has ended, and is dropped as any ended task."""
+        thread is, has ended, and is dropped as any ended task. An interrupt
+        one's end function raises is raised once all are killed."""
+        interrupt: BaseException | None = None
         for task in self.tasks:
-            task.kill()
+            try:
+                task.kill()
+            except BaseException as e:
+                interrupt = interrupt or e
+        if interrupt is not None:
+            try:
+                raise interrupt
+            finally:
+                del interrupt  # its traceback holds this frame
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: drop it; neither blocks nor raises."""

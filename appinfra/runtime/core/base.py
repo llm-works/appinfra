@@ -342,7 +342,7 @@ class _Runtime:
         then: its done channel alone hears how the call ended after all."""
         with self._lock:
             self._tasks.pop(t.id, None)
-            lost, told, t.returned = t.lost, t.lost_told, True
+            lost, t.returned = t.lost, True
             on_returned, t.on_returned = t.on_returned or [], None
             if not lost and on_returned:
                 # As end hooks, after those registered: what a freed slot lets
@@ -353,11 +353,15 @@ class _Runtime:
             return
         for fn in on_returned:
             self._call_end_hook(t, fn)
-        if told:  # else _lose() sends it, after the loss
-            self._send_late(t)
+        self._send_late(t)
 
     def _send_late(self, t: _Task) -> None:
-        """Send how the call of *t*, lost and told so, ended after all."""
+        """Send how the call of *t*, lost, ended after all: at the second call,
+        of one as its loss has been reported and one as its call has ended."""
+        with self._lock:
+            due, t.late_due = t.late_due, True
+        if not due:
+            return
         self._send_done(t, _late(t))
         t.result = t.exception = t.exception_tb = None  # the task keeps neither
 
@@ -595,10 +599,7 @@ class _Runtime:
         try:
             self._report_end(t)
         finally:  # whatever it raises: an end function's Ctrl-C
-            with self._lock:
-                t.lost_told, returned = True, t.returned
-            if returned:  # meanwhile
-                self._send_late(t)
+            self._send_late(t)  # if its call has ended meanwhile
 
     # -- shutdown -----------------------------------------------------------
 

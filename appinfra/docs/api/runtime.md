@@ -441,15 +441,24 @@ done = Chan[TaskDone](len(urls))
 for url in urls:
     rt.spawn(fetch, url, name=url, done=done)
 for _ in urls:
-    end = done.recv()  # TaskDone(task_id, name, result, error)
+    end = done.recv()  # TaskDone(task_id, name, result, error, overdue)
     if end.error is not None:
         lg.warning("fetch failed", extra={"url": end.name, "exception": end.error})
 ```
 
 `error` is what `wait()` would raise: the exception, or `StoppedError` for a stop. Each task
 sends one end. A [lost](#the-task-handle) task's carries a `TaskLostError`, and one more follows
-if its function returns after all. That one alone has `overdue` set, the seconds since the loss:
-a loop that counts ends skips it, `if end.overdue is not None: continue`.
+if its function returns after all. That one alone has `overdue` set, the seconds since the loss,
+so that a loop over tasks that may be lost does not count it:
+
+```python
+left = len(urls)
+while left:
+    end = done.recv()
+    if end.overdue is not None:  # a lost task's second end
+        continue
+    left -= 1
+```
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `shutdown()` waits for the ends still

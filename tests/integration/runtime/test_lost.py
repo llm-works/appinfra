@@ -229,6 +229,40 @@ class TestAThreadTaskLost:
         assert isinstance(done.recv(DUE).error, TaskLostError)
         assert done.recv(DUE).result == "late"
 
+    def test_a_call_that_ends_as_it_is_lost_keeps_its_outcome_for_its_hooks(
+        self, rt: Runtime
+    ) -> None:
+        """One still to read it as the loss has been reported."""
+        entered, release = threading.Event(), threading.Event()
+        in_hook, reported = threading.Event(), threading.Event()
+        read: list[BaseException | None] = []
+
+        def fails_late() -> None:
+            entered.set()
+            release.wait(DUE)
+            raise OSError("no disk")
+
+        done: Chan[TaskDone] = Chan(2)
+        task = rt.spawn(fails_late, done=done)
+
+        def hook() -> None:
+            in_hook.set()
+            reported.wait(DUE)
+            read.append(task._t.exception)  # Private: its call's outcome
+
+        def ends_meanwhile(_: TaskDone) -> None:
+            release.set()
+            in_hook.wait(DUE)
+
+        task._when_returned(hook)  # Private
+        task.on_end(ends_meanwhile)
+        assert entered.wait(DUE)
+        task.kill()
+        reported.set()
+        errors = [done.recv(DUE).error, done.recv(DUE).error]
+        assert isinstance(errors[0], TaskLostError)
+        assert isinstance(errors[1], OSError) and read == [errors[1]]
+
     def test_a_loss_that_waits_for_room_is_heard_before_how_its_call_ended(
         self, rt: Runtime, deaf: Deaf
     ) -> None:
@@ -282,18 +316,28 @@ class TestAnInterruptAsOneIsLost:
     @pytest.fixture
     def tasks(self, rt: Runtime, deaf: Deaf) -> tuple[Task, Task]:
         """Two tasks told to stop and deaf to it, the first interrupting."""
+        first, second = self._spawn(rt, deaf)
+        first.cancel()
+        second.cancel()
+        return first, second
+
+    def _spawn(self, spawner: Runtime | Scope, deaf: Deaf) -> tuple[Task, Task]:
+        """Two deaf tasks, the first interrupting as it ends."""
         other = Deaf()
         other.release = deaf.release
-        first, second = rt.spawn(deaf), rt.spawn(other)
+        first, second = spawner.spawn(deaf), spawner.spawn(other)
         assert deaf.entered.wait(DUE) and other.entered.wait(DUE)
 
         def interrupt(_: TaskDone) -> None:
             raise KeyboardInterrupt
 
         first.on_end(interrupt)
-        first.cancel()
-        second.cancel()
         return first, second
+
+    def test_in_a_scope(self, rt: Runtime, deaf: Deaf) -> None:
+        with pytest.raises(KeyboardInterrupt), Scope(rt, timeout=0) as scope:
+            tasks = self._spawn(scope, deaf)
+        assert all(task.lost and not task.alive() for task in tasks)
 
     def test_in_a_flush(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
         with pytest.raises(KeyboardInterrupt):
