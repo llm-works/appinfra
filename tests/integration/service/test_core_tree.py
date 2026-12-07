@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import sys
 import threading
 from typing import Any
 
@@ -763,6 +764,41 @@ def test_a_child_taken_in_as_its_parent_is_stopped_never_starts(
             parent.result(DUE)
         again = services.spawn(Node(lg, "k", log, returns=True))
         assert again.result(DUE) == "done"
+
+
+class Deep(AsyncService):
+    """The top of a tree *left* services deep below it, each the one child of
+    the one above; the deepest says so on *log*."""
+
+    def __init__(self, lg: Logger, left: int, log: Chan[str]) -> None:
+        self._lg, self._left, self._log = lg, left, log
+
+    @property
+    def name(self) -> str:
+        return f"deep-{self._left}"
+
+    async def run(self) -> None:
+        if self._left:
+            await self.aspawn(Deep(self._lg, self._left - 1, self._log))
+        else:
+            await self._log.asend("bottom")
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("given_up", [False, True], ids=["stopped", "given up"])
+def test_a_tree_deeper_than_the_stack_ends_whole(lg, log, given_up):
+    """On the runtime; more levels than Python's calls may nest."""
+    with Runtime(lg) as rt, Services(lg, rt, on=rt, stop_timeout=DUE) as services:
+        top = services.spawn(Deep(lg, sys.getrecursionlimit() + 100, log))
+        assert lines(log, 1) == ["bottom"]
+        if given_up:
+            with pytest.raises(TimeoutError):
+                top.stop(0)
+        else:
+            top.stop(DUE)
+        assert top.state == State.STOPPED
+        # Every name is free: the deepest's too
+        assert services.spawn(Probe(lg, "deep-0", value=42)).result(DUE) == 42
 
 
 def test_a_service_outside_a_runtime_cannot_spawn(lg: Logger) -> None:

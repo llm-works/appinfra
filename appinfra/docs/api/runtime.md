@@ -1097,6 +1097,7 @@ scheduler's decisions alone.
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks under it |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
+| `uninterrupted`, `is_uninterrupted()` | marks an async function a stop does not cancel, and tells one |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |

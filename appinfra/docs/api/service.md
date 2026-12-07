@@ -110,7 +110,9 @@ A stop sets the token, the equivalent of SIGTERM; the service stops itself:
   and the run checks the token between attempts.
 - **A `ScheduledService`** stops between ticks: a long `tick()` delays its stop by that long.
 - **An `AsyncService`** is cancelled at the `await` it is parked on. It does not swallow the
-  `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop.
+  `CancelledError`, and never calls `self.stopping.wait()`, which blocks its loop. On the runtime,
+  that loop is the manager's too: while a run blocks it, every request waits, a `stop(timeout)` past
+  its timeout.
 
 A service that does not stop within its stop's timeout is given up on: a thread one leaves
 `ABANDONED` (its thread is left to itself), an async one is killed and is `STOPPED`. Either has

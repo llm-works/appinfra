@@ -289,8 +289,11 @@ class Manager:
             # Its name is free from now on, and its object not: until the
             # task has ended. A child's is remembered by the run that spawned it
             runs_as(record.service, record.task)
-        for child in self._registry.children(record):
-            self._give_up(child)
+        for each in reversed(self._registry.tree(record)):  # children first
+            self._given_up(each)
+
+    def _given_up(self, record: Record) -> None:
+        """*record* leaves without having stopped."""
         self._log_failed_check(record)
         # Judged by what the service is, not by Task.lost: a Scheduler's job
         # is lost in its worker, and its Task here does not say so
@@ -325,12 +328,12 @@ class Manager:
         if record.parent is None and record.task is None:
             self._leave(record, State.STOPPED, None, StoppedError(NEVER_STARTED))
             return
-        facts.stopping.settle(None)
-        self._refuse_go(record)
+        # The task's token stops its children's: they are asked to stop too
+        for each in self._registry.tree(record):
+            each.facts.stopping.settle(None)
+            self._refuse_go(each)
         if record.task is not None:  # a child's task is its parent's: stopped there
             record.task.cancel()
-        for child in self._registry.children(record):
-            self._tell(child)  # its run's token stops theirs: they are asked too
 
     # -- shutdown ----------------------------------------------------------------------
 

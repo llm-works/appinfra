@@ -26,7 +26,7 @@ from .core.task import (
     TaskStopError,
     this_task,
 )
-from .core.uninterrupted import uninterrupted
+from .core.uninterrupted import is_uninterrupted, uninterrupted
 from .errors import NotRunningError, ProcessExitError, StoppedError
 from .factory import Factory
 from .group import Group
@@ -77,6 +77,7 @@ __all__ = [
     "TaskProcess",
     "TaskStopError",
     "aselect",
+    "is_uninterrupted",
     "process_context",
     "select",
     "this_task",

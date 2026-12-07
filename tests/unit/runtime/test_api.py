@@ -66,6 +66,7 @@ def test_the_runtime_exports_its_api() -> None:
         "WorkerInfo",
         "WorkerLoad",
         "aselect",
+        "is_uninterrupted",
         "process_context",
         "select",
         "this_task",

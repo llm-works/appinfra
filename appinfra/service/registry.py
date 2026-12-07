@@ -8,6 +8,7 @@ from __future__ import annotations
 import graphlib
 import itertools
 
+from ..runtime import is_uninterrupted
 from .base import AsyncService, ScheduledService, Service
 from .errors import CycleError
 from .facts import new_facts, state_of
@@ -59,9 +60,13 @@ class Registry:
             if not siblings:
                 del self._children[parent]
 
-    def children(self, record: Record) -> list[Record]:
-        """The services *record*'s run spawned that have not left."""
-        return list(self._children.get(record, ()))
+    def tree(self, record: Record) -> list[Record]:
+        """*record* and every service below it that has not left, each after
+        the one whose run spawned it."""
+        tree = [record]
+        for each in tree:  # which grows as it goes: a tree may be deep
+            tree.extend(self._children.get(each, ()))
+        return tree
 
     def waits(self, record: Record) -> bool:
         """True while *record* waits for a dependency to run."""
@@ -167,4 +172,6 @@ def _kind_refusal(service: object) -> TypeError | None:
             return TypeError("a ScheduledService cannot be an AsyncService")
         if type(service).run is not ScheduledService.run:
             return TypeError("a ScheduledService implements tick(), not run()")
+    if isinstance(service, AsyncService) and is_uninterrupted(service.run):
+        return TypeError("an AsyncService's run() cannot be @uninterrupted")
     return None

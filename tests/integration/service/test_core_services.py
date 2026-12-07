@@ -28,6 +28,7 @@ from appinfra.runtime import (
     Scheduler,
     StoppedError,
     this_task,
+    uninterrupted,
 )
 from appinfra.service import (
     AsyncService,
@@ -113,6 +114,21 @@ class ScheduledOwnRun(NeverStarts, ScheduledService):
 
     def run(self) -> None:
         """Not the tick loop."""
+
+
+class UninterruptedRun(NeverStarts, AsyncService):
+    """Its run is marked as one a stop does not cancel."""
+
+    def __init__(self, lg: Logger) -> None:
+        self._lg = lg
+
+    @property
+    def name(self) -> str:
+        return "uninterrupted"
+
+    @uninterrupted
+    async def run(self) -> None:
+        """Never runs."""
 
 
 class RaisesForeignStop(Service):
@@ -282,6 +298,11 @@ class TestRefusals:
         """Async, or with a run() of its own: its tick loop would not run."""
         with pytest.raises(TypeError, match="ScheduledService"):
             services.spawn(kind(lg))
+
+    def test_an_uninterrupted_run_is_refused(self, services, lg):
+        """A service's stop cancels its run, which the mark would deny."""
+        with pytest.raises(TypeError, match="@uninterrupted"):
+            services.spawn(UninterruptedRun(lg))
 
     @pytest.mark.parametrize("call", ["stop", "healthy", "result"])
     def test_a_negative_timeout_is_refused(self, services, lg, call):

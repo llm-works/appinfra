@@ -5,24 +5,44 @@
 
 from __future__ import annotations
 
+import pickle
 from typing import Any
 
 from appinfra.errors import InfraError
 
 
 class Error(InfraError):
-    """Base error for service operations; pickles with its attributes."""
+    """Base error for service operations; pickles with its attributes, and with
+    its cause if that can be pickled."""
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_restore, (type(self), self.args, self.__dict__))
+        cause = _portable(self.__cause__)
+        return (_restore, (type(self), self.args, self.__dict__, cause))
 
 
-def _restore(cls: type[Error], args: tuple[Any, ...], state: dict[str, Any]) -> Error:
-    """Rebuild a pickled Error of type *cls* from its *args* and *state*."""
+def _restore(
+    cls: type[Error],
+    args: tuple[Any, ...],
+    state: dict[str, Any],
+    cause: BaseException | None,
+) -> Error:
+    """Rebuild a pickled Error of type *cls* from its *args*, *state* and *cause*."""
     error = cls.__new__(cls)
     Exception.__init__(error, *args)
     error.__dict__.update(state)
+    if cause is not None:  # None, too, would hide the context it is raised in
+        error.__cause__ = cause
     return error
+
+
+def _portable(cause: BaseException | None) -> BaseException | None:
+    """*cause*, or None if it cannot cross to another process: it is a service's
+    own, and would take the error it caused down with it."""
+    try:
+        pickle.loads(pickle.dumps(cause))
+    except Exception:
+        return None
+    return cause
 
 
 def message_of(error: BaseException) -> str:

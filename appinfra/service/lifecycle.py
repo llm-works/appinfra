@@ -262,7 +262,9 @@ class ChildSpawner:
             return self._start(child, admitted)
         except BaseException as e:
             telling = atell(self._inbox, Op.UNSPAWNED, admitted.facts.key, e)
-            await _through_cancels(telling)
+            _, cancel = await _through_cancels(telling)
+            if cancel is not None:
+                raise cancel from e
             raise
 
     def _check(self, child: Service) -> None:
@@ -302,7 +304,8 @@ async def _through_cancels(
 ) -> tuple[Any, asyncio.CancelledError | None]:
     """Await *step* to its end, off the calling task's token and through every
     cancel of the caller; returns what it returned, and the last cancel, for
-    the caller to raise. Raises what the step raised."""
+    the caller to raise. Raises what the step raised, or the cancel, caused by
+    it: a stop cancels a run one time, and the run may go on after a failure."""
     running = asyncio.get_running_loop().create_task(
         step, context=contextvars.Context()
     )
@@ -314,8 +317,10 @@ async def _through_cancels(
             if running.cancelled():  # not the caller's: the loop is ending
                 raise
             cancel = e
-        except Exception:  # the step's own: raised by result() below
+        except Exception:  # the step's own: raised below
             break
+    if cancel is not None and running.exception() is not None:
+        raise cancel from running.exception()
     return running.result(), cancel
 
 

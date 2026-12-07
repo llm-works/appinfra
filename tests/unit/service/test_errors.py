@@ -5,6 +5,7 @@
 ends with its error pickled back to the manager's process."""
 
 import pickle
+import threading
 from collections.abc import Callable
 
 import pytest
@@ -43,6 +44,41 @@ def test_an_error_survives_pickling(error: Exception) -> None:
     assert vars(copy).keys() == vars(error).keys()
     for name, value in vars(error).items():
         assert getattr(copy, name) == value
+
+
+def test_its_cause_survives_pickling() -> None:
+    """The one given with ``from``, and the one it wraps."""
+    run = RunError("svc", "exited")
+    run.__cause__ = OSError("no disk")
+    for error in (run, HealthCheckError("svc", OSError("no disk"))):
+        copy = pickle.loads(pickle.dumps(error))
+        assert isinstance(copy.__cause__, OSError)
+        assert copy.__cause__.args == ("no disk",)
+
+
+class HoldsALockError(Exception):
+    """An error that cannot be pickled."""
+
+    def __init__(self) -> None:
+        super().__init__("held")
+        self.lock = threading.Lock()
+
+
+class TwoArgumentsError(Exception):
+    """An error that is pickled, and cannot be unpickled."""
+
+    def __init__(self, what: str, why: str) -> None:
+        super().__init__(f"{what}: {why}")
+
+
+@pytest.mark.parametrize("cause", [HoldsALockError(), TwoArgumentsError("a", "b")])
+def test_a_cause_that_cannot_cross_is_left_behind(cause: Exception) -> None:
+    """The error itself crosses all the same."""
+    copy = pickle.loads(pickle.dumps(HealthCheckError("svc", cause)))
+
+    assert type(copy) is HealthCheckError
+    assert str(copy) == f"svc: health check failed: {cause}"
+    assert copy.__cause__ is None
 
 
 class UnprintableError(Exception):

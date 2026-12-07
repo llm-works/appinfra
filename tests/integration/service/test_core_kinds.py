@@ -214,8 +214,9 @@ class TestEveryKindsHealth:
         handle = services.spawn(sick(lg, "a", Chan(None)))
         with pytest.raises(HealthCheckError, match="probe down"):
             handle.healthy(DUE)
-        with pytest.raises(HealthCheckError, match="probe down"):
+        with pytest.raises(HealthCheckError, match="probe down") as failed:
             handle.result(DUE)
+        assert isinstance(failed.value.__cause__, RuntimeError)
         assert handle.state == State.FAILED
 
 
