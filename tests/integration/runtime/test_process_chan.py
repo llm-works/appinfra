@@ -6,6 +6,7 @@ as references, over a link made for the run, and work there as here."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections.abc import Iterator
@@ -14,7 +15,14 @@ from typing import Any
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Chan, ProcessExitError, Runtime, TaskDone
+from appinfra.runtime import (
+    Chan,
+    ProcessExitError,
+    Runtime,
+    StoppedError,
+    TaskDone,
+    this_task,
+)
 from appinfra.runtime.chan import ClosedError
 from tests.helpers.crash import crash
 
@@ -98,6 +106,28 @@ def report_ends(done: Chan[TaskDone], quit_: Chan[bool]) -> None:
         quit_.recv(timeout=DUE)
 
 
+async def parks(entered: Chan[None]) -> None:
+    await entered.asend(None, timeout=DUE)
+    await asyncio.Event().wait()
+
+
+def waits_for_its_stop(entered: Chan[None]) -> None:
+    entered.send(None, timeout=DUE)
+    this_task().token.wait(DUE)
+
+
+def leaves_with_tasks_running(done: Chan[TaskDone], count: int) -> None:
+    """Spawn *count* loop tasks and as many thread tasks, each reporting its
+    end on *done*, and return once all run: this child's runtime stops them
+    as the call ends, and shuts down."""
+    entered: Chan[None] = Chan(None, process=False)
+    for _ in range(count):
+        this_task().spawn(parks, entered, done=done)
+        this_task().spawn(waits_for_its_stop, entered, done=done)
+    for _ in range(2 * count):
+        entered.recv(timeout=DUE)
+
+
 class _UndecodableError(Exception):
     """Pickles, but cannot be unpickled: its args do not fit its __init__."""
 
@@ -177,6 +207,20 @@ class TestCrossing:
         t.wait(timeout=DUE)
         assert (ends["loop"].result, ends["loop"].error) == (42, None)
         assert (ends["thread"].result, ends["thread"].error) == (5, None)
+
+    def test_the_ends_of_tasks_a_childs_shutdown_stopped_reach_the_parent(
+        self, rt: Runtime
+    ) -> None:
+        """The child's call returns with its tasks running: its runtime stops
+        them and shuts down, and waits for their ends to cross. The Chan has
+        room for one, so most are still waiting for room as it shuts down."""
+        count = 20
+        done: Chan[TaskDone] = Chan(1)
+        t = rt.spawn(leaves_with_tasks_running, done, count, process=True)
+        ends = [done.recv(timeout=DUE) for _ in range(2 * count)]
+        t.wait(timeout=DUE)
+        assert len({end.task_id for end in ends}) == 2 * count
+        assert sum(isinstance(end.error, StoppedError) for end in ends) >= count
 
     @pytest.mark.parametrize("kind", sorted(ENDS))
     def test_an_end_that_cannot_cross_arrives_as_a_runtime_error(
