@@ -1465,6 +1465,7 @@ class TestSpawnHooks:
         # Out of time, it does not wait for the loop, which drops the end
         if (loop_thread := rt._host._thread) is not None:  # Private
             loop_thread.join(5.0)
+            assert not loop_thread.is_alive()
         assert done.recv(timeout=5.0).task_id == 0
         with pytest.raises(TimeoutError):
             done.recv(timeout=0)
