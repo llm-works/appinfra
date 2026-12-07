@@ -219,9 +219,10 @@ kills a process still running at the timeout. Without `with_runtime()`, `start_s
 starts a runtime of the server's own, which `stop()` stops; with one, `stop()` leaves the
 runtime running.
 
-Started from inside a runtime task, the server is that task's: it stops as the task ends, as
-every task spawned there does. An application starts it in its startup hooks and stops it in its
-shutdown hooks, where it lives as long as the application.
+A server started from inside a runtime task runs on once that task ends, until `stop()` or its
+runtime's shutdown. A stop of a task blocked in `start()` stops the server. An application starts
+it in its startup hooks and stops it in its shutdown hooks, where it lives as long as the
+application.
 
 `start_subprocess()`, `start()` in subprocess mode, and `stop()` block their caller, so in a
 coroutine each raises `RuntimeError` before it starts or stops anything. There, run it with

@@ -204,6 +204,17 @@ class TestStop:
         starter.join(30.0)  # the timeout is the failure path
         assert not starter.is_alive(), "start() still blocks"
 
+    def test_a_stop_of_the_task_in_the_blocking_start_stops_the_server(
+        self, rt: Runtime
+    ) -> None:
+        server = _build_server(rt).build()
+        starter = rt.spawn(server.start)
+        assert wait_until(lambda: server.port != 0, DUE)
+
+        assert starter.cancel().join(DUE), "start() still blocks"
+        assert not server.is_running
+        assert server.process is None
+
     def test_a_stop_as_the_blocking_start_hands_off_ends_it_cleanly(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:

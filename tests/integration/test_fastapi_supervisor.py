@@ -16,7 +16,7 @@ import pytest
 
 from appinfra.app.fastapi.errors import StartError
 from appinfra.app.fastapi.runtime.supervisor import Restarts, Supervisor
-from appinfra.runtime import Chan, Runtime, Task
+from appinfra.runtime import Chan, Runtime, StoppedError, Task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.wait import wait_until
 
@@ -175,6 +175,25 @@ class TestStart:
             supervisor.start(DUE)
         with pytest.raises(TimeoutError):
             runs.launched.recv(timeout=0)
+
+
+class TestWait:
+    def test_a_stop_of_the_waiting_task_ends_it(self, rt: Runtime) -> None:
+        """Nothing else does: the runs and their watcher are not that task's."""
+        supervisor, _ = _supervisor(rt, [8001])
+
+        def waits() -> None:
+            supervisor.start(DUE)
+            supervisor.wait()
+
+        waiting = rt.spawn(waits)
+        # Private: set once the first run serves, as start() returns
+        assert wait_until(lambda: supervisor._watcher is not None, DUE)
+        assert waiting.cancel().join(DUE), "wait() still blocks"
+        with pytest.raises(StoppedError):
+            waiting.wait(DUE)
+        assert supervisor.running
+        supervisor.stop(DUE)
 
 
 class TestStop:
