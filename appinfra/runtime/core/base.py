@@ -340,12 +340,16 @@ class _Runtime:
         with self._lock:
             self._tasks.pop(t.id, None)
             lost, t.returned = t.lost, True
-            seats, t.seats = t.seats or (), None
-        for free in seats:  # before the end is seen: a wait finds the seat free
-            self._call_end_hook(t, free)
+            seats, t.seats = t.seats or [], None
+            if not lost and seats:
+                # As end hooks, after those registered: what a freed seat lets
+                # run finds what they recorded. Before the end is seen
+                t.wakes = [*(t.wakes or ()), *seats]
         if not lost:
             self._report_end(t)
             return
+        for free in seats:
+            self._call_end_hook(t, free)
         if t.done_chan is not None:
             self._send_done(t.done_chan, _late(t))
         t.result = t.exception = t.exception_tb = None  # the task keeps neither

@@ -283,8 +283,15 @@ class TestFailure:
             seen.append(g._first_failed())  # Private: what the waiter's check sees
             free()
 
+        release = threading.Event()
+
+        def fails_on_release() -> None:  # still running as both hooks register
+            assert release.wait(DUE)
+            raise ValueError("boom")
+
         monkeypatch.setattr(pool, "_free", records)
-        task = g.spawn(fails)
+        task = g.spawn(fails_on_release)
+        release.set()
         assert task.join(DUE)
         assert seen == [task]
 
