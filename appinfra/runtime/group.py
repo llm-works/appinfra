@@ -193,7 +193,7 @@ class Group:
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: its failure cancels the others; neither blocks nor raises."""
-        if not task._failed():
+        if task.lost or not task._failed():  # lost, it may have raised since
             return
         with self._lock:
             # A later failure has none to cancel: the first cancelled the tasks

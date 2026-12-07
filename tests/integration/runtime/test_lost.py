@@ -346,6 +346,27 @@ class TestAnInterruptAsOneIsLost:
             rt.flush(0)
         assert all(task.lost and not task.alive() for task in tasks)
 
+    def test_in_a_flush_that_then_waits_for_an_async_task(
+        self, deaf: Deaf, swallows: Swallows
+    ) -> None:
+        """A thread is lost at once, before the kill_timeout of the others,
+        which are waited for despite the interrupt."""
+
+        def interrupt(_: TaskDone) -> None:
+            swallows.release()
+            raise KeyboardInterrupt
+
+        with Runtime(MagicMock(), Config(kill_timeout=DUE)) as rt:
+            thread, other = rt.spawn(deaf), rt.spawn(swallows.run)
+            assert deaf.entered.wait(DUE) and swallows.entered.wait(DUE)
+            thread.on_end(interrupt)
+            thread.cancel()
+            other.cancel()
+            with pytest.raises(KeyboardInterrupt):
+                rt.flush(0)
+            assert thread.lost and not thread.alive()
+            assert not other.lost and not other.alive()
+
     def test_in_a_shutdown(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
         """Whose pending ends are still sent, too."""
         with pytest.MonkeyPatch.context() as patch:
@@ -370,6 +391,34 @@ class TestAGroupWithALostTask:
         with pytest.raises(TaskLostError, match=f"task {task.id} "):
             group.wait(DUE)
         assert other.wait(DUE) == "fine"
+
+    def test_one_that_raises_as_it_is_lost_is_no_failure_either(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        def fails_late() -> None:
+            entered.set()
+            release.wait(DUE)
+            raise OSError("no disk")
+
+        group = Group(rt)
+        task, other = group.spawn(fails_late), group.spawn(deaf)
+        assert entered.wait(DUE) and deaf.entered.wait(DUE)
+
+        raised: list[BaseException | None] = []
+
+        def raise_now(*_: Any, **__: Any) -> None:
+            """As the loss is logged, before the group's end hook."""
+            release.set()
+            task._t.join(DUE)  # Private: its thread, until the function raised
+            raised.append(task._t.exception)
+
+        rt.lg.warning.side_effect = raise_now
+        task.kill()
+        assert [type(error) for error in raised] == [OSError]
+        assert not other._t.token.is_set()  # Private: not cancelled
+        assert group.spawn(lambda: "fine").wait(DUE) == "fine"
 
 
 class TestAPoolWithALostTask:
