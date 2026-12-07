@@ -43,6 +43,11 @@ def _foreign_cancel(name: str, cancel: asyncio.CancelledError) -> RunError:
     return failure
 
 
+def never_started() -> Verdict:
+    """What a service stopped before it started leaves with."""
+    return Verdict(State.STOPPED, None, StoppedError(NEVER_STARTED))
+
+
 def up_as_it_left(name: str, left: Verdict) -> Verdict:
     """What a service's ``healthy`` is settled with as it leaves by *left*
     without having come up: DONE if its run returned, else why it did not come up."""

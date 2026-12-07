@@ -190,10 +190,10 @@ class Monitor:
         """The check raised *error*: stop the run, and tell what waits for it to
         be healthy, which the run's end may be long in doing."""
         failure = HealthCheckError(watched.facts.name, error)
-        # First, so that the manager logs it before the run's end gets there
-        self._tell(watched, Op.CHECK_FAILED, watched.facts.key, failure)
         watched.watching.error = error  # before the stop: the run reads it then
+        # Before the report, which may take long: a run ending meanwhile fails too
         watched.stopping.stop()
+        self._tell(watched, Op.CHECK_FAILED, watched.facts.key, failure)
         watched.facts.healthy.settle(Verdict(State.STOPPING, None, failure))
 
     def _tell(self, watched: Watch, op: Op, *args: Any) -> None:

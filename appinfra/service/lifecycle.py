@@ -13,7 +13,7 @@ import threading
 from collections.abc import Callable, Coroutine, Iterator
 from typing import Any
 
-from ..runtime import Chan, Promise, Scope, StoppedError, this_task
+from ..runtime import Chan, Promise, Scope, StoppedError, this_task, was_killed
 from .base import _SPAWNER, AsyncService, Service
 from .errors import HealthCheckError, RunError, SetupError, message_of
 from .facts import Facts
@@ -144,14 +144,14 @@ def _tearing_down(service: Service) -> Iterator[None]:
 
 async def _teardown_to_its_end(service: AsyncService) -> None:
     """Run teardown() through a stop of the calling task; a kill cuts it short."""
-    caller = asyncio.current_task()
-    assert caller is not None  # in a coroutine
     running = asyncio.get_running_loop().create_task(_teardown(service))
+    if was_killed():  # before it began: it gets to its first await
+        running.cancel()
     while not running.done():
         try:
             await asyncio.wait([running])
         except asyncio.CancelledError:
-            if caller.cancelling() > 1:  # a stop cancels one time: a kill did
+            if was_killed():  # else a stop: it goes on
                 running.cancel()
     running.result()  # raises the cancel that cut it short
 
@@ -179,8 +179,9 @@ def _setting_up(service: Service) -> Iterator[None]:
         yield
     except SetupError:
         raise
-    except Exception as e:
-        if isinstance(e, StoppedError) and service.stopping.is_set():
+    except (Exception, asyncio.CancelledError) as e:
+        stop = isinstance(e, (StoppedError, asyncio.CancelledError))
+        if stop and service.stopping.is_set():
             raise  # a wait in there ended on the stop
         raise SetupError.of(service.name, e) from e
 

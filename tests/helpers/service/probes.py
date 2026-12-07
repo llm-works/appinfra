@@ -40,7 +40,7 @@ class Probe(Service):
         deps: tuple[str, ...] = (),
         torn: Chan[str] | None = None,
         steps: Chan[str] | None = None,
-        setup_error: Exception | None = None,
+        setup_error: BaseException | None = None,
         setup_waits: bool = False,
         setup_takes: Chan[Any] | None = None,
         teardown_error: BaseException | None = None,

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from ..log import Logger
@@ -38,6 +38,7 @@ from .verdicts import (
     NEVER_STARTED,
     abandoned,
     final,
+    never_started,
     not_up,
     up_as_it_left,
 )
@@ -203,7 +204,7 @@ class Manager:
             try:
                 self._launch(record)
             except Exception as e:  # the spawner refused it
-                self._leave(record, State.FAILED, None, e)
+                self._leave(record, Verdict(State.FAILED, None, e))
 
     # -- what the tasks report ---------------------------------------------------------
 
@@ -215,7 +216,8 @@ class Manager:
         """A service's health check failed with *error*, and its run is being
         stopped: logged now, as that may take long."""
         record = self._registry.live(key)
-        if record is not None:
+        if record is not None:  # else it was logged as the service left
+            record.check_logged = True
             self._log_failure(record, error)
 
     def _task_ended(self, end: TaskDone) -> None:
@@ -227,16 +229,28 @@ class Manager:
         if record is None:
             return
         state, error = final(record.facts, end)
-        if isinstance(error, ProcessExitError):
+        verdict = Verdict(state, end.result if error is None else None, error)
+        # On a Scheduler only: elsewhere it is the run's own, of a process task
+        if isinstance(error, ProcessExitError) and isinstance(self._on, Scheduler):
             self._worker_died(record, error)
+        elif self._registry.has_children(record):
+            # They ended before it did, but a worker's reports come in any order
+            record.ended = verdict
         else:
-            self._leave(record, state, end.result if error is None else None, error)
+            self._leave(record, verdict)
 
     def _worker_died(self, record: Record, error: ProcessExitError) -> None:
         """*record*'s worker died, and with it its children, whose ends nothing
         is left to report: they fail with it."""
-        for each in reversed(self._registry.tree(record)):  # children first
-            self._leave(each, State.FAILED, None, error)
+        for each in self._children_first(record):
+            self._leave(each, Verdict(State.FAILED, None, error))
+
+    def _children_first(self, record: Record) -> Iterator[Record]:
+        """*record*'s tree, each after its children, unless it left with the
+        last of them."""
+        for each in reversed(self._registry.tree(record)):
+            if self._registry.live(each.key) is not None:
+                yield each
 
     def unspawned(self, key: int, error: BaseException) -> None:
         """A parent's run had a child taken in whose task it did not spawn:
@@ -245,18 +259,26 @@ class Manager:
         if record is None:
             return
         if isinstance(error, (StoppedError, asyncio.CancelledError)):
-            self._leave(record, State.STOPPED, None, StoppedError(NEVER_STARTED))
+            self._leave(record, never_started())
         else:
-            self._leave(record, State.FAILED, None, error)
+            self._leave(record, Verdict(State.FAILED, None, error))
 
-    def _leave(
-        self, record: Record, state: State, result: Any, error: BaseException | None
-    ) -> None:
-        """*record* leaves in *state*: what waits for it is told."""
-        verdict = Verdict(state, result, error)
+    def _leave(self, record: Record, verdict: Verdict) -> None:
+        """*record* leaves with *verdict*; after it, each service above it that
+        has ended, and only waited for the last of its children to leave."""
+        self._left(record, verdict)
+        parent = record.parent
+        while parent is not None and parent.ended is not None:
+            if self._registry.has_children(parent):
+                break
+            self._left(parent, parent.ended)
+            parent = parent.parent
+
+    def _left(self, record: Record, verdict: Verdict) -> None:
+        """*record* has left with *verdict*: what waits for it is told."""
         self._registry.remove(record)
-        if state == State.FAILED and not _own_check(record, error):
-            self._log_failure(record, error)
+        if verdict.state == State.FAILED and not record.check_logged:
+            self._log_failure(record, verdict.error)
         record.facts.over.settle(verdict)
         # Ignored if it had come up
         record.facts.healthy.settle(up_as_it_left(record.name, verdict))
@@ -299,7 +321,7 @@ class Manager:
             # Its name is free from now on, and its object not: until the
             # task has ended. A child's is remembered by the run that spawned it
             runs_as(record.service, record.task)
-        for each in reversed(self._registry.tree(record)):  # children first
+        for each in self._children_first(record):
             self._given_up(each)
 
     def _given_up(self, record: Record) -> None:
@@ -307,10 +329,11 @@ class Manager:
         # Judged by what the service is, not by Task.lost: a Scheduler's job
         # is lost in its worker, and its Task here does not say so
         if isinstance(record.service, AsyncService):
-            self._leave(record, State.STOPPED, None, StoppedError())
+            self._leave(record, Verdict(State.STOPPED, None, StoppedError()))
         else:
             self._lg.warning("service abandoned", extra={"service": record.name})
-            self._leave(record, State.ABANDONED, None, abandoned(record.name))
+            error = abandoned(record.name)
+            self._leave(record, Verdict(State.ABANDONED, None, error))
 
     def late(self, key: int, timeout: float, reply: Reply) -> None:
         """A healthy() wait of *timeout* seconds ran out: answer with why the
@@ -335,7 +358,7 @@ class Manager:
         if facts.stopping.is_settled() or facts.over.is_settled():
             return
         if record.parent is None and record.task is None:
-            self._leave(record, State.STOPPED, None, StoppedError(NEVER_STARTED))
+            self._leave(record, never_started())
             return
         # The task's token stops its children's: they are asked to stop too
         for each in self._registry.tree(record):
@@ -391,9 +414,3 @@ class Manager:
             extra = {"service": record.name}
             self._lg.warning("service did not stop in time", extra=extra)
             self._give_up(record)
-
-
-def _own_check(record: Record, error: BaseException | None) -> bool:
-    """True if *error* is *record*'s own failed health check, logged as it
-    failed; not another service's, which its run let through."""
-    return isinstance(error, HealthCheckError) and error.service_name == record.name

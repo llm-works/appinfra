@@ -70,7 +70,7 @@ class SetupError(Error):
         super().__init__(f"{name}: setup failed: {message}")
 
     @classmethod
-    def of(cls, name: str, error: Exception) -> SetupError:
+    def of(cls, name: str, error: BaseException) -> SetupError:
         """Return *error* if it is a SetupError, else one for *name* caused by it."""
         if isinstance(error, SetupError):
             return error

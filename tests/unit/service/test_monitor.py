@@ -127,9 +127,14 @@ class TestProbing:
         ended, as the manager is told. The monitor goes on, whatever it is."""
         service, inbox = Probed(error), MagicMock()
         watched = watch_of(service, 7, inbox)
+        as_told: list[tuple[BaseException | None, bool]] = []
+        inbox.send.side_effect = lambda *args, **kwargs: as_told.append(
+            (watched.watching.error, service.stopping.is_set())
+        )
         monitor.take(watched)
         monitor.probe_due()
-        assert watched.watching.error is error and service.stopping.is_set()
+        # By the time the manager is told: a run ending meanwhile fails with it
+        assert as_told == [(error, True)]
         fact = watched.facts.healthy.wait(0)
         assert reports(inbox) == [(Op.CHECK_FAILED, (7, fact.error))]
         assert fact.state == State.STOPPING and monitor.wait_time() is None

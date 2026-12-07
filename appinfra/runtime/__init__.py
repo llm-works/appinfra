@@ -14,6 +14,7 @@ from .chan import Reply as ChanReply
 from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
 from .config import Config, ProcessConfig
+from .core.loop import was_killed
 from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
@@ -82,4 +83,5 @@ __all__ = [
     "select",
     "this_task",
     "uninterrupted",
+    "was_killed",
 ]

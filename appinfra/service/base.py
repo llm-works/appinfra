@@ -124,8 +124,8 @@ class AsyncService(Service):
     """Service whose setup(), run() and teardown() are coroutines, run as a task
     on an event loop.
 
-    Stopping it cancels setup() or run(); teardown() runs to its end. None of
-    them may block without awaiting.
+    Stopping it cancels setup() or run(), not teardown(), where only a Chan wait
+    ends on the stop. None of them may block without awaiting.
     """
 
     # Coroutines, unlike Service's: they run on an event loop

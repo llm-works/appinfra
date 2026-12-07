@@ -1098,6 +1098,7 @@ scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, or a `TaskContext` |
 | `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
 | `uninterrupted`, `is_uninterrupted()` | marks an async function a stop does not cancel, and tells one |
+| `was_killed()` | `True` in an async task that was hard-stopped: the `CancelledError` it sees is a kill's, not a stop's |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskStopError` | tasks still running after their hard stop, as `flush()` and `shutdown()` raise it; `tasks` |

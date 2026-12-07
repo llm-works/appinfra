@@ -14,7 +14,7 @@ from ..runtime import Promise, Task, is_uninterrupted
 from .base import AsyncService, ScheduledService, Service
 from .errors import CycleError
 from .facts import Facts, new_facts, state_of
-from .state import State
+from .state import State, Verdict
 
 
 @dataclass(eq=False, slots=True)  # one per service: no dict
@@ -33,6 +33,8 @@ class Record:
     # What the task of a child taken in before its dependencies run waits on:
     # settled once they do, failed if it is stopped first
     go: Promise[None] | None = None
+    ended: Verdict | None = None  # what it leaves with, once its children have left
+    check_logged: bool = False  # its health check failed, and that is logged
 
 
 class Registry:
@@ -87,6 +89,10 @@ class Registry:
             tree.extend(self._children.get(each, ()))
         return tree
 
+    def has_children(self, record: Record) -> bool:
+        """True while a service *record*'s run spawned has not left."""
+        return record in self._children
+
     def waits(self, record: Record) -> bool:
         """True while *record* waits for a dependency to run."""
         return record in self._waiting
@@ -119,8 +125,7 @@ class Registry:
         for record, root in roots.items():
             for dep in record.depends_on:
                 used = self._names.get(dep)
-                # A child may outlive its parent's record: no root to stop then
-                if used is not None and root in users and roots[used] in users:
+                if used is not None:
                     users[roots[used]].add(root)
         for root in users:
             users[root].discard(root)  # what it and its children need of each other

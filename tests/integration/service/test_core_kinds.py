@@ -22,6 +22,7 @@ from appinfra.service.errors import (
     RunError,
     SetupError,
 )
+from appinfra.service.messages import Op, ask
 from tests.helpers.service.probes import (
     DUE,
     AsyncGated,
@@ -314,6 +315,28 @@ class TearsSlowly(AsyncService):
         await self._log.asend("torn")
 
 
+@pytest.mark.parametrize("kind", [Probe, AsyncProbe])
+def test_a_cancel_setup_was_not_given_is_a_failed_setup(services, lg, kind):
+    """Out of something it waited for, with the service never told to stop."""
+    theirs = asyncio.CancelledError("theirs")
+    handle = services.spawn(kind(lg, "a", setup_error=theirs))
+    with pytest.raises(SetupError, match="theirs") as failed:
+        handle.healthy(DUE)
+    assert isinstance(failed.value.__cause__, asyncio.CancelledError)
+
+
+class AbsorbsItsStop(TearsSlowly):
+    """TearsSlowly, its run parked until its stop, whose cancel it absorbs."""
+
+    async def run(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            running = asyncio.current_task()
+            assert running is not None
+            running.uncancel()
+
+
 class TestAsyncSteps:
     """An AsyncService's setup() and teardown() run on the loop, as its run()."""
 
@@ -343,6 +366,18 @@ class TestAsyncSteps:
 
     def test_giving_up_on_it_cuts_a_teardown_short(self, services, lg, log):
         handle = services.spawn(TearsSlowly(lg, log, Chan(1)))
+        assert drain(log, 1) == ["tearing"]
+        with pytest.raises(TimeoutError):
+            handle.stop(0)
+        assert drain(log, 1) == ["cut short"]
+
+    def test_giving_up_cuts_it_short_after_a_run_that_absorbed_its_stop(
+        self, services, lg, log
+    ):
+        """However many cancels the run left counted on its task."""
+        handle = services.spawn(AbsorbsItsStop(lg, log, Chan(1)))
+        handle.healthy(DUE)
+        ask(handle._inbox, Op.STOP, handle._facts.key)  # told, and not waited for
         assert drain(log, 1) == ["tearing"]
         with pytest.raises(TimeoutError):
             handle.stop(0)
