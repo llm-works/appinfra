@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""spawn(target=Target.ISOLATED) refusals, checked before any task or process exists, and
-the errors a process task ends with."""
+"""spawn(target=Target.ISOLATED) refusals, checked before any task or process
+exists, and the errors a process task ends with."""
 
 import pickle
 from collections.abc import AsyncIterator

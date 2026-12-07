@@ -326,7 +326,7 @@ class TestPlacement:
 
 
 def dedicated(sched: Scheduler) -> list[Any]:
-    """The workers of target=Target.ISOLATED jobs, as the scheduler's load shows them."""
+    """The workers of Target.ISOLATED jobs, as the scheduler's load shows them."""
     return [w for w in sched.load().workers if w.dedicated]
 
 

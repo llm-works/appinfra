@@ -283,7 +283,7 @@ class Scheduler:
         return outcome is not None and not isinstance(outcome[1], _STOPS)
 
     def _submit(self, job: _Job) -> None:
-        """Queue *job*, or start its own worker for a target=Target.ISOLATED one, and dispatch."""
+        """Queue *job*, or start an ISOLATED one's own worker, and dispatch."""
         if self._stopped():
             self._finish(job, None, StoppedError("the scheduler is stopped"))
             return

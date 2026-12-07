@@ -357,7 +357,7 @@ class Task:
 
     @property
     def process(self) -> TaskProcess | None:
-        """The child of a task spawned with target=Target.ISOLATED; None for any other."""
+        """The child of a task spawned as Target.ISOLATED; None for any other."""
         if self._t.kind is not TaskKind.PROCESS:
             return None
         return TaskProcess._of(self._t)
