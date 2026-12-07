@@ -291,7 +291,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `token` | the task's `StopToken` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()` without `token=`: the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: without `token=` the new task's token derives from this task's, so it is told to stop when this task ends or is cancelled; nothing waits for it to end. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, stopped and waited for as the call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol both `Runtime` and
@@ -830,10 +830,16 @@ each task, and the failure is seen in each task's end.
 
 ## Scope
 
-`Scope(spawner, *, name=None, timeout=None)` holds tasks that must not outlive their owner:
-`close()`, or leaving its `with` block, stops every task still running and waits for each to end.
-The spawner is a `Runtime`, `this_task()` or a `Scheduler`; on `this_task()`, a stop of the owner
-stops the tasks at once.
+`Scope(spawner, *, name=None, timeout=None, token=None)` holds tasks that must not outlive their
+owner: `close()`, or leaving its `with` block, stops every task still running and waits for each
+to end. The spawner is a `Runtime`, `this_task()` or a `Scheduler`.
+
+A scope with an owner has its tasks derive from the owner's token, whichever task spawns them, so
+a stop of the owner stops them at once. The owner is the task whose `this_task()` the scope is
+given, or the one whose token is passed as `token=`: `Scope(sched, token=this_task().token)`.
+They are told and no more: one that ignores its stop is killed by the close, or by whoever
+stopped the owner. A scope on a `Runtime` or a `Scheduler` with no `token=` has no owner: each
+task derives as the spawner's own `spawn()` has it, and the close alone stops them together.
 
 ```python
 from appinfra.runtime import Scope, this_task
@@ -848,7 +854,9 @@ def serve(listener: Listener) -> None:
 
 - `spawn(fn, *args, name=None, done=None, process=False, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
-  waits, so a spawn racing a close is either refused or its task is waited for by the close
+  waits, so a spawn racing a close is either refused or its task is waited for by the close. A
+  task spawned once the owner is stopped is stopped from the start: its function is not called,
+  and it ends with a `StoppedError`
 - a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
   pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
   comes first, then the scope spawns; a call whose turn comes once the scope has closed is

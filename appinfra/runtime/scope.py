@@ -8,16 +8,34 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import inspect
 import threading
 from collections.abc import Callable, Coroutine
 from types import TracebackType
-from typing import Any
+from typing import Any, cast
 
 from .chan import Chan
 from .core.loop import was_killed
-from .core.task import Spawner, Task, TaskDone, _running
+from .core.task import Spawner, Task, TaskContext, TaskDone, _running, _TokenSpawner
 from .deadline import _deadline, _left
 from .pool import Pool
+from .stop import StopToken
+
+
+def _check_takes_token(spawner: Spawner) -> None:
+    """Raise TypeError unless *spawner*'s spawn() takes a token."""
+    params = inspect.signature(spawner.spawn).parameters
+    token = params.get("token")
+    by_keyword = (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    taken = token is not None and token.kind in by_keyword
+    if not taken and all(p.kind is not p.VAR_KEYWORD for p in params.values()):
+        raise TypeError(
+            f"{type(spawner).__name__}.spawn() takes no token: token= needs a "
+            "Runtime, this_task() or a Scheduler"
+        )
 
 
 class Scope:
@@ -26,8 +44,10 @@ class Scope:
 
     A task's failure stays with it: the others run on, and the scope keeps no
     outcome. It keeps a task only while it runs, so it suits work that keeps
-    coming, such as a task per connection. Each task is the spawner's own: on
-    this_task(), a stop of the owner stops them, and close() still waits.
+    coming, such as a task per connection. Each task is the spawner's own. On
+    this_task(), or with a token, it derives from that owner's token, whichever
+    task spawns it: a stop of the owner stops them, and close() still waits.
+    Without either there is no owner, and only close() stops them together.
 
     Example:
         with Scope(this_task()) as scope:
@@ -36,22 +56,42 @@ class Scope:
     """
 
     def __init__(
-        self, spawner: Spawner, *, name: str | None = None, timeout: float | None = None
+        self,
+        spawner: Spawner,
+        *,
+        name: str | None = None,
+        timeout: float | None = None,
+        token: StopToken | None = None,
     ) -> None:
         """A scope on *spawner* (a Runtime, this_task() or a Scheduler); *name*
         is the default name of its tasks. Leaving the ``with`` block waits up to
         *timeout* seconds, for ever if None, then kills what is left.
 
+        Args:
+            token: The owner's token, which the tasks derive from, if not that
+                of the task given as this_task().
+
         Raises:
             TypeError: For a Pool, whose spawn() waits: it goes in front,
-                Pool(scope, limit), or spawns onto the scope with on=.
+                Pool(scope, limit), or spawns onto the scope with on=. For a
+                *token* with a spawner whose spawn() takes none.
         """
         if isinstance(spawner, Pool):
             raise TypeError(
                 "a Pool waits inside spawn(): put it in front, Pool(scope, limit), "
                 "or pass on=scope to its spawn()"
             )
-        self._spawner = spawner
+        if token is not None:
+            _check_takes_token(spawner)
+        elif isinstance(spawner, TaskContext):
+            token = spawner.token
+        # The owner's token is passed by the scope, not left to the spawner's
+        # default: a Runtime's is the token of the task that calls spawn()
+        self._spawn: Callable[..., Task] = (
+            spawner.spawn
+            if token is None
+            else functools.partial(cast(_TokenSpawner, spawner).spawn, token=token)
+        )
         self._name = name
         self._timeout = timeout
         # Held across a spawn, and taken as a close begins: no spawn straddles
@@ -85,7 +125,7 @@ class Scope:
         with self._gate:
             if self._closed:
                 raise RuntimeError("the scope is closed: it takes no more tasks")
-            task = self._spawner.spawn(
+            task = self._spawn(
                 fn,
                 *args,
                 name=name or self._name,
