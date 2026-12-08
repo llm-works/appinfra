@@ -56,25 +56,13 @@ class Chan(Generic[T]):
         "_inflight",
         "_senders",
         "_receivers",
-        "_undecodable",
     )
 
-    def __init__(
-        self,
-        capacity: int | None,
-        *,
-        process: bool = True,
-        undecodable: Callable[[BaseException], T] | None = None,
-    ) -> None:
-        """A channel buffering up to *capacity* values; None for no bound.
-
-        A value from another process that does not unpickle here raises at
-        its sender. With *undecodable*, what that makes of the error is
-        received in the value's place, if there is room."""
+    def __init__(self, capacity: int | None, *, process: bool = True) -> None:
+        """A channel buffering up to *capacity* values; None for no bound."""
         if capacity is not None and capacity < 0:
             raise ValueError(f"capacity must be 0 or more, or None, not {capacity}")
         self._process = process
-        self._undecodable = undecodable
         self._capacity = capacity
         self._lock = threading.Lock()
         # Each container below is _UNUSED until its first value or waiter
@@ -211,11 +199,8 @@ class Chan(Generic[T]):
         self.send(value, timeout=0)
 
     def _undeliverable(self, error: BaseException) -> None:
-        """A value sent here from another process did not unpickle: *error*.
-        Runs on rt-io: must not wait."""
-        if self._undecodable is not None:
-            with contextlib.suppress(ClosedError, TimeoutError):
-                self.send(self._undecodable(error), timeout=0)
+        """A value sent here from another process was lost on its way: *error*.
+        Its sender is told; nothing more here. Runs on rt-io: must not wait."""
 
     def close(self) -> None:
         """Close the channel; idempotent.
@@ -560,12 +545,18 @@ class _UnsendableError(Exception):
         self.error = error
 
 
-def _answer_lost(error: BaseException) -> tuple[Any, BaseException | None]:
-    """What answers a Reply whose answer did not unpickle here: why, whether
+class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
+    """A Reply's Chan: an answer lost on its way here answers with why, whether
     or not the answerer's process is still there."""
-    answer = _not_sent(error)
-    answer[1].__cause__ = error  # stays in this process: kept as is
-    return answer
+
+    __slots__ = ()
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """Answer with _not_sent(*error*), unless answered or closed already."""
+        answer = _not_sent(error)
+        answer[1].__cause__ = error  # stays in this process: kept as is
+        with contextlib.suppress(ClosedError, TimeoutError):
+            self.send(answer, timeout=0)
 
 
 class _KeepingChan(Chan[T]):
@@ -578,9 +569,9 @@ class _KeepingChan(Chan[T]):
 
     __slots__ = ("_held",)
 
-    def __init__(self, undecodable: Callable[[BaseException], T]) -> None:
-        """A channel holding no value yet; *undecodable* as for a Chan."""
-        super().__init__(1, undecodable=undecodable)
+    def __init__(self) -> None:
+        """A channel holding no value yet."""
+        super().__init__(1)
         # The value kept, with its number in the send order; the buffer, a
         # queue, is never used
         self._held: tuple[int, T] | None = None
@@ -634,9 +625,7 @@ class Reply(Generic[T]):
     __slots__ = ("_chan", "_answered", "_outcome")
 
     def __init__(self) -> None:
-        self._chan: Chan[tuple[Any, BaseException | None]] = Chan(
-            1, undecodable=_answer_lost
-        )
+        self._chan: Chan[tuple[Any, BaseException | None]] = _AnswerChan(1)
         self._answered = False  # in this process: a copy elsewhere has its own
         self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
 
@@ -718,8 +707,8 @@ class Reply(Generic[T]):
                 raise RuntimeError("the reply has an answer already")
             self._answered = True
         try:
-            # One that does not unpickle in the caller's process is answered
-            # there (_answer_lost())
+            # One lost on its way to the caller's process is answered there, by
+            # _AnswerChan
             self._chan._offer((value, error))
         except _UnsendableError as e:  # it does not pickle, to cross to the caller
             with contextlib.suppress(ClosedError):  # the caller has gone meanwhile

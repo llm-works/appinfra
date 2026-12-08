@@ -10,9 +10,11 @@ from collections.abc import Callable
 
 import pytest
 
-from appinfra.runtime import Chan, ChanClosedError
-from appinfra.runtime.chan import Latest
+from appinfra.runtime import Chan, ChanClosedError, Latest
 from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter, Waiter, Waiters
+
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 5.0
 
 
 def at_least(level: int) -> Callable[[int], bool]:
@@ -31,7 +33,7 @@ class TestLatest:
         latest = Latest(0)
         for level in range(1, 100):
             latest.set(level)
-        assert latest.wait(at_least(5)) == 99  # the ones before are missed
+        assert latest.wait(at_least(5), DUE) == 99  # the ones before are missed
 
     def test_a_wait_of_zero_waits_for_nothing(self) -> None:
         latest = Latest(0)
@@ -39,14 +41,28 @@ class TestLatest:
             latest.wait(at_least(1), 0)
         assert not latest._waiters  # Private: none left queued
 
+    def test_a_wait_times_out_though_values_keep_coming(self) -> None:
+        latest = Latest(0)
+        reads: list[int] = []
+
+        def overtaken(value: int) -> bool:
+            """Never true, and another value set by the time it returns."""
+            reads.append(value)
+            latest.set(value + 1)
+            return len(reads) == 10  # looping: ends as a failure
+
+        with pytest.raises(TimeoutError):
+            latest.wait(overtaken, 0)
+        assert reads == [0]
+
     def test_a_negative_timeout_is_refused(self) -> None:
         with pytest.raises(ValueError, match="timeout"):
             Latest(1).wait(at_least(1), -1)
 
     def test_a_wait_that_would_block_a_loop_is_refused(self) -> None:
         async def waits() -> None:
-            assert Latest(1).wait(at_least(1)) == 1  # there already: no wait
-            Latest(0).wait(at_least(1))
+            assert Latest(1).wait(at_least(1), DUE) == 1  # there already: no wait
+            Latest(0).wait(at_least(1), DUE)
 
         with pytest.raises(RuntimeError, match="may block the event loop"):
             asyncio.run(waits())
@@ -55,7 +71,7 @@ class TestLatest:
         async def waits() -> int:
             latest = Latest(0)
             asyncio.get_running_loop().call_soon(latest.set, 4)
-            return await latest.awaited(at_least(3))
+            return await latest.awaited(at_least(3), DUE)
 
         assert asyncio.run(waits()) == 4
 
@@ -79,13 +95,13 @@ class TestClosed:
         latest.set(4)  # ignored
         assert latest.is_closed()
         assert latest.get() == 3
-        assert latest.wait(at_least(3)) == 3
+        assert latest.wait(at_least(3), DUE) == 3
 
     def test_a_wait_for_another_value_raises(self) -> None:
         latest = Latest(3)
         latest.close()
         with pytest.raises(ChanClosedError):
-            latest.wait(at_least(4))
+            latest.wait(at_least(4), DUE)
 
 
 class TestFollow:

@@ -43,7 +43,6 @@ from .link import (
     describe,
 )
 from .pending import Decoded, Pending
-from .relay import Relayed
 from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, apark, park
 
 # Queued behind the last frame by close(): the link closes once it is sent
@@ -78,7 +77,8 @@ class Endpoint:
         self._draining = False
         self._codec = LinkCodec(self)  # Chans in payloads as references
         self.home = Home(self._lg, io, self._post, self._codec)
-        # Guards _pending and _closed; held only for table changes
+        # Guards _pending and _closed. Held as a waiter is settled, which may
+        # take a lock of its own (a Latest's, a Relays'), never as one is held
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
         self._pending: dict[int, Pending] = {}
@@ -133,15 +133,6 @@ class Endpoint:
         """
         pending = self._start(object_id, "recv", (), None, follower)
         return functools.partial(self.abandon, pending)
-
-    def relay(
-        self, call: Call, object_id: int, args: tuple[Any, ...], waiter: Relayed
-    ) -> None:
-        """Make *call*, of another link, on *object_id* at its home; *waiter*
-        is woken once it is answered. ClosedError if the link is closed."""
-        pending = Pending(object_id, call.op, waiter)
-        waiter.pending = pending  # before the Call is posted, and may be answered
-        self._begin(pending, args, call.timeout)
 
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
         """call() without waiting for the Result; nothing once the link is closed."""
@@ -199,13 +190,14 @@ class Endpoint:
     ) -> Pending:
         """Post the Call; its pending call. ClosedError if closed."""
         pending = Pending(object_id, op, waiter)
-        self._begin(pending, args, timeout)
+        self.begin(pending, args, timeout)
         return pending
 
-    def _begin(
+    def begin(
         self, pending: Pending, args: tuple[Any, ...], timeout: float | None
     ) -> None:
-        """Post the Call of *pending*; ClosedError if closed."""
+        """Post the Call of *pending*, whose waiter is woken once it is answered;
+        ClosedError if closed."""
         data = self._codec.encode(args)  # here: what cannot cross fails here
         with self._lock:
             if self._closed:
@@ -283,31 +275,26 @@ class Endpoint:
             pending = self._pending.pop(result.call_id, None)
             if pending is None:
                 return
-            given_back, stays = pending.abandoned, pending.waiter.stays
-            if not given_back and stays:
-                self._feed(pending, answer)
-            elif not given_back:
-                pending.answer = answer
-                pending.waiter.settle(Outcome.DONE)  # wakes, waits for nothing
-        if given_back:
-            self.give_back(pending, answer)
-        elif stays and answer.error is not None and not _ended(answer):
-            self._lg.warning(
-                "followed value dropped: cannot cross",
-                extra={"object_id": pending.object_id, "exception": answer.error},
-            )
+            if not pending.abandoned:
+                if pending.waiter.stays:
+                    self._feed(pending, answer)
+                else:
+                    pending.answer = answer
+                    pending.waiter.settle(Outcome.DONE)  # wakes, waits for nothing
+                return
+        self.give_back(pending, answer)
 
     def _feed(self, pending: Pending, answer: Decoded) -> None:
-        """Hand *answer* to a follower and receive the next value for it, also
-        after one that could not cross; under the lock."""
+        """Hand the value of *answer* to a follower and receive the next one for
+        it, or end it with the error; under the lock."""
         if answer.received or answer.lost:
             self.taken(pending)
-        if _ended(answer):
-            pending.waiter.settle(Outcome.CLOSED)
+        if not answer.received:
+            pending.waiter.value = answer.error
+            pending.waiter.settle(Outcome.FAILED)
             return
-        if answer.received:
-            pending.waiter.value = answer.value
-            pending.waiter.settle(Outcome.DONE)
+        pending.waiter.value = answer.value
+        pending.waiter.settle(Outcome.DONE)
         self._number(pending)
         data = self._codec.encode(())
         self._post(Call(pending.call_id, pending.object_id, "recv", data, None))
@@ -387,13 +374,6 @@ class Endpoint:
         self._end()
         self._link_ended.set()
         self._controls.link_ended()
-
-
-def _ended(answer: Decoded) -> bool:
-    """Whether *answer* says no value comes any more; a lost one's ClosedError
-    is a Chan in it, gone from its home."""
-    closed = isinstance(answer.error, ClosedError) and not answer.lost
-    return closed or answer.cancelled
 
 
 def _outcome(answer: Decoded) -> Any:

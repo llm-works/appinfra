@@ -19,18 +19,20 @@ from ..current import _current_token
 
 
 class Outcome(enum.Enum):
-    """How a wait ended. Settled once, under the channel's lock."""
+    """How a wait ended; set under the lock of what it waits on."""
 
     PENDING = enum.auto()
     DONE = enum.auto()  # the value was handed over
     CLOSED = enum.auto()
+    FAILED = enum.auto()  # a value could not cross; the waiter's value is why
     STOPPED = enum.auto()  # the task's token was stopped
     TIMEOUT = enum.auto()
     GONE = enum.auto()  # the waiter left: cancelled, or interrupted
 
 
 class Waiter(ABC):
-    """One send or receive waiting on a channel, settled once under its lock.
+    """One send or receive waiting on a channel, settled under its lock: once,
+    unless it stays.
 
     A sender's waiter carries the value to hand over; a receiver's gets it."""
 

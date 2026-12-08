@@ -21,10 +21,10 @@ from .waiter import Waiter
 class Far(Protocol):
     """This process's end of the far link: an Endpoint."""
 
-    def relay(
-        self, call: Call, object_id: int, args: tuple[Any, ...], waiter: Relayed
+    def begin(
+        self, pending: Pending, args: tuple[Any, ...], timeout: float | None
     ) -> None:
-        """Make *call* on *object_id*, *waiter* woken once it is answered."""
+        """Make the call, its waiter woken once it is answered."""
 
     def cancel(self, pending: Pending) -> None:
         """Cancel the call at its home, which still answers it."""
@@ -44,12 +44,12 @@ class Relayed(Waiter):
 
     __slots__ = ("call", "far", "pending", "_relays")
 
-    def __init__(self, relays: Relays, call: Call, far: Far) -> None:
-        """The relay of *call* over *far*, not made there yet."""
+    def __init__(self, relays: Relays, call: Call, far: Far, object_id: int) -> None:
+        """The relay of *call* to *object_id* across *far*, not made there yet."""
         super().__init__()
         self.call = call
         self.far = far
-        self.pending: Pending | None = None  # the far call, set by Far.relay()
+        self.pending = Pending(object_id, call.op, self)  # the far call
         self._relays = relays
 
     def wake(self) -> None:
@@ -76,31 +76,32 @@ class Relays:
     def start(
         self, call: Call, far: Far, object_id: int, args: tuple[Any, ...]
     ) -> None:
-        """Make *call* on *object_id* across *far*; answered as that one is."""
-        waiter = Relayed(self, call, far)
+        """Make *call* on *object_id* across *far*; answered as that one is.
+        Raises if *far* is closed, or *args* cannot cross it."""
+        waiter = Relayed(self, call, far, object_id)
         with self._lock:
             if self._closed:
                 return
             self._waiting[call.call_id] = waiter
         try:
-            far.relay(call, object_id, args, waiter)
-        except Exception as e:  # the far link is closed, or a value cannot cross
+            far.begin(waiter.pending, args, call.timeout)
+        except BaseException:
             with self._lock:
                 self._waiting.pop(call.call_id, None)
-            self._post(Result(call.call_id, error=e))
+            raise
 
     def cancel(self, call_id: int) -> None:
         """Cancel the relayed call *call_id*, if it is one still waiting."""
         with self._lock:
             waiter = self._waiting.get(call_id)
-        if waiter is not None and waiter.pending is not None:
+        if waiter is not None:
             waiter.far.cancel(waiter.pending)
 
     def taken(self, call_id: int) -> bool:
         """The near side kept, or dropped, the value of the relayed receive
         *call_id*; False if it is none."""
         waiter = self._pop_handed(call_id)
-        if waiter is None or waiter.pending is None:
+        if waiter is None:
             return False
         waiter.far.taken(waiter.pending)
         return True
@@ -109,7 +110,7 @@ class Relays:
         """The near side gave the value of the relayed receive *call_id* back;
         False if it is none."""
         waiter = self._pop_handed(call_id)
-        if waiter is None or waiter.pending is None:
+        if waiter is None:
             return False
         waiter.far.give_back(waiter.pending, waiter.pending.answer)
         return True
@@ -122,11 +123,9 @@ class Relays:
             waiting, self._waiting = list(self._waiting.values()), {}
             handed, self._handed = list(self._handed.values()), {}
         for waiter in waiting:
-            if waiter.pending is not None:
-                waiter.far.abandon(waiter.pending)
+            waiter.far.abandon(waiter.pending)
         for waiter in handed:
-            if waiter.pending is not None:
-                waiter.far.taken(waiter.pending)
+            waiter.far.taken(waiter.pending)
 
     def _pop_handed(self, call_id: int) -> Relayed | None:
         """Take the relayed receive *call_id* out of flight; None if it is none."""
@@ -136,9 +135,7 @@ class Relays:
     def _answered(self, waiter: Relayed) -> None:
         """Answer the near call of *waiter*, whose far call was answered. Under
         the far link's lock: posts, and waits for nothing."""
-        pending = waiter.pending
-        assert pending is not None  # set before the far call was posted
-        call_id, answer = waiter.call.call_id, pending.answer
+        call_id, answer = waiter.call.call_id, waiter.pending.answer
         received = waiter.call.op == "recv" and answer.received
         with self._lock:
             self._waiting.pop(call_id, None)
@@ -146,7 +143,7 @@ class Relays:
             if received and not closed:
                 self._handed[call_id] = waiter
         if answer.lost or (received and closed):
-            waiter.far.taken(pending)  # no one gets the value
+            waiter.far.taken(waiter.pending)  # no one gets the value
         if not closed:
             self._post(_result(call_id, answer))
 

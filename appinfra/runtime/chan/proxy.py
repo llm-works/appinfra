@@ -12,12 +12,13 @@ from typing import Any, Protocol, TypeVar, cast
 
 from .chan import Chan, _check_valid, _UnsendableError
 from .link import describe
+from .relay import Far
 from .waiter import Waiter
 
 T = TypeVar("T")
 
 
-class Caller(Protocol):
+class Caller(Far, Protocol):
     """What a proxy needs of this process's end of the link: an Endpoint."""
 
     def call(
@@ -84,7 +85,7 @@ class _ChanProxy(Chan[T]):
             raise _UnsendableError(e) from e
 
     def _undeliverable(self, error: BaseException) -> None:
-        """Tell the home: a value relayed to it did not decode here."""
+        """Tell the home: a value relayed to it was lost here."""
         why = RuntimeError(describe(error))  # crosses, whatever *error* is
         self._endpoint.post(self._object_id, "undeliverable", (why,))
 

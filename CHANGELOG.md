@@ -35,7 +35,7 @@ For API stability guarantees and deprecation policy, see
   closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
   `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, also from one to another, its values
-  copied only as they cross; `Chan(n, process=False)` stays local), `chan.Latest` (the newest
+  copied only as they cross; `Chan(n, process=False)` stays local), `Latest` (the newest
   value, read and waited on by any number of readers), `Chan.call()` (sends a request and
   waits for its answer, a `ChanReply` answered without waiting, also across processes),
   `Correlator` for request and reply over a caller's transport, `Group` (tasks waited for

@@ -74,6 +74,17 @@ class Undecodable:
         return (_fails, ())
 
 
+def _lock() -> Any:
+    return threading.Lock()
+
+
+class PicklesOnce:
+    """Pickles, and unpickles as what does not pickle."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_lock, ())
+
+
 class TestCalls:
     def test_values_go_both_ways(self, path: Path) -> None:
         chan: Chan[Any] = Chan(2)
@@ -162,7 +173,9 @@ class TestEnds:
 
         async def cancelled() -> None:
             receive = asyncio.ensure_future(proxy.arecv())
-            await asyncio.to_thread(wait_until, lambda: len(chan._receivers) == 1)
+            assert await asyncio.to_thread(
+                wait_until, lambda: len(chan._receivers) == 1
+            )
             receive.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await receive
@@ -229,23 +242,40 @@ class TestEnds:
             proxy.send(1, timeout=DUE)
 
 
-class TestAnswers:
-    def test_a_reply_undecodable_between_is_answered_with_why(self, path: Path) -> None:
+@pytest.mark.parametrize(
+    "bad, why",
+    [(Undecodable, "no such class"), (PicklesOnce, "cannot pickle")],
+    ids=["undecodable", "pickles-once"],
+)
+class TestAnswersLostBetween:
+    def test_a_reply_is_answered_with_why(
+        self, path: Path, bad: type[Any], why: str
+    ) -> None:
         reply: ChanReply[Any] = ChanReply()
         copy = chan_module._rebuilt(path.proxy(reply._chan))  # Private: as it crosses
-        copy.answer(Undecodable())
-        with pytest.raises(RuntimeError, match="could not be sent.*no such class"):
+        copy.answer(bad())
+        with pytest.raises(RuntimeError, match=f"could not be sent.*{why}"):
             reply.wait(DUE)
 
-    def test_a_promise_undecodable_between_is_settled_with_why(
-        self, path: Path
+    def test_a_promise_is_settled_with_why(
+        self, path: Path, bad: type[Any], why: str
     ) -> None:
         promise: Promise[Any] = Promise()
         copy = promise_module._rebuilt(path.proxy(promise._chan))
-        copy.settle(Undecodable())
-        with pytest.raises(RuntimeError, match="could not be settled.*no such class"):
+        copy.settle(bad())
+        with pytest.raises(RuntimeError, match=f"could not be settled.*{why}"):
             promise.wait(DUE)
 
+    def test_the_process_between_logs_it(
+        self, path: Path, bad: type[Any], why: str
+    ) -> None:
+        path.proxy(Chan(1))._offer(bad())  # Private: a send no one waits for
+        logged = path.near._lg.error
+        assert wait_until(lambda: logged.called)
+        assert why in str(logged.call_args.kwargs["extra"]["exception"])
+
+
+class TestAnswers:
     def test_an_answer_that_comes_at_once_is_relayed(self, path: Path) -> None:
         """Answered on the far link's rt-io, another runtime's, before the
         relay has returned from making the call."""

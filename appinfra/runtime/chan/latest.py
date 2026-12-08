@@ -34,7 +34,7 @@ class Latest(Generic[T]):
         level.wait(lambda at: at >= 2, timeout=5)
     """
 
-    __slots__ = ("_lock", "_value", "_sets", "_closed", "_waiters")
+    __slots__ = ("_lock", "_value", "_sets", "_closed", "_error", "_waiters")
 
     def __init__(self, value: T) -> None:
         """A Latest holding *value*."""
@@ -43,6 +43,7 @@ class Latest(Generic[T]):
         self._value = value
         self._sets = 0  # set() calls so far: which value a reader has seen
         self._closed = False
+        self._error: BaseException | None = None  # what closed it, if an error did
         self._waiters = Waiters()
 
     def get(self) -> T:
@@ -60,9 +61,14 @@ class Latest(Generic[T]):
 
     def close(self) -> None:
         """Keep the value for good, ending the waits for another; idempotent."""
+        self._end(None)
+
+    def _end(self, error: BaseException | None) -> None:
+        """close(), the waits raising *error*; None for a ClosedError."""
         with self._lock:
-            self._closed = True
-            self._waiters.settle_all(Outcome.CLOSED)
+            if not self._closed:
+                self._closed, self._error = True, error
+                self._waiters.settle_all(Outcome.CLOSED)
 
     def is_closed(self) -> bool:
         """True once closed."""
@@ -73,10 +79,12 @@ class Latest(Generic[T]):
         close it; returns what ends that. *chan* may be of another process.
 
         It takes the values as a receiver does: another receiver of *chan*
-        would get some of them in its place.
+        would get some of them in its place. One that cannot cross from there
+        closes this too, its waits raising why.
 
         Raises:
-            ClosedError: If the process *chan* was made in has ended.
+            ClosedError: If the process *chan* was made in is known here to
+                have ended; found out later, that closes this.
         """
         return chan._feed(_Follower(self, chan))
 
@@ -85,6 +93,7 @@ class Latest(Generic[T]):
 
         Raises:
             ClosedError: If it is closed on a value *until* is not true of.
+            Exception: In its place, why a followed value could not cross.
             StoppedError: If the calling task is told to stop meanwhile.
             TimeoutError: If no such value has come in time.
             RuntimeError: If the wait would block an event loop:
@@ -125,22 +134,22 @@ class Latest(Generic[T]):
 
     def _read(self, until: Callable[[T], bool]) -> tuple[bool, T, int]:
         """Whether *until* is true of the value, the value, and the sets so far;
-        ClosedError if it is not and no other comes."""
+        raises if it is not and no other comes."""
         with self._lock:
             value, seen, closed = self._value, self._sets, self._closed
         fits = until(value)
         if closed and not fits:
-            raise ClosedError("closed: no value comes after this one")
+            raise self._error or ClosedError("closed: no value comes after this one")
         return fits, value, seen
 
     def _enter(self, waiter: Waiter, seen: int, timeout: float | None) -> bool:
         """Queue *waiter* for the next set(); False if one came since *seen*.
         TimeoutError for a *timeout* of 0, which waits for nothing."""
         with self._lock:
+            if timeout == 0:  # first: values may keep coming
+                raise TimeoutError("no such value yet")
             if self._sets != seen or self._closed:
                 return False
-            if timeout == 0:
-                raise TimeoutError("no such value yet")
             self._waiters.append(waiter)
         return True
 
@@ -183,6 +192,8 @@ class _Follower(Waiter):
         self.outcome = outcome
         if outcome is Outcome.CLOSED:
             self._latest.close()
+        elif outcome is Outcome.FAILED:
+            self._latest._end(self.value)
 
     def wake(self) -> None:
         """Nothing waits on it."""

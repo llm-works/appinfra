@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 from ...log import Logger
 from ..io import IO, Timer
@@ -24,7 +24,7 @@ from .chan import Chan, _check_valid
 from .errors import ClosedError
 from .link import Call, Cancel, Codec, Release, Result, Return, Taken, describe
 from .proxy import _ChanProxy
-from .relay import Far, Relays
+from .relay import Relays
 from .waiter import Outcome, Waiter, Waiters
 
 
@@ -138,57 +138,46 @@ class Home:
             chan._kept()
 
     def _call(self, call: Call) -> None:
-        """Run *call* on its object: answered at once, or parked."""
+        """Run *call*; whatever it raises fails it alone."""
         try:
-            _check_valid(call.timeout)  # as the Chan's own calls, before anything
+            self._run(call)
         except Exception as e:
-            self._post(_error(call, e))
-            return
-        try:
-            args = self._codec.decode(call.args)
-        except Exception as e:  # its arguments, undecodable here, fail the call alone
-            self._undecodable(call, e)
-            return
+            self._fail(call, e)
+
+    def _run(self, call: Call) -> None:
+        """Run *call* on its Chan, answered at once or parked: here, or across
+        the link the Chan is a proxy of."""
+        _check_valid(call.timeout)  # as the Chan's own calls, before anything
+        args = self._codec.decode(call.args)
         chan = self.exported(call.object_id)
         if chan is None:
-            self._post(_error(call, ClosedError("channel released or closed")))
-            return
-        self._run(call, chan, args)
-
-    def _run(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
-        """Run *call* on *chan*: here, or across the link *chan* is a proxy of."""
+            raise ClosedError("channel released or closed")
         if call.op == "close":
             chan.close()
             self._post(Result(call.call_id))
         elif call.op == "undeliverable":
-            self._undeliverable(chan, args[0])
+            chan._undeliverable(args[0])
             self._post(Result(call.call_id))
         elif isinstance(chan, _ChanProxy):
-            far = cast(Far, chan._endpoint)
-            self._relays.start(call, far, chan._object_id, args)
+            self._relays.start(call, chan._endpoint, chan._object_id, args)
         elif call.op == "len":
             self._post(Result(call.call_id, value=len(chan)))
         else:
-            try:
-                self._park(call, chan, args)
-            except ClosedError as e:
-                self._post(_error(call, e))
+            self._park(call, chan, args)
 
-    def _undecodable(self, call: Call, error: Exception) -> None:
-        """Fail *call*, whose arguments did not decode here: a send's Chan is
-        told too, as its sender may be gone by the time the failure arrives."""
+    def _fail(self, call: Call, error: Exception) -> None:
+        """Answer *call* with *error*, and log it unless it is a ClosedError.
+        A send's Chan is told too: its sender may not wait for the answer."""
         if call.op == "send":
             chan = self.exported(call.object_id)
             if chan is not None:
-                self._undeliverable(chan, error)
+                chan._undeliverable(error)
         self._post(_error(call, error))
-
-    def _undeliverable(self, chan: Chan[Any], error: Exception) -> None:
-        """Tell *chan* of a value sent to it that did not decode: *error*."""
-        try:
-            chan._undeliverable(error)
-        except Exception as e:  # its undecodable= is user code
-            self._lg.warning("undecodable= of a Chan failed", extra={"exception": e})
+        if not isinstance(error, ClosedError):
+            self._lg.error(
+                "call from another process failed",
+                extra={"op": call.op, "exception": error},
+            )
 
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call* on *chan* at once, or park it; ClosedError if closed."""
@@ -245,6 +234,8 @@ class Home:
     def _give_back(self, frame: Return) -> None:
         """Put the value of *frame* back in its object, in its send order."""
         try:
+            # First, also where the value is not used: a Chan in it is released
+            # only once decoded
             value = self._codec.decode(frame.value)
         except Exception as e:
             self._lg.warning(

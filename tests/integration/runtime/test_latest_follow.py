@@ -17,8 +17,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Chan, ChanClosedError, Runtime, StoppedError, Target
-from appinfra.runtime.chan import Latest
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    Latest,
+    Runtime,
+    StoppedError,
+    Target,
+)
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
 from appinfra.runtime.chan.proxy import _ChanProxy
@@ -148,15 +154,20 @@ class Unpicklable:
 
 
 class TestAcrossALink:
-    @pytest.mark.parametrize("bad", [Undecodable, Unpicklable])
-    def test_a_value_that_cannot_cross_is_skipped(
-        self, homed: Homed, bad: Callable[[], Any]
+    @pytest.mark.parametrize(
+        "bad, error", [(Undecodable, ImportError), (Unpicklable, pickle.PicklingError)]
+    )
+    def test_a_value_that_cannot_cross_ends_it_with_why(
+        self, homed: Homed, bad: Callable[[], Any], error: type[Exception]
     ) -> None:
         latest = Latest(0)
         latest.follow(homed.proxy)
-        homed.chan.send(bad())
-        homed.chan.send(1)
-        assert latest.wait(at_least(1), DUE) == 1
+        for value in (1, bad(), 2):
+            homed.chan.send(value)
+        with pytest.raises(error):
+            latest.wait(at_least(2), DUE)
+        assert (latest.get(), latest.is_closed()) == (1, True)
+        assert homed.chan.recv(0) == 2  # no longer followed
         assert wait_until(lambda: homed.chan._inflight == 0)  # Private
 
     def test_ended_it_takes_no_more(self, homed: Homed) -> None:
