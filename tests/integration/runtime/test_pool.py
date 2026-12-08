@@ -29,7 +29,7 @@ from appinfra.runtime import (
 )
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service.runner import wait_until
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0

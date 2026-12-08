@@ -4,7 +4,7 @@
 """Every thread appinfra starts is named appinfra-<pkg>-<role>, so a thread
 dump shows which package each one belongs to: rt (runtime), lg (log), cfg
 (config), cas, scripts. A task's thread is appinfra-rt-<id>, its spawn()
-name after it: a service's are tasks too."""
+name after it."""
 
 from __future__ import annotations
 
@@ -18,11 +18,8 @@ import pytest
 
 from appinfra.cas import conformance
 from appinfra.config.watcher import ConfigWatcher
-from appinfra.log import Logger
 from appinfra.log.mp.queue_listener import LogQueueListener
-from appinfra.runtime import Chan, Runtime, Target
-from appinfra.service import Runtime as ServiceRuntime
-from appinfra.service import Service
+from appinfra.runtime import Runtime, Target
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -47,29 +44,6 @@ async def loop_thread_name() -> str:
 
 def process_name() -> str:
     return mp.current_process().name
-
-
-class ReportsItsHealthThread(Service):
-    """Sends the name of the thread its health check runs on, once."""
-
-    def __init__(self, names: Chan[str]) -> None:
-        # A real logger: the runtime configures the subprocess's from it
-        self._lg = Logger(name="test")
-        self._names = names
-        self._sent = False
-
-    @property
-    def name(self) -> str:
-        return "reports-health-thread"
-
-    def is_healthy(self) -> bool:
-        if not self._sent:
-            self._names.send(threading.current_thread().name, timeout=DUE)
-            self._sent = True
-        return True
-
-    def run(self) -> None:
-        self.stopping.wait()
 
 
 class TestRuntime:
@@ -102,22 +76,6 @@ class TestConfig:
         watcher = ConfigWatcher(quiet_lg(), tmp_path)
         assert watcher._stop_bounded(observer)  # Private: the bounded stop
         assert names == ["appinfra-cfg-stop"]
-
-
-class TestService:
-    @pytest.mark.parametrize("isolate", [False, True], ids=["in-process", "isolated"])
-    def test_a_services_health_thread(self, isolate: bool) -> None:
-        """The health check is a task of the service's: named health."""
-        names: Chan[str] = Chan(1)
-        rt = ServiceRuntime(quiet_lg(), name="names")
-        rt.start()
-        try:
-            runner = rt.spawn(ReportsItsHealthThread(names), isolate=isolate)
-            name = names.recv(timeout=DUE)
-            assert name.startswith("appinfra-rt-") and name.endswith("-health"), name
-            rt.ready(runner, timeout=DUE)
-        finally:
-            rt.shutdown()
 
 
 class TestCas:

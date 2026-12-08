@@ -9,7 +9,7 @@
 # in $TMPDIR), and kept for the next run.
 #
 #   runtime_stress_all.sh                    # "all" on every version
-#   runtime_stress_all.sh service -n 10000   # one command, its arguments
+#   runtime_stress_all.sh thread -n 10000    # one command, its arguments
 #   INFRA_STRESS_PYTHONS="3.13 3.14" runtime_stress_all.sh
 #
 # Exits 1 if a command failed on any version.

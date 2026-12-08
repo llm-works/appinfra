@@ -4,18 +4,17 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """
-Stress appinfra.runtime and the service layer on this Python version: each
-command repeats one scenario at random timings and checks that it always
-ends: stopped where it watches its stop, lost where it does not, and the
-stop back in time either way. A command exits 1 if a round went wrong; a round that hangs ends the
-script with every thread's stack. ``all`` runs every command, and is the
-command when none is named. Its progress is logged at debug, the default
-level; at info, a result line for each command is all it prints, with a
-warning for each round that went wrong.
+Stress appinfra.runtime on this Python version: each command repeats one
+scenario at random timings and checks that it always ends, stopped where it
+watches its stop, and the stop back in time. A command exits 1 if a round went
+wrong; a round that hangs ends the script with every thread's stack. ``all``
+runs every command, and is the command when none is named. Its progress is
+logged at debug, the default level; at info, a result line for each command is
+all it prints, with a warning for each round that went wrong.
 
     runtime_stress.py
     runtime_stress.py -n 10000
-    runtime_stress.py -l info service -n 10000 -s 7
+    runtime_stress.py -l info thread -n 10000 -s 7
 
 See runtime_stress_all.sh for every supported Python version.
 """
@@ -27,7 +26,6 @@ import faulthandler
 import platform
 import random
 import sys
-import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -50,16 +48,6 @@ from appinfra.runtime import (  # noqa: E402
     Task,
     this_task,
 )
-from appinfra.service import Runtime as ServiceRuntime  # noqa: E402
-from appinfra.service import ScheduledService, Service, State  # noqa: E402
-
-# How a round is reported, by the state its service ended in
-_ENDS = {
-    State.DONE: "returned",
-    State.FAILED: "raised",
-    State.STOPPED: "stopped",
-    State.LOST: "lost",
-}
 
 # Seconds a stop has to come back, whatever it stops
 _DUE = 5.0
@@ -93,109 +81,6 @@ def _spin_until_stopped(steps: int) -> None:
 def _steps(rng: random.Random) -> int:
     """How long one method of a round spins."""
     return rng.randrange(200, 4000)
-
-
-class _Step(Service):
-    """A service that spins in its setup() and teardown()."""
-
-    def __init__(self, lg: Logger, name: str, steps: int) -> None:
-        """Initialize service."""
-        self._lg = lg
-        self._name = name
-        self._steps = steps
-
-    @property
-    def name(self) -> str:
-        """The service's name."""
-        return self._name
-
-    def setup(self) -> None:
-        """Spin."""
-        _spin(self._steps)
-
-    def teardown(self) -> None:
-        """Spin."""
-        _spin(self._steps)
-
-
-class _Kid(_Step):
-    """Runs until stopped."""
-
-    def run(self) -> None:
-        """Wait for the stop."""
-        self.stopping.wait()
-
-
-class _Parent(_Step):
-    """Spawns a child, spins, then returns or fails by itself."""
-
-    def __init__(self, lg: Logger, steps: int, fails: bool) -> None:
-        """Initialize service."""
-        super().__init__(lg, "parent", steps)
-        self._fails = fails
-
-    def run(self) -> int:  # type: ignore[override]
-        """Spawn the child and end by itself."""
-        self.spawn(_Kid(self._lg, "kid", self._steps))
-        _spin(self._steps)
-        if self._fails:
-            raise ValueError("the run's")
-        return 42
-
-
-class _Ticker(ScheduledService, _Step):
-    """Spins in each tick, until stopped."""
-
-    interval = 0.0001
-
-    def tick(self) -> None:
-        """Spin."""
-        _spin(self._steps)
-
-
-class _Deaf(_Step):
-    """Runs until *release* is set, whatever its token says."""
-
-    def __init__(self, lg: Logger, steps: int) -> None:
-        """Initialize service."""
-        super().__init__(lg, "deaf", steps)
-        self.release = threading.Event()
-        self.ran = False
-
-    def run(self) -> None:
-        """Spawn a child and wait for the release."""
-        # Told to stop already, the spawn raises StoppedError and the run ends
-        self.spawn(_Kid(self._lg, "kid", self._steps))
-        self.ran = True
-        self.release.wait()
-
-
-def _stop_service(
-    lg: Logger, service: Service, delay: float, timeout: float, ends: tuple[State, ...]
-) -> str:
-    """Spawn *service* and stop its runtime *delay* seconds on, each service
-    given *timeout*; how it ended, or what went wrong.
-
-    The stop must be back within _DUE seconds past *timeout*, and the service
-    in one of *ends*.
-    """
-    rt = ServiceRuntime(lg)
-    rt.start()
-    runner = rt.spawn(service)
-    time.sleep(delay)
-    began = time.monotonic()
-    try:
-        rt.shutdown(timeout=timeout)
-    except Exception as e:
-        return f"{_RAISED} {type(e).__name__}: {e}"
-    state = runner.state
-    if time.monotonic() - began > timeout + _DUE:
-        return f"{_STUCK}: the stop came back late"
-    if state not in _ENDS:
-        return f"{_STUCK} in {state.name}"
-    if state not in ends:
-        return f"{_UNEXPECTED} {_ENDS[state]}"
-    return _ENDS[state]
 
 
 def _ended(task: Task) -> str:
@@ -249,8 +134,8 @@ class _Stress(Tool):
         """Run the rounds, a line of progress every tenth; how many ended in each way."""
         rng = random.Random(seed)
         ends: Counter[str] = Counter()
-        # The services and tasks log each failure and stop they are put
-        # through: theirs is a logger that shows errors alone
+        # The tasks log each failure and stop they are put through: theirs is
+        # a logger that shows errors alone
         quiet = LoggerFactory.create_or_replace(
             "/stressed", LogConfig.from_params(level="error")
         )
@@ -268,33 +153,6 @@ class _Stress(Tool):
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
         """Run round *n*; how it ended."""
         raise NotImplementedError
-
-
-class ServiceStop(_Stress):
-    """Stop a service with a child, at any point of its life."""
-
-    name = "service"
-    help_text = "stop a service that has a child"
-
-    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """A parent, failing every fourth time, stopped up to 1.5 ms on."""
-        parent = _Parent(lg, _steps(rng), fails=n % 4 == 0)
-        own_end = State.FAILED if n % 4 == 0 else State.DONE
-        ends = (State.STOPPED, own_end)
-        return _stop_service(lg, parent, rng.random() * 0.0015, _DUE, ends)
-
-
-class ScheduledStop(_Stress):
-    """Stop a scheduled service, in or between its ticks."""
-
-    name = "scheduled"
-    help_text = "stop a scheduled service"
-
-    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """A ticker, stopped up to 1.5 ms on."""
-        ticker = _Ticker(lg, "ticker", _steps(rng))
-        ends = (State.STOPPED,)
-        return _stop_service(lg, ticker, rng.random() * 0.0015, _DUE, ends)
 
 
 class ThreadStop(_Stress):
@@ -315,32 +173,7 @@ class ThreadStop(_Stress):
         return _UNEXPECTED + " lost" if task.lost else end
 
 
-class DeafStop(_Stress):
-    """Stop a service that ignores its stop: lost, and the stop back in time."""
-
-    name = "deaf"
-    help_text = "stop a service that ignores its stop"
-
-    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """A deaf parent, stopped up to 1.5 ms on and given up to 2 ms."""
-        deaf = _Deaf(lg, _steps(rng))
-        delay, timeout = rng.random() * 0.0015, rng.random() * 0.002
-        try:
-            end = _stop_service(lg, deaf, delay, timeout, (State.LOST, State.STOPPED))
-            # Stopped only if the stop came before its run began to wait
-            if end == "stopped" and deaf.ran:
-                return f"{_UNEXPECTED} stopped in its wait"
-            return end
-        finally:
-            deaf.release.set()
-
-
-_COMMANDS: tuple[type[_Stress], ...] = (
-    ServiceStop,
-    ScheduledStop,
-    ThreadStop,
-    DeafStop,
-)
+_COMMANDS: tuple[type[_Stress], ...] = (ThreadStop,)
 
 
 class All(_Stress):

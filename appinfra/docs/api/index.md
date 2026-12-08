@@ -22,7 +22,6 @@ The Infra framework is organized into several major modules, each providing spec
 | [Version Tracking](version.md) | Git commit tracking for installed packages |
 | [Observability](observability.md) | Callback-based hooks for monitoring and instrumentation |
 | [Runtime](runtime.md) | Tasks on threads, an event loop and processes; channels and select |
-| [Service](service.md) | Service execution with dependency ordering and state management |
 | [Utilities](utilities.md) | Core utilities (DotDict, rate limiting, EWMA, etc.) |
 | [Exceptions](errors.md) | Exception hierarchy for error handling |
 
@@ -151,7 +150,6 @@ def get(self, path: str, default: Any = None) -> Any:
 - [FastAPI Integration](fastapi.md) - HTTP server with subprocess isolation
 - [CLI Framework](cli.md) - Output abstractions and CLI tools
 - [Runtime](runtime.md) - Tasks, channels and select
-- [Service](service.md) - Service execution and orchestration
 
 ### Configuration & Data
 - [Configuration](config.md) - Config loading, hot-reload
