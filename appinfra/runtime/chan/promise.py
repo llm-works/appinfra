@@ -32,8 +32,7 @@ _Outcome = tuple[Any, BaseException | None]
 
 
 class _OutcomeChan(_KeepingChan[_Outcome]):
-    """A Promise's Chan: an outcome that does not unpickle here settles it
-    with why."""
+    """A Promise's Chan: an outcome lost on its way here settles it with why."""
 
     __slots__ = ()
 

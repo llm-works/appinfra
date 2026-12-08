@@ -5,8 +5,9 @@
 as references to their homes.
 
 A Chan homed on the encoding side arrives as a proxy, one per Chan; a proxy
-of this link arrives back as the Chan itself. A proxy of another link, and a
-Chan made with process=False, are refused."""
+of this link arrives back as the Chan itself. A proxy of another link crosses
+as a Chan homed here, its calls relayed (relay.py). A Chan made with
+process=False is refused."""
 
 from __future__ import annotations
 
@@ -71,8 +72,7 @@ class LinkCodec(Codec):
         """*value* as bytes, its Chans as references.
 
         Raises:
-            TypeError: If *value* holds a Chan made with process=False, or a
-                proxy of another link.
+            TypeError: If *value* holds a Chan made with process=False.
             ValueError: If the encoding is longer than MAX_PAYLOAD.
             Exception: As pickle.dumps().
         """
@@ -133,12 +133,7 @@ class _Pickler(pickle.Pickler):
         """A Chan's reference; None for anything else, pickled as usual."""
         if not isinstance(obj, Chan):
             return None
-        if isinstance(obj, _ChanProxy):
-            if obj._endpoint is not self._codec._side:
-                raise TypeError(
-                    "a proxy crosses a link only back to its Chan's home, not on "
-                    "to a third process"
-                )
+        if isinstance(obj, _ChanProxy) and obj._endpoint is self._codec._side:
             return (_BACK, obj._object_id)
         if not obj._process:
             raise TypeError(_LOCAL_ONLY)

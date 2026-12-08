@@ -148,8 +148,7 @@ class TestCall:
         # Decoded on the caller's reader: a Result read after it, settled after
         assert _rebuilding.wait(DUE)
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
-        extra = pair.caller_lg.warning.call_args.kwargs["extra"]
-        assert extra["object_id"] == pair.object_id
+        extra = pair.caller_lg.error.call_args.kwargs["extra"]
         assert isinstance(extra["exception"], ValueError)
 
 

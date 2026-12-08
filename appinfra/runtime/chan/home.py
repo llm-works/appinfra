@@ -14,7 +14,6 @@ import itertools
 import pickle
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -24,7 +23,9 @@ from ..io import IO, Timer
 from .chan import Chan, _check_valid
 from .errors import ClosedError
 from .link import Call, Cancel, Codec, Release, Result, Return, Taken, describe
-from .waiter import Outcome, Waiter
+from .proxy import _ChanProxy
+from .relay import Relays
+from .waiter import Outcome, Waiter, Waiters
 
 
 class _Export:
@@ -48,7 +49,7 @@ class _CallWaiter(Waiter):
         home: Home,
         call: Call,
         chan: Chan[Any],
-        queue: deque[Waiter],
+        queue: Waiters,
         value: Any = None,
     ) -> None:
         """A pending waiter for *call* in *queue* of *chan*, with a send's *value*."""
@@ -88,6 +89,8 @@ class Home:
         # in flight there until a Taken or a Return for the call comes back,
         # or the link ends (Chan._inflight)
         self._handed: dict[int, Chan[Any]] = {}
+        # The calls on objects that are proxies here, homed across another link
+        self._relays = Relays(post)
         # Guards the tables and _closed. Taken after a Chan's lock,
         # never before: a waker holds the Chan's when it answers, so a path
         # holding this one drops it before taking a Chan's (_cancel, close)
@@ -128,47 +131,53 @@ class Home:
             parked = list(self._parked.values())
             handed = list(self._handed.values())
             self._handed.clear()
+        self._relays.close()
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
         for chan in handed:
             chan._kept()
 
     def _call(self, call: Call) -> None:
-        """Run *call* on its object: answered at once, or parked."""
+        """Run *call*; whatever it raises fails it alone."""
         try:
-            _check_valid(call.timeout)  # as the Chan's own calls, before anything
+            self._run(call)
         except Exception as e:
-            self._post(_error(call, e))
-            return
-        try:
-            args = self._codec.decode(call.args)
-        except Exception as e:  # its arguments, undecodable here, fail the call alone
-            self._undecodable(call, e)
-            return
+            self._fail(call, e)
+
+    def _run(self, call: Call) -> None:
+        """Run *call* on its Chan, answered at once or parked: here, or across
+        the link the Chan is a proxy of."""
+        _check_valid(call.timeout)  # as the Chan's own calls, before anything
+        args = self._codec.decode(call.args)
         chan = self.exported(call.object_id)
         if chan is None:
-            self._post(_error(call, ClosedError("channel released or closed")))
-            return
+            raise ClosedError("channel released or closed")
         if call.op == "close":
             chan.close()
             self._post(Result(call.call_id))
-            return
-        if call.op == "len":
+        elif call.op == "undeliverable":
+            chan._undeliverable(args[0])
+            self._post(Result(call.call_id))
+        elif isinstance(chan, _ChanProxy):
+            self._relays.start(call, chan._endpoint, chan._object_id, args)
+        elif call.op == "len":
             self._post(Result(call.call_id, value=len(chan)))
-            return
-        try:
+        else:
             self._park(call, chan, args)
-        except ClosedError as e:
-            self._post(_error(call, e))
 
-    def _undecodable(self, call: Call, error: Exception) -> None:
-        """Fail *call*, whose arguments did not decode here: a send's Chan is
-        told too, as its sender may be gone by the time the failure arrives."""
+    def _fail(self, call: Call, error: Exception) -> None:
+        """Answer *call* with *error*, and log it unless it is a ClosedError.
+        A send's Chan is told too: its sender may not wait for the answer."""
         if call.op == "send":
             chan = self.exported(call.object_id)
             if chan is not None:
                 chan._undeliverable(error)
         self._post(_error(call, error))
+        if not isinstance(error, ClosedError):
+            self._lg.error(
+                "call from another process failed",
+                extra={"op": call.op, "exception": error},
+            )
 
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call* on *chan* at once, or park it; ClosedError if closed."""
@@ -225,6 +234,8 @@ class Home:
     def _give_back(self, frame: Return) -> None:
         """Put the value of *frame* back in its object, in its send order."""
         try:
+            # First, also where the value is not used: a Chan in it is released
+            # only once decoded
             value = self._codec.decode(frame.value)
         except Exception as e:
             self._lg.warning(
@@ -232,6 +243,8 @@ class Home:
                 extra={"object_id": frame.object_id, "exception": e},
             )
             self._dropped(frame.call_id)
+            return
+        if self._relays.give_back(frame.call_id):
             return
         if self.exported(frame.object_id) is None:
             self._dropped(frame.call_id)
@@ -256,6 +269,8 @@ class Home:
 
     def _dropped(self, call_id: int) -> None:
         """The value of the receive *call_id* is out of flight: kept, or lost."""
+        if self._relays.taken(call_id):
+            return
         with self._lock:
             chan = self._handed.pop(call_id, None)
         if chan is not None:
@@ -263,6 +278,7 @@ class Home:
 
     def _cancel(self, call_id: int) -> None:
         """End the parked call *call_id* as cancelled, unless settled already."""
+        self._relays.cancel(call_id)
         with self._lock:
             waiter = self._parked.get(call_id)
         if waiter is not None:
@@ -311,6 +327,10 @@ class Home:
                 return replace(result, value=self._codec.encode(result.value))
             except Exception as e:
                 self._dropped(result.call_id)  # the value is lost, out of flight
+                self._lg.error(
+                    "value for another process cannot be encoded",
+                    extra={"exception": e},
+                )
                 error = pickle.PicklingError(f"result not picklable: {describe(e)}")
         return Result(result.call_id, error=self._codec.encode(error))
 

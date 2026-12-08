@@ -663,6 +663,35 @@ select completes. A stop of the task while it passes a value on ends its `send()
 `StoppedError`, the value still in its hands: the task handles that value, which nothing else
 will receive.
 
+### Latest
+
+`Latest(value)` holds one value, the newest, for any number of readers: a state, such as a load
+or a phase, where a `Chan` carries events that must each arrive. A reader that waits is woken at
+every `set()`, and may miss a value that another follows.
+
+```python
+from appinfra.runtime import Latest
+
+load = Latest(0)
+load.set(3)
+load.wait(lambda n: n < 5, timeout=10.0)  # 3
+```
+
+| Member | Meaning |
+|--------|---------|
+| `get()` | the value now |
+| `set(value)` | replace the value and wake every reader; ignored once closed |
+| `wait(until, timeout=None)` | block until `until(value)` is true; return that value |
+| `await latest.awaited(until, timeout=None)` | the same in a coroutine, on any event loop |
+| `follow(chan)` | have each value received from *chan* set it, and the end of *chan* close it; returns a function that ends the following |
+| `close()`, `is_closed()` | keep the value for good; whether it is |
+
+- a wait ends with `StoppedError` when the waiting task's token is stopped, and with
+  `ChanClosedError` once it is closed on a value `until` is not true of
+- it stays in its process. `follow()` is how one process reads another's state: the one sends on
+  a `Chan`, the other has a `Latest` follow it. The end of the process the `Chan` was made in
+  closes the `Latest`; so does a value that cannot cross, and the waits raise its error
+
 ## Channels across processes
 
 Any `Chan` can be handed to a process task. It lives in the process that made it, its home.
@@ -706,7 +735,12 @@ result = reply.recv(timeout=5.0)
   one in another process gets a copy, pickled as the value crosses. A proxy's send pickles its
   value at once, so a value that cannot cross fails at that sender. A value sent in the home
   that cannot cross fails the receiver in another process that takes it, with
-  `pickle.PicklingError`, and is lost; its sender is not told
+  `pickle.PicklingError`, and is lost; its sender is not told, and the home logs the error
+- a value sent from another process that does not unpickle in the home raises at its sender, and
+  is logged as an error in the home
+- a proxy can be handed on to a third process: a `Chan` made in one child and used in another.
+  Its calls go through the main process, which unpickles each value and pickles it again, so
+  the value's classes must be importable there too
 - `Chan(n, process=False)` stays in its home: handed to a process task, the task fails with a
   `TypeError` naming `process=False`; inside a value sent to another process, the receiver
   there fails with it, as with any value that cannot cross. For a channel meant to stay local,
@@ -1160,6 +1194,7 @@ scheduler's decisions alone.
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
+| `Latest` | one value, the newest, read and waited on by any number of readers: `get`, `set`, `wait`, `awaited`, `follow`, `close` |
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |

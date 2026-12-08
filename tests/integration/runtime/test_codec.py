@@ -189,21 +189,6 @@ class TestRefused:
             linked.proxy.send({"c": Chan(1, process=False)}, timeout=DUE)
         assert len(linked.requests) == 0
 
-    def test_a_proxy_of_another_link_is_not_relayed(
-        self, linked: Linked, io: IO
-    ) -> None:
-        near, far = link()
-        c = Endpoint(MagicMock(), io, near, NO_CONTROLS)
-        d = Endpoint(MagicMock(), io, far, NO_CONTROLS)
-        try:
-            other: _ChanProxy[Any] = _ChanProxy(d, c.home.register(Chan(1)))
-            with pytest.raises(TypeError, match="third process"):
-                linked.proxy.send({"p": other}, timeout=DUE)
-        finally:
-            d.close()
-            c.close()
-        assert len(linked.requests) == 0
-
     def test_an_encoding_that_fails_hands_nothing_over(self, linked: Linked) -> None:
         """The Chan registered before the failure is counted back."""
         mine: Chan[Any] = Chan(1)

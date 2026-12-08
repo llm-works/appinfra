@@ -34,15 +34,15 @@ For API stability guarantees and deprecation policy, see
   still running), `Runtime.shutdown()` (tells every task, flushes,
   closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
   `async with` in a coroutine), `Chan`
-  and `select()` (a `Chan` crosses into process tasks, its values copied only as they cross;
-  `Chan(n, process=False)` stays local), `Chan.call()` (sends a request and waits for its
-  answer, a `ChanReply` answered without waiting, also across processes), `Correlator` for
-  request and reply over a caller's
-  transport, `Group` (tasks waited for together, at most so many at once), `Scope` (tasks that
-  end with their owner, stopped and waited for at close), `Promise` (a value settled one time
-  and waited for by any number of callers, across processes as a `Chan`, and a `select()` case
-  as `ChanRecv(promise)`), `Task.on_end()`
-  (calls a function with the task's `TaskDone` once it ends, without detaching it),
+  and `select()` (a `Chan` crosses into process tasks, also from one to another, its values
+  copied only as they cross; `Chan(n, process=False)` stays local), `Latest` (the newest
+  value, read and waited on by any number of readers), `Chan.call()` (sends a request and
+  waits for its answer, a `ChanReply` answered without waiting, also across processes),
+  `Correlator` for request and reply over a caller's transport, `Group` (tasks waited for
+  together, at most so many at once), `Scope` (tasks that end with their owner, stopped and
+  waited for at close), `Promise` (a value settled one time and waited for by any number of
+  callers, across processes as a `Chan`, and a `select()` case as `ChanRecv(promise)`),
+  `Task.on_end()` (calls a function with the task's `TaskDone` once it ends, without detaching it),
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to

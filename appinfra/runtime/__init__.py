@@ -7,7 +7,7 @@ runtime's event loop, any other function on a thread of its own.
 What is exported here is the whole API: Runtime and Task are final, and
 layers above compose spawn(), Chan and StopToken."""
 
-from .chan import Chan, Correlator, Promise, aselect, select
+from .chan import Chan, Correlator, Latest, Promise, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
 from .chan import Reply as ChanReply
@@ -51,6 +51,7 @@ __all__ = [
     "Correlator",
     "Factory",
     "Group",
+    "Latest",
     "Lazy",
     "Pool",
     "Promise",

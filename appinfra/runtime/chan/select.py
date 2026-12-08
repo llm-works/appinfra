@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import random
 import threading
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -21,12 +20,11 @@ from .chan import (
     _check_off_loop,
     _check_timeout,
     _check_valid,
-    _on_stop,
 )
 from .errors import ClosedError
 from .promise import Promise
 from .proxy import _ChanProxy
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
+from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, Waiters, apark, park
 
 
 @dataclass(frozen=True)
@@ -121,7 +119,7 @@ class _Entry(Waiter):
         self.chan = _chan(case.chan)
         # Made under the channel's lock: start() holds it
         sending = not isinstance(case, Recv)
-        self.queue: deque[Waiter] = self.chan._queue(sending)
+        self.queue: Waiters = self.chan._queue(sending)
 
     def claim(self) -> bool:
         """Win the select for this case, unless it was won or ended already."""
@@ -177,45 +175,25 @@ class _Select:
 
     def block(self, timeout: float | None) -> tuple[int, Any]:
         """Block the thread until a case completes or the wait ends."""
-        waiter = cast(ThreadWaiter, self.waiter)
         try:
-            remove = _on_stop(lambda: self.leave(Outcome.STOPPED))
-            try:
-                if not waiter.wait(timeout):
-                    self.leave(Outcome.TIMEOUT)
-            finally:
-                remove()
-        except BaseException:
-            self.gone()
-            raise
+            park(cast(ThreadWaiter, self.waiter), self.leave, timeout)
         finally:
             self.unqueue()
         return self.result()
 
     async def wait(self, timeout: float | None) -> tuple[int, Any]:
         """Await until a case completes or the wait ends."""
-        waiter = cast(LoopWaiter, self.waiter)
         try:
-            remove = _on_stop(lambda: self.leave(Outcome.STOPPED))
-            timer = None
-            if timeout is not None:
-                timer = waiter.loop.call_later(timeout, self.leave, Outcome.TIMEOUT)
-            try:
-                await waiter.future
-            finally:
-                remove()
-                if timer is not None:
-                    timer.cancel()
-        except BaseException:
-            self.gone()
-            raise
+            await apark(cast(LoopWaiter, self.waiter), self.leave, timeout)
         finally:
             self.unqueue()
         return self.result()
 
     def leave(self, outcome: Outcome) -> None:
         """End the wait with *outcome*, unless a case completed first."""
-        if self.claim(outcome):
+        if outcome is Outcome.GONE:
+            self.gone()
+        elif self.claim(outcome):
             self.waiter.wake()
 
     def gone(self) -> None:

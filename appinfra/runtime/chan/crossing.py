@@ -28,11 +28,6 @@ from .errors import ClosedError
 from .link import Answer, Ask, Control, LinkEnd, Log, Report, Stop, link
 from .proxy import _ChanProxy
 
-_RELAYED = (
-    "a proxy crosses to a process task only from its Chan's home, not on to "
-    "a third process"
-)
-
 # Seconds a run's end waits for the child's records to be handled; past it,
 # their handling goes on, on the relay's thread
 _DRAIN_WAIT = 5.0
@@ -114,9 +109,8 @@ class Crossing:
         self._relay.after_drained(drained)
 
     def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
-        """The reduction of *chan* for the child; TypeError for a proxy."""
-        if isinstance(chan, _ChanProxy):
-            raise TypeError(_RELAYED)
+        """The reduction of *chan* for the child. A proxy, of another link,
+        crosses as a Chan homed here, its calls relayed (relay.py)."""
         return (_arrived, (self.endpoint.home.register(chan), self.linked))
 
 
