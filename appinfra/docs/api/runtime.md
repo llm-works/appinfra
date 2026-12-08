@@ -735,7 +735,7 @@ result = reply.recv(timeout=5.0)
   one in another process gets a copy, pickled as the value crosses. A proxy's send pickles its
   value at once, so a value that cannot cross fails at that sender. A value sent in the home
   that cannot cross fails the receiver in another process that takes it, with
-  `pickle.PicklingError`, and is lost; its sender is not told
+  `pickle.PicklingError`, and is lost; its sender is not told, and the home logs the error
 - a value sent from another process that does not unpickle in the home raises at its sender, and
   is logged as an error in the home
 - a proxy can be handed on to a third process: a `Chan` made in one child and used in another.

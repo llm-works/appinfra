@@ -327,6 +327,10 @@ class Home:
                 return replace(result, value=self._codec.encode(result.value))
             except Exception as e:
                 self._dropped(result.call_id)  # the value is lost, out of flight
+                self._lg.error(
+                    "value for another process cannot be encoded",
+                    extra={"exception": e},
+                )
                 error = pickle.PicklingError(f"result not picklable: {describe(e)}")
         return Result(result.call_id, error=self._codec.encode(error))
 

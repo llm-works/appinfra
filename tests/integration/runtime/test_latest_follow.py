@@ -155,11 +155,16 @@ class Unpicklable:
 
 class TestAcrossALink:
     @pytest.mark.parametrize(
-        "bad, error", [(Undecodable, ImportError), (Unpicklable, pickle.PicklingError)]
+        "bad, error, side",
+        [
+            (Undecodable, ImportError, "user"),
+            (Unpicklable, pickle.PicklingError, "home"),
+        ],
     )
     def test_a_value_that_cannot_cross_ends_it_with_why(
-        self, homed: Homed, bad: Callable[[], Any], error: type[Exception]
+        self, homed: Homed, bad: Callable[[], Any], error: type[Exception], side: str
     ) -> None:
+        """The *side* that could not have it cross logs it."""
         latest = Latest(0)
         latest.follow(homed.proxy)
         for value in (1, bad(), 2):
@@ -169,6 +174,18 @@ class TestAcrossALink:
         assert (latest.get(), latest.is_closed()) == (1, True)
         assert homed.chan.recv(0) == 2  # no longer followed
         assert wait_until(lambda: homed.chan._inflight == 0)  # Private
+        logged = getattr(homed, side)._lg.error.call_args.kwargs["extra"]["exception"]
+        assert isinstance(logged, error)
+
+    def test_closed_each_wait_raises_an_error_of_its_own(self, homed: Homed) -> None:
+        latest = Latest(0)
+        latest.follow(homed.proxy)
+        homed.chan.close()
+        with pytest.raises(ChanClosedError) as first:
+            latest.wait(at_least(1), DUE)
+        with pytest.raises(ChanClosedError) as second:
+            latest.wait(at_least(1), DUE)
+        assert first.value is not second.value
 
     def test_ended_it_takes_no_more(self, homed: Homed) -> None:
         latest = Latest(0)

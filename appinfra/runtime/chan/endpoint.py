@@ -126,7 +126,8 @@ class Endpoint:
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
         """Hand *follower*, a waiter that stays, every value *object_id* has
         from here on: it is settled DONE with each, on rt-io, and CLOSED once
-        the Chan is drained or the link ends. Returns what ends that.
+        the Chan is drained or the link ends, or FAILED at a value that cannot
+        cross. Returns what ends that.
 
         Raises:
             ClosedError: If the link is closed.
@@ -250,7 +251,8 @@ class Endpoint:
         return _outcome(answer)
 
     def _decoded(self, result: Result) -> Decoded:
-        """*result* decoded; a payload that cannot be is its caller's error."""
+        """*result* decoded; a payload that cannot be is its caller's error, and
+        logged if it was a value, lost by that."""
         if result.cancelled:
             return Decoded(cancelled=True)
         if result.error is not None:
@@ -265,6 +267,9 @@ class Endpoint:
         try:
             value = self._codec.decode(result.value)
         except Exception as e:
+            self._lg.error(
+                "value from another process cannot be decoded", extra={"exception": e}
+            )
             return Decoded(error=e, lost=True)
         return Decoded(value, received=True, seq=result.seq)
 
@@ -286,12 +291,13 @@ class Endpoint:
 
     def _feed(self, pending: Pending, answer: Decoded) -> None:
         """Hand the value of *answer* to a follower and receive the next one for
-        it, or end it with the error; under the lock."""
+        it, or end it: closed, or with the error; under the lock."""
         if answer.received or answer.lost:
             self.taken(pending)
         if not answer.received:
+            closed = isinstance(answer.error, ClosedError)
             pending.waiter.value = answer.error
-            pending.waiter.settle(Outcome.FAILED)
+            pending.waiter.settle(Outcome.CLOSED if closed else Outcome.FAILED)
             return
         pending.waiter.value = answer.value
         pending.waiter.settle(Outcome.DONE)
@@ -301,14 +307,10 @@ class Endpoint:
 
     def give_back(self, pending: Pending, answer: Decoded) -> None:
         """Return the value of *answer*, if it is one *pending* received, to
-        the home; one that cannot cross is logged."""
+        the home; one that cannot be encoded again is logged."""
         if pending.op != "recv":
             return
         if answer.lost:
-            self._lg.warning(
-                "received value dropped: cannot be decoded",
-                extra={"object_id": pending.object_id, "exception": answer.error},
-            )
             self.taken(pending)
             return
         if not answer.received:
