@@ -55,6 +55,7 @@ Chans across processes: a `Chan(n)` handed to a process task, used there as here
 | request and reply | each request carries the Chan its reply comes back on |
 | a child's task ends | a child's own tasks report their ends on the parent's Chan with `done=` |
 | select in the home | a Chan handed to a child, in select next to one that never left, in its home |
+| between two children | Chans made in one child, used in another; the parent hands them on once |
 
 ```bash
 python processes.py

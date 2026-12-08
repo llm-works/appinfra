@@ -9,7 +9,7 @@ A ``Chan(n)`` lives in the process that made it, its home; handed to a process
 task, it arrives in the child as the same Chan, and the child uses it as the
 parent does. A value is copied only as it crosses: a receiver in the home gets
 the value itself, one in a child a copy. Each example is a function, from a
-child sending to a child's own tasks reporting their ends; main() runs them in
+child sending to two children talking to each other; main() runs them in
 order. A child's function is defined at module level, as the child finds it in
 this module by name.
 """
@@ -69,6 +69,24 @@ def greet(out: Chan[str]) -> None:
     """In the child: send one greeting, then close."""
     out.send("hello from the child", timeout=10.0)
     out.close()
+
+
+def dispatch(made: Chan[tuple[Chan[int], Chan[int]]], n: int) -> int:
+    """In one child: hand over two Chans made here, send n jobs on the one and
+    sum what comes back on the other."""
+    jobs: Chan[int] = Chan(4)
+    results: Chan[int] = Chan(None)  # no bound: the worker never waits to send
+    made.send((jobs, results), timeout=10.0)
+    for i in range(n):
+        jobs.send(i, timeout=10.0)
+    jobs.close()
+    return sum(results.recv(timeout=10.0) for _ in range(n))
+
+
+def work(jobs: Chan[int], results: Chan[int]) -> None:
+    """In the other child: square each job, until the first closes them."""
+    for n in jobs:
+        results.send(n * n, timeout=10.0)
 
 
 # -- the examples ---------------------------------------------------------------------
@@ -137,11 +155,23 @@ def select_in_the_home(lg: Logger, rt: Runtime) -> None:
     child.wait(timeout=10.0)
 
 
+def between_two_children(lg: Logger, rt: Runtime) -> None:
+    """One child makes the Chans, the other uses them: the parent hands them
+    on once, and the runtime relays every value between the two."""
+    made: Chan[tuple[Chan[int], Chan[int]]] = Chan(1)
+    dispatcher = rt.spawn(dispatch, made, 10, target=Target.ISOLATED)
+    jobs, results = made.recv(timeout=10.0)
+    worker = rt.spawn(work, jobs, results, target=Target.ISOLATED)
+    lg.info("sum of squares", extra={"result": dispatcher.wait(timeout=10.0)})
+    worker.wait(timeout=10.0)
+
+
 EXAMPLES: list[Callable[[Logger, Runtime], None]] = [
     from_a_child,
     request_and_reply,
     a_childs_task_ends,
     select_in_the_home,
+    between_two_children,
 ]
 
 
