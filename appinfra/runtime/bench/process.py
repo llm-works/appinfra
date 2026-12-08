@@ -37,7 +37,7 @@ DUE = 120.0
 def parked(arrived: Chan[bool]) -> None:
     """Say on *arrived* that this child runs, then park until stopped."""
     arrived.send(True, timeout=DUE)
-    this_task().token.wait()
+    this_task().stop.wait()
 
 
 def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:

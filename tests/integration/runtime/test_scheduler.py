@@ -100,7 +100,7 @@ def held(report: Chan[int], gate: Chan[None]) -> int:
     """Report this worker's pid, then wait for the gate to close."""
     report.send(os.getpid(), timeout=DUE)
     with contextlib.suppress(ChanClosedError):
-        gate.recv(timeout=DUE)
+        gate.recv(timeout=DUE, stop=this_task().stop)
     return os.getpid()
 
 
@@ -121,14 +121,14 @@ async def aheld(report: Chan[int], gate: Chan[None]) -> int:
 
 def until_stopped(report: Chan[int]) -> bool:
     report.send(os.getpid(), timeout=DUE)
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
 def dies_once_stopped(report: Chan[int]) -> None:
     """Report this worker's pid, wait for its stop, then take the worker down
     with it: no end of the job is ever reported, only the worker's."""
     report.send(os.getpid(), timeout=DUE)
-    this_task().token.wait(DUE)
+    this_task().stop.wait(DUE)
     os._exit(3)
 
 
@@ -136,7 +136,7 @@ def reports_its_stop(report: Chan[Any]) -> None:
     """Report it runs, wait for its stop, then report it is stopping, its
     last act."""
     report.send("running")
-    this_task().token.wait(DUE)
+    this_task().stop.wait(DUE)
     report.send("stopping")  # unbounded: a send never waits, stopped or not
 
 
@@ -153,13 +153,13 @@ def fails_once_stopped(report: Chan[int]) -> None:
     """Report this worker's pid, wait for its stop, then fail with an error
     of its own."""
     report.send(os.getpid(), timeout=DUE)
-    this_task().token.wait(DUE)
+    this_task().stop.wait(DUE)
     raise ValueError("failed while stopping")
 
 
 def spins(report: Chan[int]) -> None:
     """Report this worker's pid, then hold its core without ever looking at
-    its token; for DUE seconds at most, the failure path."""
+    its stop; for DUE seconds at most, the failure path."""
     report.send(os.getpid(), timeout=DUE)
     deadline = time.monotonic() + DUE
     while time.monotonic() < deadline:
@@ -169,7 +169,7 @@ def spins(report: Chan[int]) -> None:
 def makes_a_scheduler(rt: Runtime, made: Chan[Scheduler]) -> None:
     """In a task: make a scheduler, hand it over, then wait to be stopped."""
     made.send(Scheduler(rt, SchedulerPolicy(max_workers=1)), timeout=DUE)
-    this_task().token.wait(DUE)
+    this_task().stop.wait(DUE)
 
 
 def owned(rt: Runtime) -> tuple[Scheduler, Task]:
@@ -836,8 +836,8 @@ class TestCancel:
     def test_a_sync_job_killed_on_a_shared_worker_is_only_told(
         self, rt: Runtime
     ) -> None:
-        """A plain function runs on a thread in its worker: its token is
-        stopped, and the worker, shared, is not killed for it."""
+        """A plain function runs on a thread in its worker: its stop is
+        set, and the worker, shared, is not killed for it."""
         sched = scheduler(rt, max_workers=1)
         report: Chan[int] = Chan(None)
         running = sched.spawn(until_stopped, report)
@@ -868,7 +868,7 @@ class TestCancel:
         retire.set()
         until(lambda: worker.retiring)
         task.cancel()
-        # until_stopped() returns whether its token stopped: True only if the
+        # until_stopped() returns whether its stop was set: True only if the
         # cancel reached it, False once its own wait has run out
         assert task.wait(DUE * 2) is True
 
@@ -925,7 +925,7 @@ class TestCancel:
 
 def stopped_then_works(*args: Any) -> None:
     """A worker stopped before it starts its tasks: none of them is called."""
-    this_task().token.stop()
+    this_task().stop.set()
     work(*args)
 
 
@@ -956,7 +956,7 @@ class TestStop:
     def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """shutdown() has closed the runtime to new tasks and stopped no token
+        """shutdown() has closed the runtime to new tasks and stopped no task
         yet: a queued job's worker cannot start. That is the stop, not a
         failure of the scheduler: the job ends as stopped, and nothing is logged."""
         sched = scheduler(rt, max_workers=1)
@@ -1068,7 +1068,7 @@ class TestStop:
         task = sched.spawn(until_stopped, report, target=target)
         drain(report, 1)
         owner.cancel()
-        assert task.wait(DUE) is True  # until_stopped() returns its token's wait
+        assert task.wait(DUE) is True  # until_stopped() returns its stop's wait
 
     def test_stop_gives_the_result_of_an_async_function_that_returns(
         self, rt: Runtime
@@ -1231,11 +1231,11 @@ class TestStop:
             "scheduler drain failed"
         ]
 
-    def test_a_stop_of_its_token_is_no_failure(
+    def test_a_stop_of_the_task_that_made_it_is_no_failure(
         self, rt: Runtime, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A scheduler made in a task stops as the task is stopped, through
-        its token alone, as the runtime's stop stops it first: quietly, not
+        its stop alone, as the runtime's stop stops it first: quietly, not
         logged as a failure."""
         made: Chan[Scheduler] = Chan(1)
         task = rt.spawn(makes_a_scheduler, rt, made)
@@ -1247,9 +1247,7 @@ class TestStop:
             r.getMessage() for r in caplog.records if r.levelname == "WARNING"
         ] == []
 
-    def test_a_stop_of_its_token_ends_its_serving_task_returned(
-        self, rt: Runtime
-    ) -> None:
+    def test_its_stop_ends_its_serving_task_returned(self, rt: Runtime) -> None:
         """The serving task learns of its stop from its wait for an event,
         and returns: no cancel ends it at an await of its shutdown."""
         made: Chan[Scheduler] = Chan(1)
@@ -1260,7 +1258,7 @@ class TestStop:
         assert sched._serving.wait(DUE) is None
 
     def test_stopped_before_it_serves_it_refuses_jobs(self, rt: Runtime) -> None:
-        """Its token stopped before its loop task ever runs, which then never
+        """Stopped before its loop task ever runs, which then never
         does: no job is taken, to wait for a scheduler that is not there."""
         made: Chan[Scheduler] = Chan(1)
         release = hold_loop(rt)
@@ -1447,7 +1445,7 @@ class TestPolicy:
         sched = Scheduler(rt, ChecksAtOnce())
         assert spinning.wait(DUE)
         armed.set()
-        sched._token.stop()  # Private: the scheduler's stop, as its parent's
+        sched._serving.cancel()  # Private: the scheduler's stop
         assert sched._serving.join(DUE)  # Private: the serving task
         assert checks[0] <= SPIN_LIMIT, "the stop waited for the spin to end"
 

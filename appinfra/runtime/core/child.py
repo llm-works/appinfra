@@ -14,7 +14,7 @@ from ..chan import Chan
 from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
-from ..stop import StopToken
+from ..stop import StopSignal
 from .base import _Runtime
 from .ids import TaskIds
 from .task import Target, Task, TaskDone
@@ -24,11 +24,13 @@ class _InChildRuntime(_Runtime):
     """A process task's child's runtime: running as made; starts no process."""
 
     def __init__(
-        self, lg: Logger, config: Config, io: IO, ids: TaskIds, token: StopToken
+        self, lg: Logger, config: Config, io: IO, ids: TaskIds, stop: StopSignal
     ) -> None:
         super().__init__(lg, config)
-        # The process task's stop is its runtime's: no task here outlives it
-        self._root = token.child()
+        # The process task's stop is its runtime's: a task spawned once it is
+        # set starts stopped, and those running are cancelled then
+        # (cancel_tasks()); no task here outlives it
+        self._root = stop
         self._io = io
         self._ids = ids
         self._started_runtime = True
@@ -45,6 +47,13 @@ class _InChildRuntime(_Runtime):
         own, self.own_id = self.own_id, None
         return self._ids.take() if own is None else own
 
+    def cancel_tasks(self) -> None:
+        """Cancel every task running here: the process task was stopped."""
+        with self._lock:
+            running = list(self._tasks.values())
+        for t in running:
+            t.cancel()
+
 
 class _ChildRuntime:
     """What a process task's child spawns on: a runtime of the child's own,
@@ -53,7 +62,7 @@ class _ChildRuntime:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._lock = threading.Lock()  # guards everything below
-        self._parts: tuple[Logger, IO, StopToken] | None = None  # set by open()
+        self._parts: tuple[Logger, IO, StopSignal] | None = None  # set by open()
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
@@ -61,16 +70,15 @@ class _ChildRuntime:
         """Pickled as its config alone."""
         return (_ChildRuntime, (self._config,))
 
-    def open(self, lg: Logger, io: IO, token: StopToken) -> None:
-        """In the child, before its call: set its logger, rt-io and token."""
-        self._parts = (lg, io, token)
+    def open(self, lg: Logger, io: IO, stop: StopSignal) -> None:
+        """In the child, before its call: set its logger, rt-io and stop."""
+        self._parts = (lg, io, stop)
 
     def spawn(
         self,
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
@@ -80,7 +88,6 @@ class _ChildRuntime:
             fn,
             *args,
             name=name,
-            token=token,
             done=done,
             target=target,
             derive_lg=derive_lg,
@@ -92,14 +99,20 @@ class _ChildRuntime:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None,
-        token: StopToken,
         derive_lg: str | None,
     ) -> Task:
         """spawn() the child's own call as a task that keeps *task_id*; called
         before the call spawns anything else."""
         runtime = self._running()
         runtime.own_id = task_id
-        return runtime.spawn(fn, *args, name=name, token=token, derive_lg=derive_lg)
+        return runtime.spawn(fn, *args, name=name, derive_lg=derive_lg)
+
+    def cancel_tasks(self) -> None:
+        """Cancel every task spawned in the child; the process task was stopped."""
+        with self._lock:
+            runtime = self._runtime
+        if runtime is not None:
+            runtime.cancel_tasks()
 
     def _running(self) -> _InChildRuntime:
         """The child's runtime, made on the first call; RuntimeError once stopped."""
@@ -108,9 +121,9 @@ class _ChildRuntime:
                 raise NotRunningError("runtime is not running")
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
-                lg, io, token = self._parts
+                lg, io, stop = self._parts
                 ids = TaskIds(self._config.process.task_ids)
-                self._runtime = _InChildRuntime(lg, self._config, io, ids, token)
+                self._runtime = _InChildRuntime(lg, self._config, io, ids, stop)
             return self._runtime
 
     def stop(self) -> None:

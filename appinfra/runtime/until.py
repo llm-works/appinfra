@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The wait of a coroutine for something that happens once, on any thread:
-a token's stop, a task's end."""
+a task's end."""
 
 from __future__ import annotations
 

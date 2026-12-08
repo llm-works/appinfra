@@ -25,7 +25,7 @@ from ...log import Logger
 from ..chan.link import Answer, Ask, describe
 from ..config import DEFAULT_CONFIG, Config
 from ..io import IO
-from ..stop import StopToken
+from ..stop import StopSignal
 from .base import _Runtime
 from .child import _ChildRuntime
 from .process import _ProcessTask
@@ -39,7 +39,7 @@ class Runtime(_Runtime):
     async function runs on the runtime's event loop, any other on a thread
     of its own, either in a process of its own with ``target=Target.ISOLATED``.
 
-    Inside a task, ``this_task()`` gives its id, name, token and logger.
+    Inside a task, ``this_task()`` gives its id, name, stop and logger.
     shutdown() tells every task to stop, waits, and hard-stops those still
     running.
 
@@ -69,7 +69,7 @@ class Runtime(_Runtime):
         self._io = io
         self._started_runtime = True
         # Its threads are daemons, ended unwound at exit: a runtime left running
-        # is stopped first, so its tasks see their tokens stop
+        # is stopped first, so its tasks see their stops
         atexit.register(self._atexit_stop)
 
     def _atexit_stop(self) -> None:
@@ -91,13 +91,13 @@ class Runtime(_Runtime):
         name: str | None,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
-        token: StopToken,
+        stop: StopSignal,
         target: Target,
         derive_lg: str | None,
     ) -> _Task:
         """The task that calls *fn*: in a process if ISOLATED, else as _Runtime's."""
         if target is not Target.ISOLATED:
-            return super()._task_for(task_id, name, fn, args, token, target, derive_lg)
+            return super()._task_for(task_id, name, fn, args, stop, target, derive_lg)
         assert self._io is not None  # started: spawn() checked it
         return _ProcessTask(
             self._lg,
@@ -111,7 +111,7 @@ class Runtime(_Runtime):
             name,
             fn,
             args,
-            token,
+            stop,
             derive_lg,
         )
 

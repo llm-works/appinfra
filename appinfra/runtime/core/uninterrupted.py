@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""@uninterrupted: an async function that is told to stop by its token alone."""
+"""@uninterrupted: an async function that is told to stop by its stop alone."""
 
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ _MARK = "_appinfra_uninterrupted"
 def uninterrupted(fn: F) -> F:
     """Mark the async function *fn* as one a stop does not interrupt.
 
-    Its stop raises no CancelledError in it: it sees its token alone
-    (``this_task().token``) and returns at a point it chooses. *fn* is
+    Its stop raises no CancelledError in it: it sees its stop alone
+    (``this_task().stop``) and returns at a point it chooses. *fn* is
     returned as it is; a callable made from it (``functools.partial``,
     another decorator's wrapper) is not marked.
     """

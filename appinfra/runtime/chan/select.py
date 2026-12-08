@@ -24,7 +24,16 @@ from .chan import (
 from .errors import ClosedError
 from .promise import Promise
 from .proxy import _ChanProxy
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, Waiters, apark, park
+from .waiter import (
+    LoopWaiter,
+    Outcome,
+    StopLike,
+    ThreadWaiter,
+    Waiter,
+    Waiters,
+    apark,
+    park,
+)
 
 
 @dataclass(frozen=True)
@@ -79,7 +88,11 @@ def _received(case: Recv | Send, value: Any) -> Any:
     return case.chan if isinstance(case.chan, Promise) else value
 
 
-def select(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]:
+def select(
+    *cases: Recv | Send,
+    timeout: float | None = None,
+    stop: StopLike | None = None,
+) -> tuple[int, Any]:
     """Complete exactly one of *cases*, waiting until one can.
 
     Returns the case's position and the value received (None for a send, the
@@ -89,21 +102,25 @@ def select(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]
     Raises:
         ClosedError: If the chosen case's channel is closed (drained, for a
             receive); its index names the case.
-        StoppedError: If the task's token is stopped while waiting.
+        StoppedError: If *stop* is set while waiting.
         TimeoutError: If no case can complete within *timeout*.
     """
     _check_off_loop(timeout, "select")
     sel = _Select(ThreadWaiter(), cases)
     done = sel.start(timeout)
-    return done if done is not None else sel.block(timeout)
+    return done if done is not None else sel.block(timeout, stop)
 
 
-async def aselect(*cases: Recv | Send, timeout: float | None = None) -> tuple[int, Any]:
+async def aselect(
+    *cases: Recv | Send,
+    timeout: float | None = None,
+    stop: StopLike | None = None,
+) -> tuple[int, Any]:
     """select(), awaiting on the loop, where any *timeout* is accepted."""
     _check_valid(timeout)
     sel = _Select(LoopWaiter(asyncio.get_running_loop()), cases)
     done = sel.start(timeout)
-    return done if done is not None else await sel.wait(timeout)
+    return done if done is not None else await sel.wait(timeout, stop)
 
 
 class _Entry(Waiter):
@@ -173,18 +190,20 @@ class _Select:
                 self.entries.append(entry)
         return None
 
-    def block(self, timeout: float | None) -> tuple[int, Any]:
+    def block(self, timeout: float | None, stop: StopLike | None) -> tuple[int, Any]:
         """Block the thread until a case completes or the wait ends."""
         try:
-            park(cast(ThreadWaiter, self.waiter), self.leave, timeout)
+            park(cast(ThreadWaiter, self.waiter), self.leave, timeout, stop)
         finally:
             self.unqueue()
         return self.result()
 
-    async def wait(self, timeout: float | None) -> tuple[int, Any]:
+    async def wait(
+        self, timeout: float | None, stop: StopLike | None
+    ) -> tuple[int, Any]:
         """Await until a case completes or the wait ends."""
         try:
-            await apark(cast(LoopWaiter, self.waiter), self.leave, timeout)
+            await apark(cast(LoopWaiter, self.waiter), self.leave, timeout, stop)
         finally:
             self.unqueue()
         return self.result()

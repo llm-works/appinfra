@@ -13,9 +13,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable
-from typing import Any
-
-from ..current import _current_token
+from typing import Any, Protocol
 
 
 class Outcome(enum.Enum):
@@ -25,7 +23,7 @@ class Outcome(enum.Enum):
     DONE = enum.auto()  # the value was handed over
     CLOSED = enum.auto()
     FAILED = enum.auto()  # a value could not cross; the waiter's value is why
-    STOPPED = enum.auto()  # the task's token was stopped
+    STOPPED = enum.auto()  # the stop given to the wait was set
     TIMEOUT = enum.auto()
     GONE = enum.auto()  # the waiter left: cancelled, or interrupted
 
@@ -60,7 +58,57 @@ class Waiter(ABC):
 
     @abstractmethod
     def wake(self) -> None:
-        """Let the waiting side resume; from any thread, once."""
+        """Let the waiting side resume; from any thread."""
+
+
+class StopLike(Protocol):
+    """What a wait takes as ``stop=``: a StopSignal."""
+
+    def is_set(self) -> bool:
+        """True once set."""
+        ...
+
+    def _wakes(self, waiter: Waiter) -> Callable[[], None]:
+        """Have the stop wake *waiter*, at once if it has come; returns what
+        ends that. The woken side leaves its wait itself."""
+        ...
+
+
+class Nudge(Waiter):
+    """What a Latest's queue holds for a wait elsewhere: settled, it wakes that
+    wait's waiter, whose own outcome stays as it is."""
+
+    __slots__ = ("_target",)
+
+    def __init__(self, target: Waiter) -> None:
+        """A nudge of *target*."""
+        super().__init__()
+        self._target = target
+
+    def wake(self) -> None:
+        """Wake the target's waiting side, unless the nudge was taken back."""
+        if self.outcome is not Outcome.GONE:
+            self._target.wake()
+
+
+class Posted(Waiter):
+    """A waiter that has another thread call a function once it is woken:
+    rt-io, given its IO.call_soon. What reacts to a wake runs there, not on
+    the thread that wakes."""
+
+    __slots__ = ("_post", "_react")
+
+    def __init__(
+        self, post: Callable[[Callable[[], None]], None], react: Callable[[], None]
+    ) -> None:
+        """*react* is called through *post* each time the waiter is woken."""
+        super().__init__()
+        self._post = post
+        self._react = react
+
+    def wake(self) -> None:
+        """Post the call; dropped once the thread posted to has ended."""
+        self._post(self._react)
 
 
 class ThreadWaiter(Waiter):
@@ -76,7 +124,11 @@ class ThreadWaiter(Waiter):
 
     def wake(self) -> None:
         """Release the thread."""
-        self._lock.release()
+        # Not contextlib.suppress(): this runs at every hand-over
+        try:  # noqa: SIM105
+            self._lock.release()
+        except RuntimeError:  # woken already: by its wait's end and by a stop
+            pass
 
     def wait(self, timeout: float | None) -> bool:
         """Block until woken or *timeout* seconds pass; False on the timeout."""
@@ -111,6 +163,10 @@ class LoopWaiter(Waiter):
         if not self.future.done():
             self.future.set_result(None)
 
+    def rearm(self) -> None:
+        """On the loop, once woken: wait for the next wake."""
+        self.future = self.loop.create_future()
+
 
 class Waiters(deque[Waiter]):
     """The waiters queued on one source, in the order they came. Read and
@@ -142,15 +198,19 @@ class Waiters(deque[Waiter]):
 Leave = Callable[[Outcome], None]
 
 
-def park(waiter: ThreadWaiter, leave: Leave, timeout: float | None) -> None:
-    """Block until *waiter* is woken: by its source, or by *leave*, called
-    with TIMEOUT after *timeout* and STOPPED as the calling task's token stops.
-    On an interrupt *leave* is called with GONE."""
+def park(
+    waiter: ThreadWaiter, leave: Leave, timeout: float | None, stop: StopLike | None
+) -> None:
+    """Block until *waiter* is woken: by its source, or by *stop*. *leave* is
+    called with TIMEOUT after *timeout*, STOPPED once *stop* is set, and GONE
+    on an interrupt."""
     try:
-        remove = _on_stop(lambda: leave(Outcome.STOPPED))
+        remove = _nothing if stop is None else stop._wakes(waiter)
         try:
             if not waiter.wait(timeout):
                 leave(Outcome.TIMEOUT)
+            elif stop is not None and stop.is_set():
+                leave(Outcome.STOPPED)
         finally:
             remove()
     except BaseException:
@@ -158,15 +218,19 @@ def park(waiter: ThreadWaiter, leave: Leave, timeout: float | None) -> None:
         raise
 
 
-async def apark(waiter: LoopWaiter, leave: Leave, timeout: float | None) -> None:
+async def apark(
+    waiter: LoopWaiter, leave: Leave, timeout: float | None, stop: StopLike | None
+) -> None:
     """park(), awaiting; GONE on a cancel."""
     try:
-        remove = _on_stop(lambda: leave(Outcome.STOPPED))
+        remove = _nothing if stop is None else stop._wakes(waiter)
         timer = None
         if timeout is not None:
             timer = waiter.loop.call_later(timeout, leave, Outcome.TIMEOUT)
         try:
             await waiter.future
+            if stop is not None and stop.is_set():
+                leave(Outcome.STOPPED)
         finally:
             remove()
             if timer is not None:
@@ -176,13 +240,5 @@ async def apark(waiter: LoopWaiter, leave: Leave, timeout: float | None) -> None
         raise
 
 
-def _on_stop(fn: Callable[[], None]) -> Callable[[], None]:
-    """Call *fn* when the calling task's token stops; returns the unregister."""
-    token = _current_token()
-    if token is None:
-        return _noop
-    return token._on_stop(fn)
-
-
-def _noop() -> None:
-    """Unregisters nothing."""
+def _nothing() -> None:
+    """Ends nothing: no stop was given."""

@@ -59,7 +59,7 @@ class TestStartTimingOut:
         assert _ended_to(before)
 
     def test_thread_tasks_are_released(self, rt: Runtime) -> None:
-        """They park on the run's event, not on their token: a stop of the
+        """They park on the run's event, not on their stop: a stop of the
         runtime would not release them."""
         before = threading.active_count()
         with pytest.raises(TimeoutError):

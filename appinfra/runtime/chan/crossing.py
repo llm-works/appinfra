@@ -21,7 +21,7 @@ from typing import Any
 from ...log import Logger
 from ..io import IO
 from ..relay import Relay
-from ..stop import StopToken
+from ..stop import StopSignal
 from .chan import Chan, _starting
 from .endpoint import Controls, Endpoint
 from .errors import ClosedError
@@ -73,7 +73,7 @@ class Crossing:
             far.release()
 
     def stop_child(self) -> None:
-        """Tell the child that the task's token stopped; never waits."""
+        """Tell the child that the task was stopped; never waits."""
         self.endpoint.send_control(Stop())
 
     def finish(self) -> None:
@@ -142,13 +142,13 @@ def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
 
 
 class _Child:
-    """The child's side of its run: logger, sink, rt-io, endpoint, token, controls."""
+    """The child's side of its run: logger, sink, rt-io, endpoint, stop, controls."""
 
     lg: Logger | None = None
     sink: _Sink | None = None
     io: IO | None = None
     endpoint: Endpoint | None = None
-    token: StopToken | None = None
+    stop: StopSignal | None = None
     controls: _ChildControls | None = None
 
 
@@ -210,20 +210,23 @@ class Asked:
 
 
 class _ChildControls:
-    """The child's controls: a Stop, or the link ending, stops its task's
-    token; an Answer settles the Ask of its seq."""
+    """The child's controls: a Stop, or the link ending, stops its task; an
+    Answer settles the Ask of its seq."""
 
-    def __init__(self, token: StopToken) -> None:
-        self._token = token
+    def __init__(self, stop: StopSignal) -> None:
+        self._stop = stop
+        # What cancels the child's tasks once the stop is set: the child's
+        # main sets it (at_child_stop())
+        self.stopped: Callable[[], None] | None = None
         self._lock = threading.Lock()  # guards _asks and _ended
         self._asks: dict[int, Asked] = {}
         self._seqs = itertools.count(1)
         self._ended = False
 
     def control(self, frame: Control) -> None:
-        """Stop the token on a Stop; hand an Answer to its Ask."""
+        """Stop the task on a Stop; hand an Answer to its Ask."""
         if isinstance(frame, Stop):
-            self._token.stop()
+            self._stopped()
         elif isinstance(frame, Answer):
             with self._lock:
                 asked = self._asks.pop(frame.seq, None)
@@ -231,13 +234,20 @@ class _ChildControls:
                 asked.settle(frame)
 
     def link_ended(self) -> None:
-        """Settle the waiting Asks with no answer, and stop the token."""
+        """Settle the waiting Asks with no answer, and stop the task."""
         with self._lock:
             self._ended = True
             asks, self._asks = self._asks, {}
         for asked in asks.values():
             asked.settle(None)
-        self._token.stop()
+        self._stopped()
+
+    def _stopped(self) -> None:
+        """Set the stop, then cancel the child's tasks."""
+        self._stop.set()
+        stopped = self.stopped
+        if stopped is not None:
+            stopped()
 
     def ask(self, endpoint: Endpoint, op: str, value: Any) -> Asked:
         """Send an Ask of *op* with *value*; ClosedError if the link has ended."""
@@ -269,13 +279,13 @@ def _arrived(object_id: int, linked: Linked) -> _ChanProxy[Any]:
     return proxy
 
 
-def open_child(linked: Linked) -> tuple[Endpoint, StopToken]:
-    """In the child: its endpoint and its task's token, opened on first call."""
+def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
+    """In the child: its endpoint and its task's stop, opened on first call."""
     if _Child.endpoint is None:
         end, log_config, lg_name = linked
         lg = child_lg(log_config, lg_name)
-        token = StopToken()
-        controls = _ChildControls(token)
+        stop = StopSignal()
+        controls = _ChildControls(stop)
         io = IO(lg)
         io.start()
         try:
@@ -283,12 +293,20 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopToken]:
         except BaseException:
             io.stop()
             raise
-        _Child.io, _Child.token, _Child.endpoint = io, token, endpoint
+        _Child.io, _Child.stop, _Child.endpoint = io, stop, endpoint
         _Child.controls = controls
         if _Child.sink is not None:  # the logger carried over: its records
             _Child.sink.opened(endpoint)
-    assert _Child.token is not None  # set with the endpoint
-    return _Child.endpoint, _Child.token
+    assert _Child.stop is not None  # set with the endpoint
+    return _Child.endpoint, _Child.stop
+
+
+def at_child_stop(fn: Callable[[], None]) -> None:
+    """In the child, its link open: have rt-io call *fn* each time the task
+    is told to stop, by a Stop or the link's end."""
+    controls = _Child.controls
+    assert controls is not None  # open_child() made it
+    controls.stopped = fn
 
 
 def ask(op: str, value: Any = None) -> Any:

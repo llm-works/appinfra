@@ -33,11 +33,15 @@ class _Spy(Chan[Any]):
         super().__init__(0)
         self.timeouts: list[float | None] = []
 
-    def send(self, value: Any, timeout: float | None = None) -> None:
+    def send(
+        self, value: Any, timeout: float | None = None, *, stop: Any = None
+    ) -> None:
         self.timeouts.append(timeout)
         raise TimeoutError("channel not ready")
 
-    async def asend(self, value: Any, timeout: float | None = None) -> None:
+    async def asend(
+        self, value: Any, timeout: float | None = None, *, stop: Any = None
+    ) -> None:
         self.send(value, timeout)
 
 

@@ -16,7 +16,7 @@ from appinfra.runtime import (
     ProcessConfig,
     ProcessExitError,
     Runtime,
-    StopToken,
+    StopSignal,
     Target,
 )
 from appinfra.runtime.core import process as process_module
@@ -72,7 +72,7 @@ def process_task() -> Any:
         None,
         abs,
         (),
-        StopToken(),
+        StopSignal(),
         None,
     )
 
@@ -90,22 +90,6 @@ def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> 
     task.hard_stop()  # nothing published yet: recorded
     child = LockChecking(task)
     task._publish(child)
-    assert child.held == {"is_alive": True, "kill": True}
-
-
-def test_an_interrupt_from_its_tokens_stop_still_kills_the_child() -> None:
-    """Ctrl-C out of a stop callback, on the main thread: the child is killed
-    all the same, and the interrupt raised after it."""
-
-    def interrupts() -> None:
-        raise KeyboardInterrupt
-
-    task = process_task()
-    child = LockChecking(task)
-    task._process = child
-    task.token._on_stop(interrupts)
-    with pytest.raises(KeyboardInterrupt):
-        task.hard_stop()
     assert child.held == {"is_alive": True, "kill": True}
 
 

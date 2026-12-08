@@ -20,8 +20,9 @@ from appinfra.runtime import (
     Config,
     ProcessConfig,
     Runtime,
+    Scope,
     Spawner,
-    StopToken,
+    StopSignal,
     Target,
     Task,
     TaskContext,
@@ -76,9 +77,9 @@ def captured(lg: Logger) -> Captured:
 
 def who_am_i() -> tuple[int, str | None, str, bool]:
     """This task as it sees itself: id, name, its logger's name, and whether
-    its token still runs."""
+    it is not stopped."""
     me = this_task()
-    return me.id, me.name, me.lg.name, not me.token.is_set()
+    return me.id, me.name, me.lg.name, not me.stop.is_set()
 
 
 async def who_am_i_async() -> tuple[int, str | None, str, bool]:
@@ -132,23 +133,23 @@ def spawn_in_child() -> tuple[int, tuple[Any, ...]]:
     """In a child: the context answers, and this_task().spawn() runs a task
     there: its id, and its result."""
     me = this_task()
-    assert me.id and me.lg and not me.token.is_set()
+    assert me.id and me.lg and not me.stop.is_set()
     spawned = me.spawn(echoes, 1, 2)
     return spawned.id, spawned.wait(timeout=DUE)
 
 
 def stops_with_its_spawner(started: threading.Event) -> bool:
-    """Sets *started* once running, then: True once this task's token is
-    stopped; False if DUE passes first. A task whose token is stopped before
-    its thread runs skips its call: the tests stop the spawner only once
+    """Sets *started* once running, then: True once this task is stopped;
+    False if DUE passes first. A task stopped before its thread runs skips
+    its call: the tests stop the spawner only once
     *started* is set."""
     started.set()
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
-def notes_its_token(tokens: list[StopToken], started: threading.Event) -> bool:
-    """stops_with_its_spawner(), leaving the task's token in *tokens* first."""
-    tokens.append(this_task().token)
+def notes_its_stop(stops: list[StopSignal], started: threading.Event) -> bool:
+    """stops_with_its_spawner(), leaving the task's stop in *stops* first."""
+    stops.append(this_task().stop)
     return stops_with_its_spawner(started)
 
 
@@ -193,10 +194,10 @@ class TestThisTask:
     def test_it_is_built_from_its_four_fields(self, lg: Logger) -> None:
         """A context made by hand, a test's fake say, takes the fields it
         shows; two alike compare equal; it has no runtime to spawn on."""
-        token = StopToken()
-        made = TaskContext(1, "fake", lg, token)
-        assert made == TaskContext(1, "fake", lg, token)
-        assert TaskContext.__match_args__ == ("id", "name", "lg", "token")
+        stop = StopSignal()
+        made = TaskContext(1, "fake", lg, stop)
+        assert made == TaskContext(1, "fake", lg, stop)
+        assert TaskContext.__match_args__ == ("id", "name", "lg", "stop")
         with pytest.raises(RuntimeError, match="no runtime to spawn on"):
             made.spawn(echoes)
 
@@ -237,75 +238,44 @@ class TestSpawner:
         """A peer: cancelling the spawner leaves what it spawned running."""
         spawned: Chan[Task] = Chan(1)
         started = threading.Event()
-        tokens: list[StopToken] = []
+        stops: list[StopSignal] = []
 
         def spawner() -> None:
             me = this_task()
-            spawned.send(me.spawn(notes_its_token, tokens, started))
-            me.token.wait()
+            spawned.send(me.spawn(notes_its_stop, stops, started))
+            me.stop.wait()
 
         outer = rt.spawn(spawner)
         inner = spawned.recv(timeout=DUE)
         assert started.wait(DUE)
         assert outer.cancel().join(DUE)
-        assert not tokens[0].is_set()
+        assert not stops[0].is_set()
         assert inner.cancel().wait(timeout=DUE) is True
 
     def test_a_spawned_task_runs_on_when_its_spawner_returns(self, rt: Runtime) -> None:
         started = threading.Event()
-        tokens: list[StopToken] = []
+        stops: list[StopSignal] = []
 
         def spawner() -> Task:
-            inner = this_task().spawn(notes_its_token, tokens, started)
+            inner = this_task().spawn(notes_its_stop, stops, started)
             assert started.wait(DUE)
             return inner
 
         inner = rt.spawn(spawner).wait(timeout=DUE)
-        assert not tokens[0].is_set()
+        assert not stops[0].is_set()
         assert inner.cancel().wait(timeout=DUE) is True
 
-    def test_a_task_spawned_with_this_tasks_token_stops_with_it(
-        self, rt: Runtime
-    ) -> None:
-        started = threading.Event()
-
-        def spawner() -> Task:
-            me = this_task()
-            inner = me.spawn(stops_with_its_spawner, started, token=me.token)
-            assert started.wait(DUE)
-            return inner
-
-        inner = rt.spawn(spawner).wait(timeout=DUE)
-        assert inner.wait(timeout=DUE) is True
-
-    def test_a_task_spawned_with_a_token_stops_with_that_token(
-        self, rt: Runtime
-    ) -> None:
-        """Not with its spawner, which has returned by then."""
-        token, started = StopToken(), threading.Event()
-        tokens: list[StopToken] = []
-
-        def spawner() -> Task:
-            inner = this_task().spawn(notes_its_token, tokens, started, token=token)
-            assert started.wait(DUE)
-            return inner
-
-        inner = rt.spawn(spawner).wait(timeout=DUE)
-        assert not tokens[0].is_set()
-        token.stop()
-        assert inner.wait(timeout=DUE) is True
-
-    def test_a_context_used_elsewhere_spawns_with_the_token_it_is_given(
+    def test_a_context_used_elsewhere_owns_a_scope_made_there(
         self, rt: Runtime
     ) -> None:
         """A context handed to a plain thread spawns on its task's runtime,
-        and a task given the context's token stops with that task."""
+        and a task in a scope made on it there stops with that task."""
         contexts: Chan[TaskContext] = Chan(1)
 
         def holder() -> None:
             me = this_task()
             contexts.send(me)
-            me.token.wait()
+            me.stop.wait()
 
         outer = rt.spawn(holder)
         context = contexts.recv(timeout=DUE)
@@ -313,7 +283,7 @@ class TestSpawner:
         started = threading.Event()
         caller = threading.Thread(
             target=lambda: spawned.append(
-                context.spawn(stops_with_its_spawner, started, token=context.token)
+                Scope(context).spawn(stops_with_its_spawner, started)
             )
         )
         caller.start()
@@ -332,8 +302,9 @@ class TestSpawner:
         """Only spawn(): nothing that could stop or restart the runtime the
         task runs on."""
         me = rt.spawn(this_task).wait(timeout=DUE)
-        for name in ("runtime", "stop", "start"):
+        for name in ("runtime", "shutdown", "start"):
             assert not hasattr(me, name)
+        assert not callable(me.stop)  # the task's own signal: stops no runtime
 
 
 class TestDeriveLg:
@@ -434,16 +405,11 @@ class TestDeriveLg:
             finally:
                 held.release.set()
 
-    def test_a_clashing_name_is_refused_and_leaves_no_token(
-        self, rt: Runtime, lg: Logger
-    ) -> None:
-        """A library's logger holds the derived name: spawn() raises, and the
-        task's token does not stay among the runtime's."""
+    def test_a_clashing_name_is_refused(self, rt: Runtime, lg: Logger) -> None:
+        """A library's logger holds the derived name: spawn() raises."""
         logging.getLogger(f"{lg.name.rstrip('/')}/clash")
-        children_before = set(rt._root._children or ())
         with pytest.raises(LoggerExistsError):
             rt.spawn(echoes, derive_lg="clash")
-        assert set(rt._root._children or ()) == children_before
 
     def test_without_it_the_arguments_are_unchanged(self, rt: Runtime) -> None:
         assert rt.spawn(echoes, 1, "two").wait(timeout=DUE) == (1, "two")

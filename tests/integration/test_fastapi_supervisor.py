@@ -16,7 +16,7 @@ import pytest
 
 from appinfra.app.fastapi.errors import StartError
 from appinfra.app.fastapi.runtime.supervisor import Restarts, Supervisor
-from appinfra.runtime import Chan, Runtime, StoppedError, Task
+from appinfra.runtime import Chan, Runtime, StoppedError, Task, this_task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.wait import wait_until
 
@@ -33,7 +33,7 @@ def _run(events: Chan[Any], port: int, control: Chan[str]) -> None:
         raise RuntimeError("bind failed")
     if port != SILENT:
         events.send(port)
-    if control.recv(DUE * 3) == "fail":
+    if control.recv(DUE * 3, stop=this_task().stop) == "fail":
         raise RuntimeError("crashed")
 
 
@@ -160,10 +160,10 @@ class TestStart:
         they run on once it returns, until stop()."""
         supervisor, _ = _supervisor(rt, [8001])
         assert rt.spawn(supervisor.start, DUE, name="starter").join(DUE)
-        # Private: the task that follows the runs, and each task's token
+        # Private: the task that follows the runs, and each task's stop
         watcher, run = supervisor._watcher, supervisor.task
-        assert watcher is not None and not watcher._t.token.is_set()
-        assert run is not None and not run._t.token.is_set()
+        assert watcher is not None and not watcher._t.stop.is_set()
+        assert run is not None and not run._t.stop.is_set()
         assert supervisor.running and supervisor.port == 8001
         supervisor.stop(DUE)
         assert not supervisor.running

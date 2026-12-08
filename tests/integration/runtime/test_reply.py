@@ -25,6 +25,7 @@ from appinfra.runtime import (
     Runtime,
     StoppedError,
     Target,
+    this_task,
 )
 from tests.helpers.lg import quiet_lg
 
@@ -329,7 +330,7 @@ class TestAnswer:
 
         def caller() -> int:
             waiting.set()
-            return reply.wait(DUE)
+            return reply.wait(DUE, stop=this_task().stop)
 
         task = rt.spawn(caller)
         assert waiting.wait(DUE)

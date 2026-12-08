@@ -36,8 +36,8 @@ def hold_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
 
 
 def record_settles(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
-    """Record what settles the runtime's awaited waits (a token's stopped(),
-    a task's ajoin()), until the test ends. Private: until._settle().
+    """Record what settles the runtime's awaited waits (a task's
+    ajoin()), until the test ends. Private: until._settle().
 
     Returns:
         A list that gains one value for each call, in order: False from a

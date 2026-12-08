@@ -25,8 +25,9 @@ For API stability guarantees and deprecation policy, see
   `Store.object_types` and `Store.write_objects`; their defaults loop over the single-object calls.
 - `appinfra.runtime`, Go-style concurrency: `Runtime.spawn()` runs a function as a task on a
   shared event loop, a thread of its own or a child process (an async function too), a peer of
-  the task that spawned it unless given that task's token; `this_task()`, `StopToken`,
-  `@uninterrupted` (an async function a stop does not cancel: it has its token alone),
+  the task that spawned it; `this_task()`, `StopSignal` (a task's stop, `this_task().stop`, which
+  ends the channel waits given it as `stop=`),
+  `@uninterrupted` (an async function a stop does not cancel: it has its signal alone),
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
   stop; one still running after it, as a thread is, is declared lost, `Task.lost`: it has
   ended for the runtime, with a `TaskLostError`, and is left running),
@@ -109,7 +110,7 @@ For API stability guarantees and deprecation policy, see
   for request and reply over a caller's transport.
 - **Breaking:** `appinfra.subprocess`: `Lazy` is `appinfra.runtime.Lazy`; `SubprocessContext`,
   `App.subprocess_context()` and `ApiConfig.etc_dir`/`config_file` are gone. A runtime process
-  task stops through its token; its logging follows a reload when started after it.
+  task stops with its `cancel()`; its logging follows a reload when started after it.
 - **Breaking:** the FastAPI server's start method (`ApiConfig.start_method`,
   `.subprocess.with_start_method()`): its subprocess starts as every process task does.
 - **Breaking:** the MkDocs build: the `docs.serve`, `docs.build`, `docs.check` and `docs.deploy`

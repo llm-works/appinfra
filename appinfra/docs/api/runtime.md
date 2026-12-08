@@ -9,9 +9,10 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   thread, and returns its `Task`
 - **Two kinds of task**, picked from the function: an async function runs on the runtime's
   shared event loop, any other function on a thread of its own
-- **One stop signal**: each task has a `StopToken`, derived from the runtime's or from the token
-  it is spawned with. A spawned task is a peer of the task that spawned it: it stops with that
-  task only when given its token, as a `Scope` gives it
+- **One stop**: a task is stopped with `cancel()`, or with its runtime, and sees it on a
+  `StopSignal` of its own, `this_task().stop`. A channel wait ends with the stop only when given
+  it: `jobs.recv(stop=this_task().stop)`. A spawned task is a peer of the task that spawned it:
+  it stops with that task only in a `Scope` the task owns
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
   operations and completes one; a `Chan` handed to a process task crosses into it
 - **Groups, scopes and pools**, built on the above: a `Group` waits for tasks spawned together,
@@ -48,7 +49,7 @@ with Runtime(lg) as rt:
 
     t = rt.spawn(double, 21)  # on the loop
     assert t.wait(timeout=5.0) == 42
-# Leaving the block stops every task's token and waits for the tasks
+# Leaving the block cancels every task and waits for them
 ```
 
 ## Tasks
@@ -56,7 +57,7 @@ with Runtime(lg) as rt:
 ### Spawning
 
 ```python
-t = rt.spawn(fn, *args, name=None, token=None, done=None, target=None, derive_lg=None)
+t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)
 ```
 
 `target` says where the task runs:
@@ -95,7 +96,7 @@ def index(path: str) -> int:  # module level: the child imports it
     me = this_task()
     count = 0
     for _ in walk(path):
-        if me.token.is_set():
+        if me.stop.is_set():
             break
         count += 1
     me.lg.info("indexed", extra={"path": path, "count": count})
@@ -127,7 +128,8 @@ if __name__ == "__main__":
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` Chan in another process too; an outcome that does not
   survive a pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
-- `cancel()` and the runtime's stop stop the child's token; so does the parent going away
+- `cancel()` and the runtime's shutdown tell the child, which sets its task's stop and cancels
+  the tasks it spawned; the parent going away does the same
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
   that way raises `StoppedError` instead
@@ -213,8 +215,8 @@ if __name__ == "__main__":
 | `await t` | the same in a coroutine, on any event loop |
 | `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
-| `t.cancel()` | stop the task's token, which also cancels a loop task unless its function is `@uninterrupted`; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: stops the token, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
+| `t.cancel()` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; returns the task |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
@@ -253,8 +255,9 @@ if not t.cancel().join(5.0):
 ```
 
 Nothing interrupts a function on a thread: the runtime raises nothing in it, so `with` and
-`try`/`finally` are all its cleanup needs. It is expected to look at its token more often than
-its stop is given time, and to keep every blocking call shorter than that. One that does not is
+`try`/`finally` are all its cleanup needs. It is expected to look at its stop more often than
+that stop is given time, to give it to its channel waits, `recv(stop=this_task().stop)`, and to
+keep every other blocking call shorter than that. One that does not is
 left running and declared lost: for the runtime it has ended, with a `TaskLostError`, which
 `wait()` raises and its `TaskDone` carries; `t.lost` is `True`, and a `task lost` warning is
 logged. The runtime is done with it then. If its function returns after all, a `done` channel
@@ -286,9 +289,10 @@ from appinfra.runtime import this_task
 
 
 def worker(jobs: Chan[int]) -> None:
-    me = this_task()  # TaskContext: id, name, lg, token
+    me = this_task()  # TaskContext: id, name, lg, stop
     me.lg.info("started", extra={"task": me.id, "task_name": me.name})
-    for job in jobs:  # a stop ends the wait with StoppedError
+    while True:
+        job = jobs.recv(stop=me.stop)  # a stop ends the wait with StoppedError
         handle(job)
 
 
@@ -304,8 +308,8 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `id` | the id the runtime assigned, as on the `Task` handle |
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
-| `token` | the task's `StopToken` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. With `token=this_task().token` it is told to stop when this task ends or is cancelled, and nothing waits for it to end; a `Scope` on `this_task()` does both. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
+| `stop` | the task's `StopSignal` |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
@@ -335,26 +339,37 @@ A task on a thread or the loop runs in a copy of its spawner's `contextvars`, as
 `asyncio.create_task()` and `asyncio.to_thread()` do: it sees the spawner's values, and what it
 sets stays its own. A process task's child starts with a fresh context (see Processes).
 
-### StopToken
+### StopSignal
+
+A task sees its stop on `this_task().stop`, a `StopSignal`:
 
 | Member | Meaning |
 |--------|---------|
-| `is_set()` | `True` once stopped |
-| `stop()` | stop it and every token derived from it |
-| `wait(timeout=None)` | block until stopped; `False` on timeout |
+| `is_set()` | `True` once set |
+| `wait(timeout=None)` | block until set; `False` on timeout. On an event loop's thread it takes only a *timeout* of 0, and raises `RuntimeError` otherwise |
 | `await stopped(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
-| `child()` | a token stopped with this one |
-| `detach()` | leave the parent's tree |
+| `set()` | set it, for good; for a signal made by hand |
 
-A thread task cannot be interrupted: it checks its token or waits on it. A loop task is also
-cancelled, with `CancelledError` at the `await` it is parked on, once, however its token was
-stopped: by its own `cancel()`, or through the token it derives from, as that token's task ends
-or is cancelled. Every channel wait ends with `StoppedError` when the waiting task's token is
-stopped.
+**A channel wait ends with a stop only when given it.** `jobs.recv(stop=this_task().stop)` raises
+`StoppedError` once the task is stopped. Without `stop=` the wait goes on past the stop, until a
+value, its timeout or the channel's close: a thread task parked in a plain `recv()`, or in
+`for job in jobs:`, outlasts its `cancel()`, and `shutdown()` declares it lost.
+
+A thread task cannot be interrupted: it checks its stop, waits on it, or gives it to its channel
+waits. A loop task is also cancelled, with `CancelledError` at the `await` it is parked on, once,
+so its plain `await jobs.arecv()` ends all the same.
+
+- `set()` ends the waits on the signal and does nothing else. `cancel()` is what stops a task,
+  and a `Scope` what stops several together
+- a task's signal is also set as the task ends, so work it handed the signal to is told
+- a `StopSignal` made by hand, `StopSignal()`, ends a wait for another reason than the task's own
+  stop, given to it as `stop=`
+- it stays in its process: pickling one raises `TypeError`. A [`Promise`](#promise) or a `Chan`
+  tells another process
 
 `@uninterrupted` marks an async function that a stop does not cancel. It is told as a plain
-function is, by its token alone, and returns at a point it chooses, so a step it has begun is
-finished:
+function is, by its stop signal alone, and returns at a point it chooses, so a step it has begun
+is finished:
 
 ```python
 from appinfra.runtime import Chan, StoppedError, this_task, uninterrupted
@@ -368,21 +383,21 @@ async def store(batch: Batch) -> None:  # one step: all of a batch, or none
 
 @uninterrupted
 async def writer(batches: Chan[Batch]) -> None:
-    token = this_task().token
-    while not token.is_set():
+    stop = this_task().stop
+    while not stop.is_set():
         try:
-            batch = await batches.arecv()  # a channel wait ends with the stop
+            batch = await batches.arecv(stop=stop)  # the stop ends the wait
         except StoppedError:
             return
         await store(batch)  # not cut off partway
 ```
 
-- it must look at its token often enough to return within the time its stop is given: `is_set()`,
-  `await token.stopped()`, or a channel wait
+- it must look at its signal often enough to return within the time its stop is given: `is_set()`,
+  `await stop.stopped()`, or a channel wait given `stop=`
 - the mark belongs to the function, which the decorator returns unwrapped. A callable made from it
   (`functools.partial`, another decorator's wrapper, also one made with `functools.wraps`) is not
   marked: a stop cancels it. For a decorated function, `@uninterrupted` goes outermost
-- a function that has not begun when its token is stopped is not called, marked or not
+- a function that has not begun when its task is stopped is not called, marked or not
 - it is for async functions only, and raises `TypeError` for any other: nothing interrupts a plain
   function
 - `Runtime.shutdown()` still ends it: one that has not returned by the timeout is interrupted,
@@ -403,7 +418,8 @@ The first `settle()` or `fail()` is final; a later one is ignored.
 
 A `Promise` is built on a `Chan` and behaves as one where the two meet:
 
-- a wait ends with `StoppedError` when the waiting task is told to stop
+- `wait()` takes `stop=`, a [`StopSignal`](#stopsignal): it ends with `StoppedError` once that is
+  set
 - [`select()`](#select) waits on it among other cases, as `ChanRecv(promise)`, in the process it
   was made in
 - it crosses into a process task as a `Chan` does, in the task's arguments or inside a value sent
@@ -445,9 +461,6 @@ if not task.join(5.0):
 
 **`name=`** names the task: its thread, asyncio task or child process (`appinfra-rt-7-db`),
 the `task_name` field of its log records, and its `TaskDone`.
-
-**`token=`** derives the task's token from the given one instead of the runtime's. A layer that
-runs its own units as tasks stops them with its own tokens; `Runtime.shutdown()` still stops them.
 
 **`done=`** takes a `Chan`, local or process. The task is detached, and its end is sent there as
 a `TaskDone`, so one receiver learns of the ends of many tasks:
@@ -588,16 +601,19 @@ a depth means: log it, alert, or slow its senders.
   send raises `ChanClosedError`. A value handed to a receiver that is cancelled before it resumes
   comes back to the channel: until it is back, or kept, a receive waits for it instead of
   raising
-- a wait ends with `StoppedError` when the waiting task's token is stopped
+- `send()`, `recv()`, `asend()`, `arecv()`, `call()`, `acall()`, `select()` and `aselect()` take
+  `stop=`, a [`StopSignal`](#stopsignal): the wait ends with `StoppedError` once it is set.
+  Without it a wait goes on past a stop of the waiting task. One that need not wait completes
+  either way, so a stopped task still drains what is there
 - on an event loop's thread, `send()` and `recv()` take only `timeout=0`: coroutines await
   `asend()` and `arecv()`. A `send()` on an unbounded channel is allowed there with any timeout,
   as it never waits
 
 ### Select
 
-`select(*cases, timeout=None)` waits until one of several channel operations can complete,
-completes exactly that one, and returns its position and the value received (`None` for a
-send). Among cases ready at once, one is chosen at random. `aselect()` is the same in a
+`select(*cases, timeout=None, stop=None)` waits until one of several channel operations can
+complete, completes exactly that one, and returns its position and the value received (`None` for
+a send). Among cases ready at once, one is chosen at random. `aselect()` is the same in a
 coroutine.
 
 ```python
@@ -647,8 +663,8 @@ home only. In another process, making the case raises `TypeError`: a select comp
 case, and a proxy's operations are decided in its home. What a select there would do takes
 another shape:
 
-- waiting for data or a stop: a plain `recv()` already ends with `StoppedError` once the task's
-  token stops
+- waiting for data or a stop: `recv(stop=this_task().stop)` ends with `StoppedError` once the
+  task is stopped
 - waiting on several inputs: one channel carrying tagged values, `(source, value)`, instead of a
   channel per input
 - receiving from a proxy among other cases: a thread task that receives from the proxy and sends
@@ -659,7 +675,7 @@ on its own.
 
 The forwarding task takes each value off the proxy before the select chooses: that receive is not
 one of the select's cases, and no other receiver of the proxy gets the value, whichever case the
-select completes. A stop of the task while it passes a value on ends its `send()` with
+select completes. A stop of the task while it passes a value on ends a `send()` given `stop=` with
 `StoppedError`, the value still in its hands: the task handles that value, which nothing else
 will receive.
 
@@ -686,7 +702,7 @@ load.wait(lambda n: n < 5, timeout=10.0)  # 3
 | `follow(chan)` | have each value received from *chan* set it, and the end of *chan* close it; returns a function that ends the following |
 | `close()`, `is_closed()` | keep the value for good; whether it is |
 
-- a wait ends with `StoppedError` when the waiting task's token is stopped, and with
+- a wait given `stop=` ends with `StoppedError` once that signal is set, and any wait with
   `ChanClosedError` once it is closed on a value `until` is not true of
 - it stays in its process. `follow()` is how one process reads another's state: the one sends on
   a `Chan`, the other has a `Latest` follow it. The end of the process the `Chan` was made in
@@ -781,8 +797,9 @@ request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
 ```
 
 - `call()` returns the answer, or raises the error the request was failed with. Its timeout
-  bounds the send and the wait together: `TimeoutError` at the timeout, and `StoppedError` when
-  the caller's token stops, as for any Chan wait. `await acall()` is the same in a coroutine
+  bounds the send and the wait together: `TimeoutError` at the timeout, and `StoppedError` once
+  the signal given as `stop=` is set, as for any Chan wait. `await acall()` is the same in a
+  coroutine
 - `answer(value)` and `fail(error)` never wait, on any thread or event loop. An answer to a
   caller in another process is posted to it: the answerer does not wait for that process. A
   second answer through the same `ChanReply` raises `RuntimeError`; one through another copy of
@@ -835,7 +852,7 @@ c.send(answer_to(request))
   variable
 - `close()` fails the waiting calls and any after with `ChanClosedError`, drops later arrivals,
   and lets `recv()` drain the inbox first; the transport stays the caller's
-- the waits are Chan waits: they end with `StoppedError` when the task's token stops
+- the waits take no `stop=`: a timeout or `close()` ends them, not a stop of the waiting task
 
 ## Group
 
@@ -880,16 +897,16 @@ each task, and the failure is seen in each task's end.
 
 ## Scope
 
-`Scope(spawner, *, name=None, timeout=None, token=None)` holds tasks that must not outlive their
+`Scope(spawner, *, name=None, timeout=None, owner=None)` holds tasks that must not outlive their
 owner: `close()`, or leaving its `with` block, stops every task still running and waits for each
 to end. The spawner is a `Runtime`, `this_task()` or a `Scheduler`.
 
-A scope with an owner has its tasks derive from the owner's token, whichever task spawns them, so
-a stop of the owner stops them at once. The owner is the task whose `this_task()` the scope is
-given, or the one whose token is passed as `token=`: `Scope(sched, token=this_task().token)`.
-They are told and no more: one that ignores its stop is killed by the close, or by whoever
-stopped the owner. A scope on a `Runtime` or a `Scheduler` with no `token=` has no owner: each
-task derives as the spawner's own `spawn()` has it, and the close alone stops them together.
+A scope with an owner is stopped with it: once the owner is cancelled or ends, every task of the
+scope is cancelled, whichever task spawned it. The owner is the task whose `this_task()` the scope
+is given, or the one passed as `owner=`: `Scope(sched, owner=this_task())`. The tasks are told and
+no more: one that ignores its stop is killed by the close, or by whoever stopped the owner. A
+scope on a `Runtime` or a `Scheduler` with no `owner=` has none: the close alone stops its tasks
+together.
 
 ```python
 from appinfra.runtime import Scope, this_task
@@ -897,7 +914,7 @@ from appinfra.runtime import Scope, this_task
 
 def serve(listener: Listener) -> None:
     with Scope(this_task()) as scope:  # no connection outlives the server
-        while not this_task().token.is_set():
+        while not this_task().stop.is_set():
             conn = listener.accept()
             scope.spawn(handle, conn, name=conn.peer)
 ```
@@ -905,8 +922,8 @@ def serve(listener: Listener) -> None:
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
   waits, so a spawn racing a close is either refused or its task is waited for by the close. A
-  task spawned once the owner is stopped is stopped from the start: its function is not called,
-  and it ends with a `StoppedError`
+  task spawned once the owner is stopped is cancelled at once: its function may have begun by
+  then, and sees its stop; one that has not is never called
 - a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
   pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
   comes first, then the scope spawns; a call whose turn comes once the scope has closed is
@@ -999,15 +1016,15 @@ if __name__ == "__main__":
         frames = [t.wait() for t in tasks]
 ```
 
-- `spawn(fn, *args, name=None, token=None, done=None, target=None, derive_lg=None)` takes
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` takes
   `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling
   runtime: `wait()`, `await`, `done=` as any. A job is `Target.GLOBAL` unless told otherwise:
   the policy picks its worker. `Target.LOCAL` raises `ValueError`, as a job never runs in the
   scheduling process: `rt.spawn()` runs a task there. The job's logger with `derive_lg` is
   `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any task, a job is a
   peer of the task that spawned it and runs on past it, unless that task made the scheduler,
-  which stops with it. `token=` is the token the job's derives from, as for `Runtime.spawn()`,
-  for a job to stop with that token. Its `cancel()` ends the `Task` at once if no worker has the
+  which stops with it. A job in `Scope(sched, owner=this_task())` stops with the task that owns
+  the scope. Its `cancel()` ends the `Task` at once if no worker has the
   job yet (queued, or `Target.ISOLATED` with its worker still starting): it never runs.
   Otherwise it tells the worker to stop the job, and the `Task` ends once the job has, as any
   task ends with its call, and with what the function did: its result, its error, or
@@ -1025,7 +1042,7 @@ if __name__ == "__main__":
   a task, with that task. `spawn()` raises `NotRunningError` from then on, and its workers are
   told to stop. A job no worker has yet fails with `StoppedError`: it never runs. A running job
   is told to stop by its worker: a coroutine function is cancelled unless it is `@uninterrupted`,
-  a plain function sees its token stop. Its `Task` ends once its function has, with what the
+  a plain function sees its stop set. Its `Task` ends once its function has, with what the
   function did after being told: its result, its error, or `StoppedError` if the stop ended it.
   The scheduler ends no worker by force: one whose function ignores the stop runs until
   `Runtime.shutdown()` ends it, past its timeout, and that job's `Task` ends then, with
@@ -1146,7 +1163,8 @@ if __name__ == "__main__":
 - a context variable `on_worker_setup()` sets is seen by every job the worker runs, sync or async
 - a worker ends by retiring or by a stop: its scheduler stopping, with the runtime or the task
   that made it. On a stop, `on_worker_shutdown()` runs with the worker's stop set: a wait in it
-  raises `StoppedError` at once, and the tasks the setup spawned are already stopping
+  given that stop raises `StoppedError` at once, and the tasks the setup spawned are already
+  stopping
 - a scheduler takes one `SchedulerHooks`: several are one of the application's own that calls
   each in turn
 - the worker takes no job until `on_worker_setup()` returns, and the scheduler starts none in its
@@ -1186,9 +1204,9 @@ scheduler's decisions alone.
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
 | `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` and given to `Task.on_end()`'s function |
-| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `token`, and `spawn()` for tasks on its runtime |
+| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler` or a `Scope` |
-| `StopToken`, `StoppedError` | the stop signal, and the error a stop ends a wait with |
+| `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |

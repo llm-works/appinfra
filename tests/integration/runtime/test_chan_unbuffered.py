@@ -30,11 +30,13 @@ from appinfra.runtime import (
     ChanSend,
     Runtime,
     StoppedError,
+    StopSignal,
     Target,
     Task,
     TaskDone,
     aselect,
     select,
+    this_task,
 )
 from tests.helpers.interleave import DUE, Round, rounds
 from tests.helpers.lg import quiet_lg
@@ -130,6 +132,14 @@ class Ledger:
 # -- actors ------------------------------------------------------------------
 
 
+def own_stop() -> StopSignal | None:
+    """The calling task's stop; None on a thread that is no task."""
+    try:
+        return this_task().stop
+    except RuntimeError:
+        return None
+
+
 def thread_sender(
     r: Round, ch: Chan[Value], book: Ledger, s: int, *, reports: bool = True
 ) -> Callable[[], None]:
@@ -143,7 +153,7 @@ def thread_sender(
                 r.jitter()
                 value = (s, seq)
                 try:
-                    ch.send(value, timeout=DUE)
+                    ch.send(value, timeout=DUE, stop=own_stop())
                 except (ChanClosedError, StoppedError):
                     book.mark(value, sent=False)
                     return
@@ -167,7 +177,7 @@ async def loop_sender(
                 await asyncio.sleep(0)
             value = (s, seq)
             try:
-                await ch.asend(value, timeout=DUE)
+                await ch.asend(value, timeout=DUE, stop=own_stop())
             except (ChanClosedError, StoppedError):
                 book.mark(value, sent=False)
                 return
@@ -188,7 +198,7 @@ def thread_receiver(r: Round, ch: Chan[Value], got: list[Value]) -> Callable[[],
         while True:
             r.jitter()
             try:
-                got.append(ch.recv(timeout=DUE))
+                got.append(ch.recv(timeout=DUE, stop=own_stop()))
             except (ChanClosedError, StoppedError):
                 return
 
@@ -202,7 +212,7 @@ async def loop_receiver(ch: Chan[Value], got: list[Value], seed: int) -> None:
         for _ in range(rng.randrange(4)):
             await asyncio.sleep(0)
         try:
-            got.append(await ch.arecv(timeout=DUE))
+            got.append(await ch.arecv(timeout=DUE, stop=own_stop()))
         except (ChanClosedError, StoppedError):
             return
 

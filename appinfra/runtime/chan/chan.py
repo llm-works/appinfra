@@ -20,7 +20,16 @@ from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .errors import ClosedError
 from .link import describe
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, Waiters, apark, park
+from .waiter import (
+    LoopWaiter,
+    Outcome,
+    StopLike,
+    ThreadWaiter,
+    Waiter,
+    Waiters,
+    apark,
+    park,
+)
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -40,9 +49,10 @@ class Chan(Generic[T]):
     ClosedError, and a receive does once the buffer is drained, where
     iteration ends.
 
-    A wait ends with StoppedError when the calling task's token stops, and
-    with TimeoutError after *timeout*. A channel can be handed to a process
-    task unless made with ``process=False``.
+    A wait ends with TimeoutError after *timeout*, and with StoppedError once
+    the stop given as ``stop=`` is set: without one it goes on past a stop of
+    the task that waits. A channel can be handed to a process task unless
+    made with ``process=False``.
     """
 
     __slots__ = (
@@ -87,12 +97,14 @@ class Chan(Generic[T]):
         self._senders = _NO_WAITERS
         self._receivers = _NO_WAITERS
 
-    def send(self, value: T, timeout: float | None = None) -> None:
+    def send(
+        self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> None:
         """Send *value*, waiting up to *timeout* seconds for room.
 
         Raises:
             ClosedError: If the channel is closed, also while waiting.
-            StoppedError: If the task's token is stopped while waiting.
+            StoppedError: If *stop* is set while waiting.
             TimeoutError: If there is no room after *timeout*.
             RuntimeError: If called on an event loop's thread with a timeout
                 other than 0, on a bounded channel.
@@ -108,14 +120,14 @@ class Chan(Generic[T]):
             waiter = ThreadWaiter(value)
             queue = self._queue(sending=True)
             queue.append(waiter)
-        self._block(waiter, queue, timeout)
+        self._block(waiter, queue, timeout, stop)
 
-    def recv(self, timeout: float | None = None) -> T:
+    def recv(self, timeout: float | None = None, *, stop: StopLike | None = None) -> T:
         """Receive the next value, waiting up to *timeout* seconds for one.
 
         Raises:
             ClosedError: If the channel is closed and drained, also while waiting.
-            StoppedError: If the task's token is stopped while waiting.
+            StoppedError: If *stop* is set while waiting.
             TimeoutError: If there is no value after *timeout*.
             RuntimeError: If called on an event loop's thread with a timeout
                 other than 0.
@@ -129,11 +141,13 @@ class Chan(Generic[T]):
             waiter = ThreadWaiter()
             queue = self._queue(sending=False)
             queue.append(waiter)
-        value = self._block(waiter, queue, timeout)
+        value = self._block(waiter, queue, timeout, stop)
         self._kept()
         return cast(T, value)
 
-    async def asend(self, value: T, timeout: float | None = None) -> None:
+    async def asend(
+        self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> None:
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
         send(), except RuntimeError."""
         _check_valid(timeout)
@@ -144,9 +158,11 @@ class Chan(Generic[T]):
             waiter = LoopWaiter(asyncio.get_running_loop(), value)
             queue = self._queue(sending=True)
             queue.append(waiter)
-        await self._await(waiter, queue, timeout)
+        await self._await(waiter, queue, timeout, stop)
 
-    async def arecv(self, timeout: float | None = None) -> T:
+    async def arecv(
+        self, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> T:
         """Receive the next value, awaiting up to *timeout* seconds for one.
         Raises as recv(), except RuntimeError."""
         _check_valid(timeout)
@@ -158,18 +174,24 @@ class Chan(Generic[T]):
             waiter = LoopWaiter(asyncio.get_running_loop())
             queue = self._queue(sending=False)
             queue.append(waiter)
-        value = await self._await(waiter, queue, timeout)
+        value = await self._await(waiter, queue, timeout, stop)
         self._kept()  # no await before it: a cancel cannot land in between
         return cast(T, value)
 
-    def call(self, make: Callable[[Reply[R]], T], timeout: float | None = None) -> R:
+    def call(
+        self,
+        make: Callable[[Reply[R]], T],
+        timeout: float | None = None,
+        *,
+        stop: StopLike | None = None,
+    ) -> R:
         """Send the request *make*(reply) and wait for its answer; *timeout*
         bounds the send and the wait together.
 
         Raises:
             BaseException: The error the request was failed with.
             TimeoutError: If the request was not sent, or not answered, in time.
-            StoppedError: If the calling task is told to stop meanwhile.
+            StoppedError: If *stop* is set meanwhile.
             ClosedError: If the channel is closed.
             RuntimeError: On an event loop's thread, unless *timeout* is 0,
                 before anything is sent: acall() is for there.
@@ -178,19 +200,23 @@ class Chan(Generic[T]):
         reply: Reply[R] = Reply()
         deadline = _deadline(timeout)
         request = make(reply)  # its time counts against the timeout too
-        self.send(request, _left(deadline))
-        return reply.wait(_left(deadline))
+        self.send(request, _left(deadline), stop=stop)
+        return reply.wait(_left(deadline), stop=stop)
 
     async def acall(
-        self, make: Callable[[Reply[R]], T], timeout: float | None = None
+        self,
+        make: Callable[[Reply[R]], T],
+        timeout: float | None = None,
+        *,
+        stop: StopLike | None = None,
     ) -> R:
         """call(), on any event loop, which runs meanwhile; raises as call()."""
         _check_valid(timeout)
         reply: Reply[R] = Reply()
         deadline = _deadline(timeout)
         request = make(reply)
-        await self.asend(request, _left(deadline))
-        return await reply._awaited(_left(deadline))
+        await self.asend(request, _left(deadline), stop=stop)
+        return await reply._awaited(_left(deadline), stop)
 
     def _offer(self, value: T) -> None:
         """Send *value* without waiting, from any thread or loop: TimeoutError if
@@ -326,17 +352,27 @@ class Chan(Generic[T]):
         return self._given_back
 
     def _block(
-        self, waiter: ThreadWaiter, queue: Waiters, timeout: float | None
+        self,
+        waiter: ThreadWaiter,
+        queue: Waiters,
+        timeout: float | None,
+        stop: StopLike | None,
     ) -> Any:
         """Block until *waiter* is settled; its value, or its error raised."""
-        park(waiter, functools.partial(self._end_wait, waiter, queue), timeout)
+        leave = functools.partial(self._end_wait, waiter, queue)
+        park(waiter, leave, timeout, stop)
         return _result(waiter)
 
     async def _await(
-        self, waiter: LoopWaiter, queue: Waiters, timeout: float | None
+        self,
+        waiter: LoopWaiter,
+        queue: Waiters,
+        timeout: float | None,
+        stop: StopLike | None,
     ) -> Any:
         """Await until *waiter* is settled; its value, or its error raised."""
-        await apark(waiter, functools.partial(self._end_wait, waiter, queue), timeout)
+        leave = functools.partial(self._end_wait, waiter, queue)
+        await apark(waiter, leave, timeout, stop)
         return _result(waiter)
 
     def _end_wait(self, waiter: Waiter, queue: Waiters, outcome: Outcome) -> None:
@@ -641,30 +677,32 @@ class Reply(Generic[T]):
         dropped as a second answer() is."""
         self._give(None, error)
 
-    def wait(self, timeout: float | None = None) -> T:
+    def wait(self, timeout: float | None = None, *, stop: StopLike | None = None) -> T:
         """Wait up to *timeout* seconds for the answer; a later call, or one
         waiting meanwhile on this reply, gives the same.
 
         Raises:
             BaseException: The error the request was failed with.
             TimeoutError: If no answer came in time; one may still come.
-            StoppedError: If the calling task is told to stop meanwhile.
+            StoppedError: If *stop* is set meanwhile.
             RuntimeError: On an event loop's thread, unless *timeout* is 0 or
                 the answer came already, in this process: ``await reply`` is
                 for there.
         """
         if self._outcome is _UNSET:
             _check_valid(timeout)
-            self._outcome = self._received(timeout)
+            self._outcome = self._received(timeout, stop)
             self._chan.close()  # a later answer, from another copy, is dropped
         return self._unpack()
 
-    def _received(self, timeout: float | None) -> tuple[Any, BaseException | None]:
+    def _received(
+        self, timeout: float | None, stop: StopLike | None
+    ) -> tuple[Any, BaseException | None]:
         """The answer, waited for up to *timeout*; on an event loop's thread,
         only one that is there already."""
         try:
             if timeout == 0 or asyncio._get_running_loop() is None:
-                return self._chan.recv(timeout)
+                return self._chan.recv(timeout, stop=stop)
             try:
                 return self._chan.recv(0)
             except TimeoutError:
@@ -678,11 +716,11 @@ class Reply(Generic[T]):
         """``await reply``: wait(), on any event loop; asyncio.wait_for bounds it."""
         return self._awaited(None).__await__()
 
-    async def _awaited(self, timeout: float | None) -> T:
+    async def _awaited(self, timeout: float | None, stop: StopLike | None = None) -> T:
         """wait(), awaiting the answer up to *timeout* seconds."""
         if self._outcome is _UNSET:
             try:
-                self._outcome = await self._chan.arecv(timeout)
+                self._outcome = await self._chan.arecv(timeout, stop=stop)
             except ClosedError:
                 self._outcome = self._taken()
             self._chan.close()  # a later answer, from another copy, is dropped

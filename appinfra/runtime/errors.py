@@ -5,11 +5,11 @@
 
 
 class StoppedError(Exception):
-    """A wait ended because the token of the task it runs in was stopped.
+    """A wait ended because the stop it was given was set.
 
-    Raised by a channel's send or receive, and by Task.wait() or ``await task``
-    for a task its stop ended before it returned. A task that ends with it
-    while its token is stopped is stopped, not failed."""
+    Raised by a channel wait given ``stop=``, and by Task.wait() or ``await
+    task`` for a task its stop ended before it returned. A task that ends with
+    it while its own stop is set is stopped, not failed."""
 
 
 class NotRunningError(RuntimeError):

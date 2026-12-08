@@ -114,7 +114,7 @@ async def parks(entered: Chan[None]) -> None:
 
 def waits_for_its_stop(entered: Chan[None]) -> None:
     entered.send(None, timeout=DUE)
-    this_task().token.wait(DUE)
+    this_task().stop.wait(DUE)
 
 
 def leaves_with_tasks_running(done: Chan[TaskDone], count: int) -> None:

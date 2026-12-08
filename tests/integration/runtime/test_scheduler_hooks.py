@@ -64,7 +64,8 @@ class Reports(SchedulerHooks):
 
 def answer(requests: Chan[ChanReply[str]]) -> None:
     """Answer each request with the name of the thread this task runs on."""
-    for reply in requests:
+    while True:
+        reply = requests.recv(stop=this_task().stop)
         reply.answer(threading.current_thread().name)
 
 
@@ -78,7 +79,7 @@ class StartsATask(SchedulerHooks):
 
 
 def waits_for_its_stop() -> None:
-    this_task().token.wait()
+    this_task().stop.wait()
 
 
 class JoinsItsTask(SchedulerHooks):
@@ -153,7 +154,7 @@ class ReportsItsEnd(SchedulerHooks):
 def wait_for_nothing() -> str:
     """How a wait for a value that never comes ends: the error's name."""
     try:
-        Chan[None](1, process=False).recv(DUE)
+        Chan[None](1, process=False).recv(DUE, stop=this_task().stop)
     except Exception as e:
         return type(e).__name__
     return "received"

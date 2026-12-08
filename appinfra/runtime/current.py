@@ -1,27 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The task the calling code runs in, as a context variable: set by task.py,
-read by chan."""
+"""The task the calling code runs in, as a context variable: set by task.py."""
 
 from __future__ import annotations
 
 import contextvars
 from typing import Protocol
 
-from .stop import StopToken
+from .stop import StopSignal
 
 
-class _HasToken(Protocol):
+class _HasStop(Protocol):
     @property
-    def token(self) -> StopToken: ...
+    def stop(self) -> StopSignal: ...
 
 
 class _Running(Protocol):
     """task._Running, as read here."""
 
     @property
-    def context(self) -> _HasToken: ...
+    def context(self) -> _HasStop: ...
 
 
 # Set in the task's own context (task._Task.__init__)
@@ -30,7 +29,7 @@ _current: contextvars.ContextVar[_Running] = contextvars.ContextVar(
 )
 
 
-def _current_token() -> StopToken | None:
-    """The token of the task the caller runs in, or None outside a task."""
+def _current_stop() -> StopSignal | None:
+    """The stop of the task the caller runs in, or None outside a task."""
     running = _current.get(None)
-    return None if running is None else running.context.token
+    return None if running is None else running.context.stop

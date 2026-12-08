@@ -11,19 +11,19 @@ from typing import Any
 
 import uvicorn
 
-from ....runtime import Chan, ChanClosedError, StoppedError, StopToken
+from ....runtime import Chan, ChanClosedError, StoppedError, StopSignal
 
 
 class WatchedServer(uvicorn.Server):
     """uvicorn Server that stops once its task is stopping.
 
     uvicorn calls ``on_tick()`` from its main loop every 0.1s. Each tick checks
-    the task's token, which the server's stop sets, and so does the parent's
+    the task's stop, which the server's stop sets, and so does the parent's
     death (the task's link ends, including on SIGKILL). Once set, the main
     loop exits into uvicorn's normal shutdown, which drains in-flight
-    requests. Those waiting for an IPC reply do not hold it: the token's stop
-    fails their wait with StoppedError; a call still out on a dead parent's
-    link fails with ClosedError.
+    requests. Those waiting for an IPC reply do not hold it: the stop fails
+    their wait with StoppedError; a call still out on a dead parent's link
+    fails with ClosedError.
 
     Once uvicorn has started, the port it bound is sent on *events*: with
     port 0 the OS picks it, and the parent counts the server up on it.
@@ -34,7 +34,7 @@ class WatchedServer(uvicorn.Server):
     servers: list[Any]  # inherited from uvicorn.Server, declared for mypy
 
     def __init__(
-        self, config: uvicorn.Config, stopping: StopToken, events: Chan[Any]
+        self, config: uvicorn.Config, stopping: StopSignal, events: Chan[Any]
     ) -> None:
         super().__init__(config)
         self._stopping = stopping
@@ -48,7 +48,7 @@ class WatchedServer(uvicorn.Server):
             # A stop now, or the parent's death, is seen again by on_tick,
             # which exits into the normal shutdown; raised, it would skip it
             with contextlib.suppress(StoppedError, ChanClosedError):
-                await self._events.asend(port)
+                await self._events.asend(port, stop=self._stopping)
 
     async def on_tick(self, counter: int) -> bool:
         """Start shutdown once the task is stopping."""

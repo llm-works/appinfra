@@ -10,13 +10,13 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
-from ..stop import StopToken
+from ..stop import StopSignal
 from .task import TaskKind, _label, _Task
 
 
 class _ThreadTask(_Task):
     """Calls a function on a daemon thread of its own. Nothing interrupts a
-    thread: the function sees its token and returns. One that does not is
+    thread: the function sees its stop and returns. One that does not is
     left running, and declared lost by the runtime."""
 
     __slots__ = ("_thread", "_finished")
@@ -31,10 +31,10 @@ class _ThreadTask(_Task):
         name: str | None,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
-        token: StopToken,
+        stop: StopSignal,
     ) -> None:
         """Initialize task; see _Task."""
-        super().__init__(lg, on_end, task_id, name, fn, args, token)
+        super().__init__(lg, on_end, task_id, name, fn, args, stop)
         self._thread: threading.Thread | None = None
         # Set by _run() as its last step. Thread.is_alive() on Python 3.13+
         # stays True until the OS thread handle is marked done, after the GIL
@@ -52,11 +52,11 @@ class _ThreadTask(_Task):
         self._thread.start()
 
     def _run(self) -> None:
-        """Thread target: call the function, unless its token is stopped already."""
+        """Thread target: call the function, unless its stop is set already."""
         fn: Callable[..., Any] | None = None
         args: tuple[Any, ...] = ()
         try:
-            if self.token.is_set():
+            if self.stop.is_set():
                 self.stopped = True
             else:
                 try:
@@ -74,12 +74,12 @@ class _ThreadTask(_Task):
             del self, fn, args
 
     def cancel(self) -> None:
-        """Stop the task's token; the function sees it and returns."""
-        self.token.stop()
+        """Set the task's stop; the function sees it and returns."""
+        self.stop.set()
 
     def hard_stop(self) -> None:
         """As cancel(): nothing ends a thread but its function's return."""
-        self.token.stop()
+        self.stop.set()
 
     def join(self, timeout: float | None = None) -> bool:
         """Join the task's thread up to *timeout* seconds; False if still running."""
