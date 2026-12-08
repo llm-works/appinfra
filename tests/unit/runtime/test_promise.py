@@ -11,7 +11,7 @@ import pytest
 
 from appinfra.runtime import Promise
 from appinfra.runtime.chan import promise as promise_module
-from appinfra.runtime.chan.waiter import ThreadWaiter
+from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter
 
 
 class TestPromise:
@@ -86,7 +86,7 @@ class TestPromise:
             chan._queue(sending=False).append(waiter)
         promise.settle(1)
         assert chan._inflight == 1  # handed to the waiter
-        chan._gone(waiter, chan._receivers)
+        chan._end_wait(waiter, chan._receivers, Outcome.GONE)
         assert chan._inflight == 0
         assert len(chan) == 1
         assert promise.wait(0) == 1

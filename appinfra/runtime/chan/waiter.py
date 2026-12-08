@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The waiting side of a send or receive that has to wait: a thread, or a
-coroutine on an event loop."""
+coroutine on an event loop; the queue it waits in, and the wait itself."""
 
 from __future__ import annotations
 
@@ -11,7 +11,11 @@ import contextlib
 import enum
 import threading
 from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Callable
 from typing import Any
+
+from ..current import _current_token
 
 
 class Outcome(enum.Enum):
@@ -31,6 +35,10 @@ class Waiter(ABC):
     A sender's waiter carries the value to hand over; a receiver's gets it."""
 
     __slots__ = ("value", "seq", "outcome")
+
+    # True of a receiver that waits on after each value it is handed, which
+    # it keeps at once: a Latest's, following a Chan
+    stays = False
 
     def __init__(self, value: Any = None) -> None:
         """A pending waiter, carrying *value* if it is a sender's."""
@@ -100,3 +108,79 @@ class LoopWaiter(Waiter):
         """On the loop: resolve the future, unless the coroutine was cancelled."""
         if not self.future.done():
             self.future.set_result(None)
+
+
+class Waiters(deque[Waiter]):
+    """The waiters queued on one source, in the order they came. Read and
+    changed under the source's lock."""
+
+    __slots__ = ()
+
+    def first(self) -> Waiter | None:
+        """Pop the first waiter that may still be settled, or None."""
+        while self:
+            waiter = self.popleft()
+            if waiter.claim():
+                return waiter
+        return None
+
+    def settle_all(self, outcome: Outcome) -> None:
+        """Settle every waiter with *outcome*; none is left."""
+        while (waiter := self.first()) is not None:
+            waiter.settle(outcome)
+
+    def leave(self, waiter: Waiter, outcome: Outcome) -> None:
+        """End *waiter*'s wait with *outcome*, unless it is settled already."""
+        if waiter.outcome is Outcome.PENDING:
+            self.remove(waiter)
+            waiter.settle(outcome)
+
+
+# Ends a wait with an outcome, unless it has ended already
+Leave = Callable[[Outcome], None]
+
+
+def park(waiter: ThreadWaiter, leave: Leave, timeout: float | None) -> None:
+    """Block until *waiter* is woken: by its source, or by *leave*, called
+    with TIMEOUT after *timeout* and STOPPED as the calling task's token stops.
+    On an interrupt *leave* is called with GONE."""
+    try:
+        remove = _on_stop(lambda: leave(Outcome.STOPPED))
+        try:
+            if not waiter.wait(timeout):
+                leave(Outcome.TIMEOUT)
+        finally:
+            remove()
+    except BaseException:
+        leave(Outcome.GONE)
+        raise
+
+
+async def apark(waiter: LoopWaiter, leave: Leave, timeout: float | None) -> None:
+    """park(), awaiting; GONE on a cancel."""
+    try:
+        remove = _on_stop(lambda: leave(Outcome.STOPPED))
+        timer = None
+        if timeout is not None:
+            timer = waiter.loop.call_later(timeout, leave, Outcome.TIMEOUT)
+        try:
+            await waiter.future
+        finally:
+            remove()
+            if timer is not None:
+                timer.cancel()
+    except BaseException:
+        leave(Outcome.GONE)
+        raise
+
+
+def _on_stop(fn: Callable[[], None]) -> Callable[[], None]:
+    """Call *fn* when the calling task's token stops; returns the unregister."""
+    token = _current_token()
+    if token is None:
+        return _noop
+    return token._on_stop(fn)
+
+
+def _noop() -> None:
+    """Unregisters nothing."""

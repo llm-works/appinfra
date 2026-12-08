@@ -7,9 +7,12 @@ every operation is a call to the home, over the link between the two."""
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, cast
 
 from .chan import Chan, _check_valid, _UnsendableError
+from .link import describe
+from .waiter import Waiter
 
 T = TypeVar("T")
 
@@ -29,6 +32,10 @@ class Caller(Protocol):
 
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
         """Run *op* on the object homed across the link, without waiting."""
+
+    def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
+        """Hand *follower* every value of the object; returns what ends that."""
+        ...
 
 
 class _ChanProxy(Chan[T]):
@@ -75,6 +82,15 @@ class _ChanProxy(Chan[T]):
             self._endpoint.post(self._object_id, "send", (value,))
         except Exception as e:  # post() raises only as it pickles *value*
             raise _UnsendableError(e) from e
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """Tell the home: a value relayed to it did not decode here."""
+        why = RuntimeError(describe(error))  # crosses, whatever *error* is
+        self._endpoint.post(self._object_id, "undeliverable", (why,))
+
+    def _feed(self, follower: Waiter) -> Callable[[], None]:
+        """As Chan._feed(), also CLOSED as the link ends; ClosedError if it has."""
+        return self._endpoint.watch(self._object_id, follower)
 
     def close(self) -> None:
         """Close the channel at its home; idempotent, and waits for nothing."""

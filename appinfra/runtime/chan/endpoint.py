@@ -11,17 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import itertools
 import pickle
 import queue
 import threading
-from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any, Protocol, cast
 
 from ...log import Logger
 from ..errors import StoppedError
 from ..io import IO, Conn
-from .chan import _on_stop
 from .codec import LinkCodec
 from .errors import ClosedError
 from .home import Home
@@ -42,7 +42,9 @@ from .link import (
     Taken,
     describe,
 )
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
+from .pending import Decoded, Pending
+from .relay import Relayed
+from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, apark, park
 
 # Queued behind the last frame by close(): the link closes once it is sent
 _END = object()
@@ -56,34 +58,6 @@ class Controls(Protocol):
 
     def link_ended(self) -> None:
         """The link ended: the other side's frames handled, or this side closed."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Answer:
-    """A decoded Result: the *value* received, or the *error* its caller raises;
-    *lost* when a value could not be decoded."""
-
-    value: Any = None
-    error: BaseException | None = None
-    received: bool = False
-    lost: bool = False
-    cancelled: bool = False
-    seq: int = 0
-
-
-class _Pending:
-    """A call waiting for its Result, and the waiter of its caller."""
-
-    __slots__ = ("object_id", "op", "waiter", "answer", "stopped", "abandoned")
-
-    def __init__(self, object_id: int, op: str, waiter: Waiter) -> None:
-        """A call of *op* on *object_id*, its caller woken through *waiter*."""
-        self.object_id = object_id
-        self.op = op
-        self.waiter = waiter
-        self.answer = _Answer()  # set before the waiter is woken
-        self.stopped = False  # the Cancel of a stop posted: answer awaited
-        self.abandoned = False  # the caller left: no one takes the answer
 
 
 class Endpoint:
@@ -107,7 +81,7 @@ class Endpoint:
         # Guards _pending and _closed; held only for table changes
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
-        self._pending: dict[int, _Pending] = {}
+        self._pending: dict[int, Pending] = {}
         self._closed = False
         # Set once the outbox is ended, after the home's last Results: a
         # frame posted later goes nowhere
@@ -136,34 +110,38 @@ class Endpoint:
             Exception: As *op* raised it at the home, or the codec's.
         """
         waiter = ThreadWaiter()
-        call_id, pending = self._start(object_id, op, args, timeout, waiter)
-        try:
-            remove = _on_stop(lambda: self._stop(call_id, pending))
-            try:
-                waiter.wait(None)
-            finally:
-                remove()
-        except BaseException:
-            self._abandon(call_id, pending)
-            raise
-        return self._kept(call_id, pending)
+        pending = self._start(object_id, op, args, timeout, waiter)
+        park(waiter, functools.partial(self._leave, pending), None)
+        return self._kept(pending)
 
     async def acall(
         self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
     ) -> Any:
         """call(), awaited on the loop; a cancelled call is abandoned."""
         waiter = LoopWaiter(asyncio.get_running_loop())
-        call_id, pending = self._start(object_id, op, args, timeout, waiter)
-        try:
-            remove = _on_stop(lambda: self._stop(call_id, pending))
-            try:
-                await waiter.future
-            finally:
-                remove()
-        except BaseException:
-            self._abandon(call_id, pending)
-            raise
-        return self._kept(call_id, pending)  # no await before: no cancel between
+        pending = self._start(object_id, op, args, timeout, waiter)
+        await apark(waiter, functools.partial(self._leave, pending), None)
+        return self._kept(pending)  # no await before: no cancel between
+
+    def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
+        """Hand *follower*, a waiter that stays, every value *object_id* has
+        from here on: it is settled DONE with each, on rt-io, and CLOSED once
+        the Chan is drained or the link ends. Returns what ends that.
+
+        Raises:
+            ClosedError: If the link is closed.
+        """
+        pending = self._start(object_id, "recv", (), None, follower)
+        return functools.partial(self.abandon, pending)
+
+    def relay(
+        self, call: Call, object_id: int, args: tuple[Any, ...], waiter: Relayed
+    ) -> None:
+        """Make *call*, of another link, on *object_id* at its home; *waiter*
+        is woken once it is answered. ClosedError if the link is closed."""
+        pending = Pending(object_id, call.op, waiter)
+        waiter.pending = pending  # before the Call is posted, and may be answered
+        self._begin(pending, args, call.timeout)
 
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
         """call() without waiting for the Result; nothing once the link is closed."""
@@ -202,8 +180,10 @@ class Endpoint:
             pending = list(self._pending.values())
             self._pending.clear()
             for call in pending:
-                call.answer = _Answer(error=ClosedError("link closed"))
-                call.waiter.settle(Outcome.DONE)
+                call.answer = Decoded(error=ClosedError("link closed"))
+                if not call.abandoned:
+                    stays = call.waiter.stays
+                    call.waiter.settle(Outcome.CLOSED if stays else Outcome.DONE)
         self.home.close()  # its decided Results posted
         self._ended = True
         self._outbox.put(_END)
@@ -216,48 +196,71 @@ class Endpoint:
         args: tuple[Any, ...],
         timeout: float | None,
         waiter: Waiter,
-    ) -> tuple[int, _Pending]:
-        """Post the Call; its id and its pending call. ClosedError if closed."""
+    ) -> Pending:
+        """Post the Call; its pending call. ClosedError if closed."""
+        pending = Pending(object_id, op, waiter)
+        self._begin(pending, args, timeout)
+        return pending
+
+    def _begin(
+        self, pending: Pending, args: tuple[Any, ...], timeout: float | None
+    ) -> None:
+        """Post the Call of *pending*; ClosedError if closed."""
         data = self._codec.encode(args)  # here: what cannot cross fails here
-        pending = _Pending(object_id, op, waiter)
         with self._lock:
             if self._closed:
                 raise ClosedError("link closed")
-            call_id = next(self._ids)
-            self._pending[call_id] = pending
-        self._post(Call(call_id, object_id, op, data, timeout))
-        return call_id, pending
+            self._number(pending)
+        self._post(Call(pending.call_id, pending.object_id, pending.op, data, timeout))
 
-    def _stop(self, call_id: int, pending: _Pending) -> None:
-        """The caller's token stopped: post a Cancel of *call_id*, once."""
+    def _number(self, pending: Pending) -> None:
+        """Give *pending* the id of its next Call; under the lock."""
+        pending.call_id = next(self._ids)
+        self._pending[pending.call_id] = pending
+
+    def _leave(self, pending: Pending, outcome: Outcome) -> None:
+        """End the caller's wait: at once as GONE, and as STOPPED by the Result
+        of the Cancel posted. The home times the call: never TIMEOUT."""
+        if outcome is Outcome.GONE:
+            self.abandon(pending)
+        else:
+            self.cancel(pending)
+
+    def cancel(self, pending: Pending) -> None:
+        """Post a Cancel of *pending*, once; its Result still comes."""
         with self._lock:
-            if self._pending.get(call_id) is not pending or pending.stopped:
+            waiting = self._pending.get(pending.call_id) is pending
+            if not waiting or pending.stopped:
                 return
             pending.stopped = True
-        self._post(Cancel(call_id))
+        self._post(Cancel(pending.call_id))
 
-    def _abandon(self, call_id: int, pending: _Pending) -> None:
-        """The caller of *call_id* left: cancel the call, or give its value back."""
+    def abandon(self, pending: Pending) -> None:
+        """The caller of *pending* left: cancel the call, or give its value back."""
         with self._lock:
-            waiting = self._pending.get(call_id) is pending
+            waiting = self._pending.get(pending.call_id) is pending
             if waiting:
                 pending.abandoned = True
         if not waiting:  # answered before the caller left
-            self._give_back(call_id, pending, pending.answer)
+            self.give_back(pending, pending.answer)
         elif not pending.stopped:  # else a stop's Cancel is on its way
-            self._post(Cancel(call_id))
+            self._post(Cancel(pending.call_id))
 
-    def _kept(self, call_id: int, pending: _Pending) -> Any:
-        """The outcome of *call_id* for its caller, as _outcome()."""
+    def taken(self, pending: Pending) -> None:
+        """The value *pending* received was kept, or dropped."""
+        self._post(Taken(pending.call_id))
+
+    def _kept(self, pending: Pending) -> Any:
+        """The outcome of *pending* for its caller, as _outcome()."""
         answer = pending.answer
         if pending.op == "recv" and (answer.received or answer.lost):
-            self._post(Taken(call_id))
+            self.taken(pending)
         return _outcome(answer)
 
-    def _decoded(self, result: Result) -> _Answer:
+    def _decoded(self, result: Result) -> Decoded:
         """*result* decoded; a payload that cannot be is its caller's error."""
         if result.cancelled:
-            return _Answer(cancelled=True)
+            return Decoded(cancelled=True)
         if result.error is not None:
             try:
                 error = self._codec.decode(result.error)
@@ -266,12 +269,12 @@ class Endpoint:
                     f"error at the home cannot be decoded here: {describe(e)}"
                 )
                 error.__cause__ = e
-            return _Answer(error=error)
+            return Decoded(error=error)
         try:
             value = self._codec.decode(result.value)
         except Exception as e:
-            return _Answer(error=e, lost=True)
-        return _Answer(value, received=True, seq=result.seq)
+            return Decoded(error=e, lost=True)
+        return Decoded(value, received=True, seq=result.seq)
 
     def _settle(self, result: Result) -> None:
         """Hand *result* to its caller, or give its value back if the caller left."""
@@ -280,14 +283,38 @@ class Endpoint:
             pending = self._pending.pop(result.call_id, None)
             if pending is None:
                 return
-            if not pending.abandoned:
+            given_back, stays = pending.abandoned, pending.waiter.stays
+            if not given_back and stays:
+                self._feed(pending, answer)
+            elif not given_back:
                 pending.answer = answer
                 pending.waiter.settle(Outcome.DONE)  # wakes, waits for nothing
-                return
-        self._give_back(result.call_id, pending, answer)
+        if given_back:
+            self.give_back(pending, answer)
+        elif stays and answer.error is not None and not _ended(answer):
+            self._lg.warning(
+                "followed value dropped: cannot cross",
+                extra={"object_id": pending.object_id, "exception": answer.error},
+            )
 
-    def _give_back(self, call_id: int, pending: _Pending, answer: _Answer) -> None:
-        """Return a received value to the home; one that cannot cross is logged."""
+    def _feed(self, pending: Pending, answer: Decoded) -> None:
+        """Hand *answer* to a follower and receive the next value for it, also
+        after one that could not cross; under the lock."""
+        if answer.received or answer.lost:
+            self.taken(pending)
+        if _ended(answer):
+            pending.waiter.settle(Outcome.CLOSED)
+            return
+        if answer.received:
+            pending.waiter.value = answer.value
+            pending.waiter.settle(Outcome.DONE)
+        self._number(pending)
+        data = self._codec.encode(())
+        self._post(Call(pending.call_id, pending.object_id, "recv", data, None))
+
+    def give_back(self, pending: Pending, answer: Decoded) -> None:
+        """Return the value of *answer*, if it is one *pending* received, to
+        the home; one that cannot cross is logged."""
         if pending.op != "recv":
             return
         if answer.lost:
@@ -295,7 +322,7 @@ class Endpoint:
                 "received value dropped: cannot be decoded",
                 extra={"object_id": pending.object_id, "exception": answer.error},
             )
-            self._post(Taken(call_id))
+            self.taken(pending)
             return
         if not answer.received:
             return
@@ -306,9 +333,9 @@ class Endpoint:
                 "given-back value dropped: cannot be encoded again",
                 extra={"object_id": pending.object_id, "exception": e},
             )
-            self._post(Taken(call_id))
+            self.taken(pending)
             return
-        self._post(Return(pending.object_id, data, answer.seq, call_id))
+        self._post(Return(pending.object_id, data, answer.seq, pending.call_id))
 
     def _post(self, frame: Frame) -> None:
         """Queue *frame* for rt-io; never waits, never raises, takes no lock."""
@@ -362,7 +389,14 @@ class Endpoint:
         self._controls.link_ended()
 
 
-def _outcome(answer: _Answer) -> Any:
+def _ended(answer: Decoded) -> bool:
+    """Whether *answer* says no value comes any more; a lost one's ClosedError
+    is a Chan in it, gone from its home."""
+    closed = isinstance(answer.error, ClosedError) and not answer.lost
+    return closed or answer.cancelled
+
+
+def _outcome(answer: Decoded) -> Any:
     """The value of *answer*; raises its error, or StoppedError if cancelled."""
     if answer.error is not None:
         raise answer.error

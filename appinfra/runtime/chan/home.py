@@ -14,17 +14,18 @@ import itertools
 import pickle
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 from ...log import Logger
 from ..io import IO, Timer
 from .chan import Chan, _check_valid
 from .errors import ClosedError
 from .link import Call, Cancel, Codec, Release, Result, Return, Taken, describe
-from .waiter import Outcome, Waiter
+from .proxy import _ChanProxy
+from .relay import Far, Relays
+from .waiter import Outcome, Waiter, Waiters
 
 
 class _Export:
@@ -48,7 +49,7 @@ class _CallWaiter(Waiter):
         home: Home,
         call: Call,
         chan: Chan[Any],
-        queue: deque[Waiter],
+        queue: Waiters,
         value: Any = None,
     ) -> None:
         """A pending waiter for *call* in *queue* of *chan*, with a send's *value*."""
@@ -88,6 +89,8 @@ class Home:
         # in flight there until a Taken or a Return for the call comes back,
         # or the link ends (Chan._inflight)
         self._handed: dict[int, Chan[Any]] = {}
+        # The calls on objects that are proxies here, homed across another link
+        self._relays = Relays(post)
         # Guards the tables and _closed. Taken after a Chan's lock,
         # never before: a waker holds the Chan's when it answers, so a path
         # holding this one drops it before taking a Chan's (_cancel, close)
@@ -128,6 +131,7 @@ class Home:
             parked = list(self._parked.values())
             handed = list(self._handed.values())
             self._handed.clear()
+        self._relays.close()
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
         for chan in handed:
@@ -149,17 +153,26 @@ class Home:
         if chan is None:
             self._post(_error(call, ClosedError("channel released or closed")))
             return
+        self._run(call, chan, args)
+
+    def _run(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
+        """Run *call* on *chan*: here, or across the link *chan* is a proxy of."""
         if call.op == "close":
             chan.close()
             self._post(Result(call.call_id))
-            return
-        if call.op == "len":
+        elif call.op == "undeliverable":
+            self._undeliverable(chan, args[0])
+            self._post(Result(call.call_id))
+        elif isinstance(chan, _ChanProxy):
+            far = cast(Far, chan._endpoint)
+            self._relays.start(call, far, chan._object_id, args)
+        elif call.op == "len":
             self._post(Result(call.call_id, value=len(chan)))
-            return
-        try:
-            self._park(call, chan, args)
-        except ClosedError as e:
-            self._post(_error(call, e))
+        else:
+            try:
+                self._park(call, chan, args)
+            except ClosedError as e:
+                self._post(_error(call, e))
 
     def _undecodable(self, call: Call, error: Exception) -> None:
         """Fail *call*, whose arguments did not decode here: a send's Chan is
@@ -167,8 +180,15 @@ class Home:
         if call.op == "send":
             chan = self.exported(call.object_id)
             if chan is not None:
-                chan._undeliverable(error)
+                self._undeliverable(chan, error)
         self._post(_error(call, error))
+
+    def _undeliverable(self, chan: Chan[Any], error: Exception) -> None:
+        """Tell *chan* of a value sent to it that did not decode: *error*."""
+        try:
+            chan._undeliverable(error)
+        except Exception as e:  # its undecodable= is user code
+            self._lg.warning("undecodable= of a Chan failed", extra={"exception": e})
 
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call* on *chan* at once, or park it; ClosedError if closed."""
@@ -233,6 +253,8 @@ class Home:
             )
             self._dropped(frame.call_id)
             return
+        if self._relays.give_back(frame.call_id):
+            return
         if self.exported(frame.object_id) is None:
             self._dropped(frame.call_id)
             return
@@ -256,6 +278,8 @@ class Home:
 
     def _dropped(self, call_id: int) -> None:
         """The value of the receive *call_id* is out of flight: kept, or lost."""
+        if self._relays.taken(call_id):
+            return
         with self._lock:
             chan = self._handed.pop(call_id, None)
         if chan is not None:
@@ -263,6 +287,7 @@ class Home:
 
     def _cancel(self, call_id: int) -> None:
         """End the parked call *call_id* as cancelled, unless settled already."""
+        self._relays.cancel(call_id)
         with self._lock:
             waiter = self._parked.get(call_id)
         if waiter is not None:

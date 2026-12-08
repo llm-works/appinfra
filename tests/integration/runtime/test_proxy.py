@@ -171,6 +171,46 @@ class TestThread:
         assert list(h.proxy) == [1, 2]
 
 
+def _fails() -> None:
+    raise ImportError("no such class here")
+
+
+class Undecodable:
+    """Pickles, and fails to unpickle."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_fails, ())
+
+
+class TestUndecodable:
+    @pytest.fixture
+    def through(self, homed: Callable[[int | None], Homed]) -> Callable[..., Any]:
+        """Makes the proxy of a given Chan."""
+        h = homed(None)
+        return lambda chan: _ChanProxy(h.caller, h.home.home.register(chan))
+
+    def test_what_is_made_of_the_error_is_received(
+        self, through: Callable[..., Any]
+    ) -> None:
+        chan: Chan[Any] = Chan(1, undecodable=lambda e: f"lost: {e}")
+        for _ in range(2):  # the second finds no room: its sender alone is told
+            with pytest.raises(ImportError):
+                through(chan).send(Undecodable(), timeout=DUE)
+        assert (chan.recv(0), len(chan)) == ("lost: no such class here", 0)
+
+    def test_one_that_fails_leaves_the_chan_working(
+        self, through: Callable[..., Any]
+    ) -> None:
+        def makes_nothing(error: BaseException) -> Any:
+            raise ValueError("no value for it")
+
+        proxy = through(Chan(1, undecodable=makes_nothing))
+        with pytest.raises(ImportError):
+            proxy.send(Undecodable(), timeout=DUE)
+        proxy.send(1, timeout=DUE)
+        assert proxy.recv(timeout=DUE) == 1
+
+
 class TestClose:
     def test_a_close_through_the_proxy_closes_the_chan_at_its_home(
         self, homed: Callable[[int | None], Homed]

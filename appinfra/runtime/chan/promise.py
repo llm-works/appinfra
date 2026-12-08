@@ -31,18 +31,11 @@ T = TypeVar("T")
 _Outcome = tuple[Any, BaseException | None]
 
 
-class _OutcomeChan(_KeepingChan[_Outcome]):
-    """A Promise's Chan: an outcome that does not unpickle here settles it
-    with why."""
-
-    __slots__ = ()
-
-    def _undeliverable(self, error: BaseException) -> None:
-        """Settle with _not_sent(*error*), unless settled already."""
-        outcome = _not_sent(error)
-        cast(BaseException, outcome[1]).__cause__ = error  # in this process: kept
-        with self._lock:
-            self._put(outcome)
+def _outcome_lost(error: BaseException) -> _Outcome:
+    """What settles a Promise whose outcome did not unpickle here: why."""
+    outcome = _not_sent(error)
+    cast(BaseException, outcome[1]).__cause__ = error  # in this process: kept
+    return outcome
 
 
 class Promise(Generic[T]):
@@ -59,7 +52,7 @@ class Promise(Generic[T]):
 
     def __init__(self) -> None:
         """A Promise not yet settled."""
-        self._chan: Chan[_Outcome] = _OutcomeChan()
+        self._chan: Chan[_Outcome] = _KeepingChan(_outcome_lost)
         self._outcome: _Outcome = _UNSET  # once read here: it never changes
 
     def settle(self, value: T) -> None:

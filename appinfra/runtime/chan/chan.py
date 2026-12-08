@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import contextlib
+import functools
 import io
 import pickle
 import threading
@@ -15,12 +16,11 @@ from collections import deque
 from collections.abc import Callable, Generator
 from typing import Any, Generic, NoReturn, TypeVar, cast
 
-from ..current import _current_token
 from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .errors import ClosedError
 from .link import describe
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter
+from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, Waiters, apark, park
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -56,13 +56,25 @@ class Chan(Generic[T]):
         "_inflight",
         "_senders",
         "_receivers",
+        "_undecodable",
     )
 
-    def __init__(self, capacity: int | None, *, process: bool = True) -> None:
-        """A channel buffering up to *capacity* values; None for no bound."""
+    def __init__(
+        self,
+        capacity: int | None,
+        *,
+        process: bool = True,
+        undecodable: Callable[[BaseException], T] | None = None,
+    ) -> None:
+        """A channel buffering up to *capacity* values; None for no bound.
+
+        A value from another process that does not unpickle here raises at
+        its sender. With *undecodable*, what that makes of the error is
+        received in the value's place, if there is room."""
         if capacity is not None and capacity < 0:
             raise ValueError(f"capacity must be 0 or more, or None, not {capacity}")
         self._process = process
+        self._undecodable = undecodable
         self._capacity = capacity
         self._lock = threading.Lock()
         # Each container below is _UNUSED until its first value or waiter
@@ -84,8 +96,8 @@ class Chan(Generic[T]):
         self._inflight = 0
         # Waiters in the order they came. A waiter that leaves early (timeout,
         # stop, cancel) is removed in O(n); handing over pops the first
-        self._senders: deque[Waiter] = _UNUSED
-        self._receivers: deque[Waiter] = _UNUSED
+        self._senders = _NO_WAITERS
+        self._receivers = _NO_WAITERS
 
     def send(self, value: T, timeout: float | None = None) -> None:
         """Send *value*, waiting up to *timeout* seconds for room.
@@ -200,7 +212,10 @@ class Chan(Generic[T]):
 
     def _undeliverable(self, error: BaseException) -> None:
         """A value sent here from another process did not unpickle: *error*.
-        Its sender is told; nothing more here. Runs on rt-io: must not wait."""
+        Runs on rt-io: must not wait."""
+        if self._undecodable is not None:
+            with contextlib.suppress(ClosedError, TimeoutError):
+                self.send(self._undecodable(error), timeout=0)
 
     def close(self) -> None:
         """Close the channel; idempotent.
@@ -212,14 +227,9 @@ class Chan(Generic[T]):
             if self._closed:
                 return
             self._closed = True
-            waiters = list(self._senders)
-            self._senders.clear()
+            self._senders.settle_all(Outcome.CLOSED)
             if not self._inflight:
-                waiters += self._receivers
-                self._receivers.clear()
-            for waiter in waiters:
-                if waiter.claim():
-                    waiter.settle(Outcome.CLOSED)
+                self._receivers.settle_all(Outcome.CLOSED)
 
     def __len__(self) -> int:
         """The values buffered, not counting those of senders still waiting."""
@@ -271,7 +281,7 @@ class Chan(Generic[T]):
         """Hand over or buffer *value*; False if the sender has to wait."""
         if self._closed:
             raise ClosedError("send on a closed channel")
-        receiver = _first(self._receivers)
+        receiver = self._receivers.first()
         if receiver is not None:
             self._hand(receiver, value, self._number())
             return True
@@ -295,12 +305,12 @@ class Chan(Generic[T]):
             # capacity; the refill relies on that, so it checks. Unbounded,
             # no sender ever waits
             if self._capacity is not None and len(self._buffer) < self._capacity:
-                sender = _first(self._senders)
+                sender = self._senders.first()
                 if sender is not None:
                     self._buffer.append((self._number(), sender.value))
                     sender.settle(Outcome.DONE)
             return True, value, seq
-        sender = _first(self._senders)
+        sender = self._senders.first()
         if sender is not None:
             sender.settle(Outcome.DONE)
             return True, sender.value, self._number()
@@ -314,14 +324,14 @@ class Chan(Generic[T]):
         self._sent += 1
         return self._sent
 
-    def _queue(self, sending: bool) -> deque[Waiter]:
+    def _queue(self, sending: bool) -> Waiters:
         """The queue of waiting senders, or receivers, made on first use."""
         if sending:
-            if self._senders is _UNUSED:
-                self._senders = deque()
+            if self._senders is _NO_WAITERS:
+                self._senders = Waiters()
             return self._senders
-        if self._receivers is _UNUSED:
-            self._receivers = deque()
+        if self._receivers is _NO_WAITERS:
+            self._receivers = Waiters()
         return self._receivers
 
     def _returned(self) -> deque[tuple[int, T]]:
@@ -331,63 +341,38 @@ class Chan(Generic[T]):
         return self._given_back
 
     def _block(
-        self, waiter: ThreadWaiter, queue: deque[Waiter], timeout: float | None
+        self, waiter: ThreadWaiter, queue: Waiters, timeout: float | None
     ) -> Any:
         """Block until *waiter* is settled; its value, or its error raised."""
-        try:
-            remove = _on_stop(lambda: self._leave(waiter, queue, Outcome.STOPPED))
-            try:
-                if not waiter.wait(timeout):
-                    self._leave(waiter, queue, Outcome.TIMEOUT)
-            finally:
-                remove()
-        except BaseException:
-            self._gone(waiter, queue)
-            raise
+        park(waiter, functools.partial(self._end_wait, waiter, queue), timeout)
         return _result(waiter)
 
     async def _await(
-        self, waiter: LoopWaiter, queue: deque[Waiter], timeout: float | None
+        self, waiter: LoopWaiter, queue: Waiters, timeout: float | None
     ) -> Any:
         """Await until *waiter* is settled; its value, or its error raised."""
-        try:
-            remove = _on_stop(lambda: self._leave(waiter, queue, Outcome.STOPPED))
-            timer = None
-            if timeout is not None:
-                timer = waiter.loop.call_later(
-                    timeout, self._leave, waiter, queue, Outcome.TIMEOUT
-                )
-            try:
-                await waiter.future
-            finally:
-                remove()
-                if timer is not None:
-                    timer.cancel()
-        except BaseException:
-            self._gone(waiter, queue)
-            raise
+        await apark(waiter, functools.partial(self._end_wait, waiter, queue), timeout)
         return _result(waiter)
 
-    def _leave(self, waiter: Waiter, queue: deque[Waiter], outcome: Outcome) -> None:
+    def _end_wait(self, waiter: Waiter, queue: Waiters, outcome: Outcome) -> None:
+        """_leave(), for the caller's own wait: GONE, it left on an exception,
+        and a value handed to it goes back."""
+        with self._lock:
+            handed = waiter.outcome is Outcome.DONE and queue is self._receivers
+            if outcome is Outcome.GONE and handed:
+                self._return(waiter.value, waiter.seq)
+            else:
+                queue.leave(waiter, outcome)
+
+    def _leave(self, waiter: Waiter, queue: Waiters, outcome: Outcome) -> None:
         """End *waiter*'s wait with *outcome*, unless it is settled already."""
         with self._lock:
-            if waiter.outcome is Outcome.PENDING:
-                queue.remove(waiter)
-                waiter.settle(outcome)
-
-    def _gone(self, waiter: Waiter, queue: deque[Waiter]) -> None:
-        """Drop a waiter that left on an exception; a value handed to it goes back."""
-        with self._lock:
-            if waiter.outcome is Outcome.PENDING:
-                queue.remove(waiter)
-                waiter.settle(Outcome.GONE)
-            elif waiter.outcome is Outcome.DONE and queue is self._receivers:
-                self._return(waiter.value, waiter.seq)
+            queue.leave(waiter, outcome)
 
     def _return(self, value: Any, seq: int) -> None:
         """Put *value* back, to be received at *seq* in the send order."""
         self._inflight -= 1
-        receiver = _first(self._receivers)
+        receiver = self._receivers.first()
         if receiver is not None:
             # Receivers wait only while nothing is given back: it is next
             self._hand(receiver, value, seq)
@@ -401,6 +386,24 @@ class Chan(Generic[T]):
         receiver.value = value
         receiver.seq = seq
         receiver.settle(Outcome.DONE)
+        if receiver.stays:
+            self._receivers.append(receiver)
+            self._kept_locked()
+
+    def _feed(self, follower: Waiter) -> Callable[[], None]:
+        """Hand *follower*, a waiter that stays, every value from here on: it
+        is settled DONE with each, and CLOSED once the channel is closed and
+        drained. Returns what ends that."""
+        with self._lock:
+            queue = self._queue(sending=False)
+            try:
+                while (taken := self._take())[0]:
+                    follower.value = taken[1]
+                    follower.settle(Outcome.DONE)
+                queue.append(follower)
+            except ClosedError:
+                follower.settle(Outcome.CLOSED)
+        return functools.partial(self._leave, follower, queue, Outcome.GONE)
 
     def _kept(self) -> None:
         """A receiver kept the value handed to it while it waited."""
@@ -411,8 +414,7 @@ class Chan(Generic[T]):
         """_kept(), for a caller that holds the lock."""
         self._inflight -= 1
         if self._closed and not self._inflight and not self._given_back:
-            while (receiver := _first(self._receivers)) is not None:
-                receiver.settle(Outcome.CLOSED)
+            self._receivers.settle_all(Outcome.CLOSED)
 
 
 # The start of a process task's child under way on this thread, if any: its
@@ -465,15 +467,6 @@ class _Restorer(pickle.Unpickler):
         return self._refs[int(pid)]
 
 
-def _first(queue: deque[Waiter]) -> Waiter | None:
-    """Pop the first waiter of *queue* that may still be settled, or None."""
-    while queue:
-        waiter = queue.popleft()
-        if waiter.claim():
-            return waiter
-    return None
-
-
 class _Unused(deque[Any]):
     """The shared empty deque a channel holds until it makes its own; read-only."""
 
@@ -508,6 +501,15 @@ def _refused() -> NoReturn:
 _UNUSED: deque[Any] = _Unused()
 
 
+class _NoWaiters(_Unused, Waiters):
+    """The shared empty Waiters a channel holds until one waits; read-only."""
+
+    __slots__ = ()
+
+
+_NO_WAITERS: Waiters = _NoWaiters()
+
+
 def _check_valid(timeout: float | None) -> None:
     """Raise ValueError for a negative *timeout*."""
     if timeout is not None and timeout < 0:
@@ -529,18 +531,6 @@ def _check_off_loop(timeout: float | None, call: str) -> None:
         raise RuntimeError(
             f"{call}() may block the event loop; await a{call}(), or pass timeout=0"
         )
-
-
-def _on_stop(fn: Callable[[], None]) -> Callable[[], None]:
-    """Call *fn* when the calling task's token stops; returns the unregister."""
-    token = _current_token()
-    if token is None:
-        return _noop
-    return token._on_stop(fn)
-
-
-def _noop() -> None:
-    """Unregisters nothing."""
 
 
 def _result(waiter: Waiter) -> Any:
@@ -570,16 +560,12 @@ class _UnsendableError(Exception):
         self.error = error
 
 
-class _AnswerChan(Chan[tuple[Any, BaseException | None]]):
-    """A Reply's Chan: an answer that does not unpickle here answers with why,
-    whether or not the answerer's process is still there."""
-
-    def _undeliverable(self, error: BaseException) -> None:
-        """Answer with _not_sent(*error*), unless answered or closed already."""
-        answer = _not_sent(error)
-        answer[1].__cause__ = error  # stays in this process: kept as is
-        with contextlib.suppress(ClosedError, TimeoutError):
-            self.send(answer, timeout=0)
+def _answer_lost(error: BaseException) -> tuple[Any, BaseException | None]:
+    """What answers a Reply whose answer did not unpickle here: why, whether
+    or not the answerer's process is still there."""
+    answer = _not_sent(error)
+    answer[1].__cause__ = error  # stays in this process: kept as is
+    return answer
 
 
 class _KeepingChan(Chan[T]):
@@ -592,9 +578,9 @@ class _KeepingChan(Chan[T]):
 
     __slots__ = ("_held",)
 
-    def __init__(self) -> None:
-        """A channel holding no value yet."""
-        super().__init__(1)
+    def __init__(self, undecodable: Callable[[BaseException], T]) -> None:
+        """A channel holding no value yet; *undecodable* as for a Chan."""
+        super().__init__(1, undecodable=undecodable)
         # The value kept, with its number in the send order; the buffer, a
         # queue, is never used
         self._held: tuple[int, T] | None = None
@@ -610,7 +596,7 @@ class _KeepingChan(Chan[T]):
         if self._held is None:
             seq = self._number()
             self._held = (seq, value)
-            while (receiver := _first(self._receivers)) is not None:
+            while (receiver := self._receivers.first()) is not None:
                 self._hand(receiver, value, seq)
         return True
 
@@ -648,7 +634,9 @@ class Reply(Generic[T]):
     __slots__ = ("_chan", "_answered", "_outcome")
 
     def __init__(self) -> None:
-        self._chan: Chan[tuple[Any, BaseException | None]] = _AnswerChan(1)
+        self._chan: Chan[tuple[Any, BaseException | None]] = Chan(
+            1, undecodable=_answer_lost
+        )
         self._answered = False  # in this process: a copy elsewhere has its own
         self._outcome: tuple[Any, BaseException | None] = _UNSET  # once waited for
 
@@ -731,7 +719,7 @@ class Reply(Generic[T]):
             self._answered = True
         try:
             # One that does not unpickle in the caller's process is answered
-            # there, by _AnswerChan
+            # there (_answer_lost())
             self._chan._offer((value, error))
         except _UnsendableError as e:  # it does not pickle, to cross to the caller
             with contextlib.suppress(ClosedError):  # the caller has gone meanwhile
