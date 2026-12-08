@@ -4,13 +4,12 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """
-Print what idle tasks and services cost on this machine and Python version, side by
-side: a task of each kind on appinfra.runtime (on the event loop, on a thread of its
-own, in a process of its own), and a service under the service layer. For each, the
-net memory cost (and for loop tasks, threads and services, the part without appinfra
-and appinfra's), the rate they start and stop, alone and by one stop() of a runtime of
-their own, and the request/reply rate between two of them over Chans. See
-appinfra.runtime.bench and appinfra.service.bench.
+Print what idle tasks cost on this machine and Python version, side by side: a task
+of each kind on appinfra.runtime (on the event loop, on a thread of its own, in a
+process of its own). For each, the net memory cost (and for loop tasks and threads,
+the part without appinfra and appinfra's), the rate they start and stop, alone and by
+one stop() of a runtime of their own, and the request/reply rate between two of them
+over Chans. See appinfra.runtime.bench.
 """
 
 from __future__ import annotations
@@ -49,15 +48,6 @@ from appinfra.runtime.bench import (  # noqa: E402
     thread_round_trip_rate,
     thread_runtime_rates,
 )
-from appinfra.service import Runtime as ServiceRuntime  # noqa: E402
-from appinfra.service.bench import (  # noqa: E402
-    parked_maker,
-    round_trip_rate,
-    runtime_rates,
-    service_cost,
-    spawn_services,
-    stop_services,
-)
 
 
 @dataclass(frozen=True)
@@ -83,14 +73,14 @@ _NOTES = [
     ("", "set, shared pages too; the fork server is paid once, not per task"),
     ("base", "a plain asyncio task, or a plain thread, parked the same way"),
     ("", "a thread's stack, mapped by the OS, is not counted"),
-    ("start", "spawn() of a task or a service, until each runs"),
-    ("stop", "cancel() of each task, then wait(); stop_service() of a service"),
+    ("start", "spawn() of a task, until each runs"),
+    ("stop", "cancel() of each task, then wait()"),
     ("Runtime spawn", "spawn() into a runtime of its own, until each runs"),
     ("Runtime stop", "one stop() of that runtime"),
-    ("request/reply", "round trips over Chans between two tasks, or two services"),
+    ("request/reply", "round trips over Chans between two tasks"),
 ]
 # The columns, in the order printed
-_HEADS = ["process task", "thread task", "loop task", "service"]
+_HEADS = ["process task", "thread task", "loop task"]
 
 
 def _positive(value: str) -> int:
@@ -113,7 +103,7 @@ class Bench(App):
             "--count",
             type=_positive,
             default=20_000,
-            help="loop tasks and services to run, and round trips for every column",
+            help="loop tasks to run, and round trips for every column",
         )
         self.parser.add_argument(
             "-t", "--threads", type=_positive, default=1_000, help="thread tasks to run"
@@ -135,7 +125,7 @@ class Bench(App):
         --cores at once, and print their numbers."""
         a = self.args
         sizes = {"process": (a.processes, a.count), "thread": (a.threads, a.count)}
-        sizes |= {"loop": (a.count, a.count), "service": (a.count, a.count)}
+        sizes |= {"loop": (a.count, a.count)}
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
         self.lg.info(
             "measuring",
@@ -189,21 +179,6 @@ def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
     return {"net": cost.resident if cost.private is None else cost.private}
 
 
-def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
-    """Memory per service, run on a service runtime's loop."""
-    with Runtime(lg) as tasks, ServiceRuntime(lg) as rt:
-        cost = service_cost(tasks, rt, lg, n)
-    return {"net": cost.net, "base": cost.asyncio, "appinfra": cost.framework}
-
-
-def _service_rates(lg: Logger, n: int, trips: int) -> JobResult:
-    """Services spawned and stopped per second, by spawn() and stop_service()."""
-    with ServiceRuntime(lg) as rt:
-        runners, start = spawn_services(rt, parked_maker(lg), n)
-        stop = stop_services(rt, runners)
-    return {"start": start, "stop": stop}
-
-
 # The measurements by name, the longest first, so the short ones fill in
 # around them instead of the long ones starting last
 _JOBS: dict[str, Job] = {
@@ -213,11 +188,6 @@ _JOBS: dict[str, Job] = {
     "process rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
-    "service runtime": lambda lg, n, _: _pair(
-        "rt_spawn", "rt_stop", runtime_rates(lg, parked_maker(lg), n)
-    ),
-    "service rates": _service_rates,
-    "service memory": _service_memory,
     "loop runtime": lambda lg, n, _: _pair(
         "rt_spawn", "rt_stop", loop_runtime_rates(lg, n)
     ),
@@ -233,7 +203,6 @@ _JOBS: dict[str, Job] = {
     ),
     "loop memory": lambda lg, n, _: _task_memory(lg, loop_cost, n),
     "thread memory": lambda lg, n, _: _task_memory(lg, thread_cost, n),
-    "service trips": lambda lg, _, t: {"trips": round_trip_rate(lg, t)},
     "process trips": lambda lg, _, t: {
         "trips": _on_runtime(lg, process_round_trip_rate, t)
     },
@@ -243,7 +212,7 @@ _JOBS: dict[str, Job] = {
     "loop trips": lambda lg, _, t: {"trips": _on_runtime(lg, loop_round_trip_rate, t)},
 }
 # The kinds, by column, in the order printed
-_KINDS = ["process", "thread", "loop", "service"]
+_KINDS = ["process", "thread", "loop"]
 
 
 def _job(name: str, count: int, trips: int) -> JobResult:
@@ -358,8 +327,7 @@ def _rows(columns: list[_Column]) -> list[tuple[str, list[str]]]:
 
 
 def _report(trips: int, columns: list[_Column]) -> None:
-    """Print the numbers of one run, a column for each task kind and one for
-    services."""
+    """Print the numbers of one run, a column for each task kind."""
     python = f"{platform.python_implementation()} {platform.python_version()}"
     counts = ", ".join(f"{c.count:,} {h}s" for h, c in zip(_HEADS, columns))
     print(f"\nIdle {counts}; {trips:,} round trips each; {python}\n")
@@ -374,7 +342,7 @@ def _report(trips: int, columns: list[_Column]) -> None:
 app = (
     AppBuilder("runtime_bench")
     .with_main_cls(Bench)
-    .with_description("What idle tasks of each kind and services cost")
+    .with_description("What idle tasks of each kind cost")
     .logging(level="info")
     .cli(log_level=True, quiet=True)
     .build()

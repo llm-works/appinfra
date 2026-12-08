@@ -20,8 +20,8 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 
-The package imports nothing from `appinfra.service`. What it exports is the whole API: `Runtime`
-and `Task` are final, and the handles `spawn()` returns cannot be constructed directly.
+What the package exports is the whole API: `Runtime` and `Task` are final, and the handles
+`spawn()` returns cannot be constructed directly.
 
 ## Quick Start
 
@@ -387,8 +387,6 @@ async def writer(batches: Chan[Batch]) -> None:
   function
 - `Runtime.shutdown()` still ends it: one that has not returned by the timeout is interrupted,
   as by `kill()`
-- it is for a function spawned as a task. An `AsyncService`'s `run()` is not one: a stop cancels
-  it, and a service whose `run()` is marked is refused when spawned, with `TypeError`
 
 ### Promise
 
@@ -564,8 +562,7 @@ runtime:
   applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/infra.yaml`
   declares a `default` runtime with every key, so `INFRA_RUNTIME_DEFAULT_...` works there out of
   the box
-- `rt.config` is what a runtime was configured with; a service `Runtime` takes the same `Config`
-  for the task runtime its services run on (`config=`), as an application that also uses
+- `rt.config` is what a runtime was configured with. An application that also uses
   `appinfra.config.Config` imports it under another name: `from appinfra.runtime import Config as
   RuntimeConfig`
 
@@ -1176,4 +1173,3 @@ scheduler's decisions alone.
 
 - [Runtime examples](../../examples/13_runtime/) - Tasks and channels, in one process and across
   processes, run as scripts
-- [Service](service.md) - Long-lived services with dependency ordering, restarts and state

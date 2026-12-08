@@ -29,7 +29,7 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
 from appinfra.testing import FakeClock
-from tests.helpers.service.runner import wait_until
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
