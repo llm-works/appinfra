@@ -913,8 +913,10 @@ to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler` or another `Sco
 
 What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at
 any depth. A spawn on the runtime itself, `rt.spawn()`, or through a `Pool` or a `Scheduler` made
-on it, is in no scope: that is how a task starts one that outlives the scope. The tasks of a scope
-are not tied to each other: one that is cancelled, fails or ends leaves those it spawned running.
+on it, is in no scope: that is how a task starts one that outlives the scope. A scope on a
+`Scheduler`, or on a `Spawner` of the caller's own, holds only the tasks spawned through it. The
+tasks of a scope are not tied to each other: one that is cancelled, fails or ends leaves those it
+spawned running.
 
 A scope made on another, or on `this_task()` in a task of another, is nested in it: its tasks are
 the outer scope's as well, which stops them and waits for them. Closing the nested one leaves the
@@ -949,10 +951,10 @@ def serve(listener: Listener) -> None:
   task, and a scope in the parent lists the process task alone. What a `Scheduler` job spawns is
   its worker's, and in no scope of the parent. A scope made in the child holds the child's tasks
 - a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
-  pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
-  comes first, then the scope spawns; a call whose turn comes once the scope has closed is
-  refused, and its slot goes back. `Scope(pool)` raises `TypeError`: a scope's spawner must
-  not wait
+  pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. What those tasks spawn
+  through `this_task()` is in the scope too, but takes no slot. The wait for a slot comes first,
+  then the scope spawns; a call whose turn comes once the scope has closed is refused, and its
+  slot goes back. `Scope(pool)` raises `TypeError`: a scope's spawner must not wait
 - a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
   task cannot wait for itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps

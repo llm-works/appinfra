@@ -31,7 +31,8 @@ class Scope:
     outcome. It keeps a task only while it runs, so it suits work that keeps
     coming, such as a task per connection. On this_task(), or with an owner,
     a stop of that task cancels every task of the scope, and close() still
-    waits. Without either there is no owner, and only close() stops them.
+    waits. A nested scope's tasks stop with the outer one too. Without any of
+    these, only close() stops them.
 
     Example:
         with Scope(this_task()) as scope:
@@ -107,8 +108,8 @@ class Scope:
         """Spawn *fn*(*args*) in the scope, as the spawner's spawn() does.
 
         Raises:
-            RuntimeError: Once the scope is closing.
-            StoppedError: Once its owner was stopped, or has ended.
+            RuntimeError: Once the scope, or one it is nested in, is closing.
+            StoppedError: Once the owner of either was stopped, or has ended.
         """
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 
@@ -136,7 +137,7 @@ class Scope:
                 task = self._on._spawn_for(
                     spawner, fn, args, name, done, target, derive_lg
                 )
-            else:  # a Scheduler: its job is in another process, and spawns there
+            else:  # a Scheduler, or a caller's own: what the task spawns is not here
                 task = self._on.spawn(
                     fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
                 )
