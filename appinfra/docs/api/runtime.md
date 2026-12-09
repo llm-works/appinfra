@@ -1078,11 +1078,12 @@ if __name__ == "__main__":
   count. A slot is free again once its task's function has ended, a
   [lost](#the-task-handle) task's included
 - in a worker, `this_task().spawn()` with `Target.GLOBAL` or `Target.ISOLATED` spawns on the
-  same scheduler: the new task is placed on a worker, or given one of its own, and counted
-  against the slots as any. The `Task` it returns in the worker is waited for, cancelled and
-  killed as any. With every slot taken, that `Task` ends with `NoSlotError`, raised where it is
-  waited for: tasks that each wait for one they spawned cannot hold every slot for good.
-  `Target.LOCAL`, the default, runs the new task in the same worker
+  same scheduler. A `GLOBAL` task is placed on a worker and counted against the slots as any:
+  with every slot taken, its `Task` ends with `NoSlotError`, raised where it is waited for, so
+  tasks that each wait for one they spawned cannot hold every slot for good. An `ISOLATED` task
+  is given a worker of its own and takes no slot. The `Task` returned in the worker is waited
+  for, cancelled and killed as any. `Target.LOCAL`, the default, runs the new task in the same
+  worker
 - `target=Target.ISOLATED` gives the task a worker process of its own, as `Runtime.spawn()`
   does: started for it at once, outside `max_workers`, given no other task, and retired as the
   task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with
