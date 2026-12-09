@@ -32,7 +32,9 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan.crossing import child_endpoint
+from appinfra.runtime.chan.crossing import _Child, child_endpoint
+from appinfra.runtime.core import remote as remote_module
+from appinfra.runtime.core.process import _ProcessTask
 from tests.helpers.lg import quiet_lg
 
 # Seconds a step expected now may take: the failure path
@@ -236,6 +238,23 @@ def error_of_an_end_that_does_not_pickle() -> str:
     return "no error"
 
 
+def raises_with_notes_not_a_list() -> None:
+    error = ValueError("noted")
+    error.__notes__ = ("set by hand",)  # type: ignore[assignment]
+    raise error
+
+
+def error_with_notes_not_a_list() -> str:
+    """The kind of error the wait raised for a remote task whose error has
+    __notes__ that is not a list."""
+    remote = this_task().spawn(raises_with_notes_not_a_list, target=Target.GLOBAL)
+    try:
+        remote.wait(DUE / 3)
+    except Exception as e:
+        return type(e).__name__
+    return "no error"
+
+
 def raises_what_does_not_unpickle() -> None:
     raise NotUnpickledError("a", "b")
 
@@ -274,6 +293,30 @@ def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
     remote = this_task().spawn(sends, Chan(None), "x", target=Target.GLOBAL)
     remote.join(DUE)
     return held_here() - before
+
+
+def holds_after_a_spawn_the_ended_link_refused() -> int:
+    """What the link holds more after a spawn, with a Chan in its arguments,
+    asked for once the link has ended: the ask is refused, nothing sent."""
+    this_task().spawn(int, target=Target.GLOBAL).wait(DUE)  # takes its ids
+    controls = _Child.controls
+    assert controls is not None
+    # As link_ended() marks it, without the stop it sets: the ask is refused
+    with controls._lock:
+        controls._ended = True
+    before = held_here()
+    remote = this_task().spawn(sends, Chan(None), "x", target=Target.GLOBAL)
+    remote.join(DUE)
+    return held_here() - before
+
+
+def call_held_once_ended() -> tuple[int, bool]:
+    """What a remote task's handle still holds of its call once ended: the
+    size of its encoded call, and whether it keeps the packed call."""
+    remote = this_task().spawn(len, bytes(1 << 20), target=Target.GLOBAL)
+    remote.wait(DUE)
+    handle: Any = remote._t
+    return len(handle._request.call), handle._call is not None
 
 
 async def ticks() -> AsyncIterator[int]:
@@ -330,6 +373,27 @@ def dies_with_a_remote_task(up: Chan[None], said: Chan[bool]) -> None:
     Scope(this_task()).spawn(says_if_told, up, said, target=Target.GLOBAL)
     up.recv(DUE)
     os._exit(1)
+
+
+def leaves_its_scope_once_the_link_ends(up: Chan[None], gate: Chan[None]) -> str:
+    """Leaves a Scope, no timeout, that owns a remote task deaf to its stop,
+    once this process's link has ended as its parent's death ends it."""
+    with Scope(this_task()) as scope:
+        scope.spawn(deaf_until_let_go, up, gate, target=Target.GLOBAL)
+        up.recv(DUE)
+        controls = _Child.controls
+        assert controls is not None
+        controls.link_ended()
+    return "left"
+
+
+def says_pid_of_a_remote_task(said: Chan[object]) -> None:
+    """Sends the pid of a task the main runtime spawned, or the kind of
+    error its wait raised."""
+    try:
+        said.send(this_task().spawn(os.getpid, target=Target.GLOBAL).wait(DUE))
+    except Exception as e:
+        said.send(type(e).__name__)
 
 
 def runs_until_let_go(up: Chan[None], gate: Chan[None], said: Chan[int]) -> None:
@@ -399,9 +463,11 @@ def pools_a_lost_remote_task(up: Chan[None], gate: Chan[None]) -> list[object]:
     return [type(lost.error), free_while_lost, late.result, free_after]
 
 
-def waits_out_a_kill_in_the_main_process(up: Chan[None], ids: Chan[int]) -> bool:
+def waits_out_a_kill_in_the_main_process(
+    up: Chan[None], ids: Chan[int], gate: Chan[None]
+) -> bool:
     """Whether a remote task is lost here once the main runtime lost it."""
-    remote = this_task().spawn(deaf_until_let_go, up, Chan(None), target=Target.GLOBAL)
+    remote = this_task().spawn(deaf_until_let_go, up, gate, target=Target.GLOBAL)
     ids.send(remote.id)
     return remote.join(DUE) and remote.lost
 
@@ -448,6 +514,27 @@ class TestFromAProcessTask:
         child, remote = t.wait(DUE)
         assert remote not in (os.getpid(), child)
 
+    def test_it_is_spawned_while_the_process_task_still_starts(
+        self, rt: Runtime
+    ) -> None:
+        """The thread starting the process task is held in the task's context
+        until the child's spawn has come back."""
+        release = threading.Event()
+        publish = _ProcessTask._publish
+
+        def held(task: _ProcessTask, process: Any) -> None:
+            release.wait(DUE)
+            publish(task, process)
+
+        said: Chan[object] = Chan(None)
+        with patch.object(_ProcessTask, "_publish", held):
+            t = rt.spawn(says_pid_of_a_remote_task, said, target=Target.ISOLATED)
+            try:
+                assert said.recv(DUE) == os.getpid()
+            finally:
+                release.set()
+        t.wait(DUE)
+
     def test_its_task_has_its_kind_and_id(self, rt: Runtime) -> None:
         t = rt.spawn(describes_remote_tasks, target=Target.ISOLATED)
         assert t.wait(DUE) == [
@@ -460,6 +547,13 @@ class TestFromAProcessTask:
         """It is the main runtime's child: the process that asked knows no pid."""
         t = rt.spawn(pid_of_a_remote_process_here, target=Target.ISOLATED)
         assert t.wait(DUE) is None
+
+    def test_its_error_with_notes_not_a_list_is_raised_by_the_wait(
+        self, rt: Runtime
+    ) -> None:
+        """The traceback note cannot be added there: the error comes without."""
+        t = rt.spawn(error_with_notes_not_a_list, target=Target.ISOLATED)
+        assert t.wait(DUE) == "ValueError"
 
     def test_its_error_is_raised_by_the_wait(self, rt: Runtime) -> None:
         t = rt.spawn(error_of_a_remote_task, "refused", target=Target.ISOLATED)
@@ -557,6 +651,15 @@ class TestWhatDoesNotCross:
         up.recv(DUE)
         assert t.cancel().wait(DUE) == 0
 
+    def test_a_spawn_the_ended_link_refuses_keeps_no_chan(self, rt: Runtime) -> None:
+        t = rt.spawn(holds_after_a_spawn_the_ended_link_refused, target=Target.ISOLATED)
+        assert t.wait(DUE) == 0
+
+    def test_its_handle_keeps_no_call_once_sent(self, rt: Runtime) -> None:
+        """As a local task drops its function and arguments as it starts."""
+        t = rt.spawn(call_held_once_ended, target=Target.ISOLATED)
+        assert t.wait(DUE) == (0, False)
+
     def test_a_bad_argument_is_refused_by_spawn(self, rt: Runtime) -> None:
         """As a spawn in the process itself refuses it: by the caller."""
         t = rt.spawn(spawns_with_bad_arguments, target=Target.ISOLATED)
@@ -609,6 +712,20 @@ class TestOnceItsProcessEnds:
         assert t.join(DUE)
         assert said.recv(DUE) is True
 
+    def test_one_of_a_scope_there_lets_the_scope_close_once_the_link_ends(
+        self, rt: Runtime
+    ) -> None:
+        """No end can come over the link: the task is let go there."""
+        up: Chan[None] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        t = rt.spawn(
+            leaves_its_scope_once_the_link_ends, up, gate, target=Target.ISOLATED
+        )
+        try:
+            assert t.wait(DUE) == "left"
+        finally:
+            gate.send(None)
+
     def test_one_a_member_of_a_scope_here_spawns_is_in_that_scope(
         self, rt: Runtime
     ) -> None:
@@ -639,12 +756,53 @@ class TestALostRemoteTask:
         finally:
             gate.send(None)
 
+    def test_it_is_lost_there_too_when_its_call_returns_as_it_is_lost(
+        self, rt: Runtime
+    ) -> None:
+        """Killed and lost in the main process, its call returns before the
+        loss is reported there: its late end still comes after the loss."""
+        up: Chan[None] = Chan(None)
+        ids: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        told = threading.Event()
+        returned, ended = remote_module._returned, remote_module._ended
+
+        def returned_first(*args: Any) -> None:
+            returned(*args)
+            told.set()
+
+        def ended_once_returned(*args: Any) -> None:
+            gate.send(None)  # the call returns now, lost already
+            told.wait(DUE)
+            ended(*args)
+
+        with (
+            patch.object(remote_module, "_returned", returned_first),
+            patch.object(remote_module, "_ended", ended_once_returned),
+        ):
+            scope = Scope(rt)
+            asker = scope.spawn(
+                waits_out_a_kill_in_the_main_process,
+                up,
+                ids,
+                gate,
+                target=Target.ISOLATED,
+            )
+            up.recv(DUE)
+            remote_id = ids.recv(DUE)
+            next(task for task in scope.tasks if task.id == remote_id).kill()
+            assert asker.wait(DUE) is True
+
     def test_one_the_main_runtime_loses_is_lost_there_too(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)
         ids: Chan[int] = Chan(None)
         scope = Scope(rt)
         asker = scope.spawn(
-            waits_out_a_kill_in_the_main_process, up, ids, target=Target.ISOLATED
+            waits_out_a_kill_in_the_main_process,
+            up,
+            ids,
+            Chan(None),
+            target=Target.ISOLATED,
         )
         up.recv(DUE)
         remote_id = ids.recv(DUE)

@@ -548,8 +548,10 @@ class _Task(ABC):
         object.__setattr__(running.context, "_post", post)
 
     def spawner(self) -> Spawner | None:
-        """What this_task().spawn() spawns through in the task: what bind() set."""
-        running = self._context.run(_running)
+        """What this_task().spawn() spawns through in the task: what bind() set;
+        from any thread, the task's call running in its context or not."""
+        # Read, not entered: a thread may be running in the context
+        running = self._context.get(_current)
         assert running is not None, "set in __init__"
         return running.context._spawner
 

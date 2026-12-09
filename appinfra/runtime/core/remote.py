@@ -12,6 +12,7 @@ task, and how its call ended."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import threading
 import traceback
@@ -23,7 +24,7 @@ from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _UnsendableError
 from ..chan.codec import MAX_PAYLOAD
-from ..chan.crossing import ask_soon, child_endpoint
+from ..chan.crossing import ask_soon, child_endpoint, child_link_ended
 from ..chan.link import Answer, describe
 from ..chan.waiter import Outcome, Waiter
 from ..io import IO
@@ -227,7 +228,7 @@ class _RemoteTask(_Task):
         )
         self._shared = shared
         self._request = request
-        self._call = call
+        self._call: Packed | None = call  # until launch() takes it
         self.kind = kind
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: _CANCEL, _KILL or _LET_GO
@@ -236,15 +237,23 @@ class _RemoteTask(_Task):
         """Send the request, unless the stop is set. Under the runtime's lock:
         nothing here ends the task."""
         self._take_call()
-        io, request = self._shared.io, self._request
+        io, request, call = self._shared.io, self._request, self._call
+        assert call is not None, "a task is launched once"
+        # Sent or not, the handle keeps none of the call, as _take_call()
+        self._request, self._call = dataclasses.replace(request, call=b""), None
         if self.stop.is_set():
-            self._call.unsent()
+            call.unsent()
             io.call_soon(self._let_go)
             return
         request.ends._feed(_Fed(io.call_soon, self._told, _noop, request.ends))
+        endpoint = child_endpoint()
+        data, handed = endpoint.encode_handed(request)
         try:
-            ask_soon(SPAWN, child_endpoint().encode(request), self._answered)
-        except ClosedError:  # the link ended, and its home with what it held
+            ask_soon(SPAWN, data, self._answered)
+        except ClosedError:  # the link ended: what was handed for it may be
+            # held again since its home dropped what it held
+            endpoint.unsent(handed)
+            call.unsent()
             io.call_soon(self._let_go)
 
     def cancel(self) -> None:
@@ -265,10 +274,12 @@ class _RemoteTask(_Task):
 
     def stop_with_runtime(self) -> None:
         """The child's runtime stops: cancel a task something here owns, and
-        let any other go."""
+        let any other go. Once the link has ended, no end can come for an
+        owned one either: the main runtime cancels it, and it is let go."""
         if self._request.owned:
             self.cancel()
-            return
+            if not child_link_ended():
+                return
         self._sent = _LET_GO
         self.stop.set()
         self._shared.io.call_soon(self._let_go)
@@ -431,8 +442,17 @@ def _returned(lg: Logger, task: Task, ends: Chan[Ended | None]) -> None:
     """The task's call ended, on any thread, lost before or not: tell its
     handle how."""
     t = task._t
+    if t.lost:  # set before this runs; its report, on another thread, may not
+        # have been sent yet: the handle hears of the loss first
+        _tell(lg, ends, t.id, None)
     error = t.exception
     if error is not None:
         trace = "".join(traceback.format_exception(error))
-        error.add_note(f"Traceback in the process of task {t.id}:\n{trace}")
+        try:
+            error.add_note(f"Traceback in the process of task {t.id}:\n{trace}")
+        except TypeError as e:  # its __notes__ is not a list: sent without
+            lg.warning(
+                "task traceback cannot be attached to its error",
+                extra={"task_id": t.id, "exception": e},
+            )
     _tell(lg, ends, t.id, (t.result, error, t.stopped))

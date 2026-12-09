@@ -246,6 +246,12 @@ class _ChildControls:
             asked.settle(None)
         self._stop_task()
 
+    @property
+    def ended(self) -> bool:
+        """True once the link has ended: set before on_stop runs for it."""
+        with self._lock:
+            return self._ended
+
     def _stop_task(self) -> None:
         """Set the stop, then cancel the child's tasks."""
         self._stop.set()
@@ -345,6 +351,13 @@ def child_endpoint() -> Endpoint:
     endpoint = _Child.endpoint
     assert endpoint is not None  # open_child() made it
     return endpoint
+
+
+def child_link_ended() -> bool:
+    """In the child: True once its link to the parent has ended."""
+    controls = _Child.controls
+    assert controls is not None  # open_child() made it
+    return controls.ended
 
 
 def child_io() -> IO:
