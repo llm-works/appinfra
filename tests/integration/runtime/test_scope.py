@@ -21,8 +21,10 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     Scope,
+    Spawner,
     StoppedError,
     StopSignal,
+    Target,
     Task,
     TaskContext,
     TaskDone,
@@ -422,7 +424,7 @@ def spawned_by_a_task_that_ended(rt: Runtime, scope: Scope) -> tuple[Task, StopS
     return rt.spawn(helper).wait(DUE), stops[0]
 
 
-def an_owner(rt: Runtime) -> tuple[Task, TaskContext]:
+def an_owner(on: Spawner) -> tuple[Task, TaskContext]:
     """A task that runs until stopped, and its context."""
     contexts: Chan[TaskContext] = Chan(1)
 
@@ -430,7 +432,7 @@ def an_owner(rt: Runtime) -> tuple[Task, TaskContext]:
         contexts.send(this_task())
         this_task().stop.wait(DUE)
 
-    return rt.spawn(owner), contexts.recv(DUE)
+    return on.spawn(owner), contexts.recv(DUE)
 
 
 class TestOwner:
@@ -606,6 +608,102 @@ class TestOwner:
         assert entered.recv(DUE)
         owning.cancel()
         assert job.wait(DUE) is True  # it saw its stop
+
+
+def chain(spawned: Chan[Task], depth: int) -> bool:
+    """Spawn this again through this_task(), *depth* tasks down, each sent on
+    *spawned*; then wait for the task's stop."""
+    if depth:
+        spawned.send(this_task().spawn(chain, spawned, depth - 1))
+    return this_task().stop.wait(DUE)
+
+
+def chained_in_a_child() -> bool:
+    """In a process task: True if a scope there keeps what its task spawns,
+    and ends it."""
+    spawned: Chan[Task] = Chan(None)
+    with Scope(this_task()) as scope:
+        tasks = (scope.spawn(chain, spawned, 1), spawned.recv(DUE))
+        kept = scope.tasks == tasks
+    return kept and not any(task.alive() for task in tasks)
+
+
+async def achained_in_a_child() -> bool:
+    return await asyncio.to_thread(chained_in_a_child)
+
+
+class TestMembers:
+    """What a scope's task spawns through this_task() is in the scope too."""
+
+    def test_at_any_depth(self, rt: Runtime) -> None:
+        scope, spawned = Scope(rt, name="member"), Chan[Task](None)
+        top = scope.spawn(chain, spawned, 2)
+        tasks = {top, spawned.recv(DUE), spawned.recv(DUE)}  # sent in any order
+        assert set(scope.tasks) == tasks
+        assert [task.name for task in tasks] == ["member"] * 3
+        assert scope.close(DUE)
+        assert not any(task.alive() for task in tasks)
+
+    def test_a_tasks_cancel_leaves_what_it_spawned(self, rt: Runtime) -> None:
+        scope, spawned = Scope(rt), Chan[Task](None)
+        top = scope.spawn(chain, spawned, 1)
+        below = spawned.recv(DUE)
+        assert top.cancel().wait(DUE) is True
+        assert scope.tasks == (below,)
+        assert scope.close(DUE)
+
+    @pytest.mark.parametrize("on", [lambda rt: rt, lambda rt: Pool(rt, 1)])
+    def test_one_spawned_on_the_runtime_is_not(self, rt: Runtime, on: Any) -> None:
+        scope, entered = Scope(rt), threading.Event()
+        task = scope.spawn(lambda: on(rt).spawn(parked, entered)).wait(DUE)
+        assert entered.wait(DUE)
+        assert scope.close(DUE)
+        assert task.alive()
+        assert task.cancel().wait(DUE) is True
+
+    def test_once_the_scope_is_closed_a_spawn_is_refused(self, rt: Runtime) -> None:
+        scope, entered, go = Scope(rt), threading.Event(), threading.Event()
+
+        def spawns_late() -> None:
+            stubborn(entered, go)
+            this_task().spawn(fails)
+
+        task = scope.spawn(spawns_late)
+        assert entered.wait(DUE)
+        assert not scope.close(0)
+        go.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            task.wait(DUE)
+
+    @pytest.mark.parametrize("call", [chained_in_a_child, achained_in_a_child])
+    def test_in_a_process_task(self, rt: Runtime, call: Any) -> None:
+        assert rt.spawn(call, target=Target.ISOLATED).wait(DUE) is True
+
+
+class TestNested:
+    """A scope on another, or on this_task() in a task of another."""
+
+    @pytest.mark.parametrize("on_this_task", [False, True])
+    def test_it_ends_with_the_outer(self, rt: Runtime, on_this_task: bool) -> None:
+        outer, spawned = Scope(rt), Chan[Task](None)
+        _, context = an_owner(outer)
+        inner = Scope(context if on_this_task else outer)
+        tasks = (inner.spawn(chain, spawned, 1), spawned.recv(DUE))
+        assert inner.tasks == tasks
+        assert set(tasks) < set(outer.tasks)
+        assert outer.close(DUE)
+        assert not any(task.alive() for task in tasks)
+        with pytest.raises((RuntimeError, StoppedError)):
+            inner.spawn(fails)
+
+    def test_its_close_leaves_the_outers_tasks(self, rt: Runtime) -> None:
+        outer = Scope(rt)
+        inner = Scope(outer)
+        (mine,) = started(outer, 1)
+        started(inner, 1)
+        assert inner.close(DUE)
+        assert outer.tasks == (mine,)
+        assert outer.close(DUE)
 
 
 def test_a_pool_in_front_bounds_the_scope(rt: Runtime) -> None:

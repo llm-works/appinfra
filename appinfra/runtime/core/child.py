@@ -18,7 +18,7 @@ from ..io import IO
 from ..stop import StopSignal
 from .base import _Runtime
 from .ids import TaskIds
-from .task import Target, Task, TaskDone
+from .task import Spawner, Target, Task, TaskDone
 
 
 class _InChildRuntime(_Runtime):
@@ -94,6 +94,10 @@ class _ChildRuntime:
             target=target,
             derive_lg=derive_lg,
         )
+
+    def _spawn_for(self, spawner: Spawner, *call: Any) -> Task:
+        """_Runtime._spawn_for() on the child's runtime."""
+        return self._running()._spawn_for(spawner, *call)
 
     def spawn_own(
         self,

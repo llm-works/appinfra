@@ -34,7 +34,7 @@ from .args import (
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
-from .task import Target, Task, TaskDone, TaskKind, _in_task, _Task
+from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
 
 # Seconds shutdown() waits at least for the ends still being sent, once its
@@ -133,6 +133,19 @@ class _Runtime:
             NotRunningError: If the runtime is not running; a RuntimeError.
             RuntimeError: In a process forked while a runtime ran.
         """
+        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+    ) -> Task:
+        """spawn(), for a task whose this_task() spawns through *spawner*."""
         fork.check()
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
@@ -146,7 +159,7 @@ class _Runtime:
             task_id = self._take_task_id() if reserved is None else reserved
             # e.g. derive_lg's name held by a library's logger: raises
             t = self._task_for(task_id, name, fn, args, stop, target, derive_lg)
-            t.bind(self, self._io.call_soon)
+            t.bind(spawner, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped
             if self._root.is_set():

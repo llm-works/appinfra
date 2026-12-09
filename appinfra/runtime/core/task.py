@@ -69,9 +69,9 @@ class TaskContext:
     name: str | None
     lg: Logger
     stop: StopSignal
-    # The runtime it spawns on, and that runtime's rt-io: not fields, set
-    # once by _Task.bind() before the launch, in a process task's child too;
-    # None in a context made by hand
+    # What it spawns through, its runtime or its Scope, and the runtime's rt-io:
+    # not fields, set once by _Task.bind() before the launch, in a process
+    # task's child too; None in a context made by hand
     _spawner: Spawner | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -88,12 +88,13 @@ class TaskContext:
     ) -> Task:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
-        The new task is a peer: this task's end or stop does not stop it. In
-        a process task's child it stops with the process task, and can only
-        be LOCAL.
+        The new task is a peer: this task's end or stop does not stop it. It
+        is in the Scope this task is in, if any. In a process task's child it
+        stops with the process task, and can only be LOCAL.
 
         Raises:
-            RuntimeError: In a context made by hand; and as Runtime.spawn().
+            RuntimeError: In a context made by hand; and as Runtime.spawn(), or
+                as Scope.spawn() in a task of one, StoppedError too.
         """
         if self._spawner is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
@@ -534,12 +535,12 @@ class _Task(ABC):
         self._fn, self._args = None, ()
         return fn, args
 
-    def bind(self, runtime: Spawner, post: Post) -> None:
-        """Make *runtime* the one this_task().spawn() spawns on, and *post* its
-        rt-io's call_soon; before the launch."""
+    def bind(self, spawner: Spawner, post: Post) -> None:
+        """Make *spawner* what this_task().spawn() spawns through, and *post*
+        the call_soon of the runtime's rt-io; before the launch."""
         running = self._context.run(_running)
         assert running is not None, "set in __init__"
-        object.__setattr__(running.context, "_spawner", runtime)
+        object.__setattr__(running.context, "_spawner", spawner)
         object.__setattr__(running.context, "_post", post)
 
     @abstractmethod

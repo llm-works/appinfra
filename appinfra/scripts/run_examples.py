@@ -473,7 +473,8 @@ def _wait_case(spec: Spec, proc: subprocess.Popen[str]) -> tuple[str, str]:
 
 def _kill_group(proc: subprocess.Popen[str]) -> None:
     """SIGKILL the case's process group, if anything in it is still alive."""
-    with contextlib.suppress(ProcessLookupError):
+    # PermissionError: macOS, with only dead processes left that are not reaped yet
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
 
 
