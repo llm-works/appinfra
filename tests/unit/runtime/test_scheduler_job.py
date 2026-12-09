@@ -14,9 +14,15 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
-from appinfra.runtime.scheduler.job import STOP, SUBMIT, _JobTask
+from appinfra.runtime.scheduler.job import (
+    STOP,
+    SUBMIT,
+    TOLD_CANCEL,
+    TOLD_KILL,
+    _Job,
+    _JobTask,
+)
 from appinfra.runtime.scheduler.policy import Lane
-from appinfra.runtime.scheduler.worker import TOLD_CANCEL, TOLD_KILL, _Job
 
 
 def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _Job]:

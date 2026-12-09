@@ -45,8 +45,9 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.scheduler.dispatcher import Dispatcher
-from appinfra.runtime.scheduler.worker import _Job, _Worker, work
+from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Worker
+from appinfra.runtime.scheduler.job import _Job
+from appinfra.runtime.scheduler.worker import work
 from tests.helpers.restore import RestoresWhereMade
 
 # Seconds a wait expected to end now may take: the failure path, not a wait

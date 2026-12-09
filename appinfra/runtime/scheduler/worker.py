@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler's worker, from both sides.
+"""A Scheduler's worker: what runs in the worker process.
 
-In the scheduling process: _Job and _Worker, a job and a worker process as
-the Scheduler holds them. In the worker process: work(), a process task that
-runs the sync jobs its control Chan brings and the async jobs from its lane,
-and sends each outcome back."""
+work() is a process task that runs the sync jobs its control Chan brings and
+the async jobs from its lane, and sends each outcome back. Also here: what
+it and the scheduling process send each other."""
 
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ import functools
 import threading
 import traceback
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any
 
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
@@ -25,7 +24,6 @@ from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopSignal
-from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function, its arguments, the suffix
 # of its logger below its worker's if it has one of its own, and the name its
@@ -48,124 +46,9 @@ CANCEL = "cancel"  # (CANCEL, job id)
 KILL = "kill"  # (KILL, job id), the job's hard stop
 CLOSE = "close"  # (CLOSE, None): no sync job comes after
 
-# How far a job was told to stop (_Job.told)
-TOLD_CANCEL, TOLD_KILL = 1, 2
-
 # The task id the sync jobs' end carries among the runners' ends: no task's,
 # as task ids start at 1
 _SYNC_END_ID = 0
-
-
-# -- in the scheduling process ------------------------------------------------
-
-
-class Settles(Protocol):
-    """What a job's outcome ends: its Task's handle."""
-
-    stop: StopSignal  # set once its Task is cancelled or killed
-
-    def settle(self, result: Any, error: BaseException | None) -> None:
-        """End with *result* or *error*, once."""
-        ...
-
-
-class _Job:
-    """A job, from spawn() to its outcome: its worker once placed."""
-
-    __slots__ = (
-        "id",
-        "fn",
-        "args",
-        "lane",
-        "process",
-        "lg_suffix",
-        "name",
-        "task_id",
-        "handle",
-        "worker",
-        "told",
-    )
-
-    def __init__(
-        self,
-        jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        lane: Lane,
-        process: bool,
-        lg_suffix: str | None,
-        name: str | None,
-    ) -> None:
-        self.id = jid  # the scheduler's own: its Task's is task_id
-        self.fn = fn
-        self.args = args
-        self.lane = lane
-        self.process = process  # on a worker of its own, started for it
-        self.lg_suffix = lg_suffix  # spawn()'s derive_lg
-        self.name = name  # spawn()'s, its call's in the worker too
-        # Its Task's handle and id, set as the handle is made: what ends with
-        # the job's outcome, and what the scheduler logs it by
-        self.handle: Settles | None = None
-        self.task_id: int | None = None
-        self.worker: int | None = None
-        # What its worker was told last: nothing, TOLD_CANCEL or TOLD_KILL,
-        # each sent once
-        self.told = 0
-
-
-class _Worker:
-    """A worker process as the scheduler holds it."""
-
-    def __init__(
-        self,
-        wid: int,
-        task: Task,
-        async_lane: Chan[Job],
-        control: Chan[Control],
-        slots: dict[Lane, int],
-        dedicated_job: _Job | None,
-    ) -> None:
-        self.id = wid
-        self.task = task
-        self.async_lane = async_lane
-        self.control = control
-        self.slots = slots
-        # The target=Target.ISOLATED job it was started for, which alone runs on it
-        self.dedicated_job = dedicated_job
-        self.running = dict.fromkeys(Lane, 0)
-        self.jobs: set[int] = set()
-        # Those of its jobs that were lost and run on: they keep their slots
-        self.lost: set[int] = set()
-        self.ready = False
-        self.retiring = False
-        self.idle_since: float | None = None
-
-    def load(self) -> WorkerLoad:
-        return WorkerLoad(
-            self.id,
-            self.ready,
-            dict(self.slots),
-            dict(self.running),
-            self.idle_since,
-            dedicated=self.dedicated_job is not None,
-        )
-
-    def send(self, lane: Lane, job: Job) -> None:
-        """Hand *job* over without waiting: a sync one on the control Chan,
-        an async one on the lane. Only the lane is bounded by the worker's
-        slots: the sync slots are the scheduler's to check (_placed())."""
-        if lane is Lane.SYNC:
-            self.control.send((JOB, job), timeout=0)
-        else:
-            self.async_lane.send(job, timeout=0)
-
-    def close(self) -> None:
-        """Send it no more jobs: it ends the jobs it has, then exits."""
-        self.async_lane.close()
-        self.control.send((CLOSE, None), timeout=0)
-
-
-# -- in the worker process ----------------------------------------------------
 
 
 class _Running:

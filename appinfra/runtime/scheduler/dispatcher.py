@@ -26,20 +26,9 @@ from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import NotRunningError, StoppedError, TaskLostError
 from ..stop import StopSignal
-from .job import STOP, STOPPED, STOPS, SUBMIT
-from .policy import Lane, Load, Policy
-from .worker import (
-    CANCEL,
-    DONE,
-    KILL,
-    LOST,
-    READY,
-    TOLD_KILL,
-    Control,
-    Job,
-    _Job,
-    _Worker,
-)
+from .job import STOP, STOPPED, STOPS, SUBMIT, TOLD_KILL, _Job
+from .policy import Lane, Load, Policy, WorkerLoad
+from .worker import CANCEL, CLOSE, DONE, JOB, KILL, LOST, READY, Control, Job
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
@@ -63,6 +52,58 @@ class _WorkersNeverReadyError(Exception):
 
 class _RuntimeClosingError(Exception):
     """The scheduler's runtime refused a worker: it is shutting down, a stop."""
+
+
+class _Worker:
+    """A worker process as the dispatcher holds it."""
+
+    def __init__(
+        self,
+        wid: int,
+        task: Task,
+        async_lane: Chan[Job],
+        control: Chan[Control],
+        slots: dict[Lane, int],
+        dedicated_job: _Job | None,
+    ) -> None:
+        self.id = wid
+        self.task = task
+        self.async_lane = async_lane
+        self.control = control
+        self.slots = slots
+        # The target=Target.ISOLATED job it was started for, which alone runs on it
+        self.dedicated_job = dedicated_job
+        self.running = dict.fromkeys(Lane, 0)
+        self.jobs: set[int] = set()
+        # Those of its jobs that were lost and run on: they keep their slots
+        self.lost: set[int] = set()
+        self.ready = False
+        self.retiring = False
+        self.idle_since: float | None = None
+
+    def load(self) -> WorkerLoad:
+        return WorkerLoad(
+            self.id,
+            self.ready,
+            dict(self.slots),
+            dict(self.running),
+            self.idle_since,
+            dedicated=self.dedicated_job is not None,
+        )
+
+    def send(self, lane: Lane, job: Job) -> None:
+        """Hand *job* over without waiting: a sync one on the control Chan,
+        an async one on the lane. Only the lane is bounded by the worker's
+        slots: the sync slots are the dispatcher's to check (_placed())."""
+        if lane is Lane.SYNC:
+            self.control.send((JOB, job), timeout=0)
+        else:
+            self.async_lane.send(job, timeout=0)
+
+    def close(self) -> None:
+        """Send it no more jobs: it ends the jobs it has, then exits."""
+        self.async_lane.close()
+        self.control.send((CLOSE, None), timeout=0)
 
 
 class Dispatcher:

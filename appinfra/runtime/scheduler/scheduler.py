@@ -23,9 +23,9 @@ from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone
 from ..errors import NoSlotError, NotRunningError
 from .dispatcher import Dispatcher
-from .job import STOPPED, _JobTask
+from .job import STOPPED, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
-from .worker import LOST, _Job, work
+from .worker import LOST, work
 
 
 class Scheduler(Task):
