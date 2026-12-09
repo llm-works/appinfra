@@ -638,8 +638,8 @@ class TestMembers:
     def test_at_any_depth(self, rt: Runtime) -> None:
         scope, spawned = Scope(rt, name="member"), Chan[Task](None)
         top = scope.spawn(chain, spawned, 2)
-        tasks = (top, spawned.recv(DUE), spawned.recv(DUE))
-        assert scope.tasks == tasks
+        tasks = {top, spawned.recv(DUE), spawned.recv(DUE)}  # sent in any order
+        assert set(scope.tasks) == tasks
         assert [task.name for task in tasks] == ["member"] * 3
         assert scope.close(DUE)
         assert not any(task.alive() for task in tasks)
