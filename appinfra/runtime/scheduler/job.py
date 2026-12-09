@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A job's Task in the scheduling process: a handle with no call of its own.
+It submits the job and its stops as events to the scheduler's serving task,
+and ends as that task settles it."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from ...log import Logger
+from ..chan import Chan, ClosedError
+from ..core.ends import _noop
+from ..core.task import TaskKind, _Task
+from ..errors import StoppedError
+from ..stop import StopSignal
+from .worker import TOLD_CANCEL, TOLD_KILL, _Job
+
+# Events of a job's handle to the scheduler's serving task
+SUBMIT = "submit"  # (SUBMIT, job): queue it
+STOP = "stop"  # (STOP, job id, TOLD_CANCEL or TOLD_KILL)
+
+# What a stopped job ends with when its stop itself ended it: neither a
+# result nor an error of its own
+STOPS = (asyncio.CancelledError, StoppedError)
+
+# What a job ends with, or spawn() raises, once the scheduler has stopped
+STOPPED = "the scheduler is stopped"
+
+
+class _JobTask(_Task):
+    """The handle of a job: no thread and no coroutine of its own."""
+
+    __slots__ = ("_events", "_job", "_done", "_sent")
+
+    # Killed, it is lost once the runtime's kill_timeout has passed, as a
+    # coroutine is: its worker is told first
+    kind = TaskKind.LOOP
+
+    # Its worker reports a stop as either
+    stop_signals = STOPS
+
+    def __init__(
+        self,
+        lg: Logger,
+        events: Chan[Any],
+        job: _Job,
+        on_end: Callable[[_Task], None],
+        task_id: int,
+        stop: StopSignal,
+    ) -> None:
+        """The handle of *job*, not yet submitted on *events*; see _Task."""
+        super().__init__(lg, on_end, task_id, job.name, _noop, (), stop)
+        self._events = events
+        self._job = job
+        job.handle, job.task_id = self, task_id
+        self._done = threading.Event()  # set once the handle has ended
+        self._sent = 0  # the hardest stop sent: TOLD_CANCEL or TOLD_KILL
+
+    def launch(self) -> None:
+        """Submit the job, unless its stop is set or the scheduler gone.
+        Under the runtime's lock: nothing here ends the task."""
+        self._take_call()
+        if not self.stop.is_set():
+            with contextlib.suppress(ClosedError):
+                self._events.send((SUBMIT, self._job), timeout=0)
+                return
+        self.post(self._never_ran)
+
+    def cancel(self) -> None:
+        """Set the stop, and have the serving task stop the job."""
+        # The stop first: the job's end may be settled before this returns
+        self.stop.set()
+        self._tell(TOLD_CANCEL)
+
+    def hard_stop(self) -> None:
+        """Set the stop, and have the serving task kill the job."""
+        self.stop.set()
+        self._tell(TOLD_KILL)
+
+    def _tell(self, level: int) -> None:
+        """Send the stop *level*, once; dropped once the scheduler is gone."""
+        if self._sent < level:
+            self._sent = level
+            with contextlib.suppress(ClosedError):
+                self._events.send((STOP, self._job.id, level), timeout=0)
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for the handle to end; False if it has not."""
+        return self._done.wait(timeout)
+
+    def is_running(self) -> bool:
+        """True until the handle has ended."""
+        return not self._done.is_set()
+
+    def settle(self, result: Any, error: BaseException | None) -> None:
+        """End the handle with how the job ended, once: a later outcome is dropped."""
+        if self._done.is_set():
+            return
+        # Its worker ran a copy: a Task kept holds none of the job's inputs
+        self._job.fn, self._job.args = _noop, ()
+        self.result = result
+        if error is not None:
+            self._raised(error)
+        try:
+            self._end()
+        finally:  # ended even if reporting the end raises
+            self._done.set()
+
+    def _never_ran(self) -> None:
+        """rt-io: the job was never submitted; end the handle as stopped."""
+        self.settle(None, StoppedError(STOPPED))

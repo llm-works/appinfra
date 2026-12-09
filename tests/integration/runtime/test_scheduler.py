@@ -40,6 +40,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskDone,
+    TaskLostError,
     this_task,
 )
 from appinfra.runtime.scheduler.worker import _Job, _Worker, work
@@ -742,6 +743,28 @@ class TestThreads:
         assert holding.wait(DUE) is True
 
 
+async def loop_tasks() -> int:
+    """The coroutines on the loop this runs on, itself included."""
+    return len(asyncio.all_tasks())
+
+
+class TestHandle:
+    """A task spawned on a scheduler is a handle in the scheduling process."""
+
+    def test_a_task_in_flight_adds_no_coroutine_to_the_loop(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        sched.spawn(pid).wait(DUE)  # its worker is up
+        idle = rt.spawn(loop_tasks).wait(DUE)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        tasks = [sched.spawn(aheld, report, gate) for _ in range(5)]
+        drain(report, 5)
+        assert rt.spawn(loop_tasks).wait(DUE) == idle
+        gate.close()
+        for t in tasks:
+            t.wait(DUE)
+
+
 class TestEnds:
     def test_a_job_error_comes_back_with_the_worker_traceback(
         self, rt: Runtime
@@ -898,6 +921,31 @@ class TestCancel:
         first.wait(DUE)
         assert len(report) == 0  # the cancelled job never reported
 
+    def test_a_task_cancelled_before_its_submit_is_read_is_never_sent(
+        self, rt: Runtime
+    ) -> None:
+        """The cancel sets the Task's stop before its STOP follows the SUBMIT:
+        the serving task sees it as it takes the job, and sends it nowhere."""
+        sent: list[int] = []
+
+        class Recording(Scheduler):
+            def _send(self, job: _Job, w: _Worker) -> None:  # Private
+                sent.append(job.id)
+                super()._send(job, w)
+
+        sched = Recording(rt, SchedulerPolicy(max_workers=1))
+        sched.spawn(pid).wait(DUE)  # its worker is up and idle
+        sent.clear()
+        release = hold_loop(rt)  # the serving task reads nothing meanwhile
+        try:
+            task = sched.spawn(pid)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        assert sent == []
+
     def test_a_running_job_cancelled_is_stopped_in_its_worker(
         self, rt: Runtime
     ) -> None:
@@ -983,20 +1031,15 @@ class TestCancel:
     def test_a_function_ending_as_its_task_is_cancelled_ends_the_task(
         self, rt: Runtime
     ) -> None:
-        """The cancel is delivered, then the function's end is handled, both
-        before the Task resumes: it has nothing left to wait for, and ends with
-        what the function returned.
-
-        On the held loop's queue, in order: the serving task's wake (the end
-        has arrived), then the cancel. Run, the wake queues the serving task's
-        step; the cancel cancels the future the Task awaits and queues the
-        Task's resume behind that step: the end is handled first."""
+        """The function's end reaches the serving task, then the cancel: the
+        events are handled in the order sent, so the Task ends with what the
+        function returned, and the cancel finds no job left to stop."""
         still_running: list[bool] = []
 
         class Recording(Scheduler):
-            async def _job_cancelled(self, job: _Job) -> bool:  # Private
-                still_running.append(job.id in self._jobs)
-                return await super()._job_cancelled(job)
+            def _stop_job(self, jid: int, level: int) -> None:  # Private
+                still_running.append(jid in self._jobs)
+                super()._stop_job(jid, level)
 
         sched = Recording(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
@@ -1006,14 +1049,14 @@ class TestCancel:
         release = hold_loop(rt)  # what is scheduled from here runs after, in order
         try:
             gate.close()  # the function returns in its worker
-            # Private: its end was handed to the serving task, whose wake is
-            # queued on the loop
+            # Private: its end was handed to the serving task, which the held
+            # loop keeps from handling it
             until(lambda: not sched._events._receivers)
-            task.cancel()  # queued behind that wake
+            task.cancel()  # its event comes after the end
         finally:
             release.set()
         assert task.wait(DUE) == worker  # held() returns its worker's pid
-        assert still_running == [False]  # the end was handled before the cancel
+        until(lambda: still_running == [False])  # the end was handled first
 
 
 def stopped_then_works(*args: Any) -> None:
@@ -1029,6 +1072,38 @@ class StoppedWorkers(Scheduler):
 
 
 class TestStop:
+    def test_a_task_submitted_as_the_scheduler_stops_ends_as_stopped(
+        self, rt: Runtime
+    ) -> None:
+        """Submitted, and never taken: the serving task is stopped before it
+        reads the event, with no worker whose end it would wait for."""
+        sched = scheduler(rt, min_workers=0, max_workers=1)
+        release = hold_loop(rt)  # the serving task takes nothing meanwhile
+        try:
+            task = sched.spawn(pid)
+            sched._serving.cancel()  # Private
+        finally:
+            release.set()
+        with pytest.raises(StoppedError, match="the scheduler is stopped"):
+            task.wait(DUE)
+
+    def test_the_serving_task_lost_ends_no_task_from_the_losing_thread(
+        self, rt: Runtime
+    ) -> None:
+        """Lost, its drain may still run on the loop: the end reported for it
+        leaves the jobs to the drain, or to their own Tasks' loss."""
+        sched = scheduler(rt, max_workers=1)
+        release = hold_loop(rt)  # the serving task takes nothing meanwhile
+        try:
+            task = sched.spawn(pid)
+            serving = sched._serving  # Private
+            lost = TaskDone(serving.id, None, None, TaskLostError(serving.id))
+            sched._serving_ended(lost)  # Private: what on_end() calls with it
+            assert task.alive()
+        finally:
+            release.set()
+        assert task.wait(DUE) != os.getpid()  # ran in its worker after all
+
     def test_a_worker_stopped_before_its_control_thread_runs_ends(
         self, rt: Runtime
     ) -> None:
