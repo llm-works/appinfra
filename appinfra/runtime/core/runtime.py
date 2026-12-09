@@ -7,6 +7,7 @@ child processes."""
 from __future__ import annotations
 
 import atexit
+import functools
 import multiprocessing as mp
 
 # Imported now, not at the first process start: on import it registers
@@ -26,10 +27,12 @@ from .. import fork
 from ..chan.link import Answer, Ask, describe
 from ..config import DEFAULT_CONFIG, Config
 from ..io import IO
+from ..scope import Scope
 from ..stop import StopSignal
 from .base import _Runtime
 from .child import _ChildRuntime
 from .process import _ProcessTask
+from .remote import SPAWN, serve
 from .shutdown import IO_STOP_FLOOR
 from .task import Target, _Task
 
@@ -56,8 +59,12 @@ class Runtime(_Runtime):
     def __init__(self, lg: Logger, config: Config = DEFAULT_CONFIG) -> None:
         """A runtime not yet started, configured by *config*."""
         super().__init__(lg, config)
-        # What a process task's child may ask this runtime, by op
-        self._asked: dict[str, Callable[[Any], Any]] = {"task_id": self._ask_task_id}
+        # What a process task's child may ask this runtime, by op: each gets
+        # the process task whose child asks, and the value it sent
+        self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
+            "task_id": self._ask_task_id,
+            SPAWN: self._ask_spawn,
+        }
         # The runtime a process task's child spawns on, pickled to each child
         self._child_runtime = _ChildRuntime(config)
 
@@ -119,18 +126,28 @@ class Runtime(_Runtime):
             derive_lg,
         )
 
-    def _answer_ask(self, ask: Ask) -> Answer:
-        """rt-io: the Answer to a child's *ask*: the value, or why there is none."""
-        serve = self._asked.get(ask.op)
-        if serve is None:
+    def _answer_ask(self, process: _ProcessTask, ask: Ask) -> Answer:
+        """rt-io: the Answer to the *ask* of *process*'s child: the value, or
+        why there is none."""
+        handler = self._asked.get(ask.op)
+        if handler is None:
             return Answer(ask.seq, error=f"the runtime serves no ask {ask.op!r}")
         try:
-            value = serve(pickle.loads(ask.payload))
+            value = handler(process, pickle.loads(ask.payload))
             return Answer(ask.seq, payload=pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
         except Exception as e:
             return Answer(ask.seq, error=describe(e))
 
-    def _ask_task_id(self, count: int) -> int:
+    def _ask_spawn(self, process: _ProcessTask, data: bytes) -> None:
+        """A child's Ask "spawn": spawn the task it requests, as remote.serve(),
+        through the Scope *process* spawns through, else on this runtime."""
+        assert self._io is not None  # a child asks: started
+        spawner = process.spawner()
+        through: Runtime | Scope = spawner if isinstance(spawner, Scope) else self
+        spawn = functools.partial(through._spawn_for, through)
+        serve(self._lg, self._io, spawn, process, data)
+
+    def _ask_task_id(self, process: _ProcessTask, count: int) -> int:
         """A child's Ask "task_id": reserve *count* ids and answer the first."""
         if type(count) is not int or count < 1:
             raise ValueError(f"a range of task ids is a positive int, not {count!r}")

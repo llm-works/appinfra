@@ -89,12 +89,16 @@ class TaskContext:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
         The new task is a peer: this task's end or stop does not stop it. It
-        is in the Scope this task is in, if any. In a process task's child it
-        stops with the process task, and can only be LOCAL.
+        is in the Scope this task is in, if any. In a process task's child a
+        LOCAL task runs there and stops with the process task; a GLOBAL or
+        ISOLATED one is spawned by the main runtime, and runs on once the
+        child ends unless spawned through a Scope made there.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn(), or
                 as Scope.spawn() in a task of one, StoppedError too.
+            TypeError: In a process task's child, for a GLOBAL or ISOLATED
+                task whose function or arguments do not pickle.
         """
         if self._spawner is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
@@ -542,6 +546,18 @@ class _Task(ABC):
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "_spawner", spawner)
         object.__setattr__(running.context, "_post", post)
+
+    def spawner(self) -> Spawner | None:
+        """What this_task().spawn() spawns through in the task: what bind() set;
+        from any thread, the task's call running in its context or not."""
+        # Read, not entered: a thread may be running in the context
+        running = self._context.get(_current)
+        assert running is not None, "set in __init__"
+        return running.context._spawner
+
+    def stop_with_runtime(self) -> None:
+        """The runtime the task is on stops every task: cancel this one."""
+        self.cancel()
 
     @abstractmethod
     def launch(self) -> None:

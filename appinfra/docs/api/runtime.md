@@ -66,7 +66,7 @@ t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)
 | `Target` | The task runs |
 |----------|---------------|
 | `LOCAL` | in the caller's process; the default of a `Runtime` and `this_task()` |
-| `GLOBAL` | where the spawner puts it, in whichever process; the default of a [`Scheduler`](#scheduler), which picks a worker. On a `Runtime` it is `LOCAL` |
+| `GLOBAL` | where the spawner puts it, in whichever process; the default of a [`Scheduler`](#scheduler), which picks a worker. On a `Runtime` it is `LOCAL`; in a process task's child, the main process |
 | `ISOLATED` | in a process of its own |
 
 `None` is the spawner's default, and what is neither a `Target` nor `None` raises `TypeError`.
@@ -120,12 +120,21 @@ if __name__ == "__main__":
   thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
   from an `atexit` handler say, is dropped
 - `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
-  child's own, made on the first spawn; `Target.GLOBAL` and `Target.ISOLATED` raise
-  `RuntimeError`, as only the root runtime spawns outside the child. Their ids come from the
-  root's counter in ranges of
+  child's own, made on the first spawn. Their ids come from the root's counter in ranges of
   [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
+- with `Target.GLOBAL` or `Target.ISOLATED` the child asks the main runtime, which spawns the
+  task: in the main process, or in a process of its own. The function and its arguments are
+  pickled, so `spawn()` raises `TypeError` for what does not pickle, and what does not unpickle
+  in the main process fails the task. The `Task` returned is an ordinary one, with the task's
+  own id: `wait()`, `await`, `cancel()`, `kill()`, `done=`, and a `Group`, `Pool` or `Scope`
+  take it as any; `process.detail()` of an `ISOLATED` one has no `pid` there. A task the main
+  runtime loses is lost there too
+- such a task is a peer of the main process: it runs on once the child has ended, and the `Task`
+  in the child ends as stopped when the child stops. One spawned through a `Scope` made in the
+  child is stopped by that scope, and by the end or the death of the child. If the process task
+  is in a `Scope` of the main process, the new task is in it too
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` Chan in another process too; an outcome that does not
   survive a pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
@@ -316,7 +325,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `stop` | the task's `StopSignal` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `GLOBAL` or `ISOLATED` task is spawned by the main runtime, and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)) |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
@@ -947,9 +956,11 @@ def serve(listener: Listener) -> None:
   is refused or its task is cancelled. In one of its tasks, `this_task().spawn()` is refused the
   same way
 - `name` is the name of each task spawned without one, also by the scope's tasks
-- a process task's child spawns on a runtime of its own: what it spawns stops with the process
-  task, and a scope in the parent lists the process task alone. What a `Scheduler` job spawns is
-  its worker's, and in no scope of the parent. A scope made in the child holds the child's tasks
+- a process task's child spawns on a runtime of its own: what it spawns there stops with the
+  process task, and a scope in the parent does not list it. What the child has the main runtime
+  spawn, with `Target.GLOBAL` or `Target.ISOLATED`, is in the scope the process task is in. What
+  a `Scheduler` job spawns `LOCAL` is its worker's, and in no scope of the parent. A scope made in
+  the child holds the child's tasks, those the main runtime spawns for it included
 - a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
   pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. What those tasks spawn
   through `this_task()` is in the scope too, but takes no slot. The wait for a slot comes first,
@@ -1187,7 +1198,9 @@ if __name__ == "__main__":
 
 - a task a hook spawns with `this_task().spawn()` is the worker's own: it runs while the worker
   takes jobs and stops with the worker. One task or several, a thread or a coroutine, is the
-  hook's choice
+  hook's choice. That is a `LOCAL` task, the default: with `Target.GLOBAL` or `Target.ISOLATED`
+  the main runtime spawns it, as for any [process task](#processes), and it runs on after the
+  worker. The same holds for what a job spawns
 - a context variable `on_worker_setup()` sets is seen by every job the worker runs, sync or async
 - a worker ends by retiring or by a stop: its scheduler stopping, with the runtime or the task
   that made it. On a stop, `on_worker_shutdown()` runs with the worker's stop set: a wait in it

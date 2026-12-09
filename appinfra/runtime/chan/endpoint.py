@@ -107,6 +107,24 @@ class Endpoint:
         """The proxy of *object_id*, homed on the other side: one per object."""
         return self._codec._proxy(object_id)
 
+    def encode(self, value: Any) -> bytes:
+        """*value* as bytes for the other side, its Chans as references; raises
+        as pickle.dumps(), and TypeError for a Chan that cannot cross."""
+        return self._codec.encode(value)
+
+    def encode_handed(self, value: Any) -> tuple[bytes, tuple[int, ...]]:
+        """encode(), and the ids of the Chans it handed over, for unsent()."""
+        return self._codec.encode_handed(value)
+
+    def unsent(self, handed: tuple[int, ...]) -> None:
+        """What encode_handed() made was never sent: release what it handed."""
+        for object_id in handed:
+            self.home.release(object_id, 1)
+
+    def decode(self, data: bytes) -> Any:
+        """The value the other side's encode() made *data* of; from any thread."""
+        return self._codec.decode(data)
+
     def call(
         self,
         object_id: int,

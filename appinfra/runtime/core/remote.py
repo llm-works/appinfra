@@ -1,0 +1,458 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A spawn() with a GLOBAL or ISOLATED target in a process task's child: the
+child asks the main runtime, which spawns the task (serve()), and a task of
+the child's runtime is its handle there (_RemoteTask).
+
+The request carries two Chans made in the child: the handle sends its cancel
+and its kill on one, and the main runtime sends on the other that it lost the
+task, and how its call ended."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import functools
+import threading
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from ...log import Logger
+from ..chan import Chan, ClosedError
+from ..chan.chan import _UnsendableError
+from ..chan.codec import MAX_PAYLOAD
+from ..chan.crossing import ask_soon, child_endpoint, child_link_ended
+from ..chan.link import Answer, describe
+from ..chan.waiter import Outcome, Waiter
+from ..io import IO
+from ..stop import StopSignal
+from .args import _makes_coroutine
+from .ends import _noop
+from .task import (
+    Post,
+    ProcessDetail,
+    Target,
+    Task,
+    TaskDone,
+    TaskKind,
+    _Task,
+)
+
+# How a task's call ended, to its handle: result, error and whether its stop
+# ended it. None in its place: the main runtime lost the task
+Ended = tuple[Any, BaseException | None, bool]
+
+# The ask a child's request travels as
+SPAWN = "spawn"
+
+# The stops a handle has sent, the last one never sent: it let its task go
+_CANCEL, _KILL, _LET_GO = 1, 2, 3
+
+# Bytes the rest of a Spawn takes beside its call, with room to spare
+_ENVELOPE = 4096
+
+
+class _Ends(Chan["Ended | None"]):
+    """What the main runtime tells a handle. An end lost on its way here, as
+    an error that does not unpickle, is told as a failure."""
+
+    __slots__ = ()
+
+    def _undeliverable(self, error: BaseException) -> None:
+        """Tell the handle its task failed: how it ended is not known here."""
+        with contextlib.suppress(ClosedError, TimeoutError):
+            self.send(_not_told(error), timeout=0)
+
+
+def _not_told(error: BaseException) -> Ended:
+    """The end that says why the task's own could not cross: *error*."""
+    why = f"how the task ended could not be sent: {describe(error)}"
+    return None, RuntimeError(why), False
+
+
+@dataclass(frozen=True, slots=True)
+class Spawn:
+    """A child's request that the main runtime spawn a task.
+
+    *call* is the function and its arguments, as packed() made them; *key* is
+    the id of the handle, which the task gets too. The task is cancelled or
+    killed as the handle sends _CANCEL or _KILL on *stops*; *owned*, it is
+    also cancelled once the child is gone. On *ends* the main runtime sends
+    how its call ended, whenever that is, and None before if it lost it."""
+
+    key: int
+    call: bytes
+    name: str | None
+    target: Target
+    derive_lg: str | None
+    owned: bool
+    stops: Chan[int]
+    ends: Chan[Ended | None]
+
+
+@dataclass(frozen=True, slots=True)
+class Packed:
+    """In the child: a remote task's call, pickled; *owned*, it stops with
+    this process. What _InChildRuntime spawns in place of the function.
+    *handed* is what encoding it handed over: unsent() releases it."""
+
+    call: bytes
+    is_async: bool
+    owned: bool
+    handed: tuple[int, ...]
+
+    def unsent(self) -> None:
+        """The call never reaches the main process: release its Chans here."""
+        child_endpoint().unsent(self.handed)
+
+
+def packed(fn: Callable[..., Any], args: tuple[Any, ...], owned: bool) -> Packed:
+    """In the child: *fn* and *args*, encoded for the link: a Chan in them
+    crosses to the main process.
+
+    Raises:
+        TypeError: If they do not pickle, or exceed a frame.
+    """
+    endpoint = child_endpoint()
+    try:
+        data, handed = endpoint.encode_handed((fn, args))
+    except Exception as e:
+        raise _not_pickled(fn, e) from e
+    if len(data) > MAX_PAYLOAD - _ENVELOPE:
+        endpoint.unsent(handed)
+        raise _not_pickled(fn, ValueError(f"{len(data)} bytes exceed a frame"))
+    return Packed(data, _makes_coroutine(fn), owned, handed)
+
+
+def _not_pickled(fn: Callable[..., Any], error: Exception) -> TypeError:
+    """What spawn() raises for a call of *fn* that pickling failed for with *error*."""
+    return TypeError(
+        "the function and arguments of a task spawned by the main runtime are "
+        f"pickled: {fn!r} or its arguments cannot be: {error}"
+    )
+
+
+class _Fed(Waiter):
+    """A receiver that stays on *chan*: rt-io calls *react* with each value,
+    and *at_end* once no more comes. Settled under the lock of the Chan, or
+    of the link to its home."""
+
+    __slots__ = ("_post", "_react", "_at_end", "_chan")
+
+    stays = True
+
+    def __init__(
+        self,
+        post: Post,
+        react: Callable[[Any], None],
+        at_end: Callable[[], None],
+        chan: Chan[Any],
+    ) -> None:
+        super().__init__()
+        self._post, self._react, self._at_end = post, react, at_end
+        # Held while fed: a proxy no longer held here is released at its home
+        self._chan = chan
+
+    def settle(self, outcome: Outcome) -> None:
+        """Post a value and stay pending, for the next one; or end."""
+        if outcome is Outcome.DONE:
+            self._post(functools.partial(self._react, self.value))
+            return
+        self.outcome = outcome
+        if outcome is not Outcome.GONE:  # closed, or its link ended
+            self._post(self._at_end)
+
+    def wake(self) -> None:
+        """Nothing waits on it."""
+
+
+class RemoteTasks:
+    """In a process task's child: what its remote tasks share."""
+
+    __slots__ = ("lg", "io", "on_end", "lose")
+
+    def __init__(
+        self,
+        lg: Logger,
+        io: IO,
+        on_end: Callable[[_Task], None],
+        lose: Callable[[_Task], None],
+    ) -> None:
+        """*on_end* and *lose* are the child's runtime's: a task's end, and the
+        loss of one."""
+        self.lg, self.io, self.on_end, self.lose = lg, io, on_end, lose
+
+    def task(
+        self,
+        task_id: int,
+        stop: StopSignal,
+        name: str | None,
+        call: Packed,
+        target: Target,
+        derive_lg: str | None,
+    ) -> _RemoteTask:
+        """The handle of the task that makes *call*."""
+        stops: Chan[int] = Chan(None)  # unbounded: a stop never waits
+        options = (name, target, derive_lg, call.owned)
+        request = Spawn(task_id, call.call, *options, stops, _Ends(None))
+        if target is Target.ISOLATED:
+            kind = TaskKind.PROCESS
+        else:
+            kind = TaskKind.LOOP if call.is_async else TaskKind.THREAD
+        return _RemoteTask(self, stop, request, kind, call)
+
+
+class _RemoteTask(_Task):
+    """In a process task's child: the handle of a task the main runtime spawns.
+    Its cancel and kill go out on the request's stops, and it ends as the
+    task's end comes in. One not owned is let go as its process stops: it ends
+    here as stopped, and the task runs on."""
+
+    __slots__ = ("_shared", "_request", "_call", "_done", "_sent", "kind")
+
+    def __init__(
+        self,
+        shared: RemoteTasks,
+        stop: StopSignal,
+        request: Spawn,
+        kind: TaskKind,
+        call: Packed,
+    ) -> None:
+        """The handle of *request*, not yet sent, its task running as *kind*
+        and making *call*; see _Task for *stop*."""
+        super().__init__(
+            shared.lg, shared.on_end, request.key, request.name, _noop, (), stop
+        )
+        self._shared = shared
+        self._request = request
+        self._call: Packed | None = call  # until launch() takes it
+        self.kind = kind
+        self._done = threading.Event()  # set once the handle has ended
+        self._sent = 0  # the hardest stop sent: _CANCEL, _KILL or _LET_GO
+
+    def launch(self) -> None:
+        """Send the request, unless the stop is set. Under the runtime's lock:
+        nothing here ends the task."""
+        self._take_call()
+        io, request, call = self._shared.io, self._request, self._call
+        assert call is not None, "a task is launched once"
+        # Sent or not, the handle keeps none of the call, as _take_call()
+        self._request, self._call = dataclasses.replace(request, call=b""), None
+        if self.stop.is_set():
+            call.unsent()
+            io.call_soon(self._let_go)
+            return
+        request.ends._feed(_Fed(io.call_soon, self._told, _noop, request.ends))
+        endpoint = child_endpoint()
+        data, handed = endpoint.encode_handed(request)
+        try:
+            ask_soon(SPAWN, data, self._answered)
+        except ClosedError:  # the link ended: what was handed for it may be
+            # held again since its home dropped what it held
+            endpoint.unsent(handed)
+            call.unsent()
+            io.call_soon(self._let_go)
+
+    def cancel(self) -> None:
+        """Have the main runtime cancel the task, and set the stop."""
+        if self._sent < _CANCEL:
+            self._sent = _CANCEL
+            self._request.stops.send(_CANCEL)
+        self.stop.set()
+
+    def hard_stop(self) -> None:
+        """Have the main runtime kill the task, and set the stop."""
+        try:
+            self.cancel()
+        finally:
+            if self._sent < _KILL:
+                self._sent = _KILL
+                self._request.stops.send(_KILL)
+
+    def stop_with_runtime(self) -> None:
+        """The child's runtime stops: cancel a task something here owns, and
+        let any other go. Once the link has ended, no end can come for an
+        owned one either: the main runtime cancels it, and it is let go."""
+        if self._request.owned:
+            self.cancel()
+            if not child_link_ended():
+                return
+        self._sent = _LET_GO
+        self.stop.set()
+        self._shared.io.call_soon(self._let_go)
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for the handle to end; False if it has not."""
+        return self._done.wait(timeout)
+
+    def is_running(self) -> bool:
+        """True until the handle has ended."""
+        return not self._done.is_set()
+
+    def process_detail(self) -> ProcessDetail:
+        """Of an ISOLATED task: its child is the main runtime's, with no pid here."""
+        if self.kind is not TaskKind.PROCESS:
+            return super().process_detail()
+        return ProcessDetail(pid=None, exitcode=None, alive=self.is_running())
+
+    def _answered(self, answer: Answer | None) -> None:
+        """rt-io: the main runtime took the request, refused it with why, or
+        the link ended first."""
+        if answer is None:
+            self._let_go()
+        elif answer.error is not None and not self._done.is_set():
+            self.exception = RuntimeError(answer.error)
+            self._complete()
+
+    def _told(self, ended: Ended | None) -> None:
+        """rt-io: the main runtime lost the task, its call still running, or
+        its call ended; for one lost, the late end, which frees what it held."""
+        if self._done.is_set():
+            return
+        if ended is None:
+            self._shared.lose(self)
+            return
+        self.result, error, self.stopped = ended
+        if error is not None and not self.stopped:
+            self.exception, self.exception_tb = error, error.__traceback__
+        self._complete()
+
+    def _let_go(self) -> None:
+        """rt-io: end the handle as stopped, whatever the task does."""
+        if not self._done.is_set():
+            self.stopped = True
+            self._complete()
+
+    def _complete(self) -> None:
+        """rt-io: end the handle, once; ended even if reporting the end raises."""
+        try:
+            self._end()
+        finally:
+            self._done.set()
+
+
+class AskingProcess(Protocol):
+    """The process task whose child asked: what serve() needs of it."""
+
+    def decoded(self, data: bytes) -> Any:
+        """What the child encoded as *data* for its link."""
+
+
+class SpawnFor(Protocol):
+    """_spawn_for() of the runtime, or of the Scope the asking process task
+    spawns through, bound to it as the new task's spawner."""
+
+    def __call__(
+        self,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task: ...
+
+
+def serve(
+    lg: Logger, io: IO, spawn: SpawnFor, process: AskingProcess, data: bytes
+) -> None:
+    """rt-io, in the main process: spawn what *process*'s child requested with
+    *data* through *spawn*; follow the request's stops, and tell how the task
+    ended."""
+    request: Spawn = process.decoded(data)
+    options = (request.name, None, request.target, request.derive_lg, request.key)
+    try:
+        fn, args = _call_of(lg, process, request)
+        task = spawn(fn, args, *options)
+    except Exception as e:
+        _tell(lg, request.ends, request.key, (None, e, False))
+        return
+    stop = functools.partial(_stop, task)
+    gone = functools.partial(_stop, task, _CANCEL) if request.owned else _noop
+    try:
+        unfeed = request.stops._feed(_Fed(io.call_soon, stop, gone, request.stops))
+    except ClosedError:  # the child is gone already
+        unfeed = _noop
+        gone()
+    # Before its end is told: the return of one lost is never missed
+    task._when_returned(functools.partial(_returned, lg, task, request.ends))
+    task.on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
+
+
+def _call_of(
+    lg: Logger, process: AskingProcess, request: Spawn
+) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+    """The function and arguments *request* carries, decoded now, as any value
+    sent over the link: later, a Chan of this process in them may be released
+    by the child, or the child be gone. One that does not decode is logged."""
+    try:
+        fn, args = process.decoded(request.call)
+    except Exception as e:
+        lg.warning(
+            "task asked for by a process task cannot be decoded",
+            extra={"task_id": request.key, "exception": e},
+        )
+        raise
+    return fn, args
+
+
+def _stop(task: Task, level: int) -> None:
+    """rt-io: stop *task* as its handle asked: a cancel, or a kill."""
+    if level >= _KILL:
+        task.kill()
+    else:
+        task.cancel()
+
+
+def _tell(
+    lg: Logger, ends: Chan[Ended | None], task_id: int, ended: Ended | None
+) -> None:
+    """Send *ended* to the handle of task *task_id*, never waiting; one that
+    does not pickle is logged, and told as a failure that says so. Dropped
+    once the child is gone."""
+    try:
+        ends._offer(ended)
+    except _UnsendableError as e:
+        lg.warning(
+            "task end cannot be sent to the process that asked for it",
+            extra={"task_id": task_id, "exception": e.error},
+        )
+        ends._offer(_not_told(e.error))
+
+
+def _ended(
+    lg: Logger,
+    task: Task,
+    ends: Chan[Ended | None],
+    unfeed: Callable[[], None],
+    end: TaskDone,
+) -> None:
+    """The task ended, or is lost, on any thread: no stop reaches it any more,
+    and its handle is told of a loss."""
+    unfeed()
+    if task.lost:
+        _tell(lg, ends, task.id, None)
+
+
+def _returned(lg: Logger, task: Task, ends: Chan[Ended | None]) -> None:
+    """The task's call ended, on any thread, lost before or not: tell its
+    handle how."""
+    t = task._t
+    if t.lost:  # set before this runs; its report, on another thread, may not
+        # have been sent yet: the handle hears of the loss first
+        _tell(lg, ends, t.id, None)
+    error = t.exception
+    if error is not None:
+        trace = "".join(traceback.format_exception(error))
+        try:
+            error.add_note(f"Traceback in the process of task {t.id}:\n{trace}")
+        except TypeError as e:  # its __notes__ is not a list: sent without
+            lg.warning(
+                "task traceback cannot be attached to its error",
+                extra={"task_id": t.id, "exception": e},
+            )
+    _tell(lg, ends, t.id, (t.result, error, t.stopped))

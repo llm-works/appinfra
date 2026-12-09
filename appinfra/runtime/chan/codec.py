@@ -76,6 +76,11 @@ class LinkCodec(Codec):
             ValueError: If the encoding is longer than MAX_PAYLOAD.
             Exception: As pickle.dumps().
         """
+        return self.encode_handed(value)[0]
+
+    def encode_handed(self, value: Any) -> tuple[bytes, tuple[int, ...]]:
+        """encode(), and the ids of the Chans of this side it handed over:
+        each released here if the bytes are never sent."""
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, self)
         try:
@@ -86,7 +91,7 @@ class LinkCodec(Codec):
             for object_id in pickler.handed:
                 self._side.home.release(object_id, 1)
             raise
-        return buffer.getvalue()
+        return buffer.getvalue(), tuple(pickler.handed)
 
     def decode(self, data: bytes) -> Any:
         """The value *data*, from the other side, encodes.

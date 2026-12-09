@@ -740,10 +740,6 @@ def spawns_ids(count: int) -> list[int]:
     return [t.id for t in tasks]
 
 
-def spawns_with(target: Target) -> None:
-    this_task().spawn(int, target=target)
-
-
 class TestLocalRuntime:
     """A process task's child runs a runtime of its own on its first spawn:
     thread and async tasks live there, stop with the task, and take their ids
@@ -794,12 +790,6 @@ class TestLocalRuntime:
         """Its main runs the call; rt-io serves the link, nothing more."""
         t = rt.spawn(thread_names, target=Target.ISOLATED)
         assert t.wait(timeout=30.0) == ["MainThread", "appinfra-rt-io"]
-
-    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
-    def test_a_child_spawns_local_tasks_only(self, rt: Runtime, target: Target) -> None:
-        t = rt.spawn(spawns_with, target, target=Target.ISOLATED)
-        with pytest.raises(RuntimeError, match="only the root runtime"):
-            t.wait(timeout=30.0)
 
 
 class TestThreads:

@@ -184,14 +184,18 @@ class _Sink:
 class Asked:
     """An Ask sent to the parent's runtime: wait() gives its Answer's value."""
 
-    def __init__(self) -> None:
+    def __init__(self, then: Callable[[Answer | None], None] | None = None) -> None:
+        """An Ask not yet answered; *then* is called with its Answer, on rt-io."""
         self._done = threading.Event()
         self._answer: Answer | None = None  # None if the link ended first
+        self._then = then
 
     def settle(self, answer: Answer | None) -> None:
         """Set the Answer, or None if the link ended first; called on rt-io."""
         self._answer = answer
         self._done.set()
+        if self._then is not None:
+            self._then(answer)
 
     def wait(self) -> Any:
         """The value the Answer carries, once it has come.
@@ -242,6 +246,12 @@ class _ChildControls:
             asked.settle(None)
         self._stop_task()
 
+    @property
+    def ended(self) -> bool:
+        """True once the link has ended: set before on_stop runs for it."""
+        with self._lock:
+            return self._ended
+
     def _stop_task(self) -> None:
         """Set the stop, then cancel the child's tasks."""
         self._stop.set()
@@ -249,9 +259,9 @@ class _ChildControls:
         if on_stop is not None:
             on_stop()
 
-    def ask(self, endpoint: Endpoint, op: str, value: Any) -> Asked:
-        """Send an Ask of *op* with *value*; ClosedError if the link has ended."""
-        asked = Asked()
+    def ask(self, endpoint: Endpoint, op: str, value: Any, asked: Asked) -> Asked:
+        """Send *asked*, an Ask of *op* with *value*; ClosedError if the link
+        has ended."""
         with self._lock:
             if self._ended:
                 raise ClosedError("link to the parent ended")
@@ -320,8 +330,11 @@ def ask(op: str, value: Any = None) -> Any:
     return ask_soon(op, value).wait()
 
 
-def ask_soon(op: str, value: Any = None) -> Asked:
-    """In the child: ask() without waiting; Asked.wait() gives the answer.
+def ask_soon(
+    op: str, value: Any = None, then: Callable[[Answer | None], None] | None = None
+) -> Asked:
+    """In the child: ask() without waiting; Asked.wait() gives the answer, and
+    *then* is called with the Answer on rt-io, with None if the link ends first.
 
     Raises:
         RuntimeError: Before the link opens.
@@ -330,7 +343,21 @@ def ask_soon(op: str, value: Any = None) -> Asked:
     endpoint, controls = _Child.endpoint, _Child.controls
     if endpoint is None or controls is None:
         raise RuntimeError("no link to a parent runtime: not in a process task's child")
-    return controls.ask(endpoint, op, value)
+    return controls.ask(endpoint, op, value, Asked(then))
+
+
+def child_endpoint() -> Endpoint:
+    """In the child, its link open: its end of the link to the parent."""
+    endpoint = _Child.endpoint
+    assert endpoint is not None  # open_child() made it
+    return endpoint
+
+
+def child_link_ended() -> bool:
+    """In the child: True once its link to the parent has ended."""
+    controls = _Child.controls
+    assert controls is not None  # open_child() made it
+    return controls.ended
 
 
 def child_io() -> IO:

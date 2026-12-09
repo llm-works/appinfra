@@ -51,7 +51,9 @@ For API stability guarantees and deprecation policy, see
   subclassing; `spawn(target=Target.ISOLATED)` gives a job a worker of its own, outside
   `max_workers`; `SchedulerHooks` are called in each worker, before its first job and after its
   last), `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where
-  the spawner puts it, `ISOLATED` in a process of its own),
+  the spawner puts it, `ISOLATED` in a process of its own; asked for in a process task, a
+  `GLOBAL` or `ISOLATED` task is spawned by the main runtime and outlives that process, unless
+  spawned through a `Scope` made there),
   and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
   config. See `docs/api/runtime.md`.
 

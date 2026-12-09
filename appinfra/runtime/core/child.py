@@ -16,13 +16,16 @@ from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
 from ..stop import StopSignal
+from .args import _check_has_result, _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .ids import TaskIds
-from .task import Spawner, Target, Task, TaskDone
+from .remote import Packed, RemoteTasks, packed
+from .task import Spawner, Target, Task, TaskDone, _Task
 
 
 class _InChildRuntime(_Runtime):
-    """A process task's child's runtime: running as made; starts no process."""
+    """A process task's child's runtime: running as made. It starts no
+    process: a task not LOCAL is spawned by the main runtime, asked for it."""
 
     def __init__(
         self, lg: Logger, config: Config, io: IO, ids: TaskIds, stop: StopSignal
@@ -30,30 +33,67 @@ class _InChildRuntime(_Runtime):
         super().__init__(lg, config)
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
-        # (cancel_tasks()); no task here outlives it
+        # (cancel_tasks()); no task that runs here outlives it
         self._root = stop
         self._io = io
         self._ids = ids
         self._started_runtime = True
-        self.own_id: int | None = None  # the next spawn's id, set by spawn_own()
+        self._remote = RemoteTasks(lg, io, self._end_hook, self._lose)
 
-    def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int:
-        """The new task's id, from the root's ranges; refuses one not LOCAL."""
-        super()._reserved_id(fn, target)
-        if target is not Target.LOCAL:
-            raise RuntimeError(
-                f"only the root runtime spawns a task {target.name}: a process "
-                "task's child runs LOCAL ones"
-            )
-        own, self.own_id = self.own_id, None
-        return self._ids.take() if own is None else own
+    def _reserved_id(self) -> int:
+        """The new task's id, from the root's ranges."""
+        return self._ids.take()
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
+        the main runtime spawns. TypeError if its call does not pickle."""
+        if _task_target(target, Target.LOCAL) is Target.LOCAL:
+            options = (name, done, target, derive_lg, task_id)
+            return super()._spawn_for(spawner, fn, args, *options)
+        _check_has_result(fn)
+        # Checked before the call is packed, which hands its Chans over
+        options = (_task_name(name), done, target, _lg_suffix(derive_lg), task_id)
+        # Here, not under the runtime's lock: pickling runs the caller's code.
+        # Spawned through a Scope of this process, the task is owned. It
+        # stands in for the function until _task_for() makes its handle
+        call: Any = packed(fn, args, owned=spawner is not self)
+        try:
+            return super()._spawn_for(spawner, call, (), *options)
+        except BaseException:
+            call.unsent()
+            raise
+
+    def _task_for(
+        self,
+        task_id: int,
+        name: str | None,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        stop: StopSignal,
+        target: Target,
+        derive_lg: str | None,
+    ) -> _Task:
+        """_Runtime._task_for(); for a call packed by _spawn_for(), its handle."""
+        if not isinstance(fn, Packed):
+            return super()._task_for(task_id, name, fn, args, stop, target, derive_lg)
+        return self._remote.task(task_id, stop, name, fn, target, derive_lg)
 
     def cancel_tasks(self) -> None:
-        """Cancel every task running here: the process task was stopped."""
+        """The process task was stopped: stop every task of this runtime."""
         with self._lock:
             running = list(self._tasks.values())
         for t in running:
-            t.cancel()
+            t.stop_with_runtime()
 
 
 class _ChildRuntime:
@@ -110,8 +150,9 @@ class _ChildRuntime:
         """spawn() the child's own call as a task that keeps *task_id*; called
         before the call spawns anything else."""
         runtime = self._running()
-        runtime.own_id = task_id
-        return runtime.spawn(fn, *args, name=name, derive_lg=derive_lg)
+        return runtime._spawn_for(
+            runtime, fn, args, name, None, None, derive_lg, task_id
+        )
 
     def cancel_tasks(self) -> None:
         """Cancel every task spawned in the child; the process task was stopped."""
