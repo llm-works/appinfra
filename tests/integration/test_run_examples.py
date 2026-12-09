@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import os
 import socket
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_EXAMPLES_PY = REPO_ROOT / "appinfra" / "scripts" / "run_examples.py"
@@ -101,6 +105,20 @@ def test_a_hung_example_times_out(tmp_path: Path) -> None:
     out = _run_failing_example(tmp_path, source, "--full-output")
 
     assert "no exit within 0.2s" in out
+
+
+def test_a_process_group_with_only_dead_processes_left_is_no_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """macOS refuses a signal to one with EPERM."""
+    monkeypatch.syspath_prepend(RUN_EXAMPLES_PY.parent)
+    run_examples = importlib.import_module("run_examples")
+    killpg = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(run_examples.os, "killpg", killpg)
+
+    run_examples._kill_group(Mock(pid=1))
+
+    killpg.assert_called_once()
 
 
 def test_passing_example_reports_its_warnings(tmp_path: Path) -> None:
