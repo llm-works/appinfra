@@ -23,6 +23,7 @@ from appinfra.runtime import (
     Config,
     Runtime,
     Scheduler,
+    SchedulerLane,
     SchedulerPolicy,
     StoppedError,
     TaskDone,
@@ -191,6 +192,9 @@ class TestASyncJobLost:
         assert task.kill().join(DUE)
         until(lambda: worker.id not in sched._workers)  # Private
         assert worker.retiring
+        # Private: the lost job's slot comes back as its call returns, a loop
+        # step after its worker is dropped
+        until(lambda: sched._taken[SchedulerLane.SYNC] == 0)
         assert sched.spawn(pid).wait(DUE) != worker_pid
 
     def test_its_worker_ends_its_other_jobs_first(

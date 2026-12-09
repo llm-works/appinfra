@@ -52,8 +52,8 @@ class Spawner(Protocol):
 
 @runtime_checkable
 class SpawnsFor(Spawner, Protocol):
-    """A Spawner a task's own spawn() goes through: a Runtime, a Scope or a
-    Scheduler."""
+    """A Spawner a task's own spawn() goes through, which takes the task's
+    id: the runtimes, a Scope or a Scheduler."""
 
     def _spawn_for(
         self,
