@@ -26,9 +26,9 @@ from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, _running, this_task
 from ..core.uninterrupted import uninterrupted
-from ..errors import NoSlotError, NotRunningError, StoppedError
+from ..errors import NoSlotError, NotRunningError, StoppedError, TaskLostError
 from ..stop import StopSignal
-from .job import STOP, STOPS, SUBMIT, _JobTask
+from .job import STOP, STOPPED, STOPS, SUBMIT, _JobTask
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
     CANCEL,
@@ -121,8 +121,9 @@ class Scheduler:
         self._drained = False  # shut down, and every worker has ended
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
         self._serving = rt.spawn(self._serve, name=name)
-        # However it ends: a job it never took is not left waiting
-        self._serving.on_end(self._gone)
+        # Even if it ends before its first step: a job it never took is not
+        # left waiting
+        self._serving.on_end(self._serving_ended)
         self._stop_with_maker()
 
     def _stop_with_maker(self) -> None:
@@ -178,14 +179,14 @@ class Scheduler:
         """spawn(); a spawn from a worker gives its Task's id as *task_id*."""
         # *spawner* is not used: the Task here spawns nothing, its call does in a worker
         if self._stopped():
-            raise NotRunningError("the scheduler is stopped")
+            raise NotRunningError(STOPPED)
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._rt, next(self._job_ids)
         job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name))
         # No call of its own here: a handle, which submits the job as an event
-        make = functools.partial(_JobTask, rt.lg, rt._end_hook, self._events, job)
+        make = functools.partial(_JobTask, rt.lg, self._events, job)
         self._take(job, 1)
         try:
             task = rt._admit(make, task_id, done, rt)
@@ -266,13 +267,13 @@ class Scheduler:
         except Exception as e:  # The scheduler cannot go on: its jobs fail with it
             self._fail(e, "scheduler failed")
         finally:
-            self._shut_down(StoppedError("the scheduler is stopped"))
+            self._shut_down(StoppedError(STOPPED))
             await self._until_drained()
 
     def _serve_event(self, event: Any, stop: StopSignal) -> None:
         """Handle *event*; one that comes with *stop* set hands out no job."""
         if stop.is_set():
-            self._shut_down(StoppedError("the scheduler is stopped"))
+            self._shut_down(StoppedError(STOPPED))
         self._on(event)
 
     async def _until_drained(self) -> None:
@@ -303,10 +304,17 @@ class Scheduler:
             self._snapshot = self._loaded()
             self._drained = True
 
-    def _gone(self, _: TaskDone | None = None) -> None:
-        """The serving task ends, or has, on any thread: no event is read any
-        more, and a job not ended ends as stopped, one never taken included."""
-        error = self._down_error or StoppedError("the scheduler is stopped")
+    def _serving_ended(self, done: TaskDone) -> None:
+        """The serving task has ended: what is left of it goes. Not if it was
+        lost: its drain may still run on the loop, and its jobs' Tasks, stopped
+        with it, are lost in the same pass."""
+        if not isinstance(done.error, TaskLostError):
+            self._gone()
+
+    def _gone(self) -> None:
+        """The serving task ends, or has: no event is read any more, and a
+        job not ended ends as stopped, one never taken included."""
+        error = self._down_error or StoppedError(STOPPED)
         self._events.close()
         while True:
             try:
@@ -321,7 +329,7 @@ class Scheduler:
     def _submit(self, job: _Job) -> None:
         """Queue *job*, or start an ISOLATED one's own worker."""
         if self._stopped():
-            self._finish(job, None, StoppedError("the scheduler is stopped"))
+            self._finish(job, None, StoppedError(STOPPED))
             return
         self._jobs[job.id] = job
         if not job.process:
@@ -343,9 +351,11 @@ class Scheduler:
         job = self._jobs.get(jid)
         if job is None:  # ended already
             return
-        self._tell(job, level)
-        if jid not in self._jobs:
+        if job.worker is None:
+            self._unsend(job)
             self._finish(job, None, StoppedError("the task was stopped"))
+            return
+        self._tell(job, level)
 
     def _dispatch(self) -> None:
         """Place the waiting jobs the policy finds a worker for; start workers."""
@@ -566,11 +576,8 @@ class Scheduler:
         w.close()
 
     def _tell(self, job: _Job, level: int) -> None:
-        """Drop *job* if no worker has it; else tell its worker to stop it, or
-        at TOLD_KILL to kill it."""
-        if job.worker is None:
-            self._unsend(job)
-            return
+        """Tell *job*'s worker to stop it, or at TOLD_KILL to kill it."""
+        assert job.worker is not None  # _stop_job() drops a job no worker has
         w = self._workers.get(job.worker)
         if w is None or job.told >= level:
             return

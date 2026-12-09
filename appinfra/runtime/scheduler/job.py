@@ -29,6 +29,9 @@ STOP = "stop"  # (STOP, job id, TOLD_CANCEL or TOLD_KILL)
 # result nor an error of its own
 STOPS = (asyncio.CancelledError, StoppedError)
 
+# What a job ends with, or spawn() raises, once the scheduler has stopped
+STOPPED = "the scheduler is stopped"
+
 
 class _JobTask(_Task):
     """The handle of a job: no thread and no coroutine of its own."""
@@ -39,12 +42,15 @@ class _JobTask(_Task):
     # coroutine is: its worker is told first
     kind = TaskKind.LOOP
 
+    # Its worker reports a stop as either
+    stop_signals = STOPS
+
     def __init__(
         self,
         lg: Logger,
-        on_end: Callable[[_Task], None],
         events: Chan[Any],
         job: _Job,
+        on_end: Callable[[_Task], None],
         task_id: int,
         stop: StopSignal,
     ) -> None:
@@ -97,9 +103,8 @@ class _JobTask(_Task):
         if self._done.is_set():
             return
         self.result = result
-        self.stopped = self.stop.is_set() and isinstance(error, STOPS)
-        if error is not None and not self.stopped:
-            self.exception, self.exception_tb = error, error.__traceback__
+        if error is not None:
+            self._raised(error)
         try:
             self._end()
         finally:  # ended even if reporting the end raises
@@ -107,4 +112,4 @@ class _JobTask(_Task):
 
     def _never_ran(self) -> None:
         """rt-io: the job was never submitted; end the handle as stopped."""
-        self.settle(None, StoppedError("the scheduler is stopped"))
+        self.settle(None, StoppedError(STOPPED))

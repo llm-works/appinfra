@@ -25,7 +25,7 @@ def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _
     stop = StopSignal()
     if stop_set:
         stop.set()
-    task = _JobTask(MagicMock(), on_end, events, job, 42, stop)
+    task = _JobTask(MagicMock(), events, job, on_end, 42, stop)
     task.bind(MagicMock(), lambda fn: fn())
     return task, events, on_end, job
 
@@ -94,6 +94,14 @@ class TestSettle:
         error = ValueError("boom")
         task.settle(None, error)
         assert task.exception is error and not task.stopped
+
+    def test_a_stop_iteration_is_a_runtime_error_as_for_any_task(self) -> None:
+        task, _, _, _ = handle()
+        error = StopIteration()
+        task.settle(None, error)
+        assert isinstance(task.exception, RuntimeError)
+        assert str(task.exception) == "task 42 raised StopIteration"
+        assert task.exception.__cause__ is error
 
     def test_a_stop_error_of_one_cancelled_ends_it_as_stopped(self) -> None:
         task, _, _, _ = handle()

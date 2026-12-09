@@ -153,7 +153,7 @@ class _Runtime:
         target = _task_target(target, Target.LOCAL)
         _check_has_result(fn)
 
-        def make(task_id: int, stop: StopSignal) -> _Task:
+        def make(_: Callable[[_Task], None], task_id: int, stop: StopSignal) -> _Task:
             # e.g. derive_lg's name held by a library's logger: raises
             return self._task_for(task_id, name, fn, args, stop, target, derive_lg)
 
@@ -161,13 +161,14 @@ class _Runtime:
 
     def _admit(
         self,
-        make: Callable[[int, StopSignal], _Task],
+        make: Callable[[Callable[[_Task], None], int, StopSignal], _Task],
         task_id: int | None,
         done: Chan[TaskDone] | None,
         spawner: Spawner,
     ) -> Task:
-        """Take the task *make*(id, stop) makes among the runtime's, bound to
-        *spawner*, and launch it; its id is *task_id* if not None."""
+        """Take the task *make*(on_end, id, stop) makes among the runtime's,
+        bound to *spawner*, and launch it; its id is *task_id* if not None.
+        *on_end* is what the task reports its end to."""
         fork.check()
         reserved = self._reserved_id() if task_id is None else task_id
         stop = StopSignal()
@@ -176,7 +177,7 @@ class _Runtime:
                 raise NotRunningError("runtime is not running")
             assert self._io is not None  # set as the runtime starts
             task_id = self._take_task_id() if reserved is None else reserved
-            t = make(task_id, stop)
+            t = make(self._end_hook, task_id, stop)
             t.bind(spawner, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped

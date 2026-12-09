@@ -40,6 +40,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskDone,
+    TaskLostError,
     this_task,
 )
 from appinfra.runtime.scheduler.worker import _Job, _Worker, work
@@ -1060,6 +1061,23 @@ class TestStop:
             release.set()
         with pytest.raises(StoppedError, match="the scheduler is stopped"):
             task.wait(DUE)
+
+    def test_the_serving_task_lost_ends_no_task_from_the_losing_thread(
+        self, rt: Runtime
+    ) -> None:
+        """Lost, its drain may still run on the loop: the end reported for it
+        leaves the jobs to the drain, or to their own Tasks' loss."""
+        sched = scheduler(rt, max_workers=1)
+        release = hold_loop(rt)  # the serving task takes nothing meanwhile
+        try:
+            task = sched.spawn(pid)
+            serving = sched._serving  # Private
+            lost = TaskDone(serving.id, None, None, TaskLostError(serving.id))
+            sched._serving_ended(lost)  # Private: what on_end() calls with it
+            assert task.alive()
+        finally:
+            release.set()
+        assert task.wait(DUE) != os.getpid()  # ran in its worker after all
 
     def test_a_worker_stopped_before_its_control_thread_runs_ends(
         self, rt: Runtime
