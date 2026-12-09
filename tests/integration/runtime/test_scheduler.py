@@ -921,6 +921,31 @@ class TestCancel:
         first.wait(DUE)
         assert len(report) == 0  # the cancelled job never reported
 
+    def test_a_task_cancelled_before_its_submit_is_read_is_never_sent(
+        self, rt: Runtime
+    ) -> None:
+        """The cancel sets the Task's stop before its STOP follows the SUBMIT:
+        the serving task sees it as it takes the job, and sends it nowhere."""
+        sent: list[int] = []
+
+        class Recording(Scheduler):
+            def _send(self, job: _Job, w: _Worker) -> None:  # Private
+                sent.append(job.id)
+                super()._send(job, w)
+
+        sched = Recording(rt, SchedulerPolicy(max_workers=1))
+        sched.spawn(pid).wait(DUE)  # its worker is up and idle
+        sent.clear()
+        release = hold_loop(rt)  # the serving task reads nothing meanwhile
+        try:
+            task = sched.spawn(pid)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        assert sent == []
+
     def test_a_running_job_cancelled_is_stopped_in_its_worker(
         self, rt: Runtime
     ) -> None:

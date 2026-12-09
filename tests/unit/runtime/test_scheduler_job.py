@@ -6,6 +6,8 @@ on a mocked events channel and a post that runs at once; no runtime."""
 
 from __future__ import annotations
 
+import gc
+import weakref
 from typing import Any
 from unittest.mock import MagicMock, call
 
@@ -127,6 +129,19 @@ class TestSettle:
         task.settle(None, ValueError("late"))
         assert (task.result, task.exception) == (2, None)
         assert on_end.mock_calls == [call(task)]
+
+    def test_it_lets_go_of_the_jobs_arguments(self) -> None:
+        class Arg:
+            pass
+
+        arg = Arg()
+        held = weakref.ref(arg)
+        job = _Job(7, len, (arg,), Lane.SYNC, False, None, "render")
+        task = _JobTask(MagicMock(), MagicMock(), job, MagicMock(), 42, StopSignal())
+        task.settle(1, None)
+        del arg
+        gc.collect()
+        assert held() is None and task.result == 1
 
     def test_it_has_ended_even_if_reporting_its_end_raises(self) -> None:
         task, _, on_end, _ = handle()

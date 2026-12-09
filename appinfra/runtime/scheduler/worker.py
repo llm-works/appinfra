@@ -62,6 +62,8 @@ _SYNC_END_ID = 0
 class Settles(Protocol):
     """What a job's outcome ends: its Task's handle."""
 
+    stop: StopSignal  # set once its Task is cancelled or killed
+
     def settle(self, result: Any, error: BaseException | None) -> None:
         """End with *result* or *error*, once."""
         ...

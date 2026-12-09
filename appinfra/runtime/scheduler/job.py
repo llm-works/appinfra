@@ -102,6 +102,8 @@ class _JobTask(_Task):
         """End the handle with how the job ended, once: a later outcome is dropped."""
         if self._done.is_set():
             return
+        # Its worker ran a copy: a Task kept holds none of the job's inputs
+        self._job.fn, self._job.args = _noop, ()
         self.result = result
         if error is not None:
             self._raised(error)

@@ -331,6 +331,10 @@ class Scheduler:
         if self._stopped():
             self._finish(job, None, StoppedError(STOPPED))
             return
+        assert job.handle is not None  # set as its Task was made
+        if job.handle.stop.is_set():  # cancelled before this was read: never sent
+            self._finish(job, None, StoppedError("the task was stopped"))
+            return
         self._jobs[job.id] = job
         if not job.process:
             self._queued[job.lane].append(job)
