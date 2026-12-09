@@ -1059,10 +1059,12 @@ class TestStopInterrupted:
         """An interrupt can land in the stop's set() once it is marked and
         before its waits are woken: cancel() schedules the cancel all the
         same."""
-        real_set = StopSignal.set
+        real_set, here = StopSignal.set, threading.get_ident()
 
         def interrupted(stop: StopSignal) -> None:
             """The set, cut off as an interrupt after the mark leaves it."""
+            if threading.get_ident() != here:  # the loop's, as the task ends
+                return real_set(stop)
             monkeypatch.setattr(StopSignal, "set", real_set)  # this call only
             stop._stopped = True
             raise KeyboardInterrupt
@@ -1780,10 +1782,12 @@ class TestInterrupted:
 
     @pytest.fixture
     def interrupt(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
-        """Has the next set() of a stop raise KeyboardInterrupt, once it is set."""
-        real_set = StopSignal.set
+        """Has the test's next set() of a stop raise KeyboardInterrupt, once it is set."""
+        real_set, here = StopSignal.set, threading.get_ident()
 
         def interrupted(stop: StopSignal) -> None:
+            if threading.get_ident() != here:  # the loop's, as the task ends
+                return real_set(stop)
             monkeypatch.setattr(StopSignal, "set", real_set)  # this call only
             real_set(stop)
             raise KeyboardInterrupt
