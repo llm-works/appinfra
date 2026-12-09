@@ -25,8 +25,8 @@ from ..relay import relay
 from ..stop import StopSignal
 from ..until import _until
 from .args import (
+    _check_has_result,
     _lg_suffix,
-    _makes_async_gen,
     _makes_coroutine,
     _task_name,
     _task_target,
@@ -144,13 +144,15 @@ class _Runtime:
         done: Chan[TaskDone] | None,
         target: Target | None,
         derive_lg: str | None,
+        task_id: int | None = None,
     ) -> Task:
-        """spawn(), for a task whose this_task() spawns through *spawner*."""
+        """spawn(), for a task whose this_task() spawns through *spawner*.
+        *task_id* is its id if not None: one no other task has."""
         fork.check()
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
-        reserved = self._reserved_id(fn, target)
+        reserved = self._reserved_id(fn, target) if task_id is None else task_id
         stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
@@ -174,11 +176,7 @@ class _Runtime:
     def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int | None:
         """The new task's id if taken before spawn() holds the lock, else None;
         TypeError for an async generator function."""
-        if _makes_async_gen(fn):
-            raise TypeError(
-                "an async generator function has no result to wait for: "
-                "iterate it in a coroutine function"
-            )
+        _check_has_result(fn)
         return None
 
     def _task_for(
@@ -192,7 +190,7 @@ class _Runtime:
         derive_lg: str | None,
     ) -> _Task:
         """The task for *fn*: on the loop if it makes a coroutine, else on a thread."""
-        assert target is not Target.ISOLATED, "refused by _reserved_id()"
+        assert target is not Target.ISOLATED, "made by a subclass"
         lg = (
             self._lg if derive_lg is None else LoggerFactory.derive(self._lg, derive_lg)
         )
@@ -722,7 +720,7 @@ class _Runtime:
         # run, and a task not begun by then must find its own stop set
         stops = [self._root.set, *(t.stop._mark for t in running)]
         wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
-        for step in [*stops, *(t.cancel for t in running), *wakes]:
+        for step in [*stops, *(t.stop_with_runtime for t in running), *wakes]:
             try:
                 step()
             except BaseException as e:

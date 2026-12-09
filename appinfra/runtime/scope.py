@@ -122,9 +122,10 @@ class Scope:
         done: Chan[TaskDone] | None,
         target: Target | None,
         derive_lg: str | None,
+        task_id: int | None = None,
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*: the
-        scope, or one nested in it."""
+        scope, or one nested in it. *task_id*: as _Runtime._spawn_for()."""
         with self._gate:
             if self._closed:
                 raise RuntimeError("the scope is closed: it takes no more tasks")
@@ -135,7 +136,7 @@ class Scope:
             name = name or self._name
             if isinstance(self._on, _Runtime | _ChildRuntime | Scope):
                 task = self._on._spawn_for(
-                    spawner, fn, args, name, done, target, derive_lg
+                    spawner, fn, args, name, done, target, derive_lg, task_id
                 )
             else:  # a Scheduler, or a caller's own: what the task spawns is not here
                 task = self._on.spawn(

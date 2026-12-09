@@ -115,7 +115,7 @@ class _ProcessTask(_Task):
         lg: Logger,
         io: IO,
         relay: Relay,
-        answer: Callable[[Ask], Answer],
+        answer: Callable[[_ProcessTask, Ask], Answer],
         spawner: _ChildSpawner,
         config: ProcessConfig,
         on_end: Callable[[_Task], None],
@@ -212,7 +212,14 @@ class _ProcessTask(_Task):
         elif isinstance(frame, Ask):
             crossing = self._crossing
             assert crossing is not None  # made before the child started
-            crossing.endpoint.send_control(self._answer(frame))
+            crossing.endpoint.send_control(self._answer(self, frame))
+
+    def decoded(self, data: bytes) -> Any:
+        """rt-io: what the child encoded as *data* for its link, its Chans as
+        proxies, and those of this process as themselves."""
+        crossing = self._crossing
+        assert crossing is not None  # the child sent *data*: it started
+        return crossing.endpoint.decode(data)
 
     def link_ended(self) -> None:
         """rt-io: the link to the child ended, every frame it sent handled."""
