@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from . import fork
 from .chan.latest import Latest
 from .chan.waiter import Waiter
 
@@ -55,11 +56,15 @@ class StopSignal:
 
     def set(self) -> None:
         """Set the signal: the waits on it end. Idempotent."""
-        self._stopped = True
+        self._mark()
         # After the flag: a Latest made meanwhile finds it (_waited())
         latest = self._latest
         if latest is not None:
             latest.set(True)
+
+    def _mark(self) -> None:
+        """Half of set(): the signal is set, and the waits on it go on until set()."""
+        self._stopped = True
 
     def wait(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the stop; True if the signal is set.
@@ -95,6 +100,7 @@ class StopSignal:
         """The Latest the stop sets, made on the first call."""
         latest = self._latest
         if latest is None:
+            fork.check()  # _making may be held there for good
             with _making:
                 latest = self._latest
                 if latest is None:

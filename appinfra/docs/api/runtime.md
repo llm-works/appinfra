@@ -140,6 +140,10 @@ if __name__ == "__main__":
 - a queue, event or value shared with the child comes from `rt.process_context`, or
   `process_context()` before any runtime exists: one from the `fork` context, e.g. a default
   `mp.Queue()` on Linux before Python 3.14, fails in the child
+- a process forked by other means while a runtime runs, as `multiprocessing` and
+  `ProcessPoolExecutor` do by default on Linux before Python 3.14, may not use the runtime:
+  starting one, spawning on one, waiting on a `StopSignal` for the first time and answering a
+  `ChanReply` raise `RuntimeError` there. One forked before any runtime runs may start its own
 
 With `forkserver`, every child is forked from one server process that imported the modules once,
 so the children share those pages. What each more process task costs is its child's private

@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
+from .. import fork
 from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
 from ..config import Config
@@ -130,7 +131,9 @@ class _Runtime:
 
         Raises:
             NotRunningError: If the runtime is not running; a RuntimeError.
+            RuntimeError: In a process forked while a runtime ran.
         """
+        fork.check()
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
@@ -692,6 +695,7 @@ class _Runtime:
             try:
                 self._stop_io(deadline)
             finally:
+                fork.ended(self)
                 self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
     def _on_close(self) -> None:
@@ -703,7 +707,7 @@ class _Runtime:
         interrupt: BaseException | None = None
         # Every stop before any cancel: sending a cancel lets other threads
         # run, and a task not begun by then must find its own stop set
-        stops = [self._root.set, *(t.stop.set for t in running)]
+        stops = [self._root.set, *(t.stop._mark for t in running)]
         for step in [*stops, *(t.cancel for t in running)]:
             try:
                 step()

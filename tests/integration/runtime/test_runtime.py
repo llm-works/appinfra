@@ -29,6 +29,7 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from appinfra.runtime.chan.waiter import Waiter
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.thread import _ThreadTask
@@ -984,6 +985,63 @@ class TestStopReaction:
         assert calls == []
 
 
+class TestStopOrder:
+    """A loop task's stop cancels it before it wakes the waits given that stop:
+    the cancel lands at the wait, not at an await of the cleanup after it."""
+
+    def test_a_cancel_on_its_loop_leaves_its_cleanup_alone(self, rt: Runtime) -> None:
+        parked, cleaned = asyncio.Event(), threading.Event()
+
+        async def waits() -> None:
+            parked.set()
+            try:
+                await Chan[int](0).arecv(stop=this_task().stop)
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+
+        async def cancels(t: Task) -> None:
+            await parked.wait()
+            t.cancel()
+
+        t = rt.spawn(waits)
+        rt.spawn(cancels, t).wait(5.0)
+        with pytest.raises(StoppedError):
+            t.wait(5.0)
+        assert cleaned.is_set()
+
+    @pytest.mark.parametrize(
+        "stop",
+        [
+            lambda rt, t: t.cancel(),
+            lambda rt, t: t.kill(),
+            lambda rt, t: rt.shutdown(5.0),
+        ],
+        ids=["cancel", "kill", "shutdown"],
+    )
+    def test_from_another_thread(
+        self, rt: Runtime, stop: Callable[[Runtime, Task], object]
+    ) -> None:
+        sent: list[bool] = []
+
+        class Behind(Waiter):
+            def wake(self) -> None:
+                """Note whether the cancel has come, once the loop has run
+                what was sent to it by now."""
+                if not rt._host.on_loop_thread():  # Private; there as the task ends
+                    ran = threading.Event()
+                    rt._host.loop.call_soon_threadsafe(ran.set)
+                    assert ran.wait(5.0)
+                sent.append(t._t._cancel_sent)
+
+        parked = Parked()
+        t = rt.spawn(parked.run)
+        assert parked.entered.wait(5.0)
+        t._t.stop._wakes(Behind())
+        stop(rt, t)
+        assert sent == [True]
+
+
 class TestStopInterrupted:
     def test_ctrl_c_before_the_stop_tells_anyone_still_cancels_the_task(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -1015,11 +1073,11 @@ class TestStopInterrupted:
         """An interrupt that lands before the stop is marked stopped nothing:
         the task is not cancelled, which with its stop not set would be
         recorded as a failure. A second cancel() ends it as a stop."""
-        real_set = StopSignal.set
+        real_mark = StopSignal._mark
 
         def interrupted(stop: StopSignal) -> None:
-            """The set, cut off before it has marked the stop."""
-            monkeypatch.setattr(StopSignal, "set", real_set)  # this call only
+            """The mark, cut off before it is made."""
+            monkeypatch.setattr(StopSignal, "_mark", real_mark)  # this call only
             raise KeyboardInterrupt
 
         async def noop() -> None:
@@ -1028,7 +1086,7 @@ class TestStopInterrupted:
         parked = Parked()
         t = rt.spawn(parked.run)
         assert parked.entered.wait(5.0)
-        monkeypatch.setattr(StopSignal, "set", interrupted)
+        monkeypatch.setattr(StopSignal, "_mark", interrupted)
         with pytest.raises(KeyboardInterrupt):
             t.cancel()
         # Behind anything that cancel() scheduled on the loop

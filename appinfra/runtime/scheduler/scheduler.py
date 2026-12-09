@@ -25,6 +25,7 @@ from ..core.runtime import Runtime
 from ..core.task import Target, Task, TaskDone, _running, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import NotRunningError, StoppedError
+from ..stop import StopSignal
 from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
@@ -122,10 +123,12 @@ class Scheduler:
         self._drained = False  # shut down, and every worker has ended
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
         self._serving = rt.spawn(self._serve, name=name)
-        # A scheduler made in a task stops with it
+        # A scheduler made in a task stops with it; one that ended before, as it
+        # failed, is not kept by that task
         maker = _running()
         if maker is not None:
-            maker.context._on_stop(self._stop_serving)
+            unwatch = maker.context._on_stop(self._stop_serving)
+            self._serving._once_ended(unwatch)
 
     def _stop_serving(self) -> None:
         """rt-io: the task that made the scheduler was stopped, or has ended."""
@@ -195,7 +198,7 @@ class Scheduler:
         stop = this_task().stop
         try:
             self._dispatch()
-            while True:
+            while not self._down:
                 wait = self._policy.next_check(self._loaded())
                 if wait is not None:
                     wait = max(wait, _MIN_CHECK)
@@ -206,7 +209,7 @@ class Scheduler:
                 except StoppedError:  # This task stopped
                     return
                 else:
-                    self._on(event)
+                    self._serve_event(event, stop)
                 self._retire()
                 self._snapshot = self._loaded()
         except _WorkersNeverReadyError as e:
@@ -220,6 +223,12 @@ class Scheduler:
         finally:
             self._shut_down(StoppedError("the scheduler is stopped"))
             await self._until_drained()
+
+    def _serve_event(self, event: Any, stop: StopSignal) -> None:
+        """Handle *event*; one that comes with *stop* set hands out no job."""
+        if stop.is_set():
+            self._shut_down(StoppedError("the scheduler is stopped"))
+        self._on(event)
 
     async def _until_drained(self) -> None:
         """Wait, through any cancel, until every worker has ended (_drain())."""

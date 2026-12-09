@@ -31,14 +31,17 @@ from appinfra.runtime import (
     ProcessExitError,
     Runtime,
     Scheduler,
+    SchedulerHooks,
     SchedulerLane,
     SchedulerLoad,
     SchedulerPolicy,
     Spawner,
     StoppedError,
+    StopSignal,
     Target,
     Task,
     TaskDone,
+    WorkerInfo,
     this_task,
 )
 from appinfra.runtime.scheduler.worker import _Job, _Worker, work
@@ -244,6 +247,16 @@ class OnlyHere:
 
 def drain(report: Chan[int], count: int) -> list[int]:
     return [report.recv(timeout=DUE) for _ in range(count)]
+
+
+class HoldsSetup(SchedulerHooks):
+    """Holds each worker's setup until a value comes on *gate*."""
+
+    def __init__(self, gate: Chan[None]) -> None:
+        self._gate = gate
+
+    def on_worker_setup(self, worker: WorkerInfo) -> None:
+        self._gate.recv(timeout=DUE)
 
 
 def hold_loop(rt: Runtime) -> threading.Event:
@@ -1271,6 +1284,53 @@ class TestStop:
         until(lambda: not sched._serving.alive())
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
+
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    def test_no_job_is_handed_out_once_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, target: Target
+    ) -> None:
+        """Not by an event that came before the stop either: here the job's
+        worker getting ready, while the serving task waits."""
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(min_workers=0, max_workers=1)
+        sched = Scheduler(rt, policy, hooks=HoldsSetup(gate))
+        sent: list[int] = []
+        monkeypatch.setattr(sched, "_send", lambda job, _: sent.append(job.id))
+        job = sched.spawn(pid, target=target)
+        events = sched._events  # Private: its receiver is the serving task
+        until(lambda: bool(sched._workers) and bool(events._receivers))
+        release = hold_loop(rt)
+        try:
+            gate.send(None)
+            until(lambda: not events._receivers)  # the worker's event has come
+            sched._serving.cancel()
+        finally:
+            release.set()
+        with pytest.raises(StoppedError):
+            job.wait(DUE)
+        assert sent == []
+
+    def test_one_that_failed_waits_on_its_maker_no_more(self, rt: Runtime) -> None:
+        """Nothing of it is left on the stop of the task that made it."""
+
+        class FailsAtOnce(SchedulerPolicy):
+            def next_check(self, load: SchedulerLoad) -> float | None:
+                raise ValueError("next_check failed")
+
+        made: Chan[tuple[Scheduler, StopSignal]] = Chan(1)
+        release = threading.Event()
+
+        def makes_one() -> None:
+            made.send((Scheduler(rt, FailsAtOnce(min_workers=0)), this_task().stop))
+            release.wait(DUE)
+
+        rt.spawn(makes_one)
+        try:
+            sched, stop = made.recv(timeout=DUE)
+            assert sched._serving.join(DUE)  # Private
+            until(lambda: not stop._latest._waiters)  # Private: what waits on it
+        finally:
+            release.set()
 
 
 class TestRefused:

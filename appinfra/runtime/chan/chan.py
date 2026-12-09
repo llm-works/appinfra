@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from typing import Any, Generic, NoReturn, TypeVar, cast
 
+from .. import fork
 from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .errors import ClosedError
@@ -740,6 +741,7 @@ class Reply(Generic[T]):
 
     def _give(self, value: Any, error: BaseException | None) -> None:
         """Send the answer once; one to a caller that has gone is dropped."""
+        fork.check()  # _ANSWERING may be held there for good
         with _ANSWERING:  # two threads: one sets it, the other is refused
             if self._answered:
                 raise RuntimeError("the reply has an answer already")

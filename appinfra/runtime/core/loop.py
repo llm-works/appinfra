@@ -251,13 +251,16 @@ class _LoopTask(_Task):
 
     def cancel(self) -> None:
         """Set the task's stop, cancelling it on the loop unless @uninterrupted."""
+        # First: a cancel before it is recorded as the function's own
+        # CancelledError (_record())
+        self.stop._mark()
         try:
-            self.stop.set()
-        finally:  # also if an interrupt, Ctrl-C, cut the set short
-            # Only once the stop is set: a cancel before it is recorded as
-            # the function's own CancelledError (_record())
-            if not self._stop_only and self.stop.is_set():
+            # Before the waits given the stop are woken: after, it would come
+            # at an await of the cleanup that follows one
+            if not self._stop_only:
                 self._send_cancel()
+        finally:  # whatever that raises: Ctrl-C
+            self.stop.set()
 
     def _cancel(self) -> None:
         """On the loop: cancel the asyncio task, once, if it is still running."""
@@ -268,11 +271,12 @@ class _LoopTask(_Task):
     def hard_stop(self) -> None:
         """Set the task's stop and cancel the asyncio task, @uninterrupted or not."""
         self.killed = True
+        self.stop._mark()  # in cancel()'s order
         try:
-            self.stop.set()
-        finally:  # whatever the set raises: Ctrl-C
             with contextlib.suppress(RuntimeError):  # as in _send_cancel()
                 self._host.loop.call_soon_threadsafe(self._interrupt)
+        finally:  # whatever that raises: Ctrl-C
+            self.stop.set()
 
     def _interrupt(self) -> None:
         """On the loop: cancel the asyncio task, if it is still running."""

@@ -674,12 +674,14 @@ class TestTaskEnds:
 
 
 # The children run these by name: module level, as the start method needs
-def receive_until_closed(ch: Chan[Value]) -> list[Value]:
-    """Receive until closed and drained, or stopped; what was received."""
+def receive_until_closed(ch: Chan[Value], begun: Chan[None]) -> list[Value]:
+    """Signal *begun*, then receive until closed and drained, or stopped;
+    what was received."""
+    begun.send(None)
     got: list[Value] = []
     while True:
         try:
-            got.append(ch.recv(timeout=DUE))
+            got.append(ch.recv(timeout=DUE, stop=this_task().stop))
         except (ChanClosedError, StoppedError):
             return got
 
@@ -691,16 +693,15 @@ def child_receiver(
     in *got*; registered with *stoppable* if given."""
 
     def run() -> None:
-        task = rt.spawn(receive_until_closed, ch, target=Target.ISOLATED)
+        begun: Chan[None] = Chan(None)
+        task = rt.spawn(receive_until_closed, ch, begun, target=Target.ISOLATED)
+        begun.recv(timeout=DUE)  # stopped before, its function would never run
         if stoppable is not None:
             with stoppable._lock:
                 stoppable.tasks.append(task)
                 if len(stoppable.tasks) == stoppable._count:
                     stoppable.ready.set()
-        # Stopped before its function ran, a child received nothing; one that
-        # did and lost its values would show in the ledger as values lost
-        with contextlib.suppress(StoppedError):
-            got.extend(task.wait(DUE))
+        got.extend(task.wait(DUE))
 
     return run
 

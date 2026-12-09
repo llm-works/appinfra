@@ -22,6 +22,7 @@ from types import TracebackType
 from typing import Any, final
 
 from ...log import Logger
+from .. import fork
 from ..chan.link import Answer, Ask, describe
 from ..config import DEFAULT_CONFIG, Config
 from ..io import IO
@@ -61,13 +62,16 @@ class Runtime(_Runtime):
         self._child_runtime = _ChildRuntime(config)
 
     def start(self) -> None:
-        """Start the runtime; RuntimeError if it was started already."""
+        """Start the runtime; RuntimeError if it was started already, and in a
+        process forked while one ran."""
+        fork.check()
         if self._started_runtime:
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
         io.start()
         self._io = io
         self._started_runtime = True
+        fork.began(self)
         # Its threads are daemons, ended unwound at exit: a runtime left running
         # is stopped first, so its tasks see their stops
         atexit.register(self._atexit_stop)

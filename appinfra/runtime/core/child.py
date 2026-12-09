@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
+from .. import fork
 from ..chan import Chan
 from ..config import Config
 from ..errors import NotRunningError
@@ -34,6 +35,7 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
+        fork.began(self)
         self.own_id: int | None = None  # the next spawn's id, set by spawn_own()
 
     def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int:
