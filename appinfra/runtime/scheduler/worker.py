@@ -271,13 +271,13 @@ class _SyncJobs:
             self._drop(jid, e)
             return
         if task is None:
-            self._drop(jid, StoppedError(f"task {jid} was cancelled"))
+            self._drop(jid, StoppedError("the task was cancelled"))
 
     def drop(self, jid: int) -> bool:
         """End job *jid*, cancelled or killed, as cancelled if its call has not
         begun, which it then never does; False if it has, or if *jid* is not a
         sync job here."""
-        return self._drop(jid, StoppedError(f"task {jid} was cancelled"))
+        return self._drop(jid, StoppedError("the task was cancelled"))
 
     def close(self, error: BaseException | None) -> None:
         """No job comes after: once none is left, the end is sent, with
@@ -295,7 +295,7 @@ class _SyncJobs:
         with self._lock:
             unbegun = list(self._unbegun)
         for jid in unbegun:
-            self._drop(jid, StoppedError(f"task {jid} was stopped"))
+            self._drop(jid, StoppedError("the task was stopped"))
 
     def _start_followed(self, job: Job) -> None:
         """Start *job*, a coroutine function's, through a follower on the
@@ -333,7 +333,7 @@ class _SyncJobs:
         if not self._claim(jid):
             return
         if this_task().stop.is_set():  # Stopped before its call began
-            self._done(jid, None, StoppedError(f"task {jid} was stopped"))
+            self._done(jid, None, StoppedError("the task was stopped"))
             return
         try:
             result, error = fn(*args), None
@@ -476,7 +476,7 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
         await _areport(events, jid, None, e)
         return
     if task is None:
-        await _areport(events, jid, None, StoppedError(f"task {jid} was cancelled"))
+        await _areport(events, jid, None, StoppedError("the task was cancelled"))
         return
     running.follow(jid, task)
     try:
@@ -535,7 +535,7 @@ def _report(
     try:
         events.send((DONE, jid, result, _noted(error)))
     except Exception as e:  # The result or the error does not pickle
-        events.send((DONE, jid, None, _unpicklable(jid, e)))
+        events.send((DONE, jid, None, _unpicklable(e)))
 
 
 async def _areport(
@@ -545,7 +545,7 @@ async def _areport(
     try:
         await events.asend((DONE, jid, result, _noted(error)))
     except Exception as e:
-        await events.asend((DONE, jid, None, _unpicklable(jid, e)))
+        await events.asend((DONE, jid, None, _unpicklable(e)))
 
 
 def _noted(error: BaseException | None) -> BaseException | None:
@@ -556,5 +556,5 @@ def _noted(error: BaseException | None) -> BaseException | None:
     return error
 
 
-def _unpicklable(jid: int, e: Exception) -> RuntimeError:
-    return RuntimeError(f"task {jid} ended unpicklable: {e!r}")
+def _unpicklable(e: Exception) -> RuntimeError:
+    return RuntimeError(f"the task ended unpicklable: {e!r}")

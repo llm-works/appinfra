@@ -227,7 +227,23 @@ def reported(events: MagicMock) -> list[tuple[Any, ...]]:
     return [(jid, result, type(error)) for _, jid, result, error in sent]
 
 
+def messages(events: MagicMock) -> list[str]:
+    """The messages of the errors sent so far."""
+    sent = [c.args[0] for c in events.send.call_args_list]
+    return [str(error) for _, _, _, error in sent if error is not None]
+
+
 class TestSyncJobs:
+    def test_its_errors_name_no_id(self) -> None:
+        """The job's id is the scheduler's, not its Task's: the errors its
+        Task ends with leave it out."""
+        sync, running, events, _ = sync_jobs()
+        sync.start((7, MagicMock(), (), None, None))
+        assert sync.drop(7)
+        sync.start((8, MagicMock(), (), None, None))
+        call_of(running, stop_set=True)
+        assert messages(events) == ["the task was cancelled", "the task was stopped"]
+
     def test_a_jobs_call_reports_its_result(self) -> None:
         sync, running, events, _ = sync_jobs()
         sync.start((7, len, ("ab",), None, None))
