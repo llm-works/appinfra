@@ -13,6 +13,8 @@ from types import TracebackType
 from typing import Any
 
 from .chan import Chan
+from .core.base import _Runtime
+from .core.child import _ChildRuntime
 from .core.loop import was_killed
 from .core.task import Spawner, Target, Task, TaskContext, TaskDone, _running
 from .deadline import _deadline, _left
@@ -24,12 +26,12 @@ class Scope:
     """Tasks that do not outlive their owner: close(), or leaving its ``with``
     block, stops every task still running and waits for each to end.
 
-    A task's failure stays with it: the others run on, and the scope keeps no
+    What one of its tasks spawns through this_task() is in the scope too. A
+    task's failure stays with it: the others run on, and the scope keeps no
     outcome. It keeps a task only while it runs, so it suits work that keeps
-    coming, such as a task per connection. Each task is the spawner's own. On
-    this_task(), or with an owner, a stop of that task cancels them, whichever
-    task spawned them, and close() still waits. Without either there is no
-    owner, and only close() stops them together.
+    coming, such as a task per connection. On this_task(), or with an owner,
+    a stop of that task cancels every task of the scope, and close() still
+    waits. Without either there is no owner, and only close() stops them.
 
     Example:
         with Scope(this_task()) as scope:
@@ -45,9 +47,10 @@ class Scope:
         timeout: float | None = None,
         owner: TaskContext | None = None,
     ) -> None:
-        """A scope on *spawner* (a Runtime, this_task() or a Scheduler); *name*
-        is the default name of its tasks. Leaving the ``with`` block waits up to
-        *timeout* seconds, for ever if None, then kills what is left.
+        """A scope on *spawner*: a Runtime, this_task(), a Scheduler, or a Scope
+        to nest it in. *name* is the default name of its tasks. Leaving the
+        ``with`` block waits up to *timeout* seconds, for ever if None, then
+        kills what is left.
 
         Args:
             owner: The task whose stop stops the tasks, as this_task(), if not
@@ -63,7 +66,10 @@ class Scope:
                 "a Pool waits inside spawn(): put it in front, Pool(scope, limit), "
                 "or pass on=scope to its spawn()"
             )
-        self._spawn = spawner.spawn
+        # this_task(): what that task spawns through, its runtime or its scope
+        self._on = spawner
+        if isinstance(spawner, TaskContext) and spawner._spawner is not None:
+            self._on = spawner._spawner
         self._name = name
         self._timeout = timeout
         # Held across a spawn, and taken as a close begins: no spawn straddles
@@ -104,6 +110,20 @@ class Scope:
             RuntimeError: Once the scope is closing.
             StoppedError: Once its owner was stopped, or has ended.
         """
+        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+    ) -> Task:
+        """spawn(), for a task whose this_task() spawns through *spawner*: the
+        scope, or one nested in it."""
         with self._gate:
             if self._closed:
                 raise RuntimeError("the scope is closed: it takes no more tasks")
@@ -111,14 +131,15 @@ class Scope:
                 raise StoppedError(
                     "the scope's owner is stopped: it takes no more tasks"
                 )
-            task = self._spawn(
-                fn,
-                *args,
-                name=name or self._name,
-                done=done,
-                target=target,
-                derive_lg=derive_lg,
-            )
+            name = name or self._name
+            if isinstance(self._on, _Runtime | _ChildRuntime | Scope):
+                task = self._on._spawn_for(
+                    spawner, fn, args, name, done, target, derive_lg
+                )
+            else:  # a Scheduler: its job is in another process, and spawns there
+                task = self._on.spawn(
+                    fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
+                )
             with self._lock:
                 self._live[task.id] = task
                 if self._owner is not None and self._unwatch is None:

@@ -16,8 +16,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
   operations and completes one; a `Chan` handed to a process task crosses into it
 - **Groups, scopes and pools**, built on the above: a `Group` waits for tasks spawned together,
-  at most so many at once; a `Scope` holds tasks that end with their owner; a `Pool` is a gate
-  in front of anything that spawns, letting so many of its tasks run at once
+  at most so many at once; a `Scope` holds tasks that end with their owner, and the tasks those
+  spawn; a `Pool` is a gate in front of anything that spawns, letting so many of its tasks run at
+  once
 - **A scheduler**: a `Scheduler` runs jobs in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 
@@ -315,7 +316,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `stop` | the task's `StopSignal` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks only, which stop with the process task and are waited for as its call ends |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
@@ -908,7 +909,16 @@ each task, and the failure is seen in each task's end.
 
 `Scope(spawner, *, name=None, timeout=None, owner=None)` holds tasks that must not outlive their
 owner: `close()`, or leaving its `with` block, stops every task still running and waits for each
-to end. The spawner is a `Runtime`, `this_task()` or a `Scheduler`.
+to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler` or another `Scope`.
+
+What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at
+any depth. A spawn on the runtime itself, `rt.spawn()`, or through a `Pool` or a `Scheduler` made
+on it, is in no scope: that is how a task starts one that outlives the scope. The tasks of a scope
+are not tied to each other: one that is cancelled, fails or ends leaves those it spawned running.
+
+A scope made on another, or on `this_task()` in a task of another, is nested in it: its tasks are
+the outer scope's as well, which stops them and waits for them. Closing the nested one leaves the
+outer scope's other tasks running.
 
 A scope with an owner is stopped with it: once the owner is cancelled or ends, every task of the
 scope is cancelled, whichever task spawned it. The owner is the task whose `this_task()` the scope
@@ -932,7 +942,12 @@ def serve(listener: Listener) -> None:
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and
   `StoppedError` once its owner was stopped or has ended. It never waits, so a spawn racing a
   close is either refused or its task is waited for by the close, and one racing the owner's stop
-  is refused or its task is cancelled
+  is refused or its task is cancelled. In one of its tasks, `this_task().spawn()` is refused the
+  same way
+- `name` is the name of each task spawned without one, also by the scope's tasks
+- a process task's child spawns on a runtime of its own: what it spawns stops with the process
+  task, and a scope in the parent lists the process task alone. What a `Scheduler` job spawns is
+  its worker's, and in no scope of the parent. A scope made in the child holds the child's tasks
 - a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
   pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
   comes first, then the scope spawns; a call whose turn comes once the scope has closed is
