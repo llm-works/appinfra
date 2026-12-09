@@ -69,10 +69,26 @@ while it runs.
 
 | Flag | What it sets |
 |------|--------------|
-| `-j`, `--jobs` | jobs to run; past the workers, they queue |
+| `-j`, `--jobs` | jobs to run; past the scheduler's slots, a `Pool` in front holds them |
 | `-s`, `--seconds` | CPU seconds each job burns |
 | `-l trace` | every scheduling decision, logged on `runtime/sched` |
 
 ```bash
 python scheduler.py -j 64 -s 2
+```
+
+## `subjobs.py`
+
+One coroutine, a job in a worker, spawns CPU-bound functions with `Target.GLOBAL` and awaits
+them: each is a job of the same `Scheduler`, on a worker of its own, so the cores work at once
+while the coroutine waits.
+
+| Flag | What it sets |
+|------|--------------|
+| `-n`, `--sub-jobs` | sub-jobs to spawn, and the workers the scheduler may start |
+| `-s`, `--seconds` | CPU seconds each sub-job burns |
+| `-l trace` | every scheduling decision, logged on `runtime/sched` |
+
+```bash
+python subjobs.py -n 10 -s 5
 ```

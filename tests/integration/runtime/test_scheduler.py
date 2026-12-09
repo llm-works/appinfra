@@ -26,6 +26,7 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Config,
+    NoSlotError,
     NotRunningError,
     Pool,
     ProcessExitError,
@@ -65,6 +66,20 @@ def rt() -> Iterator[Runtime]:
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(**kwargs))
+
+
+class OneAtATime(SchedulerPolicy):
+    """Places a job on a worker that runs none: with a slot to spare, a second
+    job is taken and waits in the queue."""
+
+    def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+        idle = [w for w in load.shared if w.ready and w.busy == 0]
+        return idle[0].id if idle else None
+
+
+def one_at_a_time(rt: Runtime) -> Scheduler:
+    """One worker that runs one job; a second one waits in the queue."""
+    return Scheduler(rt, OneAtATime(max_workers=1, sync_slots=2))
 
 
 # -- jobs: module level, so a worker imports them -----------------------------
@@ -170,7 +185,7 @@ def spins(report: Chan[int]) -> None:
 
 def makes_a_scheduler(rt: Runtime, made: Chan[Scheduler]) -> None:
     """In a task: make a scheduler, hand it over, then wait to be stopped."""
-    made.send(Scheduler(rt, SchedulerPolicy(max_workers=1)), timeout=DUE)
+    made.send(one_at_a_time(rt), timeout=DUE)
     this_task().stop.wait(DUE)
 
 
@@ -325,8 +340,8 @@ class TestPlacement:
         for t in tasks:
             t.wait(DUE)
 
-    def test_a_job_waits_while_every_worker_is_full(self, rt: Runtime) -> None:
-        sched = scheduler(rt, max_workers=1)
+    def test_a_job_with_a_slot_waits_for_a_worker_to_take_it(self, rt: Runtime) -> None:
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
@@ -335,6 +350,39 @@ class TestPlacement:
         until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
         gate.close()
         assert second.wait(DUE) == first.wait(DUE)
+
+    def test_a_job_is_refused_while_every_slot_is_taken(self, rt: Runtime) -> None:
+        """One worker with one sync slot: a second job is refused, not held,
+        an async one has slots of its own, and the slot is free again once
+        the first job has ended."""
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        first = sched.spawn(held, report, gate)
+        drain(report, 1)
+        with pytest.raises(NoSlotError, match="1 sync slots are all taken"):
+            sched.spawn(pid)
+        assert sched.spawn(apid).wait(DUE)
+        gate.close()
+        first.wait(DUE)
+        until(lambda: sched._taken[SchedulerLane.SYNC] == 0)  # Private: its count
+        assert sched.spawn(pid).wait(DUE)
+
+    def test_an_isolated_job_takes_no_slot(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        first = sched.spawn(held, report, gate)
+        drain(report, 1)
+        assert sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
+        gate.close()
+        first.wait(DUE)
+
+    def test_a_pool_in_front_waits_for_the_slot(self, rt: Runtime) -> None:
+        sched = scheduler(rt, max_workers=1)
+        pool = Pool(sched, limit=1)
+        tasks = [pool.spawn(pid) for _ in range(5)]
+        assert len({t.wait(DUE) for t in tasks}) == 1
 
 
 def dedicated(sched: Scheduler) -> list[Any]:
@@ -803,7 +851,7 @@ class NoWorkerStarts(Scheduler):
 
 class TestCancel:
     def test_a_queued_job_cancelled_never_runs(self, rt: Runtime) -> None:
-        sched = scheduler(rt, max_workers=1)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
@@ -831,7 +879,7 @@ class TestCancel:
 
     def test_a_queued_job_killed_never_runs(self, rt: Runtime) -> None:
         """No worker has it: it ends at once, as a cancelled one does."""
-        sched = scheduler(rt, max_workers=1)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
@@ -971,7 +1019,7 @@ class TestStop:
         """shutdown() has closed the runtime to new tasks and stopped no task
         yet: a queued job's worker cannot start. That is the stop, not a
         failure of the scheduler: the job ends as stopped, and nothing is logged."""
-        sched = scheduler(rt, max_workers=1)
+        sched = one_at_a_time(rt)
         warned: list[str] = []
         monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
         report: Chan[int] = Chan(None)
@@ -999,16 +1047,22 @@ class TestStop:
         warned: list[str] = []
         monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
 
-        spawn = rt.spawn
+        spawn_for = rt._spawn_for  # Private: what the scheduler spawns through
 
         def refuses_workers(
-            fn: Any, *args: Any, target: Target | None = None, **kw: Any
+            spawner: Any,
+            fn: Any,
+            args: Any,
+            name: Any,
+            done: Any,
+            target: Any,
+            *rest: Any,
         ) -> Any:
             if target is Target.ISOLATED:  # a worker: refused as by a shutdown
                 raise NotRunningError("runtime is not running")
-            return spawn(fn, *args, target=target, **kw)
+            return spawn_for(spawner, fn, args, name, done, target, *rest)
 
-        monkeypatch.setattr(rt, "spawn", refuses_workers)
+        monkeypatch.setattr(rt, "_spawn_for", refuses_workers)
         with pytest.raises(StoppedError):  # its own worker: started by _submit() alone
             sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
         assert "scheduler failed" not in warned
@@ -1120,7 +1174,7 @@ class TestStop:
                     raise ValueError("place failed")
                 return super().place(lane, load)
 
-        sched = Scheduler(rt, PlaceFails(max_workers=2))
+        sched = Scheduler(rt, PlaceFails(max_workers=2, sync_slots=2))
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         returning = sched.spawn(until_stopped, report)

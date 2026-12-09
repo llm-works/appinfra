@@ -11,6 +11,7 @@ import functools
 import inspect
 import itertools
 import pickle
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -22,9 +23,9 @@ from ..chan.chan import _copied
 from ..core.args import _lg_suffix, _task_target
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
-from ..core.task import Target, Task, TaskDone, _running, this_task
+from ..core.task import Spawner, Target, Task, TaskDone, _running, this_task
 from ..core.uninterrupted import uninterrupted
-from ..errors import NotRunningError, StoppedError
+from ..errors import NoSlotError, NotRunningError, StoppedError
 from ..stop import StopSignal
 from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
@@ -75,13 +76,17 @@ class Scheduler:
     """Runs jobs in worker processes, placed and scaled by a Policy.
 
     spawn() returns a Task at once; the job's function and arguments are
-    pickled to its worker. It has no stop of its own: it stops with its
-    runtime, or with the task that made it. A job no worker has yet fails
-    then, and a running one ends its Task once its function has.
+    pickled to its worker. It takes as many jobs as its workers have slots
+    for, and refuses one more with NoSlotError: a Pool in front waits for a
+    slot. A job's own spawn() with a target other than LOCAL is a job here
+    too. It has no stop of its own: it stops with its runtime, or with the
+    task that made it. A job no worker has yet fails then, and a running one
+    ends its Task once its function has.
 
     Example:
-        sched = Scheduler(rt)  # or Scheduler(rt, Policy(max_workers=8))
-        tasks = [sched.spawn(render, path) for path in paths]
+        policy = Policy(max_workers=8)
+        pool = Pool(Scheduler(rt, policy), policy.max_workers * policy.sync_slots)
+        tasks = [pool.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
     """
 
@@ -113,6 +118,10 @@ class Scheduler:
         # From the workers: READY, DONE, and each worker's own TaskDone
         self._events: Chan[Any] = Chan(None)
         self._queued: dict[Lane, deque[_Job]] = {lane: deque() for lane in Lane}
+        # Jobs taken and not ended, per lane, against the slots its workers
+        # can have at most: spawn() refuses one more (_take())
+        self._taken = dict.fromkeys(Lane, 0)
+        self._taking = threading.Lock()
         self._jobs: dict[int, _Job] = {}
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
@@ -156,17 +165,57 @@ class Scheduler:
         Raises:
             TypeError: If *fn* cannot be pickled by name.
             ValueError: If *target* is LOCAL.
+            NoSlotError: If every slot of the job's lane is taken.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
+        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """spawn(); a job's own spawn, from its worker, gives its Task's id as *task_id*."""
+        # *spawner* is not used: a job's Task spawns nothing
         if self._stopped():
             raise NotRunningError("the scheduler is stopped")
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         job = _Job(next(self._job_ids), fn, args, lane, isolated, suffix)
-        task = self._rt.spawn(self._run, job, name=name, done=done)
+        rt = self._rt
+        self._take(job, 1)
+        try:
+            task = rt._spawn_for(rt, self._run, (job,), name, done, None, None, task_id)
+        except BaseException:
+            self._take(job, -1)
+            raise
+        # Its slot goes back as a Pool's does, and before one's: once its
+        # call has ended, which for a lost job is when its function returns
+        task._when_returned(functools.partial(self._take, job, -1))
         task.on_end(functools.partial(self._task_ended, task, job.id))
         return task
+
+    def _take(self, job: _Job, count: int) -> None:
+        """Count *job* in its lane's slots, or out (-1): NoSlotError if none is free."""
+        if job.process:  # on a worker of its own: it takes none
+            return
+        lane, policy = job.lane, self._policy
+        limit = policy.max_workers * policy.slots()[lane]
+        with self._taking:
+            if count > 0 and self._taken[lane] >= limit:
+                raise NoSlotError(
+                    f"the scheduler's {limit} {lane.value} slots are all taken: "
+                    "spawn through a Pool, which waits for one, or raise the "
+                    "policy's slots or max_workers"
+                )
+            self._taken[lane] += count
 
     def _task_ended(self, task: Task, jid: int, _: TaskDone) -> None:
         """*task*, job *jid*'s, ended, on any thread: one that was lost is the
@@ -392,20 +441,14 @@ class Scheduler:
         dedicated: bool,
     ) -> Task:
         """Spawn worker *wid*'s process task on the scheduler's runtime."""
+        # The scheduler is its spawner: what a job there spawns with a target
+        # other than LOCAL is a job here (_spawn_for())
+        events, hooks = self._events, self._hooks
+        args = (wid, async_lane, control, events, async_slots, hooks, dedicated)
+        name, lg = f"{self._name}-worker-{wid}", f"worker-{wid}"
         try:
-            return self._rt.spawn(
-                self._worker,
-                wid,
-                async_lane,
-                control,
-                self._events,
-                async_slots,
-                self._hooks,
-                dedicated,
-                name=f"{self._name}-worker-{wid}",
-                target=Target.ISOLATED,
-                done=self._events,
-                derive_lg=f"worker-{wid}",
+            return self._rt._spawn_for(
+                self, self._worker, args, name, events, Target.ISOLATED, lg
             )
         except NotRunningError as e:  # only this refusal is the runtime shutting down
             raise _RuntimeClosingError from e

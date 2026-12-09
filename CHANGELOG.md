@@ -49,7 +49,9 @@ For API stability guarantees and deprecation policy, see
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(target=Target.ISOLATED)` gives a job a worker of its own, outside
-  `max_workers`; `SchedulerHooks` are called in each worker, before its first job and after its
+  `max_workers`; a job's own `GLOBAL` or `ISOLATED` spawn is a job of its scheduler; `spawn()`
+  raises `NoSlotError` once every slot is taken, and a `Pool` in front waits; `SchedulerHooks`
+  are called in each worker, before its first job and after its
   last), `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where
   the spawner puts it, `ISOLATED` in a process of its own; asked for in a process task, a
   `GLOBAL` or `ISOLATED` task is spawned by the main runtime and outlives that process, unless

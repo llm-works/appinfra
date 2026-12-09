@@ -27,7 +27,13 @@ from .core.task import (
     this_task,
 )
 from .core.uninterrupted import uninterrupted
-from .errors import NotRunningError, ProcessExitError, StoppedError, TaskLostError
+from .errors import (
+    NoSlotError,
+    NotRunningError,
+    ProcessExitError,
+    StoppedError,
+    TaskLostError,
+)
 from .factory import Factory
 from .group import Group
 from .lazy import Lazy
@@ -67,6 +73,7 @@ __all__ = [
     "StopSignal",
     "WorkerInfo",
     "WorkerLoad",
+    "NoSlotError",
     "NotRunningError",
     "ProcessExitError",
     "Spawner",

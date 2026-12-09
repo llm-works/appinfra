@@ -19,7 +19,7 @@ from ..stop import StopSignal
 from .args import _check_has_result, _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .ids import TaskIds
-from .remote import Packed, RemoteTasks, packed
+from .remote import Packed, RemoteTasks, _RemoteTask, packed
 from .task import Spawner, Target, Task, TaskDone, _Task
 
 
@@ -87,6 +87,13 @@ class _InChildRuntime(_Runtime):
         if not isinstance(fn, Packed):
             return super()._task_for(task_id, name, fn, args, stop, target, derive_lg)
         return self._remote.task(task_id, stop, name, fn, target, derive_lg)
+
+    def _kill(self, t: _Task) -> None:
+        """_Runtime._kill(); a remote task is killed, and lost, by the main runtime."""
+        if isinstance(t, _RemoteTask):  # how it runs there is not known here
+            t.hard_stop()
+        else:
+            super()._kill(t)
 
     def cancel_tasks(self) -> None:
         """The process task was stopped: stop every task of this runtime."""
