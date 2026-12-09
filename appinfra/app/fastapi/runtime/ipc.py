@@ -17,7 +17,7 @@ from typing import Any
 
 from ....runtime import Chan
 from ....runtime.chan import ClosedError
-from ....runtime.current import _current_stop
+from ....runtime.core.task import _current_stop
 from ..config.ipc import IPCConfig
 
 #: What server.requests carries: a request, and the Chan its reply comes back on

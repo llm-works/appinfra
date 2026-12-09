@@ -408,5 +408,5 @@ def _outcome(answer: Decoded) -> Any:
     if answer.error is not None:
         raise answer.error
     if answer.cancelled:
-        raise StoppedError("task stopped")
+        raise StoppedError("stopped while waiting")
     return answer.value

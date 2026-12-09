@@ -217,7 +217,7 @@ class _ChildControls:
         self._stop = stop
         # What cancels the child's tasks once the stop is set: the child's
         # main sets it (at_child_stop())
-        self.stopped: Callable[[], None] | None = None
+        self.on_stop: Callable[[], None] | None = None
         self._lock = threading.Lock()  # guards _asks and _ended
         self._asks: dict[int, Asked] = {}
         self._seqs = itertools.count(1)
@@ -226,7 +226,7 @@ class _ChildControls:
     def control(self, frame: Control) -> None:
         """Stop the task on a Stop; hand an Answer to its Ask."""
         if isinstance(frame, Stop):
-            self._stopped()
+            self._stop_task()
         elif isinstance(frame, Answer):
             with self._lock:
                 asked = self._asks.pop(frame.seq, None)
@@ -240,14 +240,14 @@ class _ChildControls:
             asks, self._asks = self._asks, {}
         for asked in asks.values():
             asked.settle(None)
-        self._stopped()
+        self._stop_task()
 
-    def _stopped(self) -> None:
+    def _stop_task(self) -> None:
         """Set the stop, then cancel the child's tasks."""
         self._stop.set()
-        stopped = self.stopped
-        if stopped is not None:
-            stopped()
+        on_stop = self.on_stop
+        if on_stop is not None:
+            on_stop()
 
     def ask(self, endpoint: Endpoint, op: str, value: Any) -> Asked:
         """Send an Ask of *op* with *value*; ClosedError if the link has ended."""
@@ -306,7 +306,7 @@ def at_child_stop(fn: Callable[[], None]) -> None:
     is told to stop, by a Stop or the link's end."""
     controls = _Child.controls
     assert controls is not None  # open_child() made it
-    controls.stopped = fn
+    controls.on_stop = fn
 
 
 def ask(op: str, value: Any = None) -> Any:

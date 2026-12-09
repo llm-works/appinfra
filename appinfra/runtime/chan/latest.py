@@ -195,7 +195,7 @@ class Latest(Generic[T]):
 def _check(waiter: Waiter) -> None:
     """Raise the error *waiter*'s wait ended on, if any; a close is read anew."""
     if waiter.outcome is Outcome.STOPPED:
-        raise StoppedError("task stopped")
+        raise StoppedError("stopped while waiting")
     if waiter.outcome is Outcome.TIMEOUT:
         raise TimeoutError("no such value yet")
 

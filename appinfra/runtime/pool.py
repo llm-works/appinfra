@@ -11,8 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.task import Spawner, Target, Task, TaskDone
-from .current import _current_stop
+from .core.task import Spawner, Target, Task, TaskDone, _current_stop
 
 
 class Pool:

@@ -16,7 +16,13 @@ import pytest
 
 import appinfra.runtime.chan.correlator as correlator_module
 import appinfra.runtime.deadline as deadline_module
-from appinfra.runtime import Chan, ChanClosedError, ChanResponseError, Correlator
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ChanResponseError,
+    Correlator,
+    StoppedError,
+)
 
 
 @dataclass(frozen=True)
@@ -171,26 +177,29 @@ class TestClose:
 
 
 class _ArrivesAsTheWaitEnds(Chan[Any]):
-    """A route whose wait times out just as *late* lands on it."""
+    """A route whose wait ends with *error* just as *late* lands on it."""
 
     late: list[Any] = []
+    error: type[Exception] = TimeoutError
 
-    def recv(self, timeout: float | None = None) -> Any:
+    def recv(self, timeout: float | None = None, *, stop: Any = None) -> Any:
         if timeout != 0 and self.late:
             self.send(self.late.pop(), timeout=0)
-            raise TimeoutError("channel not ready")
-        return super().recv(timeout)
+            raise self.error
+        return super().recv(timeout, stop=stop)
 
 
-@pytest.fixture
-def late(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+@pytest.fixture(params=[TimeoutError, StoppedError])
+def late(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> list[Any]:
     monkeypatch.setattr(correlator_module, "Chan", _ArrivesAsTheWaitEnds)
     monkeypatch.setattr(_ArrivesAsTheWaitEnds, "late", [])
+    monkeypatch.setattr(_ArrivesAsTheWaitEnds, "error", request.param)
     return _ArrivesAsTheWaitEnds.late
 
 
 class TestArrivingAsTheWaitEnds:
-    """A message on the route as its wait times out is the call's, not lost."""
+    """A message on the route as its wait times out, or is stopped, is the
+    call's, not lost."""
 
     def test_a_reply_is_returned(self, peer: Peer, late: list[Any]) -> None:
         c = _correlator(peer)

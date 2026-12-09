@@ -16,6 +16,7 @@ from .chan import Chan
 from .core.loop import was_killed
 from .core.task import Spawner, Target, Task, TaskContext, TaskDone, _running
 from .deadline import _deadline, _left
+from .errors import StoppedError
 from .pool import Pool
 
 
@@ -55,6 +56,7 @@ class Scope:
         Raises:
             TypeError: For a Pool, whose spawn() waits: it goes in front,
                 Pool(scope, limit), or spawns onto the scope with on=.
+            RuntimeError: For an owner made by hand, not a task's this_task().
         """
         if isinstance(spawner, Pool):
             raise TypeError(
@@ -71,12 +73,14 @@ class Scope:
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
-        # The owner was stopped: a task spawned since is cancelled; under _lock
-        self._stopped = False
-        # Last: the owner's stop may come at once
         if owner is None and isinstance(spawner, TaskContext):
             owner = spawner
-        self._unwatch = _noop if owner is None else owner._on_stop(self._owner_stopped)
+        if owner is not None and owner._post is None:
+            raise RuntimeError("no runtime hears the owner's stop: it was made by hand")
+        self._owner = owner
+        # Ends the wait on the owner's stop; None while no task runs, so that
+        # the owner does not keep a scope left open; under _lock
+        self._unwatch: Callable[[], None] | None = None
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -98,10 +102,15 @@ class Scope:
 
         Raises:
             RuntimeError: Once the scope is closing.
+            StoppedError: Once its owner was stopped, or has ended.
         """
         with self._gate:
             if self._closed:
                 raise RuntimeError("the scope is closed: it takes no more tasks")
+            if self._owner is not None and self._owner.stop.is_set():
+                raise StoppedError(
+                    "the scope's owner is stopped: it takes no more tasks"
+                )
             task = self._spawn(
                 fn,
                 *args,
@@ -112,11 +121,13 @@ class Scope:
             )
             with self._lock:
                 self._live[task.id] = task
-                stopped = self._stopped
+                if self._owner is not None and self._unwatch is None:
+                    self._unwatch = self._owner._on_stop(self._owner_stopped)
         # Dropped once marked ended, not as it ends: a close in between still
         # joins it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        if stopped:
+        # A stop meanwhile. Once it is in _live: one set later finds it there
+        if self._owner is not None and self._owner.stop.is_set():
             task.cancel()
         return task
 
@@ -124,8 +135,6 @@ class Scope:
         """rt-io: the owner was stopped, or has ended: cancel every task."""
         # Not the gate: the spawn that holds it may wait for rt-io. A task it
         # adds after this is cancelled by it
-        with self._lock:
-            self._stopped = True
         for task in self.tasks:
             task.cancel()
 
@@ -187,7 +196,6 @@ class Scope:
         RuntimeError from one of them: it cannot wait for itself."""
         with self._gate:  # a spawn under way has added its task by now
             self._closed = True
-        self._unwatch()
         tasks = self.tasks
         for task in tasks:
             task.cancel()
@@ -258,7 +266,6 @@ class Scope:
         """A task's end hook: drop it; neither blocks nor raises."""
         with self._lock:
             self._live.pop(task.id, None)
-
-
-def _noop() -> None:
-    """The unwatch of a scope with no owner."""
+            if not self._live and self._unwatch is not None:
+                self._unwatch()
+                self._unwatch = None

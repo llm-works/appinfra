@@ -14,7 +14,7 @@ from typing import Any
 
 from ....log import Logger
 from ....runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
-from ....runtime.current import _current_stop
+from ....runtime.core.task import _current_stop
 from ..errors import StartError, StartTimeoutError
 
 # Seconds a cancelled watcher is given to end: it wakes at once, this bounds a hung one
@@ -86,11 +86,12 @@ class Supervisor:
             StartError: If it ended before it served, or stop() came first.
             StartTimeoutError: If it did not serve within *timeout* seconds; a
                 StartError, and a TimeoutError.
+            StoppedError: If the calling task is stopped; the run goes on.
         """
         events: Chan[Any] = Chan(None)
         self._run(events)
         try:
-            event = events.recv(timeout)
+            event = events.recv(timeout, stop=_current_stop())
         except TimeoutError:
             why = f"{self._name}: not serving after {timeout}s"
             raise StartTimeoutError(why) from None

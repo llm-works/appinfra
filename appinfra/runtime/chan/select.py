@@ -235,7 +235,7 @@ class _Select:
         """The completed case's position and value; raises how the wait ended."""
         fired = self.fired
         if fired is Outcome.STOPPED:
-            raise StoppedError("task stopped")
+            raise StoppedError("stopped while waiting")
         if fired is Outcome.TIMEOUT:
             raise TimeoutError("no case ready")
         entry = cast(_Entry, fired)

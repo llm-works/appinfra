@@ -283,6 +283,8 @@ class Server:
                 called while it started, or it did not serve in time
                 (StartTimeoutError, also a TimeoutError); the server is
                 stopped then
+            StoppedError: If the calling task is stopped while it started; the
+                server is stopped then
             RuntimeError: In a coroutine, before anything starts: run it with
                 asyncio.to_thread() there
         """

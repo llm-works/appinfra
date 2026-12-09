@@ -129,7 +129,9 @@ if __name__ == "__main__":
   (`__notes__`), so it survives a `done=` Chan in another process too; an outcome that does not
   survive a pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
 - `cancel()` and the runtime's shutdown tell the child, which sets its task's stop and cancels
-  the tasks it spawned; the parent going away does the same
+  the tasks it spawned; the parent process going away does the same. A `shutdown()` then kills a
+  child that does not comply, but a parent that was killed cannot: a child that does not look at
+  its stop, or waits on a `Chan` of its own without `stop=`, outlives it
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
   that way raises `StoppedError` instead
@@ -361,6 +363,8 @@ so its plain `await jobs.arecv()` ends all the same.
 
 - `set()` ends the waits on the signal and does nothing else. `cancel()` is what stops a task,
   and a `Scope` what stops several together
+- a wait for a slot, in a `Pool` or a `Group` with a limit, takes no `stop=`: it ends with the
+  calling task's stop by itself
 - a task's signal is also set as the task ends, so work it handed the signal to is told
 - a `StopSignal` made by hand, `StopSignal()`, ends a wait for another reason than the task's own
   stop, given to it as `stop=`
@@ -413,7 +417,7 @@ The first `settle()` or `fail()` is final; a later one is ignored.
 | `settle(value)` | settle with *value*, unless it is settled already. Never waits |
 | `fail(error)` | settle with *error*, which every wait raises, unless it is settled already. Never waits |
 | `is_settled()` | `True` once settled |
-| `wait(timeout=None)` | block until settled; return the value or raise the error. `TimeoutError` if it is not settled in time; with a *timeout* of 0 it answers at once |
+| `wait(timeout=None, *, stop=None)` | block until settled; return the value or raise the error. `TimeoutError` if it is not settled in time; with a *timeout* of 0 it answers at once |
 | `await promise` | the same in a coroutine, on any event loop; bounded with `asyncio.wait_for()` |
 
 A `Promise` is built on a `Chan` and behaves as one where the two meet:
@@ -590,8 +594,8 @@ a depth means: log it, alert, or slow its senders.
 
 | Thread code | Coroutine | Meaning |
 |-------------|-----------|---------|
-| `ch.send(v, timeout=None)` | `await ch.asend(v, timeout=None)` | send, waiting for room |
-| `ch.recv(timeout=None)` | `await ch.arecv(timeout=None)` | receive, waiting for a value |
+| `ch.send(v, timeout=None, *, stop=None)` | `await ch.asend(v, timeout=None, *, stop=None)` | send, waiting for room |
+| `ch.recv(timeout=None, *, stop=None)` | `await ch.arecv(timeout=None, *, stop=None)` | receive, waiting for a value |
 | `for v in ch:` | `async for v in ch:` | receive until closed and drained |
 | `ch.close()` | | end the channel |
 | `len(ch)` | | values waiting to be received |
@@ -697,8 +701,8 @@ load.wait(lambda n: n < 5, timeout=10.0)  # 3
 |--------|---------|
 | `get()` | the value now |
 | `set(value)` | replace the value and wake every reader; ignored once closed |
-| `wait(until, timeout=None)` | block until `until(value)` is true; return that value |
-| `await latest.awaited(until, timeout=None)` | the same in a coroutine, on any event loop |
+| `wait(until, timeout=None, *, stop=None)` | block until `until(value)` is true; return that value |
+| `await latest.awaited(until, timeout=None, *, stop=None)` | the same in a coroutine, on any event loop |
 | `follow(chan)` | have each value received from *chan* set it, and the end of *chan* close it; returns a function that ends the following |
 | `close()`, `is_closed()` | keep the value for good; whether it is |
 
@@ -771,8 +775,8 @@ result = reply.recv(timeout=5.0)
 
 ## Request and reply
 
-`chan.call(make, timeout=None)` sends a request and waits for its answer. It builds a
-`ChanReply`, the request's return address, and sends `make(reply)`: the request, carrying it.
+`chan.call(make, timeout=None, *, stop=None)` sends a request and waits for its answer. It builds
+a `ChanReply`, the request's return address, and sends `make(reply)`: the request, carrying it.
 The task that handles the request answers through it, once.
 
 ```python
@@ -852,7 +856,8 @@ c.send(answer_to(request))
   variable
 - `close()` fails the waiting calls and any after with `ChanClosedError`, drops later arrivals,
   and lets `recv()` drain the inbox first; the transport stays the caller's
-- the waits take no `stop=`: a timeout or `close()` ends them, not a stop of the waiting task
+- `submit()`, `stream()` and `recv()` take `stop=`, as a Chan wait does; it does not reach the
+  transport's send
 
 ## Group
 
@@ -920,10 +925,10 @@ def serve(listener: Listener) -> None:
 ```
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
-  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing. It never
-  waits, so a spawn racing a close is either refused or its task is waited for by the close. A
-  task spawned once the owner is stopped is cancelled at once: its function may have begun by
-  then, and sees its stop; one that has not is never called
+  spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and
+  `StoppedError` once its owner was stopped or has ended. It never waits, so a spawn racing a
+  close is either refused or its task is waited for by the close, and one racing the owner's stop
+  is refused or its task is cancelled
 - a `Pool` bounds a scope from in front of it: `Pool(scope, 8).spawn(handle, conn)`, or one
   pool shared by several scopes, `pool.spawn(handle, conn, on=scope)`. The wait for a slot
   comes first, then the scope spawns; a call whose turn comes once the scope has closed is
@@ -1134,7 +1139,9 @@ MONITOR: ContextVar[Chan[Check]] = ContextVar("monitor")
 
 
 def monitor(checks: Chan[Check]) -> None:
-    for check in checks:  # until the worker stops
+    stop = this_task().stop
+    while True:
+        check = checks.recv(stop=stop)  # until the worker stops
         ...
 
 

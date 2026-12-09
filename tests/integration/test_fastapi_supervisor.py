@@ -168,6 +168,16 @@ class TestStart:
         supervisor.stop(DUE)
         assert not supervisor.running
 
+    def test_a_stop_of_the_starting_task_ends_the_start(self, rt: Runtime) -> None:
+        supervisor, runs = _supervisor(rt, [SILENT])
+        starting = rt.spawn(supervisor.start, DUE * 3)
+        assert runs.launched.recv(DUE) == SILENT
+        try:
+            with pytest.raises(StoppedError):
+                starting.cancel().wait(DUE)
+        finally:
+            supervisor.stop(DUE)
+
     def test_a_stop_first_starts_no_run(self, rt: Runtime) -> None:
         supervisor, runs = _supervisor(rt, [8001])
         supervisor.stop(DUE)

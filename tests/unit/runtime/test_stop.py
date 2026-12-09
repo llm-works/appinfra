@@ -14,6 +14,7 @@ from appinfra.runtime import (
     Chan,
     ChanRecv,
     ChanReply,
+    Correlator,
     Latest,
     Promise,
     StoppedError,
@@ -100,15 +101,32 @@ class TestWakes:
         assert [waiter.wakes for waiter in waiters] == [1, 1, 1]
 
 
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 5.0
+
+
+def correlator() -> Correlator[int]:
+    """A Correlator on a transport that takes each message and brings none."""
+    return Correlator(
+        lambda message, timeout: None,
+        key=lambda message: message,
+        failed=lambda message: False,
+        final=lambda message: True,
+    )
+
+
 # Every wait that takes a stop, each on something that never comes
 WAITS: dict[str, Callable[[StopSignal], Any]] = {
-    "send": lambda stop: Chan[int](0).send(1, stop=stop),
-    "recv": lambda stop: Chan[int](0).recv(stop=stop),
-    "call": lambda stop: Chan[Any](None).call(lambda reply: reply, stop=stop),
-    "select": lambda stop: select(ChanRecv(Chan[int](0)), stop=stop),
-    "promise": lambda stop: Promise[int]().wait(stop=stop),
-    "reply": lambda stop: ChanReply[int]().wait(stop=stop),
-    "latest": lambda stop: Latest(0).wait(bool, stop=stop),
+    "send": lambda stop: Chan[int](0).send(1, DUE, stop=stop),
+    "recv": lambda stop: Chan[int](0).recv(DUE, stop=stop),
+    "call": lambda stop: Chan[Any](None).call(lambda reply: reply, DUE, stop=stop),
+    "select": lambda stop: select(ChanRecv(Chan[int](0)), timeout=DUE, stop=stop),
+    "promise": lambda stop: Promise[int]().wait(DUE, stop=stop),
+    "reply": lambda stop: ChanReply[int]().wait(DUE, stop=stop),
+    "latest": lambda stop: Latest(0).wait(bool, DUE, stop=stop),
+    "correlator submit": lambda stop: correlator().submit(1, DUE, stop=stop),
+    "correlator stream": lambda stop: next(correlator().stream(1, DUE, stop=stop)),
+    "correlator recv": lambda stop: correlator().recv(DUE, stop=stop),
 }
 ASYNC_WAITS: dict[str, Callable[[StopSignal], Any]] = {
     "asend": lambda stop: Chan[int](0).asend(1, stop=stop),
@@ -124,7 +142,7 @@ class TestWaits:
     def test_a_signal_already_set_ends_it(self, wait: Callable[[StopSignal], Any]):
         signal = StopSignal()
         signal.set()
-        with pytest.raises(StoppedError):
+        with pytest.raises(StoppedError, match="stopped while waiting"):
             wait(signal)
 
     @pytest.mark.parametrize("wait", ASYNC_WAITS.values(), ids=ASYNC_WAITS)
@@ -135,8 +153,8 @@ class TestWaits:
             await asyncio.sleep(0)  # runs it up to its wait
             assert signal._latest is not None and signal._latest._waiters  # Private
             signal.set()
-            with pytest.raises(StoppedError):
-                await asyncio.wait_for(waiting, 5.0)  # the deadline is the failure path
+            with pytest.raises(StoppedError, match="stopped while waiting"):
+                await asyncio.wait_for(waiting, DUE)
 
         asyncio.run(stopped_while_waiting())
 

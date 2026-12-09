@@ -27,6 +27,7 @@ from appinfra.runtime import (
     ChanSend,
     Runtime,
     select,
+    this_task,
 )
 
 
@@ -222,7 +223,7 @@ def or_done(lg: Logger, rt: Runtime) -> None:
         """Send 0, 1, 2, ... until the task is cancelled."""
         i = 0
         while True:
-            out.send(i)
+            out.send(i, stop=this_task().stop)
             i += 1
 
     def read(source: Chan[int]) -> Iterator[int]:

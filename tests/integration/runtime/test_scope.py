@@ -7,7 +7,9 @@ and waits for each; a failure stays with its task; ended tasks are dropped."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
+import weakref
 from collections.abc import Iterator
 from typing import Any
 
@@ -27,6 +29,7 @@ from appinfra.runtime import (
     this_task,
 )
 from tests.helpers.lg import quiet_lg
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -448,17 +451,14 @@ class TestOwner:
         owning.cancel()
         assert task.wait(DUE) is True
 
-    def test_a_task_spawned_once_the_owner_stopped_is_stopped(
-        self, rt: Runtime
-    ) -> None:
+    def test_a_spawn_once_the_owner_stopped_is_refused(self, rt: Runtime) -> None:
         owning, context = an_owner(rt)
         scope = Scope(rt, owner=context)
-        (first,) = started(scope, 1)
         owning.cancel()
-        assert first.wait(DUE) is True  # the scope has heard of the stop
-        late = scope.spawn(parked, threading.Event())
-        assert late.join(DUE)  # cancelled as it was spawned, begun or not
-        assert late._t.stop.is_set()  # Private
+        entered = threading.Event()
+        with pytest.raises(StoppedError, match="owner"):
+            scope.spawn(parked, entered)
+        assert not entered.is_set()
 
     def test_the_owners_stop_never_blocks_rt_io_on_a_spawn(self, rt: Runtime) -> None:
         """A spawn may wait for rt-io, as one in a process task's child does
@@ -478,24 +478,60 @@ class TestOwner:
         assert io_ran == [True]
         assert late.join(DUE)
 
-    def test_a_closed_scope_no_longer_waits_on_its_owner(self, rt: Runtime) -> None:
-        release = threading.Event()
+    def test_an_owner_made_by_hand_is_refused(self, rt: Runtime) -> None:
+        """It belongs to no runtime that could hear its stop."""
+        fake = TaskContext(1, "fake", rt.lg, StopSignal())
+        with pytest.raises(RuntimeError, match="made by hand"):
+            Scope(rt, owner=fake)
+
+    @pytest.fixture
+    def busy(self, rt: Runtime) -> Iterator[TaskContext]:
+        """The context of a running task that does not wait on its own stop."""
         contexts: Chan[TaskContext] = Chan(1)
+        release = threading.Event()
 
         def owner() -> None:
             contexts.send(this_task())
-            release.wait(DUE)  # not on its stop: the scope alone waits on it
+            release.wait(DUE)
 
         rt.spawn(owner)
-        try:
-            context = contexts.recv(DUE)
-            scope = Scope(rt, owner=context)
-            latest = context.stop._latest  # Private: what the scope waits on
-            assert latest is not None and latest._waiters
-            assert scope.close(DUE)
-            assert not latest._waiters
-        finally:
-            release.set()
+        yield contexts.recv(DUE)
+        release.set()
+
+    def test_it_waits_on_its_owner_only_while_it_has_a_task(
+        self, rt: Runtime, busy: TaskContext
+    ) -> None:
+        def waits() -> int:
+            latest = busy.stop._latest  # Private: what a wait on the stop is in
+            return 0 if latest is None else len(latest._waiters)
+
+        scope = Scope(rt, owner=busy)
+        assert waits() == 0
+        first, second = started(scope, 2)
+        assert waits() == 1
+        assert first.cancel().join(DUE)
+        assert waits() == 1
+        assert second.cancel().join(DUE)
+        # The scope drops a task just after its join returns: polled
+        assert wait_until(lambda: waits() == 0, DUE)
+        started(scope, 1)
+        assert waits() == 1
+        assert scope.close(DUE)
+        assert wait_until(lambda: waits() == 0, DUE)
+
+    def test_one_left_open_is_freed_once_its_tasks_have_ended(
+        self, rt: Runtime, busy: TaskContext
+    ) -> None:
+        scope = Scope(rt, owner=busy)
+        freed = weakref.ref(scope)
+        assert scope.spawn(lambda: None).join(DUE)
+        del scope
+
+        def collected() -> bool:
+            gc.collect()
+            return freed() is None
+
+        assert wait_until(collected, DUE)
 
     def test_on_this_task_a_task_is_the_owners_whoever_spawns_it(
         self, rt: Runtime

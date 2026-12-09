@@ -93,6 +93,19 @@ def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> 
     assert child.held == {"is_alive": True, "kill": True}
 
 
+def test_an_interrupt_as_its_stop_is_set_still_kills_the_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl-C in the hard stop, raised once the child is sent its SIGKILL."""
+    task = process_task()
+    child = LockChecking(task)
+    task._process = child
+    monkeypatch.setattr(StopSignal, "set", MagicMock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        task.hard_stop()
+    assert "kill" in child.held
+
+
 def test_a_reaped_child_is_released_under_the_lock() -> None:
     task = process_task()
     child = LockChecking(task)

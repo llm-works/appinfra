@@ -12,8 +12,10 @@ from collections.abc import Callable, Hashable, Iterator
 from typing import Generic, TypeVar
 
 from ..deadline import _deadline, _left
+from ..errors import StoppedError
 from .chan import Chan, _check_valid
 from .errors import ClosedError, ResponseError
+from .waiter import StopLike
 
 M = TypeVar("M")
 
@@ -54,12 +56,15 @@ class Correlator(Generic[M]):
             with contextlib.suppress(ClosedError):
                 route.send(message, timeout=0)
 
-    def submit(self, request: M, timeout: float | None = None) -> M:
+    def submit(
+        self, request: M, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> M:
         """Send *request* and return the reply with its key; *timeout* bounds
         the send and the wait together.
 
         Raises:
             TimeoutError: No reply in time; one arriving later goes to recv().
+            StoppedError: If *stop* is set while waiting for the reply.
             ResponseError: The reply is a failure.
             ClosedError: The Correlator is closed, before or during the wait.
             ValueError: A call already waits on the request's key.
@@ -69,11 +74,13 @@ class Correlator(Generic[M]):
         key, route = self._enter(request)  # its key function's time counts too
         try:
             self._send(request, _left(deadline))
-            return self._wait(key, route, _left(deadline))
+            return self._wait(key, route, _left(deadline), stop)
         finally:
             self._leave(key, route)
 
-    def stream(self, request: M, timeout: float | None = None) -> Iterator[M]:
+    def stream(
+        self, request: M, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> Iterator[M]:
         """Send *request* and yield the chunks with its key, up to the final one.
 
         *timeout* bounds the send and the wait for each chunk. Nothing is sent
@@ -84,21 +91,22 @@ class Correlator(Generic[M]):
         try:
             self._send(request, timeout)
             while True:
-                chunk = self._wait(key, route, timeout)
+                chunk = self._wait(key, route, timeout, stop)
                 yield chunk
                 if self._final(chunk):
                     return
         finally:
             self._leave(key, route)
 
-    def recv(self, timeout: float | None = None) -> M:
+    def recv(self, timeout: float | None = None, *, stop: StopLike | None = None) -> M:
         """The next message no call waits on.
 
         Raises:
             TimeoutError: None in time.
+            StoppedError: If *stop* is set while waiting.
             ClosedError: Closed and drained.
         """
-        return self._inbox.recv(timeout)
+        return self._inbox.recv(timeout, stop=stop)
 
     def send(self, message: M, timeout: float | None = None) -> None:
         """Put *message* on the transport, a reply to the peer's request say."""
@@ -125,11 +133,17 @@ class Correlator(Generic[M]):
             self._routes[key] = route
             return key, route
 
-    def _wait(self, key: Hashable, route: Chan[M], timeout: float | None) -> M:
+    def _wait(
+        self,
+        key: Hashable,
+        route: Chan[M],
+        timeout: float | None,
+        stop: StopLike | None,
+    ) -> M:
         """The next message on *route*; ResponseError if it is a failure."""
         try:
-            return self._checked(route.recv(timeout))
-        except TimeoutError:
+            return self._checked(route.recv(timeout, stop=stop))
+        except (TimeoutError, StoppedError):
             with self._lock:
                 if len(route) == 0:
                     self._drop(key, route)

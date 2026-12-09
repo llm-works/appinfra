@@ -562,7 +562,7 @@ def _result(waiter: Waiter) -> Any:
     if outcome is Outcome.CLOSED:
         raise ClosedError("channel closed")
     if outcome is Outcome.STOPPED:
-        raise StoppedError("task stopped")
+        raise StoppedError("stopped while waiting")
     raise TimeoutError("channel not ready")
 
 

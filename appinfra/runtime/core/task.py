@@ -16,12 +16,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
-from typing import Any, Protocol, cast, final
+from typing import Any, Protocol, final
 
 from ...log import Logger
 from ..chan import Chan
 from ..chan.waiter import Posted
-from ..current import _current
 from ..errors import StoppedError
 from ..stop import StopSignal
 
@@ -109,14 +108,9 @@ class TaskContext:
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if
-        it has been; returns what ends that. Nothing in a context made by hand."""
-        if self._post is None:
-            return _nothing
+        it has been; returns what ends that. Not in a context made by hand."""
+        assert self._post is not None, "made by hand"
         return self.stop._wakes(Posted(self._post, fn))
-
-
-def _nothing() -> None:
-    """Ends nothing: the context was made by hand."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,9 +121,21 @@ class _Running:
     task: weakref.ReferenceType[_Task]
 
 
+# Set in the task's own context (_Task.__init__)
+_current: contextvars.ContextVar[_Running] = contextvars.ContextVar(
+    "appinfra_runtime_task"
+)
+
+
 def _running() -> _Running | None:
     """The task the caller runs in; None outside a task."""
-    return cast("_Running | None", _current.get(None))
+    return _current.get(None)
+
+
+def _current_stop() -> StopSignal | None:
+    """The stop of the task the caller runs in; None outside a task."""
+    running = _running()
+    return None if running is None else running.context.stop
 
 
 def this_task() -> TaskContext:

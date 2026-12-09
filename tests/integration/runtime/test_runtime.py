@@ -1706,12 +1706,13 @@ async def _aignores_its_stop(entered: threading.Event) -> None:
     await asyncio.Event().wait()
 
 
-class TestKillInterrupted:
-    def test_an_interrupt_as_its_stop_is_set_still_kills_it(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Ctrl-C as the stop is set, on the main thread: the hard stop is
-        sent all the same, and the interrupt raised after it."""
+class TestInterrupted:
+    """Ctrl-C as a stop is set, on the main thread: the rest of the stop is
+    carried out all the same, and the interrupt raised after it."""
+
+    @pytest.fixture
+    def interrupt(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+        """Has the next set() of a stop raise KeyboardInterrupt, once it is set."""
         real_set = StopSignal.set
 
         def interrupted(stop: StopSignal) -> None:
@@ -1719,15 +1720,32 @@ class TestKillInterrupted:
             real_set(stop)
             raise KeyboardInterrupt
 
+        return lambda: monkeypatch.setattr(StopSignal, "set", interrupted)
+
+    def test_a_kill_still_hard_stops_the_task(
+        self, rt: Runtime, interrupt: Callable[[], None]
+    ) -> None:
         entered = threading.Event()
         t = rt.spawn(_aignores_its_stop, entered)
         assert entered.wait(5.0)
-        monkeypatch.setattr(StopSignal, "set", interrupted)
+        interrupt()
         with pytest.raises(KeyboardInterrupt):
             t.kill()
         assert t.join(5.0)
         with pytest.raises(StoppedError):
             t.wait(0)
+
+    def test_a_shutdown_still_stops_every_task(
+        self, rt: Runtime, interrupt: Callable[[], None]
+    ) -> None:
+        waits = WaitsForStop()
+        t = rt.spawn(waits)
+        assert waits.entered.wait(5.0)
+        interrupt()
+        with pytest.raises(KeyboardInterrupt):
+            rt.shutdown(timeout=5.0)
+        assert t.join(0)
+        assert t.wait(0).is_set()
 
 
 class TestFlush:
