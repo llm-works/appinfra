@@ -1233,6 +1233,13 @@ scheduler's decisions alone.
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 | `SchedulerHooks`, `WorkerInfo` | what a scheduler calls in each worker process: `on_worker_setup`, `on_worker_shutdown`; the worker's `id`, `dedicated` and `stopping` |
 
+## Known Issues
+
+- **In very rare cases, a forked process hangs on a `StopSignal`.** The fork has to come while a
+  runtime runs (see [Processes](#processes)), within the microsecond or so that another thread
+  holds the signal's lock. A later wait on that signal in the child then blocks for good, whatever
+  its `timeout`. The `spawn` and `forkserver` start methods are not affected
+
 ## See Also
 
 - [Runtime examples](../../examples/13_runtime/) - Tasks and channels, in one process and across

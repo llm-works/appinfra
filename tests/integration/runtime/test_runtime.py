@@ -1822,9 +1822,9 @@ class TestInterrupted:
     def test_a_shutdown_still_wakes_a_task_not_cancelled(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        waits = WaitsForStop()
-        t = rt.spawn(waits)
-        assert waits.entered.wait(5.0)
+        t = rt.spawn(_waits_for_stop)
+        waited = t._t.stop._waited()  # Private: what the task waits on
+        assert _wait_until(lambda: bool(waited._waiters))
         cancel = MagicMock(side_effect=KeyboardInterrupt)
         monkeypatch.setattr(type(t._t), "cancel", cancel)
         with pytest.raises(KeyboardInterrupt):
