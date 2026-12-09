@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -45,6 +45,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
+from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from appinfra.runtime.scheduler.worker import _Job, _Worker, work
 from tests.helpers.restore import RestoresWhereMade
 
@@ -182,6 +183,11 @@ def spins(report: Chan[int]) -> None:
     deadline = time.monotonic() + DUE
     while time.monotonic() < deadline:
         pass
+
+
+def dispatched_by(dispatcher: type[Dispatcher]) -> type[Scheduler]:
+    """A Scheduler class whose task runs *dispatcher*. Private: _dispatches."""
+    return type("Dispatched", (Scheduler,), {"_dispatches": dispatcher})
 
 
 def makes_a_scheduler(rt: Runtime, made: Chan[Scheduler]) -> None:
@@ -393,7 +399,7 @@ def dedicated_alive(sched: Scheduler) -> list[Any]:
     a retiring one is gone from the load at once, but stays until it exits."""
     # Private: the load omits retiring workers. Copied in one call, as the
     # runtime loop may pop a worker while this thread reads them
-    workers = list(sched._workers.values())
+    workers = list(sched._dispatcher._workers.values())
     return [w for w in workers if w.dedicated_job is not None]
 
 
@@ -576,7 +582,9 @@ class TestProcessJobs:
         task.cancel()
         with pytest.raises(StoppedError):
             task.wait(DUE)
-        until(lambda: not sched._workers)  # Private: its process task has ended
+        until(
+            lambda: not sched._dispatcher._workers
+        )  # Private: its process task has ended
         assert len(report) == 0
 
     def test_killed_before_ready_its_worker_ends_and_it_never_runs(
@@ -589,7 +597,9 @@ class TestProcessJobs:
         task.kill()
         with pytest.raises(StoppedError):
             task.wait(DUE)
-        until(lambda: not sched._workers)  # Private: its process task has ended
+        until(
+            lambda: not sched._dispatcher._workers
+        )  # Private: its process task has ended
         assert len(report) == 0
 
     def test_a_policy_cannot_retire_its_worker(self, rt: Runtime) -> None:
@@ -884,18 +894,26 @@ def exit_now(*args: Any) -> None:
     os._exit(3)
 
 
+class CountsStarts(Dispatcher):
+    """Counts the workers it starts."""
+
+    started = 0
+
+    def _start_worker(self, dedicated_job: _Job | None = None) -> None:  # Private
+        self.started += 1
+        super()._start_worker(dedicated_job)
+
+
 class NoWorkerStarts(Scheduler):
     """A scheduler whose every worker exits before it is ready."""
 
     _worker = staticmethod(exit_now)
+    _dispatches = CountsStarts  # Private: what its task runs
 
-    def __init__(self, rt: Runtime, policy: SchedulerPolicy) -> None:
-        self.started = 0
-        super().__init__(rt, policy)
-
-    def _start_worker(self, dedicated_job: _Job | None = None) -> None:
-        self.started += 1
-        super()._start_worker(dedicated_job)
+    @property
+    def started(self) -> int:
+        """The workers started so far."""
+        return cast(CountsStarts, self._dispatcher).started
 
 
 class TestCancel:
@@ -921,12 +939,12 @@ class TestCancel:
         the serving task sees it as it takes the job, and sends it nowhere."""
         sent: list[int] = []
 
-        class Recording(Scheduler):
+        class Recording(Dispatcher):
             def _send(self, job: _Job, w: _Worker) -> None:  # Private
                 sent.append(job.id)
                 super()._send(job, w)
 
-        sched = Recording(rt, SchedulerPolicy(max_workers=1))
+        sched = dispatched_by(Recording)(rt, SchedulerPolicy(max_workers=1))
         sched.spawn(pid).wait(DUE)  # its worker is up and idle
         sent.clear()
         release = hold_loop(rt)  # the serving task reads nothing meanwhile
@@ -998,7 +1016,7 @@ class TestCancel:
         report: Chan[int] = Chan(None)
         task = sched.spawn(until_stopped, report)
         drain(report, 1)
-        (worker,) = sched._workers.values()  # Private
+        (worker,) = sched._dispatcher._workers.values()  # Private
         retire.set()
         until(lambda: worker.retiring)
         task.cancel()
@@ -1029,12 +1047,12 @@ class TestCancel:
         function returned, and the cancel finds no job left to stop."""
         still_running: list[bool] = []
 
-        class Recording(Scheduler):
+        class Recording(Dispatcher):
             def _stop_job(self, jid: int, level: int) -> None:  # Private
                 still_running.append(jid in self._jobs)
                 super()._stop_job(jid, level)
 
-        sched = Recording(rt, SchedulerPolicy(max_workers=1))
+        sched = dispatched_by(Recording)(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         task = sched.spawn(held, report, gate)
@@ -1090,7 +1108,7 @@ class TestStop:
         try:
             task = sched.spawn(pid)
             lost = TaskDone(sched.id, None, None, TaskLostError(sched.id))
-            sched._serving_ended(lost)  # Private: what on_end() calls with it
+            sched._dispatcher.ended(lost)  # Private: what on_end() calls with it
             assert task.alive()
         finally:
             release.set()
@@ -1106,7 +1124,7 @@ class TestStop:
         found: list[Any] = []
 
         def started() -> bool:
-            found[:] = list(sched._workers.values())[:1]  # Private
+            found[:] = list(sched._dispatcher._workers.values())[:1]  # Private
             return bool(found)
 
         until(started)
@@ -1121,7 +1139,9 @@ class TestStop:
         failure of the scheduler: the job ends as stopped, and nothing is logged."""
         sched = one_at_a_time(rt)
         warned: list[str] = []
-        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        monkeypatch.setattr(
+            sched._dispatcher._lg, "warning", lambda m, **_: warned.append(m)
+        )
         report: Chan[int] = Chan(None)
         first = sched.spawn(dies_once_stopped, report)
         drain(report, 1)
@@ -1145,7 +1165,9 @@ class TestStop:
         # No min worker: one started before the patch below would run the job
         sched = scheduler(rt, max_workers=1, min_workers=0)
         warned: list[str] = []
-        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        monkeypatch.setattr(
+            sched._dispatcher._lg, "warning", lambda m, **_: warned.append(m)
+        )
 
         spawn_for = rt._spawn_for  # Private: what the scheduler spawns through
 
@@ -1179,7 +1201,9 @@ class TestStop:
 
         sched = Scheduler(rt, PlacesElsewhere(max_workers=1))
         warned: list[str] = []
-        monkeypatch.setattr(sched._lg, "warning", lambda m, **_: warned.append(m))
+        monkeypatch.setattr(
+            sched._dispatcher._lg, "warning", lambda m, **_: warned.append(m)
+        )
         with pytest.raises(NotRunningError, match="another runtime"):
             sched.spawn(pid).wait(DUE)
         assert "scheduler failed" in warned
@@ -1310,7 +1334,7 @@ class TestStop:
             report: Chan[int] = Chan(None)
             task = sched.spawn(spins, report)
             drain(report, 1)
-            (worker,) = sched._workers.values()
+            (worker,) = sched._dispatcher._workers.values()
             quick.shutdown()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
@@ -1353,13 +1377,13 @@ class TestStop:
             for each in asyncio.all_tasks(loop):
                 coro = each.get_coro()
                 if (
-                    getattr(coro, "__qualname__", "") == Scheduler._drain.__qualname__
+                    getattr(coro, "__qualname__", "") == Dispatcher._drain.__qualname__
                     and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED
                 ):
                     each.cancel()
                     cancelled.set()
                     return
-            if not sched._drained:
+            if not sched._dispatcher._drained:
                 loop.call_soon(cancel_unstarted_drain)
 
         loop.call_soon_threadsafe(cancel_unstarted_drain)
@@ -1376,17 +1400,17 @@ class TestStop:
 
         gate: Chan[None] = Chan(0)
 
-        class FailsDraining(Scheduler):
+        class FailsDraining(Dispatcher):
             def _shut_down(self, error: BaseException) -> None:  # Private
                 super()._shut_down(error)
                 gate.close()  # the job's end comes after it, while draining
 
             def _on(self, event: Any) -> None:  # Private: each worker event
-                if self._down:
+                if self.down:
                     raise ValueError("drain failed")
                 super()._on(event)
 
-        sched = FailsDraining(rt, SchedulerPolicy(max_workers=1))
+        sched = dispatched_by(FailsDraining)(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
         task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
@@ -1405,7 +1429,7 @@ class TestStop:
         sched = one_at_a_time(rt)
         until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
         sched.cancel()
-        until(lambda: sched._down)
+        until(lambda: sched._dispatcher.down)
         assert [
             r.getMessage() for r in caplog.records if r.levelname == "WARNING"
         ] == []
@@ -1472,10 +1496,11 @@ class TestStop:
         policy = SchedulerPolicy(min_workers=0, max_workers=1)
         sched = HeldWorkers(rt, policy, gate)
         sent: list[int] = []
-        monkeypatch.setattr(sched, "_send", lambda job, _: sent.append(job.id))
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        monkeypatch.setattr(dispatcher, "_send", lambda job, _: sent.append(job.id))
         job = sched.spawn(pid, target=target)
         events = sched._events  # Private: its receiver is the serving task
-        until(lambda: bool(sched._workers) and bool(events._receivers))
+        until(lambda: bool(sched._dispatcher._workers) and bool(events._receivers))
         release = hold_loop(rt)
         try:
             gate.send(None)
@@ -1558,7 +1583,7 @@ class TestRefused:
         job = _Job(
             1, identity, (items,), SchedulerLane.SYNC, False, None, None
         )  # Private
-        sched._send(job, worker)  # Private
+        sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, (_, _, (sent,), _, _) = control.recv(timeout=0)
         assert sent == [1, 2]
@@ -1577,7 +1602,7 @@ class TestRefused:
         items = [1, 2]
         fn = functools.partial(identity, items)
         job = _Job(1, fn, (), SchedulerLane.SYNC, False, None, None)
-        sched._send(job, worker)  # Private
+        sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, (_, sent, _, _, _) = control.recv(timeout=0)
         assert sent.args == ([1, 2],)
