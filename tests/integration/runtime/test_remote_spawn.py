@@ -298,7 +298,9 @@ def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
 def holds_after_a_spawn_the_ended_link_refused() -> int:
     """What the link holds more after a spawn, with a Chan in its arguments,
     asked for once the link has ended: the ask is refused, nothing sent."""
-    this_task().spawn(int, target=Target.GLOBAL).wait(DUE)  # takes its ids
+    # Takes this process's ids: LOCAL, it hands over no Chan, whose release
+    # could come in during the count
+    this_task().spawn(int).wait(DUE)
     controls = _Child.controls
     assert controls is not None
     # As link_ended() marks it, without the stop it sets: the ask is refused
