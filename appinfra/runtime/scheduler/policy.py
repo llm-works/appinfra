@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler's decisions: which lane a job takes, which worker it goes to,
+"""A Scheduler's decisions: which lane a task takes, which worker it goes to,
 when workers start and when they retire. Each reads a Load, a snapshot of the
 queues and the workers; subclass Policy to change any of them."""
 
@@ -18,7 +18,7 @@ from ..core.args import _async_callable
 
 
 class Lane(enum.Enum):
-    """The queue a job waits in, and the kind of slot it takes in a worker."""
+    """The queue a task waits in, and the kind of slot it takes in a worker."""
 
     SYNC = "sync"  # a plain function: holds a thread, and a core while it computes
     ASYNC = "async"  # a coroutine function: yields while it waits
@@ -29,12 +29,12 @@ class WorkerLoad:
     """One worker process, as a Load shows it."""
 
     id: int
-    ready: bool  # its process has started and takes jobs
-    slots: Mapping[Lane, int]  # jobs it runs at once, per lane
-    running: Mapping[Lane, int]  # jobs it runs now, per lane
-    idle_since: float | None  # when it last ran no job; None while it runs one
-    # Started for one spawn(target=Target.ISOLATED) job, which alone runs on it: outside
-    # max_workers, never placed on, retired as its job ends
+    ready: bool  # its process has started and takes tasks
+    slots: Mapping[Lane, int]  # tasks it runs at once, per lane
+    running: Mapping[Lane, int]  # tasks it runs now, per lane
+    idle_since: float | None  # when it last ran no task; None while it runs one
+    # Started for one spawn(target=Target.ISOLATED) task, which alone runs on it: outside
+    # max_workers, never placed on, retired as its task ends
     dedicated: bool = False
 
     def free(self, lane: Lane) -> int:
@@ -45,13 +45,13 @@ class WorkerLoad:
 
     @property
     def busy(self) -> int:
-        """Jobs it runs now, every lane together."""
+        """Tasks it runs now, every lane together."""
         return sum(self.running.values())
 
 
 @dataclass(frozen=True)
 class Load:
-    """The scheduler at one moment: the jobs waiting, per lane, and the live
+    """The scheduler at one moment: the tasks waiting, per lane, and the live
     workers, ready or starting; retiring workers are left out."""
 
     now: float  # time.monotonic()
@@ -65,7 +65,7 @@ class Load:
 
     @property
     def shared(self) -> tuple[WorkerLoad, ...]:
-        """The workers jobs are placed on: every one but the dedicated."""
+        """The workers tasks are placed on: every one but the dedicated."""
         return tuple(w for w in self.workers if not w.dedicated)
 
 
@@ -82,12 +82,12 @@ def _cores_but_one() -> int:
 class Policy:
     """The default decisions; subclass to change any.
 
-    Jobs go to the least busy worker with a free slot; a worker starts for
-    each job no slot takes, up to *max_workers*; *min_workers* always run; a
-    worker idle for *idle_timeout* seconds beyond those retires. A sync job
-    takes one of *sync_slots* per worker, an async job one of *async_slots*.
-    The counts are of the shared workers: a spawn(target=Target.ISOLATED) job's worker
-    is outside them. The methods must answer at once, without blocking.
+    Tasks go to the least busy worker with a free slot; a worker starts for
+    each task no slot takes, up to *max_workers*; *min_workers* always run; a
+    worker idle for *idle_timeout* seconds beyond those retires. A sync task
+    takes one of *sync_slots* per worker, an async task one of *async_slots*.
+    The counts are of the shared workers: a spawn(target=Target.ISOLATED)
+    task's worker is outside them. The methods must answer at once, without blocking.
     """
 
     max_workers: int = field(default_factory=_cores_but_one)
@@ -110,7 +110,7 @@ class Policy:
             raise ValueError(f"idle_timeout must not be negative: {self.idle_timeout}")
 
     def lane(self, fn: Callable[..., Any]) -> Lane:
-        """The lane a job calling *fn* takes: async for a coroutine function."""
+        """The lane a task calling *fn* takes: async for a coroutine function."""
         return Lane.ASYNC if _async_callable(fn) else Lane.SYNC
 
     def slots(self) -> dict[Lane, int]:
@@ -118,8 +118,8 @@ class Policy:
         return {Lane.SYNC: self.sync_slots, Lane.ASYNC: self.async_slots}
 
     def place(self, lane: Lane, load: Load) -> int | None:
-        """The id of the worker the first job waiting in *lane* goes to, which
-        must have a free *lane* slot; None keeps the job waiting."""
+        """The id of the worker the first task waiting in *lane* goes to, which
+        must have a free *lane* slot; None keeps the task waiting."""
         free = [w for w in load.shared if w.free(lane) > 0]
         if not free:
             return None
@@ -147,7 +147,7 @@ class Policy:
         return [w.id for w in idle[: max(0, extra)]]
 
     def next_check(self, load: Load) -> float | None:
-        """Seconds until retire() may answer otherwise with no job coming or
+        """Seconds until retire() may answer otherwise with no task coming or
         ending; None while it could not."""
         shared = load.shared
         if len(shared) <= self.min_workers:

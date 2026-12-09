@@ -342,8 +342,8 @@ class AskingProcess(Protocol):
 
 
 class SpawnFor(Protocol):
-    """_spawn_for() of the runtime, or of the Scope the asking process task
-    spawns through, bound to it as the new task's spawner."""
+    """_spawn_for() of the runtime, or of the Scope or Scheduler the asking
+    process task spawns through, bound to it as the new task's spawner."""
 
     def __call__(
         self,

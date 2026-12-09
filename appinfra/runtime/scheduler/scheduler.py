@@ -1,32 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Scheduler: runs jobs in worker processes, coordinated on the runtime's loop."""
+"""Scheduler: runs tasks in worker processes, coordinated on the runtime's loop.
+
+Inside, a job is a task's call as the scheduler carries it: its lane, its
+slot, the worker it is placed on, under an id of the scheduler's own."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import functools
-import inspect
 import itertools
 import pickle
+import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
-from ..core.args import _lg_suffix, _task_target
+from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
-from ..core.task import Target, Task, TaskDone, _running, this_task
+from ..core.task import Spawner, Target, Task, TaskDone, _running, this_task
 from ..core.uninterrupted import uninterrupted
-from ..errors import NotRunningError, StoppedError
+from ..errors import NoSlotError, NotRunningError, StoppedError
 from ..stop import StopSignal
-from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
     CANCEL,
@@ -72,16 +74,20 @@ class _RuntimeClosingError(Exception):
 
 
 class Scheduler:
-    """Runs jobs in worker processes, placed and scaled by a Policy.
+    """Runs tasks in worker processes, placed and scaled by a Policy.
 
-    spawn() returns a Task at once; the job's function and arguments are
-    pickled to its worker. It has no stop of its own: it stops with its
-    runtime, or with the task that made it. A job no worker has yet fails
-    then, and a running one ends its Task once its function has.
+    spawn() returns a Task at once; the function and its arguments are
+    pickled to a worker. It takes as many tasks as its workers have slots
+    for, and refuses one more with NoSlotError: a Pool in front waits for a
+    slot. In a worker, a spawn() with a target other than LOCAL is this
+    scheduler's too. It has no stop of its own: it stops with its runtime,
+    or with the task that made it. A task no worker has yet fails then, and
+    a running one ends once its function has.
 
     Example:
-        sched = Scheduler(rt)  # or Scheduler(rt, Policy(max_workers=8))
-        tasks = [sched.spawn(render, path) for path in paths]
+        policy = Policy(max_workers=8)
+        pool = Pool(Scheduler(rt, policy), policy.max_workers * policy.sync_slots)
+        tasks = [pool.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
     """
 
@@ -93,26 +99,22 @@ class Scheduler:
         rt: Runtime,
         policy: Policy = DEFAULT_POLICY,
         *,
-        hooks: Hooks = DEFAULT_HOOKS,
         name: str = "sched",
     ) -> None:
-        """Start serving on *rt* per *policy*; its min_workers start now, and
-        *hooks* is called in every worker process.
-
-        Raises:
-            TypeError: If *hooks* are ``async def`` or cannot be pickled to a
-                worker.
-        """
+        """Start serving on *rt* per *policy*; its min_workers start now."""
         self._lg: Logger = LoggerFactory.derive(rt.lg, name)
         self._rt = rt
         self._policy = policy
-        self._hooks = _fixed(hooks)
         self._name = name
         self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
         # From the workers: READY, DONE, and each worker's own TaskDone
         self._events: Chan[Any] = Chan(None)
         self._queued: dict[Lane, deque[_Job]] = {lane: deque() for lane in Lane}
+        # Jobs taken and not ended, per lane, against the slots its workers
+        # can have at most: spawn() refuses one more (_take())
+        self._taken = dict.fromkeys(Lane, 0)
+        self._taking = threading.Lock()
         self._jobs: dict[int, _Job] = {}
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
@@ -143,30 +145,70 @@ class Scheduler:
         target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
-        """Run *fn*(*args*) as a job in a worker, and return its Task.
+        """Call *fn*(*args*) as a task in a worker, and return its Task.
 
-        The Task's cancel() stops the job and its kill() hard-stops it; it
-        ends with the job's outcome. A job lost by its kill keeps its slot,
-        and its worker takes no more jobs: see Task.lost. *name* and *done*
-        are as for Runtime.spawn(). *target* is GLOBAL if None: the
-        policy picks the worker. An ISOLATED job gets one of its own, outside
+        Its cancel() stops the call and its kill() hard-stops it; it ends
+        with the call's outcome. A task lost by its kill keeps its slot, and
+        its worker takes no more tasks: see Task.lost. *name* and *done* are
+        as for Runtime.spawn(). *target* is GLOBAL if None: the policy picks
+        the worker. An ISOLATED task gets one of its own, outside
         max_workers, which kill() kills. *derive_lg* is the suffix of the
-        job's logger below its worker's.
+        task's logger below its worker's.
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
             ValueError: If *target* is LOCAL.
+            NoSlotError: If every slot of the task's lane is taken.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
+        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """spawn(); a spawn from a worker gives its Task's id as *task_id*."""
+        # *spawner* is not used: the Task here spawns nothing, its call does in a worker
         if self._stopped():
             raise NotRunningError("the scheduler is stopped")
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
-        job = _Job(next(self._job_ids), fn, args, lane, isolated, suffix)
-        task = self._rt.spawn(self._run, job, name=name, done=done)
+        rt, jid = self._rt, next(self._job_ids)
+        job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name))
+        self._take(job, 1)
+        try:
+            task = rt._spawn_for(rt, self._run, (job,), name, done, None, None, task_id)
+        except BaseException:
+            self._take(job, -1)
+            raise
+        # Its slot goes back as a Pool's does, and before one's: once its
+        # call has ended, which for a lost job is when its function returns
+        task._when_returned(functools.partial(self._take, job, -1))
         task.on_end(functools.partial(self._task_ended, task, job.id))
         return task
+
+    def _take(self, job: _Job, count: int) -> None:
+        """Count *job* in its lane's slots, or out (-1): NoSlotError if none is free."""
+        if job.process:  # on a worker of its own: it takes none
+            return
+        lane, policy = job.lane, self._policy
+        limit = policy.max_workers * policy.slots()[lane]
+        with self._taking:
+            if count > 0 and self._taken[lane] >= limit:
+                raise NoSlotError(
+                    f"the scheduler's {limit} {lane.value} slots are all taken: "
+                    "spawn through a Pool, which waits for one, or raise the "
+                    "policy's slots or max_workers"
+                )
+            self._taken[lane] += count
 
     def _task_ended(self, task: Task, jid: int, _: TaskDone) -> None:
         """*task*, job *jid*'s, ended, on any thread: one that was lost is the
@@ -176,7 +218,7 @@ class Scheduler:
                 self._events.send((LOST, jid), timeout=0)
 
     def load(self) -> Load:
-        """The jobs waiting and the live workers, as last seen on the loop."""
+        """The tasks waiting and the live workers, as last seen on the loop."""
         return self._snapshot
 
     def _stopped(self) -> bool:
@@ -251,7 +293,7 @@ class Scheduler:
         except Exception as e:
             self._lg.warning(
                 "scheduler drain failed",
-                extra={"exception": e, "jobs": sorted(self._jobs)},
+                extra={"exception": e, "task_ids": _task_ids(self._jobs.values())},
             )
         finally:
             for job in list(self._jobs.values()):
@@ -262,6 +304,7 @@ class Scheduler:
 
     async def _run(self, job: _Job) -> Any:
         """A job's Task: queue *job*, wait for its outcome, return or raise it."""
+        job.task_id = this_task().id
         job.ended = asyncio.get_running_loop().create_future()
         self._submit(job)
         try:
@@ -300,8 +343,12 @@ class Scheduler:
         if not job.process:
             self._queued[job.lane].append(job)
         self._lg.trace(
-            "job queued",
-            extra={"job": job.id, "lane": job.lane.value, "process": job.process},
+            "task queued",
+            extra={
+                "task_id": job.task_id,
+                "lane": job.lane.value,
+                "process": job.process,
+            },
         )
         try:
             if job.process:
@@ -342,7 +389,7 @@ class Scheduler:
             self._finish(job, None, e)
             return
         try:
-            w.send(job.lane, (job.id, fn, args, job.lg_suffix))
+            w.send(job.lane, (job.id, fn, args, job.lg_suffix, job.name))
         except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:
@@ -353,8 +400,8 @@ class Scheduler:
         w.running[job.lane] += 1
         w.idle_since = None
         self._lg.trace(
-            "job placed",
-            extra={"job": job.id, "worker": w.id, "lane": job.lane.value},
+            "task placed",
+            extra={"task_id": job.task_id, "worker": w.id, "lane": job.lane.value},
         )
 
     def _start_worker(self, dedicated_job: _Job | None = None) -> None:
@@ -366,10 +413,7 @@ class Scheduler:
             slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
         async_lane: Chan[Job] = Chan(slots[Lane.ASYNC])
         control: Chan[Control] = Chan(None)
-        dedicated = dedicated_job is not None
-        task = self._spawn_worker(
-            wid, async_lane, control, slots[Lane.ASYNC], dedicated
-        )
+        task = self._spawn_worker(wid, async_lane, control, slots[Lane.ASYNC])
         self._workers[wid] = _Worker(
             wid, task, async_lane, control, slots, dedicated_job
         )
@@ -379,7 +423,9 @@ class Scheduler:
             extra={
                 "worker": wid,
                 "task_id": task.id,
-                "job": None if dedicated_job is None else dedicated_job.id,
+                "dedicated_to": None
+                if dedicated_job is None
+                else dedicated_job.task_id,
             },
         )
 
@@ -389,23 +435,16 @@ class Scheduler:
         async_lane: Chan[Job],
         control: Chan[Control],
         async_slots: int,
-        dedicated: bool,
     ) -> Task:
         """Spawn worker *wid*'s process task on the scheduler's runtime."""
+        # The scheduler is its spawner: what a job there spawns with a target
+        # other than LOCAL is a job here (_spawn_for()). Only jobs run there
+        events = self._events
+        args = (wid, async_lane, control, events, async_slots)
+        name, lg = f"{self._name}-worker-{wid}", f"worker-{wid}"
         try:
-            return self._rt.spawn(
-                self._worker,
-                wid,
-                async_lane,
-                control,
-                self._events,
-                async_slots,
-                self._hooks,
-                dedicated,
-                name=f"{self._name}-worker-{wid}",
-                target=Target.ISOLATED,
-                done=self._events,
-                derive_lg=f"worker-{wid}",
+            return self._rt._spawn_for(
+                self, self._worker, args, name, events, Target.ISOLATED, lg
             )
         except NotRunningError as e:  # only this refusal is the runtime shutting down
             raise _RuntimeClosingError from e
@@ -458,9 +497,9 @@ class Scheduler:
                 self._close(w)
             self._kill_if_only_lost(w)
         self._lg.trace(
-            "job ended",
+            "task ended",
             extra={
-                "job": jid,
+                "task_id": job.task_id,
                 "worker": job.worker,
                 "error": type(error).__name__ if error else None,
             },
@@ -475,7 +514,10 @@ class Scheduler:
         if w is None or jid in w.lost:
             return
         w.lost.add(jid)
-        self._lg.warning("job lost", extra={"job": jid, "worker": w.id})
+        assert job is not None  # it has a worker
+        self._lg.warning(
+            "task lost in its worker", extra={"task_id": job.task_id, "worker": w.id}
+        )
         self._close(w)
         self._kill_if_only_lost(w)
 
@@ -496,7 +538,11 @@ class Scheduler:
             error = self._down_error
         self._lg.trace(
             "worker ended",
-            extra={"worker": wid, "jobs": sorted(w.jobs), "error": end.error},
+            extra={
+                "worker": wid,
+                "task_ids": _task_ids(self._jobs[j] for j in w.jobs if j in self._jobs),
+                "error": end.error,
+            },
         )
         # A dedicated worker's job, not sent yet if it died before ready
         dedicated = w.dedicated_job
@@ -543,8 +589,8 @@ class Scheduler:
             kind = KILL if level == TOLD_KILL else CANCEL
             w.control.send((kind, job.id), timeout=0)
         self._lg.trace(
-            "job told to stop",
-            extra={"job": job.id, "worker": w.id, "kill": level == TOLD_KILL},
+            "task told to stop",
+            extra={"task_id": job.task_id, "worker": w.id, "kill": level == TOLD_KILL},
         )
 
     def _unsend(self, job: _Job) -> None:
@@ -600,30 +646,9 @@ async def _until_ended(future: asyncio.Future[Any]) -> None:
             continue
 
 
-def _fixed(hooks: Hooks) -> Hooks:
-    """A copy of *hooks*, which a later change to them does not reach; raise
-    TypeError if one is async def, or they cannot be pickled to a worker."""
-    for name in ("on_worker_setup", "on_worker_shutdown"):
-        # Read from the instance, which may hold one of its own
-        _refuse_async(name, getattr(hooks, name))
-    try:
-        # As a process task's arguments cross: its channels kept as themselves
-        copy: Hooks = _copied(hooks)
-    except Exception as e:
-        raise TypeError(f"hooks are pickled to its workers: {e}") from e
-    return copy
-
-
-def _refuse_async(name: str, hook: Callable[..., Any]) -> None:
-    """Raise TypeError if *hook* is async def: called, never awaited or
-    iterated, its body would never run."""
-    if inspect.iscoroutinefunction(hook):
-        kind = "a coroutine function"
-    elif inspect.isasyncgenfunction(hook):
-        kind = "an async generator function"
-    else:
-        return
-    raise TypeError(f"hooks are called as functions: {name} is {kind}")
+def _task_ids(jobs: Iterable[_Job]) -> list[int]:
+    """The ids of the Tasks of *jobs*, as the logs name them."""
+    return sorted(j.task_id for j in jobs if j.task_id is not None)
 
 
 def _job_target(target: object) -> Target:

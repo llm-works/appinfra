@@ -46,13 +46,14 @@ For API stability guarantees and deprecation policy, see
   `ChanRecv(promise)`),
   `Task.on_end()` (calls a function with the task's `TaskDone` once it ends, without detaching it),
   `Pool` (a gate in
-  front of anything that spawns, at most so many of its tasks at once), `Scheduler` (jobs in
+  front of anything that spawns, at most so many of its tasks at once), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
-  subclassing; `spawn(target=Target.ISOLATED)` gives a job a worker of its own, outside
-  `max_workers`; `SchedulerHooks` are called in each worker, before its first job and after its
-  last), `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where
-  the spawner puts it, `ISOLATED` in a process of its own; asked for in a process task, a
-  `GLOBAL` or `ISOLATED` task is spawned by the main runtime and outlives that process, unless
+  subclassing; `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside
+  `max_workers`; a `GLOBAL` or `ISOLATED` spawn in a worker is the scheduler's too; `spawn()`
+  raises `NoSlotError` once every slot is taken, and a `Pool` in front waits), `Target` (where
+  `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where the spawner puts it,
+  `ISOLATED` in a process of its own; asked for in a process task, a `GLOBAL` or `ISOLATED` task
+  is spawned in the main process by what spawned that process task, and outlives it, unless
   spawned through a `Scope` made there),
   and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
   config. See `docs/api/runtime.md`.

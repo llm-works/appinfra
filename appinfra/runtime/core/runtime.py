@@ -27,14 +27,13 @@ from .. import fork
 from ..chan.link import Answer, Ask, describe
 from ..config import DEFAULT_CONFIG, Config
 from ..io import IO
-from ..scope import Scope
 from ..stop import StopSignal
 from .base import _Runtime
 from .child import _ChildRuntime
 from .process import _ProcessTask
 from .remote import SPAWN, serve
 from .shutdown import IO_STOP_FLOOR
-from .task import Target, _Task
+from .task import SpawnsFor, Target, _Task
 
 
 @final
@@ -140,10 +139,11 @@ class Runtime(_Runtime):
 
     def _ask_spawn(self, process: _ProcessTask, data: bytes) -> None:
         """A child's Ask "spawn": spawn the task it requests, as remote.serve(),
-        through the Scope *process* spawns through, else on this runtime."""
+        through what *process* spawns through: this runtime, a Scope, or the
+        Scheduler it is a worker of."""
         assert self._io is not None  # a child asks: started
         spawner = process.spawner()
-        through: Runtime | Scope = spawner if isinstance(spawner, Scope) else self
+        through: SpawnsFor = spawner if isinstance(spawner, SpawnsFor) else self
         spawn = functools.partial(through._spawn_for, through)
         serve(self._lg, self._io, spawn, process, data)
 

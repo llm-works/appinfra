@@ -13,10 +13,16 @@ from types import TracebackType
 from typing import Any
 
 from .chan import Chan
-from .core.base import _Runtime
-from .core.child import _ChildRuntime
 from .core.loop import was_killed
-from .core.task import Spawner, Target, Task, TaskContext, TaskDone, _running
+from .core.task import (
+    Spawner,
+    SpawnsFor,
+    Target,
+    Task,
+    TaskContext,
+    TaskDone,
+    _running,
+)
 from .deadline import _deadline, _left
 from .errors import StoppedError
 from .pool import Pool
@@ -134,11 +140,11 @@ class Scope:
                     "the scope's owner is stopped: it takes no more tasks"
                 )
             name = name or self._name
-            if isinstance(self._on, _Runtime | _ChildRuntime | Scope):
+            if isinstance(self._on, SpawnsFor):
                 task = self._on._spawn_for(
                     spawner, fn, args, name, done, target, derive_lg, task_id
                 )
-            else:  # a Scheduler, or a caller's own: what the task spawns is not here
+            else:  # a caller's own: it takes no task id, and binds its own tasks
                 task = self._on.spawn(
                     fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
                 )

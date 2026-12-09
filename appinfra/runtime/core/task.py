@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
-from typing import Any, Protocol, final
+from typing import Any, Protocol, final, runtime_checkable
 
 from ...log import Logger
 from ..chan import Chan
@@ -47,6 +47,26 @@ class Spawner(Protocol):
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task; as Runtime.spawn()."""
+        ...
+
+
+@runtime_checkable
+class SpawnsFor(Spawner, Protocol):
+    """A Spawner a task's own spawn() goes through, which takes the task's
+    id: the runtimes, a Scope or a Scheduler."""
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """spawn(), for a task that spawns through *spawner*, with the id *task_id*."""
         ...
 
 

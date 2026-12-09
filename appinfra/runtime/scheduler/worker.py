@@ -12,14 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import functools
 import threading
 import traceback
 from collections.abc import Callable
 from typing import Any
 
-from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
 from ..core.ends import _late
@@ -27,12 +25,12 @@ from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopSignal
-from .hooks import Hooks, WorkerInfo
 from .policy import Lane, WorkerLoad
 
-# A job as a lane carries it: its id, the function, its arguments, and the
-# suffix of its logger below its worker's, if it has one of its own
-Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None]
+# A job as a lane carries it: its id, the function, its arguments, the suffix
+# of its logger below its worker's if it has one of its own, and the name its
+# Task was given, which its call there has too
+Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None, str | None]
 
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
@@ -71,6 +69,8 @@ class _Job:
         "lane",
         "process",
         "lg_suffix",
+        "name",
+        "task_id",
         "ended",
         "worker",
         "outcome",
@@ -85,13 +85,18 @@ class _Job:
         lane: Lane,
         process: bool,
         lg_suffix: str | None,
+        name: str | None,
     ) -> None:
-        self.id = jid
+        self.id = jid  # the scheduler's own: its Task's is task_id
         self.fn = fn
         self.args = args
         self.lane = lane
         self.process = process  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
+        self.name = name  # spawn()'s, its call's in the worker too
+        # Its Task's id, set as the Task starts (Scheduler._run()): what the
+        # scheduler logs it by
+        self.task_id: int | None = None
         # Set on the loop as the job ends, to wake its Task, which made it
         # there; and makes another after a cancel, which cancels this one
         self.ended: asyncio.Future[None] | None = None
@@ -175,10 +180,15 @@ class _Running:
         self._cancelled: set[int] = set()
 
     def spawn(
-        self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], own: str | None
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        own: str | None,
+        name: str | None,
     ) -> Task | None:
-        """Spawn job *jid*'s call as a task and keep it, logging under *own*
-        below the worker if given; None if it was cancelled before."""
+        """Spawn job *jid*'s call as a task named *name* and keep it, logging
+        under *own* below the worker if given; None if it was cancelled before."""
         suffix = self._lg_suffix if own is None else f"{self._lg_suffix}/{own}"
         spawner = this_task()
         with self._lock:
@@ -186,7 +196,7 @@ class _Running:
                 self._cancelled.discard(jid)
                 return None
             task = self._tasks[jid] = spawner.spawn(
-                fn, *args, name=f"job-{jid}", derive_lg=suffix
+                fn, *args, name=name, derive_lg=suffix
             )
             return task
 
@@ -248,7 +258,7 @@ class _SyncJobs:
 
     def start(self, job: Job) -> None:
         """Start *job* as a task; one the runtime refuses fails with why."""
-        jid, fn, args, own = job
+        jid, fn, args, own, name = job
         if _async_callable(fn):  # A policy's lane, not the function's
             self._start_followed(job)
             return
@@ -256,18 +266,18 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            task = self._running.spawn(jid, self._call, (jid, fn, args), own)
+            task = self._running.spawn(jid, self._call, (jid, fn, args), own, name)
         except Exception as e:
             self._drop(jid, e)
             return
         if task is None:
-            self._drop(jid, StoppedError(f"job {jid} was cancelled"))
+            self._drop(jid, StoppedError("the task was cancelled"))
 
     def drop(self, jid: int) -> bool:
         """End job *jid*, cancelled or killed, as cancelled if its call has not
         begun, which it then never does; False if it has, or if *jid* is not a
         sync job here."""
-        return self._drop(jid, StoppedError(f"job {jid} was cancelled"))
+        return self._drop(jid, StoppedError("the task was cancelled"))
 
     def close(self, error: BaseException | None) -> None:
         """No job comes after: once none is left, the end is sent, with
@@ -285,7 +295,7 @@ class _SyncJobs:
         with self._lock:
             unbegun = list(self._unbegun)
         for jid in unbegun:
-            self._drop(jid, StoppedError(f"job {jid} was stopped"))
+            self._drop(jid, StoppedError("the task was stopped"))
 
     def _start_followed(self, job: Job) -> None:
         """Start *job*, a coroutine function's, through a follower on the
@@ -301,14 +311,19 @@ class _SyncJobs:
 
     @uninterrupted
     async def _follow(
-        self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], own: str | None
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        own: str | None,
+        name: str | None,
     ) -> None:
         """Job *jid*'s follower, on the loop: run it and report its outcome,
         unless the job was dropped before."""
         if not self._claim(jid):
             return
         try:
-            await _run_job((jid, fn, args, own), self._events, self._running)
+            await _run_job((jid, fn, args, own, name), self._events, self._running)
         finally:  # Its own cancel too: the job is counted as ended
             self._reported()
 
@@ -318,7 +333,7 @@ class _SyncJobs:
         if not self._claim(jid):
             return
         if this_task().stop.is_set():  # Stopped before its call began
-            self._done(jid, None, StoppedError(f"job {jid} was stopped"))
+            self._done(jid, None, StoppedError("the task was stopped"))
             return
         try:
             result, error = fn(*args), None
@@ -371,28 +386,12 @@ def work(
     control: Chan[Control],
     events: Chan[Any],
     async_slots: int,
-    hooks: Hooks,
-    dedicated: bool,
 ) -> None:
     """Run a worker process: sync jobs start as *control* brings them, and
     *async_slots* runners take the async ones from *async_lane*, until it is
-    closed with no job left, or stopped; *hooks* is called before the first
-    job and after the last."""
-    me = this_task()
-    worker = WorkerInfo(wid, dedicated, stopping=False)
-    # Before the runners and the control thread start: each copies this
-    # task's context, and a job its starter's, so what the setup sets there is
-    # every job's
-    hooks.on_worker_setup(worker)
-    # A runner's failure raises here with other jobs still running: no
-    # shutdown call then, as for a killed worker
-    stopped = _serve(me, wid, async_lane, control, events, async_slots)
-    # Closed, the worker ends without the stop: async runners that drained
-    # their lane, and the sync jobs once none is left. The stop may be set by
-    # then: the task's stop tells, as the call starts
-    stopping = stopped is not None or me.stop.is_set()
-    ending = dataclasses.replace(worker, stopping=stopping)
-    _shut_down(hooks, ending, me.lg)
+    closed with no job left, or stopped."""
+    # A runner's failure raises here with other jobs still running
+    stopped = _serve(this_task(), wid, async_lane, control, events, async_slots)
     if stopped is not None:
         raise stopped
 
@@ -419,16 +418,6 @@ def _serve(
     events.send((READY, wid))
     # The async runners' ends, and the sync jobs' one
     return _wait_for(ended, async_slots + 1, me.stop, controller.id, sync)
-
-
-def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
-    """Call on_worker_shutdown(); an error is logged, not raised."""
-    try:
-        hooks.on_worker_shutdown(worker)
-    except Exception as e:
-        lg.warning(
-            "worker shutdown hook failed", extra={"worker": worker.id, "exception": e}
-        )
 
 
 def _wait_for(
@@ -487,7 +476,7 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
         await _areport(events, jid, None, e)
         return
     if task is None:
-        await _areport(events, jid, None, StoppedError(f"job {jid} was cancelled"))
+        await _areport(events, jid, None, StoppedError("the task was cancelled"))
         return
     running.follow(jid, task)
     try:
@@ -546,7 +535,7 @@ def _report(
     try:
         events.send((DONE, jid, result, _noted(error)))
     except Exception as e:  # The result or the error does not pickle
-        events.send((DONE, jid, None, _unpicklable(jid, e)))
+        events.send((DONE, jid, None, _unpicklable(e)))
 
 
 async def _areport(
@@ -556,7 +545,7 @@ async def _areport(
     try:
         await events.asend((DONE, jid, result, _noted(error)))
     except Exception as e:
-        await events.asend((DONE, jid, None, _unpicklable(jid, e)))
+        await events.asend((DONE, jid, None, _unpicklable(e)))
 
 
 def _noted(error: BaseException | None) -> BaseException | None:
@@ -567,5 +556,5 @@ def _noted(error: BaseException | None) -> BaseException | None:
     return error
 
 
-def _unpicklable(jid: int, e: Exception) -> RuntimeError:
-    return RuntimeError(f"job {jid} ended unpicklable: {e!r}")
+def _unpicklable(e: Exception) -> RuntimeError:
+    return RuntimeError(f"the task ended unpicklable: {e!r}")

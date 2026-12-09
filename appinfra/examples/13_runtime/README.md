@@ -63,16 +63,32 @@ python processes.py
 
 ## `scheduler.py`
 
-CPU-bound jobs in worker processes, one core each: a `Scheduler` starts a worker per job waiting,
-up to every core but one, and the process running the script only coordinates. Watch `htop`
-while it runs.
+CPU-bound tasks in worker processes, one core each: a `Scheduler` starts a worker per task
+waiting, up to every core but one, and the process running the script only coordinates. Watch
+`htop` while it runs.
 
 | Flag | What it sets |
 |------|--------------|
-| `-j`, `--jobs` | jobs to run; past the workers, they queue |
-| `-s`, `--seconds` | CPU seconds each job burns |
+| `-n`, `--tasks` | tasks to run; past the scheduler's slots, a `Pool` in front holds them |
+| `-s`, `--seconds` | CPU seconds each task burns |
 | `-l trace` | every scheduling decision, logged on `runtime/sched` |
 
 ```bash
-python scheduler.py -j 64 -s 2
+python scheduler.py -n 64 -s 2
+```
+
+## `fanout.py`
+
+One coroutine, a task in a worker, spawns CPU-bound functions with `Target.GLOBAL` and awaits
+them: in a worker, `GLOBAL` is the `Scheduler`'s, which places each on a worker of its own, so
+the cores work at once while the coroutine waits.
+
+| Flag | What it sets |
+|------|--------------|
+| `-n`, `--tasks` | tasks to spawn, and the workers the scheduler may start |
+| `-s`, `--seconds` | CPU seconds each task burns |
+| `-l trace` | every scheduling decision, logged on `runtime/sched` |
+
+```bash
+python fanout.py -n 10 -s 5
 ```
