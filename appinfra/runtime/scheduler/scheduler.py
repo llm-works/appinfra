@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Scheduler: runs jobs in worker processes, coordinated on the runtime's loop."""
+"""Scheduler: runs tasks in worker processes, coordinated on the runtime's loop.
+
+Inside, a job is a task's call as the scheduler carries it: its lane, its
+slot, the worker it is placed on; its id is the Task's."""
 
 from __future__ import annotations
 
@@ -71,15 +74,15 @@ class _RuntimeClosingError(Exception):
 
 
 class Scheduler:
-    """Runs jobs in worker processes, placed and scaled by a Policy.
+    """Runs tasks in worker processes, placed and scaled by a Policy.
 
-    spawn() returns a Task at once; the job's function and arguments are
-    pickled to its worker. It takes as many jobs as its workers have slots
+    spawn() returns a Task at once; the function and its arguments are
+    pickled to a worker. It takes as many tasks as its workers have slots
     for, and refuses one more with NoSlotError: a Pool in front waits for a
-    slot. A job's own spawn() with a target other than LOCAL is a job here
-    too. It has no stop of its own: it stops with its runtime, or with the
-    task that made it. A job no worker has yet fails then, and a running one
-    ends its Task once its function has.
+    slot. In a worker, a spawn() with a target other than LOCAL is this
+    scheduler's too. It has no stop of its own: it stops with its runtime,
+    or with the task that made it. A task no worker has yet fails then, and
+    a running one ends once its function has.
 
     Example:
         policy = Policy(max_workers=8)
@@ -141,20 +144,20 @@ class Scheduler:
         target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
-        """Run *fn*(*args*) as a job in a worker, and return its Task.
+        """Call *fn*(*args*) as a task in a worker, and return its Task.
 
-        The Task's cancel() stops the job and its kill() hard-stops it; it
-        ends with the job's outcome. A job lost by its kill keeps its slot,
-        and its worker takes no more jobs: see Task.lost. *name* and *done*
-        are as for Runtime.spawn(). *target* is GLOBAL if None: the
-        policy picks the worker. An ISOLATED job gets one of its own, outside
+        Its cancel() stops the call and its kill() hard-stops it; it ends
+        with the call's outcome. A task lost by its kill keeps its slot, and
+        its worker takes no more tasks: see Task.lost. *name* and *done* are
+        as for Runtime.spawn(). *target* is GLOBAL if None: the policy picks
+        the worker. An ISOLATED task gets one of its own, outside
         max_workers, which kill() kills. *derive_lg* is the suffix of the
-        job's logger below its worker's.
+        task's logger below its worker's.
 
         Raises:
             TypeError: If *fn* cannot be pickled by name.
             ValueError: If *target* is LOCAL.
-            NoSlotError: If every slot of the job's lane is taken.
+            NoSlotError: If every slot of the task's lane is taken.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
@@ -170,8 +173,8 @@ class Scheduler:
         derive_lg: str | None,
         task_id: int | None = None,
     ) -> Task:
-        """spawn(); a job's own spawn, from its worker, gives its Task's id as *task_id*."""
-        # *spawner* is not used: a job's Task spawns nothing
+        """spawn(); a spawn from a worker gives its Task's id as *task_id*."""
+        # *spawner* is not used: the Task here spawns nothing, its call does in a worker
         if self._stopped():
             raise NotRunningError("the scheduler is stopped")
         _check_picklable(fn)
@@ -216,7 +219,7 @@ class Scheduler:
                 self._events.send((LOST, jid), timeout=0)
 
     def load(self) -> Load:
-        """The jobs waiting and the live workers, as last seen on the loop."""
+        """The tasks waiting and the live workers, as last seen on the loop."""
         return self._snapshot
 
     def _stopped(self) -> bool:

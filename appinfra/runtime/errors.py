@@ -17,8 +17,8 @@ class NotRunningError(RuntimeError):
 
 
 class NoSlotError(RuntimeError):
-    """spawn() on a Scheduler whose slots for the job are all taken: it holds
-    no job it has no slot for. A Pool in front of it waits for one."""
+    """spawn() on a Scheduler whose slots for the task are all taken: it holds
+    no task it has no slot for. A Pool in front of it waits for one."""
 
 
 class ProcessExitError(Exception):
