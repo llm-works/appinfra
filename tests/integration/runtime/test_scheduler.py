@@ -35,11 +35,13 @@ from appinfra.runtime import (
     SchedulerLane,
     SchedulerLoad,
     SchedulerPolicy,
+    Scope,
     Spawner,
     StoppedError,
     Target,
     Task,
     TaskDone,
+    TaskKind,
     TaskLostError,
     this_task,
 )
@@ -186,15 +188,6 @@ def makes_a_scheduler(rt: Runtime, made: Chan[Scheduler]) -> None:
     """In a task: make a scheduler, hand it over, then wait to be stopped."""
     made.send(one_at_a_time(rt), timeout=DUE)
     this_task().stop.wait(DUE)
-
-
-def owned(rt: Runtime) -> tuple[Scheduler, Task]:
-    """A scheduler of one worker, and the task that made it and so owns it. A
-    scheduler has no stop of its own: it stops as its owner is cancelled, or
-    with the runtime."""
-    made: Chan[Scheduler] = Chan(1)
-    owner = rt.spawn(makes_a_scheduler, rt, made)
-    return made.recv(timeout=DUE), owner
 
 
 async def cancels_itself() -> None:
@@ -1081,7 +1074,7 @@ class TestStop:
         release = hold_loop(rt)  # the serving task takes nothing meanwhile
         try:
             task = sched.spawn(pid)
-            sched._serving.cancel()  # Private
+            sched.cancel()
         finally:
             release.set()
         with pytest.raises(StoppedError, match="the scheduler is stopped"):
@@ -1096,8 +1089,7 @@ class TestStop:
         release = hold_loop(rt)  # the serving task takes nothing meanwhile
         try:
             task = sched.spawn(pid)
-            serving = sched._serving  # Private
-            lost = TaskDone(serving.id, None, None, TaskLostError(serving.id))
+            lost = TaskDone(sched.id, None, None, TaskLostError(sched.id))
             sched._serving_ended(lost)  # Private: what on_end() calls with it
             assert task.alive()
         finally:
@@ -1193,12 +1185,12 @@ class TestStop:
         assert "scheduler failed" in warned
 
     def test_stop_fails_only_the_jobs_no_worker_has(self, rt: Runtime) -> None:
-        sched, owner = owned(rt)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         running = sched.spawn(until_stopped, report)
         drain(report, 1)
         queued = sched.spawn(pid)
-        owner.cancel()
+        sched.cancel()
         assert running.wait(DUE) is True  # it ran: see the tests below
         with pytest.raises(StoppedError):  # no worker had it: it never ran
             queued.wait(DUE)
@@ -1212,7 +1204,7 @@ class TestStop:
         """The function's last act, reported on the Chan its Task's end goes
         to, comes before that end: the Task does not end while its function
         still runs. Also for a Task cancelled as the stop lands."""
-        sched, owner = owned(rt)
+        sched = one_at_a_time(rt)
         report: Chan[Any] = Chan(None)
         task = sched.spawn(reports_its_stop, report, done=report)
         assert report.recv(timeout=DUE) == "running"
@@ -1220,11 +1212,11 @@ class TestStop:
             release = hold_loop(rt)  # the cancel and the stop run in one pass
             try:
                 task.cancel()
-                owner.cancel()
+                sched.cancel()
             finally:
                 release.set()
         else:
-            owner.cancel()
+            sched.cancel()
         assert report.recv(timeout=DUE) == "stopping"
         assert isinstance(report.recv(timeout=DUE), TaskDone)
 
@@ -1237,22 +1229,22 @@ class TestStop:
     def test_stop_gives_the_result_of_a_function_that_returns(
         self, rt: Runtime, target: Target
     ) -> None:
-        sched, owner = owned(rt)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         task = sched.spawn(until_stopped, report, target=target)
         drain(report, 1)
-        owner.cancel()
+        sched.cancel()
         assert task.wait(DUE) is True  # until_stopped() returns its stop's wait
 
     def test_stop_gives_the_result_of_an_async_function_that_returns(
         self, rt: Runtime
     ) -> None:
         """A function on the loop is told to stop by its cancel."""
-        sched, owner = owned(rt)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         task = sched.spawn(areturns_once_stopped, report)
         drain(report, 1)
-        owner.cancel()
+        sched.cancel()
         assert task.wait(DUE) == "finished"
 
     def test_the_runtimes_stop_ends_a_task_once_its_function_has(
@@ -1298,11 +1290,11 @@ class TestStop:
     def test_stop_an_error_raised_while_stopping_is_the_outcome(
         self, rt: Runtime
     ) -> None:
-        sched, owner = owned(rt)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         task = sched.spawn(fails_once_stopped, report)
         drain(report, 1)
-        owner.cancel()
+        sched.cancel()
         with pytest.raises(ValueError, match="failed while stopping"):
             task.wait(DUE)
 
@@ -1331,13 +1323,13 @@ class TestStop:
         config = Config(stop_timeout=0.2)
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
-            sched, owner = owned(quick)
+            sched = one_at_a_time(quick)
             report: Chan[int] = Chan(None)
             returning = sched.spawn(until_stopped, report)
             sched.spawn(spins, report, target=Target.ISOLATED)  # on a worker of its own
             drain(report, 2)
             assert len(sched.load().workers) == 2
-            owner.cancel()
+            sched.cancel()
             assert returning.wait(DUE) is True
             until(lambda: len(sched.load().workers) == 1)
 
@@ -1348,7 +1340,7 @@ class TestStop:
         its first step never runs: the drain that keeps a stopped scheduler's
         Tasks waiting for their jobs can end that way. The serving task starts
         another, or those Tasks would wait for good."""
-        sched, owner = owned(rt)
+        sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         task = sched.spawn(until_stopped, report)
         drain(report, 1)
@@ -1371,7 +1363,7 @@ class TestStop:
                 loop.call_soon(cancel_unstarted_drain)
 
         loop.call_soon_threadsafe(cancel_unstarted_drain)
-        owner.cancel()
+        sched.cancel()
         assert task.wait(DUE) is True  # its Task ended, with its function's result
         assert cancelled.is_set()  # and a drain was cancelled before it ran
 
@@ -1405,46 +1397,70 @@ class TestStop:
             "scheduler drain failed"
         ]
 
-    def test_a_stop_of_the_task_that_made_it_is_no_failure(
+    def test_its_cancel_is_no_failure(
         self, rt: Runtime, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A scheduler made in a task stops as the task is stopped, through
-        its stop alone, as the runtime's stop stops it first: quietly, not
-        logged as a failure."""
-        made: Chan[Scheduler] = Chan(1)
-        task = rt.spawn(makes_a_scheduler, rt, made)
-        sched = made.recv(timeout=DUE)
+        """Stopped through its stop alone, as the runtime's stop stops it
+        first: quietly, not logged as a failure."""
+        sched = one_at_a_time(rt)
         until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
-        task.cancel()
+        sched.cancel()
         until(lambda: sched._down)
         assert [
             r.getMessage() for r in caplog.records if r.levelname == "WARNING"
         ] == []
 
-    def test_its_stop_ends_its_serving_task_returned(self, rt: Runtime) -> None:
-        """The serving task learns of its stop from its wait for an event,
-        and returns: no cancel ends it at an await of its shutdown."""
-        made: Chan[Scheduler] = Chan(1)
-        task = rt.spawn(makes_a_scheduler, rt, made)
-        sched = made.recv(timeout=DUE)
+    def test_its_wait_returns_once_it_has_stopped(self, rt: Runtime) -> None:
+        """Its task learns of its stop from its wait for an event, and
+        returns: no cancel ends it at an await of its shutdown."""
+        sched = one_at_a_time(rt)
         until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
-        task.cancel()
-        assert sched._serving.wait(DUE) is None
+        assert sched.cancel().wait(DUE) is None
+        assert sched.load().workers == ()  # every worker has ended
 
     def test_stopped_before_it_serves_it_refuses_jobs(self, rt: Runtime) -> None:
         """Stopped before its loop task ever runs, which then never
         does: no job is taken, to wait for a scheduler that is not there."""
-        made: Chan[Scheduler] = Chan(1)
         release = hold_loop(rt)
         try:
-            task = rt.spawn(makes_a_scheduler, rt, made)
-            sched = made.recv(timeout=DUE)
-            task.cancel()
+            sched = one_at_a_time(rt)
+            sched.cancel()
         finally:
             release.set()
-        until(lambda: not sched._serving.alive())
+        until(lambda: not sched.alive())
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
+
+    def test_the_stop_of_the_task_that_made_it_does_not_stop_it(
+        self, rt: Runtime
+    ) -> None:
+        """It is a task of its runtime, a peer of the one that made it."""
+        made: Chan[Scheduler] = Chan(1)
+        maker = rt.spawn(makes_a_scheduler, rt, made)
+        sched = made.recv(timeout=DUE)
+        assert maker.cancel().join(DUE)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+
+    def test_spawned_on_a_scope_it_stops_with_the_scope(self, rt: Runtime) -> None:
+        """The scope holds it as any of its tasks, and waits for its end."""
+        scope = Scope(rt)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), on=scope)
+        assert scope.tasks == (sched,)  # the handle the scope holds is equal
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert scope.close(DUE)
+        assert not sched.alive()
+        with pytest.raises(NotRunningError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_it_is_a_task_as_any(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), name="render")
+        assert isinstance(sched, Task)
+        assert (sched.name, sched.kind, sched.process) == (
+            "render",
+            TaskKind.LOOP,
+            None,
+        )
+        assert len({sched, sched}) == 1 and sched != sched.spawn(pid)
 
     @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
     def test_no_job_is_handed_out_once_stopped(
@@ -1464,7 +1480,7 @@ class TestStop:
         try:
             gate.send(None)
             until(lambda: not events._receivers)  # the worker's event has come
-            sched._serving.cancel()
+            sched.cancel()
         finally:
             release.set()
         with pytest.raises(StoppedError):
@@ -1646,8 +1662,7 @@ class TestPolicy:
         sched = Scheduler(rt, ChecksAtOnce())
         assert spinning.wait(DUE)
         armed.set()
-        sched._serving.cancel()  # Private: the scheduler's stop
-        assert sched._serving.join(DUE)  # Private: the serving task
+        assert sched.cancel().join(DUE)
         assert checks[0] <= SPIN_LIMIT, "the stop waited for the spin to end"
 
     def test_a_policy_of_ones_own_decides(self, rt: Runtime) -> None:

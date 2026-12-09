@@ -24,7 +24,7 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
-from ..core.task import Spawner, Target, Task, TaskDone, _running, this_task
+from ..core.task import Spawner, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import NoSlotError, NotRunningError, StoppedError, TaskLostError
 from ..stop import StopSignal
@@ -68,16 +68,17 @@ class _RuntimeClosingError(Exception):
     """The scheduler's runtime refused a worker: it is shutting down, a stop."""
 
 
-class Scheduler:
+class Scheduler(Task):
     """Runs tasks in worker processes, placed and scaled by a Policy.
 
     spawn() returns a Task at once; the function and its arguments are
     pickled to a worker. It takes as many tasks as its workers have slots
     for, and refuses one more with NoSlotError: a Pool in front waits for a
     slot. In a worker, a spawn() with a target other than LOCAL is this
-    scheduler's too. It has no stop of its own: it stops with its runtime,
-    or with the task that made it. A task no worker has yet fails then, and
-    a running one ends once its function has.
+    scheduler's too. A Scheduler is a Task: cancel() stops it, as its
+    runtime's shutdown does, or the Scope it was spawned on with ``on=``,
+    and wait() returns once every worker has ended. A task no worker has
+    yet fails then, and a running one ends once its function has.
 
     Example:
         policy = Policy(max_workers=8)
@@ -95,10 +96,16 @@ class Scheduler:
         policy: Policy = DEFAULT_POLICY,
         *,
         name: str = "sched",
+        on: Spawner | None = None,
     ) -> None:
-        """Start serving on *rt* per *policy*; its min_workers start now."""
+        """Start serving on *rt* per *policy*; its min_workers start now.
+
+        The scheduler is a task spawned on *on*: a Scope then stops and waits
+        for it as for any of its tasks. With None it is a task of *rt*, in no
+        Scope, whichever task makes it.
+        """
         self._lg: Logger = LoggerFactory.derive(rt.lg, name)
-        self._rt = rt
+        self._runtime = rt
         self._policy = policy
         self._name = name
         self._job_ids = itertools.count(1)
@@ -120,23 +127,13 @@ class Scheduler:
         self._down_error: BaseException | None = None
         self._drained = False  # shut down, and every worker has ended
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
-        self._serving = rt.spawn(self._serve, name=name)
+        serving = (rt if on is None else on).spawn(self._serve, name=name)
+        # The scheduler is that task: its cancel(), wait() and the rest are
+        # this object's
+        self._rt, self._t = serving._rt, serving._t
         # Even if it ends before its first step: a job it never took is not
         # left waiting
-        self._serving.on_end(self._serving_ended)
-        self._stop_with_maker()
-
-    def _stop_with_maker(self) -> None:
-        """A scheduler made in a task stops with it; one that ended before,
-        as it failed, is not kept by that task."""
-        maker = _running()
-        if maker is not None:
-            unwatch = maker.context._on_stop(self._stop_serving)
-            self._serving._once_ended(unwatch)
-
-    def _stop_serving(self) -> None:
-        """rt-io: the task that made the scheduler was stopped, or has ended."""
-        self._serving.cancel()
+        self.on_end(self._serving_ended)
 
     def spawn(
         self,
@@ -183,7 +180,7 @@ class Scheduler:
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
-        rt, jid = self._rt, next(self._job_ids)
+        rt, jid = self._runtime, next(self._job_ids)
         job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name))
         # No call of its own here: a handle, which submits the job as an event
         make = functools.partial(_JobTask, rt.lg, self._events, job)
@@ -226,8 +223,8 @@ class Scheduler:
         return self._snapshot
 
     def _stopped(self) -> bool:
-        """True once the scheduler shut down, or its serving task was stopped."""
-        return self._down or self._serving._t.stop.is_set()
+        """True once the scheduler shut down, or was told to stop."""
+        return self._down or self._t.stop.is_set()
 
     @property
     def _down(self) -> bool:
@@ -444,7 +441,7 @@ class Scheduler:
         args = (wid, async_lane, control, events, async_slots)
         name, lg = f"{self._name}-worker-{wid}", f"worker-{wid}"
         try:
-            return self._rt._spawn_for(
+            return self._runtime._spawn_for(
                 self, self._worker, args, name, events, Target.ISOLATED, lg
             )
         except NotRunningError as e:  # only this refusal is the runtime shutting down

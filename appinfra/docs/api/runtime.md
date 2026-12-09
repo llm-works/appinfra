@@ -1064,13 +1064,13 @@ if __name__ == "__main__":
   otherwise: the policy picks its worker. `Target.LOCAL` raises `ValueError`, as the scheduler
   runs nothing in the scheduling process: `rt.spawn()` runs a task there. The task's logger with
   `derive_lg` is `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any
-  task, it is a peer of the task that spawned it and runs on past it, unless that task made the
-  scheduler, which stops with it. A task in `Scope(sched, owner=this_task())` stops with the task
-  that owns the scope. Its `cancel()` ends the `Task` at once if no worker has it yet (queued, or
-  `Target.ISOLATED` with its worker still starting): its function never runs. Otherwise it tells
-  the worker to stop the call, and the `Task` ends once the call has, with what the function
-  did: its result, its error, or `StoppedError` if its stop ended it. A `cancel()` ends no call
-  by force, a `Target.ISOLATED` one included; `kill()`, below, does
+  task, it is a peer of the task that spawned it and runs on past it. A task in
+  `Scope(sched, owner=this_task())` stops with the task that owns the scope. Its `cancel()` ends
+  the `Task` at once if no worker has it yet (queued, or `Target.ISOLATED` with its worker still
+  starting): its function never runs. Otherwise it tells the worker to stop the call, and the
+  `Task` ends once the call has, with what the function did: its result, its error, or
+  `StoppedError` if its stop ended it. A `cancel()` ends no call by force, a `Target.ISOLATED`
+  one included; `kill()`, below, does
 - a scheduler holds no task it has no slot for. It takes `max_workers` times the lane's slots
   (see [Policy](#policy)) tasks per lane, running or waiting for a worker, and `spawn()` raises
   `NoSlotError` for one more. A [`Pool`](#pool) in front, of as many slots, waits instead; of
@@ -1093,8 +1093,11 @@ if __name__ == "__main__":
   comes back with the worker's traceback as a note
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
-- a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in
-  a task, with that task. `spawn()` raises `NotRunningError` from then on, and its workers are
+- a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
+  worker has ended, as does `await sched`; `join()`, `alive()`, `kill()` and `on_end()` are a
+  task's too. It is a task of its runtime and stops with it (`Runtime.shutdown()`), whichever
+  task makes it; `Scheduler(rt, on=scope)` spawns it on a `Scope`, which stops and waits for it
+  as for any of its tasks. Once stopped, `spawn()` raises `NotRunningError`, and its workers are
   told to stop. A task no worker has yet fails with `StoppedError`: its function never runs. A
   running one is told to stop by its worker: a coroutine function is cancelled unless it is
   `@uninterrupted`, a plain function sees its stop set. Its `Task` ends once its function has,
