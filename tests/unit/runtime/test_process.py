@@ -160,7 +160,7 @@ class TestPayload:
     def test_an_error_too_long_is_replaced_and_its_note_cut(self) -> None:
         """The error's own text is past the limit, so is its traceback note:
         the RuntimeError in its place carries the note cut short."""
-        payload = _payload(self.ended(None, ValueError("x" * 10_000)))
+        payload = _payload(MagicMock(), self.ended(None, ValueError("x" * 10_000)))
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
         assert isinstance(failure, RuntimeError)
@@ -170,7 +170,7 @@ class TestPayload:
     def test_a_result_failing_to_pickle_with_long_text_is_cut(self) -> None:
         """The pickling error's text is past the limit: the RuntimeError naming
         it carries it cut short."""
-        payload = _payload(self.ended(FailsToPickle("x" * 10_000), None))
+        payload = _payload(MagicMock(), self.ended(FailsToPickle("x" * 10_000), None))
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
         assert "unpicklable" in str(failure)
@@ -180,7 +180,7 @@ class TestPayload:
         """Both the pickling error and the error's own text are long, in
         characters of 4 bytes: the note is cut to what still fits."""
         error = ValueError("😀" * 10_000)
-        payload = _payload(self.ended(FailsToPickle("😀" * 10_000), error))
+        payload = _payload(MagicMock(), self.ended(FailsToPickle("😀" * 10_000), error))
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
         assert failure.__notes__[-1].endswith("more characters]")
@@ -189,7 +189,7 @@ class TestPayload:
         """A result past the limit, a small error: its note goes over as it
         is."""
         error = ValueError("small")
-        payload = _payload(self.ended(bytes(10_000), error))
+        payload = _payload(MagicMock(), self.ended(bytes(10_000), error))
         _, failure, _ = pickle.loads(payload)
         assert "exceeds" in str(failure)
         assert failure.__notes__ == error.__notes__

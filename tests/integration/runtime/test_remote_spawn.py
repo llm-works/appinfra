@@ -244,10 +244,10 @@ def raises_with_notes_not_a_list() -> None:
     raise error
 
 
-def error_with_notes_not_a_list() -> str:
+def error_with_notes_not_a_list(target: Target) -> str:
     """The kind of error the wait raised for a remote task whose error has
     __notes__ that is not a list."""
-    remote = this_task().spawn(raises_with_notes_not_a_list, target=Target.GLOBAL)
+    remote = this_task().spawn(raises_with_notes_not_a_list, target=target)
     try:
         remote.wait(DUE / 3)
     except Exception as e:
@@ -548,11 +548,12 @@ class TestFromAProcessTask:
         t = rt.spawn(pid_of_a_remote_process_here, target=Target.ISOLATED)
         assert t.wait(DUE) is None
 
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
     def test_its_error_with_notes_not_a_list_is_raised_by_the_wait(
-        self, rt: Runtime
+        self, rt: Runtime, target: Target
     ) -> None:
         """The traceback note cannot be added there: the error comes without."""
-        t = rt.spawn(error_with_notes_not_a_list, target=Target.ISOLATED)
+        t = rt.spawn(error_with_notes_not_a_list, target, target=Target.ISOLATED)
         assert t.wait(DUE) == "ValueError"
 
     def test_its_error_is_raised_by_the_wait(self, rt: Runtime) -> None:
@@ -765,6 +766,7 @@ class TestALostRemoteTask:
         ids: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(None)
         told = threading.Event()
+        waited: list[bool] = []  # whether the late end was told first
         returned, ended = remote_module._returned, remote_module._ended
 
         def returned_first(*args: Any) -> None:
@@ -773,7 +775,7 @@ class TestALostRemoteTask:
 
         def ended_once_returned(*args: Any) -> None:
             gate.send(None)  # the call returns now, lost already
-            told.wait(DUE)
+            waited.append(told.wait(DUE))
             ended(*args)
 
         with (
@@ -792,6 +794,7 @@ class TestALostRemoteTask:
             remote_id = ids.recv(DUE)
             next(task for task in scope.tasks if task.id == remote_id).kill()
             assert asker.wait(DUE) is True
+        assert waited == [True]
 
     def test_one_the_main_runtime_loses_is_lost_there_too(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)

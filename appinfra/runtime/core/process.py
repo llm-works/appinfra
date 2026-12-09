@@ -412,8 +412,9 @@ def _child(
     _, stop = open_child(linked)
     read_sent()
     carried, _ = lg_carry
-    spawner.open(child_lg(*carried), child_io(), stop)
-    end = functools.partial(_end, spawner)
+    lg = child_lg(*carried)
+    spawner.open(lg, child_io(), stop)
+    end = functools.partial(_end, lg, spawner)
     task_id, name, fn, args = call
     if _makes_coroutine(fn):
         fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)
@@ -440,17 +441,17 @@ def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:
     return lg if derive_lg is None else LoggerFactory.derive(lg, derive_lg)
 
 
-def _end(spawner: _ChildSpawner, task: _Task) -> None:
+def _end(lg: Logger, spawner: _ChildSpawner, task: _Task) -> None:
     """The child's call has ended: set its stop and stop *spawner*, then
     report *task*'s outcome to the parent."""
     try:
         task.stop.set()
         spawner.stop()
     finally:
-        report_child(_payload(task))
+        report_child(_payload(lg, task))
 
 
-def _payload(task: _Task) -> bytes:
+def _payload(lg: Logger, task: _Task) -> bytes:
     """*task*'s outcome, pickled; a RuntimeError naming why in its place if it
     does not pickle or exceeds a frame."""
     error = task.exception
@@ -458,7 +459,13 @@ def _payload(task: _Task) -> bytes:
     if error is not None:
         trace = "".join(traceback.format_exception(error))
         note = f"Traceback in the process of task {task.id}:\n{trace}"
-        error.add_note(note)
+        try:
+            error.add_note(note)
+        except TypeError as e:  # its __notes__ is not a list: sent without
+            lg.warning(
+                "task traceback cannot be attached to its error",
+                extra={"task_id": task.id, "exception": e},
+            )
     try:
         payload = pickle.dumps((task.result, error, task.stopped))
         pickle.loads(payload)
