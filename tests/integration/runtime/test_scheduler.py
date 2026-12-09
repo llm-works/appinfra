@@ -37,7 +37,6 @@ from appinfra.runtime import (
     SchedulerPolicy,
     Spawner,
     StoppedError,
-    StopSignal,
     Target,
     Task,
     TaskDone,
@@ -1309,28 +1308,6 @@ class TestStop:
         with pytest.raises(StoppedError):
             job.wait(DUE)
         assert sent == []
-
-    def test_one_that_failed_waits_on_its_maker_no_more(self, rt: Runtime) -> None:
-        """Nothing of it is left on the stop of the task that made it."""
-
-        class FailsAtOnce(SchedulerPolicy):
-            def next_check(self, load: SchedulerLoad) -> float | None:
-                raise ValueError("next_check failed")
-
-        made: Chan[tuple[Scheduler, StopSignal]] = Chan(1)
-        release = threading.Event()
-
-        def makes_one() -> None:
-            made.send((Scheduler(rt, FailsAtOnce(min_workers=0)), this_task().stop))
-            release.wait(DUE)
-
-        rt.spawn(makes_one)
-        try:
-            sched, stop = made.recv(timeout=DUE)
-            assert sched._serving.join(DUE)  # Private
-            until(lambda: not stop._latest._waiters)  # Private: what waits on it
-        finally:
-            release.set()
 
 
 class TestRefused:

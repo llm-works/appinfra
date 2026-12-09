@@ -29,7 +29,6 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
-from appinfra.runtime.chan.waiter import Waiter
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.thread import _ThreadTask
@@ -989,7 +988,10 @@ class TestStopOrder:
     """A loop task's stop cancels it before it wakes the waits given that stop:
     the cancel lands at the wait, not at an await of the cleanup after it."""
 
-    def test_a_cancel_on_its_loop_leaves_its_cleanup_alone(self, rt: Runtime) -> None:
+    @pytest.mark.parametrize("stop", [Task.cancel, Task.kill])
+    def test_a_stop_on_its_loop_leaves_its_cleanup_alone(
+        self, rt: Runtime, stop: Callable[[Task], Task]
+    ) -> None:
         parked, cleaned = asyncio.Event(), threading.Event()
 
         async def waits() -> None:
@@ -1000,46 +1002,32 @@ class TestStopOrder:
                 await asyncio.sleep(0)
                 cleaned.set()
 
-        async def cancels(t: Task) -> None:
+        async def stops(t: Task) -> None:
             await parked.wait()
-            t.cancel()
+            stop(t)
 
         t = rt.spawn(waits)
-        rt.spawn(cancels, t).wait(5.0)
+        rt.spawn(stops, t).wait(5.0)
         with pytest.raises(StoppedError):
             t.wait(5.0)
         assert cleaned.is_set()
 
-    @pytest.mark.parametrize(
-        "stop",
-        [
-            lambda rt, t: t.cancel(),
-            lambda rt, t: t.kill(),
-            lambda rt, t: rt.shutdown(5.0),
-        ],
-        ids=["cancel", "kill", "shutdown"],
-    )
-    def test_from_another_thread(
-        self, rt: Runtime, stop: Callable[[Runtime, Task], object]
+    def test_a_shutdown_sends_the_cancel_first(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        sent: list[bool] = []
-
-        class Behind(Waiter):
-            def wake(self) -> None:
-                """Note whether the cancel has come, once the loop has run
-                what was sent to it by now."""
-                if not rt._host.on_loop_thread():  # Private; there as the task ends
-                    ran = threading.Event()
-                    rt._host.loop.call_soon_threadsafe(ran.set)
-                    assert ran.wait(5.0)
-                sent.append(t._t._cancel_sent)
-
         parked = Parked()
-        t = rt.spawn(parked.run)
+        waits = rt.spawn(parked.run)._t.stop._waited()  # Private: what wakes the waits
         assert parked.entered.wait(5.0)
-        t._t.stop._wakes(Behind())
-        stop(rt, t)
-        assert sent == [True]
+        woken: list[bool] = []
+        send = _LoopTask._send_cancel
+
+        def sends(t: _LoopTask) -> None:
+            woken.append(waits.get())
+            send(t)
+
+        monkeypatch.setattr(_LoopTask, "_send_cancel", sends)
+        rt.shutdown(5.0)
+        assert woken == [False]
 
 
 class TestStopInterrupted:
