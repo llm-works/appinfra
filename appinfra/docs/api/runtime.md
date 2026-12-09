@@ -1087,9 +1087,9 @@ if __name__ == "__main__":
   does: started for it at once, outside `max_workers`, given no other task, and retired as the
   task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with
   `dedicated` set and no free slot
-- in its worker, the function runs as a task on the worker's runtime: a plain function on a
-  thread there, a coroutine function on its loop. Its error comes back with the worker's
-  traceback as a note
+- in its worker, the function runs as a task on the worker's runtime, with the name given to
+  `spawn()`: a plain function on a thread there, a coroutine function on its loop. Its error
+  comes back with the worker's traceback as a note
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
 - a scheduler has no stop of its own: it stops with its runtime (`Runtime.shutdown()`), or, made in

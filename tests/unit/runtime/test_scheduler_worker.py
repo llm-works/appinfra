@@ -199,7 +199,7 @@ class TestControl:
         assert sync.drop.mock_calls == []
 
     def test_it_starts_the_sync_jobs_sent_and_closes_when_told(self) -> None:
-        job = (7, len, ("ab",), None)
+        job = (7, len, ("ab",), None, None)
         _, sync = controlled((JOB, job), (CLOSE, None))
         assert sync.mock_calls == [call.start(job), call.close(None)]
 
@@ -214,7 +214,7 @@ def sync_jobs() -> tuple[_SyncJobs, MagicMock, MagicMock, MagicMock]:
 def call_of(running: MagicMock, *, stop_set: bool = False) -> None:
     """Make the call the last started job's task would, on its thread, its
     stop set if *stop_set*."""
-    _, fn, args, _ = running.spawn.call_args.args
+    _, fn, args, _, _ = running.spawn.call_args.args
     task = MagicMock()
     task.stop = stopped() if stop_set else StopSignal()
     with patch.object(worker, "this_task", return_value=task):
@@ -230,7 +230,7 @@ def reported(events: MagicMock) -> list[tuple[Any, ...]]:
 class TestSyncJobs:
     def test_a_jobs_call_reports_its_result(self) -> None:
         sync, running, events, _ = sync_jobs()
-        sync.start((7, len, ("ab",), None))
+        sync.start((7, len, ("ab",), None, None))
         call_of(running)
         assert reported(events) == [(7, 2, type(None))]
         assert running.finish.mock_calls == [call(7)]
@@ -240,21 +240,21 @@ class TestSyncJobs:
         called, though its task claimed it before the stop's close did."""
         sync, running, events, _ = sync_jobs()
         fn = MagicMock()
-        sync.start((7, fn, (), None))
+        sync.start((7, fn, (), None, None))
         call_of(running, stop_set=True)
         assert fn.mock_calls == []
         assert reported(events) == [(7, None, StoppedError)]
 
     def test_a_jobs_call_reports_what_it_raised(self) -> None:
         sync, running, events, _ = sync_jobs()
-        sync.start((7, len, (5,), None))
+        sync.start((7, len, (5,), None, None))
         call_of(running)
         assert reported(events) == [(7, None, TypeError)]
 
     def test_a_job_the_runtime_refuses_fails_with_why(self) -> None:
         sync, running, events, _ = sync_jobs()
         running.spawn.side_effect = RuntimeError("no more tasks")
-        sync.start((7, len, ("ab",), None))
+        sync.start((7, len, ("ab",), None, None))
         assert reported(events) == [(7, None, RuntimeError)]
 
     def test_a_job_dropped_before_its_call_never_runs(self) -> None:
@@ -262,7 +262,7 @@ class TestSyncJobs:
         coming after, calls nothing and reports nothing."""
         sync, running, events, _ = sync_jobs()
         fn = MagicMock()
-        sync.start((7, fn, (), None))
+        sync.start((7, fn, (), None, None))
         assert sync.drop(7)
         call_of(running)
         assert not fn.called
@@ -270,7 +270,7 @@ class TestSyncJobs:
 
     def test_a_job_whose_call_began_is_not_dropped(self) -> None:
         sync, running, events, _ = sync_jobs()
-        sync.start((7, len, ("ab",), None))
+        sync.start((7, len, ("ab",), None, None))
         call_of(running)
         assert not sync.drop(7)
         assert not sync.drop(8)  # nor one it never had
@@ -280,7 +280,7 @@ class TestSyncJobs:
         """The end is sent once, as the last job reports: neither at the
         close with one left, nor again at a second close."""
         sync, running, _, ends = sync_jobs()
-        sync.start((7, len, ("ab",), None))
+        sync.start((7, len, ("ab",), None, None))
         sync.close(None)
         assert not ends.send.called
         call_of(running)
@@ -292,7 +292,7 @@ class TestSyncJobs:
         and the end carries the stop."""
         sync, _, events, ends = sync_jobs()
         stop = StoppedError("task stopped")
-        sync.start((7, len, ("ab",), None))
+        sync.start((7, len, ("ab",), None, None))
         sync.close(stop)
         assert reported(events) == [(7, None, StoppedError)]
         assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
@@ -307,7 +307,7 @@ def followed(sync: _SyncJobs) -> MagicMock:
     was spawned on, which runs nothing."""
     spawner = MagicMock()
     with patch.object(worker, "this_task", return_value=spawner):
-        sync.start((7, acoroutine, (), None))
+        sync.start((7, acoroutine, (), None, None))
     return spawner
 
 
@@ -427,6 +427,6 @@ class TestFollowedJobs:
         spawner = MagicMock()
         spawner.spawn.side_effect = RuntimeError("no more tasks")
         with patch.object(worker, "this_task", return_value=spawner):
-            sync.start((7, acoroutine, (), None))
+            sync.start((7, acoroutine, (), None, None))
         assert running.spawn.mock_calls == []
         assert reported(events) == [(7, None, RuntimeError)]

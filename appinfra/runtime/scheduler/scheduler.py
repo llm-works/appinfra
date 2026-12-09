@@ -4,7 +4,7 @@
 """Scheduler: runs tasks in worker processes, coordinated on the runtime's loop.
 
 Inside, a job is a task's call as the scheduler carries it: its lane, its
-slot, the worker it is placed on; its id is the Task's."""
+slot, the worker it is placed on, under an id of the scheduler's own."""
 
 from __future__ import annotations
 
@@ -16,13 +16,13 @@ import pickle
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
-from ..core.args import _lg_suffix, _task_target
+from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, _running, this_task
@@ -106,6 +106,7 @@ class Scheduler:
         self._rt = rt
         self._policy = policy
         self._name = name
+        self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
         # From the workers: READY, DONE, and each worker's own TaskDone
         self._events: Chan[Any] = Chan(None)
@@ -180,10 +181,8 @@ class Scheduler:
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
-        rt = self._rt
-        # The job's id is its Task's: the logs name it as the runtime's do
-        task_id = rt._new_task_id() if task_id is None else task_id
-        job = _Job(task_id, fn, args, lane, isolated, suffix)
+        rt, jid = self._rt, next(self._job_ids)
+        job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name))
         self._take(job, 1)
         try:
             task = rt._spawn_for(rt, self._run, (job,), name, done, None, None, task_id)
@@ -294,7 +293,7 @@ class Scheduler:
         except Exception as e:
             self._lg.warning(
                 "scheduler drain failed",
-                extra={"exception": e, "task_ids": sorted(self._jobs)},
+                extra={"exception": e, "task_ids": _task_ids(self._jobs.values())},
             )
         finally:
             for job in list(self._jobs.values()):
@@ -305,6 +304,7 @@ class Scheduler:
 
     async def _run(self, job: _Job) -> Any:
         """A job's Task: queue *job*, wait for its outcome, return or raise it."""
+        job.task_id = this_task().id
         job.ended = asyncio.get_running_loop().create_future()
         self._submit(job)
         try:
@@ -344,7 +344,11 @@ class Scheduler:
             self._queued[job.lane].append(job)
         self._lg.trace(
             "task queued",
-            extra={"task_id": job.id, "lane": job.lane.value, "process": job.process},
+            extra={
+                "task_id": job.task_id,
+                "lane": job.lane.value,
+                "process": job.process,
+            },
         )
         try:
             if job.process:
@@ -385,7 +389,7 @@ class Scheduler:
             self._finish(job, None, e)
             return
         try:
-            w.send(job.lane, (job.id, fn, args, job.lg_suffix))
+            w.send(job.lane, (job.id, fn, args, job.lg_suffix, job.name))
         except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:
@@ -397,7 +401,7 @@ class Scheduler:
         w.idle_since = None
         self._lg.trace(
             "task placed",
-            extra={"task_id": job.id, "worker": w.id, "lane": job.lane.value},
+            extra={"task_id": job.task_id, "worker": w.id, "lane": job.lane.value},
         )
 
     def _start_worker(self, dedicated_job: _Job | None = None) -> None:
@@ -419,7 +423,9 @@ class Scheduler:
             extra={
                 "worker": wid,
                 "task_id": task.id,
-                "dedicated_to": None if dedicated_job is None else dedicated_job.id,
+                "dedicated_to": None
+                if dedicated_job is None
+                else dedicated_job.task_id,
             },
         )
 
@@ -493,7 +499,7 @@ class Scheduler:
         self._lg.trace(
             "task ended",
             extra={
-                "task_id": jid,
+                "task_id": job.task_id,
                 "worker": job.worker,
                 "error": type(error).__name__ if error else None,
             },
@@ -508,8 +514,9 @@ class Scheduler:
         if w is None or jid in w.lost:
             return
         w.lost.add(jid)
+        assert job is not None  # it has a worker
         self._lg.warning(
-            "task lost in its worker", extra={"task_id": jid, "worker": w.id}
+            "task lost in its worker", extra={"task_id": job.task_id, "worker": w.id}
         )
         self._close(w)
         self._kill_if_only_lost(w)
@@ -531,7 +538,11 @@ class Scheduler:
             error = self._down_error
         self._lg.trace(
             "worker ended",
-            extra={"worker": wid, "task_ids": sorted(w.jobs), "error": end.error},
+            extra={
+                "worker": wid,
+                "task_ids": _task_ids(self._jobs[j] for j in w.jobs if j in self._jobs),
+                "error": end.error,
+            },
         )
         # A dedicated worker's job, not sent yet if it died before ready
         dedicated = w.dedicated_job
@@ -579,7 +590,7 @@ class Scheduler:
             w.control.send((kind, job.id), timeout=0)
         self._lg.trace(
             "task told to stop",
-            extra={"task_id": job.id, "worker": w.id, "kill": level == TOLD_KILL},
+            extra={"task_id": job.task_id, "worker": w.id, "kill": level == TOLD_KILL},
         )
 
     def _unsend(self, job: _Job) -> None:
@@ -633,6 +644,11 @@ async def _until_ended(future: asyncio.Future[Any]) -> None:
             await asyncio.shield(future)
         except asyncio.CancelledError:
             continue
+
+
+def _task_ids(jobs: Iterable[_Job]) -> list[int]:
+    """The ids of the Tasks of *jobs*, as the logs name them."""
+    return sorted(j.task_id for j in jobs if j.task_id is not None)
 
 
 def _job_target(target: object) -> Target:

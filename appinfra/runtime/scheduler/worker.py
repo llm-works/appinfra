@@ -27,9 +27,10 @@ from ..errors import StoppedError
 from ..stop import StopSignal
 from .policy import Lane, WorkerLoad
 
-# A job as a lane carries it: its id, the function, its arguments, and the
-# suffix of its logger below its worker's, if it has one of its own
-Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None]
+# A job as a lane carries it: its id, the function, its arguments, the suffix
+# of its logger below its worker's if it has one of its own, and the name its
+# Task was given, which its call there has too
+Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None, str | None]
 
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
@@ -68,6 +69,8 @@ class _Job:
         "lane",
         "process",
         "lg_suffix",
+        "name",
+        "task_id",
         "ended",
         "worker",
         "outcome",
@@ -82,13 +85,18 @@ class _Job:
         lane: Lane,
         process: bool,
         lg_suffix: str | None,
+        name: str | None,
     ) -> None:
-        self.id = jid
+        self.id = jid  # the scheduler's own: its Task's is task_id
         self.fn = fn
         self.args = args
         self.lane = lane
         self.process = process  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
+        self.name = name  # spawn()'s, its call's in the worker too
+        # Its Task's id, set as the Task starts (Scheduler._run()): what the
+        # scheduler logs it by
+        self.task_id: int | None = None
         # Set on the loop as the job ends, to wake its Task, which made it
         # there; and makes another after a cancel, which cancels this one
         self.ended: asyncio.Future[None] | None = None
@@ -172,10 +180,15 @@ class _Running:
         self._cancelled: set[int] = set()
 
     def spawn(
-        self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], own: str | None
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        own: str | None,
+        name: str | None,
     ) -> Task | None:
-        """Spawn job *jid*'s call as a task and keep it, logging under *own*
-        below the worker if given; None if it was cancelled before."""
+        """Spawn job *jid*'s call as a task named *name* and keep it, logging
+        under *own* below the worker if given; None if it was cancelled before."""
         suffix = self._lg_suffix if own is None else f"{self._lg_suffix}/{own}"
         spawner = this_task()
         with self._lock:
@@ -183,7 +196,7 @@ class _Running:
                 self._cancelled.discard(jid)
                 return None
             task = self._tasks[jid] = spawner.spawn(
-                fn, *args, name=f"task-{jid}", derive_lg=suffix
+                fn, *args, name=name, derive_lg=suffix
             )
             return task
 
@@ -245,7 +258,7 @@ class _SyncJobs:
 
     def start(self, job: Job) -> None:
         """Start *job* as a task; one the runtime refuses fails with why."""
-        jid, fn, args, own = job
+        jid, fn, args, own, name = job
         if _async_callable(fn):  # A policy's lane, not the function's
             self._start_followed(job)
             return
@@ -253,7 +266,7 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            task = self._running.spawn(jid, self._call, (jid, fn, args), own)
+            task = self._running.spawn(jid, self._call, (jid, fn, args), own, name)
         except Exception as e:
             self._drop(jid, e)
             return
@@ -298,14 +311,19 @@ class _SyncJobs:
 
     @uninterrupted
     async def _follow(
-        self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...], own: str | None
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        own: str | None,
+        name: str | None,
     ) -> None:
         """Job *jid*'s follower, on the loop: run it and report its outcome,
         unless the job was dropped before."""
         if not self._claim(jid):
             return
         try:
-            await _run_job((jid, fn, args, own), self._events, self._running)
+            await _run_job((jid, fn, args, own, name), self._events, self._running)
         finally:  # Its own cancel too: the job is counted as ended
             self._reported()
 

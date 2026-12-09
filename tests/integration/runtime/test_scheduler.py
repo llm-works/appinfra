@@ -432,6 +432,12 @@ class DedicatedWorkersExit(Scheduler):
 
     _worker = staticmethod(dedicated_exits)  # Private: the call each worker runs
 
+    def __init__(self, rt: Runtime, policy: SchedulerPolicy) -> None:
+        # dedicated_exits() tells a dedicated worker by its one async slot: a
+        # shared worker with as few would be taken for one
+        assert policy.async_slots > 1, "shared workers need more than one async slot"
+        super().__init__(rt, policy)
+
 
 class RetiresEveryWorker(SchedulerPolicy):
     """A policy of one's own that names every worker to retire, dedicated
@@ -475,6 +481,29 @@ class TestDeriveLg:
         """Typed as one: a Pool, which takes a Spawner, takes it."""
         spawner: Spawner = scheduler(rt, max_workers=1)
         assert Pool(spawner, 1).spawn(pid).wait(DUE) > 0
+
+
+def task_name() -> str | None:
+    return this_task().name
+
+
+async def atask_name() -> str | None:
+    return this_task().name
+
+
+class TestName:
+    """spawn(name=): the task's name in its worker too."""
+
+    @pytest.mark.parametrize("fn", [task_name, atask_name])
+    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    def test_a_task_has_the_name_it_was_given_in_its_worker(
+        self, rt: Runtime, fn: Callable[..., Any], target: Target
+    ) -> None:
+        sched = scheduler(rt, max_workers=1)
+        assert sched.spawn(fn, name="render", target=target).wait(DUE) == "render"
+
+    def test_one_given_none_has_none(self, rt: Runtime) -> None:
+        assert scheduler(rt, max_workers=1).spawn(task_name).wait(DUE) is None
 
 
 class TestProcessJobs:
@@ -1435,10 +1464,12 @@ class TestRefused:
             0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
-        job = _Job(1, identity, (items,), SchedulerLane.SYNC, False, None)  # Private
+        job = _Job(
+            1, identity, (items,), SchedulerLane.SYNC, False, None, None
+        )  # Private
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, _, (sent,), _) = control.recv(timeout=0)
+        _, (_, _, (sent,), _, _) = control.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1454,10 +1485,10 @@ class TestRefused:
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        job = _Job(1, fn, (), SchedulerLane.SYNC, False, None)
+        job = _Job(1, fn, (), SchedulerLane.SYNC, False, None, None)
         sched._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, sent, _, _) = control.recv(timeout=0)
+        _, (_, sent, _, _, _) = control.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 

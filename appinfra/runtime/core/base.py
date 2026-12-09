@@ -199,14 +199,6 @@ class _Runtime:
             )
         return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, stop)
 
-    def _new_task_id(self) -> int:
-        """A task id no task has, for a spawn given it as its task_id."""
-        reserved = self._reserved_id()
-        if reserved is not None:
-            return reserved
-        with self._lock:
-            return self._take_task_id()
-
     def _take_task_id(self) -> int:
         """The next task id, never reused; under the lock."""
         task_id = self._next_task_id
