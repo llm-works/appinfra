@@ -1105,7 +1105,8 @@ if __name__ == "__main__":
   `Target.ISOLATED` job has its worker killed. A job no worker has yet ends at once. The `Task`
   ends once the function has
 - a job still running `kill_timeout` after its kill is [lost](#the-task-handle): its `Task` ends
-  with a `TaskLostError`, and a `job lost` warning is logged. The job keeps its slot, and its worker
+  with a `TaskLostError`, and a `task lost in its worker` warning is logged with its `task_id`
+  and `worker`. The job keeps its slot, and its worker
   takes no more jobs: it ends the other jobs it has, and is killed once the lost ones are all it
   still runs, at once if there is no other. A `done` channel then hears how the job ended after
   all: with its function's outcome, or with its worker
@@ -1157,7 +1158,8 @@ class OneWorker(SchedulerPolicy):
 ### Logging
 
 The scheduler logs under its runtime's logger: its decisions on `<runtime>/sched` at trace level
-(each job queued, placed and ended, each worker started, ready, retired and ended), each worker
+(each task queued, placed and ended, by its `task_id`, the id of its `Task`; each worker started,
+ready, retired and ended), each worker
 and the jobs it runs on `<runtime>/worker-<id>`; a job spawned with `derive_lg="fetch"` on
 `<runtime>/worker-<id>/fetch`. A runtime from `Factory` logs as `runtime`, or
 `runtime/<name>` for a runtime other than the default: an app's `--log-topic` turns on the

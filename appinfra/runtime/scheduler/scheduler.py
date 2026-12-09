@@ -103,7 +103,6 @@ class Scheduler:
         self._rt = rt
         self._policy = policy
         self._name = name
-        self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
         # From the workers: READY, DONE, and each worker's own TaskDone
         self._events: Chan[Any] = Chan(None)
@@ -178,8 +177,10 @@ class Scheduler:
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
-        job = _Job(next(self._job_ids), fn, args, lane, isolated, suffix)
         rt = self._rt
+        # The job's id is its Task's: the logs name it as the runtime's do
+        task_id = rt._new_task_id() if task_id is None else task_id
+        job = _Job(task_id, fn, args, lane, isolated, suffix)
         self._take(job, 1)
         try:
             task = rt._spawn_for(rt, self._run, (job,), name, done, None, None, task_id)
@@ -290,7 +291,7 @@ class Scheduler:
         except Exception as e:
             self._lg.warning(
                 "scheduler drain failed",
-                extra={"exception": e, "jobs": sorted(self._jobs)},
+                extra={"exception": e, "task_ids": sorted(self._jobs)},
             )
         finally:
             for job in list(self._jobs.values()):
@@ -339,8 +340,8 @@ class Scheduler:
         if not job.process:
             self._queued[job.lane].append(job)
         self._lg.trace(
-            "job queued",
-            extra={"job": job.id, "lane": job.lane.value, "process": job.process},
+            "task queued",
+            extra={"task_id": job.id, "lane": job.lane.value, "process": job.process},
         )
         try:
             if job.process:
@@ -392,8 +393,8 @@ class Scheduler:
         w.running[job.lane] += 1
         w.idle_since = None
         self._lg.trace(
-            "job placed",
-            extra={"job": job.id, "worker": w.id, "lane": job.lane.value},
+            "task placed",
+            extra={"task_id": job.id, "worker": w.id, "lane": job.lane.value},
         )
 
     def _start_worker(self, dedicated_job: _Job | None = None) -> None:
@@ -415,7 +416,7 @@ class Scheduler:
             extra={
                 "worker": wid,
                 "task_id": task.id,
-                "job": None if dedicated_job is None else dedicated_job.id,
+                "dedicated_to": None if dedicated_job is None else dedicated_job.id,
             },
         )
 
@@ -487,9 +488,9 @@ class Scheduler:
                 self._close(w)
             self._kill_if_only_lost(w)
         self._lg.trace(
-            "job ended",
+            "task ended",
             extra={
-                "job": jid,
+                "task_id": jid,
                 "worker": job.worker,
                 "error": type(error).__name__ if error else None,
             },
@@ -504,7 +505,9 @@ class Scheduler:
         if w is None or jid in w.lost:
             return
         w.lost.add(jid)
-        self._lg.warning("job lost", extra={"job": jid, "worker": w.id})
+        self._lg.warning(
+            "task lost in its worker", extra={"task_id": jid, "worker": w.id}
+        )
         self._close(w)
         self._kill_if_only_lost(w)
 
@@ -525,7 +528,7 @@ class Scheduler:
             error = self._down_error
         self._lg.trace(
             "worker ended",
-            extra={"worker": wid, "jobs": sorted(w.jobs), "error": end.error},
+            extra={"worker": wid, "task_ids": sorted(w.jobs), "error": end.error},
         )
         # A dedicated worker's job, not sent yet if it died before ready
         dedicated = w.dedicated_job
@@ -572,8 +575,8 @@ class Scheduler:
             kind = KILL if level == TOLD_KILL else CANCEL
             w.control.send((kind, job.id), timeout=0)
         self._lg.trace(
-            "job told to stop",
-            extra={"job": job.id, "worker": w.id, "kill": level == TOLD_KILL},
+            "task told to stop",
+            extra={"task_id": job.id, "worker": w.id, "kill": level == TOLD_KILL},
         )
 
     def _unsend(self, job: _Job) -> None:

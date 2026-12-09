@@ -53,6 +53,17 @@ def rt() -> Iterator[Runtime]:
 
 
 @pytest.fixture
+def warned_rt() -> Iterator[Runtime]:
+    """As rt, logging warnings: made before caplog, whose handler it would
+    otherwise replace."""
+    lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+    runtime = Runtime(lg, Config(kill_timeout=0))
+    runtime.start()
+    yield runtime
+    runtime.shutdown(timeout=DUE)
+
+
+@pytest.fixture
 def patient_rt() -> Iterator[Runtime]:
     """A runtime with the default kill_timeout: none is lost during a test."""
     runtime = Runtime(_lg())
@@ -165,6 +176,14 @@ def until(predicate: Callable[[], bool]) -> None:
         timer.cancel()
 
 
+def lost_in_worker(caplog: pytest.LogCaptureFixture) -> int | None:
+    """The task id of the scheduler's warning of a task lost in its worker."""
+    for r in list(caplog.records):
+        if r.getMessage() == "task lost in its worker":
+            return getattr(r, "task_id", None)
+    return None
+
+
 class TestASyncJobLost:
     def test_its_task_ends_with_a_lost_error(
         self, rt: Runtime, gate: Chan[None]
@@ -179,6 +198,18 @@ class TestASyncJobLost:
         assert end.task_id == task.id and end.result is None
         assert isinstance(end.error, TaskLostError)
         assert end.error.task_id == task.id
+
+    def test_its_warning_names_its_task(
+        self, warned_rt: Runtime, caplog: pytest.LogCaptureFixture, gate: Chan[None]
+    ) -> None:
+        """The scheduler logs it by its Task's id, as the runtime logs a task."""
+        sched = Scheduler(warned_rt, SchedulerPolicy(max_workers=1))
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(deaf, report, gate)
+        report.recv(timeout=DUE)
+        assert task.kill().join(DUE)
+        until(lambda: lost_in_worker(caplog) is not None)
+        assert lost_in_worker(caplog) == task.id
 
     def test_its_worker_takes_no_more_jobs_and_is_killed(
         self, rt: Runtime, gate: Chan[None]
