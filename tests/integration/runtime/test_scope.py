@@ -468,15 +468,24 @@ class TestOwner:
 
         class WaitsForIO:
             def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
-                owning.cancel()  # the scope's reaction is posted to rt-io
-                passed = threading.Event()
-                rt._io.call_soon(passed.set)  # Private: behind it
-                io_ran.append(passed.wait(DUE))
+                if fn is parked:
+                    owning.cancel()  # the scope's reaction is posted to rt-io
+                    passed = threading.Event()
+                    rt._io.call_soon(passed.set)  # Private: behind it
+                    io_ran.append(passed.wait(DUE))
                 return rt.spawn(fn, *args, **kwargs)
 
-        late = Scope(WaitsForIO(), owner=context).spawn(parked, threading.Event())
-        assert io_ran == [True]
-        assert late.join(DUE)
+        scope = Scope(WaitsForIO(), owner=context)
+        entered, release = threading.Event(), threading.Event()
+        # Runs throughout: a scope hears its owner's stop only while it has a task
+        scope.spawn(stubborn, entered, release)
+        try:
+            assert entered.wait(DUE)
+            late = scope.spawn(parked, threading.Event())
+            assert io_ran == [True]
+            assert late._t.stop.is_set()  # Private: spawn() cancelled it
+        finally:
+            release.set()
 
     def test_an_owner_made_by_hand_is_refused(self, rt: Runtime) -> None:
         """It belongs to no runtime that could hear its stop."""

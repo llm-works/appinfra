@@ -214,6 +214,8 @@ class Server:
         Raises:
             Exception: In subprocess mode, what the server failed with, once
                 it has no restart left.
+            StoppedError: If the calling task is stopped before the subprocess
+                serves; stopped later, it returns.
         """
         if not self.is_subprocess_mode:
             self._run_direct()

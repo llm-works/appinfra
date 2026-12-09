@@ -845,7 +845,7 @@ c.send(answer_to(request))
 ```
 
 - a message whose key a `submit()` or `stream()` waits on goes to that call; any other, and a
-  reply arriving after its call timed out, goes to the inbox `recv()` reads
+  reply arriving after its call timed out or was stopped, goes to the inbox `recv()` reads
 - the call's route exists before the request is sent, so a reply arriving during the send finds
   it; two calls cannot wait on one key (`ValueError`)
 - `deliver()` never waits, so the reading thread never stalls; the inbox has no bound

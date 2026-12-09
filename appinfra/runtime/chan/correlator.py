@@ -64,7 +64,8 @@ class Correlator(Generic[M]):
 
         Raises:
             TimeoutError: No reply in time; one arriving later goes to recv().
-            StoppedError: If *stop* is set while waiting for the reply.
+            StoppedError: If *stop* is set while waiting for the reply; one
+                arriving later goes to recv() too.
             ResponseError: The reply is a failure.
             ClosedError: The Correlator is closed, before or during the wait.
             ValueError: A call already waits on the request's key.
