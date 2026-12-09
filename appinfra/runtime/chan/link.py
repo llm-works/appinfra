@@ -14,7 +14,7 @@ Frames:
     Taken    proxy -> home   a value received was kept, or dropped
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it
-    Stop     parent -> child the process task's token stopped
+    Stop     parent -> child the process task was stopped
     Report   child -> parent how the task ended, the child's last frame
     Log      child -> parent a record the child logged
     Ask      child -> parent a request to the parent's runtime
@@ -87,7 +87,7 @@ class Release:
 
 @dataclass(frozen=True, slots=True)
 class Stop:
-    """Parent -> child: the task's token stopped; the child stops its own."""
+    """Parent -> child: the task was stopped; the child cancels its own."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,6 +17,7 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Runtime,
+    Scope,
     StoppedError,
     Task,
     aselect,
@@ -381,13 +382,23 @@ class TestAcrossTaskKinds:
 
 
 class TestStop:
+    def test_a_wait_given_no_stop_goes_on_past_its_tasks_cancel(self, rt: Runtime):
+        """A channel does not know its caller: the value still arrives."""
+        ch = Chan[int](0)
+        t = rt.spawn(ch.recv)
+        assert _wait_until(lambda: _waiting(ch, receivers=1))
+        t.cancel()
+        assert _waiting(ch, receivers=1)  # the cancel's stop did not end it
+        ch.send(7, timeout=5.0)
+        assert t.wait(timeout=5.0) == 7
+
     def test_a_waiting_thread_task_ends_cleanly_on_a_cancel(self, rt: Runtime):
         ch = Chan[int](0)
         stopped = threading.Event()
 
         def consume() -> None:
             try:
-                ch.recv()
+                ch.recv(stop=this_task().stop)
             except StoppedError:
                 stopped.set()
                 raise
@@ -400,22 +411,22 @@ class TestStop:
         assert stopped.is_set()
         assert _waiting(ch)
 
-    def test_a_waiting_loop_task_ends_cleanly_when_its_token_stops(self, rt: Runtime):
-        """The task whose token it was given ends, which stops its own:
-        @uninterrupted, it is not cancelled, and the wait itself ends."""
+    def test_a_waiting_loop_task_ends_cleanly_when_its_owner_ends(self, rt: Runtime):
+        """The task that owns its scope ends, which stops it: @uninterrupted,
+        it is not cancelled, and the wait itself ends."""
         ch = Chan[int](0)
         stopped = threading.Event()
 
         @uninterrupted
         async def consume() -> None:
             try:
-                await ch.arecv()
+                await ch.arecv(stop=this_task().stop)
             except StoppedError:
                 stopped.set()
                 raise
 
         async def parent() -> int:
-            child = rt.spawn(consume, token=this_task().token)
+            child = Scope(this_task()).spawn(consume)
             while not _waiting(ch, receivers=1):  # until the child waits
                 await asyncio.sleep(0)
             return child
@@ -430,7 +441,7 @@ class TestStop:
         rt = Runtime(lg)
         rt.start()
         ch = Chan[int](0)
-        t = rt.spawn(ch.recv)
+        t = rt.spawn(lambda: ch.recv(stop=this_task().stop))
         assert _wait_until(lambda: _waiting(ch, receivers=1))
         t.detach()
         rt.shutdown()
@@ -442,10 +453,10 @@ class TestStop:
         ch.send("a")
 
         def drain() -> list[str]:
-            this_task().token.stop()
-            got = [ch.recv()]
+            this_task().stop.set()
+            got = [ch.recv(stop=this_task().stop)]
             try:
-                ch.recv()
+                ch.recv(stop=this_task().stop)
             except StoppedError:
                 got.append("stopped")
             return got
@@ -505,7 +516,7 @@ class TestSelect:
 
     def test_a_waiting_task_ends_on_a_cancel(self, rt: Runtime):
         a = Chan[int](0)
-        t = rt.spawn(lambda: select(Recv(a)))
+        t = rt.spawn(lambda: select(Recv(a), stop=this_task().stop))
         assert _wait_until(lambda: _waiting(a, receivers=1))
         t.cancel()
         with pytest.raises(StoppedError):

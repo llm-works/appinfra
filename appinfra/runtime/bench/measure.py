@@ -6,12 +6,11 @@ bytes allocated per item, and the rates tasks spawn and end at."""
 
 from __future__ import annotations
 
-import contextlib
 import gc
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -19,7 +18,6 @@ from ...log import Logger
 from ..core.runtime import Runtime
 from ..core.task import Task
 from ..errors import StoppedError
-from ..stop import StopToken
 
 T = TypeVar("T")
 
@@ -160,22 +158,6 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
             tracemalloc.stop()
     size = sum(d.size_diff for d in after.compare_to(before, "filename"))
     return size / count, started
-
-
-def _spawn_parent(tasks: Runtime) -> StopToken:
-    """The token a task spawned now on *tasks* derives from."""
-    return tasks._root
-
-
-@contextlib.contextmanager
-def held_children(token: StopToken) -> Iterator[None]:
-    """Hold one child on *token* while the block runs, so its children set
-    stays allocated between a warm-up and the measured run."""
-    held = token.child()
-    try:
-        yield
-    finally:
-        held.detach()
 
 
 def bytes_per_warmed(

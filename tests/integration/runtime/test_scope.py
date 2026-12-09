@@ -7,7 +7,9 @@ and waits for each; a failure stays with its task; ended tasks are dropped."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
+import weakref
 from collections.abc import Iterator
 from typing import Any
 
@@ -20,12 +22,14 @@ from appinfra.runtime import (
     Scheduler,
     Scope,
     StoppedError,
-    StopToken,
+    StopSignal,
     Task,
+    TaskContext,
     TaskDone,
     this_task,
 )
 from tests.helpers.lg import quiet_lg
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -44,13 +48,13 @@ def rt() -> Iterator[Runtime]:
 def parked(entered: threading.Event) -> bool:
     """Signal *entered*, then wait for the task's stop; True if it came."""
     entered.set()
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
 def parked_on(entered: Chan[bool]) -> bool:
     """parked(), signalling on a Chan: for a task in another process."""
     entered.send(True)
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
 def stubborn(entered: threading.Event, release: threading.Event) -> None:
@@ -63,14 +67,14 @@ def stopped_then_held(entered: threading.Event, release: threading.Event) -> boo
     """Signal *entered*, wait for the stop, then for *release*: still running
     once stopped. True if the stop came."""
     entered.set()
-    stopped = this_task().token.wait(DUE)
+    stopped = this_task().stop.wait(DUE)
     release.wait(DUE)
     return stopped
 
 
 def held_once_stopped(stopped: threading.Event, release: threading.Event) -> None:
     """Wait for the stop, signal *stopped* if it came, then wait for *release*."""
-    if this_task().token.wait(DUE):
+    if this_task().stop.wait(DUE):
         stopped.set()
     release.wait(DUE)
 
@@ -187,7 +191,7 @@ class TestClose:
         def owner() -> None:
             scope = Scope(this_task())
             child = scope.spawn(parked, entered)
-            this_task().token.wait(DUE)
+            this_task().stop.wait(DUE)
             seen.extend([scope.close(DUE), child.wait(0)])
 
         task = rt.spawn(owner)
@@ -364,7 +368,7 @@ async def rt_wait(event: threading.Event) -> None:
 def in_async_with(rt: Runtime, fn: Any, *args: Any) -> tuple[Task, Task]:
     """A scope with one task running *fn*, and its owner waiting inside
     ``async with``; returns the task and the owner. The task is spawned from
-    here, off the owner's token: only the scope's close stops it."""
+    here, on a scope with no owner: only the scope's close stops it."""
     scope = Scope(rt)
     child = scope.spawn(fn, *args)
     inside = threading.Event()
@@ -399,61 +403,144 @@ class WatchesTheEnd:
         )
 
 
-def told(entered: threading.Event, tokens: list[StopToken]) -> bool:
-    """parked(), leaving the task's token in *tokens* first."""
-    tokens.append(this_task().token)
+def told(entered: threading.Event, stops: list[StopSignal]) -> bool:
+    """parked(), leaving the task's stop in *stops* first."""
+    stops.append(this_task().stop)
     return parked(entered)
 
 
-def spawned_by_a_task_that_ended(rt: Runtime, scope: Scope) -> tuple[Task, StopToken]:
+def spawned_by_a_task_that_ended(rt: Runtime, scope: Scope) -> tuple[Task, StopSignal]:
     """A task spawned into *scope* by a task that has returned since, and the
-    token it runs with."""
-    entered, tokens = threading.Event(), list[StopToken]()
+    stop it runs with."""
+    entered, stops = threading.Event(), list[StopSignal]()
 
     def helper() -> Task:
-        task = scope.spawn(told, entered, tokens)
+        task = scope.spawn(told, entered, stops)
         assert entered.wait(DUE)
         return task
 
-    return rt.spawn(helper).wait(DUE), tokens[0]
+    return rt.spawn(helper).wait(DUE), stops[0]
+
+
+def an_owner(rt: Runtime) -> tuple[Task, TaskContext]:
+    """A task that runs until stopped, and its context."""
+    contexts: Chan[TaskContext] = Chan(1)
+
+    def owner() -> None:
+        contexts.send(this_task())
+        this_task().stop.wait(DUE)
+
+    return rt.spawn(owner), contexts.recv(DUE)
 
 
 class TestOwner:
-    """A scope's tasks derive from its owner's token, whoever spawns them."""
+    """A stop of a scope's owner stops its tasks, whoever spawns them."""
 
-    def test_a_scope_given_a_token_stops_with_it(self, rt: Runtime) -> None:
-        token = StopToken()
-        tasks = started(Scope(rt, token=token), 2)
-        token.stop()
+    def test_a_scope_given_an_owner_stops_with_it(self, rt: Runtime) -> None:
+        owning, context = an_owner(rt)
+        tasks = started(Scope(rt, owner=context), 2)
+        owning.cancel()
         assert [task.wait(DUE) for task in tasks] == [True, True]
 
-    def test_a_token_for_a_spawner_that_takes_none_is_refused(
+    def test_a_task_of_a_given_owner_is_not_its_spawning_tasks(
         self, rt: Runtime
     ) -> None:
-        with pytest.raises(TypeError, match="takes no token"):
-            Scope(Scope(rt), token=StopToken())
-
-    def test_a_token_only_a_positional_takes_is_refused(self, rt: Runtime) -> None:
-        class TakesItByPosition:
-            def spawn(self, fn: Any, *token: Any, **kwargs: Any) -> Task:
-                return rt.spawn(fn, **kwargs)
-
-        class NamesItsRest:
-            def spawn(self, fn: Any, *token: Any) -> Task:
-                return rt.spawn(fn)
-
-        Scope(TakesItByPosition(), token=StopToken())  # its **kwargs takes it
-        with pytest.raises(TypeError, match="takes no token"):
-            Scope(NamesItsRest(), token=StopToken())
-
-    def test_a_task_of_a_given_token_is_not_its_spawning_tasks(
-        self, rt: Runtime
-    ) -> None:
-        token = StopToken()
-        task, its_token = spawned_by_a_task_that_ended(rt, Scope(rt, token=token))
-        assert not its_token.is_set()  # the task that spawned it has ended
-        token.stop()
+        owning, context = an_owner(rt)
+        task, its_stop = spawned_by_a_task_that_ended(rt, Scope(rt, owner=context))
+        assert not its_stop.is_set()  # the task that spawned it has ended
+        owning.cancel()
         assert task.wait(DUE) is True
+
+    def test_a_spawn_once_the_owner_stopped_is_refused(self, rt: Runtime) -> None:
+        owning, context = an_owner(rt)
+        scope = Scope(rt, owner=context)
+        owning.cancel()
+        entered = threading.Event()
+        with pytest.raises(StoppedError, match="owner"):
+            scope.spawn(parked, entered)
+        assert not entered.is_set()
+
+    def test_the_owners_stop_never_blocks_rt_io_on_a_spawn(self, rt: Runtime) -> None:
+        """A spawn may wait for rt-io, as one in a process task's child does
+        for its task id; the task it makes is stopped all the same."""
+        owning, context = an_owner(rt)
+        io_ran: list[bool] = []
+
+        class WaitsForIO:
+            def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
+                if fn is parked:
+                    owning.cancel()  # the scope's reaction is posted to rt-io
+                    passed = threading.Event()
+                    rt._io.call_soon(passed.set)  # Private: behind it
+                    io_ran.append(passed.wait(DUE))
+                return rt.spawn(fn, *args, **kwargs)
+
+        scope = Scope(WaitsForIO(), owner=context)
+        entered, release = threading.Event(), threading.Event()
+        # Runs throughout: a scope hears its owner's stop only while it has a task
+        scope.spawn(stubborn, entered, release)
+        try:
+            assert entered.wait(DUE)
+            late = scope.spawn(parked, threading.Event())
+            assert io_ran == [True]
+            assert late._t.stop.is_set()  # Private: spawn() cancelled it
+        finally:
+            release.set()
+
+    def test_an_owner_made_by_hand_is_refused(self, rt: Runtime) -> None:
+        """It belongs to no runtime that could hear its stop."""
+        fake = TaskContext(1, "fake", rt.lg, StopSignal())
+        with pytest.raises(RuntimeError, match="made by hand"):
+            Scope(rt, owner=fake)
+
+    @pytest.fixture
+    def busy(self, rt: Runtime) -> Iterator[TaskContext]:
+        """The context of a running task that does not wait on its own stop."""
+        contexts: Chan[TaskContext] = Chan(1)
+        release = threading.Event()
+
+        def owner() -> None:
+            contexts.send(this_task())
+            release.wait(DUE)
+
+        rt.spawn(owner)
+        yield contexts.recv(DUE)
+        release.set()
+
+    def test_it_waits_on_its_owner_only_while_it_has_a_task(
+        self, rt: Runtime, busy: TaskContext
+    ) -> None:
+        def waits() -> int:
+            latest = busy.stop._latest  # Private: what a wait on the stop is in
+            return 0 if latest is None else len(latest._waiters)
+
+        scope = Scope(rt, owner=busy)
+        assert waits() == 0
+        first, second = started(scope, 2)
+        assert waits() == 1
+        assert first.cancel().join(DUE)
+        assert waits() == 1
+        assert second.cancel().join(DUE)
+        # The scope drops a task just after its join returns: polled
+        assert wait_until(lambda: waits() == 0, DUE)
+        started(scope, 1)
+        assert waits() == 1
+        assert scope.close(DUE)
+        assert wait_until(lambda: waits() == 0, DUE)
+
+    def test_one_left_open_is_freed_once_its_tasks_have_ended(
+        self, rt: Runtime, busy: TaskContext
+    ) -> None:
+        scope = Scope(rt, owner=busy)
+        freed = weakref.ref(scope)
+        assert scope.spawn(lambda: None).join(DUE)
+        del scope
+
+        def collected() -> bool:
+            gc.collect()
+            return freed() is None
+
+        assert wait_until(collected, DUE)
 
     def test_on_this_task_a_task_is_the_owners_whoever_spawns_it(
         self, rt: Runtime
@@ -462,26 +549,37 @@ class TestOwner:
 
         def owner() -> None:
             scopes.send(Scope(this_task()))
-            this_task().token.wait(DUE)
+            this_task().stop.wait(DUE)
 
         owning = rt.spawn(owner)
-        task, its_token = spawned_by_a_task_that_ended(rt, scopes.recv(DUE))
-        assert not its_token.is_set()
+        task, its_stop = spawned_by_a_task_that_ended(rt, scopes.recv(DUE))
+        assert not its_stop.is_set()
         owning.cancel()
         assert task.wait(DUE) is True
 
-    def test_a_given_token_comes_before_this_tasks(self, rt: Runtime) -> None:
-        token, entered = StopToken(), threading.Event()
+    def test_an_owner_that_ends_stops_its_tasks(self, rt: Runtime) -> None:
+        entered = threading.Event()
 
         def owner() -> Task:
-            task = Scope(this_task(), token=token).spawn(told, entered, tokens)
+            task = Scope(this_task()).spawn(parked, entered)
+            assert entered.wait(DUE)
+            return task  # the scope is left open
+
+        assert rt.spawn(owner).wait(DUE).wait(DUE) is True
+
+    def test_a_given_owner_comes_before_this_task(self, rt: Runtime) -> None:
+        owning, context = an_owner(rt)
+        entered = threading.Event()
+
+        def spawner() -> Task:
+            task = Scope(this_task(), owner=context).spawn(told, entered, stops)
             assert entered.wait(DUE)
             return task
 
-        tokens: list[StopToken] = []
-        task = rt.spawn(owner).wait(DUE)
-        assert not tokens[0].is_set()  # the task given to the scope has ended
-        token.stop()
+        stops: list[StopSignal] = []
+        task = rt.spawn(spawner).wait(DUE)
+        assert not stops[0].is_set()  # the task given to the scope has ended
+        owning.cancel()
         assert task.wait(DUE) is True
 
     def test_a_lost_owners_tasks_are_told(self, rt: Runtime) -> None:
@@ -501,12 +599,12 @@ class TestOwner:
         finally:
             release.set()
 
-    def test_a_scheduler_job_stops_with_the_given_token(self, rt: Runtime) -> None:
-        token = StopToken()
+    def test_a_scheduler_job_stops_with_the_given_owner(self, rt: Runtime) -> None:
+        owning, context = an_owner(rt)
         entered: Chan[bool] = Chan(None)
-        job = Scope(Scheduler(rt), token=token).spawn(parked_on, entered)
+        job = Scope(Scheduler(rt), owner=context).spawn(parked_on, entered)
         assert entered.recv(DUE)
-        token.stop()
+        owning.cancel()
         assert job.wait(DUE) is True  # it saw its stop
 
 

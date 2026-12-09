@@ -51,7 +51,7 @@ TASKS = 100_000 if FULL else 1_000
 THREADS = 1_000 if FULL else 100
 PROCESSES = 20 if FULL else 4
 # What the runtime may add per parked task over a plain asyncio task: its task,
-# the handle, the child token, the context the call runs in. 1 KiB, as for a
+# the handle, the stop signal, the context the call runs in. 1 KiB, as for a
 # service: macOS measures more than Linux
 CEILING = 1024
 # The same over a plain thread: Linux measures 0.9 to 1.1 KiB

@@ -38,7 +38,7 @@ def serve(
         else IPCChannel(requests, config.ipc)
     )
     app = adapter.build(ipc_channel=ipc)
-    server = WatchedServer(uvicorn_config(app, config), this_task().token, events)
+    server = WatchedServer(uvicorn_config(app, config), this_task().stop, events)
     try:
         server.run()
     except KeyboardInterrupt:

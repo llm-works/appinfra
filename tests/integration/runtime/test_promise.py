@@ -152,7 +152,7 @@ class TestBlockingWaits:
     def test_a_stop_of_the_waiting_task_ends_its_wait(self, rt: Runtime) -> None:
         """As every wait on a Chan: the task is told to stop, and returns."""
         promise: Promise[int] = Promise()
-        task = rt.spawn(promise.wait)
+        task = rt.spawn(lambda: promise.wait(stop=this_task().stop))
         # Nothing signals that a thread has parked in a wait: polled, to a deadline
         assert wait_until(lambda: waiting(promise) > 0 or not task.alive(), DUE)
         assert waiting(promise) == 1
@@ -334,7 +334,7 @@ class TestSelect:
 
     def test_a_stop_of_the_selecting_task_leaves_no_waiter(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()
-        task = rt.spawn(select, Recv(promise))
+        task = rt.spawn(lambda: select(Recv(promise), stop=this_task().stop))
         assert wait_until(lambda: waiting(promise) > 0 or not task.alive(), DUE)
         task.cancel()
         with pytest.raises(StoppedError):
@@ -613,7 +613,7 @@ def until_stopped(running: Chan[None]) -> None:
     """Report running, then wait on a channel nothing sends to: its stop ends
     the wait, and the function, with StoppedError."""
     running.send(None)
-    Chan[None](0).recv()
+    Chan[None](0).recv(stop=this_task().stop)
 
 
 async def areturns(value: int) -> int:
@@ -624,7 +624,7 @@ async def areturns(value: int) -> int:
 def returns_once_stopped(running: Chan[None]) -> int:
     """Report running, wait for the stop, then return a value."""
     running.send(None)
-    this_task().token.wait()
+    this_task().stop.wait()
     return 42
 
 

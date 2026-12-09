@@ -22,7 +22,7 @@ from appinfra.runtime import (
     Config,
     Runtime,
     StoppedError,
-    StopToken,
+    StopSignal,
     Task,
     TaskDone,
     TaskLostError,
@@ -49,10 +49,10 @@ class Parked:
     def __init__(self) -> None:
         self.entered = threading.Event()
         self.cancelled = False
-        self.token: StopToken | None = None
+        self.stop: StopSignal | None = None
 
     async def run(self) -> None:
-        self.token = this_task().token
+        self.stop = this_task().stop
         self.entered.set()
         try:
             await asyncio.Event().wait()
@@ -77,15 +77,15 @@ class HoldsCancel:
 
 
 class JoinsItsWorkerOnCancel:
-    """Runs a worker thread on a token derived from its own and, cancelled,
-    waits for that thread before letting the cancel through."""
+    """Runs a worker thread that waits on its stop and, cancelled, waits for
+    that thread before letting the cancel through."""
 
     def __init__(self) -> None:
         self.entered = threading.Event()
-        self.work: StopToken | None = None
+        self.work: StopSignal | None = None
 
     async def run(self) -> None:
-        self.work = this_task().token.child()
+        self.work = this_task().stop
         worker = threading.Thread(target=self.work.wait, daemon=True)
         worker.start()
         self.entered.set()
@@ -97,14 +97,14 @@ class JoinsItsWorkerOnCancel:
 
 
 class WaitsOnAThread:
-    """Hands its wait to a thread, on a token derived from its own."""
+    """Hands the wait for its stop to a thread."""
 
     def __init__(self) -> None:
         self.entered = threading.Event()
-        self.work: StopToken | None = None
+        self.work: StopSignal | None = None
 
     async def run(self) -> None:
-        self.work = this_task().token.child()
+        self.work = this_task().stop
         self.entered.set()
         await asyncio.to_thread(self.work.wait)
 
@@ -113,27 +113,27 @@ async def _park() -> None:
     await asyncio.Event().wait()
 
 
-def _waits_for_stop() -> StopToken:
-    token = this_task().token
-    token.wait()
-    return token
+def _waits_for_stop() -> StopSignal:
+    stop = this_task().stop
+    stop.wait()
+    return stop
 
 
 class WaitsForStop:
-    """_waits_for_stop() that notes it has begun: a task whose token stops
-    before its call begins skips the call, so a test that reads the returned
-    token waits for *entered* before it cancels or stops."""
+    """_waits_for_stop() that notes it has begun: a task stopped before its
+    call begins skips the call, so a test that reads the returned stop waits
+    for *entered* before it cancels or stops."""
 
     def __init__(self) -> None:
         self.entered = threading.Event()
 
-    def __call__(self) -> StopToken:
+    def __call__(self) -> StopSignal:
         self.entered.set()
         return _waits_for_stop()
 
 
-class IgnoresItsToken:
-    """Runs until *release* is set, whatever its token says; notes it has
+class IgnoresItsStop:
+    """Runs until *release* is set, whatever its stop says; notes it has
     begun, so a test cancels or stops it only once it runs."""
 
     def __init__(self) -> None:
@@ -200,10 +200,6 @@ def _raises_stopped_error() -> None:
 
 def _failing_callback() -> None:
     raise ValueError("callback failed")
-
-
-def _interrupting_callback() -> None:
-    raise KeyboardInterrupt
 
 
 @pytest.fixture
@@ -322,7 +318,7 @@ class TestLoopTask:
         with pytest.raises(TypeError, match="async generator"):
             rt.spawn(ticks)
 
-    def test_cancel_cancels_it_and_stops_its_token(self, rt):
+    def test_cancel_cancels_it_and_sets_its_stop(self, rt):
         fn = Parked()
         t = rt.spawn(fn.run)
         assert fn.entered.wait(timeout=5.0)
@@ -332,7 +328,7 @@ class TestLoopTask:
         with pytest.raises(StoppedError):  # it produced no result
             t.wait(timeout=5.0)
         assert fn.cancelled
-        assert fn.token is not None and fn.token.is_set()
+        assert fn.stop is not None and fn.stop.is_set()
 
     def test_a_failure_fails_that_task_only(self, rt):
         other = Parked()
@@ -370,23 +366,6 @@ class TestLoopTask:
             t.cancel()
             with pytest.raises(StoppedError):
                 t.wait(timeout=5.0)
-
-    def test_a_task_stopped_before_its_first_step_never_runs(self, rt):
-        """A parent that returns right after spawning with its token stops it,
-        and with it the child's, after the child's task is created but before
-        its first step: the child is a stop, its function never called."""
-        ran = threading.Event()
-
-        async def child() -> None:
-            ran.set()
-
-        async def spawns_and_returns() -> Task:
-            return rt.spawn(child, token=this_task().token)
-
-        t = rt.spawn(spawns_and_returns).wait(timeout=5.0)
-        with pytest.raises(StoppedError):
-            t.wait(timeout=5.0)
-        assert not ran.is_set()
 
     def test_a_task_cancelled_before_its_first_step_never_runs(self, rt):
         release = _hold_loop(rt)
@@ -480,7 +459,7 @@ class TestThreadTask:
         t = rt.spawn(lambda: threading.current_thread().name)
         assert t.wait(timeout=5.0) == f"appinfra-rt-{t.id}"
 
-    def test_cancel_stops_its_token(self, rt):
+    def test_cancel_sets_its_stop(self, rt):
         fn = WaitsForStop()
         t = rt.spawn(fn)
         assert fn.entered.wait(5.0)
@@ -513,8 +492,8 @@ class TestThreadTask:
         finally:
             release.set()
 
-    def test_wait_gives_up_on_a_task_that_ignores_its_token(self, rt):
-        fn = IgnoresItsToken()
+    def test_wait_gives_up_on_a_task_that_ignores_its_stop(self, rt):
+        fn = IgnoresItsStop()
         t = rt.spawn(fn)
         assert fn.entered.wait(5.0)
         t.cancel()
@@ -675,7 +654,6 @@ class TestNames:
         """It travels to whoever receives the end, also to another process."""
         with pytest.raises(TypeError, match="name"):
             rt.spawn(abs, 1, name=7)
-        assert not rt._root._children  # Private: no token left behind
 
 
 _VAR: contextvars.ContextVar[str] = contextvars.ContextVar("_VAR", default="unset")
@@ -833,9 +811,9 @@ class TestOutcomes:
         assert stopped.wait(timeout=0).is_set()
 
 
-class TestTokens:
+class TestStops:
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_a_task_spawned_by_a_task_derives_from_the_root(self, rt, on_loop):
+    def test_a_task_spawned_by_a_task_is_not_stopped_with_it(self, rt, on_loop):
         """A peer: cancelling a task leaves a task it spawned running."""
         children: list[Task] = []
         child, spawned = WaitsForStop(), threading.Event()
@@ -848,7 +826,7 @@ class TestTokens:
         def parent() -> None:
             children.append(rt.spawn(child))
             spawned.set()
-            this_task().token.wait()
+            this_task().stop.wait()
 
         t = rt.spawn(async_parent if on_loop else parent)
         # The child can enter before spawn() returns to the parent: both
@@ -857,57 +835,21 @@ class TestTokens:
 
         assert t.cancel().join(5.0)
 
-        assert not children[0]._t.token.is_set()  # Private: its token, as it runs
+        assert not children[0]._t.stop.is_set()  # Private: its stop, as it runs
         assert children[0].cancel().wait(timeout=5.0).is_set()
 
-    def test_an_ended_task_leaves_the_token_tree(self, rt):
-        """A runtime running many short tasks keeps no token for each one."""
-
-        async def on_loop() -> None:
-            pass
-
-        task_ids = [rt.spawn(on_loop) for _ in range(10)]
-        task_ids += [rt.spawn(lambda: None) for _ in range(10)]
-        for t in task_ids:
-            t.wait(timeout=5.0)
-        assert not rt._root._children  # Private: the root's set of children
-
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_a_task_that_ends_on_its_own_stops_its_token(self, rt, on_loop):
-        """Work the task derived from its token is told to stop once it ends."""
+    def test_a_task_that_ends_on_its_own_sets_its_stop(self, rt, on_loop):
+        """Work the task gave its stop to is told to stop once it ends."""
 
-        async def async_returns() -> StopToken:
-            return this_task().token.child()
+        async def async_returns() -> StopSignal:
+            return this_task().stop
 
-        def returns() -> StopToken:
-            return this_task().token.child()
+        def returns() -> StopSignal:
+            return this_task().stop
 
-        derived = rt.spawn(async_returns if on_loop else returns).wait(timeout=5.0)
-        assert derived.is_set()
-
-    @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_a_task_whose_token_is_stopped_before_it_starts_never_runs(
-        self, rt, on_loop
-    ):
-        """A child of a stopped token is born stopped; the call is skipped on
-        either kind, as a cancel before the first step skips it on the loop."""
-        entered = threading.Event()
-
-        async def async_marks() -> None:
-            entered.set()
-
-        def marks() -> None:
-            entered.set()
-
-        def parent() -> Task:
-            token = this_task().token
-            token.stop()
-            return rt.spawn(async_marks if on_loop else marks, token=token)
-
-        child = rt.spawn(parent).wait(timeout=5.0)
-        with pytest.raises(StoppedError):  # it produced no result
-            child.wait(timeout=5.0)
-        assert not entered.is_set()
+        own = rt.spawn(async_returns if on_loop else returns).wait(timeout=5.0)
+        assert own.is_set()
 
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
     def test_a_task_that_returns_after_its_stop_returns_its_value(self, rt, on_loop):
@@ -925,7 +867,7 @@ class TestTokens:
 
         def returns() -> str:
             entered.set()
-            this_task().token.wait()
+            this_task().stop.wait()
             return "done"
 
         t = rt.spawn(async_returns if on_loop else returns)
@@ -935,7 +877,7 @@ class TestTokens:
 
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
     def test_a_stopped_error_raised_without_a_stop_is_a_failure(self, rt, on_loop):
-        """StoppedError ends a task cleanly only when its token is stopped;
+        """StoppedError ends a task cleanly only when its stop is set;
         raised otherwise, it is the task's failure, kept and raised as is."""
         error = StoppedError("not a stop")
 
@@ -950,8 +892,8 @@ class TestTokens:
         assert caught.value is error
 
     def test_a_cancelled_error_raised_without_a_stop_is_a_failure(self, rt):
-        """On the loop, CancelledError is a stop only when the task's token is
-        stopped: one the function raises on its own is its failure."""
+        """On the loop, CancelledError is a stop only when the task's stop is
+        set: one the function raises on its own is its failure."""
 
         async def raises() -> None:
             raise asyncio.CancelledError()
@@ -966,7 +908,7 @@ class TestTokens:
         async def raises_then_is_stopped() -> None:
             # Runs before the task's end is recorded: asyncio schedules that
             # after the raise, behind this
-            asyncio.get_running_loop().call_soon(this_task().token.stop)
+            asyncio.get_running_loop().call_soon(this_task().stop.set)
             raise asyncio.CancelledError()
 
         with pytest.raises(asyncio.CancelledError):
@@ -981,154 +923,173 @@ class TestTokens:
         assert args[0] == "task failed"
 
 
-class TestFailingStopCallback:
-    """A callback on a task's token that raises is reported; it cuts nothing
-    short that stops the token."""
+class TestStopReaction:
+    """What reacts to a task's stop (a Scope with an owner) is called on
+    rt-io, never on the thread that stops the task."""
 
-    @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_a_task_that_returns_still_ends(self, rt, reported, on_loop):
-        async def async_returns() -> str:
-            this_task().token._on_stop(_failing_callback)
-            return "done"
+    def test_it_runs_on_rt_io_not_on_the_cancelling_thread(self, rt):
+        entered, ran = threading.Event(), threading.Event()
+        threads: list[str] = []
 
-        def returns() -> str:
-            this_task().token._on_stop(_failing_callback)
-            return "done"
+        def reacts() -> None:
+            threads.append(threading.current_thread().name)
+            ran.set()
 
-        t = rt.spawn(async_returns if on_loop else returns)
-        assert t.wait(timeout=5.0) == "done"
-        assert [str(e) for e in reported] == ["callback failed"]
-        # Its end ran in full: the token left the tree
-        assert not rt._root._children  # Private: the root's set of children
-
-    def test_cancel_still_cancels_a_parked_loop_task(self, rt, reported):
-        """The cancel is scheduled although the token's stop ran a failing
-        callback; the task, which never looks at its token, ends."""
-        entered = threading.Event()
-
-        async def parks() -> None:
-            this_task().token._on_stop(_failing_callback)
+        def waits() -> None:
+            this_task()._on_stop(reacts)  # Private: what a Scope's owner gets
             entered.set()
-            await asyncio.Event().wait()
+            this_task().stop.wait()
 
-        t = rt.spawn(parks)
+        t = rt.spawn(waits)
         assert entered.wait(5.0)
         t.cancel()
-        with pytest.raises(StoppedError):
-            t.wait(timeout=5.0)
-        assert len(reported) == 1
+        assert ran.wait(5.0)
+        assert threads == [rt._io._thread.name]  # Private: rt-io
 
-    def test_stop_still_stops_the_loop_and_waits_for_threads(self, reported):
-        rt = Runtime(MagicMock())
+    def test_one_that_raises_is_logged_and_stops_nothing_else(self):
+        lg = MagicMock()
+        rt = Runtime(lg)
         rt.start()
-        parked = Parked()
-        loop_task = rt.spawn(parked.run)
-        assert parked.entered.wait(5.0)
         entered = threading.Event()
 
         def waits() -> None:
-            this_task().token._on_stop(_failing_callback)
+            this_task()._on_stop(_failing_callback)  # Private
             entered.set()
-            this_task().token.wait()
+            this_task().stop.wait()
 
-        thread_task = rt.spawn(waits)
+        t = rt.spawn(waits)
         assert entered.wait(5.0)
-        rt.shutdown()
-        assert parked.cancelled  # the loop's stop cancelled it
-        assert not loop_task.alive()
-        assert not thread_task.alive()  # waited for
-        assert len(reported) == 1
+        t.cancel()
+        assert t.wait(5.0) is None
+        rt.shutdown()  # joins rt-io: the call has run
+        assert "rt-io callback failed" in [c.args[0] for c in lg.warning.call_args_list]
 
-    @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_an_interrupt_at_a_tasks_end_is_reported(self, rt, reported, on_loop):
-        """A task ends on its own thread or the loop's, never the main one: an
-        interrupt there is a callback's bug. The task ends in full, and the
-        loop, which asyncio would end with it, runs on."""
+    def test_taken_back_it_is_not_called(self, rt):
+        entered, release = threading.Event(), threading.Event()
+        calls: list[int] = []
 
-        async def async_returns() -> str:
-            this_task().token._on_stop(_interrupting_callback)
-            return "done"
-
-        def returns() -> str:
-            this_task().token._on_stop(_interrupting_callback)
-            return "done"
-
-        t = rt.spawn(async_returns if on_loop else returns)
-        assert t.wait(timeout=5.0) == "done"
-        assert not rt._root._children  # Private: its end ran in full
-        assert [type(e) for e in reported] == [KeyboardInterrupt]
-
-        async def later() -> str:
-            return "loop runs"
-
-        assert rt.spawn(later).wait(timeout=5.0) == "loop runs"
-
-    def test_ctrl_c_in_cancel_or_stop_reaches_the_caller_after_the_work(self):
-        """On the main thread the interrupt is Ctrl-C: it reaches the caller,
-        once the cancel is scheduled and the shutdown done."""
-        rt = Runtime(MagicMock())
-        rt.start()
-        entered = threading.Event()
-
-        async def parks() -> None:
-            this_task().token._on_stop(_interrupting_callback)
+        def waits() -> None:
+            this_task()._on_stop(lambda: calls.append(1))()  # Private
             entered.set()
-            await asyncio.Event().wait()
+            release.wait(5.0)
 
-        t = rt.spawn(parks)
+        t = rt.spawn(waits)
         assert entered.wait(5.0)
-        with pytest.raises(KeyboardInterrupt):
-            t.cancel()
+        t.cancel()
+        release.set()
+        assert t.join(5.0)
+        passed = threading.Event()
+        rt._io.call_soon(passed.set)  # Private: behind what the stop posted
+        assert passed.wait(5.0)
+        assert calls == []
+
+
+class TestStopOrder:
+    """A loop task's stop cancels it before it wakes the waits given that stop:
+    the cancel lands at the wait, not at an await of the cleanup after it."""
+
+    @pytest.mark.parametrize("stop", [Task.cancel, Task.kill])
+    def test_a_stop_on_its_loop_leaves_its_cleanup_alone(
+        self, rt: Runtime, stop: Callable[[Task], Task]
+    ) -> None:
+        parked, cleaned = asyncio.Event(), threading.Event()
+
+        async def waits() -> None:
+            parked.set()
+            try:
+                await Chan[int](0).arecv(stop=this_task().stop)
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+
+        async def stops(t: Task) -> None:
+            await parked.wait()
+            stop(t)
+
+        t = rt.spawn(waits)
+        rt.spawn(stops, t).wait(5.0)
         with pytest.raises(StoppedError):
-            t.wait(timeout=5.0)  # cancelled all the same
+            t.wait(5.0)
+        assert cleaned.is_set()
 
+    def test_a_cancel_before_its_wait_leaves_its_cleanup_alone(
+        self, rt: Runtime
+    ) -> None:
+        busy, release, cleaned = (threading.Event() for _ in range(3))
+
+        async def works_then_waits() -> None:
+            busy.set()
+            release.wait(5.0)
+            try:
+                await Chan[int](0).arecv(stop=this_task().stop)
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+
+        t = rt.spawn(works_then_waits)
+        assert busy.wait(5.0)
+        t.cancel()
+        release.set()
+        with pytest.raises(StoppedError):
+            t.wait(5.0)
+        assert cleaned.is_set()
+
+    def test_a_shutdown_sends_the_cancel_first(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         parked = Parked()
-        loop_task = rt.spawn(parked.run)
+        waits = rt.spawn(parked.run)._t.stop._waited()  # Private: what wakes the waits
         assert parked.entered.wait(5.0)
-        entered.clear()
-        rt.spawn(parks)
-        assert entered.wait(5.0)
-        with pytest.raises(KeyboardInterrupt):
-            rt.shutdown()
-        assert parked.cancelled  # the loop's stop ran all the same
-        assert not loop_task.alive()
+        woken: list[bool] = []
+        send = _LoopTask._send_cancel
 
+        def sends(t: _LoopTask) -> None:
+            woken.append(waits.get())
+            send(t)
+
+        monkeypatch.setattr(_LoopTask, "_send_cancel", sends)
+        rt.shutdown(5.0)
+        assert woken == [False]
+
+
+class TestStopInterrupted:
     def test_ctrl_c_before_the_stop_tells_anyone_still_cancels_the_task(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An interrupt can land in the token's stop once the token is marked
-        and before its listeners are told: cancel() schedules the cancel
-        all the same."""
-        real_stop = StopToken.stop
+        """An interrupt can land in the stop's set() once it is marked and
+        before its waits are woken: cancel() schedules the cancel all the
+        same."""
+        real_set, here = StopSignal.set, threading.get_ident()
 
-        def interrupted(token: StopToken) -> None:
-            """The stop, cut off as an interrupt in its walk leaves it."""
-            monkeypatch.setattr(StopToken, "stop", real_stop)  # this call only
-            token._stopped = True
-            token._watcher = None
+        def interrupted(stop: StopSignal) -> None:
+            """The set, cut off as an interrupt after the mark leaves it."""
+            if threading.get_ident() != here:  # the loop's, as the task ends
+                return real_set(stop)
+            monkeypatch.setattr(StopSignal, "set", real_set)  # this call only
+            stop._stopped = True
             raise KeyboardInterrupt
 
         parked = Parked()
         t = rt.spawn(parked.run)
         assert parked.entered.wait(5.0)
-        monkeypatch.setattr(StopToken, "stop", interrupted)
+        monkeypatch.setattr(StopSignal, "set", interrupted)
         with pytest.raises(KeyboardInterrupt):
             t.cancel()
         with pytest.raises(StoppedError):
             t.wait(timeout=5.0)
         assert parked.cancelled
 
-    def test_ctrl_c_before_the_token_is_stopped_leaves_the_task_running(
+    def test_ctrl_c_before_the_stop_is_set_leaves_the_task_running(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An interrupt that lands before the token is marked stopped nothing:
-        the task is not cancelled, which with its token running would be
+        """An interrupt that lands before the stop is marked stopped nothing:
+        the task is not cancelled, which with its stop not set would be
         recorded as a failure. A second cancel() ends it as a stop."""
-        real_stop = StopToken.stop
+        real_mark = StopSignal._mark
 
-        def interrupted(token: StopToken) -> None:
-            """The stop, cut off before it has marked the token."""
-            monkeypatch.setattr(StopToken, "stop", real_stop)  # this call only
+        def interrupted(stop: StopSignal) -> None:
+            """The mark, cut off before it is made."""
+            monkeypatch.setattr(StopSignal, "_mark", real_mark)  # this call only
             raise KeyboardInterrupt
 
         async def noop() -> None:
@@ -1137,7 +1098,7 @@ class TestFailingStopCallback:
         parked = Parked()
         t = rt.spawn(parked.run)
         assert parked.entered.wait(5.0)
-        monkeypatch.setattr(StopToken, "stop", interrupted)
+        monkeypatch.setattr(StopSignal, "_mark", interrupted)
         with pytest.raises(KeyboardInterrupt):
             t.cancel()
         # Behind anything that cancel() scheduled on the loop
@@ -1161,12 +1122,7 @@ class TestFailingStopCallback:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 handling.set()
-                # In an empty context: in the task's, its stopped token would
-                # end this wait
-                loop = asyncio.get_running_loop()
-                return await loop.create_task(
-                    gate.arecv(), context=contextvars.Context()
-                )
+                return await gate.arecv()  # given no stop: the task's is set
             return "not cancelled"
 
         t = rt.spawn(handles_its_cancel)
@@ -1198,12 +1154,6 @@ class TestSpawn:
         rt.shutdown()
         with pytest.raises(RuntimeError, match="started already"):
             rt.start()
-
-    def test_a_refused_spawn_leaves_no_token_behind(self):
-        rt = Runtime(MagicMock())
-        with pytest.raises(RuntimeError):
-            rt.spawn(_waits_for_stop)
-        assert not rt._root._children  # Private: the root's set of children
 
     def test_concurrent_spawns_get_distinct_ids_and_run_once_each(self, rt):
         """Spawns from many threads at once: one id per spawn, one call each."""
@@ -1263,49 +1213,8 @@ class TestSpawn:
 
 
 class TestSpawnHooks:
-    """spawn(token=, done=): for a layer that runs its own units as tasks,
-    under its own tokens, and learns of their ends."""
-
-    def test_a_task_spawned_with_a_token_derives_from_it(self, rt):
-        """Not from the spawner's: it stops with the given token, and leaves
-        that token's tree, not the runtime's, as it ends."""
-        parent, fn = StopToken(), WaitsForStop()
-        t = rt.spawn(fn, token=parent)
-        assert fn.entered.wait(5.0)
-        assert parent._children  # Private: the token's set of children
-        assert not rt._root._children
-        parent.stop()
-        assert t.wait(timeout=5.0).is_set()
-        assert not parent._children
-
-    def test_a_task_spawned_with_a_token_leaves_it_running(self, rt):
-        parent = StopToken()
-        rt.spawn(lambda: None, token=parent).wait(timeout=5.0)
-        assert not parent.is_set()
-
-    @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
-    def test_a_task_spawned_with_a_stopped_token_never_runs(self, rt, on_loop):
-        entered = threading.Event()
-
-        async def async_marks() -> None:
-            entered.set()
-
-        def marks() -> None:
-            entered.set()
-
-        parent = StopToken()
-        parent.stop()
-        t = rt.spawn(async_marks if on_loop else marks, token=parent)
-        with pytest.raises(StoppedError):
-            t.wait(timeout=5.0)
-        assert not entered.is_set()
-
-    def test_stop_ends_a_task_spawned_with_an_outside_token(self):
-        fn = WaitsForStop()
-        with Runtime(MagicMock()) as rt:
-            t = rt.spawn(fn, token=StopToken())
-            assert fn.entered.wait(5.0)
-        assert t.wait(timeout=0).is_set()
+    """spawn(done=): for a layer that runs its own units as tasks, and
+    learns of their ends."""
 
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
     def test_its_end_is_sent_with_what_it_returned(self, rt, on_loop):
@@ -1331,7 +1240,7 @@ class TestSpawnHooks:
 
         def stops() -> None:
             entered.set()
-            this_task().token.wait()
+            this_task().stop.wait()
             raise StoppedError("stopped")
 
         done = Chan[TaskDone](1)
@@ -1517,7 +1426,7 @@ class TestSpawnHooks:
 
     def test_shutdown_waits_for_an_end_that_comes_as_it_waits(self):
         """A lost task's second one, behind the first in a full channel."""
-        rt, done, fn = Runtime(MagicMock()), Chan[TaskDone](1), IgnoresItsToken()
+        rt, done, fn = Runtime(MagicMock()), Chan[TaskDone](1), IgnoresItsStop()
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         t = rt.spawn(fn, done=done)
@@ -1646,7 +1555,7 @@ class TestAwait:
         fn = WaitsForStop()
         t = rt.spawn(fn)
         # Entered: a cancel before would skip the call, and wait() would
-        # raise StoppedError rather than return the token
+        # raise StoppedError rather than return the stop
         assert fn.entered.wait(5.0)
         awaiting = asyncio.ensure_future(t)
         for _ in range(3):
@@ -1843,7 +1752,7 @@ class TestJoin:
 
 def _returns_on_its_stop(entered: threading.Event) -> str:
     entered.set()
-    this_task().token.wait()
+    this_task().stop.wait()
     return "finished"
 
 
@@ -1867,21 +1776,60 @@ async def _aignores_its_stop(entered: threading.Event) -> None:
     await asyncio.Event().wait()
 
 
-class TestKillInterrupted:
-    def test_an_interrupt_from_its_tokens_stop_still_kills_it(
-        self, rt: Runtime
+class TestInterrupted:
+    """Ctrl-C as a stop is set, on the main thread: the rest of the stop is
+    carried out all the same, and the interrupt raised after it."""
+
+    @pytest.fixture
+    def interrupt(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+        """Has the test's next set() of a stop raise KeyboardInterrupt, once it is set."""
+        real_set, here = StopSignal.set, threading.get_ident()
+
+        def interrupted(stop: StopSignal) -> None:
+            if threading.get_ident() != here:  # the loop's, as the task ends
+                return real_set(stop)
+            monkeypatch.setattr(StopSignal, "set", real_set)  # this call only
+            real_set(stop)
+            raise KeyboardInterrupt
+
+        return lambda: monkeypatch.setattr(StopSignal, "set", interrupted)
+
+    def test_a_kill_still_hard_stops_the_task(
+        self, rt: Runtime, interrupt: Callable[[], None]
     ) -> None:
-        """Ctrl-C out of a stop callback, on the main thread: the hard stop
-        is sent all the same, and the interrupt raised after it."""
         entered = threading.Event()
         t = rt.spawn(_aignores_its_stop, entered)
         assert entered.wait(5.0)
-        t._t.token._on_stop(_interrupting_callback)  # Private: the task's own
+        interrupt()
         with pytest.raises(KeyboardInterrupt):
             t.kill()
         assert t.join(5.0)
         with pytest.raises(StoppedError):
             t.wait(0)
+
+    def test_a_shutdown_still_stops_every_task(
+        self, rt: Runtime, interrupt: Callable[[], None]
+    ) -> None:
+        waits = WaitsForStop()
+        t = rt.spawn(waits)
+        assert waits.entered.wait(5.0)
+        interrupt()
+        with pytest.raises(KeyboardInterrupt):
+            rt.shutdown(timeout=5.0)
+        assert t.join(0)
+        assert t.wait(0).is_set()
+
+    def test_a_shutdown_still_wakes_a_task_not_cancelled(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = rt.spawn(_waits_for_stop)
+        waited = t._t.stop._waited()  # Private: what the task waits on
+        assert _wait_until(lambda: bool(waited._waiters))
+        cancel = MagicMock(side_effect=KeyboardInterrupt)
+        monkeypatch.setattr(type(t._t), "cancel", cancel)
+        with pytest.raises(KeyboardInterrupt):
+            rt.shutdown(timeout=1.0)
+        assert not t.lost
 
 
 class TestFlush:
@@ -1923,7 +1871,7 @@ class TestFlush:
     def test_a_thread_still_running_is_lost(self, rt: Runtime) -> None:
         """Nothing ends a thread: it is left running, has ended for the runtime,
         and is logged; flush() raises for none, and a second one finds none."""
-        fn = IgnoresItsToken()
+        fn = IgnoresItsStop()
         t = rt.spawn(fn, name="deaf")
         assert fn.entered.wait(5.0)
         t.cancel()
@@ -1942,7 +1890,7 @@ class TestFlush:
     def test_a_thread_killed_is_lost_before_any_flush(self, rt: Runtime) -> None:
         """kill() gives up on it as flush() would: logged once, and a later
         flush() finds it gone."""
-        fn = IgnoresItsToken()
+        fn = IgnoresItsStop()
         t = rt.spawn(fn, name="deaf")
         assert fn.entered.wait(5.0)
         try:
@@ -1962,7 +1910,7 @@ class TestFlush:
         self, rt: Runtime
     ) -> None:
         """Task._kill_after() is a kill() on a timer: a thread is lost by it."""
-        fn = IgnoresItsToken()
+        fn = IgnoresItsStop()
         t = rt.spawn(fn, name="deaf")
         assert fn.entered.wait(5.0)
         try:
@@ -2102,10 +2050,10 @@ class TestStop:
         assert not on_loop.alive()
         assert not on_thread.alive()
 
-    def test_stop_signals_the_token_before_cancelling(self):
-        """The runtime stops each task's token before it cancels the task: a
+    def test_shutdown_sets_the_stop_before_cancelling(self):
+        """The runtime sets each task's stop before it cancels the task: a
         task that waits for its worker on cancel would otherwise wait for a
-        token that only its end stops."""
+        stop that only its end sets."""
         rt = Runtime(MagicMock())
         rt.start()
         fn = JoinsItsWorkerOnCancel()
@@ -2116,12 +2064,12 @@ class TestStop:
             assert not t.alive()
         finally:
             if fn.work is not None:
-                fn.work.stop()  # release the worker if the test failed
+                fn.work.set()  # release the worker if the test failed
             rt.shutdown()
 
-    def test_stop_releases_work_derived_from_the_token(self):
-        """The thread waiting on a child of the task's token holds the loop's
-        default executor; unless that token stops, the loop never ends."""
+    def test_shutdown_releases_work_waiting_on_the_stop(self):
+        """The thread waiting on the task's stop holds the loop's default
+        executor; unless that stop is set, the loop never ends."""
         rt = Runtime(MagicMock())
         rt.start()
         fn = WaitsOnAThread()
@@ -2133,7 +2081,7 @@ class TestStop:
             assert not t.alive()
         finally:
             if fn.work is not None:
-                fn.work.stop()  # release the thread if the test failed
+                fn.work.set()  # release the thread if the test failed
 
     def test_a_task_not_begun_when_stop_comes_never_runs(self):
         """The runtime stopping between a task's spawn and its first step still
@@ -2173,7 +2121,7 @@ class TestStop:
     def test_a_thread_in_a_blocking_call_is_lost(self):
         """shutdown() raises for none and closes the runtime; the thread ends
         when its call returns."""
-        fn = IgnoresItsToken()
+        fn = IgnoresItsStop()
         rt = Runtime(MagicMock())
         rt.start()
         t = rt.spawn(fn)
@@ -2192,18 +2140,18 @@ class TestStop:
         rt.start()
         rt.spawn(Parked().run)
         loop_timeouts: list[float] = []
-        real_token_stop, real_host_stop = StopToken.stop, LoopHost.stop
+        real_set, real_host_stop = StopSignal.set, LoopHost.stop
         with FakeClock(modules=STOP_CLOCKS) as clock:
 
-            def slow_token_stop(token: StopToken) -> None:
-                clock.sleep(0.4)  # stopping tokens takes time before the loop's stop
-                real_token_stop(token)
+            def slow_set(stop: StopSignal) -> None:
+                clock.sleep(0.4)  # stopping tasks takes time before the loop's stop
+                real_set(stop)
 
             def recording_host_stop(host: LoopHost, timeout: float = 5.0) -> None:
                 loop_timeouts.append(timeout)
                 real_host_stop(host, 5.0)  # the real loop gets real time to end
 
-            monkeypatch.setattr(StopToken, "stop", slow_token_stop)
+            monkeypatch.setattr(StopSignal, "set", slow_set)
             monkeypatch.setattr(LoopHost, "stop", recording_host_stop)
             try:
                 rt.shutdown(timeout=1.0)
@@ -2212,9 +2160,9 @@ class TestStop:
         assert loop_timeouts and loop_timeouts[0] < 1.0
 
     def test_stop_shares_one_timeout_across_the_tasks_it_waits_for(self, monkeypatch):
-        """Tasks that ignore their tokens get what is left of one budget, not
+        """Tasks that ignore their stops get what is left of one budget, not
         the full timeout each, a loop task included; the threads are lost then."""
-        fns = [IgnoresItsToken() for _ in range(3)]
+        fns = [IgnoresItsStop() for _ in range(3)]
         rt = Runtime(MagicMock())
         rt.start()
         hung = [rt.spawn(fn) for fn in fns]
@@ -2245,8 +2193,8 @@ class TestStop:
             assert t.lost and t.join(5.0)
 
     def test_stop_reaches_a_task_spawned_from_another_runtime(self):
-        """A task spawned by another runtime's task derives its token from that
-        task, not from this runtime's root; stop() still stops it."""
+        """A task spawned by another runtime's task is this runtime's:
+        shutdown() stops it."""
         lg = MagicMock()
         rt_a, rt_b = Runtime(MagicMock()), Runtime(lg)
         rt_a.start()
@@ -2258,7 +2206,7 @@ class TestStop:
         def spawns_onto_b() -> None:
             onto_b.append(rt_b.spawn(child))
             spawned.set()
-            release.wait(10.0)  # stays alive, so its token is not stopped
+            release.wait(10.0)  # stays alive: its end stops nothing
 
         try:
             rt_a.spawn(spawns_onto_b)
@@ -2266,41 +2214,6 @@ class TestStop:
             assert spawned.wait(5.0)
             assert child.entered.wait(5.0)
             rt_b.shutdown(timeout=5.0)  # the deadline is the failure path
-            lg.warning.assert_not_called()
-            assert onto_b[0].wait(timeout=0).is_set()
-        finally:
-            release.set()
-            rt_a.shutdown()
-            rt_b.shutdown()
-
-    def test_an_interrupt_from_the_root_stop_still_stops_every_task(self):
-        """Ctrl-C out of the root's stop (a callback raising it on the main
-        thread) does not skip the tokens outside the root's tree: a task
-        spawned from another runtime's task is still stopped, and the
-        interrupt reaches the caller once the shutdown is done."""
-        lg = MagicMock()
-        rt_a, rt_b = Runtime(MagicMock()), Runtime(lg)
-        rt_a.start()
-        rt_b.start()
-        onto_b: list[Task] = []
-        child, spawned = WaitsForStop(), threading.Event()
-        release = threading.Event()
-
-        def spawns_onto_b() -> None:
-            onto_b.append(rt_b.spawn(child))
-            spawned.set()
-            release.wait(10.0)  # stays alive, so its token is not stopped
-
-        def interrupt() -> None:
-            raise KeyboardInterrupt
-
-        try:
-            rt_a.spawn(spawns_onto_b)
-            assert spawned.wait(5.0)
-            assert child.entered.wait(5.0)
-            rt_b._root._on_stop(interrupt)
-            with pytest.raises(KeyboardInterrupt):
-                rt_b.shutdown(timeout=5.0)  # the deadline is the failure path
             lg.warning.assert_not_called()
             assert onto_b[0].wait(timeout=0).is_set()
         finally:

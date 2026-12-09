@@ -55,7 +55,7 @@ def parks(report: Chan[int]) -> None:
     """Reports its pid, then waits for its stop. Module level: a process
     imports it."""
     report.send(os.getpid())
-    this_task().token.wait()
+    this_task().stop.wait()
 
 
 class Held:
@@ -66,7 +66,7 @@ class Held:
 
     def __call__(self) -> bool:
         self.entered.set()
-        return this_task().token.wait(DUE)
+        return this_task().stop.wait(DUE)
 
 
 def hold(pool: Pool) -> Task:
@@ -357,8 +357,8 @@ class TestTheTask:
     def test_in_front_of_a_scope_of_this_task_its_tasks_stop_with_the_caller(
         self, rt: Runtime
     ) -> None:
-        """They derive from the calling task's token, as the scope derives
-        them: the caller's end stops them."""
+        """The calling task owns the scope they are in: the caller's end
+        stops them."""
         held = Held()
 
         def parent() -> Task:

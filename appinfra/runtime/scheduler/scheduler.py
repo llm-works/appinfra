@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import functools
 import inspect
 import itertools
@@ -23,11 +22,10 @@ from ..chan.chan import _copied
 from ..core.args import _lg_suffix, _task_target
 from ..core.loop import was_killed
 from ..core.runtime import Runtime
-from ..core.task import Target, Task, TaskDone
+from ..core.task import Target, Task, TaskDone, _running, this_task
 from ..core.uninterrupted import uninterrupted
-from ..current import _current_token
 from ..errors import NotRunningError, StoppedError
-from ..stop import StopToken
+from ..stop import StopSignal
 from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
@@ -124,18 +122,23 @@ class Scheduler:
         self._down_error: BaseException | None = None
         self._drained = False  # shut down, and every worker has ended
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
-        # What the serving task and every worker derive from: a scheduler made
-        # in a task stops with it
-        parent = _current_token()
-        self._token = StopToken() if parent is None else parent.child()
-        self._serving = rt.spawn(self._serve, name=name, token=self._token)
+        self._serving = rt.spawn(self._serve, name=name)
+        # A scheduler made in a task stops with it; one that ended before, as it
+        # failed, is not kept by that task
+        maker = _running()
+        if maker is not None:
+            unwatch = maker.context._on_stop(self._stop_serving)
+            self._serving._once_ended(unwatch)
+
+    def _stop_serving(self) -> None:
+        """rt-io: the task that made the scheduler was stopped, or has ended."""
+        self._serving.cancel()
 
     def spawn(
         self,
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
@@ -144,8 +147,8 @@ class Scheduler:
 
         The Task's cancel() stops the job and its kill() hard-stops it; it
         ends with the job's outcome. A job lost by its kill keeps its slot,
-        and its worker takes no more jobs: see Task.lost. *name*, *token* and
-        *done* are as for Runtime.spawn(). *target* is GLOBAL if None: the
+        and its worker takes no more jobs: see Task.lost. *name* and *done*
+        are as for Runtime.spawn(). *target* is GLOBAL if None: the
         policy picks the worker. An ISOLATED job gets one of its own, outside
         max_workers, which kill() kills. *derive_lg* is the suffix of the
         job's logger below its worker's.
@@ -161,7 +164,7 @@ class Scheduler:
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         job = _Job(next(self._job_ids), fn, args, lane, isolated, suffix)
-        task = self._rt.spawn(self._run, job, name=name, token=token, done=done)
+        task = self._rt.spawn(self._run, job, name=name, done=done)
         task.on_end(functools.partial(self._task_ended, task, job.id))
         return task
 
@@ -177,8 +180,8 @@ class Scheduler:
         return self._snapshot
 
     def _stopped(self) -> bool:
-        """True once the scheduler shut down, or its token was stopped."""
-        return self._down or self._token.is_set()
+        """True once the scheduler shut down, or its serving task was stopped."""
+        return self._down or self._serving._t.stop.is_set()
 
     @property
     def _down(self) -> bool:
@@ -187,32 +190,33 @@ class Scheduler:
 
     # -- on the loop --------------------------------------------------------
 
-    # Its stop reaches it through its token, as StoppedError from its wait
-    # for an event: a cancel would end it at an await of its shutdown
+    # Its stop reaches it as StoppedError from its wait for an event: a
+    # cancel would end it at an await of its shutdown
     @uninterrupted
     async def _serve(self) -> None:
         """Handle the workers' events until stopped, then shut down and drain."""
+        stop = this_task().stop
         try:
             self._dispatch()
-            while True:
+            while not self._down:
                 wait = self._policy.next_check(self._loaded())
                 if wait is not None:
                     wait = max(wait, _MIN_CHECK)
                 try:
-                    event = await self._events.arecv(timeout=wait)
+                    event = await self._events.arecv(timeout=wait, stop=stop)
                 except TimeoutError:  # The policy's next check is due
                     pass
                 except StoppedError:  # This task stopped
                     return
                 else:
-                    self._on(event)
+                    self._serve_event(event, stop)
                 self._retire()
                 self._snapshot = self._loaded()
         except _WorkersNeverReadyError as e:
             self._fail(e.cause, str(e))
         except _RuntimeClosingError:
-            # A worker wanted as the runtime shuts down, this task's token
-            # not stopped yet: the stop, which the finally below carries out
+            # A worker wanted as the runtime shuts down, this task not
+            # stopped yet: the stop, which the finally below carries out
             pass
         except Exception as e:  # The scheduler cannot go on: its jobs fail with it
             self._fail(e, "scheduler failed")
@@ -220,14 +224,18 @@ class Scheduler:
             self._shut_down(StoppedError("the scheduler is stopped"))
             await self._until_drained()
 
+    def _serve_event(self, event: Any, stop: StopSignal) -> None:
+        """Handle *event*; one that comes with *stop* set hands out no job."""
+        if stop.is_set():
+            self._shut_down(StoppedError("the scheduler is stopped"))
+        self._on(event)
+
     async def _until_drained(self) -> None:
         """Wait, through any cancel, until every worker has ended (_drain())."""
         loop = asyncio.get_running_loop()
-        # A drain cancelled before its first step never ran: start it again.
-        # An empty context: this task's token is stopped, and would end the
-        # drain's wait for an event at once
+        # A drain cancelled before its first step never ran: start it again
         while not self._drained:
-            draining = loop.create_task(self._drain(), context=contextvars.Context())
+            draining = loop.create_task(self._drain())
             await _until_ended(draining)
 
     async def _drain(self) -> None:
@@ -398,7 +406,6 @@ class Scheduler:
                 target=Target.ISOLATED,
                 done=self._events,
                 derive_lg=f"worker-{wid}",
-                token=self._token,
             )
         except NotRunningError as e:  # only this refusal is the runtime shutting down
             raise _RuntimeClosingError from e

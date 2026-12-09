@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.task import Spawner, Target, Task, TaskDone
+from .core.task import Spawner, Target, Task, TaskDone, _current_stop
 
 
 class Pool:
@@ -67,7 +67,7 @@ class Pool:
             raise RuntimeError(
                 "spawn() may block the event loop; await aspawn(), or use try_spawn()"
             )
-        self._slots.recv()
+        self._slots.recv(stop=_current_stop())
         return self._spawn(on, fn, args, name, done, target, derive_lg)
 
     async def aspawn(
@@ -85,7 +85,7 @@ class Pool:
         Raises:
             StoppedError: If the calling task is told to stop while waiting.
         """
-        await self._slots.arecv()
+        await self._slots.arecv(stop=_current_stop())
         return self._spawn(on, fn, args, name, done, target, derive_lg)
 
     def try_spawn(

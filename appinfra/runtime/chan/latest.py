@@ -15,7 +15,18 @@ from ..deadline import _deadline, _left
 from ..errors import StoppedError
 from .chan import Chan, _check_valid
 from .errors import ClosedError
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, Waiters, apark, park
+from .waiter import (
+    LoopWaiter,
+    Nudge,
+    Outcome,
+    StopLike,
+    ThreadWaiter,
+    Waiter,
+    Waiters,
+    _nothing,
+    apark,
+    park,
+)
 
 T = TypeVar("T")
 
@@ -88,13 +99,19 @@ class Latest(Generic[T]):
         """
         return chan._feed(_Follower(self, chan))
 
-    def wait(self, until: Callable[[T], bool], timeout: float | None = None) -> T:
+    def wait(
+        self,
+        until: Callable[[T], bool],
+        timeout: float | None = None,
+        *,
+        stop: StopLike | None = None,
+    ) -> T:
         """Wait up to *timeout* seconds for a value *until* is true of; returns it.
 
         Raises:
             ClosedError: If it is closed on a value *until* is not true of.
             Exception: In its place, why a followed value could not cross.
-            StoppedError: If the calling task is told to stop meanwhile.
+            StoppedError: If *stop* is set meanwhile.
             TimeoutError: If no such value has come in time.
             RuntimeError: If the wait would block an event loop:
                 ``awaited()`` is for there.
@@ -113,11 +130,15 @@ class Latest(Generic[T]):
                 )
             waiter = ThreadWaiter()
             if self._enter(waiter, seen, left):
-                park(waiter, functools.partial(self._leave, waiter), left)
+                park(waiter, functools.partial(self._leave, waiter), left, stop)
                 _check(waiter)
 
     async def awaited(
-        self, until: Callable[[T], bool], timeout: float | None = None
+        self,
+        until: Callable[[T], bool],
+        timeout: float | None = None,
+        *,
+        stop: StopLike | None = None,
     ) -> T:
         """wait(), for a coroutine, on any event loop."""
         _check_valid(timeout)
@@ -129,7 +150,8 @@ class Latest(Generic[T]):
             left = _left(deadline)
             waiter = LoopWaiter(asyncio.get_running_loop())
             if self._enter(waiter, seen, left):
-                await apark(waiter, functools.partial(self._leave, waiter), left)
+                leave = functools.partial(self._leave, waiter)
+                await apark(waiter, leave, left, stop)
                 _check(waiter)
 
     def _read(self, until: Callable[[T], bool]) -> tuple[bool, T, int]:
@@ -158,11 +180,22 @@ class Latest(Generic[T]):
         with self._lock:
             self._waiters.leave(waiter, outcome)
 
+    def _wakes(self, waiter: Waiter) -> Callable[[], None]:
+        """Wake *waiter*, which waits elsewhere, at the first set() or close(),
+        at once if one has come; returns what ends that."""
+        nudge = Nudge(waiter)
+        with self._lock:
+            if not self._sets and not self._closed:
+                self._waiters.append(nudge)
+                return functools.partial(self._leave, nudge, Outcome.GONE)
+        waiter.wake()
+        return _nothing
+
 
 def _check(waiter: Waiter) -> None:
     """Raise the error *waiter*'s wait ended on, if any; a close is read anew."""
     if waiter.outcome is Outcome.STOPPED:
-        raise StoppedError("task stopped")
+        raise StoppedError("stopped while waiting")
     if waiter.outcome is Outcome.TIMEOUT:
         raise TimeoutError("no such value yet")
 

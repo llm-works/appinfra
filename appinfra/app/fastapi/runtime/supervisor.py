@@ -14,6 +14,7 @@ from typing import Any
 
 from ....log import Logger
 from ....runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
+from ....runtime.core.task import _current_stop
 from ..errors import StartError, StartTimeoutError
 
 # Seconds a cancelled watcher is given to end: it wakes at once, this bounds a hung one
@@ -85,11 +86,12 @@ class Supervisor:
             StartError: If it ended before it served, or stop() came first.
             StartTimeoutError: If it did not serve within *timeout* seconds; a
                 StartError, and a TimeoutError.
+            StoppedError: If the calling task is stopped; the run goes on.
         """
         events: Chan[Any] = Chan(None)
         self._run(events)
         try:
-            event = events.recv(timeout)
+            event = events.recv(timeout, stop=_current_stop())
         except TimeoutError:
             why = f"{self._name}: not serving after {timeout}s"
             raise StartTimeoutError(why) from None
@@ -122,7 +124,7 @@ class Supervisor:
         ended: Chan[TaskDone] = Chan(None)
         forget = watcher.on_end(ended.send)
         try:
-            ended.recv()
+            ended.recv(stop=_current_stop())
         finally:
             forget()
         watcher.wait()
@@ -199,7 +201,7 @@ class Supervisor:
                 raise end.error
             restarts += 1
             self._lg.warning("server failed, restarting", extra=extra)
-            if this_task().token.wait(self._restarts.delay):
+            if this_task().stop.wait(self._restarts.delay):
                 return
             events = Chan(None)
             self._run(events)
@@ -208,8 +210,9 @@ class Supervisor:
         """Record the port the current run serves on, until it ends; returns
         its end, and whether it served."""
         served = self._port != 0  # the first run's port came to start()
+        stop = this_task().stop
         while True:
-            event = events.recv()
+            event = events.recv(stop=stop)
             if isinstance(event, TaskDone):
                 self._ended(event)
                 return event, served

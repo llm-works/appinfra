@@ -1,226 +1,111 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""StopToken: the stop signal of one run of a service, and of the runs derived from it."""
+"""StopSignal: a one-way stop signal, of a task or of whatever is given one."""
 
 from __future__ import annotations
 
-import functools
-import os
-import sys
 import threading
-from collections.abc import Callable, Iterable
-from typing import Protocol
+from collections.abc import Callable
+from typing import Any
 
-from .until import _until
+from . import fork
+from .chan.latest import Latest
+from .chan.waiter import Waiter
 
-# Guards every token's children and wait event. One lock for all tokens, not one
-# each: a lock costs more than a token, and these sections are short and rare
-# (deriving, stopping, the first wait).
-_lock = threading.Lock()
-
-# Raised in each forked child. Callbacks carry the generation they were
-# registered in; a child drops those it copied from its parent without running
-# them.
-_generation = 0
+# Taken to make a signal's Latest, by its first wait: one lock for all
+# signals, as a lock costs more than a signal and most are never waited on
+_making = threading.Lock()
 
 
-def _after_fork_in_child() -> None:
-    """Give the child a new lock, and drop the callbacks copied from its parent."""
-    global _lock, _generation
-    _lock = threading.Lock()
-    _generation += 1
+def _is_set(stopped: bool) -> bool:
+    """True of a signal's value once it is set."""
+    return stopped
 
 
-if hasattr(os, "register_at_fork"):  # POSIX only; nothing forks elsewhere
-    os.register_at_fork(after_in_child=_after_fork_in_child)
-
-
-class _Watcher(Protocol):
-    """What a token tells of its stop without a callback (StopToken._watch())."""
-
-    def _token_stopped(self) -> None:
-        """The token was stopped: on the thread that stopped it, once."""
-
-
-class StopToken:
-    """A one-way stop signal: once stopped, it stays stopped.
+class StopSignal:
+    """A one-way stop signal: once set, it stays set.
 
     Checked with ``is_set()``, blocked on with ``wait()``, awaited with
-    ``stopped()``. Tokens form a tree, like Go's context: ``child()`` derives
-    a token stopped when its parent is; ``detach()`` takes it out again.
+    ``stopped()``, and given to a Chan wait as ``stop=``. A task reads its own
+    as ``this_task().stop``. Setting it does nothing but end those waits: a
+    task is stopped with ``cancel()``, several together with a Scope.
+
+    A signal is of one process: it does not pickle.
     """
 
-    __slots__ = (
-        "_stopped",
-        "_event",
-        "_children",
-        "_callbacks",
-        "_parent",
-        "_watcher",
-    )
+    __slots__ = ("_stopped", "_latest")
 
     def __init__(self) -> None:
-        """A token not yet stopped, with no parent."""
+        """A signal not yet set."""
         self._stopped = False
-        # The one object told of the stop with no callback registered for it
-        # (_watch()): a callback costs a dict per token, this a slot
-        self._watcher: _Watcher | None = None
-        # Created by the first wait(): most tokens are only checked or never read
-        self._event: threading.Event | None = None
-        self._children: set[StopToken] | None = None
-        # The generation they were registered in, and the callbacks keyed by
-        # registration, so removal is O(1) and one function can be registered
-        # twice
-        self._callbacks: tuple[int, dict[object, Callable[[], None]]] | None = None
-        self._parent: StopToken | None = None
+        # Set as the signal is: what the waits wait on. Made by the first
+        # wait (_waited()): most signals are only checked
+        self._latest: Latest[bool] | None = None
 
-    def __reduce__(
-        self,
-    ) -> tuple[Callable[[StopToken | None], StopToken], tuple[StopToken | None]]:
-        """Pickle as a new token, not stopped: a derived one arrives derived
-        from a new copy of its parent."""
-        return (_unpickle, (self._parent,))
+    def __reduce__(self) -> tuple[Any, ...]:
+        """TypeError: a copy in another process would never be set."""
+        raise TypeError(
+            "a StopSignal does not cross to another process: send a Chan, and "
+            "set a signal there as a value comes"
+        )
 
     def is_set(self) -> bool:
-        """True once the token, or one it derives from, is stopped."""
+        """True once the signal is set."""
         return self._stopped
 
-    def stop(self) -> None:
-        """Stop the token and every token derived from it. Idempotent."""
-        callbacks: list[Callable[[], None]] = []
-        pending = [self]
-        while pending:
-            token = pending.pop()
-            with _lock:
-                if token._stopped:
-                    continue
-                token._stopped = True
-                event, children = token._event, token._children
-                watcher, token._watcher = token._watcher, None
-                if watcher is not None:
-                    callbacks.append(watcher._token_stopped)
-                callbacks.extend(token._take_callbacks())
-                token._children = None
-            if event is not None:
-                event.set()
-            if children:
-                pending.extend(children)
-        _run(callbacks)
+    def set(self) -> None:
+        """Set the signal: the waits on it end. Idempotent."""
+        self._mark()
+        # After the flag: a Latest made meanwhile finds it (_waited())
+        latest = self._latest
+        if latest is not None:
+            latest.set(True)
+
+    def _mark(self) -> None:
+        """Half of set(): the signal is set, and the waits on it go on until set()."""
+        self._stopped = True
 
     def wait(self, timeout: float | None = None) -> bool:
-        """Wait up to *timeout* seconds for the stop; True if the token is stopped."""
-        if self._stopped:
-            return True
-        with _lock:
-            if self._event is None:
-                self._event = threading.Event()
-                if self._stopped:
-                    self._event.set()
-            event = self._event
-        return event.wait(timeout)
+        """Wait up to *timeout* seconds for the stop; True if the signal is set.
+
+        Raises:
+            RuntimeError: If the wait would block an event loop: ``await
+                signal.stopped()`` is for there.
+        """
+        if self._stopped or (timeout is not None and timeout <= 0):
+            return self._stopped
+        try:
+            self._waited().wait(_is_set, timeout)
+        except TimeoutError:
+            return self._stopped
+        return True
 
     async def stopped(self, timeout: float | None = None) -> bool:
-        """wait() for a coroutine, on any event loop: True if the token is stopped."""
-        return await _until(self._on_stop, lambda: self._stopped, timeout)
-
-    def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Call *fn* once when the token is stopped, at once if it is already;
-        returns a function that unregisters *fn*."""
-        key = object()
-        with _lock:
-            if not self._stopped:
-                if self._callbacks is None or self._callbacks[0] != _generation:
-                    self._callbacks = (_generation, {})
-                self._callbacks[1][key] = fn
-                return functools.partial(self._remove_callback, key)
-        fn()
-        return _noop
-
-    def _watch(self, watcher: _Watcher) -> None:
-        """Have *watcher* told once when the token is stopped; one per token."""
-        with _lock:
-            if not self._stopped:
-                if self._watcher is not None and self._watcher is not watcher:
-                    raise RuntimeError("the token has a watcher already")
-                self._watcher = watcher
-                return
-        watcher._token_stopped()
-
-    def _unwatch(self, watcher: _Watcher) -> None:
-        """Forget *watcher*, if it is the token's."""
-        with _lock:
-            if self._watcher is watcher:
-                self._watcher = None
-
-    def _remove_callback(self, key: object) -> None:
-        """Unregister the callback registered as *key*, if it is still there."""
-        with _lock:
-            if self._callbacks is not None:
-                self._callbacks[1].pop(key, None)
-
-    def _take_callbacks(self) -> list[Callable[[], None]]:
-        """Clear the callbacks, returning those of this process; under _lock."""
-        callbacks, self._callbacks = self._callbacks, None
-        if callbacks is None or callbacks[0] != _generation:
-            return []
-        return list(callbacks[1].values())
-
-    def child(self) -> StopToken:
-        """A token stopped when this one is; stopped already if this one is."""
-        token = StopToken()
-        with _lock:
-            if self._stopped:
-                token._stopped = True
-                return token
-            token._parent = self
-            if self._children is None:
-                self._children = set()
-            self._children.add(token)
-        return token
-
-    def detach(self) -> None:
-        """Leave the parent's tree, which no longer stops it or keeps it alive."""
-        with _lock:
-            parent, self._parent = self._parent, None
-            if parent is not None and parent._children is not None:
-                parent._children.discard(self)
-                if not parent._children:
-                    parent._children = None
-
-
-def _run(callbacks: Iterable[Callable[[], None]]) -> None:
-    """Call each of *callbacks*; one that raises does not keep the rest from running."""
-    on_main = threading.current_thread() is threading.main_thread()
-    interrupt: BaseException | None = None
-    for fn in callbacks:
+        """wait() for a coroutine, on any event loop: True if the signal is set."""
+        if self._stopped or (timeout is not None and timeout <= 0):
+            return self._stopped
         try:
-            fn()
-        except BaseException as e:
-            if on_main and not isinstance(e, Exception):
-                interrupt = interrupt or e
-            else:
-                _report(e)
-    if interrupt is not None:
-        raise interrupt
+            await self._waited().awaited(_is_set, timeout)
+        except TimeoutError:
+            return self._stopped
+        return True
 
+    def _wakes(self, waiter: Waiter) -> Callable[[], None]:
+        """Have the stop wake *waiter*, at once if it has come; returns what
+        ends that."""
+        return self._waited()._wakes(waiter)
 
-def _report(error: BaseException) -> None:
-    """Report a callback's *error* through threading.excepthook."""
-    try:
-        threading.excepthook(
-            threading.ExceptHookArgs(
-                [type(error), error, error.__traceback__, threading.current_thread()]
-            )
-        )
-    except Exception as hook_error:
-        sys.excepthook(type(hook_error), hook_error, hook_error.__traceback__)
-
-
-def _noop() -> None:
-    """The unregister function of a callback that has run already."""
-
-
-def _unpickle(parent: StopToken | None) -> StopToken:
-    """A token unpickled: a new root, or a new child of its unpickled parent."""
-    return StopToken() if parent is None else parent.child()
+    def _waited(self) -> Latest[bool]:
+        """The Latest the stop sets, made on the first call."""
+        latest = self._latest
+        if latest is None:
+            fork.check()  # _making may be held there for good
+            with _making:
+                latest = self._latest
+                if latest is None:
+                    latest = self._latest = Latest(False)
+            # After it is made: a stop that came meanwhile may have missed it
+            if self._stopped:
+                latest.set(True)
+        return latest

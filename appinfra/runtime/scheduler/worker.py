@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import threading
@@ -21,13 +20,13 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
-from ..chan import Chan
+from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
 from ..core.ends import _late
 from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from ..stop import StopToken
+from ..stop import StopSignal
 from .hooks import Hooks, WorkerInfo
 from .policy import Lane, WorkerLoad
 
@@ -199,8 +198,7 @@ class _Running:
         """Job *jid*'s call has ended, on its thread or the loop."""
         if task.lost:
             end = _late(task._t)
-            # As the worker's own: the job's runner may have ended, and its stop
-            # would end the send
+            # As a task of the worker's: this must not wait for the send
             with contextlib.suppress(RuntimeError):  # the worker is ending
                 self._me.spawn(_areport, self._events, jid, end.result, end.error)
 
@@ -319,7 +317,7 @@ class _SyncJobs:
         unless it was dropped before."""
         if not self._claim(jid):
             return
-        if this_task().token.is_set():  # Stopped before its call began
+        if this_task().stop.is_set():  # Stopped before its call began
             self._done(jid, None, StoppedError(f"job {jid} was stopped"))
             return
         try:
@@ -347,9 +345,7 @@ class _SyncJobs:
         """Report job *jid*'s outcome, once per job."""
         self._running.finish(jid)
         try:
-            # In an empty context, no task's: in a stopped job's, its stop
-            # would end the send
-            contextvars.Context().run(_report, self._events, jid, result, error)
+            _report(self._events, jid, result, error)
         finally:
             self._reported()
 
@@ -366,7 +362,7 @@ class _SyncJobs:
                 return
             self._sent = True
             end = TaskDone(_SYNC_END_ID, "sync-jobs", None, self._error)
-        contextvars.Context().run(self._ended.send, end)
+        self._ended.send(end)
 
 
 def work(
@@ -393,8 +389,8 @@ def work(
     stopped = _serve(me, wid, async_lane, control, events, async_slots)
     # Closed, the worker ends without the stop: async runners that drained
     # their lane, and the sync jobs once none is left. The stop may be set by
-    # then: the token tells, as the call starts
-    stopping = stopped is not None or me.token.is_set()
+    # then: the task's stop tells, as the call starts
+    stopping = stopped is not None or me.stop.is_set()
     ending = dataclasses.replace(worker, stopping=stopping)
     _shut_down(hooks, ending, me.lg)
     if stopped is not None:
@@ -422,7 +418,7 @@ def _serve(
     controller = me.spawn(_control, control, running, sync, done=ended)
     events.send((READY, wid))
     # The async runners' ends, and the sync jobs' one
-    return _wait_for(ended, async_slots + 1, me.token, controller.id, sync)
+    return _wait_for(ended, async_slots + 1, me.stop, controller.id, sync)
 
 
 def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
@@ -438,7 +434,7 @@ def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
 def _wait_for(
     ended: Chan[TaskDone],
     runners: int,
-    token: StopToken,
+    stop: StopSignal,
     control_id: int,
     sync: _SyncJobs,
 ) -> StoppedError | None:
@@ -449,11 +445,9 @@ def _wait_for(
     stopped: StoppedError | None = None
     left = runners
     while left:
-        # Received in an empty context, no task's: in this task's, its stop
-        # would end the receive
-        end = contextvars.Context().run(ended.recv)
+        end = ended.recv()  # through the worker's stop: each end still comes
         error = end.error
-        if error is not None and not _is_stop(error, token):
+        if error is not None and not _is_stop(error, stop):
             raise error
         if end.task_id == control_id:
             sync.close(error or RuntimeError("the control Chan was closed"))
@@ -464,16 +458,22 @@ def _wait_for(
     return stopped
 
 
-def _is_stop(error: BaseException, token: StopToken) -> bool:
+def _is_stop(error: BaseException, stop: StopSignal) -> bool:
     """True if *error* is the worker's own stop, not a failure."""
-    return isinstance(error, StoppedError) and token.is_set()
+    return isinstance(error, StoppedError) and stop.is_set()
 
 
 @uninterrupted
 async def _run_async(lane: Chan[Job], events: Chan[Any], running: _Running) -> None:
     """An async runner, on the worker's loop: run each job from *lane* as a
-    task and report its outcome."""
-    async for job in lane:
+    task and report its outcome, until the lane is closed or the worker's
+    stop ends the wait for a job, with StoppedError."""
+    stop = this_task().stop
+    while True:
+        try:
+            job = await lane.arecv(stop=stop)
+        except ClosedError:
+            return
         await _run_job(job, events, running)
 
 
@@ -523,7 +523,12 @@ def _control(control: Chan[Control], running: _Running, sync: _SyncJobs) -> None
     """The control thread: start each sync job the scheduler sends, and cancel
     or hard-stop the jobs it asks to, until the worker ends. Its end, whatever
     it is, is the worker's main thread's to act on (_wait_for())."""
-    for kind, what in control:
+    stop = this_task().stop
+    while True:
+        try:
+            kind, what = control.recv(stop=stop)
+        except ClosedError:
+            return
         if kind == JOB:
             sync.start(what)
         elif kind == CLOSE:

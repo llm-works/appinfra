@@ -106,7 +106,7 @@ class TestUninterrupted:
         assert gone() is None
 
     def test_it_refuses_a_plain_function(self) -> None:
-        """Nothing interrupts one: it has only its token already."""
+        """Nothing interrupts one: it has only its stop already."""
 
         def fn() -> None: ...
 

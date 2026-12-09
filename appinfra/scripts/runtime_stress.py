@@ -72,9 +72,9 @@ def _spin(steps: int) -> None:
 
 
 def _spin_until_stopped(steps: int) -> None:
-    """Spin *steps* steps at a time until this task's token is stopped."""
-    token = this_task().token
-    while not token.is_set():
+    """Spin *steps* steps at a time until this task is stopped."""
+    stop = this_task().stop
+    while not stop.is_set():
         _spin(steps)
 
 
@@ -162,7 +162,7 @@ class ThreadStop(_Stress):
     help_text = "stop a task on a thread"
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """A spinning thread task that watches its token, stopped up to 0.5 ms on."""
+        """A spinning thread task that watches its stop, stopped up to 0.5 ms on."""
         rt = Runtime(lg)
         rt.start()
         task = rt.spawn(_spin_until_stopped, _steps(rng))

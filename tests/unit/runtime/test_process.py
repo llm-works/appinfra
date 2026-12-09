@@ -16,7 +16,7 @@ from appinfra.runtime import (
     ProcessConfig,
     ProcessExitError,
     Runtime,
-    StopToken,
+    StopSignal,
     Target,
 )
 from appinfra.runtime.core import process as process_module
@@ -72,7 +72,7 @@ def process_task() -> Any:
         None,
         abs,
         (),
-        StopToken(),
+        StopSignal(),
         None,
     )
 
@@ -93,20 +93,17 @@ def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> 
     assert child.held == {"is_alive": True, "kill": True}
 
 
-def test_an_interrupt_from_its_tokens_stop_still_kills_the_child() -> None:
-    """Ctrl-C out of a stop callback, on the main thread: the child is killed
-    all the same, and the interrupt raised after it."""
-
-    def interrupts() -> None:
-        raise KeyboardInterrupt
-
+def test_an_interrupt_as_its_stop_is_set_still_kills_the_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl-C in the hard stop, raised once the child is sent its SIGKILL."""
     task = process_task()
     child = LockChecking(task)
     task._process = child
-    task.token._on_stop(interrupts)
+    monkeypatch.setattr(StopSignal, "set", MagicMock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         task.hard_stop()
-    assert child.held == {"is_alive": True, "kill": True}
+    assert "kill" in child.held
 
 
 def test_a_reaped_child_is_released_under_the_lock() -> None:

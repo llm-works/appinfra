@@ -5,7 +5,7 @@
 runtime's event loop, any other function on a thread of its own.
 
 What is exported here is the whole API: Runtime and Task are final, and
-layers above compose spawn(), Chan and StopToken."""
+layers above compose spawn(), Chan and Scope."""
 
 from .chan import Chan, Correlator, Latest, Promise, aselect, select
 from .chan import ClosedError as ChanClosedError
@@ -38,7 +38,7 @@ from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerInfo, WorkerLoad
 from .scope import Scope
-from .stop import StopToken
+from .stop import StopSignal
 
 __all__ = [
     "Chan",
@@ -64,7 +64,7 @@ __all__ = [
     "SchedulerLoad",
     "SchedulerPolicy",
     "Scope",
-    "StopToken",
+    "StopSignal",
     "WorkerInfo",
     "WorkerLoad",
     "NotRunningError",

@@ -8,7 +8,6 @@ own, reports their ends, and stops them."""
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import functools
 import threading
 import time
@@ -16,13 +15,14 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
+from .. import fork
 from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
 from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
 from ..relay import relay
-from ..stop import StopToken
+from ..stop import StopSignal
 from ..until import _until
 from .args import (
     _lg_suffix,
@@ -80,7 +80,9 @@ class _Runtime:
         # Where the records the children log are handled; its thread, if it
         # has one, starts with the first record. Closed after rt-io
         self._relay = relay(lg, config.process.logs)
-        self._root = StopToken()
+        # Set as shutdown() begins; in a process task's child, that task's
+        # stop: a task spawned once it is set starts stopped
+        self._root = StopSignal()
         self._lock = threading.Lock()  # guards everything below
         # The tasks still running, for shutdown(); a task keeps its own outcome
         self._tasks: dict[int, _Task] = {}
@@ -115,7 +117,6 @@ class _Runtime:
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
@@ -123,7 +124,6 @@ class _Runtime:
         """Call *fn*(*args*) as a task: on the loop if async, else on a thread.
 
         Args:
-            token: The token the task's derives from, if not the runtime's.
             done: A channel the task's TaskDone is sent on; detaches the task.
             target: LOCAL if None; GLOBAL is the same. ISOLATED calls *fn* in a
                 child process: arguments and outcome are pickled.
@@ -131,23 +131,26 @@ class _Runtime:
 
         Raises:
             NotRunningError: If the runtime is not running; a RuntimeError.
+            RuntimeError: In a process forked while a runtime ran.
         """
+        fork.check()
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
         reserved = self._reserved_id(fn, target)
-        token = (self._root if token is None else token).child()
+        stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
-                token.detach()
                 raise NotRunningError("runtime is not running")
+            assert self._io is not None  # set as the runtime starts
             task_id = self._take_task_id() if reserved is None else reserved
-            try:
-                t = self._task_for(task_id, name, fn, args, token, target, derive_lg)
-            except BaseException:  # e.g. derive_lg's name held by a library's logger
-                token.detach()
-                raise
-            t.bind(self)
+            # e.g. derive_lg's name held by a library's logger: raises
+            t = self._task_for(task_id, name, fn, args, stop, target, derive_lg)
+            t.bind(self, self._io.call_soon)
+            # Under the lock: once the runtime's stop is set, what cancels its
+            # tasks finds this one, or it starts stopped
+            if self._root.is_set():
+                stop.set()
             t.done_chan = done
             t.detached = done is not None
             self._tasks[task_id] = t
@@ -171,7 +174,7 @@ class _Runtime:
         name: str | None,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
-        token: StopToken,
+        stop: StopSignal,
         target: Target,
         derive_lg: str | None,
     ) -> _Task:
@@ -182,9 +185,9 @@ class _Runtime:
         )
         if _makes_coroutine(fn):
             return _LoopTask(
-                lg, self._end_hook, self._host, task_id, name, fn, args, token
+                lg, self._end_hook, self._host, task_id, name, fn, args, stop
             )
-        return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, token)
+        return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, stop)
 
     def _take_task_id(self) -> int:
         """The next task id, never reused; under the lock."""
@@ -198,8 +201,7 @@ class _Runtime:
             t.launch()
         except BaseException:
             del self._tasks[t.id]
-            t.token.stop()
-            t.token.detach()
+            t.stop.set()
             raise
 
     # -- a task's waits: Task.wait(), await task, Task.detach() --------------
@@ -459,10 +461,8 @@ class _Runtime:
         """Send *end* from the loop, once *chan* has room; dropped, and logged,
         if the loop is stopping."""
         # Through the host's gate: once it is stopping, the send would start
-        # after the loop took the tasks to cancel, and outlive the loop. An
-        # empty context: the ending task's has its stopped token, which would
-        # end the wait at once
-        send = functools.partial(contextvars.Context().run, self._send_later, chan, end)
+        # after the loop took the tasks to cancel, and outlive the loop
+        send = functools.partial(self._send_later, chan, end)
         with self._lock:
             self._unsent += 1
         try:
@@ -537,7 +537,7 @@ class _Runtime:
         if timeout < 0:
             raise ValueError(f"timeout must not be negative: {timeout}")
         with self._lock:
-            told = [t for t in self._tasks.values() if t.token.is_set()]
+            told = [t for t in self._tasks.values() if t.stop.is_set()]
         interrupt = self._flush(told, time.monotonic() + timeout)
         if interrupt is not None:
             try:
@@ -633,7 +633,6 @@ class _Runtime:
     def _report_loss(self, t: _Task) -> None:
         """*t* is lost: log it, and report its end."""
         self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
-        t.token.detach()  # stopped by now: its parent's tree lets go of it
         try:
             self._report_end(t)
         finally:  # whatever it raises: an end function's Ctrl-C
@@ -664,7 +663,7 @@ class _Runtime:
         self._on_close()
         interrupt: BaseException | None = None
         try:
-            interrupt = self._stop_tokens(running)
+            interrupt = self._cancel_all(running)
             losing = self._flush(running, deadline)
             interrupt = interrupt or losing
             self._drain_sends(deadline)
@@ -696,18 +695,23 @@ class _Runtime:
             try:
                 self._stop_io(deadline)
             finally:
+                fork.ended(self)
                 self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
 
     def _on_close(self) -> None:
         """Called once as shutdown() begins. Nothing here."""
 
-    def _stop_tokens(self, running: list[_Task]) -> BaseException | None:
-        """Stop the root's token and each of *running*'s; returns the first
-        exception a stop raised, None if none did."""
+    def _cancel_all(self, running: list[_Task]) -> BaseException | None:
+        """Set the runtime's stop and cancel each of *running*; returns the
+        first interrupt that came meanwhile, None if none did."""
         interrupt: BaseException | None = None
-        for token in [self._root, *(t.token for t in running)]:
+        # Every stop before any cancel: sending a cancel lets other threads
+        # run, and a task not begun by then must find its own stop set
+        stops = [self._root.set, *(t.stop._mark for t in running)]
+        wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
+        for step in [*stops, *(t.cancel for t in running), *wakes]:
             try:
-                token.stop()
+                step()
             except BaseException as e:
                 interrupt = interrupt or e
         return interrupt

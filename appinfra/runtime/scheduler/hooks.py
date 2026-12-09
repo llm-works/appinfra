@@ -16,7 +16,7 @@ class WorkerInfo:
     id: int
     # Started for one spawn(target=Target.ISOLATED) job, which alone runs on it
     dedicated: bool
-    # Ending by a stop, not retiring: its waits end at once, and its tasks are
+    # Ending by a stop, not retiring: its stop is set, and its tasks are
     # stopping. As the call starts: a stop can still come during it. False in
     # on_worker_setup()
     stopping: bool
@@ -47,8 +47,8 @@ class Hooks:
         or one whose setup failed.
 
         On a stop (``worker.stopping``) it runs with the worker's stop set: a
-        wait in it raises StoppedError at once, and the tasks the setup
-        spawned are already stopping. ``stopping`` is as the call starts: a
+        wait in it given that stop raises StoppedError at once, and the tasks
+        the setup spawned are already stopping. ``stopping`` is as the call starts: a
         stop can still come during it.
         """
 

@@ -13,7 +13,7 @@ from typing import Any, Protocol, TypeVar, cast
 from .chan import Chan, _check_valid, _UnsendableError
 from .link import describe
 from .relay import Far
-from .waiter import Waiter
+from .waiter import StopLike, Waiter
 
 T = TypeVar("T")
 
@@ -22,12 +22,22 @@ class Caller(Far, Protocol):
     """What a proxy needs of this process's end of the link: an Endpoint."""
 
     def call(
-        self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
+        self,
+        object_id: int,
+        op: str,
+        args: tuple[Any, ...],
+        timeout: float | None,
+        stop: StopLike | None = None,
     ) -> Any:
         """Run *op* on the object homed across the link, and wait for it."""
 
     async def acall(
-        self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
+        self,
+        object_id: int,
+        op: str,
+        args: tuple[Any, ...],
+        timeout: float | None,
+        stop: StopLike | None = None,
     ) -> Any:
         """call(), awaited."""
 
@@ -54,25 +64,32 @@ class _ChanProxy(Chan[T]):
         self._endpoint = endpoint
         self._object_id = object_id
 
-    def send(self, value: T, timeout: float | None = None) -> None:
+    def send(
+        self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> None:
         """As Chan.send(); also raises as pickle.dumps() for *value*."""
         _check_off_loop(timeout, "send", "await asend()")
-        self._endpoint.call(self._object_id, "send", (value,), timeout)
+        self._endpoint.call(self._object_id, "send", (value,), timeout, stop)
 
-    def recv(self, timeout: float | None = None) -> T:
+    def recv(self, timeout: float | None = None, *, stop: StopLike | None = None) -> T:
         """As Chan.recv()."""
         _check_off_loop(timeout, "recv", "await arecv()")
-        return cast(T, self._endpoint.call(self._object_id, "recv", (), timeout))
+        value = self._endpoint.call(self._object_id, "recv", (), timeout, stop)
+        return cast(T, value)
 
-    async def asend(self, value: T, timeout: float | None = None) -> None:
+    async def asend(
+        self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> None:
         """As Chan.asend(); also raises as pickle.dumps() for *value*."""
         _check_valid(timeout)
-        await self._endpoint.acall(self._object_id, "send", (value,), timeout)
+        await self._endpoint.acall(self._object_id, "send", (value,), timeout, stop)
 
-    async def arecv(self, timeout: float | None = None) -> T:
+    async def arecv(
+        self, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> T:
         """As Chan.arecv()."""
         _check_valid(timeout)
-        value = await self._endpoint.acall(self._object_id, "recv", (), timeout)
+        value = await self._endpoint.acall(self._object_id, "recv", (), timeout, stop)
         return cast(T, value)
 
     def _offer(self, value: T) -> None:

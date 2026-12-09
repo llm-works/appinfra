@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 
 # Starts a runtime and a task, then exits without stop(); the task prints a
-# marker only once its token stops
+# marker only once it is stopped
 SCRIPT = """
 import threading
 from unittest.mock import MagicMock
@@ -24,7 +24,7 @@ entered = threading.Event()
 
 def marks():
     entered.set()
-    this_task().token.wait()
+    this_task().stop.wait()
     print("stopped", flush=True)
 
 

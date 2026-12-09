@@ -32,7 +32,7 @@ from appinfra.runtime import (
     ProcessExitError,
     Runtime,
     StoppedError,
-    StopToken,
+    StopSignal,
     Target,
     TaskDone,
     TaskKind,
@@ -98,13 +98,13 @@ def child_pid() -> int:
 def returns_on_stop(started: Any) -> int:
     """Waits for its stop, then returns its task id, as the child sees it."""
     started.set()
-    this_task().token.wait()
+    this_task().stop.wait()
     return this_task().id
 
 
 def raises_on_stop(started: Any) -> None:
     started.set()
-    this_task().token.wait()
+    this_task().stop.wait()
     raise StoppedError()
 
 
@@ -330,7 +330,7 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
         None,
         double,
         (),
-        StopToken(),
+        StopSignal(),
         None,
     )
 
@@ -351,22 +351,20 @@ class TestEnd:
 
 
 class TestReport:
-    """The child's report decides the outcome; the parent's token only counts
+    """The child's report decides the outcome; the parent's stop only counts
     when no report arrives."""
 
-    def test_a_reported_stop_is_a_stop_with_the_parents_token_running(self) -> None:
-        """The child stopped its own token and ended on it."""
+    def test_a_reported_stop_is_a_stop_with_the_parent_not_stopped(self) -> None:
+        """The child set its own stop and ended on it."""
         task = process_task()
         reported(task, (None, None, True))
         assert (task.stopped, task.exception) == (True, None)
 
-    def test_a_reported_failure_stays_one_with_the_parents_token_stopped(
-        self,
-    ) -> None:
-        """The child raised StoppedError on its running token, a failure; the
+    def test_a_reported_failure_stays_one_with_the_parent_stopped(self) -> None:
+        """The child raised StoppedError with its stop not set, a failure; the
         parent was cancelled before it read the report."""
         task = process_task()
-        task.token.stop()
+        task.stop.set()
         reported(task, (None, StoppedError("its own"), False))
         assert task.stopped is False
         assert isinstance(task.exception, StoppedError)
@@ -471,7 +469,7 @@ class TestKindAndDetail:
 
 
 class TestStop:
-    def test_cancel_stops_the_childs_token(self, rt: Runtime) -> None:
+    def test_cancel_stops_the_child(self, rt: Runtime) -> None:
         """The child sees its stop and returns: the task's result, with the
         task's id as the child knows it."""
         started = mp.get_context("spawn").Event()
@@ -577,7 +575,7 @@ class TestStop:
                 io, lambda c, p: frames.put(pickle.loads(p)), lambda c: None
             )
             if before == "stop":
-                parent.send(pickle.dumps(Stop()))  # as the task's token stopping does
+                parent.send(pickle.dumps(Stop()))  # as the task's cancel() does
                 # Queued: rt-io writes it in its own time, which a busy machine
                 # delays. In the child's socket before the child starts
                 assert select.select([far._sock], [], [], DUE)[0]
@@ -606,7 +604,7 @@ def run_child_here(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
     monkeypatch.setattr(process_module, "child_lg", lambda *_: MagicMock())
     monkeypatch.setattr(crossing_module, "child_lg", lambda *_: MagicMock())
-    for attr in ("lg", "sink", "io", "endpoint", "token", "controls"):
+    for attr in ("lg", "sink", "io", "endpoint", "stop", "controls"):
         monkeypatch.setattr(crossing_module._Child, attr, None)
 
 
@@ -709,13 +707,13 @@ def spawns_a_thread_and_an_async_task() -> tuple[int, int, int, str]:
 
 def tells_once_stopped(said: Chan[str], started: threading.Event) -> None:
     started.set()
-    this_task().token.wait()
+    this_task().stop.wait()
     said.send("stopped", timeout=30.0)
 
 
 def leaves_a_task_running(said: Chan[str]) -> None:
     """Returns with the task it spawned running, waiting for its stop: a task
-    whose token stops before it starts skips its call."""
+    stopped before it starts skips its call."""
     started = threading.Event()
     this_task().spawn(tells_once_stopped, said, started)
     assert started.wait(30.0)  # the deadline is the failure path
@@ -724,7 +722,7 @@ def leaves_a_task_running(said: Chan[str]) -> None:
 def told_to_stop(up: Chan[None]) -> bool:
     """Reports on *up* once running, then: True once told to stop."""
     up.send(None)
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
 def waits_for_a_task(up: Chan[None]) -> bool:
@@ -848,5 +846,5 @@ IDLE = 32
 def idle_until_stopped(ready: Chan[int]) -> None:
     """Say it runs, then wait for the task's stop."""
     ready.send(1, timeout=30.0)
-    this_task().token.wait()
+    this_task().stop.wait()
     raise StoppedError()

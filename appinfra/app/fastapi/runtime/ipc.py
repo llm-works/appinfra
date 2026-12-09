@@ -17,6 +17,7 @@ from typing import Any
 
 from ....runtime import Chan
 from ....runtime.chan import ClosedError
+from ....runtime.core.task import _current_stop
 from ..config.ipc import IPCConfig
 
 #: What server.requests carries: a request, and the Chan its reply comes back on
@@ -93,8 +94,12 @@ class IPCChannel:
         self._admit()
         try:
             deadline = time.monotonic() + self._timeout(timeout)
-            await self._requests.asend((request, reply), timeout=_left(deadline))
-            return await reply.arecv(timeout=_left(deadline))
+            # The stop of the task the server runs in ends the exchange
+            stop = _current_stop()
+            await self._requests.asend(
+                (request, reply), timeout=_left(deadline), stop=stop
+            )
+            return await reply.arecv(timeout=_left(deadline), stop=stop)
         finally:
             reply.close()
             self._pending_count -= 1
@@ -123,10 +128,11 @@ class IPCChannel:
         self._admit()
         try:
             wait = self._timeout(timeout)
-            await self._requests.asend((request, reply), timeout=wait)
+            stop = _current_stop()  # as in submit()
+            await self._requests.asend((request, reply), timeout=wait, stop=stop)
             while True:
                 try:
-                    value = await reply.arecv(timeout=wait)
+                    value = await reply.arecv(timeout=wait, stop=stop)
                 except ClosedError:
                     return
                 yield value

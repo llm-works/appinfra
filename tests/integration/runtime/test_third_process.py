@@ -21,6 +21,7 @@ from appinfra.runtime import (
     StoppedError,
     Target,
     Task,
+    this_task,
 )
 from tests.helpers.lg import quiet_lg
 
@@ -89,7 +90,7 @@ def receives(chan: Chan[int], up: Chan[None]) -> str:
     """Receive on *chan*; how that ended."""
     up.send(None, timeout=DUE)
     try:
-        return str(chan.recv(timeout=DUE))
+        return str(chan.recv(timeout=DUE, stop=this_task().stop))
     except StoppedError:
         return "stopped"
     except ChanClosedError:

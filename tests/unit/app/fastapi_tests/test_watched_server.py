@@ -36,10 +36,11 @@ async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run(
     sees the stop and exits into the normal shutdown."""
     events = MagicMock()
     events.asend = AsyncMock(side_effect=error)
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), events)
+    stopping = MagicMock()
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), stopping, events)
 
     with patch.object(uvicorn.Server, "startup", new=_started):
         await server.startup()
 
-    events.asend.assert_awaited_once_with(8123)
+    events.asend.assert_awaited_once_with(8123, stop=stopping)
     assert not server.should_exit

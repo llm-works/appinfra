@@ -58,13 +58,13 @@ async def afails() -> None:
 
 
 def until_stopped() -> bool:
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
 def until_stopped_after(entered: threading.Event) -> bool:
     """Signal *entered*, then wait for the task's stop."""
     entered.set()
-    return this_task().token.wait(DUE)
+    return this_task().stop.wait(DUE)
 
 
 class Refusing:
@@ -377,7 +377,7 @@ class TestFailure:
             Group(Refusing()).spawn(double, 1)  # type: ignore[arg-type]
 
     def test_a_stopped_caller_stops_a_group_on_its_scope(self, rt: Runtime) -> None:
-        """On a Scope of the calling task the tasks derive from its token: a
+        """On a Scope of the calling task, the caller owns the tasks: a
         stop of the caller reaches them. The wait gives what they end with:
         here a member's own StoppedError."""
         started = threading.Event()
@@ -385,7 +385,7 @@ class TestFailure:
 
         async def parked() -> None:
             started.set()
-            await this_task().token.stopped()
+            await this_task().stop.stopped()
             raise StoppedError("stopped")
 
         def caller() -> None:
@@ -412,12 +412,12 @@ class TestFailure:
         def member() -> None:
             started.set()
             release.wait(DUE)
-            stopped.append(this_task().token.is_set())
+            stopped.append(this_task().stop.is_set())
 
         def caller() -> list[None]:
             g = Group(this_task())
             g.spawn(member)
-            assert this_task().token.wait(DUE)
+            assert this_task().stop.wait(DUE)
             release.set()
             return g.wait(timeout=DUE)
 
@@ -435,7 +435,7 @@ class TestFailure:
 
         def returns_on_stop() -> str:
             started.set()
-            assert this_task().token.wait(DUE)
+            assert this_task().stop.wait(DUE)
             return "stopped"
 
         def caller() -> list[str]:

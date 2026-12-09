@@ -25,7 +25,6 @@ from appinfra.runtime import (
     ChanRecv,
     Runtime,
     Scope,
-    StopToken,
     Task,
     TaskDone,
     select,
@@ -83,25 +82,25 @@ def done_channel(lg: Logger, rt: Runtime) -> None:
 
 
 def error_group(lg: Logger, rt: Runtime) -> None:
-    """Error group: run tasks under one token; the first error stops the rest."""
+    """Error group: run tasks in one Scope; the first error stops the rest."""
     hosts = ["api.local", "db.local", "cache.local"]
-    group, done = StopToken(), Chan[TaskDone](len(hosts))
+    group, done = Scope(rt), Chan[TaskDone](len(hosts))
 
     def check(host: str) -> str:
         """Fail at once for the database, else run until stopped."""
         if host == "db.local":
             raise ConnectionError(f"{host}: connection refused")
-        this_task().token.wait(timeout=5.0)
+        this_task().stop.wait(timeout=5.0)
         return host
 
     for host in hosts:
-        rt.spawn(check, host, name=host, token=group, done=done)
+        group.spawn(check, host, name=host, done=done)
     first_error = None
     for _ in hosts:
         end = done.recv(timeout=5.0)
         if end.error is not None and first_error is None:
             first_error = end.error
-            group.stop()  # the others see their tokens stop and return
+            group.close(timeout=0)  # the others see their stops and return
         lg.info("ended", extra={"task": end.name, "failed": end.error is not None})
     lg.warning("group failed (expected)", extra={"error": str(first_error)})
 
@@ -113,14 +112,14 @@ def cancellation_tree(lg: Logger, rt: Runtime) -> None:
 
     def child() -> None:
         """Run until stopped."""
-        this_task().token.wait()
+        this_task().stop.wait()
 
     def parent() -> list[Task]:
         """Spawn three children it owns, then run until stopped."""
         with Scope(this_task()) as scope:
             children = [scope.spawn(child) for _ in range(3)]
             spawned.set()
-            this_task().token.wait()
+            this_task().stop.wait()
         return children
 
     p = rt.spawn(parent)
@@ -130,24 +129,23 @@ def cancellation_tree(lg: Logger, rt: Runtime) -> None:
 
 
 def deadline(lg: Logger, rt: Runtime) -> None:
-    """Deadline: a timer task stops the work's token when time runs out; the
-    work returns what it got done."""
-    budget = StopToken()
+    """Deadline: a timer task cancels the work when time runs out; the work
+    returns what it got done."""
 
-    async def timer(seconds: float, token: StopToken) -> None:
-        """Stop *token* after *seconds*."""
+    async def timer(seconds: float, work: Task) -> None:
+        """Cancel *work* after *seconds*."""
         await asyncio.sleep(seconds)
-        token.stop()
+        work.cancel()
 
     def crawl() -> int:
-        """Count pages until the budget's token stops."""
+        """Count pages until told to stop."""
         pages = 0
-        while not this_task().token.wait(timeout=0.01):
+        while not this_task().stop.wait(timeout=0.01):
             pages += 1
         return pages
 
-    work = rt.spawn(crawl, token=budget)
-    rt.spawn(timer, 0.1, budget)
+    work = rt.spawn(crawl)
+    rt.spawn(timer, 0.1, work)
     lg.info("deadline reached", extra={"pages": work.wait(timeout=5.0)})
 
 

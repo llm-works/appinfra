@@ -19,7 +19,7 @@ from appinfra.runtime import Chan, Runtime, Task
 from appinfra.runtime.bench import loop as bench_loop
 from appinfra.runtime.bench import process as bench_process
 from appinfra.runtime.bench import thread as bench_thread
-from appinfra.runtime.bench.measure import Arrivals, _spawn_parent
+from appinfra.runtime.bench.measure import Arrivals
 
 COUNT = 4
 DUE = 30.0
@@ -117,17 +117,3 @@ class TestStartTimingOut:
             bench_process._spawn_parked(prt, COUNT)
         assert len(spawned) == COUNT
         assert not any(t.alive() for t in spawned)
-
-
-class TestSpawnParent:
-    """The token a bench holds a child on while measuring: the one the
-    measured tasks derive from, as Runtime.spawn() picks it."""
-
-    def test_outside_a_task_it_is_the_root(self, rt: Runtime) -> None:
-        assert _spawn_parent(rt) is rt._root
-
-    def test_inside_a_task_it_is_the_root_too(self, rt: Runtime) -> None:
-        def parent_is_the_root() -> bool:
-            return _spawn_parent(rt) is rt._root
-
-        assert rt.spawn(parent_is_the_root).wait(timeout=DUE)

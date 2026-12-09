@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Coroutine, Iterator
+from collections.abc import Coroutine
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -19,7 +19,7 @@ import pytest
 from appinfra.runtime import (
     SchedulerHooks,
     StoppedError,
-    StopToken,
+    StopSignal,
     TaskDone,
     TaskLostError,
     WorkerInfo,
@@ -45,16 +45,16 @@ def end(error: BaseException | None = None) -> TaskDone:
     return TaskDone(task_id=1, name=None, result=None, error=error)
 
 
-def running() -> StopToken:
-    """The token of a worker nothing has stopped."""
-    return StopToken()
+def running() -> StopSignal:
+    """The stop of a worker nothing has stopped."""
+    return StopSignal()
 
 
-def stopped() -> StopToken:
-    """The token of a worker told to stop."""
-    token = StopToken()
-    token.stop()
-    return token
+def stopped() -> StopSignal:
+    """The stop of a worker told to stop."""
+    stop = StopSignal()
+    stop.set()
+    return stop
 
 
 def ended(*ends: TaskDone) -> MagicMock:
@@ -74,9 +74,9 @@ def control_end(error: BaseException | None) -> TaskDone:
     return TaskDone(task_id=CONTROL_ID, name=None, result=None, error=error)
 
 
-def wait_for(chan: MagicMock, runners: int, token: StopToken) -> StoppedError | None:
+def wait_for(chan: MagicMock, runners: int, stop: StopSignal) -> StoppedError | None:
     """_wait_for() with the control task's id, its sync jobs a mock."""
-    return _wait_for(chan, runners, token, CONTROL_ID, MagicMock(spec=_SyncJobs))
+    return _wait_for(chan, runners, stop, CONTROL_ID, MagicMock(spec=_SyncJobs))
 
 
 class TestWaitFor:
@@ -152,30 +152,35 @@ class TestWaitFor:
         assert chan.recv.call_count == 2
 
 
-def stopped_after(*messages: tuple[str, Any]) -> Iterator[Any]:
-    """A control channel's iteration: *messages*, then the worker's stop
-    ends the wait for the next."""
-    yield from messages
-    raise StoppedError("task stopped")
+def stopped_after(*messages: tuple[str, Any]) -> MagicMock:
+    """A control channel that gives *messages*, then the worker's stop ends
+    the wait for the next."""
+    control = MagicMock()
+    control.recv.side_effect = [*messages, StoppedError("task stopped")]
+    return control
+
+
+def control_loop(control: MagicMock, jobs: MagicMock, sync: MagicMock) -> None:
+    """Run the control loop as the worker's control task does."""
+    with patch.object(worker, "this_task", return_value=MagicMock(stop=running())):
+        _control(control, jobs, sync)
 
 
 def controlled(*messages: tuple[str, Any], begun: bool = True) -> tuple[Any, Any]:
     """Run the control loop over *messages* until the worker's stop; returns
     what it called on the running jobs and on the sync ones. *begun* is
     whether the calls of the jobs it is told to stop have begun."""
-    control = MagicMock()
     running, sync = MagicMock(spec=_Running), MagicMock(spec=_SyncJobs)
     sync.drop.return_value = not begun
-    control.__iter__.return_value = stopped_after(*messages)
     with pytest.raises(StoppedError, match="task stopped"):
-        _control(control, running, sync)
+        control_loop(stopped_after(*messages), running, sync)
     return running, sync
 
 
 class TestControl:
     def test_it_cancels_the_jobs_asked_for_until_the_workers_stop(self) -> None:
         """The control loop cancels each job it is told to, and the worker's
-        stop ends it: the jobs running then stop with the worker's token,
+        stop ends it: the jobs running then stop with the worker,
         not through the control loop."""
         running, _ = controlled((CANCEL, 7))
         assert running.mock_calls == [call.cancel(7)]
@@ -193,12 +198,10 @@ class TestControl:
 
     def test_a_message_of_an_unknown_kind_fails_it(self) -> None:
         """Never taken for a cancel: no job is stopped for it."""
-        control = MagicMock()
         running, sync = MagicMock(spec=_Running), MagicMock(spec=_SyncJobs)
         sync.drop.return_value = False
-        control.__iter__.return_value = stopped_after(("ping", 7))
         with pytest.raises(ValueError, match="ping"):
-            _control(control, running, sync)
+            control_loop(stopped_after(("ping", 7)), running, sync)
         assert running.mock_calls == []
         assert sync.drop.mock_calls == []
 
@@ -217,10 +220,10 @@ def sync_jobs() -> tuple[_SyncJobs, MagicMock, MagicMock, MagicMock]:
 
 def call_of(running: MagicMock, *, stop_set: bool = False) -> None:
     """Make the call the last started job's task would, on its thread, its
-    token stopped if *stop_set*."""
+    stop set if *stop_set*."""
     _, fn, args, _ = running.spawn.call_args.args
     task = MagicMock()
-    task.token = stopped() if stop_set else StopToken()
+    task.stop = stopped() if stop_set else StopSignal()
     with patch.object(worker, "this_task", return_value=task):
         fn(*args)
 
@@ -451,7 +454,7 @@ class TestWork:
         """Runners that drained closed lanes end without the stop, which may
         be set by then: the shutdown hook is told it is stopping."""
         hooks = Records()
-        me = MagicMock(token=stopped())
+        me = MagicMock(stop=stopped())
         with (
             patch.object(worker, "this_task", return_value=me),
             patch.object(worker, "_serve", return_value=None),

@@ -22,8 +22,8 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    Scope,
     StoppedError,
-    StopToken,
     Target,
     Task,
     TaskDone,
@@ -59,7 +59,7 @@ WAYS = [
 def cooperative(report: Chan[Any]) -> None:
     """Runs until stopped, then reports it is stopping, its last act."""
     report.send("running")
-    this_task().token.wait()
+    this_task().stop.wait()
     report.send("stopping")  # unbounded: a send never waits, stopped or not
 
 
@@ -76,7 +76,7 @@ async def acooperative(report: Chan[Any]) -> None:
 def returns_stopped(report: Chan[Any]) -> str:
     """Runs until stopped, then returns a value."""
     report.send("running")
-    this_task().token.wait()
+    this_task().stop.wait()
     return "finished"
 
 
@@ -92,7 +92,7 @@ def ends_on_stop(report: Chan[Any]) -> None:
     """Waits on a channel nothing sends to: its stop ends the wait, with
     StoppedError, which ends the function."""
     report.send("running")
-    Chan[None](0).recv()
+    Chan[None](0).recv(stop=this_task().stop)
 
 
 async def aends_on_stop(report: Chan[Any]) -> None:
@@ -104,7 +104,7 @@ async def aends_on_stop(report: Chan[Any]) -> None:
 def fails_stopping(report: Chan[Any]) -> None:
     """Runs until stopped, then fails with an error of its own."""
     report.send("running")
-    this_task().token.wait()
+    this_task().stop.wait()
     raise ValueError("failed while stopping")
 
 
@@ -119,18 +119,18 @@ async def afails_stopping(report: Chan[Any]) -> None:
 
 @uninterrupted
 async def afinishes_its_step(report: Chan[Any]) -> str:
-    """Told to stop by its token alone: waits for it on an await a cancel
+    """Told to stop by its stop alone: waits for it on an await a cancel
     would end, awaits on after it, and returns a value."""
-    token = this_task().token
+    stop = this_task().stop
     await report.asend("running")
-    await token.stopped()
+    await stop.stopped()
     await asyncio.sleep(0)  # an await after the stop: nothing ends it either
     await report.asend("stopping")
     return "finished"
 
 
 def ignores_stop(report: Chan[Any]) -> None:
-    """Never looks at its token: only a hard stop ends it."""
+    """Never looks at its stop: only a hard stop ends it."""
     report.send("running")
     while True:
         pass
@@ -138,7 +138,7 @@ def ignores_stop(report: Chan[Any]) -> None:
 
 @uninterrupted
 async def aignores_stop(report: Chan[Any]) -> None:
-    """Told by its token alone, and never looks at it."""
+    """Told by its stop alone, and never looks at it."""
     await report.asend("running")
     await asyncio.Event().wait()
 
@@ -344,9 +344,9 @@ class TestCancel:
 
 class TestUninterrupted:
     """An @uninterrupted async function is told to stop as a plain function
-    is: by its token, which it awaits (stopped()), and by nothing raised."""
+    is: by its stop, which it awaits (stopped()), and by nothing raised."""
 
-    def test_a_cancel_stops_its_token_and_interrupts_no_await(
+    def test_a_cancel_sets_its_stop_and_interrupts_no_await(
         self, async_ways: Ways
     ) -> None:
         """The await it is parked on ends with the stop, as True, and the
@@ -385,7 +385,7 @@ class TestKill:
             task.wait(DUE)
 
     def test_it_tells_the_task_to_stop_as_well(self, hard_ways: Ways) -> None:
-        """Without a cancel before it: the token is stopped by the kill, and
+        """Without a cancel before it: the stop is set by the kill, and
         the task ends as stopped."""
         ways = hard_ways
         report: Chan[Any] = Chan(None)
@@ -415,7 +415,7 @@ class TestKill:
         assert task.wait(DUE) == "finished"
 
     def test_a_function_on_a_thread_is_lost(self, rt: Runtime) -> None:
-        """Nothing is raised in it: its token is stopped, and it is declared
+        """Nothing is raised in it: its stop is set, and it is declared
         lost at once. It has ended then, whatever it goes on to return."""
         entered, release = threading.Event(), threading.Event()
         told: list[bool] = []
@@ -423,7 +423,7 @@ class TestKill:
         def deaf() -> str:
             entered.set()
             release.wait()
-            told.append(this_task().token.is_set())
+            told.append(this_task().stop.is_set())
             return "finished"
 
         task = rt.spawn(deaf)
@@ -697,21 +697,21 @@ class TestPool:
 
 # -- a stop through the parent -------------------------------------------------
 #
-# A child's token derives from its parent's: the parent's end stops it, and so
-# does the parent's cancel. Each parent spawns its child as its own task and
-# hands it out once the child runs.
+# A child in a Scope its parent owns: the parent's end stops it, and so does
+# the parent's cancel. Each parent spawns its child into such a scope and hands
+# it out once the child runs.
 
 
 def returns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
-    """Ends once its child, given its token, runs: its end stops the child's."""
-    child = this_task().spawn(fn, report, token=this_task().token)
+    """Ends once its child, in a scope it owns, runs: its end stops the child."""
+    child = Scope(this_task()).spawn(fn, report)
     assert report.recv(timeout=DUE) == "running"
     return child
 
 
 async def areturns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
     """returns_its_child(), on the loop."""
-    child = this_task().spawn(fn, report, token=this_task().token)
+    child = Scope(this_task()).spawn(fn, report)
     assert await report.arecv(timeout=DUE) == "running"
     return child
 
@@ -719,16 +719,16 @@ async def areturns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
 def keeps_its_child(
     fn: Callable[..., Any], report: Chan[Any], children: Chan[Task]
 ) -> None:
-    """Hands out its child, given its token, then runs until stopped."""
-    children.send(this_task().spawn(fn, report, token=this_task().token))
-    this_task().token.wait(DUE)
+    """Hands out its child, in a scope it owns, then runs until stopped."""
+    children.send(Scope(this_task()).spawn(fn, report))
+    this_task().stop.wait(DUE)
 
 
 async def akeeps_its_child(
     fn: Callable[..., Any], report: Chan[Any], children: Chan[Task]
 ) -> None:
     """keeps_its_child(), on the loop: parks until cancelled."""
-    await children.asend(this_task().spawn(fn, report, token=this_task().token))
+    await children.asend(Scope(this_task()).spawn(fn, report))
     await asyncio.Event().wait()
 
 
@@ -764,7 +764,7 @@ class TestParentStop:
         with pytest.raises(StoppedError):
             child.wait(DUE)
 
-    def test_an_uninterrupted_child_has_its_token_alone_when_its_parent_ends(
+    def test_an_uninterrupted_child_has_its_stop_alone_when_its_parent_ends(
         self, rt: Runtime, parent: str
     ) -> None:
         report: Chan[Any] = Chan(None)
@@ -772,7 +772,7 @@ class TestParentStop:
         assert next_on(report) == "stopping"
         assert child.wait(DUE) == "finished"
 
-    def test_an_uninterrupted_child_has_its_token_alone_when_its_parent_is_cancelled(
+    def test_an_uninterrupted_child_has_its_stop_alone_when_its_parent_is_cancelled(
         self, rt: Runtime, parent: str
     ) -> None:
         report: Chan[Any] = Chan(None)
@@ -788,7 +788,7 @@ class TestParentStop:
 # -- a Scheduler job and the task that spawned it ------------------------------
 #
 # A job is a task as any other: a peer of the task that spawned it, which stops
-# with that task only if spawn() is given its token.
+# with that task only in a Scope the task owns.
 
 
 def returns_what_it_gets(report: Chan[Any], gate: Chan[str]) -> str:
@@ -799,14 +799,10 @@ def returns_what_it_gets(report: Chan[Any], gate: Chan[str]) -> str:
 
 
 def returns_its_job(
-    sched: Scheduler,
-    token: StopToken | None,
-    fn: Callable[..., Any],
-    report: Chan[Any],
-    *args: Any,
+    sched: Scheduler | Scope, fn: Callable[..., Any], report: Chan[Any], *args: Any
 ) -> Task:
     """Ends once its job runs."""
-    job = sched.spawn(fn, report, *args, token=token)
+    job = sched.spawn(fn, report, *args)
     assert report.recv(timeout=DUE) == "running"
     return job
 
@@ -814,14 +810,14 @@ def returns_its_job(
 def returns_its_own_job(
     sched: Scheduler, fn: Callable[..., Any], report: Chan[Any]
 ) -> Task:
-    """returns_its_job(), the job given this task's token."""
-    return returns_its_job(sched, this_task().token, fn, report)
+    """returns_its_job(), the job in a scope this task owns."""
+    return returns_its_job(Scope(sched, owner=this_task()), fn, report)
 
 
 def told_to_stop(report: Chan[Any]) -> bool:
     """Reports once running, then: True once told to stop."""
     report.send("running")
-    return this_task().token.wait(DUE / 3)
+    return this_task().stop.wait(DUE / 3)
 
 
 def waits_for_a_task(report: Chan[Any]) -> bool:
@@ -846,39 +842,17 @@ class TestSchedulerJobParent:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[Any] = Chan(None)
         gate: Chan[str] = Chan(None)
-        job = rt.spawn(
-            returns_its_job, sched, None, returns_what_it_gets, report, gate
-        ).wait(DUE)
+        job = rt.spawn(returns_its_job, sched, returns_what_it_gets, report, gate).wait(
+            DUE
+        )
         gate.send("go")
         assert job.wait(DUE) == "go"
 
-    def test_a_job_given_its_spawning_tasks_token_stops_when_it_ends(
+    def test_a_job_in_a_scope_its_spawning_task_owns_stops_when_it_ends(
         self, rt: Runtime
     ) -> None:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[Any] = Chan(None)
         job = rt.spawn(returns_its_own_job, sched, cooperative, report).wait(DUE)
-        assert next_on(report) == "stopping"
-        job.wait(DUE)
-
-    def test_a_job_given_a_token_runs_on_when_the_task_that_spawned_it_ends(
-        self, rt: Runtime
-    ) -> None:
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
-        report: Chan[Any] = Chan(None)
-        gate: Chan[str] = Chan(None)
-        job = rt.spawn(
-            returns_its_job, sched, StopToken(), returns_what_it_gets, report, gate
-        ).wait(DUE)
-        gate.send("go")
-        assert job.wait(DUE) == "go"
-
-    def test_a_job_given_a_token_stops_with_that_token(self, rt: Runtime) -> None:
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
-        report: Chan[Any] = Chan(None)
-        token = StopToken()
-        job = sched.spawn(cooperative, report, token=token)
-        assert next_on(report) == "running"
-        token.stop()
         assert next_on(report) == "stopping"
         job.wait(DUE)

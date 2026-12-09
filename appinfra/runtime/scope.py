@@ -6,44 +6,18 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import functools
-import inspect
 import threading
 from collections.abc import Callable, Coroutine
 from types import TracebackType
-from typing import Any, cast
+from typing import Any
 
 from .chan import Chan
 from .core.loop import was_killed
-from .core.task import (
-    Spawner,
-    Target,
-    Task,
-    TaskContext,
-    TaskDone,
-    _running,
-    _TokenSpawner,
-)
+from .core.task import Spawner, Target, Task, TaskContext, TaskDone, _running
 from .deadline import _deadline, _left
+from .errors import StoppedError
 from .pool import Pool
-from .stop import StopToken
-
-
-def _check_takes_token(spawner: Spawner) -> None:
-    """Raise TypeError unless *spawner*'s spawn() takes a token."""
-    params = inspect.signature(spawner.spawn).parameters
-    token = params.get("token")
-    by_keyword = (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
-    taken = token is not None and token.kind in by_keyword
-    if not taken and all(p.kind is not p.VAR_KEYWORD for p in params.values()):
-        raise TypeError(
-            f"{type(spawner).__name__}.spawn() takes no token: token= needs a "
-            "Runtime, this_task() or a Scheduler"
-        )
 
 
 class Scope:
@@ -53,9 +27,9 @@ class Scope:
     A task's failure stays with it: the others run on, and the scope keeps no
     outcome. It keeps a task only while it runs, so it suits work that keeps
     coming, such as a task per connection. Each task is the spawner's own. On
-    this_task(), or with a token, it derives from that owner's token, whichever
-    task spawns it: a stop of the owner stops them, and close() still waits.
-    Without either there is no owner, and only close() stops them together.
+    this_task(), or with an owner, a stop of that task cancels them, whichever
+    task spawned them, and close() still waits. Without either there is no
+    owner, and only close() stops them together.
 
     Example:
         with Scope(this_task()) as scope:
@@ -69,45 +43,44 @@ class Scope:
         *,
         name: str | None = None,
         timeout: float | None = None,
-        token: StopToken | None = None,
+        owner: TaskContext | None = None,
     ) -> None:
         """A scope on *spawner* (a Runtime, this_task() or a Scheduler); *name*
         is the default name of its tasks. Leaving the ``with`` block waits up to
         *timeout* seconds, for ever if None, then kills what is left.
 
         Args:
-            token: The owner's token, which the tasks derive from, if not that
-                of the task given as this_task().
+            owner: The task whose stop stops the tasks, as this_task(), if not
+                the one given as *spawner*.
 
         Raises:
             TypeError: For a Pool, whose spawn() waits: it goes in front,
-                Pool(scope, limit), or spawns onto the scope with on=. For a
-                *token* with a spawner whose spawn() takes none.
+                Pool(scope, limit), or spawns onto the scope with on=.
+            RuntimeError: For an owner made by hand, not a task's this_task().
         """
         if isinstance(spawner, Pool):
             raise TypeError(
                 "a Pool waits inside spawn(): put it in front, Pool(scope, limit), "
                 "or pass on=scope to its spawn()"
             )
-        if token is not None:
-            _check_takes_token(spawner)
-        elif isinstance(spawner, TaskContext):
-            token = spawner.token
-        # The owner's token is passed by the scope: without one a spawner's
-        # tasks derive from the runtime's, and stop with no task
-        self._spawn: Callable[..., Task] = (
-            spawner.spawn
-            if token is None
-            else functools.partial(cast(_TokenSpawner, spawner).spawn, token=token)
-        )
+        self._spawn = spawner.spawn
         self._name = name
         self._timeout = timeout
         # Held across a spawn, and taken as a close begins: no spawn straddles
         # a close, so the close sees every task. The spawner must not wait
         self._gate = threading.Lock()
         self._closed = False  # under the gate
-        self._lock = threading.Lock()  # an end hook takes it: never across a spawn
+        # An end hook and rt-io take it: never held across a spawn
+        self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
+        if owner is None and isinstance(spawner, TaskContext):
+            owner = spawner
+        if owner is not None and owner._post is None:
+            raise RuntimeError("no runtime hears the owner's stop: it was made by hand")
+        self._owner = owner
+        # Ends the wait on the owner's stop; None while no task runs, so that
+        # the owner does not keep a scope left open; under _lock
+        self._unwatch: Callable[[], None] | None = None
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -129,10 +102,15 @@ class Scope:
 
         Raises:
             RuntimeError: Once the scope is closing.
+            StoppedError: Once its owner was stopped, or has ended.
         """
         with self._gate:
             if self._closed:
                 raise RuntimeError("the scope is closed: it takes no more tasks")
+            if self._owner is not None and self._owner.stop.is_set():
+                raise StoppedError(
+                    "the scope's owner is stopped: it takes no more tasks"
+                )
             task = self._spawn(
                 fn,
                 *args,
@@ -143,10 +121,22 @@ class Scope:
             )
             with self._lock:
                 self._live[task.id] = task
+                if self._owner is not None and self._unwatch is None:
+                    self._unwatch = self._owner._on_stop(self._owner_stopped)
         # Dropped once marked ended, not as it ends: a close in between still
         # joins it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
+        # A stop meanwhile. Once it is in _live: one set later finds it there
+        if self._owner is not None and self._owner.stop.is_set():
+            task.cancel()
         return task
+
+    def _owner_stopped(self) -> None:
+        """rt-io: the owner was stopped, or has ended: cancel every task."""
+        # Not the gate: the spawn that holds it may wait for rt-io. A task it
+        # adds after this is cancelled by it
+        for task in self.tasks:
+            task.cancel()
 
     def close(self, timeout: float | None = None) -> bool:
         """Stop every task still running and wait up to *timeout* seconds for
@@ -237,11 +227,8 @@ class Scope:
     async def _through_stops(self, joins: Coroutine[Any, Any, bool]) -> bool:
         """Await *joins* to its end through every cancel of the caller, then
         raise the last one, as asyncio.TaskGroup waits. A runtime task's kill
-        kills the tasks left and is raised at once. *joins* runs off the
-        caller's token."""
-        running = asyncio.get_running_loop().create_task(
-            joins, context=contextvars.Context()
-        )
+        kills the tasks left and is raised at once."""
+        running = asyncio.get_running_loop().create_task(joins)
         stop: asyncio.CancelledError | None = None
         while True:
             try:
@@ -279,3 +266,6 @@ class Scope:
         """A task's end hook: drop it; neither blocks nor raises."""
         with self._lock:
             self._live.pop(task.id, None)
+            if not self._live and self._unwatch is not None:
+                self._unwatch()
+                self._unwatch = None

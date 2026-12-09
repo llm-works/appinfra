@@ -38,7 +38,7 @@ END_CLOCKS = ["appinfra.runtime.core.base", "appinfra.runtime.core.ends"]
 
 
 class Deaf:
-    """Runs until *release* is set, whatever its token says, and returns
+    """Runs until *release* is set, whatever its stop says, and returns
     "late"; *entered* is set once it runs."""
 
     def __init__(self) -> None:
@@ -417,7 +417,7 @@ class TestAGroupWithALostTask:
         rt.lg.warning.side_effect = raise_now
         task.kill()
         assert [type(error) for error in raised] == [OSError]
-        assert not other._t.token.is_set()  # Private: not cancelled
+        assert not other._t.stop.is_set()  # Private: not cancelled
         assert group.spawn(lambda: "fine").wait(DUE) == "fine"
 
 

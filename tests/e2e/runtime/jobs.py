@@ -11,5 +11,5 @@ from appinfra.runtime import Chan, this_task
 def parked(started: Chan[bool]) -> None:
     """Say it has started, wait for its stop, then print that it was stopped."""
     started.send(True)
-    this_task().token.wait()
+    this_task().stop.wait()
     print("stopped", flush=True)

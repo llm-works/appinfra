@@ -13,9 +13,9 @@ The lifecycle of tasks.
 | spawn and join | start a task, wait for its result |
 | wait for all | start several tasks, await each from a coroutine |
 | done channel | every task reports its end on one channel, in the order they end |
-| error group | tasks under one token; the first error stops the rest |
+| error group | tasks in one Scope; the first error stops the rest |
 | cancellation tree | cancelling a task stops the tasks of its `Scope` |
-| deadline | a timer task stops the work's token when time runs out |
+| deadline | a timer task cancels the work when time runs out |
 | for-select loop | a worker selects over its jobs and a quit channel |
 | heartbeat | the supervisor selects over heartbeats, the result and a timeout |
 

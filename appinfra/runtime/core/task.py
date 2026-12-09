@@ -16,13 +16,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
-from typing import Any, Protocol, cast, final
+from typing import Any, Protocol, final
 
 from ...log import Logger
 from ..chan import Chan
-from ..current import _current
+from ..chan.waiter import Posted
 from ..errors import StoppedError
-from ..stop import StopToken
+from ..stop import StopSignal
 
 
 class Target(enum.StrEnum):
@@ -50,21 +50,8 @@ class Spawner(Protocol):
         ...
 
 
-class _TokenSpawner(Spawner, Protocol):
-    """A Spawner whose spawn() also takes the token the new task derives from."""
-
-    def spawn(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        name: str | None = None,
-        token: StopToken | None = None,
-        done: Chan[TaskDone] | None = None,
-        target: Target | None = None,
-        derive_lg: str | None = None,
-    ) -> Task:
-        """Call *fn*(*args*) as a task, derived from *token*."""
-        ...
+# Has rt-io call a function, without waiting: IO.call_soon
+Post = Callable[[Callable[[], None]], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,35 +62,35 @@ class TaskContext:
         id: The id the runtime assigned it.
         name: spawn()'s name, None without one.
         lg: The runtime's logger, or one derived with spawn()'s derive_lg.
-        token: Stopped when the task is cancelled or the runtime shuts down.
+        stop: Set when the task is cancelled or the runtime shuts down.
     """
 
     id: int
     name: str | None
     lg: Logger
-    token: StopToken
-    # The runtime it spawns on: not one of the fields, set once by
-    # _Task.bind() before the launch, in a process task's child too; None
-    # in a context made by hand
-    _spawner: _TokenSpawner | None = field(
+    stop: StopSignal
+    # The runtime it spawns on, and that runtime's rt-io: not fields, set
+    # once by _Task.bind() before the launch, in a process task's child too;
+    # None in a context made by hand
+    _spawner: Spawner | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _post: Post | None = field(default=None, init=False, repr=False, compare=False)
 
     def spawn(
         self,
         fn: Callable[..., Any],
         *args: Any,
         name: str | None = None,
-        token: StopToken | None = None,
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
-        The new task is a peer: this task's end or stop does not stop it,
-        unless *token* is this task's. In a process task's child it stops
-        with the process task, and can only be LOCAL.
+        The new task is a peer: this task's end or stop does not stop it. In
+        a process task's child it stops with the process task, and can only
+        be LOCAL.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn().
@@ -114,11 +101,16 @@ class TaskContext:
             fn,
             *args,
             name=name,
-            token=token,
             done=done,
             target=target,
             derive_lg=derive_lg,
         )
+
+    def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Have rt-io call *fn* once the task is stopped or has ended, also if
+        it has been; returns what ends that. Not in a context made by hand."""
+        assert self._post is not None, "made by hand"
+        return self.stop._wakes(Posted(self._post, fn))
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,13 +121,25 @@ class _Running:
     task: weakref.ReferenceType[_Task]
 
 
+# Set in the task's own context (_Task.__init__)
+_current: contextvars.ContextVar[_Running] = contextvars.ContextVar(
+    "appinfra_runtime_task"
+)
+
+
 def _running() -> _Running | None:
     """The task the caller runs in; None outside a task."""
-    return cast("_Running | None", _current.get(None))
+    return _current.get(None)
+
+
+def _current_stop() -> StopSignal | None:
+    """The stop of the task the caller runs in; None outside a task."""
+    running = _running()
+    return None if running is None else running.context.stop
 
 
 def this_task() -> TaskContext:
-    """The task the caller runs in: its id, name, logger and token.
+    """The task the caller runs in: its id, name, logger and stop.
 
     Raises:
         RuntimeError: If called outside a task.
@@ -321,16 +325,16 @@ class Task:
         return await self._rt._ajoin(self._t, timeout)
 
     def cancel(self) -> Task:
-        """Stop the task's token and, on the loop, cancel it; returns at once.
+        """Set the task's stop and, on the loop, cancel it; returns at once.
 
-        A task on a thread sees its token and returns. Returns the task, to
+        A task on a thread sees its stop and returns. Returns the task, to
         wait for what was cancelled: ``task.cancel().join(5)``.
         """
         self._t.cancel()
         return self
 
     def kill(self) -> Task:
-        """The hard stop: stop the task's token and end its call; returns at once.
+        """The hard stop: set the task's stop and end its call; returns at once.
 
         A process is sent SIGKILL, and an async function is interrupted where
         it awaits. One still running kill_timeout later is declared lost (see
@@ -443,14 +447,14 @@ def _label(task_id: int, name: str | None) -> str:
 
 class _Task(ABC):
     """One call of a function, run once, in a copy of the spawner's contextvars.
-    Its token stops when the call ends. A call ended by one of *stop_signals*
-    while its token is stopped is a stop, not a failure."""
+    Its stop is set when the call ends. A call ended by one of *stop_signals*
+    while its stop is set is a stop, not a failure."""
 
     # Slots, not an instance dict: a runtime holds one of these per task
     __slots__ = (
         "id",
         "name",
-        "token",
+        "stop",
         "_on_end",
         "_fn",
         "_args",
@@ -489,16 +493,16 @@ class _Task(ABC):
         name: str | None,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
-        token: StopToken,
+        stop: StopSignal,
     ) -> None:
         """Initialize task; *on_end* is called once the call has ended."""
-        self.id, self.name, self.token, self._on_end = task_id, name, token, on_end
+        self.id, self.name, self.stop, self._on_end = task_id, name, stop, on_end
         # Until the call takes them (_take_call())
         self._fn: Callable[..., Any] | None = fn
         self._args = args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
-        running = _Running(TaskContext(task_id, name, lg, token), weakref.ref(self))
+        running = _Running(TaskContext(task_id, name, lg, stop), weakref.ref(self))
         self._context.run(_current.set, running)
         # The outcome
         self.result: Any = None
@@ -530,11 +534,13 @@ class _Task(ABC):
         self._fn, self._args = None, ()
         return fn, args
 
-    def bind(self, runtime: _TokenSpawner) -> None:
-        """Make *runtime* the one this_task().spawn() spawns on; before the launch."""
+    def bind(self, runtime: Spawner, post: Post) -> None:
+        """Make *runtime* the one this_task().spawn() spawns on, and *post* its
+        rt-io's call_soon; before the launch."""
         running = self._context.run(_running)
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "_spawner", runtime)
+        object.__setattr__(running.context, "_post", post)
 
     @abstractmethod
     def launch(self) -> None:
@@ -542,11 +548,11 @@ class _Task(ABC):
 
     @abstractmethod
     def cancel(self) -> None:
-        """Stop the task's token and, on the loop, cancel it; returns at once."""
+        """Set the task's stop and, on the loop, cancel it; returns at once."""
 
     @abstractmethod
     def hard_stop(self) -> None:
-        """Task.kill(): stop the task's token and end its call; returns at once."""
+        """Task.kill(): set the task's stop and end its call; returns at once."""
 
     @abstractmethod
     def join(self, timeout: float | None = None) -> bool:
@@ -562,8 +568,8 @@ class _Task(ABC):
 
     def _raised(self, e: BaseException) -> None:
         """Record how the call ended on *e*: a stop if it is a stop signal and
-        the token is stopped, a failure otherwise."""
-        if isinstance(e, self.stop_signals) and self.token.is_set():
+        the task's stop is set, a failure otherwise."""
+        if isinstance(e, self.stop_signals) and self.stop.is_set():
             self.stopped = True
         elif isinstance(e, StopIteration):
             _past_own_frames(e, self)
@@ -575,7 +581,6 @@ class _Task(ABC):
             self.exception_tb = _past_own_frames(e, self)
 
     def _end(self) -> None:
-        """Once the call has ended: stop and detach the token, and report the end."""
-        self.token.stop()
-        self.token.detach()
+        """Once the call has ended: set its stop, and report the end."""
+        self.stop.set()
         self._on_end(self)

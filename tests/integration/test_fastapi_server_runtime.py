@@ -51,7 +51,7 @@ def _ping_handler() -> dict[str, str]:
 async def _startup_until_stopped(_app: Any) -> None:
     """A startup callback held until the child's task is told to stop: uvicorn
     binds after it, so the child serves no port before the stop."""
-    await this_task().token.stopped()
+    await this_task().stop.stopped()
 
 
 async def _never_shuts_down(_app: Any) -> None:

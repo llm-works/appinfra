@@ -25,6 +25,7 @@ from typing import Any, Generic, TypeVar, cast
 
 from .chan import _UNSET, Chan, _check_valid, _KeepingChan, _UnsendableError
 from .link import describe
+from .waiter import StopLike
 
 T = TypeVar("T")
 
@@ -81,14 +82,14 @@ class Promise(Generic[T]):
         """
         return self._outcome is not _UNSET or len(self._chan) > 0
 
-    def wait(self, timeout: float | None = None) -> T:
+    def wait(self, timeout: float | None = None, *, stop: StopLike | None = None) -> T:
         """Wait up to *timeout* seconds for the value. A *timeout* of 0 waits
         for nothing.
 
         Raises:
             BaseException: The error it was failed with.
             TimeoutError: If it is not settled in time.
-            StoppedError: If the calling task is told to stop meanwhile.
+            StoppedError: If *stop* is set meanwhile.
             ClosedError: If the process it was made in has ended before this
                 copy read the outcome.
             RuntimeError: If the wait would block an event loop: ``await
@@ -96,7 +97,7 @@ class Promise(Generic[T]):
         """
         _check_valid(timeout)
         if self._outcome is _UNSET:
-            self._outcome = self._received(timeout)
+            self._outcome = self._received(timeout, stop)
         return self._unpack()
 
     def __await__(self) -> Generator[Any, None, T]:
@@ -109,11 +110,11 @@ class Promise(Generic[T]):
             self._outcome = await self._chan.arecv()
         return self._unpack()
 
-    def _received(self, timeout: float | None) -> _Outcome:
+    def _received(self, timeout: float | None, stop: StopLike | None) -> _Outcome:
         """The outcome, waited for up to *timeout*; on an event loop's thread,
         only one that is there already."""
         if timeout == 0 or asyncio._get_running_loop() is None:
-            return self._chan.recv(timeout)
+            return self._chan.recv(timeout, stop=stop)
         try:
             return self._chan.recv(0)
         except TimeoutError:

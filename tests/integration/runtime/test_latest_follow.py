@@ -24,6 +24,7 @@ from appinfra.runtime import (
     Runtime,
     StoppedError,
     Target,
+    this_task,
 )
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
@@ -111,13 +112,14 @@ class TestReaders:
 
         def waits() -> str:
             try:
-                return str(latest.wait(at_least(1)))
+                return str(latest.wait(at_least(1), stop=this_task().stop))
             except StoppedError:
                 return "stopped"
 
         async def awaits() -> str:
             try:
-                return str(await latest.awaited(at_least(1)))
+                stop = this_task().stop
+                return str(await latest.awaited(at_least(1), stop=stop))
             except (StoppedError, asyncio.CancelledError):
                 return "stopped"
 

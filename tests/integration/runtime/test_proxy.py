@@ -307,11 +307,12 @@ class TestStop:
         h.chan.send("a")
 
         def drain() -> list[str]:
-            this_task().token.stop()
-            h.proxy.send("b")  # room at the home: no wait
-            got = [h.proxy.recv(), h.proxy.recv()]
+            stop = this_task().stop
+            stop.set()
+            h.proxy.send("b", stop=stop)  # room at the home: no wait
+            got = [h.proxy.recv(stop=stop), h.proxy.recv(stop=stop)]
             try:
-                h.proxy.recv()
+                h.proxy.recv(stop=stop)
             except StoppedError:
                 got.append("stopped")
             return got
@@ -319,20 +320,21 @@ class TestStop:
         assert rt.spawn(drain).wait(timeout=DUE) == ["a", "b", "stopped"]
         assert _parked(h.chan, receivers=0)
 
-    def test_a_loop_task_whose_token_stops_still_drains(
+    def test_a_stopped_loop_task_still_drains(
         self, homed: Callable[[int | None], Homed], rt: Runtime
     ) -> None:
-        """@uninterrupted, it has its token only: a loop task cancelled
+        """@uninterrupted, it has its stop only: a loop task cancelled
         leaves its calls instead."""
         h = homed(1)
         h.chan.send("a")
 
         @uninterrupted
         async def drain() -> list[str]:
-            this_task().token.stop()
-            got = [await h.proxy.arecv()]
+            stop = this_task().stop
+            stop.set()
+            got = [await h.proxy.arecv(stop=stop)]
             try:
-                await h.proxy.arecv()
+                await h.proxy.arecv(stop=stop)
             except StoppedError:
                 got.append("stopped")
             return got
@@ -346,7 +348,7 @@ class TestStop:
         """StoppedError comes with the home's answer: the wait has left the
         home by then, and a value sent after it waits for the next receiver."""
         h = homed(1)
-        t = rt.spawn(lambda: h.proxy.recv())
+        t = rt.spawn(lambda: h.proxy.recv(stop=this_task().stop))
         assert _parked(h.chan, receivers=1)
         t.cancel()
         with pytest.raises(StoppedError):
@@ -361,7 +363,7 @@ class TestStop:
         """The home decided the call first: its answer is the value, which
         the stopped call returns, not gives back."""
         h = homed(0)
-        t = rt.spawn(lambda: h.proxy.recv())
+        t = rt.spawn(lambda: h.proxy.recv(stop=this_task().stop))
         assert _parked(h.chan, receivers=1)
         h.chan.send(7, timeout=DUE)  # handed to the parked call
         t.cancel()

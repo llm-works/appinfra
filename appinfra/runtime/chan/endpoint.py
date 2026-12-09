@@ -43,7 +43,15 @@ from .link import (
     describe,
 )
 from .pending import Decoded, Pending
-from .waiter import LoopWaiter, Outcome, ThreadWaiter, Waiter, apark, park
+from .waiter import (
+    LoopWaiter,
+    Outcome,
+    StopLike,
+    ThreadWaiter,
+    Waiter,
+    apark,
+    park,
+)
 
 # Queued behind the last frame by close(): the link closes once it is sent
 _END = object()
@@ -100,27 +108,44 @@ class Endpoint:
         return self._codec._proxy(object_id)
 
     def call(
-        self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
+        self,
+        object_id: int,
+        op: str,
+        args: tuple[Any, ...],
+        timeout: float | None,
+        stop: StopLike | None = None,
     ) -> Any:
         """Run *op* with *args* on *object_id* at its home, and return its value.
 
         Raises:
             ClosedError: If the link is closed, or the call raised it there.
-            StoppedError: If the caller's task stopped while the call waited.
+            StoppedError: If *stop* was set while the call waited.
             Exception: As *op* raised it at the home, or the codec's.
         """
         waiter = ThreadWaiter()
         pending = self._start(object_id, op, args, timeout, waiter)
-        park(waiter, functools.partial(self._leave, pending), None)
+        leave = functools.partial(self._leave, pending)
+        park(waiter, leave, None, stop)
+        if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
+            park(waiter, leave, None, None)
         return self._kept(pending)
 
     async def acall(
-        self, object_id: int, op: str, args: tuple[Any, ...], timeout: float | None
+        self,
+        object_id: int,
+        op: str,
+        args: tuple[Any, ...],
+        timeout: float | None,
+        stop: StopLike | None = None,
     ) -> Any:
         """call(), awaited on the loop; a cancelled call is abandoned."""
         waiter = LoopWaiter(asyncio.get_running_loop())
         pending = self._start(object_id, op, args, timeout, waiter)
-        await apark(waiter, functools.partial(self._leave, pending), None)
+        leave = functools.partial(self._leave, pending)
+        await apark(waiter, leave, None, stop)
+        if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
+            waiter.rearm()
+            await apark(waiter, leave, None, None)
         return self._kept(pending)  # no await before: no cancel between
 
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
@@ -383,5 +408,5 @@ def _outcome(answer: Decoded) -> Any:
     if answer.error is not None:
         raise answer.error
     if answer.cancelled:
-        raise StoppedError("task stopped")
+        raise StoppedError("stopped while waiting")
     return answer.value

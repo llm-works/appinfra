@@ -119,7 +119,7 @@ async def adeaf(report: Chan[int], gate: Chan[None]) -> str:
 
 
 def waits(entered: threading.Event, release: threading.Event) -> None:
-    """Wait for *release*, whatever its token says."""
+    """Wait for *release*, whatever its stop says."""
     entered.set()
     release.wait(DUE)
 
