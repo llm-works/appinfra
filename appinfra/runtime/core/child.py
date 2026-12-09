@@ -16,10 +16,10 @@ from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
 from ..stop import StopSignal
-from .args import _check_has_result, _task_target
+from .args import _check_has_result, _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .ids import TaskIds
-from .remote import Asker, Packed, packed
+from .remote import Packed, RemoteTasks, packed
 from .task import Spawner, Target, Task, TaskDone, _Task
 
 
@@ -38,11 +38,10 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
-        self._asker = Asker(lg, io, self._end_hook, self._lose)
+        self._remote = RemoteTasks(lg, io, self._end_hook, self._lose)
 
-    def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int:
+    def _reserved_id(self) -> int:
         """The new task's id, from the root's ranges."""
-        super()._reserved_id(fn, target)
         return self._ids.take()
 
     def _spawn_for(
@@ -58,15 +57,21 @@ class _InChildRuntime(_Runtime):
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
         the main runtime spawns. TypeError if its call does not pickle."""
-        options = (name, done, target, derive_lg, task_id)
         if _task_target(target, Target.LOCAL) is Target.LOCAL:
+            options = (name, done, target, derive_lg, task_id)
             return super()._spawn_for(spawner, fn, args, *options)
         _check_has_result(fn)
+        # Checked before the call is packed, which hands its Chans over
+        options = (_task_name(name), done, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
         # Spawned through a Scope of this process, the task is owned. It
         # stands in for the function until _task_for() makes its handle
         call: Any = packed(fn, args, owned=spawner is not self)
-        return super()._spawn_for(spawner, call, (), *options)
+        try:
+            return super()._spawn_for(spawner, call, (), *options)
+        except BaseException:
+            call.unsent()
+            raise
 
     def _task_for(
         self,
@@ -81,7 +86,7 @@ class _InChildRuntime(_Runtime):
         """_Runtime._task_for(); for a call packed by _spawn_for(), its handle."""
         if not isinstance(fn, Packed):
             return super()._task_for(task_id, name, fn, args, stop, target, derive_lg)
-        return self._asker.task(task_id, stop, name, fn, target, derive_lg)
+        return self._remote.task(task_id, stop, name, fn, target, derive_lg)
 
     def cancel_tasks(self) -> None:
         """The process task was stopped: stop every task of this runtime."""

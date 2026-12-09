@@ -152,7 +152,8 @@ class _Runtime:
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
-        reserved = self._reserved_id(fn, target) if task_id is None else task_id
+        _check_has_result(fn)
+        reserved = self._reserved_id() if task_id is None else task_id
         stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
@@ -173,10 +174,8 @@ class _Runtime:
             self._launch(t)
         return Task._of(self, t)
 
-    def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int | None:
-        """The new task's id if taken before spawn() holds the lock, else None;
-        TypeError for an async generator function."""
-        _check_has_result(fn)
+    def _reserved_id(self) -> int | None:
+        """The new task's id if taken before spawn() holds the lock, else None."""
         return None
 
     def _task_for(

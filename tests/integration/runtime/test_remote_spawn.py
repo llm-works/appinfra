@@ -6,6 +6,7 @@ child: a task the main runtime spawns."""
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import os
@@ -15,6 +16,7 @@ import time
 import types
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -30,6 +32,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
+from appinfra.runtime.chan.crossing import child_endpoint
 from tests.helpers.lg import quiet_lg
 
 # Seconds a step expected now may take: the failure path
@@ -218,6 +221,21 @@ def spawns_what_does_not_unpickle() -> list[str]:
     return raised
 
 
+def returns_what_does_not_pickle() -> Callable[[], None]:
+    return lambda: None
+
+
+def error_of_an_end_that_does_not_pickle() -> str:
+    """The kind of error the wait raised for a remote task whose result does
+    not pickle in the main process."""
+    remote = this_task().spawn(returns_what_does_not_pickle, target=Target.GLOBAL)
+    try:
+        remote.wait(DUE / 3)
+    except Exception as e:
+        return type(e).__name__
+    return "no error"
+
+
 def raises_what_does_not_unpickle() -> None:
     raise NotUnpickledError("a", "b")
 
@@ -231,6 +249,31 @@ def error_that_does_not_unpickle_here() -> str:
     except Exception as e:
         return type(e).__name__
     return "no error"
+
+
+def held_here() -> int:
+    """How many Chans this process's link holds as handed to the other side."""
+    return len(child_endpoint().home._objects)
+
+
+def holds_after_a_refused_spawn() -> int:
+    """What the link holds more after a spawn refused for its name, with a
+    Chan in its arguments."""
+    before = held_here()
+    with contextlib.suppress(TypeError):
+        this_task().spawn(sends, Chan(None), "x", name=3, target=Target.GLOBAL)  # type: ignore[arg-type]
+    return held_here() - before
+
+
+def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
+    """What the link holds more after a spawn made once this task was told
+    to stop, with a Chan in its arguments: its task is let go, never sent."""
+    up.send(None)
+    this_task().stop.wait(DUE)
+    before = held_here()
+    remote = this_task().spawn(sends, Chan(None), "x", target=Target.GLOBAL)
+    remote.join(DUE)
+    return held_here() - before
 
 
 async def ticks() -> AsyncIterator[int]:
@@ -302,10 +345,11 @@ def dies_with_a_peer(up: Chan[None], gate: Chan[None], said: Chan[int]) -> None:
     os._exit(1)
 
 
-def member_spawns_a_remote_task(up: Chan[None]) -> None:
+def member_spawns_a_remote_task(up: Chan[None], ids: Chan[int]) -> None:
     """A process task of a Scope in the main process: spawn a remote task
-    with a plain spawn, and wait for this task's stop."""
-    this_task().spawn(told_to_stop, up, target=Target.GLOBAL)
+    with a plain spawn, send its id, and wait for this task's stop."""
+    remote = this_task().spawn(told_to_stop, up, target=Target.GLOBAL)
+    ids.send(remote.id)
     this_task().stop.wait(DUE)
 
 
@@ -480,11 +524,38 @@ class TestWhatDoesNotCross:
         t = rt.spawn(spawns_what_does_not_unpickle, target=Target.ISOLATED)
         assert t.wait(DUE) == ["TypeError", "ModuleNotFoundError"]
 
+    def test_what_does_not_unpickle_is_logged_here(self, rt: Runtime) -> None:
+        with patch.object(rt.lg, "warning", wraps=rt.lg.warning) as warning:
+            rt.spawn(spawns_what_does_not_unpickle, target=Target.ISOLATED).wait(DUE)
+        logged = [c.args[0] for c in warning.call_args_list]
+        assert logged == ["task asked for by a process task cannot be decoded"] * 2
+
+    def test_an_end_that_does_not_pickle_is_logged_and_fails_its_wait(
+        self, rt: Runtime
+    ) -> None:
+        with patch.object(rt.lg, "warning", wraps=rt.lg.warning) as warning:
+            t = rt.spawn(error_of_an_end_that_does_not_pickle, target=Target.ISOLATED)
+            assert t.wait(DUE) == "RuntimeError"
+        logged = [c.args[0] for c in warning.call_args_list]
+        assert logged == ["task end cannot be sent to the process that asked for it"]
+
     def test_an_error_that_does_not_unpickle_still_ends_its_wait(
         self, rt: Runtime
     ) -> None:
         t = rt.spawn(error_that_does_not_unpickle_here, target=Target.ISOLATED)
         assert t.wait(DUE) == "RuntimeError"
+
+    def test_a_refused_spawn_keeps_no_chan_of_its_arguments(self, rt: Runtime) -> None:
+        t = rt.spawn(holds_after_a_refused_spawn, target=Target.ISOLATED)
+        assert t.wait(DUE) == 0
+
+    def test_a_spawn_never_sent_keeps_no_chan_of_its_arguments(
+        self, rt: Runtime
+    ) -> None:
+        up: Chan[None] = Chan(None)
+        t = rt.spawn(holds_after_a_spawn_once_stopped, up, target=Target.ISOLATED)
+        up.recv(DUE)
+        assert t.cancel().wait(DUE) == 0
 
     def test_a_bad_argument_is_refused_by_spawn(self, rt: Runtime) -> None:
         """As a spawn in the process itself refuses it: by the caller."""
@@ -542,12 +613,16 @@ class TestOnceItsProcessEnds:
         self, rt: Runtime
     ) -> None:
         """The main runtime spawns it through what the asking task spawns
-        through: the scope takes it, and its close stops it."""
+        through: the scope takes it, and its close stops it. The id comes
+        after the request on the child's link: the scope holds the task by
+        then."""
         up: Chan[None] = Chan(None)
+        ids: Chan[int] = Chan(None)
         scope = Scope(rt)
-        member = scope.spawn(member_spawns_a_remote_task, up, target=Target.ISOLATED)
+        scope.spawn(member_spawns_a_remote_task, up, ids, target=Target.ISOLATED)
         up.recv(DUE)
-        remote = next(task for task in scope.tasks if task != member)
+        remote_id = ids.recv(DUE)
+        remote = next(task for task in scope.tasks if task.id == remote_id)
         assert scope.close(DUE)
         assert remote.wait(0) is True
 

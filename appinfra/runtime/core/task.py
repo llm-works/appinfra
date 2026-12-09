@@ -92,7 +92,7 @@ class TaskContext:
         is in the Scope this task is in, if any. In a process task's child a
         LOCAL task runs there and stops with the process task; a GLOBAL or
         ISOLATED one is spawned by the main runtime, and runs on once the
-        child ends.
+        child ends unless spawned through a Scope made there.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn(), or

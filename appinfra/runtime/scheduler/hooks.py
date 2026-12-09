@@ -28,8 +28,9 @@ class Hooks:
 
     A Hooks is pickled to each worker and called there, in the worker's main
     task: a task ``this_task().spawn()`` starts in a call is the worker's
-    own and stops with it, and a context variable on_worker_setup() sets is
-    seen by every job the worker runs.
+    own and stops with it, unless spawned GLOBAL or ISOLATED, which the main
+    runtime spawns. A context variable on_worker_setup() sets is seen by
+    every job the worker runs.
     """
 
     def on_worker_setup(self, worker: WorkerInfo) -> None:
