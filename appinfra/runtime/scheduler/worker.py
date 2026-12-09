@@ -16,7 +16,7 @@ import functools
 import threading
 import traceback
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
@@ -59,6 +59,14 @@ _SYNC_END_ID = 0
 # -- in the scheduling process ------------------------------------------------
 
 
+class Settles(Protocol):
+    """What a job's outcome ends: its Task's handle."""
+
+    def settle(self, result: Any, error: BaseException | None) -> None:
+        """End with *result* or *error*, once."""
+        ...
+
+
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
 
@@ -71,9 +79,8 @@ class _Job:
         "lg_suffix",
         "name",
         "task_id",
-        "ended",
+        "handle",
         "worker",
-        "outcome",
         "told",
     )
 
@@ -94,15 +101,11 @@ class _Job:
         self.process = process  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
-        # Its Task's id, set as the Task starts (Scheduler._run()): what the
-        # scheduler logs it by
+        # Its Task's handle and id, set as the handle is made: what ends with
+        # the job's outcome, and what the scheduler logs it by
+        self.handle: Settles | None = None
         self.task_id: int | None = None
-        # Set on the loop as the job ends, to wake its Task, which made it
-        # there; and makes another after a cancel, which cancels this one
-        self.ended: asyncio.Future[None] | None = None
         self.worker: int | None = None
-        # (result, error) once it has ended: what its Task ends with
-        self.outcome: tuple[Any, BaseException | None] | None = None
         # What its worker was told last: nothing, TOLD_CANCEL or TOLD_KILL,
         # each sent once
         self.told = 0

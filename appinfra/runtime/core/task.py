@@ -575,6 +575,14 @@ class _Task(ABC):
         assert running is not None, "set in __init__"
         return running.context._spawner
 
+    def post(self, fn: Callable[[], None]) -> None:
+        """Have rt-io call *fn*, without waiting; after bind()."""
+        running = self._context.get(_current)
+        assert running is not None, "set in __init__"
+        post = running.context._post
+        assert post is not None, "set by bind()"
+        post(fn)
+
     def stop_with_runtime(self) -> None:
         """The runtime the task is on stops every task: cancel this one."""
         self.cancel()

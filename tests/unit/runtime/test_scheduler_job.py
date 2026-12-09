@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A Scheduler job's handle: what it sends the serving task and how it ends,
+on a mocked events channel and a post that runs at once; no runtime."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import MagicMock, call
+
+import pytest
+
+from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
+from appinfra.runtime.scheduler.job import STOP, SUBMIT, _JobTask
+from appinfra.runtime.scheduler.policy import Lane
+from appinfra.runtime.scheduler.worker import TOLD_CANCEL, TOLD_KILL, _Job
+
+
+def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _Job]:
+    """A handle with the id 42 of job 7, its events and its end hook; what it
+    posts runs at once."""
+    events, on_end = MagicMock(), MagicMock()
+    job = _Job(7, len, ("ab",), Lane.SYNC, False, None, "render")
+    stop = StopSignal()
+    if stop_set:
+        stop.set()
+    task = _JobTask(MagicMock(), on_end, events, job, 42, stop)
+    task.bind(MagicMock(), lambda fn: fn())
+    return task, events, on_end, job
+
+
+def sent(events: MagicMock) -> list[Any]:
+    return [c.args[0] for c in events.send.call_args_list]
+
+
+class TestLaunch:
+    def test_it_is_its_jobs_handle_under_the_tasks_id_and_name(self) -> None:
+        task, _, _, job = handle()
+        assert (job.handle, job.task_id, task.name) == (task, 42, "render")
+
+    def test_it_submits_its_job(self) -> None:
+        task, events, on_end, job = handle()
+        task.launch()
+        assert events.send.mock_calls == [call((SUBMIT, job), timeout=0)]
+        assert task.is_running() and not on_end.called
+
+    def test_one_stopped_before_is_not_submitted_and_ends_as_stopped(self) -> None:
+        task, events, on_end, _ = handle(stop_set=True)
+        task.launch()
+        assert not events.send.called
+        assert (task.stopped, task.exception, task.is_running()) == (True, None, False)
+        assert on_end.mock_calls == [call(task)]
+
+    def test_one_the_scheduler_is_gone_for_fails_as_stopped(self) -> None:
+        task, events, _, _ = handle()
+        events.send.side_effect = ChanClosedError()
+        task.launch()
+        assert isinstance(task.exception, StoppedError)
+        assert not task.stopped and task.join(0)
+
+
+class TestStop:
+    def test_a_cancel_sets_the_stop_and_is_sent_once(self) -> None:
+        task, events, _, _ = handle()
+        task.cancel()
+        task.cancel()
+        assert task.stop.is_set()
+        assert sent(events) == [(STOP, 7, TOLD_CANCEL)]
+
+    def test_a_kill_is_sent_after_a_cancel_and_not_a_cancel_after_it(self) -> None:
+        task, events, _, _ = handle()
+        task.cancel()
+        task.hard_stop()
+        task.cancel()
+        assert sent(events) == [(STOP, 7, TOLD_CANCEL), (STOP, 7, TOLD_KILL)]
+
+    def test_a_stop_for_a_scheduler_that_is_gone_is_dropped(self) -> None:
+        task, events, _, _ = handle()
+        events.send.side_effect = ChanClosedError()
+        task.hard_stop()
+        assert task.stop.is_set()
+
+
+class TestSettle:
+    def test_it_ends_with_the_result(self) -> None:
+        task, _, on_end, _ = handle()
+        task.settle(2, None)
+        assert (task.result, task.exception, task.stopped) == (2, None, False)
+        assert on_end.mock_calls == [call(task)] and not task.is_running()
+
+    def test_it_ends_with_the_error(self) -> None:
+        task, _, _, _ = handle()
+        error = ValueError("boom")
+        task.settle(None, error)
+        assert task.exception is error and not task.stopped
+
+    def test_a_stop_error_of_one_cancelled_ends_it_as_stopped(self) -> None:
+        task, _, _, _ = handle()
+        task.cancel()
+        task.settle(None, StoppedError("the task was stopped"))
+        assert task.stopped and task.exception is None
+
+    def test_a_stop_error_of_one_not_cancelled_is_its_error(self) -> None:
+        task, _, _, _ = handle()
+        error = StoppedError("the scheduler is stopped")
+        task.settle(None, error)
+        assert task.exception is error and not task.stopped
+
+    def test_a_result_of_one_cancelled_is_kept(self) -> None:
+        task, _, _, _ = handle()
+        task.cancel()
+        task.settle(2, None)
+        assert (task.result, task.stopped) == (2, False)
+
+    def test_a_later_outcome_is_dropped(self) -> None:
+        task, _, on_end, _ = handle()
+        task.settle(2, None)
+        task.settle(None, ValueError("late"))
+        assert (task.result, task.exception) == (2, None)
+        assert on_end.mock_calls == [call(task)]
+
+    def test_it_has_ended_even_if_reporting_its_end_raises(self) -> None:
+        task, _, on_end, _ = handle()
+        on_end.side_effect = RuntimeError("hook")
+        with pytest.raises(RuntimeError, match="hook"):
+            task.settle(2, None)
+        assert task.join(0)
