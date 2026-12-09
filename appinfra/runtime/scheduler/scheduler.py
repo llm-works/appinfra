@@ -306,8 +306,8 @@ class Scheduler:
 
     def _serving_ended(self, done: TaskDone) -> None:
         """The serving task has ended: what is left of it goes. Not if it was
-        lost: its drain may still run on the loop, and its jobs' Tasks, stopped
-        with it, are lost in the same pass."""
+        lost: its drain may still run on the loop, and settles the jobs as it
+        ends; under shutdown() the jobs' Tasks are lost with it."""
         if not isinstance(done.error, TaskLostError):
             self._gone()
 
