@@ -1012,6 +1012,28 @@ class TestStopOrder:
             t.wait(5.0)
         assert cleaned.is_set()
 
+    def test_a_cancel_before_its_wait_leaves_its_cleanup_alone(
+        self, rt: Runtime
+    ) -> None:
+        busy, release, cleaned = (threading.Event() for _ in range(3))
+
+        async def works_then_waits() -> None:
+            busy.set()
+            release.wait(5.0)
+            try:
+                await Chan[int](0).arecv(stop=this_task().stop)
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+
+        t = rt.spawn(works_then_waits)
+        assert busy.wait(5.0)
+        t.cancel()
+        release.set()
+        with pytest.raises(StoppedError):
+            t.wait(5.0)
+        assert cleaned.is_set()
+
     def test_a_shutdown_sends_the_cancel_first(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1792,6 +1814,18 @@ class TestInterrupted:
             rt.shutdown(timeout=5.0)
         assert t.join(0)
         assert t.wait(0).is_set()
+
+    def test_a_shutdown_still_wakes_a_task_not_cancelled(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        waits = WaitsForStop()
+        t = rt.spawn(waits)
+        assert waits.entered.wait(5.0)
+        cancel = MagicMock(side_effect=KeyboardInterrupt)
+        monkeypatch.setattr(type(t._t), "cancel", cancel)
+        with pytest.raises(KeyboardInterrupt):
+            rt.shutdown(timeout=1.0)
+        assert not t.lost
 
 
 class TestFlush:

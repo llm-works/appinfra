@@ -228,6 +228,8 @@ async def apark(
         if timeout is not None:
             timer = waiter.loop.call_later(timeout, leave, Outcome.TIMEOUT)
         try:
+            if stop is not None and stop.is_set():
+                await asyncio.sleep(0)  # a cancel sent with the stop lands here
             await waiter.future
             if stop is not None and stop.is_set():
                 leave(Outcome.STOPPED)

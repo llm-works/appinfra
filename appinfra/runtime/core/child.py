@@ -35,7 +35,6 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
-        fork.began(self)
         self.own_id: int | None = None  # the next spawn's id, set by spawn_own()
 
     def _reserved_id(self, fn: Callable[..., Any], target: Target) -> int:
@@ -75,6 +74,7 @@ class _ChildRuntime:
     def open(self, lg: Logger, io: IO, stop: StopSignal) -> None:
         """In the child, before its call: set its logger, rt-io and stop."""
         self._parts = (lg, io, stop)
+        fork.began(self)  # before the first spawn makes a runtime: rt-io runs
 
     def spawn(
         self,

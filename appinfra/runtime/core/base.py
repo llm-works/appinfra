@@ -708,7 +708,8 @@ class _Runtime:
         # Every stop before any cancel: sending a cancel lets other threads
         # run, and a task not begun by then must find its own stop set
         stops = [self._root.set, *(t.stop._mark for t in running)]
-        for step in [*stops, *(t.cancel for t in running)]:
+        wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
+        for step in [*stops, *(t.cancel for t in running), *wakes]:
             try:
                 step()
             except BaseException as e:
