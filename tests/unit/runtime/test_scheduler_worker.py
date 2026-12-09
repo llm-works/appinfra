@@ -16,14 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
-from appinfra.runtime import (
-    SchedulerHooks,
-    StoppedError,
-    StopSignal,
-    TaskDone,
-    TaskLostError,
-    WorkerInfo,
-)
+from appinfra.runtime import StoppedError, StopSignal, TaskDone, TaskLostError
 from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
     CANCEL,
@@ -437,27 +430,3 @@ class TestFollowedJobs:
             sync.start((7, acoroutine, (), None))
         assert running.spawn.mock_calls == []
         assert reported(events) == [(7, None, RuntimeError)]
-
-
-class Records(SchedulerHooks):
-    """Keeps the WorkerInfo its shutdown is called with."""
-
-    def __init__(self) -> None:
-        self.ending: WorkerInfo | None = None
-
-    def on_worker_shutdown(self, worker: WorkerInfo) -> None:
-        self.ending = worker
-
-
-class TestWork:
-    def test_a_stop_set_as_the_runners_ended_is_stopping(self) -> None:
-        """Runners that drained closed lanes end without the stop, which may
-        be set by then: the shutdown hook is told it is stopping."""
-        hooks = Records()
-        me = MagicMock(stop=stopped())
-        with (
-            patch.object(worker, "this_task", return_value=me),
-            patch.object(worker, "_serve", return_value=None),
-        ):
-            worker.work(1, MagicMock(), MagicMock(), MagicMock(), 1, hooks, False)
-        assert hooks.ending is not None and hooks.ending.stopping

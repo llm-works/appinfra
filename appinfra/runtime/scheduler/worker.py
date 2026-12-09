@@ -12,14 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import functools
 import threading
 import traceback
 from collections.abc import Callable
 from typing import Any
 
-from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
 from ..core.ends import _late
@@ -27,7 +25,6 @@ from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopSignal
-from .hooks import Hooks, WorkerInfo
 from .policy import Lane, WorkerLoad
 
 # A job as a lane carries it: its id, the function, its arguments, and the
@@ -371,28 +368,12 @@ def work(
     control: Chan[Control],
     events: Chan[Any],
     async_slots: int,
-    hooks: Hooks,
-    dedicated: bool,
 ) -> None:
     """Run a worker process: sync jobs start as *control* brings them, and
     *async_slots* runners take the async ones from *async_lane*, until it is
-    closed with no job left, or stopped; *hooks* is called before the first
-    job and after the last."""
-    me = this_task()
-    worker = WorkerInfo(wid, dedicated, stopping=False)
-    # Before the runners and the control thread start: each copies this
-    # task's context, and a job its starter's, so what the setup sets there is
-    # every job's
-    hooks.on_worker_setup(worker)
-    # A runner's failure raises here with other jobs still running: no
-    # shutdown call then, as for a killed worker
-    stopped = _serve(me, wid, async_lane, control, events, async_slots)
-    # Closed, the worker ends without the stop: async runners that drained
-    # their lane, and the sync jobs once none is left. The stop may be set by
-    # then: the task's stop tells, as the call starts
-    stopping = stopped is not None or me.stop.is_set()
-    ending = dataclasses.replace(worker, stopping=stopping)
-    _shut_down(hooks, ending, me.lg)
+    closed with no job left, or stopped."""
+    # A runner's failure raises here with other jobs still running
+    stopped = _serve(this_task(), wid, async_lane, control, events, async_slots)
     if stopped is not None:
         raise stopped
 
@@ -419,16 +400,6 @@ def _serve(
     events.send((READY, wid))
     # The async runners' ends, and the sync jobs' one
     return _wait_for(ended, async_slots + 1, me.stop, controller.id, sync)
-
-
-def _shut_down(hooks: Hooks, worker: WorkerInfo, lg: Logger) -> None:
-    """Call on_worker_shutdown(); an error is logged, not raised."""
-    try:
-        hooks.on_worker_shutdown(worker)
-    except Exception as e:
-        lg.warning(
-            "worker shutdown hook failed", extra={"worker": worker.id, "exception": e}
-        )
 
 
 def _wait_for(

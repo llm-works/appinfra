@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import inspect
 import itertools
 import pickle
 import threading
@@ -27,7 +26,6 @@ from ..core.task import Spawner, Target, Task, TaskDone, _running, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import NoSlotError, NotRunningError, StoppedError
 from ..stop import StopSignal
-from .hooks import DEFAULT_HOOKS, Hooks
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .worker import (
     CANCEL,
@@ -98,20 +96,12 @@ class Scheduler:
         rt: Runtime,
         policy: Policy = DEFAULT_POLICY,
         *,
-        hooks: Hooks = DEFAULT_HOOKS,
         name: str = "sched",
     ) -> None:
-        """Start serving on *rt* per *policy*; its min_workers start now, and
-        *hooks* is called in every worker process.
-
-        Raises:
-            TypeError: If *hooks* are ``async def`` or cannot be pickled to a
-                worker.
-        """
+        """Start serving on *rt* per *policy*; its min_workers start now."""
         self._lg: Logger = LoggerFactory.derive(rt.lg, name)
         self._rt = rt
         self._policy = policy
-        self._hooks = _fixed(hooks)
         self._name = name
         self._job_ids = itertools.count(1)
         self._worker_ids = itertools.count(1)
@@ -415,10 +405,7 @@ class Scheduler:
             slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
         async_lane: Chan[Job] = Chan(slots[Lane.ASYNC])
         control: Chan[Control] = Chan(None)
-        dedicated = dedicated_job is not None
-        task = self._spawn_worker(
-            wid, async_lane, control, slots[Lane.ASYNC], dedicated
-        )
+        task = self._spawn_worker(wid, async_lane, control, slots[Lane.ASYNC])
         self._workers[wid] = _Worker(
             wid, task, async_lane, control, slots, dedicated_job
         )
@@ -438,13 +425,12 @@ class Scheduler:
         async_lane: Chan[Job],
         control: Chan[Control],
         async_slots: int,
-        dedicated: bool,
     ) -> Task:
         """Spawn worker *wid*'s process task on the scheduler's runtime."""
         # The scheduler is its spawner: what a job there spawns with a target
-        # other than LOCAL is a job here (_spawn_for())
-        events, hooks = self._events, self._hooks
-        args = (wid, async_lane, control, events, async_slots, hooks, dedicated)
+        # other than LOCAL is a job here (_spawn_for()). Only jobs run there
+        events = self._events
+        args = (wid, async_lane, control, events, async_slots)
         name, lg = f"{self._name}-worker-{wid}", f"worker-{wid}"
         try:
             return self._rt._spawn_for(
@@ -641,32 +627,6 @@ async def _until_ended(future: asyncio.Future[Any]) -> None:
             await asyncio.shield(future)
         except asyncio.CancelledError:
             continue
-
-
-def _fixed(hooks: Hooks) -> Hooks:
-    """A copy of *hooks*, which a later change to them does not reach; raise
-    TypeError if one is async def, or they cannot be pickled to a worker."""
-    for name in ("on_worker_setup", "on_worker_shutdown"):
-        # Read from the instance, which may hold one of its own
-        _refuse_async(name, getattr(hooks, name))
-    try:
-        # As a process task's arguments cross: its channels kept as themselves
-        copy: Hooks = _copied(hooks)
-    except Exception as e:
-        raise TypeError(f"hooks are pickled to its workers: {e}") from e
-    return copy
-
-
-def _refuse_async(name: str, hook: Callable[..., Any]) -> None:
-    """Raise TypeError if *hook* is async def: called, never awaited or
-    iterated, its body would never run."""
-    if inspect.iscoroutinefunction(hook):
-        kind = "a coroutine function"
-    elif inspect.isasyncgenfunction(hook):
-        kind = "an async generator function"
-    else:
-        return
-    raise TypeError(f"hooks are called as functions: {name} is {kind}")
 
 
 def _job_target(target: object) -> Target:

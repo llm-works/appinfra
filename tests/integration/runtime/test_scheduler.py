@@ -32,7 +32,6 @@ from appinfra.runtime import (
     ProcessExitError,
     Runtime,
     Scheduler,
-    SchedulerHooks,
     SchedulerLane,
     SchedulerLoad,
     SchedulerPolicy,
@@ -41,7 +40,6 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskDone,
-    WorkerInfo,
     this_task,
 )
 from appinfra.runtime.scheduler.worker import _Job, _Worker, work
@@ -263,14 +261,20 @@ def drain(report: Chan[int], count: int) -> list[int]:
     return [report.recv(timeout=DUE) for _ in range(count)]
 
 
-class HoldsSetup(SchedulerHooks):
-    """Holds each worker's setup until a value comes on *gate*."""
+def held_work(gate: Chan[None], *args: Any) -> None:
+    """A worker that starts serving, and so gets ready, once a value comes on
+    *gate*."""
+    gate.recv(timeout=DUE)
+    work(*args)
 
-    def __init__(self, gate: Chan[None]) -> None:
-        self._gate = gate
 
-    def on_worker_setup(self, worker: WorkerInfo) -> None:
-        self._gate.recv(timeout=DUE)
+class HeldWorkers(Scheduler):
+    """Workers ready only once a value comes on *gate*, one each."""
+
+    def __init__(self, rt: Runtime, policy: SchedulerPolicy, gate: Chan[None]) -> None:
+        # Private: the call each worker runs; set before the first can start
+        self._worker = functools.partial(held_work, gate)
+        super().__init__(rt, policy)
 
 
 def hold_loop(rt: Runtime) -> threading.Event:
@@ -418,7 +422,7 @@ class GatedWorkers(Scheduler):
 def dedicated_exits(*args: Any) -> None:
     """A worker that exits before it is ready if it is a target=Target.ISOLATED job's,
     and serves as any other if shared."""
-    if args[6]:  # dedicated
+    if args[4] <= 1:  # its async slots: a dedicated worker has one at most
         os._exit(3)
     work(*args)
 
@@ -1346,7 +1350,7 @@ class TestStop:
         worker getting ready, while the serving task waits."""
         gate: Chan[None] = Chan(None)
         policy = SchedulerPolicy(min_workers=0, max_workers=1)
-        sched = Scheduler(rt, policy, hooks=HoldsSetup(gate))
+        sched = HeldWorkers(rt, policy, gate)
         sent: list[int] = []
         monkeypatch.setattr(sched, "_send", lambda job, _: sent.append(job.id))
         job = sched.spawn(pid, target=target)
