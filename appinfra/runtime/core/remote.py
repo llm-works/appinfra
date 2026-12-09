@@ -330,10 +330,20 @@ class AskingProcess(Protocol):
         """What the child encoded as *data* for its link."""
 
 
-# _spawn_for() of the runtime, or of the Scope the asking process task spawns
-# through, bound to it as the new task's spawner: (fn, args, name, done,
-# target, derive_lg, task_id)
-SpawnFor = Callable[..., Task]
+class SpawnFor(Protocol):
+    """_spawn_for() of the runtime, or of the Scope the asking process task
+    spawns through, bound to it as the new task's spawner."""
+
+    def __call__(
+        self,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task: ...
 
 
 def serve(

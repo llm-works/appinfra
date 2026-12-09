@@ -269,7 +269,7 @@ def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
     """What the link holds more after a spawn made once this task was told
     to stop, with a Chan in its arguments: its task is let go, never sent."""
     up.send(None)
-    this_task().stop.wait(DUE)
+    assert this_task().stop.wait(DUE), "the stop never came"
     before = held_here()
     remote = this_task().spawn(sends, Chan(None), "x", target=Target.GLOBAL)
     remote.join(DUE)
