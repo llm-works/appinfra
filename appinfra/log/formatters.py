@@ -357,14 +357,14 @@ class FieldFormatter:
             )
         return s
 
-    def _render_exception(self, e: Exception) -> str:
+    def _render_exception(self, e: BaseException) -> str:
         """Render the exception's type, message and traceback.
 
         Uses the exception's own __traceback__ rather than sys.exc_info(), so
         the logged exception is rendered even outside its except block (no
         frames if it was never raised).
         """
-        if not isinstance(e, Exception):
+        if not isinstance(e, BaseException):
             raise FormatterError(f"Not an exception: {type(e)}")
 
         out = f"{type(e).__name__}: {e}"

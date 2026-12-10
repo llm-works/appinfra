@@ -800,6 +800,12 @@ class TestMissingCoverage:
         formatter = FieldFormatter(formatter_config)
         assert formatter._render_exception(ValueError("x")) == "ValueError: x"
 
+    @pytest.mark.parametrize("error", [SystemExit(3), KeyboardInterrupt()])
+    def test_render_exception_of_a_base_exception(self, formatter_config, error):
+        """A task can end with one that is not an Exception: rendered the same."""
+        formatter = FieldFormatter(formatter_config)
+        assert formatter._render_exception(error) == f"{type(error).__name__}: {error}"
+
     def test_render_exception_with_non_exception_raises(self, formatter_config):
         """Test _render_exception raises FormatterError for non-exceptions (line 270-271)."""
         from appinfra.log.errors import FormatterError
