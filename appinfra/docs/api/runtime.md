@@ -1137,8 +1137,10 @@ A function spawned on a scheduler is pickled to its worker by name: it is define
 level, and `spawn()` refuses one that does not pickle, a lambda say. Its arguments are pickled
 too, through the scheduling process: keep them small. On a scheduler with
 `kind=TaskKind.PROCESS` they cross twice more: into the scheduler's process, and from it to the
-worker through the main process. A task given a path, a key or a [`Lazy`](#lazy) loads its data
-in the worker; a task given the data has it copied through the one process every worker shares.
+worker through the main process; each task is handed to it with one local round trip, so very
+short tasks run at a lower rate there than on the other kinds. A task given a path, a key or a
+[`Lazy`](#lazy) loads its data in the worker; a task given the data has it copied through the one
+process every worker shares.
 
 ### Policy
 

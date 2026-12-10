@@ -457,6 +457,33 @@ class TestInAProcess:
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
+    def test_an_outcome_on_its_way_back_as_its_process_is_killed_is_kept(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A job's outcome waits behind a held SUBMIT as the process is killed:
+        the job ends with it, and only the job never handed over as stopped."""
+        held_in = HeldStandIn(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, sync_slots=2)
+        sched = Scheduler(rt, policy, kind=TaskKind.PROCESS)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            ran = sched.spawn(held, report, gate)
+            (worker_pid,) = drain(report, 1)
+            held_in.holding.set()
+            never_sent = sched.spawn(pid)
+            assert held_in.held_at.wait(DUE)
+            gate.close()  # the first job returns: its outcome queues behind
+            until(lambda: len(sched._events) >= 1)  # Private: the caller's events
+            sched.kill()
+            assert sched.join(DUE)
+        finally:
+            gate.close()
+            held_in.release.set()
+        assert ran.wait(DUE) == worker_pid
+        with pytest.raises(StoppedError):
+            never_sent.wait(DUE)
+
     def test_a_shutdown_past_its_timeout_kills_it_and_ends_its_jobs(
         self, rt: Runtime
     ) -> None:
