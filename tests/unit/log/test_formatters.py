@@ -13,6 +13,7 @@ Tests key formatter functionality including:
 
 import collections
 import logging
+import pickle
 from unittest.mock import Mock, patch
 
 import pytest
@@ -660,7 +661,8 @@ class TestMissingCoverage:
             result = formatter.format(record)
 
         assert "context[info]" in result
-        assert "\nValueError: test error\n  File " in result
+        assert "\nTraceback (most recent call last):\n  File " in result
+        assert "\nValueError: test error" in result
         assert "test_format_without_colors_renders_traceback" in result
 
     def test_format_without_colors_keeps_insertion_order(self):
@@ -791,7 +793,7 @@ class TestMissingCoverage:
         except KeyError:
             result = formatter._render_exception(stored)
 
-        assert result.startswith("ValueError: stored\n")
+        assert result.endswith("\nValueError: stored")
         assert "fail_stored" in result
         assert "KeyError" not in result
 
@@ -800,11 +802,46 @@ class TestMissingCoverage:
         formatter = FieldFormatter(formatter_config)
         assert formatter._render_exception(ValueError("x")) == "ValueError: x"
 
-    @pytest.mark.parametrize("error", [SystemExit(3), KeyboardInterrupt()])
-    def test_render_exception_of_a_base_exception(self, formatter_config, error):
+    @pytest.mark.parametrize(
+        "error, rendered",
+        [(SystemExit(3), "SystemExit: 3"), (KeyboardInterrupt(), "KeyboardInterrupt")],
+    )
+    def test_render_exception_of_a_base_exception(
+        self, formatter_config, error, rendered
+    ):
         """A task can end with one that is not an Exception: rendered the same."""
         formatter = FieldFormatter(formatter_config)
-        assert formatter._render_exception(error) == f"{type(error).__name__}: {error}"
+        assert formatter._render_exception(error) == rendered
+
+    def test_render_exception_includes_notes(self, formatter_config):
+        """An unpickled exception has no frames, only the notes it was sent with."""
+        error = ValueError("x")
+        error.add_note("raised in the child")
+        unpickled = pickle.loads(pickle.dumps(error))
+
+        result = FieldFormatter(formatter_config)._render_exception(unpickled)
+
+        assert result == "ValueError: x\nraised in the child"
+
+    def test_render_exception_includes_group_members(self, formatter_config):
+        """A group renders with its members, nested ones and their frames too."""
+
+        def fails():
+            raise ValueError("deep")
+
+        try:
+            fails()
+        except ValueError as e:
+            nested = ExceptionGroup("inner", [e])
+        group = BaseExceptionGroup("outer", [SystemExit("stop"), nested])
+
+        result = FieldFormatter(formatter_config)._render_exception(group)
+
+        assert "BaseExceptionGroup: outer (2 sub-exceptions)" in result
+        assert "SystemExit: stop" in result
+        assert "ExceptionGroup: inner (1 sub-exception)" in result
+        assert "in fails" in result
+        assert "ValueError: deep" in result
 
     def test_render_exception_with_non_exception_raises(self, formatter_config):
         """Test _render_exception raises FormatterError for non-exceptions (line 270-271)."""

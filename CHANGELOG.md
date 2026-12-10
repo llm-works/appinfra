@@ -108,6 +108,9 @@ For API stability guarantees and deprecation policy, see
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license
   expressions with it.
+- Console and file logs show an exception logged as `extra={"exception": e}` the way Python
+  prints it, the traceback above the error; they now include its notes, causes and, for a group,
+  its members.
 
 ### Removed
 - **Breaking:** the `appinfra.service` package: services, runners, `Manager`, channels, transports
