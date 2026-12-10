@@ -17,7 +17,7 @@ from typing import Any, cast
 from ..errors import StoppedError
 from .chan import (
     Chan,
-    _check_off_loop,
+    _check_may_wait,
     _check_timeout,
     _check_valid,
 )
@@ -105,7 +105,7 @@ def select(
         StoppedError: If *stop* is set while waiting.
         TimeoutError: If no case can complete within *timeout*.
     """
-    _check_off_loop(timeout, "select")
+    _check_may_wait(timeout, "select")
     sel = _Select(ThreadWaiter(), cases)
     done = sel.start(timeout)
     return done if done is not None else sel.block(timeout, stop)

@@ -24,6 +24,10 @@ both, and the latest value of a state."""
 #
 # Posting a frame (Endpoint._post()) takes no lock but IO's: it is safe under
 # any of the others.
+#
+# Leaves, under which no other lock is taken but IO's through a post:
+# _Sink._lock, _ChildControls._lock, LinkCodec._lock, _ANSWERING and _once()'s.
+# ThreadWaiter._lock is not a mutex: it parks its thread, and wake() releases it.
 
 from .chan import Chan, Reply
 from .correlator import Correlator

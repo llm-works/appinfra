@@ -181,22 +181,13 @@ class _Sink:
             self._endpoint = endpoint
 
 
-class Asked:
-    """An Ask sent to the parent's runtime, answered to a function: nothing
-    waits for it."""
-
-    def __init__(self, then: Callable[[Answer | None], None]) -> None:
-        """An Ask not yet answered; *then* is called with its Answer, on rt-io."""
-        self._then = then
-
-    def settle(self, answer: Answer | None) -> None:
-        """Hand over the Answer, or None if the link ended first; on rt-io."""
-        self._then(answer)
+# Called with an Ask's Answer on rt-io, or with None if the link ended first
+Then = Callable[[Answer | None], None]
 
 
 class _ChildControls:
     """The child's controls: a Stop, or the link ending, stops its task; an
-    Answer settles the Ask of its seq."""
+    Answer goes to the function of the Ask of its seq."""
 
     def __init__(self, stop: StopSignal) -> None:
         self._stop = stop
@@ -204,27 +195,27 @@ class _ChildControls:
         # main sets it (at_child_stop())
         self.on_stop: Callable[[], None] | None = None
         self._lock = threading.Lock()  # guards _asks and _ended
-        self._asks: dict[int, Asked] = {}
+        self._asks: dict[int, Then] = {}
         self._seqs = itertools.count(1)
         self._ended = False
 
     def control(self, frame: Control) -> None:
-        """Stop the task on a Stop; hand an Answer to its Ask."""
+        """Stop the task on a Stop; hand an Answer to its Ask's function."""
         if isinstance(frame, Stop):
             self._stop_task()
         elif isinstance(frame, Answer):
             with self._lock:
-                asked = self._asks.pop(frame.seq, None)
-            if asked is not None:
-                asked.settle(frame)
+                then = self._asks.pop(frame.seq, None)
+            if then is not None:
+                then(frame)
 
     def link_ended(self) -> None:
-        """Settle the waiting Asks with no answer, and stop the task."""
+        """Answer the pending Asks with None, and stop the task."""
         with self._lock:
             self._ended = True
             asks, self._asks = self._asks, {}
-        for asked in asks.values():
-            asked.settle(None)
+        for then in asks.values():
+            then(None)
         self._stop_task()
 
     @property
@@ -240,18 +231,17 @@ class _ChildControls:
         if on_stop is not None:
             on_stop()
 
-    def ask(self, endpoint: Endpoint, op: str, value: Any, asked: Asked) -> Asked:
-        """Send *asked*, an Ask of *op* with *value*; ClosedError if the link
-        has ended."""
+    def ask(self, endpoint: Endpoint, op: str, value: Any, then: Then) -> None:
+        """Send an Ask of *op* with *value*, answered to *then*; ClosedError
+        if the link has ended."""
         with self._lock:
             if self._ended:
                 raise ClosedError("link to the parent ended")
             seq = next(self._seqs)
-            self._asks[seq] = asked
+            self._asks[seq] = then
         endpoint.send_control(
             Ask(seq, op, pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
         )
-        return asked
 
 
 def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
@@ -300,7 +290,7 @@ def at_child_stop(fn: Callable[[], None]) -> None:
     controls.on_stop = fn
 
 
-def ask_soon(op: str, value: Any, then: Callable[[Answer | None], None]) -> Asked:
+def ask(op: str, value: Any, then: Then) -> None:
     """In the child: ask the parent's runtime *op* with *value*, without
     waiting: *then* is called with the Answer on rt-io, with None if the link
     ends first.
@@ -312,7 +302,7 @@ def ask_soon(op: str, value: Any, then: Callable[[Answer | None], None]) -> Aske
     endpoint, controls = _Child.endpoint, _Child.controls
     if endpoint is None or controls is None:
         raise RuntimeError("no link to a parent runtime: not in a process task's child")
-    return controls.ask(endpoint, op, value, Asked(then))
+    controls.ask(endpoint, op, value, then)
 
 
 def child_endpoint() -> Endpoint:

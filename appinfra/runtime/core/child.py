@@ -40,10 +40,6 @@ class _InChildRuntime(_Runtime):
         self._started_runtime = True
         self._remote = RemoteTasks(lg, io, self._end_hook, self._lose)
 
-    def _reserved_id(self) -> int:
-        """The new task's id, from the child's block."""
-        return self._ids.take()
-
     def _spawn_for(
         self,
         spawner: Spawner,

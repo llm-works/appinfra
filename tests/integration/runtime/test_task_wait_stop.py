@@ -6,7 +6,8 @@ waited for runs on."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 
 import pytest
 
@@ -77,3 +78,34 @@ class TestAStopNotSet:
 
     def test_the_wait_ends_at_its_timeout(self, running: Task) -> None:
         assert running.join(0, stop=StopSignal()) is False
+
+
+def raised_by(call: Callable[[], object]) -> BaseException | None:
+    """What *call*() raised, from a thread of its own; None if it returned.
+    Bounded: a call that blocks fails the test, not hangs it."""
+    came: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            call()
+            came.append(None)
+        except BaseException as e:
+            came.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(DUE)
+    assert came, "the call blocked: a negative timeout was taken for none"
+    return came[0]
+
+
+@pytest.mark.parametrize("timeout", [-1, -0.5])
+@pytest.mark.parametrize("wait", ["join", "wait"])
+def test_a_negative_timeout_is_refused(
+    running: Task, wait: str, timeout: float
+) -> None:
+    """As a channel wait refuses one: at once, whatever the value."""
+    error = raised_by(lambda: getattr(running, wait)(timeout))
+    assert isinstance(error, ValueError), error
+    assert "0 or more" in str(error)
+    assert running.alive()

@@ -42,7 +42,7 @@ from appinfra.runtime import (
 from appinfra.runtime.chan import crossing as crossing_module
 from appinfra.runtime.chan.link import Report, Stop, link
 from appinfra.runtime.core import process as process_module
-from appinfra.runtime.core.ids import BLOCK
+from appinfra.runtime.core.ids import BLOCK_SIZE
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
@@ -622,14 +622,41 @@ def logs_then_thread_names() -> list[str]:
 def asks_for_nothing_known() -> str | None:
     """Ask the parent's runtime an op it does not serve; the answer's error."""
     answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
-    crossing_module.ask_soon("no-such-op", None, answers.put)
+    crossing_module.ask("no-such-op", None, answers.put)
     answer = answers.get(timeout=DUE)
     return None if answer is None else answer.error
+
+
+def spawns_where_asking_fails() -> tuple[str, str]:
+    """In a child: spawn in the main process, twice, while its spawn handler
+    raises; how each spawn ended."""
+    came = []
+    for _ in range(2):
+        task = this_task().spawn(len, "abc", target=Target.GLOBAL)
+        try:
+            came.append(f"returned {task.wait(DUE)}")
+        except Exception as e:
+            came.append(f"{type(e).__name__}: {e}")
+    return came[0], came[1]
 
 
 class TestAsk:
     """A child asks the parent's runtime over its link, without waiting: the
     answer comes to the function given."""
+
+    def test_a_handler_that_raises_answers_with_its_error(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The child's spawn fails with why, never waits for good, and the
+        link serves the next ask the same."""
+
+        def refuses(process: Any, data: Any) -> None:
+            raise ValueError("refused by the handler")
+
+        monkeypatch.setitem(rt._asked, "spawn", refuses)
+        t = rt.spawn(spawns_where_asking_fails, target=Target.ISOLATED)
+        for came in t.wait(timeout=30.0):
+            assert came.startswith("RuntimeError") and "refused by" in came, came
 
     def test_an_op_the_parent_does_not_serve_is_answered_with_an_error(
         self, rt: Runtime
@@ -649,7 +676,7 @@ class TestAsk:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
             crossing_module.open_child((far, {}, "lg"))
             try:
-                crossing_module.ask_soon("spawn", None, answers.put)
+                crossing_module.ask("spawn", None, answers.put)
                 assert asked.wait(DUE)
                 parent.close()
                 assert answers.get(timeout=DUE) is None
@@ -752,9 +779,9 @@ class TestLocalRuntime:
         ids = [i for each in theirs for i in each]
         ids += [c.id for c in children] + [t.id for t in here]
         assert len(ids) == len(set(ids)) == 25
-        blocks = [{i // BLOCK for i in each} for each in theirs]
+        blocks = [{i // BLOCK_SIZE for i in each} for each in theirs]
         assert all(len(block) == 1 for block in blocks) and blocks[0] != blocks[1]
-        assert all(t.id < BLOCK for t in [*children, *here])
+        assert all(t.id < BLOCK_SIZE for t in [*children, *here])
 
     def test_a_child_that_spawns_nothing_runs_no_runtime(self, rt: Runtime) -> None:
         """Its main runs the call; rt-io serves the link, nothing more."""

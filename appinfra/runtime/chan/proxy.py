@@ -13,7 +13,7 @@ from typing import Any, Protocol, TypeVar, cast
 from .chan import Chan, _check_valid, _UnsendableError
 from .link import describe
 from .relay import Far
-from .waiter import StopLike, Waiter
+from .waiter import StopLike, Waiter, check_off_io
 
 T = TypeVar("T")
 
@@ -68,12 +68,12 @@ class _ChanProxy(Chan[T]):
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> None:
         """As Chan.send(); also raises as pickle.dumps() for *value*."""
-        _check_off_loop(timeout, "send", "await asend()")
+        _check_may_wait(timeout, "send", "await asend()")
         self._endpoint.call(self._object_id, "send", (value,), timeout, stop)
 
     def recv(self, timeout: float | None = None, *, stop: StopLike | None = None) -> T:
         """As Chan.recv()."""
-        _check_off_loop(timeout, "recv", "await arecv()")
+        _check_may_wait(timeout, "recv", "await arecv()")
         value = self._endpoint.call(self._object_id, "recv", (), timeout, stop)
         return cast(T, value)
 
@@ -116,7 +116,7 @@ class _ChanProxy(Chan[T]):
 
     def __len__(self) -> int:
         """The values buffered at the home; ClosedError if the link is closed."""
-        _check_off_loop(None, "len", "call it from a thread")
+        _check_may_wait(None, "len", "call it from a thread")
         return int(self._endpoint.call(self._object_id, "len", (), None))
 
     # Iteration and __reduce__ are Chan's own: they use only recv(), arecv()
@@ -127,9 +127,11 @@ class _ChanProxy(Chan[T]):
         return f"<Chan proxy of object {self._object_id}>"
 
 
-def _check_off_loop(timeout: float | None, call: str, instead: str) -> None:
-    """Refuse a negative *timeout*, and any *call* on an event loop's thread."""
+def _check_may_wait(timeout: float | None, call: str, instead: str) -> None:
+    """Refuse a negative *timeout*, and any *call* on an event loop's thread
+    or the runtime's I/O thread."""
     _check_valid(timeout)
+    check_off_io(f"a proxy's {call}()")
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(
             f"{call}() on a proxy waits for the Chan's home and would block "

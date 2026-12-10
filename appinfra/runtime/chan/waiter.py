@@ -150,7 +150,7 @@ class LoopWaiter(Waiter):
         """Resolve the future, from any thread."""
         # _get_running_loop(): None off a loop, without the exception
         # get_running_loop() raises on every wake from a thread. Private; see
-        # chan._check_off_loop() for why it is used and its fallback
+        # chan._check_may_wait() for why it is used and its fallback
         if asyncio._get_running_loop() is self.loop:
             self._resolve()
             return
@@ -212,8 +212,10 @@ def check_off_io(what: str) -> None:
     """Refuse *what*, which waits, on a runtime's I/O thread."""
     if getattr(_thread, "serves_io", False):
         raise RuntimeError(
-            f"{what} on the runtime's I/O thread: it may wait, and that thread "
-            "delivers what ends its waits"
+            f"{what} on the runtime's I/O thread, which must not wait: it "
+            "delivers what would end the wait. Caller code runs there only in "
+            "a type's pickle methods (__reduce__, __getstate__, __setstate__); "
+            "take the wait out of them"
         )
 
 

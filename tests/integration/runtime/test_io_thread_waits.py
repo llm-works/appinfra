@@ -6,6 +6,7 @@ wait made on it, as from a process task's end hook, is refused at once."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from collections.abc import Callable, Iterator
@@ -66,6 +67,52 @@ class WaitsAsItIsRestored:
         Chan[int](1).recv()
 
 
+# In a child: what a SendsAsItIsRestored's send raised, once restored there
+_SEEN: list[str] = []
+
+
+class SendsAsItIsRestored:
+    """A value whose restore sends on *out*, a Chan of the main process: in
+    the child that receives it, a proxy's call made on the child's I/O
+    thread."""
+
+    def __init__(self, out: Chan[str]) -> None:
+        self.out = out
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"out": self.out}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        try:
+            state["out"].send("sent from a restore")
+            _SEEN.append("sent")
+        except Exception as e:
+            _SEEN.append(f"{type(e).__name__}: {e}")
+
+
+class ReceivesAsItIsRestored:
+    """A value whose restore receives from a Chan that already holds one:
+    a call that may wait, though this one would not."""
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        ready: Chan[int] = Chan(1)
+        ready.send(7, timeout=0)  # a timeout of 0 waits for nothing: allowed
+        try:
+            _SEEN.append(f"received {ready.recv()}")
+        except Exception as e:
+            _SEEN.append(f"{type(e).__name__}: {e}")
+
+
+def receives_what_sends(inbox: Chan[Any]) -> str:
+    """In a child: receive a SendsAsItIsRestored; what its restore's send did."""
+    with contextlib.suppress(Exception):  # its restore may fail the receive
+        inbox.recv(DUE)
+    return _SEEN[0] if _SEEN else "never restored"
+
+
 def sends_what_waits(out: Chan[Any]) -> str:
     """In a child: send a value whose restore waits; how the send ended."""
     try:
@@ -121,10 +168,18 @@ class TestAWaitInAnEndCallback:
         came = at_the_end_of_a_process_task(rt, empty.recv)
         assert isinstance(came, RuntimeError) and REFUSED in str(came), came
 
-    def test_on_a_channel_with_a_value_is_none(self, rt: Runtime) -> None:
+    def test_on_a_channel_with_a_value_is_refused_all_the_same(
+        self, rt: Runtime
+    ) -> None:
         full: Chan[int] = Chan(1)
         full.send(7)
-        assert at_the_end_of_a_process_task(rt, full.recv) == 7
+        came = at_the_end_of_a_process_task(rt, full.recv)
+        assert isinstance(came, RuntimeError) and REFUSED in str(came), came
+
+    def test_with_a_timeout_of_0_is_none(self, rt: Runtime) -> None:
+        full: Chan[int] = Chan(1)
+        full.send(7)
+        assert at_the_end_of_a_process_task(rt, lambda: full.recv(timeout=0)) == 7
 
     def test_a_shutdown_is_refused(self, rt: Runtime) -> None:
         came = at_the_end_of_a_process_task(rt, rt.shutdown)
@@ -137,7 +192,31 @@ def test_a_value_whose_restore_waits_fails_its_send(rt: Runtime) -> None:
     out: Chan[Any] = Chan(1)
     came = rt.spawn(sends_what_waits, out, target=Target.ISOLATED).wait(DUE)
     assert came.startswith("RuntimeError") and REFUSED in came, came
+    assert "__setstate__" in came, "the error names where caller code runs there"
     assert rt.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
+
+
+def test_a_send_to_another_process_on_the_io_thread_sends_nothing(
+    rt: Runtime,
+) -> None:
+    """Refused before the call leaves the process: the channel it was to
+    reach stays empty."""
+    out: Chan[str] = Chan(1)
+    inbox: Chan[Any] = Chan(1)
+    inbox.send(SendsAsItIsRestored(out))
+    came = rt.spawn(receives_what_sends, inbox, target=Target.ISOLATED).wait(DUE)
+    assert came.startswith("RuntimeError") and REFUSED in came, came
+    with pytest.raises(TimeoutError):
+        out.recv(timeout=0)
+
+
+def test_a_call_that_may_wait_is_refused_though_it_would_not(rt: Runtime) -> None:
+    """As on an event loop: refused for what the call may do, not for what
+    it happens to do, so the outcome does not depend on timing."""
+    inbox: Chan[Any] = Chan(1)
+    inbox.send(ReceivesAsItIsRestored())
+    came = rt.spawn(receives_what_sends, inbox, target=Target.ISOLATED).wait(DUE)
+    assert came.startswith("RuntimeError") and REFUSED in came, came
 
 
 def test_a_spawn_on_a_childs_io_thread_waits_for_nothing(rt: Runtime) -> None:

@@ -20,6 +20,7 @@ from typing import Any, Protocol, final, runtime_checkable
 
 from ...log import Logger
 from ..chan import Chan
+from ..chan.chan import _check_valid
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
 from ..stop import StopSignal
@@ -327,6 +328,7 @@ class Task:
             TaskLostError: If the task is lost: see lost.
             BaseException: Whatever the task's function raised.
         """
+        _check_valid(timeout)
         return self._rt._wait(self._t, timeout)
 
     def __await__(self) -> Generator[Any, None, Any]:
@@ -351,6 +353,7 @@ class Task:
             StoppedError: If *stop* is set while the task still runs: the
                 wait ends, the task runs on.
         """
+        _check_valid(timeout)
         return self._rt._join(self._t, timeout, stop)
 
     async def ajoin(self, timeout: float | None = None) -> bool:

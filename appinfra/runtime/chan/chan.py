@@ -29,6 +29,7 @@ from .waiter import (
     Waiter,
     Waiters,
     apark,
+    check_off_io,
     park,
 )
 
@@ -113,7 +114,7 @@ class Chan(Generic[T]):
         if self._capacity is None:
             _check_valid(timeout)  # Never waits: allowed on the loop as well
         else:
-            _check_off_loop(timeout, "send")
+            _check_may_wait(timeout, "send")
         with self._lock:
             if self._put(value):
                 return
@@ -133,7 +134,7 @@ class Chan(Generic[T]):
             RuntimeError: If called on an event loop's thread with a timeout
                 other than 0.
         """
-        _check_off_loop(timeout, "recv")
+        _check_may_wait(timeout, "recv")
         with self._lock:
             ready, value, _ = self._take()
             if ready:
@@ -197,7 +198,7 @@ class Chan(Generic[T]):
             RuntimeError: On an event loop's thread, unless *timeout* is 0,
                 before anything is sent: acall() is for there.
         """
-        _check_off_loop(timeout, "call")
+        _check_may_wait(timeout, "call")
         reply: Reply[R] = Reply()
         deadline = _deadline(timeout)
         request = make(reply)  # its time counts against the timeout too
@@ -544,11 +545,13 @@ def _check_timeout(timeout: float | None) -> None:
         raise TimeoutError("channel not ready")
 
 
-def _check_off_loop(timeout: float | None, call: str) -> None:
-    """Refuse a negative *timeout*, and a call that may block an event loop."""
+def _check_may_wait(timeout: float | None, call: str) -> None:
+    """Refuse a negative *timeout*, and a call that may block an event loop
+    or the runtime's I/O thread."""
     _check_valid(timeout)
     if timeout == 0:
         return
+    check_off_io(f"{call}()")
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(
             f"{call}() may block the event loop; await a{call}(), or pass timeout=0"

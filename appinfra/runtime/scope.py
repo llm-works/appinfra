@@ -13,6 +13,7 @@ from types import TracebackType
 from typing import Any
 
 from .chan import Chan
+from .chan.waiter import check_off_io
 from .core.loop import was_killed
 from .core.task import (
     Spawner,
@@ -187,6 +188,8 @@ class Scope:
             raise RuntimeError(
                 "close() may block the event loop; await aclose(), or pass timeout=0"
             )
+        if tasks and timeout != 0:
+            check_off_io("Scope.close()")
         return all(task.join(_left(deadline)) for task in tasks)
 
     async def aclose(self, timeout: float | None = None) -> bool:

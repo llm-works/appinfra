@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The relays: the records the children send, handled on a thread of the
-runtime's own (ThreadRelay) or on rt-io (InlineRelay)."""
+"""The relay: the records the children send, handled on a thread of the
+runtime's own (ThreadRelay)."""
 
 from __future__ import annotations
 
