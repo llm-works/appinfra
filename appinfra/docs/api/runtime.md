@@ -1104,12 +1104,11 @@ if __name__ == "__main__":
   of that `Scope`, which stops and waits for it as for any of its tasks. The scope spawns on
   the same runtime, itself or nested in one that does: any other raises `ValueError`. Once
   stopped, `spawn()` raises `NotRunningError`, and its workers are told to stop. A task no
-  worker has
-  yet fails with `StoppedError`: its function never runs. A running one is told to stop by its
-  worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain function
-  sees its stop set. Its `Task` ends once its function has, with what the function did after
-  being told: its result, its error, or `StoppedError` if the stop ended it. A stop ends no
-  worker by force: one whose function ignores it runs until `sched.kill()`, or
+  worker has yet fails with `StoppedError`: its function never runs. A running one is told to
+  stop by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
+  function sees its stop set. Its `Task` ends once its function has, with what the function did
+  after being told: its result, its error, or `StoppedError` if the stop ended it. A stop ends
+  no worker by force: one whose function ignores it runs until `sched.kill()`, or
   `Runtime.shutdown()` past its timeout, ends it, and that task's `Task` ends then, with
   `StoppedError`
 - `kill()` on a `Task` of the scheduler hard-stops that one call in its worker, as it does a task

@@ -261,8 +261,10 @@ class Dispatcher:
 
     def _gone(self) -> None:
         """The task ends, or has: no event is read any more, and a job not
-        ended ends as stopped, one never taken included."""
-        error = self._down_error or StoppedError(STOPPED)
+        ended ends as stopped, or with what the scheduler failed with, one
+        never taken included."""
+        # A failure while draining came after the shutdown's error was set
+        error = self._failure or self._down_error or StoppedError(STOPPED)
         self._events.close()
         while True:
             try:

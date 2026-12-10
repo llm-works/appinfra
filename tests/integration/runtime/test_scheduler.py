@@ -1400,8 +1400,9 @@ class TestStop:
         self, rt: Runtime, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A failure while a stopped scheduler waits for its workers ends the
-        jobs left, as stopped: none waits on an end nobody will report. It is
-        logged: nothing waits for the serving task, to see it there."""
+        jobs left, with that failure: none waits on an end nobody will
+        report. It is logged: nothing waits for the serving task, to see it
+        there."""
 
         gate: Chan[None] = Chan(0)
 
@@ -1420,7 +1421,7 @@ class TestStop:
         task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
         rt.shutdown(timeout=DUE)
-        with pytest.raises(StoppedError):
+        with pytest.raises(ValueError, match="drain failed"):
             task.wait(DUE)
         assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
             "scheduler drain failed"
@@ -1446,12 +1447,14 @@ class TestStop:
 
         sched = dispatched_by(FailsDraining)(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
-        sched.spawn(held_deaf_to_its_stop, report, gate)
+        task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
         (worker,) = sched._dispatcher._workers.values()  # Private
         with pytest.raises(ValueError, match="drain failed"):
             sched.cancel().wait(DUE)
         assert not worker.task.alive()
+        with pytest.raises(ValueError, match="drain failed"):  # its jobs' too
+            task.wait(DUE)
 
     def test_a_submit_buffered_behind_a_policy_error_ends_with_it(
         self, rt: Runtime
