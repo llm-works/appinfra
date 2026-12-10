@@ -114,7 +114,7 @@ class Scheduler(Task):
         self._rt, self._t = serving._rt, serving._t
         # Even if it ends before its first step, or never runs: a job it never
         # took is not left waiting
-        self.on_end(ended)
+        self._on_end(ended)
         self._when_returned(self._dispatcher.returned)
 
     def _in_process(self, on: Runtime | Scope, name: str) -> Stub:
@@ -205,7 +205,7 @@ class Scheduler(Task):
         # Its slot goes back as a Pool's does, and before one's: once its
         # call has ended, which for a lost job is when its function returns
         task._when_returned(functools.partial(self._take, job, -1))
-        task.on_end(functools.partial(self._task_ended, task, job.id))
+        task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
 
     def _take(self, job: _Job, count: int) -> None:

@@ -44,7 +44,6 @@ For API stability guarantees and deprecation policy, see
   tasks those spawn, stopped and waited for at close), `Promise` (a value settled one time and
   waited for by any number of callers, across processes as a `Chan`, and a `select()` case as
   `ChanRecv(promise)`),
-  `Task.on_end()` (calls a function with the task's `TaskDone` once it ends, without detaching it),
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
@@ -109,6 +108,9 @@ For API stability guarantees and deprecation policy, see
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license
   expressions with it.
+- Console and file logs show an exception logged as `extra={"exception": e}` the way Python
+  prints it, the traceback above the error; they now include its notes, causes and, for a group,
+  its members.
 
 ### Removed
 - **Breaking:** the `appinfra.service` package: services, runners, `Manager`, channels, transports

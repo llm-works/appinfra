@@ -18,10 +18,11 @@ from ...log import Logger, LoggerFactory
 from .. import fork
 from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
+from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
 from ..config import Config
-from ..errors import NotRunningError
+from ..errors import NotRunningError, StoppedError
 from ..io import IO
-from ..relay import relay
+from ..relay import ThreadRelay
 from ..stop import StopSignal
 from ..until import _until
 from .args import (
@@ -32,6 +33,7 @@ from .args import (
     _task_target,
 )
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
+from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
@@ -42,12 +44,14 @@ from .thread import _ThreadTask
 SEND_FLOOR = 0.1
 
 
-def _check_off_loop(call: str) -> None:
-    """Refuse Runtime.*call*(), which blocks, in a coroutine on any event loop."""
+def _check_may_wait(call: str) -> None:
+    """Refuse Runtime.*call*(), which blocks, in a coroutine on any event loop
+    and on a runtime's I/O thread."""
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(
             f"Runtime.{call}() would block the event loop; await a{call}()"
         )
+    check_off_io(f"Runtime.{call}()")
 
 
 class _Wake:
@@ -67,7 +71,7 @@ class _Wake:
 
 class _Runtime:
     """A runtime, as the root's and a child's share it; they differ in the
-    overrides: _reserved_id(), _task_for(), _on_close() and _stop_io()."""
+    overrides: _task_for(), _on_close() and _stop_io()."""
 
     def __init__(self, lg: Logger, config: Config) -> None:
         """A runtime not yet running, configured by *config*."""
@@ -79,14 +83,15 @@ class _Runtime:
         self._io: IO | None = None
         # Where the records the children log are handled; its thread, if it
         # has one, starts with the first record. Closed after rt-io
-        self._relay = relay(lg, config.process.logs)
+        self._relay = ThreadRelay(lg)
         # Set as shutdown() begins; in a process task's child, that task's
         # stop: a task spawned once it is set starts stopped
         self._root = StopSignal()
         self._lock = threading.Lock()  # guards everything below
         # The tasks still running, for shutdown(); a task keeps its own outcome
         self._tasks: dict[int, _Task] = {}
-        self._next_task_id = 1
+        # The root's block; a child's runtime is given its own
+        self._ids = TaskIds(0)
         self._started_runtime = False
         self._closing = False
         # What shutdown() waits for: the thread of each end report under way
@@ -170,13 +175,13 @@ class _Runtime:
         bound to *spawner*, and launch it; its id is *task_id* if not None.
         *on_end* is what the task reports its end to."""
         fork.check()
-        reserved = self._reserved_id() if task_id is None else task_id
         stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
                 raise NotRunningError("runtime is not running")
             assert self._io is not None  # set as the runtime starts
-            task_id = self._take_task_id() if reserved is None else reserved
+            if task_id is None:
+                task_id = self._ids.take()
             t = make(self._end_hook, task_id, stop)
             t.bind(spawner, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
@@ -189,10 +194,6 @@ class _Runtime:
             # Under the lock, so shutdown() never finds a task here not launched
             self._launch(t)
         return Task._of(self, t)
-
-    def _reserved_id(self) -> int | None:
-        """The new task's id if taken before spawn() holds the lock, else None."""
-        return None
 
     def _task_for(
         self,
@@ -215,12 +216,6 @@ class _Runtime:
             )
         return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, stop)
 
-    def _take_task_id(self) -> int:
-        """The next task id, never reused; under the lock."""
-        task_id = self._next_task_id
-        self._next_task_id += 1
-        return task_id
-
     def _launch(self, t: _Task) -> None:
         """Launch *t*, under the lock; one that fails to launch leaves the runtime."""
         try:
@@ -234,13 +229,13 @@ class _Runtime:
 
     def _wait(self, t: _Task, timeout: float | None) -> Any:
         """Task.wait(): block until *t* has ended, then its outcome."""
-        if not self._block(t, self._check_wait(t, outcome=True), timeout):
+        if not self._block(t, self._check_wait(t, outcome=True), timeout, None):
             raise TimeoutError(f"task {t.id} is still running")
         return _outcome(t)
 
-    def _join(self, t: _Task, timeout: float | None) -> bool:
+    def _join(self, t: _Task, timeout: float | None, stop: StopLike | None) -> bool:
         """Task.join(): block until *t* has ended; False if it runs past *timeout*."""
-        return self._block(t, self._check_wait(t, outcome=False), timeout)
+        return self._block(t, self._check_wait(t, outcome=False), timeout, stop)
 
     def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
         """Whether *t* has ended, for a wait about to begin; RuntimeError for a
@@ -254,9 +249,12 @@ class _Runtime:
             # thread may not have run its last line yet: no wait for it then
             return t.ended
 
-    def _block(self, t: _Task, ended: bool, timeout: float | None) -> bool:
+    def _block(
+        self, t: _Task, ended: bool, timeout: float | None, stop: StopLike | None
+    ) -> bool:
         """Block up to *timeout* seconds until *t* has ended, unless it has
-        *ended* already; False if it is still running then."""
+        *ended* already; False if it is still running then, StoppedError if
+        *stop* is set first."""
         if ended:
             return True
         if timeout == 0:
@@ -268,14 +266,21 @@ class _Runtime:
                 f"waiting for task {t.id} would block the event loop; "
                 "await task, or await task.ajoin()"
             )
+        check_off_io(f"waiting for task {t.id}")
         # Not the join of its thread, loop task or child, which a task lost
         # meanwhile would outlast
-        ended_now = threading.Event()
-        forget = self._wake_when_ended(t, ended_now.set)
+        waiter, left = ThreadWaiter(), list[Outcome]()
+        forget = self._wake_when_ended(t, waiter.wake)
         try:
-            return ended_now.wait(timeout)
+            park(waiter, left.append, timeout, stop)
         finally:
             forget()
+        # Set once, never cleared: read without the lock, after the wait
+        if t.ended:
+            return True
+        if Outcome.STOPPED in left:
+            raise StoppedError("stopped while waiting")
+        return False
 
     async def _await(self, t: _Task) -> Any:
         """``await task``: as _wait(), on the caller's loop."""
@@ -321,12 +326,13 @@ class _Runtime:
         fn()
 
     def _tell_end(self, t: _Task, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
-        """Task.on_end(): call *fn* with *t*'s end once it is marked ended."""
+        """Task._on_end(): call *fn* with *t*'s end once it is marked ended."""
 
         def tell() -> None:
-            # Whatever user code raises is kept from the wakes and the TaskDone
-            # that follow it. On the main thread, told by on_end() itself or by
-            # what lost the task, an interrupt is the caller's to see
+            # What a hook raises is kept from the wakes and the TaskDone that
+            # follow it. An interrupt on the main thread, where _on_end() on an
+            # ended task or what lost the task tells it, is the user's Ctrl-C:
+            # raised, not logged
             try:
                 fn(_done(t))
             except Exception as e:
@@ -557,7 +563,7 @@ class _Runtime:
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
         """
-        _check_off_loop("flush")
+        _check_may_wait("flush")
         if timeout is None:
             timeout = self._config.stop_timeout
         if timeout < 0:
@@ -600,7 +606,7 @@ class _Runtime:
     def _ends_within(self, t: _Task, timeout: float) -> bool:
         """Block up to *timeout* seconds until *t* has ended, or is lost; False
         if it has not."""
-        return self._block(t, t.ended, timeout)
+        return self._block(t, t.ended, timeout, None)
 
     def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
         """Lose each of *tasks*; returns the first exception one raised, an
@@ -675,7 +681,7 @@ class _Runtime:
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
         """
-        _check_off_loop("shutdown")
+        _check_may_wait("shutdown")
         if timeout is None:
             timeout = self._config.stop_timeout
         if timeout < 0:

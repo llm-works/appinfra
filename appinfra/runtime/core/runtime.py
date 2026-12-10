@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+import itertools
 import multiprocessing as mp
 
 # Imported now, not at the first process start: on import it registers
@@ -61,11 +62,10 @@ class Runtime(_Runtime):
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
-            "task_id": self._ask_task_id,
             SPAWN: self._ask_spawn,
         }
-        # The runtime a process task's child spawns on, pickled to each child
-        self._child_runtime = _ChildRuntime(config)
+        # Numbers each child process, for the block of its tasks' ids (ids.py)
+        self._blocks = itertools.count(1)
 
     def start(self) -> None:
         """Start the runtime; RuntimeError if it was started already, and in a
@@ -114,7 +114,7 @@ class Runtime(_Runtime):
             self._io,
             self._relay,
             self._answer_ask,
-            self._child_runtime,
+            _ChildRuntime(self._config, next(self._blocks)),
             self._config.process,
             self._end_hook,
             task_id,
@@ -146,15 +146,6 @@ class Runtime(_Runtime):
         through: SpawnsFor = spawner if isinstance(spawner, SpawnsFor) else self
         spawn = functools.partial(through._spawn_for, through)
         serve(self._lg, self._io, spawn, process, data)
-
-    def _ask_task_id(self, process: _ProcessTask, count: int) -> int:
-        """A child's Ask "task_id": reserve *count* ids and answer the first."""
-        if type(count) is not int or count < 1:
-            raise ValueError(f"a range of task ids is a positive int, not {count!r}")
-        with self._lock:
-            first = self._next_task_id
-            self._next_task_id += count
-            return first
 
     def _on_close(self) -> None:
         """shutdown() has begun: unregister the shutdown at exit."""

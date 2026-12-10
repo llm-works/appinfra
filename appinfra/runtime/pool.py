@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
+from .chan.waiter import check_off_io
 from .core.task import Spawner, Target, Task, TaskDone, _current_stop
 
 
@@ -67,6 +68,7 @@ class Pool:
             raise RuntimeError(
                 "spawn() may block the event loop; await aspawn(), or use try_spawn()"
             )
+        check_off_io("Pool.spawn()")
         self._slots.recv(stop=_current_stop())
         return self._spawn(on, fn, args, name, done, target, derive_lg)
 

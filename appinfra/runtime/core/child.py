@@ -40,10 +40,6 @@ class _InChildRuntime(_Runtime):
         self._started_runtime = True
         self._remote = RemoteTasks(lg, io, self._end_hook, self._lose)
 
-    def _reserved_id(self) -> int:
-        """The new task's id, from the root's ranges."""
-        return self._ids.take()
-
     def _spawn_for(
         self,
         spawner: Spawner,
@@ -105,18 +101,20 @@ class _InChildRuntime(_Runtime):
 
 class _ChildRuntime:
     """What a process task's child spawns on: a runtime of the child's own,
-    made with the root's *config* on the first spawn. Pickled as the config."""
+    made with the root's *config* on the first spawn, its tasks' ids those of
+    *block*. Pickled as the two."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, block: int) -> None:
         self._config = config
+        self._block = block
         self._lock = threading.Lock()  # guards everything below
         self._parts: tuple[Logger, IO, StopSignal] | None = None  # set by open()
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
-    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config]]:
-        """Pickled as its config alone."""
-        return (_ChildRuntime, (self._config,))
+    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int]]:
+        """Pickled as its config and block alone."""
+        return (_ChildRuntime, (self._config, self._block))
 
     def open(self, lg: Logger, io: IO, stop: StopSignal) -> None:
         """In the child, before its call: set its logger, rt-io and stop."""
@@ -176,7 +174,7 @@ class _ChildRuntime:
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
                 lg, io, stop = self._parts
-                ids = TaskIds(self._config.process.task_ids)
+                ids = TaskIds(self._block)
                 self._runtime = _InChildRuntime(lg, self._config, io, ids, stop)
             return self._runtime
 

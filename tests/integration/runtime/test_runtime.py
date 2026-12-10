@@ -579,7 +579,6 @@ class TestHandle:
             "alive",
             "lost",
             "detach",
-            "on_end",
             "kind",
             "process",
         }
@@ -1407,7 +1406,7 @@ class TestSpawnHooks:
         done.send(TaskDone(0, None, None, None))  # full
         finish, reporting = threading.Event(), _HeldReport()
         t = rt.spawn(finish.wait, 10.0, done=done)
-        t.on_end(reporting)
+        t._on_end(reporting)
         threading.Thread(target=t.kill if lost else finish.set).start()
         assert reporting.entered.wait(5.0)
         reporting.release_as_waited_for(rt, monkeypatch)
@@ -1459,7 +1458,7 @@ class TestSpawnHooks:
             done.send(TaskDone(0, None, None, None))
         finish, reporting = threading.Event(), _HeldReport()
         t = rt.spawn(finish.wait, 10.0, name="slow", done=done)
-        t.on_end(reporting)
+        t._on_end(reporting)
         finish.set()
         assert reporting.entered.wait(5.0)
         try:
@@ -1486,7 +1485,7 @@ class TestSpawnHooks:
             rt.shutdown(30.0)
             shut.set()
 
-        t.on_end(shut_down)
+        t._on_end(shut_down)
         release.set()
         assert shut.wait(5.0)
         assert t._t.join(5.0)  # Private: its thread, until it has reported

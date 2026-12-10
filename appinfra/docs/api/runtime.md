@@ -21,6 +21,10 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   once
 - **A scheduler**: a `Scheduler` runs tasks in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
+- **No callbacks**: what happens (a task's end, a value, a stop) is waited for, never delivered
+  to a function of the caller's. A task waits, on its own thread or in its coroutine; see
+  [Threads](#threads) for which thread may wait, what happens where one may not, and what else of
+  the caller's code the runtime runs
 
 What the package exports is the whole API: `Runtime` is final, `Task` is subclassed only by
 `Scheduler`, and the handles `spawn()` returns cannot be constructed directly.
@@ -116,12 +120,13 @@ if __name__ == "__main__":
 - inside the child, `this_task()` works as in any task, with the parent's task id and name. Its
   logger has the runtime logger's name, or the derived one with `derive_lg`, and the runtime's
   handlers in the parent emit its records: they come back over the child's link, ahead of its
-  outcome, and are handled on one thread the runtime shares among its children, or on its I/O
-  thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
-  from an `atexit` handler say, is dropped
+  outcome, and are handled on one thread the runtime shares among its children, started once a
+  child logs. A record the child logs after its task has ended, from an `atexit` handler say, is
+  dropped
 - `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
-  child's own, made on the first spawn. Their ids come from the root's counter in ranges of
-  [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
+  child's own, made on the first spawn. Each child process numbers its tasks in a block of 2^40
+  ids of its own, so a task id is unique across the parent and every child, with nothing asked
+  of the parent.
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
 - with `Target.GLOBAL` or `Target.ISOLATED` the child asks the main runtime, which spawns the
@@ -230,14 +235,13 @@ if __name__ == "__main__":
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
-| `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
+| `t.join(timeout=None, stop=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With `stop=`, a `StopSignal` such as `this_task().stop`, the wait ends with `StoppedError` once it is set, and the task runs on. With a *timeout* of 0 it answers at once, on an event loop as well |
+| `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop, without `stop=`: a loop task's own stop cancels it at the `await`; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
-| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block. A lost task (`t.lost`) has ended: `fn` gets its `TaskLostError`, on the thread that lost it. An exception `fn` raises is logged; on the main thread, one that is not an `Exception` (`KeyboardInterrupt`) is raised there, by `on_end()` or the call that lost the task. Unregistering as the task ends may come too late to stop the call |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -382,6 +386,10 @@ so its plain `await jobs.arecv()` ends all the same.
   and a `Scope` what stops several together
 - a wait for a slot, in a `Pool` or a `Group` with a limit, takes no `stop=`: it ends with the
   calling task's stop by itself
+- a wait for a task: `join(stop=)` ends with the stop given, and the task runs on. `wait()` takes
+  no `stop=`: its `StoppedError` says the task waited for was stopped. `await t` and `ajoin()`
+  take none either; in a loop task, its own stop cancels them at the `await`. `Group.wait()`
+  takes none
 - a task's signal is also set as the task ends, so work it handed the signal to is told
 - a `StopSignal` made by hand, `StopSignal()`, ends a wait for another reason than the task's own
   stop, given to it as `stop=`
@@ -457,22 +465,22 @@ A `Promise` is built on a `Chan` and behaves as one where the two meet:
 - in another process than its own, `is_settled()` and `wait(0)` are refused on an event loop's
   thread, as a `Chan`'s calls are: `await promise` is for there
 
-With `Task.on_end()` it holds one outcome for every reader: whichever settles it first, the task's
-end or the code that gives up at a deadline. A task that ends just after `join()` times out can
-still settle it first:
+Settled by a task that waits for another, it holds one outcome for every reader: whichever
+settles it first, the task's end or the code that gives up at a deadline. A task that ends just
+after `join()` times out can still settle it first:
 
 ```python
 ended = Promise[int]()
 
 
-def settle(end: TaskDone) -> None:
-    if end.error is not None:
-        ended.fail(end.error)
-    else:
-        ended.settle(end.result)
+def settle() -> None:
+    try:
+        ended.settle(task.wait())
+    except BaseException as e:  # the task's outcome, whatever it raised
+        ended.fail(e)
 
 
-task.on_end(settle)
+rt.spawn(settle).detach()
 task.cancel()
 if not task.join(5.0):
     ended.fail(TimeoutError("gave up"))  # ignored if the task's end settled it first
@@ -572,7 +580,6 @@ runtime:
   compute:
     process:
       method: spawn   # forkserver or spawn
-      logs: thread    # thread or rt-io
     stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
     kill_timeout: 2s
 ```
@@ -580,8 +587,6 @@ runtime:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
-| `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
-| `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
 | `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 
@@ -599,6 +604,67 @@ runtime:
 - `rt.config` is what a runtime was configured with. An application that also uses
   `appinfra.config.Config` imports it under another name: `from appinfra.runtime import Config as
   RuntimeConfig`
+
+## Threads
+
+A runtime runs on these threads, in each process that uses it. What may wait depends on the
+thread. Where a wait is not allowed, the runtime's own calls raise `RuntimeError` at once: they
+never wait there. A call with nothing left to wait for may answer there instead, as the `wait()` or
+`join()` of a task that has ended does, or the `wait()` of a stop that is set.
+
+| Thread | What runs on it | A call that blocks there |
+|--------|-----------------|--------------------------|
+| the caller's threads, and one per sync task (`appinfra-rt-<id>`) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()`, `join()` and `Pool.spawn()` wait here |
+| the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await. A call that blocks by other means holds every async task |
+| the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
+| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, and any thread that logs through it meanwhile, the I/O thread included |
+
+The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
+task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a
+task; a stop is seen on `this_task().stop`; a value is received from a `Chan`. Besides its tasks,
+the runtime runs what the caller defined or configured for it: the methods of a `Scheduler`'s
+[policy](#policy), the pickle methods of a value that crosses between processes, and the logger's
+handlers, on whichever thread logs.
+
+### The I/O thread
+
+One per process: started with the runtime in the main process, and with each process task's
+child. It delivers everything that crosses between processes:
+- the values of a `Chan` or `Promise` handed to a process task, in both directions
+- a process task's end and outcome, and a `Scheduler`'s tasks and their outcomes
+- a stop or a kill on its way to a child, and what a child asks of the main runtime
+- the timers the runtime itself sets: a kill's `kill_timeout`, the timeout of a wait made from
+  another process
+
+It is the runtime's own, but two kinds of the caller's code run on it:
+- **log handlers**: what the runtime itself logs on this thread, e.g. that a detached process task
+  failed, goes to the logger's handlers there. A handler must not block, on any thread: `logging`
+  holds its lock meanwhile, and a record logged on this thread waits for it
+- **pickling**: a value that crosses between processes is unpickled on the I/O thread of the
+  process that receives it, and a value another process receives from a `Chan` made here is
+  pickled on this one. What a type defines for pickle runs there: `__reduce__`, `__getstate__`,
+  `__setstate__`, and the import of its module if it was not imported yet
+
+A pickle method only builds and restores state. If it does more:
+- **it waits on the runtime** (`recv()`, the `wait()` or `join()` of a task still running,
+  `Pool.spawn()`, `shutdown()`): the call raises `RuntimeError`, and the value is lost with it.
+  The send or receive that carried it fails with that error, or it is logged where nothing waits
+  for it
+- **it blocks by other means** (a sleep, a lock, a request over the network, a long computation):
+  nothing detects it, and for as long as it lasts the process delivers nothing between
+  processes. A process task that has ended is not seen to end, a `recv()` from another process
+  does not return, a stop or a kill does not reach a child, and a `kill_timeout` does not run out.
+  If what it blocks on is itself delivered by the I/O thread, it never ends
+
+### Waits the runtime cannot rule out
+
+A wait in a task is the task's own: the runtime ends it at its `timeout`, at the `stop=` given,
+or when what it waits for happens. Two tasks can still wait for each other, as in any concurrent
+program. One case comes with a bounded `Pool` or `Scheduler`: a task that holds a slot and waits
+for tasks it spawns into the same one. Once every slot is held by such a task, none frees.
+`Pool.spawn()` then waits for good, and a spawn straight into a `Scheduler` raises `NoSlotError`.
+Tasks that spawn into their own pool need a limit above the number that can wait at once, or a
+pool of their own for the tasks they spawn.
 
 ## Channels
 
@@ -983,8 +1049,7 @@ def serve(listener: Listener) -> None:
   thread owner is declared lost, as any thread is, and its tasks, cancelled by the close, are
   not killed
 - a close first waits for a spawn under way to return, and `timeout` does not cut that wait
-  short. It is the spawner's own `spawn()`, which returns at once, except in a process task's
-  child when it has to ask the root runtime for a range of [task ids](#configuration)
+  short. It is the spawner's own `spawn()`, which returns at once
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost. A lost task has ended, and is dropped from `tasks`
@@ -1098,8 +1163,8 @@ if __name__ == "__main__":
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what
-  ended the last of them. `sched.kill()` kills its workers too; `join()`, `alive()` and
-  `on_end()` are a task's. It is a task of its runtime and stops with it
+  ended the last of them. `sched.kill()` kills its workers too; `join()` and `alive()`
+  are a task's. It is a task of its runtime and stops with it
   (`Runtime.shutdown()`), whichever task makes it; `Scheduler(rt, scope=scope)` makes it a task
   of that `Scope`, which stops and waits for it as for any of its tasks. The scope spawns on
   the same runtime, itself or nested in one that does: any other raises `ValueError`. Once
@@ -1206,7 +1271,7 @@ turns on the scheduler's decisions alone.
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
-| `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` and given to `Task.on_end()`'s function |
+| `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler` or a `Scope` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |

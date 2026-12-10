@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Promise across threads, event loops and processes, and Task.on_end(), which
+"""Promise across threads, event loops and processes, and Task._on_end(), which
 settles one from a task's end."""
 
 from __future__ import annotations
@@ -591,7 +591,7 @@ class TestAcrossProcesses:
         assert promise.wait(DUE) == 42
 
 
-# -- Task.on_end() -----------------------------------------------------------
+# -- Task._on_end() -----------------------------------------------------------
 
 
 def returns(value: int) -> int:
@@ -638,7 +638,7 @@ def outcome_of(task: Task) -> Promise[int]:
         else:
             promise.settle(end.result)
 
-    task.on_end(settle)
+    task._on_end(settle)
     return promise
 
 
@@ -700,10 +700,10 @@ class TestTaskOnEnd:
     def test_on_an_ended_task_a_function_that_raises_is_not_the_callers_error(
         self, rt: Runtime
     ) -> None:
-        """Logged, as one called at the task's end is: on_end() never raises it."""
+        """Logged, as one called at the task's end is: _on_end() never raises it."""
         task = rt.spawn(returns, 42)
         assert task.join(DUE)
-        task.on_end(fails)
+        task._on_end(fails)
         assert outcome_of(task).wait(0) == 42
 
     def test_on_an_ended_task_an_interrupt_reaches_a_caller_on_the_main_thread(
@@ -715,13 +715,13 @@ class TestTaskOnEnd:
         task = rt.spawn(returns, 42)
         assert task.join(DUE)
         with pytest.raises(SystemExit, match="from on_end"):
-            task.on_end(exits)
+            task._on_end(exits)
 
     def test_an_unregistered_function_is_not_called(self, rt: Runtime) -> None:
         running: Chan[None] = Chan(None)
         task = rt.spawn(until_stopped, running)
         calls: list[str] = []
-        unregister = task.on_end(lambda end: calls.append("dropped"))
+        unregister = task._on_end(lambda end: calls.append("dropped"))
         ended = outcome_of(task)
         unregister()
         running.recv(DUE)
@@ -738,7 +738,7 @@ class TestTaskOnEnd:
         after it still is."""
         running: Chan[None] = Chan(None)
         task = rt.spawn(until_stopped, running)
-        task.on_end(raises)
+        task._on_end(raises)
         ended = outcome_of(task)
         running.recv(DUE)
         task.cancel()

@@ -1113,7 +1113,7 @@ class TestStop:
         try:
             task = sched.spawn(pid)
             lost = TaskDone(sched.id, None, None, TaskLostError(sched.id))
-            sched._dispatcher.ended(lost)  # Private: what on_end() calls with it
+            sched._dispatcher.ended(lost)  # Private: what _on_end() calls with it
             assert task.alive()
         finally:
             release.set()

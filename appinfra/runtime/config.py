@@ -17,26 +17,16 @@ from ..time.delta import InvalidDurationError, delta_to_secs
 # them held
 METHODS = ("forkserver", "spawn")
 
-# Where the records a process task's child logs are handled in the parent: on
-# a thread of the runtime's own, or on rt-io (runtime/relay.py)
-LOGS = ("thread", "rt-io")
-
 
 @dataclass(frozen=True)
 class ProcessConfig:
-    """How a runtime's process tasks start and log.
+    """How a runtime's process tasks start.
 
     Attributes:
         method: The multiprocessing start method of each child.
-        logs: Where the children's log records are handled: "thread", on a
-            thread of the runtime's own, or "rt-io" (see relay.py).
-        task_ids: How many task ids a child takes from the root runtime at
-            a time, for the tasks it spawns.
     """
 
     method: str = "forkserver"
-    logs: str = "thread"
-    task_ids: int = 1024
 
     def __post_init__(self) -> None:
         """Validate the fields; ValueError if any is invalid."""
@@ -47,10 +37,6 @@ class ProcessConfig:
             )
         if self.method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, not {self.method!r}")
-        if self.logs not in LOGS:
-            raise ValueError(f"logs must be one of {LOGS}, not {self.logs!r}")
-        if type(self.task_ids) is not int or self.task_ids < 1:
-            raise ValueError(f"task_ids must be a positive int, not {self.task_ids!r}")
 
 
 @dataclass(frozen=True)

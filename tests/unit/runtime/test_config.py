@@ -19,8 +19,6 @@ class TestConfig:
     def test_the_defaults(self) -> None:
         config = Config()
         assert config.process.method == "forkserver"
-        assert config.process.logs == "thread"
-        assert config.process.task_ids == 1024
         assert config.stop_timeout == 5.0
         assert config.kill_timeout == 1.0
 
@@ -32,15 +30,6 @@ class TestConfig:
     def test_a_kill_timeout_must_be_finite_and_not_negative(self, bad: float) -> None:
         with pytest.raises(ValueError, match="kill_timeout"):
             Config(kill_timeout=bad)
-
-    @pytest.mark.parametrize("bad", [0, -1, 1.5, True])
-    def test_task_ids_must_be_a_positive_int(self, bad: object) -> None:
-        with pytest.raises(ValueError, match="task_ids"):
-            ProcessConfig(task_ids=bad)  # type: ignore[arg-type]
-
-    def test_unknown_logs_are_refused(self) -> None:
-        with pytest.raises(ValueError, match="'io'"):
-            ProcessConfig(logs="io")
 
     def test_fork_is_refused_for_the_runtimes_threads(self) -> None:
         with pytest.raises(ValueError, match="threads"):
@@ -74,11 +63,11 @@ class TestFromConfig:
         with pytest.raises(ValueError, match="kill_timeout"):
             Config.from_config({"kill_timeout": "soon"})
 
-    def test_logs_are_read_from_the_section(self) -> None:
+    def test_the_method_is_read_from_the_section(self) -> None:
         """Every key the section accepts reaches the config: none is checked
         and then left at its default."""
-        config = Config.from_config({"process": {"logs": "rt-io", "task_ids": 64}})
-        assert (config.process.logs, config.process.task_ids) == ("rt-io", 64)
+        config = Config.from_config({"process": {"method": "spawn"}})
+        assert config.process.method == "spawn"
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
         section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})

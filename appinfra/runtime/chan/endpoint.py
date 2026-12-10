@@ -50,6 +50,7 @@ from .waiter import (
     ThreadWaiter,
     Waiter,
     apark,
+    check_off_io,
     park,
 )
 
@@ -140,6 +141,8 @@ class Endpoint:
             StoppedError: If *stop* was set while the call waited.
             Exception: As *op* raised it at the home, or the codec's.
         """
+        # Before the call is posted: refused once it is, it may still run there
+        check_off_io(f"a channel's {op}() in another process")
         waiter = ThreadWaiter()
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)

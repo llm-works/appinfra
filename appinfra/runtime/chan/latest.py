@@ -25,6 +25,7 @@ from .waiter import (
     Waiters,
     _nothing,
     apark,
+    check_off_io,
     park,
 )
 
@@ -128,6 +129,8 @@ class Latest(Generic[T]):
                     "wait() may block the event loop; await awaited(), or pass "
                     "timeout=0"
                 )
+            if left != 0:
+                check_off_io("Latest.wait()")
             waiter = ThreadWaiter()
             if self._enter(waiter, seen, left):
                 park(waiter, functools.partial(self._leave, waiter), left, stop)

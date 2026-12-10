@@ -27,7 +27,7 @@ class Factory:
 
         # runtime:
         #   compute:
-        #     process: {method: spawn, logs: rt-io}
+        #     process: {method: spawn}
         #     stop_timeout: 30s
         rt = Factory(lg, config.runtime).create("compute")
     """

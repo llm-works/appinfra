@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Where the records a process task's child logs are handled in the parent.
-
-ProcessConfig.logs picks the relay: "thread" (ThreadRelay, the default)
-handles them on one thread of the runtime's own, "rt-io" (InlineRelay) on
-rt-io. Internal."""
+"""Where the records a process task's child logs are handled in the parent:
+on one thread of the runtime's own, never on rt-io, which a handler would
+hold. Internal."""
 
 from __future__ import annotations
 
@@ -34,28 +32,6 @@ class Relay(Protocol):
 
     def close(self, timeout: float) -> None:
         """Handle what was delivered, within *timeout* seconds; drop the rest."""
-
-
-class InlineRelay:
-    """Handles each record as it is delivered, on rt-io."""
-
-    def __init__(self, lg: Logger) -> None:
-        """A relay to *lg*'s handlers."""
-        self._lg = lg
-        self._closed = False
-
-    def deliver(self, payload: bytes) -> None:
-        """Handle the record now; dropped once the relay is closed."""
-        if not self._closed:
-            _handle(self._lg, payload)
-
-    def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* now: each record was handled as it came."""
-        _call(fn)
-
-    def close(self, timeout: float) -> None:
-        """Drop what is delivered after this."""
-        self._closed = True
 
 
 class ThreadRelay:
@@ -122,11 +98,6 @@ class ThreadRelay:
                 return
             if item is not None and not isinstance(item, bytes):
                 _call(item)
-
-
-def relay(lg: Logger, logs: str) -> Relay:
-    """The relay to *lg*'s handlers that *logs* (ProcessConfig.logs) names."""
-    return ThreadRelay(lg) if logs == "thread" else InlineRelay(lg)
 
 
 def _handle(lg: Logger, payload: bytes) -> None:

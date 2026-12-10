@@ -357,26 +357,13 @@ class FieldFormatter:
             )
         return s
 
-    def _render_exception(self, e: Exception) -> str:
-        """Render the exception's type, message and traceback.
-
-        Uses the exception's own __traceback__ rather than sys.exc_info(), so
-        the logged exception is rendered even outside its except block (no
-        frames if it was never raised).
-        """
-        if not isinstance(e, Exception):
+    def _render_exception(self, e: BaseException) -> str:
+        """Render the exception as Python does: traceback, causes, notes, group."""
+        if not isinstance(e, BaseException):
             raise FormatterError(f"Not an exception: {type(e)}")
-
-        out = f"{type(e).__name__}: {e}"
-
-        for filename, lineno, function_name, text in traceback.extract_tb(
-            e.__traceback__
-        ):
-            out += f'\n  File "{filename}", line {lineno}, in {function_name}'
-            if text:
-                out += f"\n    {text.strip()}"
-
-        return out
+        # From its own __traceback__, not sys.exc_info(): it may be logged
+        # outside its except block
+        return "".join(traceback.format_exception(e)).rstrip("\n")
 
 
 class LocationRenderer:

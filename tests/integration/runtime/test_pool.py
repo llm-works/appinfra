@@ -195,6 +195,30 @@ class TestSpawn:
         assert pool.try_spawn(double, 1) is None
         second.cancel()
 
+    def test_tasks_holding_every_slot_that_spawn_into_it_wait(
+        self, rt: Runtime
+    ) -> None:
+        """Each holds its slot while it waits for one more: none frees, and
+        the pool does nothing about it; try_spawn() refuses meanwhile. The
+        waits are the tasks' own: one stopped gives its slot to the other."""
+        pool = Pool(rt, 2)
+        both_hold = threading.Event()
+
+        def spawns_into_its_pool() -> int:
+            assert both_hold.wait(DUE)
+            sub: Task = pool.spawn(double, 21)
+            result: int = sub.wait(DUE)
+            return result
+
+        holders = [pool.spawn(spawns_into_its_pool) for _ in range(2)]
+        both_hold.set()
+        assert waiting(pool, spawners=2)
+        assert pool.try_spawn(double, 1) is None
+        holders[0].cancel()
+        with pytest.raises(StoppedError):
+            holders[0].wait(DUE)
+        assert holders[1].wait(DUE) == 42
+
     def test_on_the_loop_it_is_refused(self, rt: Runtime) -> None:
         """It may wait, which would block every task on the loop; nothing is
         taken for the refusal."""

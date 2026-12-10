@@ -20,7 +20,8 @@ from typing import Any, Protocol, final, runtime_checkable
 
 from ...log import Logger
 from ..chan import Chan
-from ..chan.waiter import Posted
+from ..chan.chan import _check_valid
+from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
 from ..stop import StopSignal
 
@@ -249,7 +250,7 @@ class _TaskOps(Protocol):
 
     def _await(self, t: _Task) -> Coroutine[Any, Any, Any]: ...
 
-    def _join(self, t: _Task, timeout: float | None) -> bool: ...
+    def _join(self, t: _Task, timeout: float | None, stop: StopLike | None) -> bool: ...
 
     def _ajoin(self, t: _Task, timeout: float | None) -> Coroutine[Any, Any, bool]: ...
 
@@ -327,6 +328,7 @@ class Task:
             TaskLostError: If the task is lost: see lost.
             BaseException: Whatever the task's function raised.
         """
+        _check_valid(timeout)
         return self._rt._wait(self._t, timeout)
 
     def __await__(self) -> Generator[Any, None, Any]:
@@ -337,7 +339,9 @@ class Task:
         """
         return self._rt._await(self._t).__await__()
 
-    def join(self, timeout: float | None = None) -> bool:
+    def join(
+        self, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> bool:
         """Wait up to *timeout* seconds for the task to end, whatever its outcome.
 
         Works on a detached task too. Returns True once the task has ended,
@@ -346,8 +350,11 @@ class Task:
         Raises:
             RuntimeError: If the wait would block an event loop (ajoin() is
                 for there) or the task's own thread.
+            StoppedError: If *stop* is set while waiting; the task runs on.
+                A *timeout* of 0 waits for nothing, so never raises it.
         """
-        return self._rt._join(self._t, timeout)
+        _check_valid(timeout)
+        return self._rt._join(self._t, timeout, stop)
 
     async def ajoin(self, timeout: float | None = None) -> bool:
         """join(), on any event loop, which runs meanwhile.
@@ -355,6 +362,7 @@ class Task:
         Raises:
             RuntimeError: If the task awaits its own end.
         """
+        _check_valid(timeout)
         return await self._rt._ajoin(self._t, timeout)
 
     def cancel(self) -> Task:
@@ -404,18 +412,12 @@ class Task:
         """Give up waiting for the task: its failure is logged instead."""
         self._rt._detach(self._t)
 
-    def on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
-        """Call *fn* with the task's end once it has ended, or at once if it
-        has; returns a function that unregisters it.
-
-        The task stays waited for as before, where spawn()'s *done* detaches
-        it. *fn* runs on the thread the task ends on, or the caller's if it
-        has ended, and must not block. A lost task has ended: *fn* gets its
-        TaskLostError, on the thread that lost it. An exception it raises is
-        logged; on the main thread, one that is not an Exception
-        (KeyboardInterrupt) is raised there, by on_end() or the call that lost
-        the task. Unregistering as the task ends may come too late to stop the call.
-        """
+    def _on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
+        """Call *fn*, which must not block, with the task's end once it is
+        marked ended, or at once if it has; returns its unregister. *fn* runs
+        on the thread the task ends on, rt-io for a process task: the
+        runtime's own, never a caller's function. A lost task has ended: *fn*
+        gets its TaskLostError. An exception it raises is logged."""
         return self._rt._tell_end(self._t, fn)
 
     def _when_ended(self, fn: Callable[[], None]) -> Callable[[], None]:

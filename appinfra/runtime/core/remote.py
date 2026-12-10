@@ -24,7 +24,7 @@ from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _UnsendableError
 from ..chan.codec import MAX_PAYLOAD
-from ..chan.crossing import ask_soon, child_endpoint, child_link_ended
+from ..chan.crossing import ask, child_endpoint, child_link_ended
 from ..chan.link import Answer, describe
 from ..chan.waiter import Outcome, Waiter
 from ..io import IO
@@ -249,7 +249,7 @@ class _RemoteTask(_Task):
         endpoint = child_endpoint()
         data, handed = endpoint.encode_handed(request)
         try:
-            ask_soon(SPAWN, data, self._answered)
+            ask(SPAWN, data, self._answered)
         except ClosedError:  # the link ended: what was handed for it may be
             # held again since its home dropped what it held
             endpoint.unsent(handed)
@@ -380,7 +380,7 @@ def serve(
         gone()
     # Before its end is told: the return of one lost is never missed
     task._when_returned(functools.partial(_returned, lg, task, request.ends))
-    task.on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
+    task._on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
 
 
 def _call_of(

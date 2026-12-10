@@ -17,8 +17,6 @@ import pytest
 from appinfra.log import Logger, LoggerExistsError
 from appinfra.runtime import (
     Chan,
-    Config,
-    ProcessConfig,
     Runtime,
     Scope,
     Spawner,
@@ -56,12 +54,10 @@ def lg() -> Iterator[Logger]:
     yield lg
 
 
-@pytest.fixture(params=["thread", "rt-io"], ids=["logs on a thread", "logs on rt-io"])
-def rt(lg: Logger, request: pytest.FixtureRequest) -> Iterator[Runtime]:
-    """A runtime on *lg*, handling its children's records on a log thread
-    of its own, or on rt-io."""
-    config = Config(process=ProcessConfig(logs=request.param))
-    runtime = Runtime(lg, config)
+@pytest.fixture
+def rt(lg: Logger) -> Iterator[Runtime]:
+    """A runtime on *lg*."""
+    runtime = Runtime(lg)
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -117,16 +113,17 @@ def sends(message: str, out: Chan[str]) -> None:
 
 
 class Held(logging.Handler):
-    """Holds the thread handling its first record until *release* is set."""
+    """Holds the thread handling its first record until *let_go* is set."""
 
     def __init__(self) -> None:
         super().__init__()
         self.entered = threading.Event()
-        self.release = threading.Event()
+        # Not "release": that would hide Handler.release(), which handle() calls
+        self.let_go = threading.Event()
 
     def emit(self, record: logging.LogRecord) -> None:
         self.entered.set()
-        self.release.wait(DUE)
+        self.let_go.wait(DUE)
 
 
 def spawn_in_child() -> tuple[int, tuple[Any, ...]]:
@@ -403,7 +400,7 @@ class TestDeriveLg:
                 rt.spawn(sends, "through", out, target=Target.ISOLATED)
                 assert out.recv(timeout=DUE) == "through"
             finally:
-                held.release.set()
+                held.let_go.set()
 
     def test_a_clashing_name_is_refused(self, rt: Runtime, lg: Logger) -> None:
         """A library's logger holds the derived name: spawn() raises."""
