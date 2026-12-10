@@ -211,8 +211,8 @@ def test_a_send_to_another_process_on_the_io_thread_sends_nothing(
 
 
 def test_a_call_that_may_wait_is_refused_though_it_would_not(rt: Runtime) -> None:
-    """As on an event loop: refused for what the call may do, not for what
-    it happens to do, so the outcome does not depend on timing."""
+    """As on an event loop: a channel's call is refused for what it may do,
+    not for what it happens to do, so the outcome does not depend on timing."""
     inbox: Chan[Any] = Chan(1)
     inbox.send(ReceivesAsItIsRestored())
     came = rt.spawn(receives_what_sends, inbox, target=Target.ISOLATED).wait(DUE)

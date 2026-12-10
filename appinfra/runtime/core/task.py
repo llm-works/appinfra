@@ -362,6 +362,7 @@ class Task:
         Raises:
             RuntimeError: If the task awaits its own end.
         """
+        _check_valid(timeout)
         return await self._rt._ajoin(self._t, timeout)
 
     def cancel(self) -> Task:

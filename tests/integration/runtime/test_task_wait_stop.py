@@ -6,6 +6,7 @@ waited for runs on."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Iterator
 
@@ -100,12 +101,18 @@ def raised_by(call: Callable[[], object]) -> BaseException | None:
 
 
 @pytest.mark.parametrize("timeout", [-1, -0.5])
-@pytest.mark.parametrize("wait", ["join", "wait"])
+@pytest.mark.parametrize("wait", ["join", "wait", "ajoin"])
 def test_a_negative_timeout_is_refused(
     running: Task, wait: str, timeout: float
 ) -> None:
     """As a channel wait refuses one: at once, whatever the value."""
-    error = raised_by(lambda: getattr(running, wait)(timeout))
+
+    def waits() -> None:
+        came = getattr(running, wait)(timeout)
+        if wait == "ajoin":
+            asyncio.run(came)
+
+    error = raised_by(waits)
     assert isinstance(error, ValueError), error
     assert "0 or more" in str(error)
     assert running.alive()

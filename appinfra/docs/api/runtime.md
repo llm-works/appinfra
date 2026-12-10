@@ -22,10 +22,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **A scheduler**: a `Scheduler` runs tasks in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 - **No callbacks**: what happens (a task's end, a value, a stop) is waited for, never delivered
-  to a function of the caller's. A task waits, on its own thread or in its coroutine. The
-  runtime runs the caller's code in two places only: a `Scheduler`'s policy, which answers at
-  once on the scheduler's own task, and the pickle methods of a value that crosses between
-  processes; see [Threads](#threads) for which thread may wait and what happens where one may not
+  to a function of the caller's. A task waits, on its own thread or in its coroutine; see
+  [Threads](#threads) for which thread may wait, what happens where one may not, and what else of
+  the caller's code the runtime runs
 
 What the package exports is the whole API: `Runtime` is final, `Task` is subclassed only by
 `Scheduler`, and the handles `spawn()` returns cannot be constructed directly.
@@ -610,7 +609,8 @@ runtime:
 
 A runtime runs on these threads, in each process that uses it. What may wait depends on the
 thread. Where a wait is not allowed, the runtime's own calls raise `RuntimeError` at once: they
-never wait there.
+never wait there. The `wait()` or `join()` of a task that has ended still answers there: it has
+nothing to wait for.
 
 | Thread | What runs on it | A call that blocks there |
 |--------|-----------------|--------------------------|
@@ -621,10 +621,10 @@ never wait there.
 
 The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
 task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a
-task; a stop is seen on `this_task().stop`; a value is received from a `Chan`. The caller's code
-runs only in its tasks, in a `Scheduler`'s [policy](#policy), which answers at once on the
-scheduler's own task, and in the pickle methods of a value that crosses between processes, on
-the I/O thread.
+task; a stop is seen on `this_task().stop`; a value is received from a `Chan`. Besides its tasks,
+the runtime runs what the caller defined or configured for it: the methods of a `Scheduler`'s
+[policy](#policy), the pickle methods of a value that crosses between processes, and the logger's
+handlers, on whichever thread logs.
 
 ### The I/O thread
 
@@ -636,16 +636,19 @@ child. It delivers everything that crosses between processes:
 - the timers the runtime itself sets: a kill's `kill_timeout`, the timeout of a wait made from
   another process
 
-It runs none of the caller's functions, with one exception: **pickling**. A value that crosses
-between processes is unpickled on the I/O thread of the process that receives it, and a value
-another process receives from a `Chan` made here is pickled on this one. What a type defines for
-pickle runs there: `__reduce__`, `__getstate__`, `__setstate__`, and the import of its module if
-it was not imported yet.
+It is the runtime's own, but two kinds of the caller's code run on it:
+- **log handlers**: what the runtime itself logs on this thread, e.g. that a detached process task
+  failed, goes to the logger's handlers there. A handler must not block
+- **pickling**: a value that crosses between processes is unpickled on the I/O thread of the
+  process that receives it, and a value another process receives from a `Chan` made here is
+  pickled on this one. What a type defines for pickle runs there: `__reduce__`, `__getstate__`,
+  `__setstate__`, and the import of its module if it was not imported yet
 
-Such code only builds and restores state. If it does more:
-- **it waits on the runtime** (`recv()`, `wait()`, `join()`, `Pool.spawn()`, `shutdown()`): the
-  call raises `RuntimeError`, and the value is lost with it. The send or receive that carried it
-  fails with that error, or it is logged where nothing waits for it
+A pickle method only builds and restores state. If it does more:
+- **it waits on the runtime** (`recv()`, the `wait()` or `join()` of a task still running,
+  `Pool.spawn()`, `shutdown()`): the call raises `RuntimeError`, and the value is lost with it.
+  The send or receive that carried it fails with that error, or it is logged where nothing waits
+  for it
 - **it blocks by other means** (a sleep, a lock, a request over the network, a long computation):
   nothing detects it, and for as long as it lasts the process delivers nothing between
   processes. A process task that has ended is not seen to end, a `recv()` from another process
