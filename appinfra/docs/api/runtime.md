@@ -1151,7 +1151,8 @@ is the scheduler's to start and retire, and the default answers leave it out.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once: it runs on the
-runtime's loop thread, `lane()` on the spawning thread. A worker a policy retires gets no more
+scheduler's own task, on the runtime's loop thread or, with `kind=TaskKind.THREAD`, on the
+scheduler's thread; `lane()` runs on the spawning thread. A worker a policy retires gets no more
 tasks, drains what it has, and exits; `place()` returning a worker without a free slot is
 refused.
 
