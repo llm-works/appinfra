@@ -114,10 +114,11 @@ class _Worker:
 class Dispatcher:
     """A Scheduler's jobs and workers, changed by its task alone.
 
-    run() is that task's call, and ended() is to be registered on that
-    task's on_end(): it settles the jobs if the task ends before its first
-    step, or is lost. From any thread: ``snapshot``, the load it saw last,
-    and ``down``."""
+    run() or run_on_thread() is that task's call, for a task on the loop or
+    on a thread. ended() or ended_on_thread() is to be registered on that
+    task's on_end(), and returned() on its _when_returned(): between them,
+    every job ends, whenever the task ends. From any thread: ``snapshot``,
+    the load it saw last, and ``down``."""
 
     # Its task's own stop, set as run() begins: read on that task alone
     _stop: StopSignal
@@ -154,6 +155,7 @@ class Dispatcher:
         # with that its stop ended
         self._down_error: BaseException | None = None
         self._drained = False  # shut down, and every worker has ended
+        self._gone_run = False  # _gone() has ended the jobs left
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
         self.snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
@@ -174,8 +176,8 @@ class Dispatcher:
             with self._failing():
                 self._dispatch()
                 while not self.down:
+                    wait = self._next_wait()  # a policy's error is a failure
                     try:
-                        wait = self._next_wait()
                         event = await self._events.arecv(timeout=wait, stop=stop)
                     except TimeoutError:  # The policy's next check is due
                         event = None
@@ -195,8 +197,8 @@ class Dispatcher:
             with self._failing():
                 self._dispatch()
                 while not self.down:
+                    wait = self._next_wait()
                     try:
-                        wait = self._next_wait()
                         event = self._events.recv(timeout=wait, stop=stop)
                     except TimeoutError:
                         event = None
@@ -211,16 +213,28 @@ class Dispatcher:
 
     def ended(self, done: TaskDone) -> None:
         """The task has ended, on any thread: what is left of it goes. Not if
-        it was lost: its call runs on, is told to kill its workers, and
-        settles the jobs as its drain ends; under shutdown() the jobs' Tasks
-        are lost with it."""
+        it was lost: its drain may still run on the loop, and settles the jobs
+        as it ends; under shutdown() the jobs' Tasks are lost with it."""
+        if not isinstance(done.error, TaskLostError):
+            self._gone()
+
+    def ended_on_thread(self, done: TaskDone) -> None:
+        """ended(), for a task on a thread: lost, its call runs on, is told
+        to kill its workers, and settles the jobs as its drain ends."""
         if not isinstance(done.error, TaskLostError):
             self._gone()
             return
-        # A kill is all that loses a thread, and all it does to one: its
-        # call, which alone may touch the workers, hears of it as an event
+        # A thread's kill loses it, and does nothing else to it: its call,
+        # which alone may touch the workers, hears of it as an event
         with contextlib.suppress(ClosedError):
             self._events.send((_KILL_WORKERS,), timeout=0)
+
+    def returned(self) -> None:
+        """The task's call has ended, or will never run: to be registered on
+        that task's _when_returned(). A call stopped before its first step, then
+        lost, never settled the jobs, nor did ended(): this does."""
+        if not self._gone_run:
+            self._gone()
 
     def _next_wait(self) -> float | None:
         """Seconds until the policy's next check, None if it asks for none."""
@@ -345,6 +359,7 @@ class Dispatcher:
         """The task ends, or has: no event is read any more, and a job not
         ended ends as stopped, or with what the scheduler failed with, one
         never taken included."""
+        self._gone_run = True
         # A failure while draining came after the shutdown's error was set
         error = self._failure or self._down_error or StoppedError(STOPPED)
         self._events.close()

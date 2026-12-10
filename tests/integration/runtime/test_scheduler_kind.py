@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """A Scheduler whose task runs on the loop, or on a thread of its own: the
-same scheduler to its callers, whichever it is."""
+same to its callers, except that a thread is lost at its kill."""
 
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -18,12 +19,14 @@ from appinfra.runtime import (
     NotRunningError,
     Runtime,
     Scheduler,
+    SchedulerLoad,
     SchedulerPolicy,
     Scope,
     StoppedError,
     Task,
     TaskKind,
 )
+from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from tests.integration.runtime.test_scheduler import (
     DUE,
@@ -57,6 +60,26 @@ def one_worker(rt: Runtime, kind: TaskKind) -> Scheduler:
 class FailsPlacing(SchedulerPolicy):
     def place(self, lane: object, load: object) -> int | None:
         raise ValueError("place failed")
+
+
+class CheckTimeoutError(TimeoutError):
+    """A policy's own error that happens to be a TimeoutError."""
+
+
+class TimesOutChecking(SchedulerPolicy):
+    """Its first check raises; it checks as the default after that, so a
+    scheduler that swallowed the error serves on."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        object.__setattr__(self, "_raised", threading.Event())
+
+    def next_check(self, load: SchedulerLoad) -> float | None:
+        raised: threading.Event = object.__getattribute__(self, "_raised")
+        if not raised.is_set():
+            raised.set()
+            raise CheckTimeoutError("next_check failed")
+        return super().next_check(load)
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -138,6 +161,15 @@ class TestEitherKind:
         with pytest.raises(ValueError, match="place failed"):
             sched.wait(DUE)
 
+    def test_a_policy_check_that_raises_a_timeout_fails_it(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """A policy's error fails the scheduler, whatever its type: not taken
+        for the end of its own wait for an event."""
+        sched = Scheduler(rt, TimesOutChecking(max_workers=1), kind=kind)
+        with pytest.raises(CheckTimeoutError, match="next_check failed"):
+            sched.wait(DUE)
+
 
 class TestOnAThread:
     def test_a_held_loop_does_not_hold_it(self, rt: Runtime) -> None:
@@ -163,6 +195,24 @@ class TestOnAThread:
             sched.cancel()
             assert not sched.join(0)  # the job ignores its stop: still draining
             assert sched.kill().lost
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+        finally:
+            gate.close()
+
+    def test_a_shutdown_past_its_timeout_loses_it_and_still_ends_its_jobs(
+        self, rt: Runtime
+    ) -> None:
+        """The shutdown's hard stop is a kill: lost, as a thread is, its call
+        runs on, kills its workers and ends the job that ignores its stop."""
+        sched = one_worker(rt, TaskKind.THREAD)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            rt.shutdown(timeout=0)
+            assert sched.lost
             with pytest.raises(StoppedError):
                 task.wait(DUE)
         finally:
@@ -203,6 +253,27 @@ class TestOnAThread:
                 deaf.wait(DUE)
         finally:
             never.close()
+
+    def test_killed_before_its_thread_starts_its_jobs_still_end(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its call never runs then, and its kill loses it at once: a job it
+        never took ends all the same, as stopped."""
+        started = threading.Event()
+        run = _ThreadTask._run
+
+        def held_at_start(t: _ThreadTask) -> None:
+            if t.name == "sched":
+                started.wait(DUE)  # as a thread the OS has not run yet
+            run(t)
+
+        monkeypatch.setattr(_ThreadTask, "_run", held_at_start)
+        sched = one_worker(rt, TaskKind.THREAD)
+        task = sched.spawn(pid)
+        assert sched.kill().lost
+        started.set()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
 
 
 def test_a_process_is_not_a_kind_it_runs_as(rt: Runtime) -> None:
