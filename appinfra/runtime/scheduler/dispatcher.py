@@ -22,7 +22,6 @@ from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
 from ..core.loop import was_killed
-from ..core.runtime import Runtime
 from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import NotRunningError, StoppedError, TaskLostError
@@ -111,6 +110,14 @@ class _Worker:
         self.control.send((CLOSE, None), timeout=0)
 
 
+def _unwatched(_: Load) -> None:
+    """Dispatcher's on_load, when nothing follows its load."""
+
+
+def _unheard() -> None:
+    """Dispatcher's on_down, when nothing is told it shut down."""
+
+
 class Dispatcher:
     """A Scheduler's jobs and workers, changed by its task alone.
 
@@ -126,16 +133,21 @@ class Dispatcher:
     def __init__(
         self,
         lg: Logger,
-        rt: Runtime,
+        rt: SpawnsFor,
         *,
         policy: Policy,
         name: str,
         events: Chan[Any],
         spawner: SpawnsFor,
         worker: Callable[..., None],
+        on_load: Callable[[Load], None] = _unwatched,
+        on_down: Callable[[], None] = _unheard,
     ) -> None:
         """Serve *events* on *rt* per *policy*. Each worker process runs
-        *worker*, and what a job there spawns goes to *spawner*."""
+        *worker*, and what a job there spawns goes to *spawner*. On its task,
+        *on_load* gets each load whose waiting tasks or workers changed, and
+        *on_down* is called once it shuts down, before it fails a job for
+        that; neither may block or raise."""
         self._lg = lg
         self._runtime = rt
         self._policy = policy
@@ -159,20 +171,19 @@ class Dispatcher:
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
         self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
-        # Called on its task with each load whose waiting tasks or workers
-        # differ from the last: must not block or raise
-        self.on_load: Callable[[Load], None] = _unwatched
+        self._on_load = on_load
+        self._on_down = on_down
 
     @property
     def snapshot(self) -> Load:
         """The load its task saw last."""
         return self._snapshot
 
-    @snapshot.setter
-    def snapshot(self, load: Load) -> None:
+    def _publish(self, load: Load) -> None:
+        """Make *load* the snapshot, telling on_load if it changed."""
         seen, self._snapshot = self._snapshot, load
         if (load.queued, load.workers) != (seen.queued, seen.workers):
-            self.on_load(load)
+            self._on_load(load)
 
     @property
     def down(self) -> bool:
@@ -263,7 +274,7 @@ class Dispatcher:
                 self._shut_down(StoppedError(STOPPED))
             self._on(event)
         self._retire()
-        self.snapshot = self._loaded()
+        self._publish(self._loaded())
 
     @contextlib.contextmanager
     def _failing(self) -> Iterator[None]:
@@ -304,7 +315,7 @@ class Dispatcher:
                 except asyncio.CancelledError:
                     continue
                 self._on(event)
-                self.snapshot = self._loaded()
+                self._publish(self._loaded())
         except Exception as e:
             self._drain_failed(e)
             # Its events are no longer to be trusted: their Tasks' ends are
@@ -317,7 +328,7 @@ class Dispatcher:
         try:
             while self._workers:
                 self._on(self._events.recv())
-                self.snapshot = self._loaded()
+                self._publish(self._loaded())
         except Exception as e:
             self._drain_failed(e)
             self._until_workers_ended_on_thread()
@@ -334,7 +345,7 @@ class Dispatcher:
 
     def _drain_ended(self) -> None:
         self._gone()
-        self.snapshot = self._loaded()
+        self._publish(self._loaded())
         self._drained = True
 
     async def _until_workers_ended(self) -> None:
@@ -419,17 +430,17 @@ class Dispatcher:
             self._finish(job, None, StoppedError("the task was stopped"))
             return
         self._jobs[job.id] = job
-        if not job.process:
+        if not job.isolated:
             self._queued[job.lane].append(job)
         self._lg.trace(
             "task queued",
             extra={
                 "task_id": job.task_id,
                 "lane": job.lane.value,
-                "isolated": job.process,
+                "isolated": job.isolated,
             },
         )
-        if job.process:
+        if job.isolated:
             self._start_worker(dedicated_job=job)
 
     def _stop_job(self, jid: int, level: int) -> None:
@@ -454,7 +465,7 @@ class Dispatcher:
                 self._send(queue.popleft(), self._placed(wid, lane))
         for _ in range(self._policy.start(self._loaded())):
             self._start_worker()
-        self.snapshot = self._loaded()
+        self._publish(self._loaded())
 
     def _placed(self, wid: int, lane: Lane) -> _Worker:
         """Worker *wid*; ValueError unless it is live with a free *lane* slot."""
@@ -662,7 +673,7 @@ class Dispatcher:
 
     def _unsend(self, job: _Job) -> None:
         """Drop *job*, which no worker has, and retire a worker started for it."""
-        if job.process:
+        if job.isolated:
             for each in list(self._workers.values()):
                 if each.dedicated_job is job:
                     self._close(each)
@@ -689,6 +700,7 @@ class Dispatcher:
         if self.down:
             return
         self._down_error = error
+        self._on_down()
         for job in list(self._jobs.values()):
             if job.worker is None:
                 self._finish(job, None, error)
@@ -696,7 +708,7 @@ class Dispatcher:
             queue.clear()
         for w in self._workers.values():
             w.task.cancel()
-        self.snapshot = self._loaded()
+        self._publish(self._loaded())
 
     def _loaded(self) -> Load:
         """The jobs waiting and the live workers, as they are now."""
@@ -715,10 +727,6 @@ async def _until_ended(
             await asyncio.shield(future)
         except asyncio.CancelledError:
             on_cancel()
-
-
-def _unwatched(_: Load) -> None:
-    """Dispatcher.on_load, when nothing follows its load."""
 
 
 def _task_ids(jobs: Iterable[_Job]) -> list[int]:

@@ -1115,10 +1115,12 @@ if __name__ == "__main__":
   thread of its own, which a held loop does not hold. Its `kill()` is then a thread's: the
   scheduler is lost, and its thread runs on, kills its workers and ends its tasks
 - `Scheduler(rt, policy, kind=TaskKind.PROCESS)` runs its task in a process of its own:
-  `sched.process` is that child. The policy is pickled to it (`TypeError` if it cannot be), each
-  task and its outcome cross to it and back, and `load()` is what it reported last. Its workers
-  are still children of the main process. Its `kill()` kills that process and its workers; if
-  the process ends on its own, the tasks left end with its error and the workers are killed
+  `sched.process` is that child. The policy is pickled to it: one that does not pickle fails the
+  scheduler with what pickling raised. Each task and its outcome cross to it and back, and
+  `load()` is what it reported last, and empty once that process has ended, its workers still
+  being killed. Its workers are still children of the main process. Its `kill()` kills that
+  process; its workers are then killed, and its tasks ended, after its `wait()` has returned.
+  If the process ends on its own, the same follows, the tasks left ending with its error
 - `kill()` on a `Task` of the scheduler hard-stops that one call in its worker, as it does a task
   of its kind: an interruption for a coroutine function; a plain function is told. A
   `Target.ISOLATED` task has its worker killed. A task no worker has yet ends at once. The
@@ -1133,9 +1135,10 @@ if __name__ == "__main__":
 
 A function spawned on a scheduler is pickled to its worker by name: it is defined at module
 level, and `spawn()` refuses one that does not pickle, a lambda say. Its arguments are pickled
-too, through the scheduling process: keep them small. A task given a path, a key or a
-[`Lazy`](#lazy) loads its data in the worker; a task given the data has it copied through the one
-process every worker shares.
+too, through the scheduling process: keep them small. On a scheduler with
+`kind=TaskKind.PROCESS` they cross twice more: into the scheduler's process, and from it to the
+worker through the main process. A task given a path, a key or a [`Lazy`](#lazy) loads its data
+in the worker; a task given the data has it copied through the one process every worker shares.
 
 ### Policy
 
@@ -1159,9 +1162,8 @@ otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on
 scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
 process. `lane()` runs on the spawning thread, in the caller's process. A worker a policy retires
-gets no more
-tasks, drains what it has, and exits; `place()` returning a worker without a free slot is
-refused.
+gets no more tasks, drains what it has, and exits; `place()` returning a worker without a free
+slot is refused.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.

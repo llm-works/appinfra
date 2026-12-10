@@ -13,11 +13,10 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
-import pickle
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any
 
 from ..chan import Chan, ClosedError, Latest
 from ..core.runtime import Runtime
@@ -30,6 +29,7 @@ from .policy import Lane, Load, Policy
 
 # From the scheduler's process, on the caller's events Chan
 OUTCOME = "outcome"  # (OUTCOME, job id, result, error): the job ended
+DOWN = "down"  # (DOWN,): it shut down, ahead of the jobs it fails for that
 
 # Seconds the scheduler's process waits to hand its events Chan to its
 # caller's: the failure path, as that process only has to take it
@@ -66,12 +66,17 @@ def serve(
     worker: Callable[..., None],
     up: Chan[Chan[Any]],
     loads: Chan[Load],
+    back: Chan[Any],
 ) -> None:
     """The call of a scheduler's process task: a Dispatcher, served on this
-    thread. Its events Chan goes *up* to its caller, its load to *loads*."""
+    thread. Its events Chan goes *up* to its caller, its load to *loads*,
+    and its shutdown *back* on its caller's events."""
     task = this_task()
-    # This process's runtime: a worker it spawns is spawned by the main one
-    rt = cast(Runtime, task._spawner)
+    # The child's runtime stand-in, not its runtime: a worker spawned through
+    # it is owned, so it is cancelled as this process's runtime stops. The
+    # main runtime spawns it, bound to the Scheduler (Workers)
+    rt = task._spawner
+    assert isinstance(rt, SpawnsFor)
     events: Chan[Any] = Chan(None)
     dispatcher = dispatches(
         task.lg,
@@ -79,17 +84,18 @@ def serve(
         policy=policy,
         name=name,
         events=events,
-        spawner=cast(SpawnsFor, rt),
+        spawner=rt,
         worker=worker,
+        on_load=functools.partial(_report, loads),
+        on_down=functools.partial(_report, back, (DOWN,)),
     )
-    dispatcher.on_load = functools.partial(_report, loads)
     up.send(events, timeout=_UP_DUE)
     dispatcher.run_on_thread()
 
 
-def _report(loads: Chan[Load], load: Load) -> None:
+def _report(chan: Chan[Any], value: Any) -> None:
     with contextlib.suppress(Exception):  # its caller is gone, or going
-        loads._offer(load)
+        chan._offer(value)
 
 
 class Workers:
@@ -103,10 +109,18 @@ class Workers:
         self._lock = threading.Lock()
         self._tasks: list[Task] = []  # the workers not seen ended
 
-    def spawn(self, fn: Callable[..., Any], *args: Any, **options: Any) -> Task:
-        """As Runtime.spawn(), bound as _spawn_for() binds."""
-        call = (options.get(key) for key in ("name", "done", "target", "derive_lg"))
-        return self._spawn_for(self, fn, args, *call)
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Chan[TaskDone] | None = None,
+        target: Target | None = None,
+        derive_lg: str | None = None,
+    ) -> Task:
+        """As _spawn_for(). Called by nothing: with it Workers is a SpawnsFor,
+        which Runtime._ask_spawn() checks before it spawns through one."""
+        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 
     def _spawn_for(
         self,
@@ -155,12 +169,7 @@ class Stub:
         worker: Callable[..., None],
     ) -> None:
         """Start a *dispatches* per *policy* as a process task spawned on
-        *on*. *events* is what the jobs' Tasks of *sched* send on.
-
-        Raises:
-            TypeError: If *policy* does not pickle.
-        """
-        _check_crosses(policy)
+        *on*. *events* is what the jobs' Tasks of *sched* send on."""
         self._events = events
         # The scheduler's own events Chan, homed in its process, sent once
         self._up: Chan[Chan[Any]] = Chan(1)
@@ -169,8 +178,9 @@ class Stub:
         self._unfollow = self._load.follow(loads)
         self._workers = Workers(rt, sched)
         self._error: BaseException | None = None  # what the jobs left end with
-        self.down = False  # True once its process task has ended
-        call = (dispatches, policy, name, worker, self._up, loads)
+        # True once its process has said it shut down, or has ended
+        self.down = False
+        call = (dispatches, policy, name, worker, self._up, loads, events)
         options = (name, None, Target.ISOLATED, name)
         self.task = on._spawn_for(self._workers, serve, call, *options)
         try:
@@ -220,12 +230,11 @@ class Stub:
     def _pass(self, remote: Chan[Any], handles: dict[int, Settles], event: Any) -> None:
         """Settle a job with its outcome, or pass *event* on to the process."""
         if event[0] == OUTCOME:
-            _, jid, result, error = event
-            handle = handles.pop(jid, None)
-            if handle is not None:
-                handle.settle(result, error)
+            _settle(handles, event)
         elif event[0] == SUBMIT:
             self._submit(remote, handles, event[1])
+        elif event[0] == DOWN:  # spawn() refuses from here on
+            self.down = True
         else:
             remote._offer(event)
 
@@ -235,13 +244,15 @@ class Stub:
         """Send a copy of *job* whose outcome comes back here. A send, not a
         post: what pickling or unpickling it raised fails the job."""
         assert job.handle is not None  # set as its Task was made
+        if job.handle.stop.is_set():  # cancelled before this was read: never sent
+            job.handle.settle(None, StoppedError("the task was stopped"))
+            return
         handles[job.id] = job.handle
-        copy = _Job(
-            job.id, job.fn, job.args, job.lane, job.process, job.lg_suffix, job.name
-        )
-        copy.task_id, copy.handle = job.task_id, _Reports(self._events, job.id)
+        copy = job.handed_to(_Reports(self._events, job.id))
         try:
             remote.send((SUBMIT, copy))
+        except ClosedError:  # its process is ending: _ended() ends the job
+            pass
         except Exception as e:
             handles.pop(job.id).settle(None, e)
 
@@ -253,9 +264,7 @@ class Stub:
             while True:
                 event = self._events.recv(timeout=0)
                 if event[0] == OUTCOME:
-                    handle = handles.pop(event[1], None)
-                    if handle is not None:
-                        handle.settle(event[2], event[3])
+                    _settle(handles, event)
                 elif event[0] == SUBMIT:
                     handles[event[1].id] = event[1].handle
         error = self._error or StoppedError(STOPPED)
@@ -263,15 +272,13 @@ class Stub:
             handle.settle(None, error)
 
 
+def _settle(handles: dict[int, Settles], event: tuple[Any, ...]) -> None:
+    """Settle the job of an OUTCOME *event*, unless it was ended already."""
+    _, jid, result, error = event
+    handle = handles.pop(jid, None)
+    if handle is not None:
+        handle.settle(result, error)
+
+
 def _no_load() -> Load:
     return Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
-
-
-def _check_crosses(policy: Policy) -> None:
-    """Raise TypeError if *policy* cannot be pickled to the scheduler's process."""
-    try:
-        pickle.dumps(policy)
-    except Exception as e:
-        raise TypeError(
-            f"a Scheduler's policy is pickled to its process: {policy!r} cannot be: {e}"
-        ) from e

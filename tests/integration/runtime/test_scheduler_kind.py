@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler whose task runs on the loop, or on a thread of its own: the
-same to its callers, except that a thread is lost at its kill."""
+"""A Scheduler whose task runs on the loop, on a thread of its own, or in a
+process of its own: the same to its callers, except at its kill: a thread is
+lost at once, and a process's workers and tasks are ended after its wait()
+returns."""
 
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from appinfra.runtime import (
     ProcessExitError,
     Runtime,
     Scheduler,
+    SchedulerLane,
     SchedulerLoad,
     SchedulerPolicy,
     Scope,
@@ -29,8 +32,10 @@ from appinfra.runtime import (
     Task,
     TaskKind,
 )
+from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
+from appinfra.runtime.scheduler.stub import Stub
 from tests.integration.runtime.test_scheduler import (
     DUE,
     apid,
@@ -42,6 +47,7 @@ from tests.integration.runtime.test_scheduler import (
     hold_loop,
     pid,
     until,
+    until_stopped,
 )
 from tests.integration.runtime.test_scheduler_subjobs import spawns
 
@@ -82,6 +88,16 @@ class CheckTimeoutError(TimeoutError):
     """A policy's own error that happens to be a TimeoutError."""
 
 
+class FailsPlacingBesideABusyOne(SchedulerPolicy):
+    """Places a task on an idle worker, and fails placing one beside a task
+    already running."""
+
+    def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+        if any(w.busy for w in load.shared):
+            raise ValueError("place failed")
+        return super().place(lane, load)
+
+
 class TimesOutChecking(SchedulerPolicy):
     """Its first check raises; it checks as the default after that, so a
     scheduler that swallowed the error serves on. Read by the scheduler's
@@ -100,7 +116,7 @@ class TimesOutChecking(SchedulerPolicy):
 
 
 @pytest.mark.parametrize("kind", KINDS)
-class TestEitherKind:
+class TestEachKind:
     def test_it_is_a_task_of_that_kind(self, rt: Runtime, kind: TaskKind) -> None:
         sched = one_worker(rt, kind)
         assert isinstance(sched, Task) and sched.kind is kind
@@ -128,6 +144,26 @@ class TestEitherKind:
         with pytest.raises(TypeError, match="code"):
             sched.spawn(takes, UnrebuiltError("m", 1)).wait(DUE)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
+
+    def test_failed_it_refuses_a_spawn_while_it_drains(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """Its policy fails while a task that ignores its stop runs: as the
+        task that failed ends, spawn() raises, though it has not ended yet."""
+        policy = FailsPlacingBesideABusyOne(max_workers=1, sync_slots=2)
+        sched = Scheduler(rt, policy, kind=kind)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            with pytest.raises(ValueError, match="place failed"):
+                sched.spawn(pid).wait(DUE)
+            assert sched.alive()  # draining: its worker's task ignores its stop
+            with pytest.raises(NotRunningError):
+                sched.spawn(pid)
+        finally:
+            gate.close()
 
     def test_a_jobs_own_spawn_is_a_job_of_the_scheduler(
         self, rt: Runtime, kind: TaskKind
@@ -185,10 +221,9 @@ class TestEitherKind:
             sched.kill()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
-            # Its process, not its load: a scheduler in a process of its own
-            # reports no worker once that process has ended, whatever is left
-            until(lambda: not alive(worker_pid))
-            assert sched.load().workers == ()
+            # Its process too, not its load alone: a scheduler in a process of
+            # its own reports no worker once that process has ended
+            until(lambda: not alive(worker_pid) and sched.load().workers == ())
         finally:
             gate.close()
 
@@ -329,9 +364,22 @@ def test_at_trace_level_its_log_lines_are_accepted(kind: TaskKind) -> None:
         assert sched.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
 
 
+def test_a_kind_it_does_not_run_as_is_refused(rt: Runtime) -> None:
+    with pytest.raises(ValueError, match="not as 'thread'"):
+        Scheduler(rt, kind="thread")  # type: ignore[arg-type]  # Refused
+
+
 class NeverPickles(SchedulerPolicy):
     def __reduce__(self) -> Any:
         raise TypeError("no pickle")
+
+
+class HoldsAChan(SchedulerPolicy):
+    """A policy with a Chan of its caller's, as one reporting its decisions."""
+
+    def __init__(self, said: Chan[int], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        object.__setattr__(self, "_said", said)
 
 
 def alive(pid: int) -> bool:
@@ -352,7 +400,105 @@ def process_of(sched: Scheduler) -> int:
     return pid
 
 
+class HeldStandIn:
+    """Holds the stand-in's thread before the next event it passes on, once
+    *holding* is set, until *release* is."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.holding, self.held_at, self.release = (threading.Event() for _ in "abc")
+        passes = Stub._pass
+
+        def held_passing(stub: Stub, *args: Any) -> None:
+            if self.holding.is_set():
+                self.held_at.set()
+                self.release.wait(DUE)
+            passes(stub, *args)
+
+        monkeypatch.setattr(Stub, "_pass", held_passing)
+
+
 class TestInAProcess:
+    def test_a_task_cancelled_before_its_job_is_handed_over_is_never_sent(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The cancel sets the Task's stop while the stand-in's thread is held
+        before the SUBMIT: it sees the stop there, and sends the job nowhere."""
+        held = HeldStandIn(monkeypatch)
+        sched = one_worker(rt, TaskKind.PROCESS)
+        sched.spawn(pid).wait(DUE)  # its worker is up and idle
+        report: Chan[int] = Chan(None)
+        held.holding.set()
+        try:
+            task = sched.spawn(until_stopped, report)
+            assert held.held_at.wait(DUE)
+            task.cancel()
+        finally:
+            held.release.set()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        assert len(report) == 0  # the job never ran
+
+    def test_a_job_handed_over_as_its_process_is_killed_ends_as_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its SUBMIT's send fails as the link closes: the job ends as the
+        others left do, not with the link's error."""
+        held = HeldStandIn(monkeypatch)
+        sched = one_worker(rt, TaskKind.PROCESS)
+        sched.spawn(pid).wait(DUE)
+        held.holding.set()
+        try:
+            task = sched.spawn(pid)
+            assert held.held_at.wait(DUE)
+            sched.kill()
+            assert sched.join(DUE)
+        finally:
+            held.release.set()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+    def test_a_shutdown_past_its_timeout_kills_it_and_ends_its_jobs(
+        self, rt: Runtime
+    ) -> None:
+        """The shutdown's hard stop kills its process: the job that ignores
+        its stop ends, and its worker is killed."""
+        sched = one_worker(rt, TaskKind.PROCESS)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            (worker_pid,) = drain(report, 1)
+            rt.shutdown(timeout=0)
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+            until(lambda: not alive(worker_pid))
+        finally:
+            gate.close()
+
+    def test_killed_before_its_process_starts_its_jobs_still_end(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its process is killed as it starts: a job it never took ends all
+        the same, as stopped."""
+        started = threading.Event()
+        start = _ProcessTask._start
+
+        def held_at_start(t: _ProcessTask) -> None:
+            if t.name == "sched":
+                started.wait(DUE)  # as a child not started yet
+            start(t)
+
+        monkeypatch.setattr(_ProcessTask, "_start", held_at_start)
+        sched = one_worker(rt, TaskKind.PROCESS)
+        task = sched.spawn(pid)
+        try:
+            sched.kill()
+        finally:
+            started.set()  # a failure above leaves no starter held
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        assert sched.join(DUE)
+
     def test_its_load_is_reported_to_its_caller(self, rt: Runtime) -> None:
         sched = one_worker(rt, TaskKind.PROCESS)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
@@ -383,6 +529,17 @@ class TestInAProcess:
         finally:
             gate.close()
 
-    def test_a_policy_that_does_not_pickle_is_refused(self, rt: Runtime) -> None:
-        with pytest.raises(TypeError, match="pickled to its process"):
-            Scheduler(rt, NeverPickles(), kind=TaskKind.PROCESS)
+    def test_a_policy_holding_a_chan_crosses_to_its_process(self, rt: Runtime) -> None:
+        said: Chan[int] = Chan(None)
+        policy = HoldsAChan(said, max_workers=1)
+        sched = Scheduler(rt, policy, kind=TaskKind.PROCESS)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+
+    def test_a_policy_that_does_not_pickle_fails_it(self, rt: Runtime) -> None:
+        """What pickling it raised is the scheduler's error, and its jobs'."""
+        sched = Scheduler(rt, NeverPickles(), kind=TaskKind.PROCESS)
+        task = sched.spawn(pid)
+        with pytest.raises(TypeError, match="no pickle"):
+            sched.wait(DUE)
+        with pytest.raises(TypeError, match="no pickle"):
+            task.wait(DUE)
