@@ -1444,6 +1444,26 @@ class TestStop:
         finally:
             gate.close()
 
+    def test_a_scope_that_kills_what_outlives_it_kills_its_workers(
+        self, rt: Runtime
+    ) -> None:
+        """Spawned on a Scope, its kill is the scope's too: a job that ignores
+        its stop leaves no worker behind once the scope is left."""
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            # timeout=0: the scope's exit cancels, then kills what still runs
+            with Scope(rt, timeout=0) as scope:
+                sched = Scheduler(rt, SchedulerPolicy(max_workers=1), on=scope)
+                task = sched.spawn(held_deaf_to_its_stop, report, gate)
+                drain(report, 1)
+            assert sched.join(DUE)
+            assert not sched.lost
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+        finally:
+            gate.close()
+
     def test_its_cancel_is_no_failure(
         self, rt: Runtime, caplog: pytest.LogCaptureFixture
     ) -> None:

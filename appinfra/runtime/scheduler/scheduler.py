@@ -81,7 +81,13 @@ class Scheduler(Task):
         lg = LoggerFactory.derive(rt.lg, name)
         # A job spawned in a worker is this scheduler's: it is their spawner
         self._dispatcher = self._dispatches(
-            lg, rt, policy, name, self._events, self, self._worker
+            lg,
+            rt,
+            policy=policy,
+            name=name,
+            events=self._events,
+            spawner=self,
+            worker=self._worker,
         )
         serving = (rt if on is None else on).spawn(self._dispatcher.run, name=name)
         # The scheduler is that task: its cancel(), wait() and the rest are

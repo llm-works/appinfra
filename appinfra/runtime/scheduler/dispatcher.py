@@ -122,6 +122,7 @@ class Dispatcher:
         self,
         lg: Logger,
         rt: Runtime,
+        *,
         policy: Policy,
         name: str,
         events: Chan[Any],

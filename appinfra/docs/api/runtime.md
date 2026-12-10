@@ -1096,8 +1096,9 @@ if __name__ == "__main__":
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
-  worker has ended, as does `await sched`. Failed, a policy's error or workers that never get
-  ready, it raises that error once they have, as its tasks end with it. `sched.kill()` kills
+  worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
+  end with: a policy's own error, or, for workers that keep ending before they are ready, what
+  ended the last of them. `sched.kill()` kills
   its workers too; `join()`, `alive()` and `on_end()` are a task's. It is a task of its runtime
   and stops with it (`Runtime.shutdown()`), whichever task makes it; `Scheduler(rt, on=scope)`
   spawns it on a `Scope`, which stops and waits for it as for any of its tasks. Once stopped,
