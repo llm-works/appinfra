@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A Scheduler whose task runs on the loop, or on a thread of its own: the
+same to its callers, except that a thread is lost at its kill."""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from appinfra.log import LogConfig, LoggerFactory
+from appinfra.runtime import (
+    Chan,
+    NotRunningError,
+    Runtime,
+    Scheduler,
+    SchedulerLoad,
+    SchedulerPolicy,
+    Scope,
+    StoppedError,
+    Task,
+    TaskKind,
+)
+from appinfra.runtime.core.thread import _ThreadTask
+from appinfra.runtime.scheduler.dispatcher import Dispatcher
+from tests.integration.runtime.test_scheduler import (
+    DUE,
+    apid,
+    dispatched_by,
+    drain,
+    fails,
+    held,
+    held_deaf_to_its_stop,
+    hold_loop,
+    pid,
+    until,
+)
+
+KINDS = [TaskKind.LOOP, TaskKind.THREAD]
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    """A runtime with a real logger: it is carried into each worker."""
+    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime.start()
+    yield runtime
+    runtime.shutdown(timeout=DUE)
+
+
+def one_worker(rt: Runtime, kind: TaskKind) -> Scheduler:
+    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
+
+
+class FailsPlacing(SchedulerPolicy):
+    def place(self, lane: object, load: object) -> int | None:
+        raise ValueError("place failed")
+
+
+class CheckTimeoutError(TimeoutError):
+    """A policy's own error that happens to be a TimeoutError."""
+
+
+class TimesOutChecking(SchedulerPolicy):
+    """Its first check raises; it checks as the default after that, so a
+    scheduler that swallowed the error serves on."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        object.__setattr__(self, "_raised", threading.Event())
+
+    def next_check(self, load: SchedulerLoad) -> float | None:
+        raised: threading.Event = object.__getattribute__(self, "_raised")
+        if not raised.is_set():
+            raised.set()
+            raise CheckTimeoutError("next_check failed")
+        return super().next_check(load)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+class TestEitherKind:
+    def test_it_is_a_task_of_that_kind(self, rt: Runtime, kind: TaskKind) -> None:
+        sched = one_worker(rt, kind)
+        assert isinstance(sched, Task) and sched.kind is kind
+
+    def test_jobs_of_both_lanes_run_in_a_worker(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        sched = one_worker(rt, kind)
+        here = os.getpid()
+        assert sched.spawn(pid).wait(DUE) != here
+        assert sched.spawn(apid).wait(DUE) != here
+
+    def test_a_jobs_error_is_raised_by_its_wait(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        with pytest.raises(ValueError, match="boom"):
+            one_worker(rt, kind).spawn(fails).wait(DUE)
+
+    def test_cancelled_it_ends_once_its_workers_have_and_refuses_jobs(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        sched = one_worker(rt, kind)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert sched.cancel().wait(DUE) is None
+        assert sched.load().workers == ()
+        with pytest.raises(NotRunningError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_a_job_running_as_it_stops_is_told_and_ends(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        sched = one_worker(rt, kind)
+        report: Chan[int] = Chan(None)
+        task = sched.spawn(held, report, Chan(0))
+        drain(report, 1)
+        sched.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+        assert sched.join(DUE)
+
+    def test_in_a_scope_it_stops_with_the_scope(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        scope = Scope(rt)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=scope, kind=kind)
+        assert scope.tasks == (sched,)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert scope.close(DUE)
+        assert not sched.alive()
+
+    def test_its_kill_kills_the_worker_of_a_job_that_ignores_its_stop(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """Its kill is its workers' too, whatever it does to its own task:
+        the job ends, and no worker is left."""
+        sched = one_worker(rt, kind)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            sched.kill()
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+            until(lambda: sched.load().workers == ())
+        finally:
+            gate.close()
+
+    def test_failed_its_wait_raises_what_its_jobs_end_with(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        sched = Scheduler(rt, FailsPlacing(max_workers=1), kind=kind)
+        with pytest.raises(ValueError, match="place failed"):
+            sched.spawn(pid).wait(DUE)
+        with pytest.raises(ValueError, match="place failed"):
+            sched.wait(DUE)
+
+    def test_a_policy_check_that_raises_a_timeout_fails_it(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """A policy's error fails the scheduler, whatever its type: not taken
+        for the end of its own wait for an event."""
+        sched = Scheduler(rt, TimesOutChecking(max_workers=1), kind=kind)
+        with pytest.raises(CheckTimeoutError, match="next_check failed"):
+            sched.wait(DUE)
+
+
+class TestOnAThread:
+    def test_a_held_loop_does_not_hold_it(self, rt: Runtime) -> None:
+        sched = one_worker(rt, TaskKind.THREAD)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()  # its worker is ready
+        release = hold_loop(rt)
+        try:
+            assert sched.spawn(pid).wait(DUE) != os.getpid()
+        finally:
+            release.set()
+
+    def test_killed_it_is_lost_as_a_thread_is_and_still_ends_its_jobs(
+        self, rt: Runtime
+    ) -> None:
+        """A kill labels a thread lost, and does no more to it: its call runs
+        on, kills its workers and settles its jobs."""
+        sched = one_worker(rt, TaskKind.THREAD)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            sched.cancel()
+            assert not sched.join(0)  # the job ignores its stop: still draining
+            assert sched.kill().lost
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+        finally:
+            gate.close()
+
+    def test_a_shutdown_past_its_timeout_loses_it_and_still_ends_its_jobs(
+        self, rt: Runtime
+    ) -> None:
+        """The shutdown's hard stop is a kill: lost, as a thread is, its call
+        runs on, kills its workers and ends the job that ignores its stop."""
+        sched = one_worker(rt, TaskKind.THREAD)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            rt.shutdown(timeout=0)
+            assert sched.lost
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+        finally:
+            gate.close()
+
+    def test_killed_after_its_drain_failed_it_still_kills_its_workers(
+        self, rt: Runtime
+    ) -> None:
+        """Its events no longer handled, it waits for its workers' Tasks: a
+        kill reaches it there too, and its jobs end with what it failed with."""
+        gate: Chan[None] = Chan(0)
+
+        class FailsDraining(Dispatcher):
+            def _shut_down(self, error: BaseException) -> None:  # Private
+                super()._shut_down(error)
+                gate.close()  # the first job's end comes after it, while draining
+
+            def _on(self, event: Any) -> None:  # Private: each worker event
+                if self.down:
+                    raise ValueError("drain failed")
+                super()._on(event)
+
+        policy = SchedulerPolicy(max_workers=1, sync_slots=2)
+        sched = dispatched_by(FailsDraining)(rt, policy, kind=TaskKind.THREAD)
+        report: Chan[int] = Chan(None)
+        never: Chan[None] = Chan(0)
+        try:
+            sched.spawn(held_deaf_to_its_stop, report, gate)
+            deaf = sched.spawn(held_deaf_to_its_stop, report, never)
+            drain(report, 2)
+            (worker,) = sched._dispatcher._workers.values()  # Private
+            sched.cancel()
+            until(lambda: sched._dispatcher._failure is not None)  # Private
+            assert worker.task.alive()  # the second job ignores its stop
+            sched.kill()
+            assert worker.task.join(DUE)
+            with pytest.raises(ValueError, match="drain failed"):
+                deaf.wait(DUE)
+        finally:
+            never.close()
+
+    def test_killed_before_its_thread_starts_its_jobs_still_end(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its call never runs then, and its kill loses it at once: a job it
+        never took ends all the same, as stopped."""
+        started = threading.Event()
+        run = _ThreadTask._run
+
+        def held_at_start(t: _ThreadTask) -> None:
+            if t.name == "sched":
+                started.wait(DUE)  # as a thread the OS has not run yet
+            run(t)
+
+        monkeypatch.setattr(_ThreadTask, "_run", held_at_start)
+        sched = one_worker(rt, TaskKind.THREAD)
+        task = sched.spawn(pid)
+        try:
+            assert sched.kill().lost
+        finally:
+            started.set()  # a failure above leaves no thread held
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
+
+def test_a_process_is_not_a_kind_it_runs_as(rt: Runtime) -> None:
+    with pytest.raises(ValueError, match="on the loop or on a thread"):
+        Scheduler(rt, kind=TaskKind.PROCESS)

@@ -15,7 +15,7 @@ import contextlib
 import itertools
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from ...log import Logger
@@ -41,6 +41,10 @@ _UNSTARTED_LIMIT = 3
 # of 0 would not await, and a policy answering 0 again and again would hold
 # the loop from every other task on it
 _MIN_CHECK = 0.001
+
+# Events of the dispatcher to its own task, from any thread
+_KILL_WORKERS = "kill-workers"  # (_KILL_WORKERS,): its task was lost, by a kill
+_WAKE = "wake"  # (_WAKE,): a worker's Task has ended, while its events are not read
 
 
 class _WorkersNeverReadyError(Exception):
@@ -110,10 +114,11 @@ class _Worker:
 class Dispatcher:
     """A Scheduler's jobs and workers, changed by its task alone.
 
-    run() is that task's call, and ended() is to be registered on that
-    task's on_end(): it settles the jobs if the task ends before its first
-    step, or is lost. From any thread: ``snapshot``, the load it saw last,
-    and ``down``."""
+    run() or run_on_thread() is that task's call, for a task on the loop or
+    on a thread. ended() or ended_on_thread() is to be registered on that
+    task's on_end(), and returned() on its _when_returned(): between them,
+    every job ends, whenever the task ends. From any thread: ``snapshot``,
+    the load it saw last, and ``down``."""
 
     # Its task's own stop, set as run() begins: read on that task alone
     _stop: StopSignal
@@ -150,6 +155,7 @@ class Dispatcher:
         # with that its stop ended
         self._down_error: BaseException | None = None
         self._drained = False  # shut down, and every worker has ended
+        self._gone_run = False  # _gone() has ended the jobs left
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
         self.snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
@@ -167,32 +173,41 @@ class Dispatcher:
         what it failed with, once drained: its jobs end with the same."""
         stop = self._stop = this_task().stop
         try:
-            self._dispatch()
-            while not self.down:
-                wait = self._policy.next_check(self._loaded())
-                if wait is not None:
-                    wait = max(wait, _MIN_CHECK)
-                try:
-                    event = await self._events.arecv(timeout=wait, stop=stop)
-                except TimeoutError:  # The policy's next check is due
-                    pass
-                except StoppedError:  # This task stopped
-                    break
-                else:
-                    self._serve_event(event, stop)
-                self._retire()
-                self.snapshot = self._loaded()
-        except _WorkersNeverReadyError as e:
-            self._fail(e.cause, str(e))
-        except _RuntimeClosingError:
-            # A worker wanted as the runtime shuts down, this task not
-            # stopped yet: the stop, which the finally below carries out
-            pass
-        except Exception as e:  # The scheduler cannot go on: its jobs fail with it
-            self._fail(e, "scheduler failed")
+            with self._failing():
+                self._dispatch()
+                while not self.down:
+                    wait = self._next_wait()  # a policy's error is a failure
+                    try:
+                        event = await self._events.arecv(timeout=wait, stop=stop)
+                    except TimeoutError:  # The policy's next check is due
+                        event = None
+                    except StoppedError:  # This task stopped
+                        break
+                    self._turn(event, stop)
         finally:
             self._shut_down(StoppedError(STOPPED))
             await self._until_drained()
+        if self._failure is not None:
+            raise self._failure
+
+    def run_on_thread(self) -> None:
+        """run(), for a task on a thread: it blocks where run() awaits."""
+        stop = self._stop = this_task().stop
+        try:
+            with self._failing():
+                self._dispatch()
+                while not self.down:
+                    wait = self._next_wait()
+                    try:
+                        event = self._events.recv(timeout=wait, stop=stop)
+                    except TimeoutError:
+                        event = None
+                    except StoppedError:
+                        break
+                    self._turn(event, stop)
+        finally:
+            self._shut_down(StoppedError(STOPPED))
+            self._drain_on_thread()
         if self._failure is not None:
             raise self._failure
 
@@ -203,11 +218,52 @@ class Dispatcher:
         if not isinstance(done.error, TaskLostError):
             self._gone()
 
-    def _serve_event(self, event: Any, stop: StopSignal) -> None:
-        """Handle *event*; one that comes with *stop* set hands out no job."""
-        if stop.is_set():
-            self._shut_down(StoppedError(STOPPED))
-        self._on(event)
+    def ended_on_thread(self, done: TaskDone) -> None:
+        """ended(), for a task on a thread: lost, its call runs on, is told
+        to kill its workers, and settles the jobs as its drain ends."""
+        if not isinstance(done.error, TaskLostError):
+            self._gone()
+            return
+        # A thread's kill loses it, and does nothing else to it: its call,
+        # which alone may touch the workers, hears of it as an event
+        with contextlib.suppress(ClosedError):
+            self._events.send((_KILL_WORKERS,), timeout=0)
+
+    def returned(self) -> None:
+        """The task's call has ended, or will never run: to be registered on
+        that task's _when_returned(). A call stopped before its first step, then
+        lost, never settled the jobs, nor did ended(): this does."""
+        if not self._gone_run:
+            self._gone()
+
+    def _next_wait(self) -> float | None:
+        """Seconds until the policy's next check, None if it asks for none."""
+        wait = self._policy.next_check(self._loaded())
+        return None if wait is None else max(wait, _MIN_CHECK)
+
+    def _turn(self, event: Any, stop: StopSignal) -> None:
+        """Handle *event*, None if the policy's check came due instead; one
+        that comes with *stop* set hands out no job."""
+        if event is not None:
+            if stop.is_set():
+                self._shut_down(StoppedError(STOPPED))
+            self._on(event)
+        self._retire()
+        self.snapshot = self._loaded()
+
+    @contextlib.contextmanager
+    def _failing(self) -> Iterator[None]:
+        """What ends the serving: each failure shuts the scheduler down."""
+        try:
+            yield
+        except _WorkersNeverReadyError as e:
+            self._fail(e.cause, str(e))
+        except _RuntimeClosingError:
+            # A worker wanted as the runtime shuts down, this task not
+            # stopped yet: the stop, which the serving carries out
+            pass
+        except Exception as e:  # The scheduler cannot go on: its jobs fail with it
+            self._fail(e, "scheduler failed")
 
     async def _until_drained(self) -> None:
         """Wait, through any cancel, until every worker has ended (_drain())."""
@@ -221,10 +277,9 @@ class Dispatcher:
             await _until_ended(draining, self._kill_if_killed)
 
     def _kill_if_killed(self) -> None:
-        """Hard-stop every worker if this task was: its kill is theirs."""
+        """Hard-stop every worker if this task, on the loop, was."""
         if was_killed():
-            for w in list(self._workers.values()):
-                w.task.kill()
+            self._kill_workers()
 
     async def _drain(self) -> None:
         """Handle the workers' events once shut down, until every worker has ended."""
@@ -237,17 +292,36 @@ class Dispatcher:
                 self._on(event)
                 self.snapshot = self._loaded()
         except Exception as e:
-            self._lg.warning(
-                "scheduler drain failed",
-                extra={"exception": e, "task_ids": _task_ids(self._jobs.values())},
-            )
-            self._failure = self._failure or e
+            self._drain_failed(e)
             # Its events are no longer to be trusted: their Tasks' ends are
             await self._until_workers_ended()
         finally:
-            self._gone()
-            self.snapshot = self._loaded()
-            self._drained = True
+            self._drain_ended()
+
+    def _drain_on_thread(self) -> None:
+        """_drain(), for run_on_thread(): its kill comes as an event."""
+        try:
+            while self._workers:
+                self._on(self._events.recv())
+                self.snapshot = self._loaded()
+        except Exception as e:
+            self._drain_failed(e)
+            self._until_workers_ended_on_thread()
+        finally:
+            self._drain_ended()
+
+    def _drain_failed(self, error: Exception) -> None:
+        """Log *error*: what the scheduler failed with, if nothing before it."""
+        self._lg.warning(
+            "scheduler drain failed",
+            extra={"exception": error, "task_ids": _task_ids(self._jobs.values())},
+        )
+        self._failure = self._failure or error
+
+    def _drain_ended(self) -> None:
+        self._gone()
+        self.snapshot = self._loaded()
+        self._drained = True
 
     async def _until_workers_ended(self) -> None:
         """Wait, through any cancel, until each worker's Task has ended."""
@@ -259,10 +333,33 @@ class Dispatcher:
                 except asyncio.CancelledError:
                     continue
 
+    def _until_workers_ended_on_thread(self) -> None:
+        """_until_workers_ended(), for run_on_thread(): its kill still comes
+        as an event, and each worker's end as one after its Task has ended."""
+        workers = list(self._workers.values())
+        for w in workers:
+            w.task.on_end(self._wake)
+        with contextlib.suppress(ClosedError):
+            while any(w.task.alive() for w in workers):
+                if self._events.recv() == (_KILL_WORKERS,):
+                    self._kill_workers()
+
+    def _wake(self, _: TaskDone) -> None:
+        """End a wait for an event, from any thread: there is something to see."""
+        with contextlib.suppress(ClosedError):
+            self._events.send((_WAKE,), timeout=0)
+
+    def _kill_workers(self) -> None:
+        """Hard-stop every worker still running: the scheduler's kill is theirs."""
+        for w in list(self._workers.values()):
+            if w.task.alive():
+                w.task.kill()
+
     def _gone(self) -> None:
         """The task ends, or has: no event is read any more, and a job not
         ended ends as stopped, or with what the scheduler failed with, one
         never taken included."""
+        self._gone_run = True
         # A failure while draining came after the shutdown's error was set
         error = self._failure or self._down_error or StoppedError(STOPPED)
         self._events.close()
@@ -292,6 +389,8 @@ class Dispatcher:
             self._submit(event[1])
         elif event[0] == STOP:
             self._stop_job(event[1], event[2])
+        elif event[0] == _KILL_WORKERS:
+            self._kill_workers()
         if not self.down:
             self._dispatch()
 

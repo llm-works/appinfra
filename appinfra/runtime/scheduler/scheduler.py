@@ -20,7 +20,7 @@ from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
-from ..core.task import Spawner, Target, Task, TaskDone
+from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NoSlotError, NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
@@ -40,7 +40,9 @@ class Scheduler(Task):
     runtime's shutdown does, or the Scope it was given as ``scope=``,
     and wait() returns once every worker has ended, or raises what the
     scheduler failed with; kill() kills its workers. A task no worker has
-    yet fails then, and a running one ends once its function has.
+    yet fails then, and a running one ends once its function has. On a
+    thread, its kill is a thread's: it is lost at once, and its thread
+    kills the workers and ends its tasks.
 
     Example:
         policy = Policy(max_workers=8)
@@ -62,16 +64,19 @@ class Scheduler(Task):
         *,
         name: str = "sched",
         scope: Scope | None = None,
+        kind: TaskKind = TaskKind.LOOP,
     ) -> None:
         """Start serving on *rt* per *policy*; its min_workers start now.
 
         The scheduler is a task of *scope*, which stops and waits for it as
         for any of its tasks. With None it is a task of *rt*, in no Scope,
-        whichever task makes it.
+        whichever task makes it. *kind* is what that task runs as: on the
+        runtime's loop, or with TaskKind.THREAD on a thread of its own,
+        which a held loop does not hold, and which its kill loses at once.
 
         Raises:
             ValueError: If *scope* spawns on anything but *rt*: another
-                runtime, or a Scheduler.
+                runtime, or a Scheduler; or for a *kind* it does not run as.
         """
         on = _its_spawner(rt, scope)
         self._runtime = rt
@@ -95,13 +100,19 @@ class Scheduler(Task):
             spawner=self,
             worker=self._worker,
         )
-        serving = on.spawn(self._dispatcher.run, name=name)
+        self._serve(on, kind, name)
+
+    def _serve(self, on: Spawner, kind: TaskKind, name: str) -> None:
+        """Spawn the dispatcher's call as a task of *kind* on *on*, and be it."""
+        call, ended = _its_call(self._dispatcher, kind)
+        serving = on.spawn(call, name=name)
         # The scheduler is that task: its cancel(), wait() and the rest are
         # this object's
         self._rt, self._t = serving._rt, serving._t
-        # Even if it ends before its first step: a job it never took is not
-        # left waiting
-        self.on_end(self._dispatcher.ended)
+        # Even if it ends before its first step, or never runs: a job it never
+        # took is not left waiting
+        self.on_end(ended)
+        self._when_returned(self._dispatcher.returned)
 
     def spawn(
         self,
@@ -213,6 +224,17 @@ def _its_spawner(rt: Runtime, scope: Scope | None) -> Spawner:
             f"this one spawns on {scope._base()!r}"
         )
     return scope
+
+
+def _its_call(
+    dispatcher: Dispatcher, kind: TaskKind
+) -> tuple[Callable[[], Any], Callable[[TaskDone], None]]:
+    """What a scheduler's task calls to run as *kind*, and its end hook."""
+    if kind is TaskKind.LOOP:
+        return dispatcher.run, dispatcher.ended
+    if kind is TaskKind.THREAD:
+        return dispatcher.run_on_thread, dispatcher.ended_on_thread
+    raise ValueError(f"a Scheduler runs on the loop or on a thread, not as {kind!r}")
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

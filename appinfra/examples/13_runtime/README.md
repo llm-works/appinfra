@@ -77,6 +77,21 @@ waiting, up to every core but one, and the process running the script only coord
 python scheduler.py -n 64 -s 2
 ```
 
+## `scheduler_kinds.py`
+
+A `Scheduler`'s own task on the runtime's loop, the default, or on a thread of its own with
+`kind=TaskKind.THREAD`. The same four tasks run on a scheduler of each kind while a coroutine
+blocks the loop: on the loop they end once the loop is free again, on a thread at once.
+
+| Flag | What it sets |
+|------|--------------|
+| `-s`, `--seconds` | seconds the loop is held |
+| `-l trace` | every scheduling decision, logged on `runtime/sched-<kind>` |
+
+```bash
+python scheduler_kinds.py -s 3
+```
+
 ## `fanout.py`
 
 One coroutine, a task in a worker, spawns CPU-bound functions with `Target.GLOBAL` and awaits
