@@ -55,7 +55,7 @@ class _Job:
         "fn",
         "args",
         "lane",
-        "process",
+        "isolated",
         "lg_suffix",
         "name",
         "task_id",
@@ -70,7 +70,7 @@ class _Job:
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         lane: Lane,
-        process: bool,
+        isolated: bool,
         lg_suffix: str | None,
         name: str | None,
     ) -> None:
@@ -78,7 +78,7 @@ class _Job:
         self.fn = fn
         self.args = args
         self.lane = lane
-        self.process = process  # on a worker of its own, started for it
+        self.isolated = isolated  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
         # Its Task's handle and id, set as the handle is made: what ends with
@@ -89,6 +89,13 @@ class _Job:
         # What its worker was told last: nothing, TOLD_CANCEL or TOLD_KILL,
         # each sent once
         self.told = 0
+
+    def handed_to(self, handle: Settles) -> _Job:
+        """A copy whose outcome goes to *handle*, not yet placed or told."""
+        args = (self.fn, self.args, self.lane, self.isolated, self.lg_suffix, self.name)
+        copy = _Job(self.id, *args)
+        copy.task_id, copy.handle = self.task_id, handle
+        return copy
 
 
 class _JobTask(_Task):

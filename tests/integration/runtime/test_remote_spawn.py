@@ -22,6 +22,7 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    ChanClosedError,
     Group,
     Pool,
     Runtime,
@@ -174,6 +175,33 @@ def sends_on_a_chan_of_its_own() -> str:
     made: Chan[str] = Chan(None)
     this_task().spawn(sends, made, "sent", target=Target.GLOBAL).wait(DUE)
     return made.recv(DUE)
+
+
+def echoes(asked: Chan[str], said: Chan[str]) -> None:
+    """In a process of its own: answer each value asked until the Chan closes."""
+    with contextlib.suppress(ChanClosedError):
+        while True:
+            said.send(asked.recv(DUE) + "!", timeout=DUE)
+
+
+async def aechoes(asked: Chan[str], said: Chan[str]) -> None:
+    with contextlib.suppress(ChanClosedError):
+        while True:
+            await said.asend(await asked.arecv(DUE) + "!", timeout=DUE)
+
+
+def talks_to_a_process_of_its_asking(echo: Callable[..., Any]) -> list[str]:
+    """What a task in a third process answered on Chans made here, both ways."""
+    asked: Chan[str] = Chan(None)
+    said: Chan[str] = Chan(None)
+    task = this_task().spawn(echo, asked, said, target=Target.ISOLATED)
+    answers = []
+    for value in ("a", "b"):
+        asked.send(value, timeout=DUE)
+        answers.append(said.recv(DUE))
+    asked.close()
+    task.wait(DUE)
+    return answers
 
 
 def spawns_a_partial_of_a_chan(said: Chan[str]) -> None:
@@ -602,6 +630,15 @@ class TestFromAProcessTask:
     def test_a_chan_made_in_the_child_reaches_it(self, rt: Runtime) -> None:
         t = rt.spawn(sends_on_a_chan_of_its_own, target=Target.ISOLATED)
         assert t.wait(DUE) == "sent"
+
+    @pytest.mark.parametrize("echo", [echoes, aechoes])
+    def test_chans_made_in_the_child_reach_a_third_process_both_ways(
+        self, rt: Runtime, echo: Callable[..., Any]
+    ) -> None:
+        """The child's Chans, used by a process task it asked for: the main
+        process between them passes each call on."""
+        t = rt.spawn(talks_to_a_process_of_its_asking, echo, target=Target.ISOLATED)
+        assert t.wait(DUE) == ["a!", "b!"]
 
     def test_its_function_may_hold_a_chan(self, rt: Runtime) -> None:
         said: Chan[str] = Chan(None)

@@ -79,9 +79,10 @@ python scheduler.py -n 64 -s 2
 
 ## `scheduler_kinds.py`
 
-A `Scheduler`'s own task on the runtime's loop, the default, or on a thread of its own with
-`kind=TaskKind.THREAD`. The same four tasks run on a scheduler of each kind while a coroutine
-blocks the loop: on the loop they end once the loop is free again, on a thread at once.
+A `Scheduler`'s own task on the runtime's loop, the default, on a thread of its own with
+`kind=TaskKind.THREAD`, or in a process of its own with `kind=TaskKind.PROCESS`. The same four
+tasks run on a scheduler of each kind while a coroutine blocks the loop: on the loop they end
+once the loop is free again, on a thread or in a process at once.
 
 | Flag | What it sets |
 |------|--------------|

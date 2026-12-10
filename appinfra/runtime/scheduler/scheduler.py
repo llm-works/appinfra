@@ -26,6 +26,7 @@ from ..scope import Scope
 from .dispatcher import Dispatcher
 from .job import STOPPED, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
+from .stub import Stub
 from .worker import LOST, work
 
 
@@ -42,7 +43,9 @@ class Scheduler(Task):
     scheduler failed with; kill() kills its workers. A task no worker has
     yet fails then, and a running one ends once its function has. On a
     thread, its kill is a thread's: it is lost at once, and its thread
-    kills the workers and ends its tasks.
+    kills the workers and ends its tasks. In a process of its own, its
+    kill kills that process; its workers are then killed, and its tasks
+    ended, after its wait() has returned.
 
     Example:
         policy = Policy(max_workers=8)
@@ -56,6 +59,8 @@ class Scheduler(Task):
 
     # What its task runs: the owner of its jobs and workers
     _dispatches: type[Dispatcher] = Dispatcher
+    # That, or its stand-in here if the task runs in a process of its own
+    _dispatcher: Dispatcher | Stub
 
     def __init__(
         self,
@@ -73,10 +78,14 @@ class Scheduler(Task):
         whichever task makes it. *kind* is what that task runs as: on the
         runtime's loop, or with TaskKind.THREAD on a thread of its own,
         which a held loop does not hold, and which its kill loses at once.
+        With TaskKind.PROCESS it runs in a process of its own: *policy* is
+        pickled to it, one that does not pickle failing the scheduler, and
+        each task and outcome crosses to it and back.
 
         Raises:
             ValueError: If *scope* spawns on anything but *rt*: another
-                runtime, or a Scheduler; or for a *kind* it does not run as.
+                runtime, or a Scheduler; or for a *kind* that is not a
+                TaskKind.
         """
         on = _its_spawner(rt, scope)
         self._runtime = rt
@@ -89,23 +98,17 @@ class Scheduler(Task):
         # can have at most: spawn() refuses one more (_take())
         self._taken = dict.fromkeys(Lane, 0)
         self._taking = threading.Lock()
-        lg = LoggerFactory.derive(rt.lg, name)
-        # A job spawned in a worker is this scheduler's: it is their spawner
-        self._dispatcher = self._dispatches(
-            lg,
-            rt,
-            policy=policy,
-            name=name,
-            events=self._events,
-            spawner=self,
-            worker=self._worker,
-        )
         self._serve(on, kind, name)
 
-    def _serve(self, on: Spawner, kind: TaskKind, name: str) -> None:
-        """Spawn the dispatcher's call as a task of *kind* on *on*, and be it."""
-        call, ended = _its_call(self._dispatcher, kind)
-        serving = on.spawn(call, name=name)
+    def _serve(self, on: Runtime | Scope, kind: TaskKind, name: str) -> None:
+        """Start what serves its events as a task of *kind* on *on*, and be
+        that task."""
+        ended: Callable[[TaskDone], None]
+        if kind is TaskKind.PROCESS:
+            stub = self._in_process(on, name)
+            self._dispatcher, serving, ended = stub, stub.task, stub.ended
+        else:
+            self._dispatcher, serving, ended = self._here(on, kind, name)
         # The scheduler is that task: its cancel(), wait() and the rest are
         # this object's
         self._rt, self._t = serving._rt, serving._t
@@ -113,6 +116,36 @@ class Scheduler(Task):
         # took is not left waiting
         self.on_end(ended)
         self._when_returned(self._dispatcher.returned)
+
+    def _in_process(self, on: Runtime | Scope, name: str) -> Stub:
+        """The stand-in of a dispatcher run in a process task spawned on *on*."""
+        return Stub(
+            self._runtime,
+            self,
+            on,
+            dispatches=self._dispatches,
+            policy=self._policy,
+            name=name,
+            events=self._events,
+            worker=self._worker,
+        )
+
+    def _here(
+        self, on: Runtime | Scope, kind: TaskKind, name: str
+    ) -> tuple[Dispatcher, Task, Callable[[TaskDone], None]]:
+        """A dispatcher, its call spawned on *on* as a task of *kind*, and
+        that task's end hook."""
+        dispatcher = self._dispatches(
+            LoggerFactory.derive(self._runtime.lg, name),
+            self._runtime,
+            policy=self._policy,
+            name=name,
+            events=self._events,
+            spawner=self,  # a job spawned in a worker is this scheduler's
+            worker=self._worker,
+        )
+        call, ended = _its_call(dispatcher, kind)
+        return dispatcher, on.spawn(call, name=name), ended
 
     def spawn(
         self,
@@ -177,7 +210,7 @@ class Scheduler(Task):
 
     def _take(self, job: _Job, count: int) -> None:
         """Count *job* in its lane's slots, or out (-1): NoSlotError if none is free."""
-        if job.process:  # on a worker of its own: it takes none
+        if job.isolated:  # on a worker of its own: it takes none
             return
         lane, policy = job.lane, self._policy
         limit = policy.max_workers * policy.slots()[lane]
@@ -198,7 +231,8 @@ class Scheduler(Task):
                 self._events.send((LOST, jid), timeout=0)
 
     def load(self) -> Load:
-        """The tasks waiting and the live workers, as its task saw them last."""
+        """The tasks waiting and the live workers, as its task saw them last;
+        in a process of its own, empty once that process has ended."""
         return self._dispatcher.snapshot
 
     def _stopped(self) -> bool:
@@ -214,7 +248,7 @@ def _job_target(target: object) -> Target:
     return checked
 
 
-def _its_spawner(rt: Runtime, scope: Scope | None) -> Spawner:
+def _its_spawner(rt: Runtime, scope: Scope | None) -> Runtime | Scope:
     """What spawns a scheduler's task: *scope*, which must spawn on *rt*, or *rt*."""
     if scope is None:
         return rt
@@ -229,12 +263,15 @@ def _its_spawner(rt: Runtime, scope: Scope | None) -> Spawner:
 def _its_call(
     dispatcher: Dispatcher, kind: TaskKind
 ) -> tuple[Callable[[], Any], Callable[[TaskDone], None]]:
-    """What a scheduler's task calls to run as *kind*, and its end hook."""
+    """What a scheduler's task calls to run as *kind*, on the loop or on a
+    thread, and its end hook."""
     if kind is TaskKind.LOOP:
         return dispatcher.run, dispatcher.ended
     if kind is TaskKind.THREAD:
         return dispatcher.run_on_thread, dispatcher.ended_on_thread
-    raise ValueError(f"a Scheduler runs on the loop or on a thread, not as {kind!r}")
+    raise ValueError(
+        f"a Scheduler runs on the loop, a thread or a process, not as {kind!r}"
+    )
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:
