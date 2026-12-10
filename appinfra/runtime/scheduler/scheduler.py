@@ -20,7 +20,7 @@ from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
-from ..core.task import Spawner, Target, Task, TaskDone
+from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NoSlotError, NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
@@ -62,16 +62,19 @@ class Scheduler(Task):
         *,
         name: str = "sched",
         scope: Scope | None = None,
+        kind: TaskKind = TaskKind.LOOP,
     ) -> None:
         """Start serving on *rt* per *policy*; its min_workers start now.
 
         The scheduler is a task of *scope*, which stops and waits for it as
         for any of its tasks. With None it is a task of *rt*, in no Scope,
-        whichever task makes it.
+        whichever task makes it. *kind* is what that task runs as: on the
+        runtime's loop, or with TaskKind.THREAD on a thread of its own,
+        which a held loop does not hold.
 
         Raises:
             ValueError: If *scope* spawns on anything but *rt*: another
-                runtime, or a Scheduler.
+                runtime, or a Scheduler; or for a *kind* it does not run as.
         """
         on = _its_spawner(rt, scope)
         self._runtime = rt
@@ -95,7 +98,7 @@ class Scheduler(Task):
             spawner=self,
             worker=self._worker,
         )
-        serving = on.spawn(self._dispatcher.run, name=name)
+        serving = on.spawn(_its_call(self._dispatcher, kind), name=name)
         # The scheduler is that task: its cancel(), wait() and the rest are
         # this object's
         self._rt, self._t = serving._rt, serving._t
@@ -213,6 +216,15 @@ def _its_spawner(rt: Runtime, scope: Scope | None) -> Spawner:
             f"this one spawns on {scope._base()!r}"
         )
     return scope
+
+
+def _its_call(dispatcher: Dispatcher, kind: TaskKind) -> Callable[[], Any]:
+    """What a scheduler's task calls to run as *kind*."""
+    if kind is TaskKind.LOOP:
+        return dispatcher.run
+    if kind is TaskKind.THREAD:
+        return dispatcher.run_on_thread
+    raise ValueError(f"a Scheduler runs on the loop or on a thread, not as {kind!r}")
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

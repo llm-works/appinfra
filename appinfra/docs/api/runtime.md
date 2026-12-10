@@ -1111,6 +1111,9 @@ if __name__ == "__main__":
   no worker by force: one whose function ignores it runs until `sched.kill()`, or
   `Runtime.shutdown()` past its timeout, ends it, and that task's `Task` ends then, with
   `StoppedError`
+- its task runs on the runtime's loop; `Scheduler(rt, kind=TaskKind.THREAD)` runs it on a
+  thread of its own, which a held loop does not hold. Its `kill()` is then a thread's: the
+  scheduler is lost, and its thread runs on, kills its workers and ends its tasks
 - `kill()` on a `Task` of the scheduler hard-stops that one call in its worker, as it does a task
   of its kind: an interruption for a coroutine function; a plain function is told. A
   `Target.ISOLATED` task has its worker killed. A task no worker has yet ends at once. The
