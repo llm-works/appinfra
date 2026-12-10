@@ -21,6 +21,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   once
 - **A scheduler**: a `Scheduler` runs tasks in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
+- **No callbacks**: the runtime calls none of the caller's functions when something happens. A
+  task waits, on its own thread or in its coroutine; see [Threads](#threads) for which thread
+  may wait and what happens where one may not
 
 What the package exports is the whole API: `Runtime` is final, `Task` is subclassed only by
 `Scheduler`, and the handles `spawn()` returns cannot be constructed directly.
@@ -596,6 +599,59 @@ runtime:
 - `rt.config` is what a runtime was configured with. An application that also uses
   `appinfra.config.Config` imports it under another name: `from appinfra.runtime import Config as
   RuntimeConfig`
+
+## Threads
+
+A runtime runs on these threads, in each process that uses it. What may wait depends on the
+thread. Where a wait is not allowed, the runtime's own calls raise `RuntimeError` at once: they
+never wait there.
+
+| Thread | What runs on it | A call that blocks there |
+|--------|-----------------|--------------------------|
+| the caller's threads, and one per sync task (`appinfra-rt-<id>`) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()`, `join()` and `Pool.spawn()` wait here |
+| the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await. A call that blocks by other means holds every async task |
+| the I/O thread (`appinfra-rt-io`) | the runtime's own code | the runtime's blocking calls raise |
+| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records and nothing else |
+
+The runtime has no callbacks: it calls no function of the caller's when something happens. A
+task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a
+task; a stop is seen on `this_task().stop`; a value is received from a `Chan`.
+
+### The I/O thread
+
+One per process: started with the runtime in the main process, and with each process task's
+child. It delivers everything that crosses between processes:
+- the values of a `Chan` or `Promise` handed to a process task, in both directions
+- a process task's end and outcome, and a `Scheduler`'s tasks and their outcomes
+- a stop or a kill on its way to a child, and what a child asks of the main runtime
+- the timers the runtime itself sets: a kill's `kill_timeout`, the timeout of a wait made from
+  another process
+
+It runs none of the caller's functions, with one exception: **pickling**. A value that crosses
+between processes is unpickled on the I/O thread of the process that receives it, and a value
+another process receives from a `Chan` made here is pickled on this one. What a type defines for
+pickle runs there: `__reduce__`, `__getstate__`, `__setstate__`, and the import of its module if
+it was not imported yet.
+
+Such code only builds and restores state. If it does more:
+- **it waits on the runtime** (`recv()`, `wait()`, `join()`, `Pool.spawn()`, `shutdown()`): the
+  call raises `RuntimeError`, and the value is lost with it. The send or receive that carried it
+  fails with that error, or it is logged where nothing waits for it
+- **it blocks by other means** (a sleep, a lock, a request over the network, a long computation):
+  nothing detects it, and for as long as it lasts the process delivers nothing between
+  processes. A process task that has ended is not seen to end, a `recv()` from another process
+  does not return, a stop or a kill does not reach a child, and a `kill_timeout` does not run out.
+  If what it blocks on is itself delivered by the I/O thread, it never ends
+
+### Waits the runtime cannot rule out
+
+A wait in a task is the task's own: the runtime ends it at its `timeout`, at the `stop=` given,
+or when what it waits for happens. Two tasks can still wait for each other, as in any concurrent
+program. One case comes with a bounded `Pool` or `Scheduler`: a task that holds a slot and waits
+for tasks it spawns into the same one. Once every slot is held by such a task, none frees.
+`Pool.spawn()` then waits for good, and a spawn straight into a `Scheduler` raises `NoSlotError`.
+Tasks that spawn into their own pool need a limit above the number that can wait at once, or a
+pool of their own for the tasks they spawn.
 
 ## Channels
 

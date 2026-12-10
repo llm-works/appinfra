@@ -55,6 +55,26 @@ def spawns_at_an_end() -> str:
     return came[0] if called.wait(DUE) else "the callback never returned"
 
 
+class WaitsAsItIsRestored:
+    """A value whose restore waits on a channel: on the I/O thread of the
+    process that receives it."""
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        Chan[int](1).recv()
+
+
+def sends_what_waits(out: Chan[Any]) -> str:
+    """In a child: send a value whose restore waits; how the send ended."""
+    try:
+        out.send(WaitsAsItIsRestored(), DUE)
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    return "sent"
+
+
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     with Runtime(quiet_lg()) as runtime:
@@ -109,6 +129,15 @@ class TestAWaitInAnEndCallback:
     def test_a_shutdown_is_refused(self, rt: Runtime) -> None:
         came = at_the_end_of_a_process_task(rt, rt.shutdown)
         assert isinstance(came, RuntimeError) and REFUSED in str(came), came
+
+
+def test_a_value_whose_restore_waits_fails_its_send(rt: Runtime) -> None:
+    """The restore runs on the I/O thread here: its wait raises, and the
+    sender in the other process gets the error."""
+    out: Chan[Any] = Chan(1)
+    came = rt.spawn(sends_what_waits, out, target=Target.ISOLATED).wait(DUE)
+    assert came.startswith("RuntimeError") and REFUSED in came, came
+    assert rt.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
 
 
 def test_a_spawn_on_a_childs_io_thread_waits_for_nothing(rt: Runtime) -> None:
