@@ -213,9 +213,9 @@ def check_off_io(what: str) -> None:
     if getattr(_thread, "serves_io", False):
         raise RuntimeError(
             f"{what} on the runtime's I/O thread, which must not wait: it "
-            "delivers what would end the wait. Caller code runs there only in "
-            "a type's pickle methods (__reduce__, __getstate__, __setstate__); "
-            "take the wait out of them"
+            "delivers what would end the wait. Take the wait out of the caller's "
+            "code that runs there: a log handler, a type's pickle methods "
+            "(__reduce__, __getstate__, __setstate__), or the import of its module"
         )
 
 

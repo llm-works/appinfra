@@ -192,7 +192,8 @@ def test_a_value_whose_restore_waits_fails_its_send(rt: Runtime) -> None:
     out: Chan[Any] = Chan(1)
     came = rt.spawn(sends_what_waits, out, target=Target.ISOLATED).wait(DUE)
     assert came.startswith("RuntimeError") and REFUSED in came, came
-    assert "__setstate__" in came, "the error names where caller code runs there"
+    for place in ("log handler", "__setstate__"):
+        assert place in came, "the error names where caller code runs there"
     assert rt.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
 
 

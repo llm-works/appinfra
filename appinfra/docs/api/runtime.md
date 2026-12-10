@@ -609,14 +609,14 @@ runtime:
 
 A runtime runs on these threads, in each process that uses it. What may wait depends on the
 thread. Where a wait is not allowed, the runtime's own calls raise `RuntimeError` at once: they
-never wait there. The `wait()` or `join()` of a task that has ended still answers there: it has
-nothing to wait for.
+never wait there. A call with nothing left to wait for may answer there instead, as the `wait()` or
+`join()` of a task that has ended does, or the `wait()` of a stop that is set.
 
 | Thread | What runs on it | A call that blocks there |
 |--------|-----------------|--------------------------|
 | the caller's threads, and one per sync task (`appinfra-rt-<id>`) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()`, `join()` and `Pool.spawn()` wait here |
 | the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await. A call that blocks by other means holds every async task |
-| the I/O thread (`appinfra-rt-io`) | the runtime's own code | the runtime's blocking calls raise |
+| the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
 | the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records and nothing else |
 
 The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
