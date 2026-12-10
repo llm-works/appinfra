@@ -1163,9 +1163,10 @@ A policy of an application's own subclasses `SchedulerPolicy` and overrides what
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
 scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
-process. `lane()` runs on the spawning thread, in the caller's process. A worker a policy retires
-gets no more tasks, drains what it has, and exits; `place()` returning a worker without a free
-slot is refused.
+process. `lane()` runs on the spawning thread in the caller's process, and so does `slots()` as a
+task takes a slot and gives it back; with `kind=TaskKind.PROCESS` that is the caller's own policy,
+which the scheduler's copy does not update. A worker a policy retires gets no more tasks, drains
+what it has, and exits; `place()` returning a worker without a free slot is refused.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.
