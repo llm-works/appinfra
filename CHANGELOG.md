@@ -50,7 +50,8 @@ For API stability guarantees and deprecation policy, see
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside
   `max_workers`; a `GLOBAL` or `ISOLATED` spawn in a worker is the scheduler's too; `spawn()`
-  raises `NoSlotError` once every slot is taken, and a `Pool` in front waits), `Target` (where
+  raises `NoSlotError` once every slot is taken, and a `Pool` in front waits; itself a `Task`,
+  stopped by its `cancel()`, or with a `Scope` given as `scope=`), `Target` (where
   `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where the spawner puts it,
   `ISOLATED` in a process of its own; asked for in a process task, a `GLOBAL` or `ISOLATED` task
   is spawned in the main process by what spawned that process task, and outlives it, unless

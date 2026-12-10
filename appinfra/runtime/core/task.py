@@ -272,13 +272,13 @@ class _TaskOps(Protocol):
     def _kill_after(self, t: _Task, timeout: float) -> None: ...
 
 
-@final
 class Task:
     """A task, as spawn() returns it: what its caller waits on and cancels it with.
 
     Waited for with ``wait()`` in blocking code and ``await task`` in a
     coroutine, as often as wanted; it keeps the outcome as long as it is held.
-    Not to be subclassed.
+    Two handles of one task are equal. Subclassed only by what is a task and
+    more: a Scheduler.
     """
 
     __slots__ = ("_rt", "_t")
@@ -296,6 +296,14 @@ class Task:
         task._rt = rt
         task._t = t
         return task
+
+    def __eq__(self, other: object) -> bool:
+        """True for a handle of the same task."""
+        return isinstance(other, Task) and other._t is self._t
+
+    def __hash__(self) -> int:
+        """Equal for the handles of one task."""
+        return hash(id(self._t))
 
     @property
     def id(self) -> int:

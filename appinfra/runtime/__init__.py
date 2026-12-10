@@ -4,8 +4,8 @@
 """Tasks, and the runtime that runs them: an async function as a task on the
 runtime's event loop, any other function on a thread of its own.
 
-What is exported here is the whole API: Runtime and Task are final, and
-layers above compose spawn(), Chan and Scope."""
+What is exported here is the whole API: Runtime is final, Task is subclassed
+only by Scheduler, and layers above compose spawn(), Chan and Scope."""
 
 from .chan import Chan, Correlator, Latest, Promise, aselect, select
 from .chan import ClosedError as ChanClosedError

@@ -95,6 +95,10 @@ class Scope:
         # the owner does not keep a scope left open; under _lock
         self._unwatch: Callable[[], None] | None = None
 
+    def _base(self) -> Spawner:
+        """What spawns its tasks, under every scope it is nested in."""
+        return self._on._base() if isinstance(self._on, Scope) else self._on
+
     @property
     def tasks(self) -> tuple[Task, ...]:
         """The tasks still running, in spawn order."""

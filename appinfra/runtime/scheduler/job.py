@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A job's Task in the scheduling process: a handle with no call of its own.
-It submits the job and its stops as events to the scheduler's serving task,
-and ends as that task settles it."""
+"""A job in the scheduling process: _Job, as the scheduler carries it, and
+its Task, a handle with no call of its own. The handle submits the job and
+its stops as events to the scheduler's serving task, and ends as that task
+settles it."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
@@ -19,11 +20,14 @@ from ..core.ends import _noop
 from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
 from ..stop import StopSignal
-from .worker import TOLD_CANCEL, TOLD_KILL, _Job
+from .policy import Lane
 
 # Events of a job's handle to the scheduler's serving task
 SUBMIT = "submit"  # (SUBMIT, job): queue it
 STOP = "stop"  # (STOP, job id, TOLD_CANCEL or TOLD_KILL)
+
+# How far a job was told to stop (_Job.told)
+TOLD_CANCEL, TOLD_KILL = 1, 2
 
 # What a stopped job ends with when its stop itself ended it: neither a
 # result nor an error of its own
@@ -31,6 +35,60 @@ STOPS = (asyncio.CancelledError, StoppedError)
 
 # What a job ends with, or spawn() raises, once the scheduler has stopped
 STOPPED = "the scheduler is stopped"
+
+
+class Settles(Protocol):
+    """What a job's outcome ends: its Task's handle."""
+
+    stop: StopSignal  # set once its Task is cancelled or killed
+
+    def settle(self, result: Any, error: BaseException | None) -> None:
+        """End with *result* or *error*, once."""
+        ...
+
+
+class _Job:
+    """A job, from spawn() to its outcome: its worker once placed."""
+
+    __slots__ = (
+        "id",
+        "fn",
+        "args",
+        "lane",
+        "process",
+        "lg_suffix",
+        "name",
+        "task_id",
+        "handle",
+        "worker",
+        "told",
+    )
+
+    def __init__(
+        self,
+        jid: int,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        lane: Lane,
+        process: bool,
+        lg_suffix: str | None,
+        name: str | None,
+    ) -> None:
+        self.id = jid  # the scheduler's own: its Task's is task_id
+        self.fn = fn
+        self.args = args
+        self.lane = lane
+        self.process = process  # on a worker of its own, started for it
+        self.lg_suffix = lg_suffix  # spawn()'s derive_lg
+        self.name = name  # spawn()'s, its call's in the worker too
+        # Its Task's handle and id, set as the handle is made: what ends with
+        # the job's outcome, and what the scheduler logs it by
+        self.handle: Settles | None = None
+        self.task_id: int | None = None
+        self.worker: int | None = None
+        # What its worker was told last: nothing, TOLD_CANCEL or TOLD_KILL,
+        # each sent once
+        self.told = 0
 
 
 class _JobTask(_Task):
