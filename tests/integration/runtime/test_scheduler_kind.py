@@ -562,10 +562,24 @@ class TestInAProcess:
         sched = Scheduler(rt, policy, kind=TaskKind.PROCESS)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
 
-    def test_a_policy_that_does_not_pickle_fails_it(self, rt: Runtime) -> None:
+    def test_a_policy_that_does_not_pickle_fails_it(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """What pickling it raised is the scheduler's error, and its jobs'."""
+        started = threading.Event()
+        start = _ProcessTask._start
+
+        def held_at_start(t: _ProcessTask) -> None:
+            if t.name == "sched":
+                started.wait(DUE)  # the policy is pickled as it starts
+            start(t)
+
+        monkeypatch.setattr(_ProcessTask, "_start", held_at_start)
         sched = Scheduler(rt, NeverPickles(), kind=TaskKind.PROCESS)
-        task = sched.spawn(pid)
+        try:
+            task = sched.spawn(pid)
+        finally:
+            started.set()  # a failure above leaves no starter held
         with pytest.raises(TypeError, match="no pickle"):
             sched.wait(DUE)
         with pytest.raises(TypeError, match="no pickle"):
