@@ -1426,6 +1426,65 @@ class TestStop:
             "scheduler drain failed"
         ]
 
+    def test_an_error_draining_is_its_outcome_once_its_workers_end(
+        self, rt: Runtime
+    ) -> None:
+        """Its wait() raises the drain's error, and only once every worker
+        has ended: none is left running behind an end that looks clean."""
+
+        gate: Chan[None] = Chan(0)
+
+        class FailsDraining(Dispatcher):
+            def _shut_down(self, error: BaseException) -> None:  # Private
+                super()._shut_down(error)
+                gate.close()  # the job's end comes after it, while draining
+
+            def _on(self, event: Any) -> None:  # Private: each worker event
+                if self.down:
+                    raise ValueError("drain failed")
+                super()._on(event)
+
+        sched = dispatched_by(FailsDraining)(rt, SchedulerPolicy(max_workers=1))
+        report: Chan[int] = Chan(None)
+        sched.spawn(held_deaf_to_its_stop, report, gate)
+        drain(report, 1)
+        (worker,) = sched._dispatcher._workers.values()  # Private
+        with pytest.raises(ValueError, match="drain failed"):
+            sched.cancel().wait(DUE)
+        assert not worker.task.alive()
+
+    def test_a_submit_buffered_behind_a_policy_error_ends_with_it(
+        self, rt: Runtime
+    ) -> None:
+        """A job read while draining ends with the error the scheduler shut
+        down with, as those no worker had: not with a stop."""
+        armed = threading.Event()
+
+        class FailsPlacingOnceArmed(OneAtATime):
+            def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
+                if armed.is_set():
+                    raise ValueError("place failed")
+                return super().place(lane, load)
+
+        sched = Scheduler(rt, FailsPlacingOnceArmed(max_workers=1, sync_slots=3))
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            sched.spawn(held_deaf_to_its_stop, report, gate)  # keeps it draining
+            drain(report, 1)
+            release = hold_loop(rt)  # both submits wait, the second behind the first
+            try:
+                armed.set()
+                first, second = sched.spawn(pid), sched.spawn(pid)
+            finally:
+                release.set()
+            with pytest.raises(ValueError, match="place failed"):
+                first.wait(DUE)
+            with pytest.raises(ValueError, match="place failed"):
+                second.wait(DUE)
+        finally:
+            gate.close()
+
     def test_its_kill_kills_the_worker_of_a_job_that_ignores_its_stop(
         self, rt: Runtime
     ) -> None:
@@ -1454,7 +1513,7 @@ class TestStop:
         try:
             # timeout=0: the scope's exit cancels, then kills what still runs
             with Scope(rt, timeout=0) as scope:
-                sched = Scheduler(rt, SchedulerPolicy(max_workers=1), on=scope)
+                sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=scope)
                 task = sched.spawn(held_deaf_to_its_stop, report, gate)
                 drain(report, 1)
             assert sched.join(DUE)
@@ -1511,13 +1570,37 @@ class TestStop:
     def test_spawned_on_a_scope_it_stops_with_the_scope(self, rt: Runtime) -> None:
         """The scope holds it as any of its tasks, and waits for its end."""
         scope = Scope(rt)
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), on=scope)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=scope)
         assert scope.tasks == (sched,)  # the handle the scope holds is equal
         assert sched.spawn(pid).wait(DUE) != os.getpid()
         assert scope.close(DUE)
         assert not sched.alive()
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
+
+    def test_a_scope_on_another_runtime_is_refused(self, rt: Runtime) -> None:
+        """Its task runs where its workers do: on a scope of another runtime
+        it would outlive the shutdown of its own."""
+        other = Runtime(rt.lg)
+        other.start()
+        try:
+            with pytest.raises(ValueError, match="spawns on its runtime"):
+                Scheduler(rt, SchedulerPolicy(min_workers=0), scope=Scope(other))
+        finally:
+            other.shutdown(timeout=DUE)
+
+    def test_a_scope_on_a_scheduler_is_refused(self, rt: Runtime) -> None:
+        """Its task is no job of another scheduler's worker."""
+        with pytest.raises(ValueError, match="spawns on its runtime"):
+            Scheduler(
+                rt, SchedulerPolicy(min_workers=0), scope=Scope(one_at_a_time(rt))
+            )
+
+    def test_a_scope_nested_in_one_of_its_runtime_takes_it(self, rt: Runtime) -> None:
+        with Scope(rt, timeout=DUE) as outer:
+            sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=Scope(outer))
+            assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert not sched.alive()
 
     def test_it_is_a_task_as_any(self, rt: Runtime) -> None:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), name="render")

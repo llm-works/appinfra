@@ -22,6 +22,7 @@ from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone
 from ..errors import NoSlotError, NotRunningError
+from ..scope import Scope
 from .dispatcher import Dispatcher
 from .job import STOPPED, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Lane, Load, Policy
@@ -36,7 +37,7 @@ class Scheduler(Task):
     for, and refuses one more with NoSlotError: a Pool in front waits for a
     slot. In a worker, a spawn() with a target other than LOCAL is this
     scheduler's too. A Scheduler is a Task: cancel() stops it, as its
-    runtime's shutdown does, or the Scope it was spawned on with ``on=``,
+    runtime's shutdown does, or the Scope it was given as ``scope=``,
     and wait() returns once every worker has ended, or raises what the
     scheduler failed with; kill() kills its workers. A task no worker has
     yet fails then, and a running one ends once its function has.
@@ -60,14 +61,19 @@ class Scheduler(Task):
         policy: Policy = DEFAULT_POLICY,
         *,
         name: str = "sched",
-        on: Spawner | None = None,
+        scope: Scope | None = None,
     ) -> None:
         """Start serving on *rt* per *policy*; its min_workers start now.
 
-        The scheduler is a task spawned on *on*: a Scope then stops and waits
-        for it as for any of its tasks. With None it is a task of *rt*, in no
-        Scope, whichever task makes it.
+        The scheduler is a task of *scope*, which stops and waits for it as
+        for any of its tasks. With None it is a task of *rt*, in no Scope,
+        whichever task makes it.
+
+        Raises:
+            ValueError: If *scope* spawns on anything but *rt*: another
+                runtime, or a Scheduler.
         """
+        on = _its_spawner(rt, scope)
         self._runtime = rt
         self._policy = policy
         self._job_ids = itertools.count(1)
@@ -89,7 +95,7 @@ class Scheduler(Task):
             spawner=self,
             worker=self._worker,
         )
-        serving = (rt if on is None else on).spawn(self._dispatcher.run, name=name)
+        serving = on.spawn(self._dispatcher.run, name=name)
         # The scheduler is that task: its cancel(), wait() and the rest are
         # this object's
         self._rt, self._t = serving._rt, serving._t
@@ -195,6 +201,18 @@ def _job_target(target: object) -> Target:
     if checked is Target.LOCAL:
         raise ValueError("a job runs in a worker process: it cannot be LOCAL")
     return checked
+
+
+def _its_spawner(rt: Runtime, scope: Scope | None) -> Spawner:
+    """What spawns a scheduler's task: *scope*, which must spawn on *rt*, or *rt*."""
+    if scope is None:
+        return rt
+    if scope._base() is not rt:
+        raise ValueError(
+            "a Scheduler's scope spawns on its runtime: "
+            f"this one spawns on {scope._base()!r}"
+        )
+    return scope
 
 
 def _check_picklable(fn: Callable[..., Any]) -> None:

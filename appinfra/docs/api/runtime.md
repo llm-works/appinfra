@@ -243,7 +243,7 @@ if __name__ == "__main__":
 
 The outcome stays on the handle: `wait()` and `await` can be repeated, and each raises the
 task's error from the task's own traceback. The runtime drops a task as it ends. Two handles of
-one task are equal and hash alike: a `Scheduler` spawned with `on=scope` equals the `Task` the
+one task are equal and hash alike: a `Scheduler` made with `scope=scope` equals the `Task` the
 scope holds for it.
 
 ```python
@@ -1098,11 +1098,13 @@ if __name__ == "__main__":
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what
-  ended the last of them. `sched.kill()` kills
-  its workers too; `join()`, `alive()` and `on_end()` are a task's. It is a task of its runtime
-  and stops with it (`Runtime.shutdown()`), whichever task makes it; `Scheduler(rt, on=scope)`
-  spawns it on a `Scope`, which stops and waits for it as for any of its tasks. Once stopped,
-  `spawn()` raises `NotRunningError`, and its workers are told to stop. A task no worker has
+  ended the last of them. `sched.kill()` kills its workers too; `join()`, `alive()` and
+  `on_end()` are a task's. It is a task of its runtime and stops with it
+  (`Runtime.shutdown()`), whichever task makes it; `Scheduler(rt, scope=scope)` makes it a task
+  of that `Scope`, which stops and waits for it as for any of its tasks. The scope spawns on
+  the same runtime, itself or nested in one that does: any other raises `ValueError`. Once
+  stopped, `spawn()` raises `NotRunningError`, and its workers are told to stop. A task no
+  worker has
   yet fails with `StoppedError`: its function never runs. A running one is told to stop by its
   worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain function
   sees its stop set. Its `Task` ends once its function has, with what the function did after

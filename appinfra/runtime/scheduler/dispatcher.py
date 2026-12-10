@@ -177,7 +177,7 @@ class Dispatcher:
                 except TimeoutError:  # The policy's next check is due
                     pass
                 except StoppedError:  # This task stopped
-                    return
+                    break
                 else:
                     self._serve_event(event, stop)
                 self._retire()
@@ -241,10 +241,23 @@ class Dispatcher:
                 "scheduler drain failed",
                 extra={"exception": e, "task_ids": _task_ids(self._jobs.values())},
             )
+            self._failure = self._failure or e
+            # Its events are no longer to be trusted: their Tasks' ends are
+            await self._until_workers_ended()
         finally:
             self._gone()
             self.snapshot = self._loaded()
             self._drained = True
+
+    async def _until_workers_ended(self) -> None:
+        """Wait, through any cancel, until each worker's Task has ended."""
+        for w in list(self._workers.values()):
+            while True:
+                try:
+                    await w.task.ajoin()
+                    break
+                except asyncio.CancelledError:
+                    continue
 
     def _gone(self) -> None:
         """The task ends, or has: no event is read any more, and a job not
@@ -283,7 +296,8 @@ class Dispatcher:
     def _submit(self, job: _Job) -> None:
         """Queue *job*, or start an ISOLATED one's own worker."""
         if self.down or self._stop.is_set():
-            self._finish(job, None, StoppedError(STOPPED))
+            # What the others no worker had ended with: a failure's error too
+            self._finish(job, None, self._down_error or StoppedError(STOPPED))
             return
         assert job.handle is not None  # set as its Task was made
         if job.handle.stop.is_set():  # cancelled before this was read: never sent
