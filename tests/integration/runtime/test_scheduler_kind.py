@@ -7,6 +7,7 @@ same to its callers, except that a thread is lost at its kill."""
 from __future__ import annotations
 
 import os
+import signal
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -17,12 +18,14 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Chan,
     NotRunningError,
+    ProcessExitError,
     Runtime,
     Scheduler,
     SchedulerLoad,
     SchedulerPolicy,
     Scope,
     StoppedError,
+    Target,
     Task,
     TaskKind,
 )
@@ -40,8 +43,9 @@ from tests.integration.runtime.test_scheduler import (
     pid,
     until,
 )
+from tests.integration.runtime.test_scheduler_subjobs import spawns
 
-KINDS = [TaskKind.LOOP, TaskKind.THREAD]
+KINDS = [TaskKind.LOOP, TaskKind.THREAD, TaskKind.PROCESS]
 
 
 @pytest.fixture
@@ -68,16 +72,17 @@ class CheckTimeoutError(TimeoutError):
 
 class TimesOutChecking(SchedulerPolicy):
     """Its first check raises; it checks as the default after that, so a
-    scheduler that swallowed the error serves on."""
+    scheduler that swallowed the error serves on. Read by the scheduler's
+    task alone, and pickled to one in a process of its own."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        object.__setattr__(self, "_raised", threading.Event())
+        object.__setattr__(self, "_raised", [])
 
     def next_check(self, load: SchedulerLoad) -> float | None:
-        raised: threading.Event = object.__getattribute__(self, "_raised")
-        if not raised.is_set():
-            raised.set()
+        raised: list[bool] = object.__getattribute__(self, "_raised")
+        if not raised:
+            raised.append(True)
             raise CheckTimeoutError("next_check failed")
         return super().next_check(load)
 
@@ -101,6 +106,16 @@ class TestEitherKind:
     ) -> None:
         with pytest.raises(ValueError, match="boom"):
             one_worker(rt, kind).spawn(fails).wait(DUE)
+
+    def test_a_jobs_own_spawn_is_a_job_of_the_scheduler(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """One worker with one sync slot holds the parent: its sub-job needs
+        the second worker, which only the scheduler's policy starts."""
+        policy = SchedulerPolicy(max_workers=2, min_workers=1, sync_slots=1)
+        sched = Scheduler(rt, policy, kind=kind)
+        parent, sub = sched.spawn(spawns, Target.GLOBAL).wait(DUE)
+        assert len({os.getpid(), parent, sub}) == 3
 
     def test_cancelled_it_ends_once_its_workers_have_and_refuses_jobs(
         self, rt: Runtime, kind: TaskKind
@@ -144,11 +159,14 @@ class TestEitherKind:
         gate: Chan[None] = Chan(0)
         try:
             task = sched.spawn(held_deaf_to_its_stop, report, gate)
-            drain(report, 1)
+            (worker_pid,) = drain(report, 1)
             sched.kill()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
-            until(lambda: sched.load().workers == ())
+            # Its process, not its load: a scheduler in a process of its own
+            # reports no worker once that process has ended, whatever is left
+            until(lambda: not alive(worker_pid))
+            assert sched.load().workers == ()
         finally:
             gate.close()
 
@@ -278,6 +296,71 @@ class TestOnAThread:
             task.wait(DUE)
 
 
-def test_a_process_is_not_a_kind_it_runs_as(rt: Runtime) -> None:
-    with pytest.raises(ValueError, match="on the loop or on a thread"):
-        Scheduler(rt, kind=TaskKind.PROCESS)
+@pytest.mark.parametrize("kind", KINDS)
+def test_at_trace_level_its_log_lines_are_accepted(kind: TaskKind) -> None:
+    """Every decision is logged at trace: none uses a key the logger refuses,
+    which would fail the scheduler."""
+    lg = LoggerFactory.create_root(LogConfig.from_params(level="trace"))
+    with Runtime(lg) as runtime:
+        sched = one_worker(runtime, kind)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert sched.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
+
+
+class NeverPickles(SchedulerPolicy):
+    def __reduce__(self) -> Any:
+        raise TypeError("no pickle")
+
+
+def alive(pid: int) -> bool:
+    """True while process *pid* exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def process_of(sched: Scheduler) -> int:
+    """The pid of a process-kind scheduler's own process, once it has run."""
+    process = sched.process
+    assert process is not None
+    pid = process.detail().pid
+    assert pid is not None
+    return pid
+
+
+class TestInAProcess:
+    def test_its_load_is_reported_to_its_caller(self, rt: Runtime) -> None:
+        sched = one_worker(rt, TaskKind.PROCESS)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+        until(lambda: len(sched.load().workers) == 1)
+
+    def test_its_jobs_run_in_neither_its_process_nor_its_callers(
+        self, rt: Runtime
+    ) -> None:
+        sched = one_worker(rt, TaskKind.PROCESS)
+        ran_in = sched.spawn(pid).wait(DUE)
+        assert ran_in not in (os.getpid(), process_of(sched))
+
+    def test_its_process_killed_its_jobs_end_and_no_worker_is_left(
+        self, rt: Runtime
+    ) -> None:
+        """Its process gone without a drain, its caller's side ends what was
+        under it: the job with the scheduler's error, the worker killed."""
+        sched = one_worker(rt, TaskKind.PROCESS)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            (worker_pid,) = drain(report, 1)
+            os.kill(process_of(sched), signal.SIGKILL)
+            with pytest.raises(ProcessExitError):
+                task.wait(DUE)
+            until(lambda: not alive(worker_pid))
+        finally:
+            gate.close()
+
+    def test_a_policy_that_does_not_pickle_is_refused(self, rt: Runtime) -> None:
+        with pytest.raises(TypeError, match="pickled to its process"):
+            Scheduler(rt, NeverPickles(), kind=TaskKind.PROCESS)

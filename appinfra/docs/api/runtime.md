@@ -1114,6 +1114,11 @@ if __name__ == "__main__":
 - its task runs on the runtime's loop; `Scheduler(rt, kind=TaskKind.THREAD)` runs it on a
   thread of its own, which a held loop does not hold. Its `kill()` is then a thread's: the
   scheduler is lost, and its thread runs on, kills its workers and ends its tasks
+- `Scheduler(rt, policy, kind=TaskKind.PROCESS)` runs its task in a process of its own:
+  `sched.process` is that child. The policy is pickled to it (`TypeError` if it cannot be), each
+  task and its outcome cross to it and back, and `load()` is what it reported last. Its workers
+  are still children of the main process. Its `kill()` kills that process and its workers; if
+  the process ends on its own, the tasks left end with its error and the workers are killed
 - `kill()` on a `Task` of the scheduler hard-stops that one call in its worker, as it does a task
   of its kind: an interruption for a coroutine function; a plain function is told. A
   `Target.ISOLATED` task has its worker killed. A task no worker has yet ends at once. The
@@ -1150,9 +1155,11 @@ The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED
 is the scheduler's to start and retire, and the default answers leave it out.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
-otherwise. Each method answers from the `SchedulerLoad` it is given, at once: it runs on the
-scheduler's own task, on the runtime's loop thread or, with `kind=TaskKind.THREAD`, on the
-scheduler's thread; `lane()` runs on the spawning thread. A worker a policy retires gets no more
+otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
+scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
+scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
+process. `lane()` runs on the spawning thread, in the caller's process. A worker a policy retires
+gets no more
 tasks, drains what it has, and exits; `place()` returning a worker without a free slot is
 refused.
 

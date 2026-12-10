@@ -158,7 +158,21 @@ class Dispatcher:
         self._gone_run = False  # _gone() has ended the jobs left
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
-        self.snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
+        self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
+        # Called on its task with each load whose waiting tasks or workers
+        # differ from the last: must not block or raise
+        self.on_load: Callable[[Load], None] = _unwatched
+
+    @property
+    def snapshot(self) -> Load:
+        """The load its task saw last."""
+        return self._snapshot
+
+    @snapshot.setter
+    def snapshot(self, load: Load) -> None:
+        seen, self._snapshot = self._snapshot, load
+        if (load.queued, load.workers) != (seen.queued, seen.workers):
+            self.on_load(load)
 
     @property
     def down(self) -> bool:
@@ -412,7 +426,7 @@ class Dispatcher:
             extra={
                 "task_id": job.task_id,
                 "lane": job.lane.value,
-                "process": job.process,
+                "isolated": job.process,
             },
         )
         if job.process:
@@ -701,6 +715,10 @@ async def _until_ended(
             await asyncio.shield(future)
         except asyncio.CancelledError:
             on_cancel()
+
+
+def _unwatched(_: Load) -> None:
+    """Dispatcher.on_load, when nothing follows its load."""
 
 
 def _task_ids(jobs: Iterable[_Job]) -> list[int]:

@@ -6,16 +6,16 @@
 # ci-run: -s 0.3
 # ci-timeout: 30
 
-"""Scheduler kinds: its own task on the runtime's loop, or on a thread.
+"""Scheduler kinds: its own task on the runtime's loop, a thread, or a process.
 
 A Scheduler is a task that hands tasks to its workers and takes their ends.
 By default that task is a coroutine on the runtime's loop, so whatever holds
 the loop holds the scheduler too. With kind=TaskKind.THREAD it runs on a
-thread of its own.
+thread of its own, with kind=TaskKind.PROCESS in a process of its own.
 
 The script runs the same four tasks on a scheduler of each kind, while a
 coroutine blocks the loop for a while: on the loop the tasks end once the loop
-is free again, on a thread they end at once.
+is free again, on a thread or in a process they end at once.
 
     python scheduler_kinds.py           # the loop held for 1 s
     python scheduler_kinds.py -s 3      # held for 3 s
@@ -68,7 +68,7 @@ def run_on(rt: Runtime, kind: TaskKind, held: float) -> tuple[list[int], float]:
 def run(lg: Logger, held: float) -> None:
     """A scheduler of each kind in turn, on one runtime."""
     with Factory(lg).create() as rt:
-        for kind in (TaskKind.LOOP, TaskKind.THREAD):
+        for kind in TaskKind:
             results, elapsed = run_on(rt, kind, held)
             lg.info(
                 "tasks done",
