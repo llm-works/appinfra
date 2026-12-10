@@ -22,8 +22,8 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **A scheduler**: a `Scheduler` runs tasks in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 
-What the package exports is the whole API: `Runtime` and `Task` are final, and the handles
-`spawn()` returns cannot be constructed directly.
+What the package exports is the whole API: `Runtime` is final, `Task` is subclassed only by
+`Scheduler`, and the handles `spawn()` returns cannot be constructed directly.
 
 ## Quick Start
 
@@ -242,7 +242,9 @@ if __name__ == "__main__":
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
 The outcome stays on the handle: `wait()` and `await` can be repeated, and each raises the
-task's error from the task's own traceback. The runtime drops a task as it ends.
+task's error from the task's own traceback. The runtime drops a task as it ends. Two handles of
+one task are equal and hash alike: a `Scheduler` spawned with `on=scope` equals the `Task` the
+scope holds for it.
 
 ```python
 t = rt.spawn(fetch, url)
@@ -1094,16 +1096,18 @@ if __name__ == "__main__":
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
-  worker has ended, as does `await sched`; `join()`, `alive()`, `kill()` and `on_end()` are a
-  task's too. It is a task of its runtime and stops with it (`Runtime.shutdown()`), whichever
-  task makes it; `Scheduler(rt, on=scope)` spawns it on a `Scope`, which stops and waits for it
-  as for any of its tasks. Once stopped, `spawn()` raises `NotRunningError`, and its workers are
-  told to stop. A task no worker has yet fails with `StoppedError`: its function never runs. A
-  running one is told to stop by its worker: a coroutine function is cancelled unless it is
-  `@uninterrupted`, a plain function sees its stop set. Its `Task` ends once its function has,
-  with what the function did after being told: its result, its error, or `StoppedError` if the
-  stop ended it. The scheduler ends no worker by force: one whose function ignores the stop runs
-  until `Runtime.shutdown()` ends it, past its timeout, and that task's `Task` ends then, with
+  worker has ended, as does `await sched`. Failed, a policy's error or workers that never get
+  ready, it raises that error once they have, as its tasks end with it. `sched.kill()` kills
+  its workers too; `join()`, `alive()` and `on_end()` are a task's. It is a task of its runtime
+  and stops with it (`Runtime.shutdown()`), whichever task makes it; `Scheduler(rt, on=scope)`
+  spawns it on a `Scope`, which stops and waits for it as for any of its tasks. Once stopped,
+  `spawn()` raises `NotRunningError`, and its workers are told to stop. A task no worker has
+  yet fails with `StoppedError`: its function never runs. A running one is told to stop by its
+  worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain function
+  sees its stop set. Its `Task` ends once its function has, with what the function did after
+  being told: its result, its error, or `StoppedError` if the stop ended it. A stop ends no
+  worker by force: one whose function ignores it runs until `sched.kill()`, or
+  `Runtime.shutdown()` past its timeout, ends it, and that task's `Task` ends then, with
   `StoppedError`
 - `kill()` on a `Task` of the scheduler hard-stops that one call in its worker, as it does a task
   of its kind: an interruption for a coroutine function; a plain function is told. A

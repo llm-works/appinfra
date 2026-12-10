@@ -21,6 +21,7 @@ from typing import Any
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
+from ..core.loop import was_killed
 from ..core.runtime import Runtime
 from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
@@ -109,8 +110,10 @@ class _Worker:
 class Dispatcher:
     """A Scheduler's jobs and workers, changed by its task alone.
 
-    run() is that task's call. From any thread: ``snapshot``, the load it
-    saw last, and ``down``."""
+    run() is that task's call, and ended() is to be registered on that
+    task's on_end(): it settles the jobs if the task ends before its first
+    step, or is lost. From any thread: ``snapshot``, the load it saw last,
+    and ``down``."""
 
     # Its task's own stop, set as run() begins: read on that task alone
     _stop: StopSignal
@@ -146,6 +149,8 @@ class Dispatcher:
         # with that its stop ended
         self._down_error: BaseException | None = None
         self._drained = False  # shut down, and every worker has ended
+        # What it failed with, not a stop: run() raises it once drained
+        self._failure: BaseException | None = None
         self.snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
 
     @property
@@ -157,7 +162,8 @@ class Dispatcher:
     # cancel would end it at an await of its shutdown
     @uninterrupted
     async def run(self) -> None:
-        """Handle the events until stopped, then shut down and drain."""
+        """Handle the events until stopped, then shut down and drain. Raises
+        what it failed with, once drained: its jobs end with the same."""
         stop = self._stop = this_task().stop
         try:
             self._dispatch()
@@ -186,6 +192,8 @@ class Dispatcher:
         finally:
             self._shut_down(StoppedError(STOPPED))
             await self._until_drained()
+        if self._failure is not None:
+            raise self._failure
 
     def ended(self, done: TaskDone) -> None:
         """The task has ended, on any thread: what is left of it goes. Not if
@@ -203,10 +211,19 @@ class Dispatcher:
     async def _until_drained(self) -> None:
         """Wait, through any cancel, until every worker has ended (_drain())."""
         loop = asyncio.get_running_loop()
+        # Its kill may have come as the cancel that ended its loop, or comes
+        # as one while it waits here
+        self._kill_if_killed()
         # A drain cancelled before its first step never ran: start it again
         while not self._drained:
             draining = loop.create_task(self._drain())
-            await _until_ended(draining)
+            await _until_ended(draining, self._kill_if_killed)
+
+    def _kill_if_killed(self) -> None:
+        """Hard-stop every worker if this task was: its kill is theirs."""
+        if was_killed():
+            for w in list(self._workers.values()):
+                w.task.kill()
 
     async def _drain(self) -> None:
         """Handle the workers' events once shut down, until every worker has ended."""
@@ -534,6 +551,7 @@ class Dispatcher:
         if self.down:
             return
         self._lg.warning(message, extra={"exception": error})
+        self._failure = error
         self._shut_down(error)
 
     def _shut_down(self, error: BaseException) -> None:
@@ -557,13 +575,16 @@ class Dispatcher:
         return Load(time.monotonic(), queued, workers)
 
 
-async def _until_ended(future: asyncio.Future[Any]) -> None:
-    """Await until *future* is done, through any cancel of the awaiting task."""
+async def _until_ended(
+    future: asyncio.Future[Any], on_cancel: Callable[[], None]
+) -> None:
+    """Await until *future* is done, through any cancel of the awaiting task,
+    calling *on_cancel* for each."""
     while not future.done():
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
-            continue
+            on_cancel()
 
 
 def _task_ids(jobs: Iterable[_Job]) -> list[int]:

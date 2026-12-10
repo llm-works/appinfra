@@ -829,6 +829,8 @@ class TestEnds:
         assert sched.started == 3
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
+        with pytest.raises(ProcessExitError):  # its own outcome, as its jobs'
+            sched.wait(DUE)
 
     def test_an_error_serving_fails_the_jobs_with_it(self, rt: Runtime) -> None:
         """A policy's error on the serving task stops the scheduler, the jobs
@@ -838,6 +840,8 @@ class TestEnds:
             sched.spawn(pid).wait(DUE)
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
+        with pytest.raises(ValueError, match="retire failed"):  # its own outcome
+            sched.wait(DUE)
 
     def test_an_error_dispatching_from_spawn_stops_the_scheduler(
         self, rt: Runtime
@@ -1421,6 +1425,24 @@ class TestStop:
         assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
             "scheduler drain failed"
         ]
+
+    def test_its_kill_kills_the_worker_of_a_job_that_ignores_its_stop(
+        self, rt: Runtime
+    ) -> None:
+        """Its hard stop is its workers': it ends, not lost, and the job's
+        Task with it."""
+        sched = one_at_a_time(rt)
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        try:
+            task = sched.spawn(held_deaf_to_its_stop, report, gate)
+            drain(report, 1)
+            assert sched.kill().join(DUE)
+            assert not sched.lost
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+        finally:
+            gate.close()
 
     def test_its_cancel_is_no_failure(
         self, rt: Runtime, caplog: pytest.LogCaptureFixture

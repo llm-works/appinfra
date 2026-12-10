@@ -37,7 +37,8 @@ class Scheduler(Task):
     slot. In a worker, a spawn() with a target other than LOCAL is this
     scheduler's too. A Scheduler is a Task: cancel() stops it, as its
     runtime's shutdown does, or the Scope it was spawned on with ``on=``,
-    and wait() returns once every worker has ended. A task no worker has
+    and wait() returns once every worker has ended, or raises what the
+    scheduler failed with; kill() kills its workers. A task no worker has
     yet fails then, and a running one ends once its function has.
 
     Example:
