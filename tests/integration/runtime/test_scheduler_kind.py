@@ -270,8 +270,10 @@ class TestOnAThread:
         monkeypatch.setattr(_ThreadTask, "_run", held_at_start)
         sched = one_worker(rt, TaskKind.THREAD)
         task = sched.spawn(pid)
-        assert sched.kill().lost
-        started.set()
+        try:
+            assert sched.kill().lost
+        finally:
+            started.set()  # a failure above leaves no thread held
         with pytest.raises(StoppedError):
             task.wait(DUE)
 
