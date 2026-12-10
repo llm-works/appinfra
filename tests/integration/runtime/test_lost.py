@@ -130,7 +130,7 @@ class TestAThreadTaskLost:
         ends: list[TaskDone] = []
         task = rt.spawn(deaf)
         assert deaf.entered.wait(DUE)
-        task.on_end(ends.append)
+        task._on_end(ends.append)
         task.kill()
         assert len(ends) == 1
         assert isinstance(ends[0].error, TaskLostError)
@@ -178,7 +178,7 @@ class TestAThreadTaskLost:
         ends: list[TaskDone] = []
         task = rt.spawn(deaf, name="deaf", done=done)
         assert deaf.entered.wait(DUE)
-        task.on_end(ends.append)
+        task._on_end(ends.append)
         with FakeClock(modules=END_CLOCKS) as clock:
             task.kill()
             lost = done.recv(DUE)
@@ -188,7 +188,7 @@ class TestAThreadTaskLost:
             assert done.recv(DUE) == TaskDone(task.id, "deaf", "late", None, 2.5)
         assert len(ends) == 1  # told of the loss, and of nothing after
         late: list[TaskDone] = []
-        task.on_end(late.append)  # at once: it has ended
+        task._on_end(late.append)  # at once: it has ended
         assert late[0].result is None
         assert isinstance(late[0].error, TaskLostError)
 
@@ -224,7 +224,7 @@ class TestAThreadTaskLost:
             deaf.release.set()
             task._t.join(DUE)  # Private: the thread itself, until it has finished
 
-        task.on_end(release)
+        task._on_end(release)
         task.kill()
         assert isinstance(done.recv(DUE).error, TaskLostError)
         assert done.recv(DUE).result == "late"
@@ -256,7 +256,7 @@ class TestAThreadTaskLost:
             waited.append(in_hook.wait(DUE))
 
         task._when_returned(hook)  # Private
-        task.on_end(ends_meanwhile)
+        task._on_end(ends_meanwhile)
         assert entered.wait(DUE)
         task.kill()
         reported.set()
@@ -333,7 +333,7 @@ class TestAnInterruptAsOneIsLost:
         def interrupt(_: TaskDone) -> None:
             raise KeyboardInterrupt
 
-        first.on_end(interrupt)
+        first._on_end(interrupt)
         return first, second
 
     def test_in_a_scope(self, rt: Runtime, deaf: Deaf) -> None:
@@ -359,7 +359,7 @@ class TestAnInterruptAsOneIsLost:
         with Runtime(MagicMock(), Config(kill_timeout=DUE)) as rt:
             thread, other = rt.spawn(deaf), rt.spawn(swallows.run)
             assert deaf.entered.wait(DUE) and swallows.entered.wait(DUE)
-            thread.on_end(interrupt)
+            thread._on_end(interrupt)
             thread.cancel()
             other.cancel()
             with pytest.raises(KeyboardInterrupt):

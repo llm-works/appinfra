@@ -237,7 +237,6 @@ if __name__ == "__main__":
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
-| `t.on_end(fn)` | call `fn(TaskDone)` once the task has ended, or at once if it has; returns a function that unregisters it. The task stays waited for, where `done=` detaches it. `fn` runs on the thread the task ends on, or the caller's if it has ended, and must not block. A lost task (`t.lost`) has ended: `fn` gets its `TaskLostError`, on the thread that lost it. An exception `fn` raises is logged; on the main thread, one that is not an `Exception` (`KeyboardInterrupt`) is raised there, by `on_end()` or the call that lost the task. Unregistering as the task ends may come too late to stop the call |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -457,22 +456,22 @@ A `Promise` is built on a `Chan` and behaves as one where the two meet:
 - in another process than its own, `is_settled()` and `wait(0)` are refused on an event loop's
   thread, as a `Chan`'s calls are: `await promise` is for there
 
-With `Task.on_end()` it holds one outcome for every reader: whichever settles it first, the task's
-end or the code that gives up at a deadline. A task that ends just after `join()` times out can
-still settle it first:
+Settled by a task that waits for another, it holds one outcome for every reader: whichever
+settles it first, the task's end or the code that gives up at a deadline. A task that ends just
+after `join()` times out can still settle it first:
 
 ```python
 ended = Promise[int]()
 
 
-def settle(end: TaskDone) -> None:
-    if end.error is not None:
-        ended.fail(end.error)
-    else:
-        ended.settle(end.result)
+def settle() -> None:
+    try:
+        ended.settle(task.wait())
+    except Exception as e:
+        ended.fail(e)
 
 
-task.on_end(settle)
+rt.spawn(settle).detach()
 task.cancel()
 if not task.join(5.0):
     ended.fail(TimeoutError("gave up"))  # ignored if the task's end settled it first
@@ -1098,8 +1097,8 @@ if __name__ == "__main__":
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what
-  ended the last of them. `sched.kill()` kills its workers too; `join()`, `alive()` and
-  `on_end()` are a task's. It is a task of its runtime and stops with it
+  ended the last of them. `sched.kill()` kills its workers too; `join()` and `alive()`
+  are a task's. It is a task of its runtime and stops with it
   (`Runtime.shutdown()`), whichever task makes it; `Scheduler(rt, scope=scope)` makes it a task
   of that `Scope`, which stops and waits for it as for any of its tasks. The scope spawns on
   the same runtime, itself or nested in one that does: any other raises `ValueError`. Once
@@ -1206,7 +1205,7 @@ turns on the scheduler's decisions alone.
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
-| `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` and given to `Task.on_end()`'s function |
+| `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler` or a `Scope` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |

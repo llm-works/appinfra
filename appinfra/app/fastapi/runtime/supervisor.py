@@ -122,7 +122,7 @@ class Supervisor:
             return
         # On a Chan: a stop of the calling task ends its wait, not a Task's
         ended: Chan[TaskDone] = Chan(None)
-        forget = watcher.on_end(ended.send)
+        forget = watcher._on_end(ended.send)  # Private: a send that never waits
         try:
             ended.recv(stop=_current_stop())
         finally:

@@ -18,6 +18,7 @@ from ...log import Logger, LoggerFactory
 from .. import fork
 from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
+from ..chan.waiter import check_off_io
 from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
@@ -43,11 +44,13 @@ SEND_FLOOR = 0.1
 
 
 def _check_off_loop(call: str) -> None:
-    """Refuse Runtime.*call*(), which blocks, in a coroutine on any event loop."""
+    """Refuse Runtime.*call*(), which blocks, in a coroutine on any event loop
+    and on a runtime's I/O thread."""
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(
             f"Runtime.{call}() would block the event loop; await a{call}()"
         )
+    check_off_io(f"Runtime.{call}()")
 
 
 class _Wake:
@@ -268,6 +271,7 @@ class _Runtime:
                 f"waiting for task {t.id} would block the event loop; "
                 "await task, or await task.ajoin()"
             )
+        check_off_io(f"waiting for task {t.id}")
         # Not the join of its thread, loop task or child, which a task lost
         # meanwhile would outlast
         ended_now = threading.Event()
@@ -321,11 +325,11 @@ class _Runtime:
         fn()
 
     def _tell_end(self, t: _Task, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
-        """Task.on_end(): call *fn* with *t*'s end once it is marked ended."""
+        """Task._on_end(): call *fn* with *t*'s end once it is marked ended."""
 
         def tell() -> None:
             # Whatever user code raises is kept from the wakes and the TaskDone
-            # that follow it. On the main thread, told by on_end() itself or by
+            # that follow it. On the main thread, told by _on_end() itself or by
             # what lost the task, an interrupt is the caller's to see
             try:
                 fn(_done(t))

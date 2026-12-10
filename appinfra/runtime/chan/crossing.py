@@ -27,6 +27,7 @@ from .endpoint import Controls, Endpoint
 from .errors import ClosedError
 from .link import Answer, Ask, Control, LinkEnd, Log, Report, Stop, link
 from .proxy import _ChanProxy
+from .waiter import check_off_io
 
 # Seconds a run's end waits for the child's records to be handled; past it,
 # their handling goes on, on the relay's thread
@@ -204,7 +205,9 @@ class Asked:
             ClosedError: If the link ended first.
             RuntimeError: With the error the parent answered.
         """
-        self._done.wait()
+        if not self._done.is_set():
+            check_off_io("waiting for the parent runtime's answer")
+            self._done.wait()
         answer = self._answer
         if answer is None:
             raise ClosedError("link to the parent ended")

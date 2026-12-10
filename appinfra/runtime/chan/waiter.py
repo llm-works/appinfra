@@ -198,13 +198,33 @@ class Waiters(deque[Waiter]):
 Leave = Callable[[Outcome], None]
 
 
+# Marked on a runtime's I/O thread, which delivers what ends the waits of its
+# process: one made there would never end
+_thread = threading.local()
+
+
+def serves_io() -> None:
+    """Mark the calling thread as a runtime's I/O thread, for its life."""
+    _thread.serves_io = True
+
+
+def check_off_io(what: str) -> None:
+    """Refuse *what*, which waits, on a runtime's I/O thread."""
+    if getattr(_thread, "serves_io", False):
+        raise RuntimeError(
+            f"{what} on the runtime's I/O thread: it may wait, and that thread "
+            "delivers what ends its waits"
+        )
+
+
 def park(
     waiter: ThreadWaiter, leave: Leave, timeout: float | None, stop: StopLike | None
 ) -> None:
     """Block until *waiter* is woken: by its source, or by *stop*. *leave* is
     called with TIMEOUT after *timeout*, STOPPED once *stop* is set, and GONE
-    on an interrupt."""
+    on an interrupt, or for RuntimeError on a runtime's I/O thread."""
     try:
+        check_off_io("a wait")
         remove = _nothing if stop is None else stop._wakes(waiter)
         try:
             if not waiter.wait(timeout):

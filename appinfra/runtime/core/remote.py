@@ -380,7 +380,7 @@ def serve(
         gone()
     # Before its end is told: the return of one lost is never missed
     task._when_returned(functools.partial(_returned, lg, task, request.ends))
-    task.on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
+    task._on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
 
 
 def _call_of(

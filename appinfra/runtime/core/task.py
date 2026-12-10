@@ -404,18 +404,12 @@ class Task:
         """Give up waiting for the task: its failure is logged instead."""
         self._rt._detach(self._t)
 
-    def on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
-        """Call *fn* with the task's end once it has ended, or at once if it
-        has; returns a function that unregisters it.
-
-        The task stays waited for as before, where spawn()'s *done* detaches
-        it. *fn* runs on the thread the task ends on, or the caller's if it
-        has ended, and must not block. A lost task has ended: *fn* gets its
-        TaskLostError, on the thread that lost it. An exception it raises is
-        logged; on the main thread, one that is not an Exception
-        (KeyboardInterrupt) is raised there, by on_end() or the call that lost
-        the task. Unregistering as the task ends may come too late to stop the call.
-        """
+    def _on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
+        """Call *fn*, which must not block, with the task's end once it is
+        marked ended, or at once if it has; returns its unregister. *fn* runs
+        on the thread the task ends on, rt-io for a process task: the
+        runtime's own, never a caller's function. A lost task has ended: *fn*
+        gets its TaskLostError. An exception it raises is logged."""
         return self._rt._tell_end(self._t, fn)
 
     def _when_ended(self, fn: Callable[[], None]) -> Callable[[], None]:

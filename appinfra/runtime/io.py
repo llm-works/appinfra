@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 from ..log import Logger
 from .chan.errors import ClosedError
+from .chan.waiter import serves_io
 
 THREAD_NAME = "appinfra-rt-io"
 
@@ -285,6 +286,7 @@ class IO:
 
     def _run(self) -> None:
         """Thread: serve ready sockets, calls and due timers until stopped."""
+        serves_io()
         try:
             while not self._stopping:
                 for key, events in self._selector.select(self._timeout()):

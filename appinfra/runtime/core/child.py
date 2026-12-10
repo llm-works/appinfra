@@ -12,6 +12,7 @@ from typing import Any
 from ...log import Logger
 from .. import fork
 from ..chan import Chan
+from ..chan.waiter import check_off_io
 from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
@@ -42,6 +43,9 @@ class _InChildRuntime(_Runtime):
 
     def _reserved_id(self) -> int:
         """The new task's id, from the root's ranges."""
+        # Every time, not only when a range must be waited for: a spawn that
+        # works until the range is used up would fail without a pattern
+        check_off_io("spawn() in a process task's child")
         return self._ids.take()
 
     def _spawn_for(

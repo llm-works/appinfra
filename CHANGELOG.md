@@ -44,7 +44,6 @@ For API stability guarantees and deprecation policy, see
   tasks those spawn, stopped and waited for at close), `Promise` (a value settled one time and
   waited for by any number of callers, across processes as a `Chan`, and a `select()` case as
   `ChanRecv(promise)`),
-  `Task.on_end()` (calls a function with the task's `TaskDone` once it ends, without detaching it),
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to

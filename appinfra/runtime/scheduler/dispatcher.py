@@ -123,7 +123,7 @@ class Dispatcher:
 
     run() or run_on_thread() is that task's call, for a task on the loop or
     on a thread. ended() or ended_on_thread() is to be registered on that
-    task's on_end(), and returned() on its _when_returned(): between them,
+    task's _on_end(), and returned() on its _when_returned(): between them,
     every job ends, whenever the task ends. From any thread: ``snapshot``,
     the load it saw last, and ``down``."""
 
@@ -363,7 +363,7 @@ class Dispatcher:
         as an event, and each worker's end as one after its Task has ended."""
         workers = list(self._workers.values())
         for w in workers:
-            w.task.on_end(self._wake)
+            w.task._on_end(self._wake)
         with contextlib.suppress(ClosedError):
             while any(w.task.alive() for w in workers):
                 if self._events.recv() == (_KILL_WORKERS,):
