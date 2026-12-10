@@ -17,8 +17,6 @@ import pytest
 from appinfra.log import Logger, LoggerExistsError
 from appinfra.runtime import (
     Chan,
-    Config,
-    ProcessConfig,
     Runtime,
     Scope,
     Spawner,
@@ -56,12 +54,10 @@ def lg() -> Iterator[Logger]:
     yield lg
 
 
-@pytest.fixture(params=["thread", "rt-io"], ids=["logs on a thread", "logs on rt-io"])
-def rt(lg: Logger, request: pytest.FixtureRequest) -> Iterator[Runtime]:
-    """A runtime on *lg*, handling its children's records on a log thread
-    of its own, or on rt-io."""
-    config = Config(process=ProcessConfig(logs=request.param))
-    runtime = Runtime(lg, config)
+@pytest.fixture
+def rt(lg: Logger) -> Iterator[Runtime]:
+    """A runtime on *lg*."""
+    runtime = Runtime(lg)
     runtime.start()
     yield runtime
     runtime.shutdown()

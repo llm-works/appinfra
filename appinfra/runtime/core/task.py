@@ -20,7 +20,7 @@ from typing import Any, Protocol, final, runtime_checkable
 
 from ...log import Logger
 from ..chan import Chan
-from ..chan.waiter import Posted
+from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
 from ..stop import StopSignal
 
@@ -249,7 +249,7 @@ class _TaskOps(Protocol):
 
     def _await(self, t: _Task) -> Coroutine[Any, Any, Any]: ...
 
-    def _join(self, t: _Task, timeout: float | None) -> bool: ...
+    def _join(self, t: _Task, timeout: float | None, stop: StopLike | None) -> bool: ...
 
     def _ajoin(self, t: _Task, timeout: float | None) -> Coroutine[Any, Any, bool]: ...
 
@@ -337,7 +337,9 @@ class Task:
         """
         return self._rt._await(self._t).__await__()
 
-    def join(self, timeout: float | None = None) -> bool:
+    def join(
+        self, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> bool:
         """Wait up to *timeout* seconds for the task to end, whatever its outcome.
 
         Works on a detached task too. Returns True once the task has ended,
@@ -346,8 +348,10 @@ class Task:
         Raises:
             RuntimeError: If the wait would block an event loop (ajoin() is
                 for there) or the task's own thread.
+            StoppedError: If *stop* is set while the task still runs: the
+                wait ends, the task runs on.
         """
-        return self._rt._join(self._t, timeout)
+        return self._rt._join(self._t, timeout, stop)
 
     async def ajoin(self, timeout: float | None = None) -> bool:
         """join(), on any event loop, which runs meanwhile.

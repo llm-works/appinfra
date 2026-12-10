@@ -27,7 +27,6 @@ from .endpoint import Controls, Endpoint
 from .errors import ClosedError
 from .link import Answer, Ask, Control, LinkEnd, Log, Report, Stop, link
 from .proxy import _ChanProxy
-from .waiter import check_off_io
 
 # Seconds a run's end waits for the child's records to be handled; past it,
 # their handling goes on, on the relay's thread
@@ -183,37 +182,16 @@ class _Sink:
 
 
 class Asked:
-    """An Ask sent to the parent's runtime: wait() gives its Answer's value."""
+    """An Ask sent to the parent's runtime, answered to a function: nothing
+    waits for it."""
 
-    def __init__(self, then: Callable[[Answer | None], None] | None = None) -> None:
+    def __init__(self, then: Callable[[Answer | None], None]) -> None:
         """An Ask not yet answered; *then* is called with its Answer, on rt-io."""
-        self._done = threading.Event()
-        self._answer: Answer | None = None  # None if the link ended first
         self._then = then
 
     def settle(self, answer: Answer | None) -> None:
-        """Set the Answer, or None if the link ended first; called on rt-io."""
-        self._answer = answer
-        self._done.set()
-        if self._then is not None:
-            self._then(answer)
-
-    def wait(self) -> Any:
-        """The value the Answer carries, once it has come.
-
-        Raises:
-            ClosedError: If the link ended first.
-            RuntimeError: With the error the parent answered.
-        """
-        if not self._done.is_set():
-            check_off_io("waiting for the parent runtime's answer")
-            self._done.wait()
-        answer = self._answer
-        if answer is None:
-            raise ClosedError("link to the parent ended")
-        if answer.error is not None:
-            raise RuntimeError(answer.error)
-        return pickle.loads(answer.payload)
+        """Hand over the Answer, or None if the link ended first; on rt-io."""
+        self._then(answer)
 
 
 class _ChildControls:
@@ -322,22 +300,10 @@ def at_child_stop(fn: Callable[[], None]) -> None:
     controls.on_stop = fn
 
 
-def ask(op: str, value: Any = None) -> Any:
-    """In the child: ask the parent's runtime *op* with *value*; its answer.
-
-    Raises:
-        RuntimeError: Before the link opens, or with the error the parent
-            answered.
-        ClosedError: If the link ends first.
-    """
-    return ask_soon(op, value).wait()
-
-
-def ask_soon(
-    op: str, value: Any = None, then: Callable[[Answer | None], None] | None = None
-) -> Asked:
-    """In the child: ask() without waiting; Asked.wait() gives the answer, and
-    *then* is called with the Answer on rt-io, with None if the link ends first.
+def ask_soon(op: str, value: Any, then: Callable[[Answer | None], None]) -> Asked:
+    """In the child: ask the parent's runtime *op* with *value*, without
+    waiting: *then* is called with the Answer on rt-io, with None if the link
+    ends first.
 
     Raises:
         RuntimeError: Before the link opens.

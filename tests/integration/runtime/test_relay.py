@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime.relay import InlineRelay, Relay, ThreadRelay
+from appinfra.runtime.relay import Relay, ThreadRelay
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -61,11 +61,6 @@ class TestAfterDrained:
         assert thread is not None and not thread.is_alive()
         ran: list[str] = []
         relay.after_drained(lambda: ran.append("done"))
-        assert ran == ["done"]
-
-    def test_an_inline_relays_runs_at_once(self) -> None:
-        ran: list[str] = []
-        InlineRelay(quiet_lg()).after_drained(lambda: ran.append("done"))
         assert ran == ["done"]
 
 
@@ -162,27 +157,15 @@ class Keeps(logging.Handler):
         self.handled.append(record.getMessage())
 
 
-def test_an_inline_relay_drops_what_comes_after_its_close() -> None:
-    lg = quiet_lg()
-    handler = Keeps()
-    lg.addHandler(handler)
-    relay = InlineRelay(lg)
-    relay.deliver(payload("r0"))
-    relay.close(DUE)
-    relay.deliver(payload("r1"))
-    assert handler.handled == ["r0"]
-
-
-@pytest.mark.parametrize("kind", [ThreadRelay, InlineRelay], ids=["thread", "rt-io"])
 def test_a_record_whose_handler_fails_does_not_stop_the_next(
-    kind: type[ThreadRelay] | type[InlineRelay], capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A failure escaping a handler is written to stderr, and the relay goes
     on to the next record."""
     lg = quiet_lg()
     handler = FailsFirst()
     lg.addHandler(handler)
-    relay: Relay = kind(lg)
+    relay = ThreadRelay(lg)
     relay.deliver(payload("r0"))
     relay.deliver(payload("r1"))
     assert drained(relay)

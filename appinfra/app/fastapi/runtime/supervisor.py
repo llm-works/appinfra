@@ -120,13 +120,7 @@ class Supervisor:
         watcher = self._watcher
         if watcher is None:
             return
-        # On a Chan: a stop of the calling task ends its wait, not a Task's
-        ended: Chan[TaskDone] = Chan(None)
-        forget = watcher._on_end(ended.send)  # Private: a send that never waits
-        try:
-            ended.recv(stop=_current_stop())
-        finally:
-            forget()
+        watcher.join(stop=_current_stop())
         watcher.wait()
 
     def stop(self, timeout: float) -> None:

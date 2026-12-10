@@ -18,11 +18,11 @@ from ...log import Logger, LoggerFactory
 from .. import fork
 from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
-from ..chan.waiter import check_off_io
+from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
 from ..config import Config
-from ..errors import NotRunningError
+from ..errors import NotRunningError, StoppedError
 from ..io import IO
-from ..relay import relay
+from ..relay import ThreadRelay
 from ..stop import StopSignal
 from ..until import _until
 from .args import (
@@ -33,6 +33,7 @@ from .args import (
     _task_target,
 )
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
+from .ids import check_in_block
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
@@ -82,7 +83,7 @@ class _Runtime:
         self._io: IO | None = None
         # Where the records the children log are handled; its thread, if it
         # has one, starts with the first record. Closed after rt-io
-        self._relay = relay(lg, config.process.logs)
+        self._relay = ThreadRelay(lg)
         # Set as shutdown() begins; in a process task's child, that task's
         # stop: a task spawned once it is set starts stopped
         self._root = StopSignal()
@@ -219,10 +220,11 @@ class _Runtime:
         return _ThreadTask(lg, self._end_hook, task_id, name, fn, args, stop)
 
     def _take_task_id(self) -> int:
-        """The next task id, never reused; under the lock."""
+        """The next task id, never reused; under the lock. The root runtime's
+        ids are block 0: its children's blocks follow."""
         task_id = self._next_task_id
         self._next_task_id += 1
-        return task_id
+        return check_in_block(task_id, 0)
 
     def _launch(self, t: _Task) -> None:
         """Launch *t*, under the lock; one that fails to launch leaves the runtime."""
@@ -237,13 +239,13 @@ class _Runtime:
 
     def _wait(self, t: _Task, timeout: float | None) -> Any:
         """Task.wait(): block until *t* has ended, then its outcome."""
-        if not self._block(t, self._check_wait(t, outcome=True), timeout):
+        if not self._block(t, self._check_wait(t, outcome=True), timeout, None):
             raise TimeoutError(f"task {t.id} is still running")
         return _outcome(t)
 
-    def _join(self, t: _Task, timeout: float | None) -> bool:
+    def _join(self, t: _Task, timeout: float | None, stop: StopLike | None) -> bool:
         """Task.join(): block until *t* has ended; False if it runs past *timeout*."""
-        return self._block(t, self._check_wait(t, outcome=False), timeout)
+        return self._block(t, self._check_wait(t, outcome=False), timeout, stop)
 
     def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
         """Whether *t* has ended, for a wait about to begin; RuntimeError for a
@@ -257,9 +259,12 @@ class _Runtime:
             # thread may not have run its last line yet: no wait for it then
             return t.ended
 
-    def _block(self, t: _Task, ended: bool, timeout: float | None) -> bool:
+    def _block(
+        self, t: _Task, ended: bool, timeout: float | None, stop: StopLike | None
+    ) -> bool:
         """Block up to *timeout* seconds until *t* has ended, unless it has
-        *ended* already; False if it is still running then."""
+        *ended* already; False if it is still running then, StoppedError if
+        *stop* is set first."""
         if ended:
             return True
         if timeout == 0:
@@ -274,12 +279,18 @@ class _Runtime:
         check_off_io(f"waiting for task {t.id}")
         # Not the join of its thread, loop task or child, which a task lost
         # meanwhile would outlast
-        ended_now = threading.Event()
-        forget = self._wake_when_ended(t, ended_now.set)
+        waiter, left = ThreadWaiter(), list[Outcome]()
+        forget = self._wake_when_ended(t, waiter.wake)
         try:
-            return ended_now.wait(timeout)
+            park(waiter, left.append, timeout, stop)
         finally:
             forget()
+        # Set once, never cleared: read without the lock, after the wait
+        if t.ended:
+            return True
+        if Outcome.STOPPED in left:
+            raise StoppedError("stopped while waiting")
+        return False
 
     async def _await(self, t: _Task) -> Any:
         """``await task``: as _wait(), on the caller's loop."""
@@ -604,7 +615,7 @@ class _Runtime:
     def _ends_within(self, t: _Task, timeout: float) -> bool:
         """Block up to *timeout* seconds until *t* has ended, or is lost; False
         if it has not."""
-        return self._block(t, t.ended, timeout)
+        return self._block(t, t.ended, timeout, None)
 
     def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
         """Lose each of *tasks*; returns the first exception one raised, an

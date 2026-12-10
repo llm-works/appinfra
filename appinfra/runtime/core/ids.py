@@ -1,50 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The task ids of a process task's child, from ranges the root reserves."""
+"""TaskIds: the ids of the tasks a process task's child spawns."""
 
 from __future__ import annotations
 
-import contextlib
 import threading
 
-from ..chan.crossing import Asked, ask_soon
-from ..chan.errors import ClosedError
+# The task ids a process has of its own: the root runtime's are below it, and
+# those of its n-th child process from n * BLOCK on
+BLOCK = 1 << 40
+
+
+def check_in_block(task_id: int, block: int) -> int:
+    """*task_id*, an id of *block*; RuntimeError once the block is used up."""
+    if task_id >= (block + 1) * BLOCK:
+        raise RuntimeError(f"the process has used up its {BLOCK} task ids")
+    return task_id
 
 
 class TaskIds:
-    """In a process task's child: the ids of the tasks it spawns, taken from
-    ranges of *size* the root runtime reserves, so ids are unique across the
-    process tree."""
+    """In a process task's child: the ids of the tasks it spawns, from the
+    block the root runtime numbered it with at its start. Nothing is asked of
+    the root, and ids are unique across the process tree."""
 
-    def __init__(self, size: int) -> None:
-        self._size = size
-        self._lock = threading.Lock()  # guards everything below
-        self._next = 0  # the next id of the range in use
-        self._end = 0  # past the range's last id: none in use yet
-        self._coming: Asked | None = None  # the next range, asked for
+    def __init__(self, block: int) -> None:
+        self._block = block
+        self._lock = threading.Lock()
+        self._next = block * BLOCK
 
     def take(self) -> int:
-        """The next id; waits for a range if none is left.
-
-        Raises:
-            ClosedError: If the link to the parent has ended.
-            RuntimeError: With the error the parent answered the request with.
-        """
+        """The next id; never waits. RuntimeError once the block is used up."""
         with self._lock:
-            if self._next == self._end:
-                coming, self._coming = self._coming or self._ask(), None
-                self._next = coming.wait()
-                self._end = self._next + self._size
             task_id = self._next
             self._next += 1
-            if self._coming is None and self._end - self._next <= self._size // 2:
-                # The link gone, this id still serves: the take that finds
-                # the range used up raises
-                with contextlib.suppress(ClosedError):
-                    self._coming = self._ask()
-            return task_id
-
-    def _ask(self) -> Asked:
-        """Ask the root for a range; its answer is the range's first id."""
-        return ask_soon("task_id", self._size)
+        return check_in_block(task_id, self._block)

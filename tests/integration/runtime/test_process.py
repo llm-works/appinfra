@@ -39,10 +39,10 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import crossing as crossing_module
 from appinfra.runtime.chan.link import Report, Stop, link
 from appinfra.runtime.core import process as process_module
+from appinfra.runtime.core.ids import BLOCK
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
@@ -619,70 +619,40 @@ def logs_then_thread_names() -> list[str]:
     return thread_names()
 
 
-def asks_for_task_ids() -> list[int]:
-    """The first ids of two ranges the parent's runtime reserves: of 3, of 1."""
-    return [crossing_module.ask("task_id", 3), crossing_module.ask("task_id", 1)]
-
-
-def asks_for_nothing_known() -> None:
-    crossing_module.ask("no-such-op")
-
-
-def asks_for_no_ids() -> None:
-    crossing_module.ask("task_id", 0)
+def asks_for_nothing_known() -> str | None:
+    """Ask the parent's runtime an op it does not serve; the answer's error."""
+    answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
+    crossing_module.ask_soon("no-such-op", None, answers.put)
+    answer = answers.get(timeout=DUE)
+    return None if answer is None else answer.error
 
 
 class TestAsk:
-    """A child asks the parent's runtime over its link, and waits for the
-    answer: its tasks' ids come from the parent's one counter."""
+    """A child asks the parent's runtime over its link, without waiting: the
+    answer comes to the function given."""
 
-    def test_a_childs_task_ids_come_from_the_parents_counter(self, rt: Runtime) -> None:
-        t = rt.spawn(asks_for_task_ids, target=Target.ISOLATED)
-        ids = t.wait(timeout=30.0)
-        after = rt.spawn(lambda: None)
-        assert t.id < ids[0]
-        assert ids[1] == ids[0] + 3  # the first range held 3
-        assert after.id == ids[1] + 1
-
-    def test_an_op_the_parent_does_not_serve_fails_in_the_child(
+    def test_an_op_the_parent_does_not_serve_is_answered_with_an_error(
         self, rt: Runtime
     ) -> None:
         t = rt.spawn(asks_for_nothing_known, target=Target.ISOLATED)
-        with pytest.raises(RuntimeError, match="no-such-op"):
-            t.wait(timeout=30.0)
+        assert "no-such-op" in t.wait(timeout=30.0)
 
-    def test_an_op_failing_in_the_parent_fails_in_the_child(self, rt: Runtime) -> None:
-        """The parent's error is the answer: an empty range reserves nothing."""
-        t = rt.spawn(asks_for_no_ids, target=Target.ISOLATED)
-        with pytest.raises(RuntimeError, match="positive int, not 0"):
-            t.wait(timeout=30.0)
-
-    def test_an_ask_still_waiting_as_the_link_ends_fails(
+    def test_an_ask_still_waiting_as_the_link_ends_is_answered_none(
         self, run_child_here: None
     ) -> None:
-        """The parent's end closes before it answers: the wait ends with the
-        link, not never. Run in this process: the link's parent end is the
-        test's, which never answers."""
+        """The parent's end closes before it answers. Run in this process: the
+        link's parent end is the test's, which never answers."""
         near, far = link()
         asked = threading.Event()
-        outcome: queue.SimpleQueue[Any] = queue.SimpleQueue()
-
-        def asker() -> None:
-            try:
-                outcome.put(crossing_module.ask("task_id"))
-            except Exception as e:
-                outcome.put(e)
-
+        answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
             crossing_module.open_child((far, {}, "lg"))
             try:
-                thread = threading.Thread(target=asker)
-                thread.start()
+                crossing_module.ask_soon("spawn", None, answers.put)
                 assert asked.wait(DUE)
                 parent.close()
-                assert isinstance(outcome.get(timeout=DUE), ClosedError)
-                thread.join(DUE)
+                assert answers.get(timeout=DUE) is None
             finally:
                 child_io = crossing_module._Child.io
                 assert child_io is not None  # open_child() started it
@@ -774,17 +744,17 @@ class TestLocalRuntime:
             rt.shutdown(timeout=30.0)
             assert t.wait(timeout=0) is True
 
-    def test_ids_are_unique_across_children_and_ranges(self) -> None:
-        """Ranges of 4: each child takes several, and no id repeats."""
-        config = Config(process=ProcessConfig(task_ids=4))
-        with Runtime(quiet_lg(), config) as rt:
-            children = [
-                rt.spawn(spawns_ids, 10, target=Target.ISOLATED) for _ in range(2)
-            ]
-            here = [rt.spawn(int) for _ in range(3)]
-            ids = [i for c in children for i in c.wait(timeout=30.0)]
-            ids += [c.id for c in children] + [t.id for t in here]
+    def test_ids_are_unique_across_children(self, rt: Runtime) -> None:
+        """Each child numbers its tasks in a block of its own, asking nothing."""
+        children = [rt.spawn(spawns_ids, 10, target=Target.ISOLATED) for _ in range(2)]
+        here = [rt.spawn(int) for _ in range(3)]
+        theirs = [c.wait(timeout=30.0) for c in children]
+        ids = [i for each in theirs for i in each]
+        ids += [c.id for c in children] + [t.id for t in here]
         assert len(ids) == len(set(ids)) == 25
+        blocks = [{i // BLOCK for i in each} for each in theirs]
+        assert all(len(block) == 1 for block in blocks) and blocks[0] != blocks[1]
+        assert all(t.id < BLOCK for t in [*children, *here])
 
     def test_a_child_that_spawns_nothing_runs_no_runtime(self, rt: Runtime) -> None:
         """Its main runs the call; rt-io serves the link, nothing more."""

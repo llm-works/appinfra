@@ -116,12 +116,13 @@ if __name__ == "__main__":
 - inside the child, `this_task()` works as in any task, with the parent's task id and name. Its
   logger has the runtime logger's name, or the derived one with `derive_lg`, and the runtime's
   handlers in the parent emit its records: they come back over the child's link, ahead of its
-  outcome, and are handled on one thread the runtime shares among its children, or on its I/O
-  thread ([`process.logs`](#configuration)). A record the child logs after its task has ended,
-  from an `atexit` handler say, is dropped
+  outcome, and are handled on one thread the runtime shares among its children, started once a
+  child logs. A record the child logs after its task has ended, from an `atexit` handler say, is
+  dropped
 - `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
-  child's own, made on the first spawn. Their ids come from the root's counter in ranges of
-  [`process.task_ids`](#configuration), so a task id is unique across the parent and every child.
+  child's own, made on the first spawn. Each child process numbers its tasks in a block of 2^40
+  ids of its own, so a task id is unique across the parent and every child, with nothing asked
+  of the parent.
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
 - with `Target.GLOBAL` or `Target.ISOLATED` the child asks the main runtime, which spawns the
@@ -230,7 +231,7 @@ if __name__ == "__main__":
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.join(timeout=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With a *timeout* of 0 it answers at once, on an event loop as well |
+| `t.join(timeout=None, stop=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With `stop=`, a `StopSignal` such as `this_task().stop`, the wait ends with `StoppedError` once it is set, and the task runs on. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `t.cancel()` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
@@ -571,7 +572,6 @@ runtime:
   compute:
     process:
       method: spawn   # forkserver or spawn
-      logs: thread    # thread or rt-io
     stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
     kill_timeout: 2s
 ```
@@ -579,8 +579,6 @@ runtime:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
-| `process.logs` | `thread` | where the records the children log are handled: `thread`, on one thread of the runtime's, started once a child logs; `rt-io`, on the runtime's I/O thread, which then waits for the logger's handlers, and every child's channels with it |
-| `process.task_ids` | `1024` | how many task ids a child takes from the root runtime at a time, for the tasks it spawns: one request to the root per range |
 | `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 

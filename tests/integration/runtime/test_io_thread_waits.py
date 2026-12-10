@@ -111,12 +111,11 @@ class TestAWaitInAnEndCallback:
         assert isinstance(came, RuntimeError) and REFUSED in str(came), came
 
 
-def test_a_spawn_from_an_end_callback_in_a_child_is_refused(rt: Runtime) -> None:
-    """Each time, where it would hang only once an id range is used up."""
+def test_a_spawn_on_a_childs_io_thread_waits_for_nothing(rt: Runtime) -> None:
+    """Its id is the child's own to give: nothing is asked of the parent."""
     child = rt.spawn(spawns_at_an_end, target=Target.ISOLATED)
     try:
         assert child.join(DUE), "the child never ended: its I/O thread waits"
-        came = child.wait(0)
-        assert came.startswith("RuntimeError") and REFUSED in came, came
+        assert child.wait(0) == "spawned"
     finally:
         child.kill()
