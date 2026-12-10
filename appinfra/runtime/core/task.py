@@ -350,8 +350,8 @@ class Task:
         Raises:
             RuntimeError: If the wait would block an event loop (ajoin() is
                 for there) or the task's own thread.
-            StoppedError: If *stop* is set while the task still runs: the
-                wait ends, the task runs on.
+            StoppedError: If *stop* is set while waiting; the task runs on.
+                A *timeout* of 0 waits for nothing, so never raises it.
         """
         _check_valid(timeout)
         return self._rt._join(self._t, timeout, stop)

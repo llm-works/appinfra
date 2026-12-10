@@ -476,7 +476,7 @@ ended = Promise[int]()
 def settle() -> None:
     try:
         ended.settle(task.wait())
-    except Exception as e:
+    except BaseException as e:  # the task's outcome, whatever it raised
         ended.fail(e)
 
 
@@ -617,7 +617,7 @@ never wait there. A call with nothing left to wait for may answer there instead,
 | the caller's threads, and one per sync task (`appinfra-rt-<id>`) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()`, `join()` and `Pool.spawn()` wait here |
 | the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await. A call that blocks by other means holds every async task |
 | the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
-| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records and nothing else |
+| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, and any thread that logs through it meanwhile, the I/O thread included |
 
 The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
 task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a
@@ -638,7 +638,8 @@ child. It delivers everything that crosses between processes:
 
 It is the runtime's own, but two kinds of the caller's code run on it:
 - **log handlers**: what the runtime itself logs on this thread, e.g. that a detached process task
-  failed, goes to the logger's handlers there. A handler must not block
+  failed, goes to the logger's handlers there. A handler must not block, on any thread: `logging`
+  holds its lock meanwhile, and a record logged on this thread waits for it
 - **pickling**: a value that crosses between processes is unpickled on the I/O thread of the
   process that receives it, and a value another process receives from a `Chan` made here is
   pickled on this one. What a type defines for pickle runs there: `__reduce__`, `__getstate__`,
