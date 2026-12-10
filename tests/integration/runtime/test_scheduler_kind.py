@@ -61,6 +61,18 @@ def one_worker(rt: Runtime, kind: TaskKind) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
 
 
+class UnrebuiltError(Exception):
+    """Pickles, but does not unpickle: its args do not rebuild it."""
+
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def takes(_: object) -> int:
+    return os.getpid()
+
+
 class FailsPlacing(SchedulerPolicy):
     def place(self, lane: object, load: object) -> int | None:
         raise ValueError("place failed")
@@ -106,6 +118,16 @@ class TestEitherKind:
     ) -> None:
         with pytest.raises(ValueError, match="boom"):
             one_worker(rt, kind).spawn(fails).wait(DUE)
+
+    def test_an_argument_that_does_not_unpickle_fails_its_task(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """What unpickling it raised is the task's error, and its slot is free."""
+        policy = SchedulerPolicy(max_workers=1, sync_slots=1)
+        sched = Scheduler(rt, policy, kind=kind)
+        with pytest.raises(TypeError, match="code"):
+            sched.spawn(takes, UnrebuiltError("m", 1)).wait(DUE)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
 
     def test_a_jobs_own_spawn_is_a_job_of_the_scheduler(
         self, rt: Runtime, kind: TaskKind

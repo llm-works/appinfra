@@ -232,8 +232,8 @@ class Stub:
     def _submit(
         self, remote: Chan[Any], handles: dict[int, Settles], job: _Job
     ) -> None:
-        """Send a copy of *job* whose outcome comes back here; one that does
-        not cross fails."""
+        """Send a copy of *job* whose outcome comes back here. A send, not a
+        post: what pickling or unpickling it raised fails the job."""
         assert job.handle is not None  # set as its Task was made
         handles[job.id] = job.handle
         copy = _Job(
@@ -241,7 +241,7 @@ class Stub:
         )
         copy.task_id, copy.handle = job.task_id, _Reports(self._events, job.id)
         try:
-            remote._offer((SUBMIT, copy))
+            remote.send((SUBMIT, copy))
         except Exception as e:
             handles.pop(job.id).settle(None, e)
 
