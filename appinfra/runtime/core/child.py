@@ -97,6 +97,8 @@ class _InChildRuntime(_Runtime):
         target, name = _task_target(target, self._untargeted), _task_name(name)
         # In a Scope of the main process: what it spawns is to be too
         asker = _asker.get()
+        if asker is not None:  # the Scope's name, as the main process gives it
+            name = name or asker.name
         if target is Target.LOCAL:
             here = (spawner, fn, args, name, done, target, derive_lg)
             if asker is None:
@@ -146,7 +148,7 @@ class _InChildRuntime(_Runtime):
         *asker* is in."""
         # Before the Scope is told of it: one refused is never held there
         _check_has_result(fn)
-        derive_lg, name = _lg_suffix(derive_lg), name or asker.name
+        derive_lg = _lg_suffix(derive_lg)
         with self._lock:
             task_id = self._ids.take()
         kind = TaskKind.LOOP if _makes_coroutine(fn) else TaskKind.THREAD

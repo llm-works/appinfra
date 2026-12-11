@@ -70,7 +70,7 @@ t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)
 | `Target` | The task runs |
 |----------|---------------|
 | `LOCAL` | in the caller's process; the default of a `Runtime` and `this_task()` without [a spawner of its own](#the-runtimes-spawner) |
-| `GLOBAL` | where the spawner puts it, in whichever process; the default of a [`Scheduler`](#scheduler), which picks a worker. On a `Runtime` it is `LOCAL`; in a process task's child, the main process, where what spawned the process task puts it: the runtime, or the `Scheduler` whose worker it is |
+| `GLOBAL` | where the spawner puts it, in whichever process; the default of a [`Scheduler`](#scheduler), which picks a worker. Without [a spawner of its own](#the-runtimes-spawner), on a `Runtime` it is `LOCAL`, and in a process task's child the main process places it where what spawned the process task puts it: the runtime, or the `Scheduler` whose worker it is |
 | `ISOLATED` | in a process of its own |
 
 `None` is the spawner's default, and what is neither a `Target` nor `None` raises `TypeError`. A

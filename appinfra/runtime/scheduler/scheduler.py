@@ -190,7 +190,6 @@ class Scheduler(Task):
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
-        scoped = isinstance(spawner, Scope)
         scope = Scoped(spawner._default_name()) if isinstance(spawner, Scope) else None
         job = _Job(
             jid,
@@ -206,7 +205,7 @@ class Scheduler(Task):
         # No call of its own here: a handle, which submits the job as an event.
         # Bound to the Scope it is in, for Runtime._scope_of() to find
         make = functools.partial(_JobTask, rt.lg, self._events, job)
-        task = rt._admit(make, task_id, done, spawner if scoped else rt)
+        task = rt._admit(make, task_id, done, spawner if scope is not None else rt)
         task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
 

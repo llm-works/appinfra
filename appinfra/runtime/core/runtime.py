@@ -132,11 +132,10 @@ class Runtime(_Runtime):
         if self._make_spawner is None:
             return
         self._making = True
-        try:
-            made = self._make_spawner(self)
+        try:  # until it is set: a spawn in between would run here
+            self._spawner = self._checked(self._make_spawner(self))
         finally:
             self._making = False
-        self._spawner = self._checked(made)
 
     def _checked(self, made: object) -> Scheduler:
         """*made*, what make_spawner returned, if it is a Scheduler of this runtime."""

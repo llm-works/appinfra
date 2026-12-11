@@ -219,6 +219,12 @@ def spawns_one_unnamed_one_named(names: Chan[str | None], gate: Chan[None]) -> N
         this_task().spawn(says_its_name, names, gate, name=name, target=Target.LOCAL)
 
 
+def names_its_global_spawns() -> list[str | None]:
+    """The names of the handles, here, of two GLOBAL tasks, one named."""
+    spawn = this_task().spawn
+    return [spawn(os.getpid, name=n, target=Target.GLOBAL).name for n in (None, "own")]
+
+
 def spawns_a_lambda() -> str:
     """Where a spawn of what does not pickle raises."""
     try:
@@ -438,6 +444,19 @@ class TestMade:
         assert refused == [None, Target.GLOBAL]
         assert ran == [(os.getpid(), None)]
 
+    def test_one_spawned_as_it_is_checked_is_refused_too(self) -> None:
+        checked = Runtime._checked
+
+        def spawning(rt: Runtime, made: object) -> Scheduler:
+            with pytest.raises(RuntimeError, match="still being made"):
+                rt.spawn(where)
+            return checked(rt, made)
+
+        with mock.patch.object(Runtime, "_checked", autospec=True) as patched:
+            patched.side_effect = spawning
+            with Runtime(quiet_lg(), make_spawner=make_spawner) as rt:
+                assert rt.spawner is not None
+
     def test_a_factorys_runtime_has_one_too(self) -> None:
         with Factory(quiet_lg()).create(make_spawner=make_spawner) as rt:
             assert rt.spawn(where).wait(DUE)[1] == "spawner"
@@ -648,6 +667,13 @@ class TestScope:
             for _ in range(2):
                 gate.send(None, timeout=DUE)
         assert sorted(said, key=str) == sorted(held, key=str) == ["own", "request"]
+
+    def test_its_name_is_given_to_a_workers_handle_of_one_spawned_elsewhere(
+        self, on: Spawner
+    ) -> None:
+        with Scope(on, name="request", timeout=DUE) as scope:
+            names = scope.spawn(names_its_global_spawns).wait(DUE)
+        assert names == ["request", "own"]
 
     def test_one_whose_outcome_stays_in_its_worker_is_detached(
         self, on: Spawner
