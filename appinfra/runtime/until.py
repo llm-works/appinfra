@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable
 
-from .slot import _waiting
+from .waits import _waiting
 
 
 async def _until(

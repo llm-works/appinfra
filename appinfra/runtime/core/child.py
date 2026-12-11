@@ -15,8 +15,8 @@ from ..chan import Chan
 from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
-from ..slot import _current_slot
 from ..stop import StopSignal
+from ..waits import _current_watcher
 from .args import _check_has_result, _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .ids import TaskIds
@@ -69,10 +69,10 @@ class _InChildRuntime(_Runtime):
         except BaseException:
             call.unsent()
             raise
-        slot = _current_slot()
-        if slot is not None:  # a job's, in a Scheduler's worker
-            slot.spawned()
-            task._when_ended(slot.ended)
+        watcher = _current_watcher()
+        if watcher is not None:
+            watcher.spawned()
+            task._when_ended(watcher.ended)
         return task
 
     def _task_for(

@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from ..slot import _waiting
+from ..waits import _waiting
 
 
 class Outcome(enum.Enum):

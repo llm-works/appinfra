@@ -1,22 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The slot a job holds in its Scheduler worker, given back while the job waits
-for a task it spawned: the task may need it to run."""
+"""The slot a job holds in its worker, given back while the job waits for a
+task it spawned: the task may need it to run."""
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager
+from collections.abc import Callable
 
 
 class Slot:
     """A job's slot: free while the job is in a wait and a task it spawned
-    through the main runtime has not ended. Entered for each wait, which the
-    job's tasks in the worker make too."""
+    through the main runtime has not ended. The Watcher of the job's task, so
+    that of the tasks the job spawns in its worker too."""
 
     def __init__(self, tell: Callable[[bool], None]) -> None:
         """*tell* is called with True as the slot is given back, False as it is
@@ -51,32 +48,3 @@ class Slot:
             if free is not self._free:
                 self._free = free
                 self._tell(free)  # under the lock: told in order
-
-
-# Set in the context a job's task is spawned in, so in the task's and in those
-# of the tasks it spawns in its worker
-_slot: contextvars.ContextVar[Slot | None] = contextvars.ContextVar(
-    "appinfra_runtime_slot", default=None
-)
-
-_NO_SLOT = contextlib.nullcontext()
-
-
-def _current_slot() -> Slot | None:
-    """The slot of the job the caller runs in; None outside a job."""
-    return _slot.get()
-
-
-def _waiting() -> AbstractContextManager[None]:
-    """What a wait is made in: the caller's slot, if it holds one."""
-    return _slot.get() or _NO_SLOT
-
-
-@contextlib.contextmanager
-def _holding(slot: Slot) -> Iterator[None]:
-    """A task spawned in the block holds *slot*."""
-    token = _slot.set(slot)
-    try:
-        yield
-    finally:
-        _slot.reset(token)

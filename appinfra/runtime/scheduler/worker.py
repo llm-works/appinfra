@@ -23,8 +23,9 @@ from ..core.ends import _late
 from ..core.task import Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from ..slot import Slot, _holding
 from ..stop import StopSignal
+from ..waits import _watched_by
+from .slot import Slot
 
 # A job as a lane carries it: its id, the function, its arguments, the suffix
 # of its logger below its worker's if it has one of its own, and the name its
@@ -87,7 +88,7 @@ class _Running:
             if jid in self._cancelled:
                 self._cancelled.discard(jid)
                 return None
-            with _holding(Slot(functools.partial(self._waits, jid))):
+            with _watched_by(Slot(functools.partial(self._waits, jid))):
                 task = spawner.spawn(fn, *args, name=name, derive_lg=suffix)
             self._tasks[jid] = task
             return task
