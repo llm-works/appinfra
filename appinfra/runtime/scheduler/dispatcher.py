@@ -59,8 +59,8 @@ class _RuntimeClosingError(Exception):
 
 
 class _Queue:
-    """The jobs of a lane no worker has: those another job spawned first, as
-    that one may wait for them, each kind in the order they came."""
+    """The jobs of a lane no worker has, in the order they came: those another
+    job spawned, which alone take a slot given back, and the others."""
 
     def __init__(self) -> None:
         self._nested: deque[_Job] = deque()
@@ -72,9 +72,10 @@ class _Queue:
     def add(self, job: _Job) -> None:
         (self._nested if job.nested else self._others).append(job)
 
-    def take(self) -> _Job:
-        """The next job; IndexError if there is none."""
-        return (self._nested or self._others).popleft()
+    def heads(self) -> list[_Job]:
+        """The first job of each kind, the one spawned before first."""
+        heads = [jobs[0] for jobs in (self._nested, self._others) if jobs]
+        return sorted(heads, key=lambda job: job.id)
 
     def drop(self, job: _Job) -> None:
         """Take *job* out, if it is here."""
@@ -106,6 +107,9 @@ class _Worker:
         # The target=Target.ISOLATED job it was started for, which alone runs on it
         self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)  # the slots taken
+        self.lent = dict.fromkeys(Lane, 0)  # those given back by jobs that wait
+        # Its jobs that no other job spawned, those that wait included
+        self.outside = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
         # Those of its jobs that wait for a job they spawned: they take no slot
         self.waiting: set[int] = set()
@@ -115,12 +119,18 @@ class _Worker:
         self.retiring = False
         self.idle_since: float | None = None
 
-    def load(self) -> WorkerLoad:
+    def load(self, *, lent: bool = True) -> WorkerLoad:
+        """Its load; unless *lent*, a slot given back by a job no other job
+        spawned counts as taken, so that those never outnumber the slots."""
+        running = dict(self.running)
+        if not lent:
+            running = {n: max(taken, self.outside[n]) for n, taken in running.items()}
         return WorkerLoad(
             self.id,
             self.ready,
             dict(self.slots),
-            dict(self.running),
+            running,
+            dict(self.lent),
             self.idle_since,
             dedicated=self.dedicated_job is not None,
         )
@@ -136,22 +146,29 @@ class _Worker:
 
     def take(self, job: _Job) -> None:
         """*job* takes a slot: it was sent, or waits no longer."""
-        self.jobs.add(job.id)
-        self.waiting.discard(job.id)
+        if job.id in self.waiting:
+            self.waiting.discard(job.id)
+            self.lent[job.lane] -= 1
+        elif job.id not in self.jobs:
+            self.jobs.add(job.id)
+            self.outside[job.lane] += not job.nested
         self.running[job.lane] += 1
         self.idle_since = None
 
     def lend(self, job: _Job) -> None:
         """*job*, which waits, needs no slot for now."""
         self.waiting.add(job.id)
+        self.lent[job.lane] += 1
         self.running[job.lane] -= 1
 
-    def free(self, job: _Job) -> None:
+    def release(self, job: _Job) -> None:
         """*job* has ended: its slot is free, if it had not given it back."""
         if job.id in self.waiting:
             self.waiting.discard(job.id)
+            self.lent[job.lane] -= 1
         else:
             self.running[job.lane] -= 1
+        self.outside[job.lane] -= not job.nested
         self.jobs.discard(job.id)
         self.lost.discard(job.id)
         if not self.jobs:
@@ -513,19 +530,31 @@ class Dispatcher:
     def _dispatch(self) -> None:
         """Place the waiting jobs the policy finds a worker for; start workers."""
         for lane, queue in self._queued.items():
-            while queue:
-                wid = self._policy.place(lane, self._loaded())
-                if wid is None:
-                    break
-                self._send(queue.take(), self._placed(wid, lane))
+            while self._place_next(lane, queue):
+                pass
         for _ in range(self._policy.start(self._loaded())):
             self._start_worker()
         self._publish(self._loaded())
 
-    def _placed(self, wid: int, lane: Lane) -> _Worker:
-        """Worker *wid*; ValueError unless it is live with a free *lane* slot."""
+    def _place_next(self, lane: Lane, queue: _Queue) -> bool:
+        """Place the first job of *queue* the policy finds a worker for; False
+        if there is none."""
+        for job in queue.heads():
+            # A slot given back is for what its job may wait for: else each
+            # job queued would start, and wait, before one went on
+            wid = self._policy.place(lane, self._loaded(lent=job.nested))
+            if wid is not None:
+                w = self._placed(wid, lane, job.nested)
+                queue.drop(job)
+                self._send(job, w)
+                return True
+        return False
+
+    def _placed(self, wid: int, lane: Lane, lent: bool) -> _Worker:
+        """Worker *wid*; ValueError unless it is live with a free *lane* slot,
+        one given back included if *lent*."""
         w = self._workers.get(wid)
-        if w is None or w.retiring or w.load().free(lane) <= 0:
+        if w is None or w.retiring or w.load(lent=lent).free(lane) <= 0:
             raise ValueError(
                 f"policy placed a job on worker {wid}: no free {lane.value} slot"
             )
@@ -624,7 +653,7 @@ class Dispatcher:
             error = self._down_error
         w = self._workers.get(job.worker) if job.worker is not None else None
         if w is not None:
-            w.free(job)
+            w.release(job)
             if w.dedicated_job is not None:
                 self._close(w)
             self._kill_if_only_lost(w)
@@ -773,9 +802,11 @@ class Dispatcher:
             w.task.cancel()
         self._publish(self._loaded())
 
-    def _loaded(self) -> Load:
-        """The jobs waiting and the live workers, as they are now."""
-        workers = tuple(w.load() for w in self._workers.values() if not w.retiring)
+    def _loaded(self, *, lent: bool = True) -> Load:
+        """The jobs waiting and the live workers, as they are now; *lent* is
+        as for _Worker.load()."""
+        live = (w for w in self._workers.values() if not w.retiring)
+        workers = tuple(w.load(lent=lent) for w in live)
         queued = {lane: len(queue) for lane, queue in self._queued.items()}
         return Load(time.monotonic(), queued, workers)
 

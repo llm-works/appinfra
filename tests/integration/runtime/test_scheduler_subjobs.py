@@ -248,13 +248,13 @@ class TestEverySlotTaken:
         for job in jobs:
             job.wait(timeout=DUE)
 
-    @pytest.mark.parametrize("kind", [TaskKind.LOOP, TaskKind.THREAD])
+    @pytest.mark.parametrize("kind", list(TaskKind))
     def test_a_sub_job_goes_ahead_of_the_jobs_that_wait(
         self, rt: Runtime, kind: TaskKind
     ) -> None:
         """Else every job waiting would start, and hold its thread, before a
-        sub-job did. To a scheduler in a process of its own the sub-job comes
-        by another way than the wait for it, which may be there first."""
+        sub-job did. To a scheduler in a process of its own the wait may be
+        told of before the sub-job is there."""
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
         up: Chan[str] = Chan(None)
         go: Chan[None] = Chan(0)

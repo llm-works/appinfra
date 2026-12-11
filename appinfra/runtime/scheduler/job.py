@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import threading
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -74,6 +75,7 @@ class _Job:
         jid: int,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
+        *,
         lane: Lane,
         isolated: bool,
         lg_suffix: str | None,
@@ -99,10 +101,9 @@ class _Job:
 
     def handed_to(self, handle: Settles) -> _Job:
         """A copy whose outcome goes to *handle*, not yet placed or told."""
-        args = (self.fn, self.args, self.lane, self.isolated, self.lg_suffix, self.name)
-        copy = _Job(self.id, *args, self.nested)
-        copy.task_id, copy.handle = self.task_id, handle
-        return copy
+        job = copy.copy(self)
+        job.handle, job.worker, job.told = handle, None, 0
+        return job
 
 
 class _JobTask(_Task):

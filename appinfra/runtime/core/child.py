@@ -71,8 +71,8 @@ class _InChildRuntime(_Runtime):
             raise
         watcher = _current_watcher()
         if watcher is not None:
-            watcher.spawned()
-            task._when_ended(watcher.ended)
+            watcher.task_spawned()
+            task._when_ended(watcher.task_ended)
         return task
 
     def _task_for(

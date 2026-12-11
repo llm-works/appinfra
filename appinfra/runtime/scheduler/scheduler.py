@@ -187,8 +187,17 @@ class Scheduler(Task):
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
-        nested = task_id is not None
-        job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name), nested)
+        job = _Job(
+            jid,
+            fn,
+            args,
+            lane=lane,
+            isolated=isolated,
+            lg_suffix=suffix,
+            name=_task_name(name),
+            # Only a spawn from a worker, another job's, comes with an id
+            nested=task_id is not None,
+        )
         # No call of its own here: a handle, which submits the job as an event
         make = functools.partial(_JobTask, rt.lg, self._events, job)
         task = rt._admit(make, task_id, done, rt)

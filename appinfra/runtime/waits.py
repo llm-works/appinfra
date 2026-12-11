@@ -15,21 +15,21 @@ from typing import Protocol
 
 class Watcher(Protocol):
     """Told of waits and spawns, from any thread, rt-io included: it must
-    neither wait nor raise. Entered for each wait."""
+    neither wait nor raise."""
 
-    def __enter__(self) -> None:
+    def wait_began(self) -> None:
         """A wait begins."""
         ...
 
-    def __exit__(self, *exc_info: object) -> None:
+    def wait_ended(self) -> None:
         """A wait has ended."""
         ...
 
-    def spawned(self) -> None:
+    def task_spawned(self) -> None:
         """A task was spawned by the main runtime."""
         ...
 
-    def ended(self) -> None:
+    def task_ended(self) -> None:
         """Such a task has ended."""
         ...
 
@@ -49,9 +49,19 @@ def _current_watcher() -> Watcher | None:
 
 
 def _waiting() -> AbstractContextManager[None]:
-    """What a wait is made in: the caller's watcher, if there is one."""
+    """What a wait is made in: the caller's watcher, if any, is told of it."""
     watcher = _watcher.get()
-    return _UNWATCHED if watcher is None else watcher
+    return _UNWATCHED if watcher is None else _wait_of(watcher)
+
+
+@contextlib.contextmanager
+def _wait_of(watcher: Watcher) -> Iterator[None]:
+    """*watcher* is told that a wait begins, and that it has ended."""
+    watcher.wait_began()
+    try:
+        yield
+    finally:
+        watcher.wait_ended()
 
 
 @contextlib.contextmanager

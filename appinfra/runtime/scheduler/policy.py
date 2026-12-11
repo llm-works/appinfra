@@ -34,6 +34,10 @@ class WorkerLoad:
     # Tasks that hold a slot now, per lane: each it runs, but for one that waits
     # for a task it spawned. More than *slots* when such a wait has just ended
     running: Mapping[Lane, int]
+    # Tasks that wait for one they spawned, their slots given back, per lane. In
+    # the load place() is given for a task spawned outside the workers,
+    # *running* is at least the tasks spawned there, these included
+    waiting: Mapping[Lane, int]
     # When it last ran no task; None while it runs one, or has one that waits
     idle_since: float | None
     # Started for one spawn(target=Target.ISOLATED) task, which alone runs on it: outside
@@ -126,7 +130,7 @@ class Policy:
         free = [w for w in load.shared if w.free(lane) > 0]
         if not free:
             return None
-        return min(free, key=lambda w: (w.busy, w.id)).id
+        return min(free, key=lambda w: (w.busy, sum(w.waiting.values()), w.id)).id
 
     def start(self, load: Load) -> int:
         """How many workers to start now."""

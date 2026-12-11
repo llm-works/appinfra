@@ -25,6 +25,7 @@ from ..io import IO
 from ..relay import ThreadRelay
 from ..stop import StopSignal
 from ..until import _until
+from ..waits import _waiting
 from .args import (
     _check_has_result,
     _lg_suffix,
@@ -272,7 +273,8 @@ class _Runtime:
         waiter, left = ThreadWaiter(), list[Outcome]()
         forget = self._wake_when_ended(t, waiter.wake)
         try:
-            park(waiter, left.append, timeout, stop)
+            with _waiting():  # told of at once: park() tells of one that lasts
+                park(waiter, left.append, timeout, stop)
         finally:
             forget()
         # Set once, never cleared: read without the lock, after the wait

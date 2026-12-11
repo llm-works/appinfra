@@ -188,8 +188,10 @@ class TestRunners:
                 runners.start(2)
                 for jid in range(3):
                     lane.put_nowait(jid)
-                while len(taken) < 3:
-                    await asyncio.sleep(0)  # a yield: the runners take a job
+                for _ in range(1000):  # yields: the runners take the jobs
+                    if len(taken) == 3:
+                        break
+                    await asyncio.sleep(0)
             for task in spawned:
                 task.cancel()
 

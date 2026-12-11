@@ -18,6 +18,7 @@ def worker(
     *,
     sync: int = 0,
     aio: int = 0,
+    waiting: int = 0,
     ready: bool = True,
     idle_since: float | None = None,
     slots: tuple[int, int] = (1, 100),
@@ -28,6 +29,7 @@ def worker(
         ready=ready,
         slots={Lane.SYNC: slots[0], Lane.ASYNC: slots[1]},
         running={Lane.SYNC: sync, Lane.ASYNC: aio},
+        waiting={Lane.SYNC: waiting, Lane.ASYNC: 0},
         idle_since=idle_since,
         dedicated=dedicated,
     )
@@ -90,6 +92,9 @@ class TestPlace:
 
     def test_ties_go_to_the_oldest_worker(self) -> None:
         assert Policy().place(Lane.SYNC, load(worker(3), worker(2))) == 2
+
+    def test_of_workers_as_busy_the_one_with_fewer_jobs_that_wait(self) -> None:
+        assert Policy().place(Lane.SYNC, load(worker(1, waiting=3), worker(2))) == 2
 
     def test_none_while_no_ready_worker_has_a_free_slot(self) -> None:
         full = worker(1, sync=1)

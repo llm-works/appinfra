@@ -119,15 +119,19 @@ def _show_stacks() -> None:
     faulthandler.dump_traceback()
     for child in multiprocessing.active_children():
         print(f"stacks of {child.name}:", file=sys.stderr, flush=True)
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(child.ident or 0, _SHOW_STACKS)
+        # ValueError: it has ended, and the runtime closed it
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            if pid := child.ident:
+                os.kill(pid, _SHOW_STACKS)
         time.sleep(_SHOWN)
 
 
 def _hung() -> None:
     """End the script, a round of which hangs."""
-    _show_stacks()
-    os._exit(1)
+    try:
+        _show_stacks()
+    finally:
+        os._exit(1)
 
 
 @contextlib.contextmanager
@@ -177,6 +181,14 @@ def _running(lg: Logger) -> Iterator[Runtime]:
         rt.shutdown(_DUE)
 
 
+def _positive(text: str) -> int:
+    """The number *text* gives, 1 or more."""
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, not {number}")
+    return number
+
+
 class _Stress(Tool):
     """A command: one scenario, repeated. A subclass gives its name, its help,
     how many rounds it runs by default, and one round."""
@@ -191,15 +203,20 @@ class _Stress(Tool):
 
     def add_args(self, parser: argparse.ArgumentParser) -> None:
         """The rounds to run and the seed of their timings."""
-        parser.add_argument("-n", "--rounds", type=int, help="default: the command's")
+        parser.add_argument(
+            "-n", "--rounds", type=_positive, help="default: the command's"
+        )
         parser.add_argument("-s", "--seed", type=int, default=1)
 
     def run(self, **kwargs: Any) -> int:
         """Run the rounds and print how they ended; 1 if one went wrong."""
-        return self.stress(self.lg, self.args.rounds or self.rounds, self.args.seed)
+        return self.stress(self.lg, self.args.rounds, self.args.seed)
 
-    def stress(self, lg: Logger, rounds: int, seed: int) -> int:
-        """Run *rounds* rounds and print how they ended; 1 if one went wrong."""
+    def stress(self, lg: Logger, rounds: int | None, seed: int) -> int:
+        """Run *rounds* rounds, the command's if None, and print how they
+        ended; 1 if one went wrong."""
+        if rounds is None:
+            rounds = self.rounds
         python = f"{platform.python_implementation()} {platform.python_version()}"
         run = {"command": self.name, "python": python, "rounds": rounds, "seed": seed}
         lg.debug("stressing", extra=run)
@@ -555,14 +572,13 @@ class Shutdown(_Stress):
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
         """One runtime, closed by one thread or two at once."""
-        rt = Runtime(lg)
-        rt.start()
-        scope = Scope(rt) if rng.random() < 0.5 else None
-        tasks = self._spawned(rt, scope or rt, rng, processes=n % 8 == 0)
-        if scope is not None and not scope.close(_DUE_PROCESSES):
-            _show_stacks()
-            return _STUCK
-        return self._shut_down(rt, tasks, rng.random() < 0.5)
+        with _running(lg) as rt:
+            scope = Scope(rt) if rng.random() < 0.5 else None
+            tasks = self._spawned(rt, scope or rt, rng, processes=n % 8 == 0)
+            if scope is not None and not scope.close(_DUE_PROCESSES):
+                _show_stacks()
+                return _STUCK
+            return self._shut_down(rt, tasks, rng.random() < 0.5)
 
     def _spawned(
         self, rt: Runtime, on: Runtime | Scope, rng: random.Random, processes: bool
@@ -614,8 +630,7 @@ class All(_Stress):
         """Run each command; 1 if a round of any went wrong."""
         rounds, seed = self.args.rounds, self.args.seed
         results = [
-            command(self).stress(self.lg, rounds or command.rounds, seed)
-            for command in self.commands
+            command(self).stress(self.lg, rounds, seed) for command in self.commands
         ]
         return max(results)
 

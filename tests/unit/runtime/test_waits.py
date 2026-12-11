@@ -10,15 +10,26 @@ import contextvars
 from collections.abc import Callable
 from unittest.mock import MagicMock, call
 
+import pytest
+
+from appinfra.runtime.chan import waiter as waiter_module
+from appinfra.runtime.chan.waiter import (
+    LoopWaiter,
+    Outcome,
+    ThreadWaiter,
+    apark,
+    park,
+)
 from appinfra.runtime.until import _until
-from appinfra.runtime.waits import _current_watcher, _waiting, _watched_by
+from appinfra.runtime.waits import Watcher, _current_watcher, _waiting, _watched_by
+
+# What a watcher is told of one wait
+WAITED = [call.wait_began(), call.wait_ended()]
 
 
 def watcher() -> MagicMock:
     """A watcher that keeps the calls it gets."""
-    made = MagicMock()
-    made.__exit__.return_value = None  # it swallows no exception
-    return made
+    return MagicMock(spec=Watcher)
 
 
 class TestWatchedBy:
@@ -37,8 +48,95 @@ class TestWatchedBy:
         inner = task.run(contextvars.copy_context)
         assert inner.run(_current_watcher) is watching
         with inner.run(_waiting):
-            assert watching.mock_calls == [call.__enter__()]
-        assert watching.mock_calls[1:] == [call.__exit__(None, None, None)]
+            assert watching.mock_calls == [call.wait_began()]
+        assert watching.mock_calls == WAITED
+
+    def test_a_wait_that_raises_has_ended(self) -> None:
+        watching = watcher()
+        with pytest.raises(ValueError), _watched_by(watching), _waiting():
+            raise ValueError("boom")
+        assert watching.mock_calls == WAITED
+
+
+class Scripted(ThreadWaiter):
+    """A waiter whose wait()s return at once, with what they were given."""
+
+    __slots__ = ("woken", "timeouts")
+
+    def __init__(self, *woken: bool) -> None:
+        super().__init__()
+        self.woken = list(woken)
+        self.timeouts: list[float | None] = []
+
+    def wait(self, timeout: float | None) -> bool:
+        self.timeouts.append(timeout)
+        return self.woken.pop(0)
+
+
+class TestPark:
+    """A wait is told of once it has lasted."""
+
+    def test_one_that_ends_soon_is_not_told_of(self) -> None:
+        watching = watcher()
+        with _watched_by(watching):
+            park(Scripted(True), MagicMock(), None, None)
+        assert watching.mock_calls == []
+
+    def test_one_that_lasts_is(self) -> None:
+        watching, waiter = watcher(), Scripted(False, True)
+        with _watched_by(watching):
+            park(waiter, MagicMock(), None, None)
+        assert watching.mock_calls == WAITED
+        assert waiter.timeouts == [waiter_module._BRIEF, None]
+
+    def test_one_that_lasts_still_ends_at_its_timeout(self) -> None:
+        waiter, leave = Scripted(False, False), MagicMock()
+        with _watched_by(watcher()):
+            park(waiter, leave, 1.0, None)
+        assert sum(t for t in waiter.timeouts if t) == pytest.approx(1.0)
+        leave.assert_called_once_with(Outcome.TIMEOUT)
+
+    def test_one_that_may_not_last_is_not_told_of(self) -> None:
+        """Its timeout ends it before."""
+        watching, leave = watcher(), MagicMock()
+        with _watched_by(watching):
+            park(Scripted(False), leave, waiter_module._BRIEF / 2, None)
+        assert watching.mock_calls == []
+        leave.assert_called_once_with(Outcome.TIMEOUT)
+
+
+class TestApark:
+    """As TestPark, awaited."""
+
+    def test_one_that_ends_soon_is_not_told_of(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(waiter_module, "_BRIEF", 3600.0)
+        watching = watcher()
+
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+            waiter = LoopWaiter(loop)
+            loop.call_soon(waiter.wake)
+            await apark(waiter, MagicMock(), None, None)
+
+        with _watched_by(watching):
+            asyncio.run(main())
+        assert watching.mock_calls == []
+
+    def test_one_that_lasts_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Woken by the telling: it ends only if told of."""
+        monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
+        watching = watcher()
+
+        async def main() -> None:
+            waiter = LoopWaiter(asyncio.get_running_loop())
+            watching.wait_began.side_effect = waiter.wake
+            await apark(waiter, MagicMock(), None, None)
+
+        with _watched_by(watching):
+            asyncio.run(main())
+        assert watching.mock_calls == WAITED
 
 
 class TestUntil:
@@ -51,7 +149,7 @@ class TestUntil:
 
         with _watched_by(watching):
             assert asyncio.run(_until(woken_at_once, lambda: False, None))
-        assert watching.__enter__.call_count == watching.__exit__.call_count == 1
+        assert watching.mock_calls == WAITED
 
     def test_one_that_need_not_wait_is_not(self) -> None:
         watching = watcher()

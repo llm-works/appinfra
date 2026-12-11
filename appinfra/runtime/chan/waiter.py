@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from ..waits import _waiting
+from ..waits import Watcher, _current_watcher, _wait_of
 
 
 class Outcome(enum.Enum):
@@ -221,18 +221,35 @@ def check_off_io(what: str) -> None:
         )
 
 
+# Seconds a wait lasts before the caller's watcher is told of it. A call on a
+# Chan homed in another process waits for the answer even where the Chan need
+# not: that ends sooner, unless the home's process is busy
+_BRIEF = 0.01
+
+
 def park(
-    waiter: ThreadWaiter, leave: Leave, timeout: float | None, stop: StopLike | None
+    waiter: ThreadWaiter,
+    leave: Leave,
+    timeout: float | None,
+    stop: StopLike | None,
+    *,
+    answered: bool = False,
 ) -> None:
     """Block until *waiter* is woken: by its source, or by *stop*. *leave* is
     called with TIMEOUT after *timeout*, STOPPED once *stop* is set, and GONE
-    on an interrupt, or for RuntimeError on a runtime's I/O thread."""
+    on an interrupt, or for RuntimeError on a runtime's I/O thread.
+
+    The caller's watcher is told of a wait that lasts, unless it is *answered*:
+    for what is on its way, whatever other tasks do."""
     try:
         check_off_io("a wait")
         remove = _nothing if stop is None else stop._wakes(waiter)
         try:
-            with _waiting():
+            watcher = None if answered else _current_watcher()
+            if watcher is None:
                 woken = waiter.wait(timeout)
+            else:
+                woken = _wait_watched(waiter, timeout, watcher)
             if not woken:
                 leave(Outcome.TIMEOUT)
             elif stop is not None and stop.is_set():
@@ -244,8 +261,25 @@ def park(
         raise
 
 
+def _wait_watched(
+    waiter: ThreadWaiter, timeout: float | None, watcher: Watcher
+) -> bool:
+    """waiter.wait(), *watcher* told of it once it has lasted."""
+    if timeout is not None and timeout <= _BRIEF:
+        return waiter.wait(timeout)
+    if waiter.wait(_BRIEF):
+        return True
+    with _wait_of(watcher):
+        return waiter.wait(None if timeout is None else timeout - _BRIEF)
+
+
 async def apark(
-    waiter: LoopWaiter, leave: Leave, timeout: float | None, stop: StopLike | None
+    waiter: LoopWaiter,
+    leave: Leave,
+    timeout: float | None,
+    stop: StopLike | None,
+    *,
+    answered: bool = False,
 ) -> None:
     """park(), awaiting; GONE on a cancel."""
     try:
@@ -256,8 +290,11 @@ async def apark(
         try:
             if stop is not None and stop.is_set():
                 await asyncio.sleep(0)  # a cancel sent with the stop lands here
-            with _waiting():
+            watcher = None if answered else _current_watcher()
+            if watcher is None:
                 await waiter.future
+            else:
+                await _await_watched(waiter, watcher)
             if stop is not None and stop.is_set():
                 leave(Outcome.STOPPED)
         finally:
@@ -267,6 +304,24 @@ async def apark(
     except BaseException:
         leave(Outcome.GONE)
         raise
+
+
+async def _await_watched(waiter: LoopWaiter, watcher: Watcher) -> None:
+    """Await *waiter*'s future, *watcher* told of it once it has lasted."""
+    told = False
+
+    def tell() -> None:
+        nonlocal told
+        told = True
+        watcher.wait_began()
+
+    timer = waiter.loop.call_later(_BRIEF, tell)
+    try:
+        await waiter.future
+    finally:
+        timer.cancel()
+        if told:
+            watcher.wait_ended()
 
 
 def _nothing() -> None:

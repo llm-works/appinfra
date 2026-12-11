@@ -70,6 +70,20 @@ def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(**kwargs))
 
 
+def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
+    """A call of *fn* as a Scheduler carries it. Private."""
+    return _Job(
+        1,
+        fn,
+        args,
+        lane=SchedulerLane.SYNC,
+        isolated=False,
+        lg_suffix=None,
+        name=None,
+        nested=False,
+    )
+
+
 def one_at_a_time(rt: Runtime) -> Scheduler:
     """One worker that runs one sync job; a second one waits in the queue."""
     return scheduler(rt, max_workers=1)
@@ -358,6 +372,16 @@ class TestPlacement:
         assert sched.spawn(pid, target=Target.ISOLATED).wait(DUE)
         gate.close()
         first.wait(DUE)
+
+    def test_a_pool_in_front_gets_its_slot_back(self, rt: Runtime) -> None:
+        """Its spawn() waits for the one slot, as each job before has it."""
+        pool = Pool(scheduler(rt, max_workers=1), limit=1)
+
+        def five() -> list[Task]:
+            return [pool.spawn(pid) for _ in range(5)]
+
+        tasks = rt.spawn(five).wait(DUE)  # a task: spawn() takes no timeout
+        assert len({t.wait(DUE) for t in tasks}) == 1
 
 
 def dedicated(sched: Scheduler) -> list[Any]:
@@ -1679,9 +1703,7 @@ class TestRefused:
             0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
-        job = _Job(
-            1, identity, (items,), SchedulerLane.SYNC, False, None, None, False
-        )  # Private
+        job = sync_job(identity, items)
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
@@ -1701,7 +1723,7 @@ class TestRefused:
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        job = _Job(1, fn, (), SchedulerLane.SYNC, False, None, None, False)
+        job = sync_job(fn)
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle

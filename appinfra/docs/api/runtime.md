@@ -686,7 +686,7 @@ for another that needs one. Once every slot is held by such a task, none frees.
   - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send. A task spawned
     by a spawned task counts as elsewhere once the one between has ended
   - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
-    that polls
+    that polls, by a Chan's `recv()` with a `timeout` of 10 ms or less too
 
 ```python
 sub = this_task().spawn(work, target=Target.GLOBAL)
@@ -1168,23 +1168,31 @@ if __name__ == "__main__":
   `Task` ends once the call has, with what the function did: its result, its error, or
   `StoppedError` if its stop ended it. A `cancel()` ends no call by force, a `Target.ISOLATED`
   one included; `kill()`, below, does
-- a task with no free slot in any worker waits in its lane's queue, in the order spawned, and
-  `spawn()` never does: what bounds how many run is the workers' slots (see
-  [Policy](#policy)), and nothing bounds how many wait. Each holds its function and arguments
-  in memory until it ends. A caller that is to slow down to the workers' pace calls
-  [`wait_accepted()`](#the-task-handle) on each task before it spawns the next
+- a task with no free slot in any worker waits in its lane's queue, and `spawn()` never does.
+  The oldest goes first, but a slot given back, below, goes to the oldest spawned in a worker.
+  What bounds how many run is the workers' slots (see [Policy](#policy)), and nothing bounds how
+  many wait. Each holds its function and arguments in memory until it ends. A caller that is to
+  slow down to the workers' pace calls [`wait_accepted()`](#the-task-handle) on each task before
+  it spawns the next
 - in a worker, `this_task().spawn()` with `Target.GLOBAL` or `Target.ISOLATED` spawns on the
-  same scheduler. A `GLOBAL` task takes a slot, or waits for one, ahead of the tasks spawned
-  outside the workers. An `ISOLATED` task is given a worker of its own and takes no slot. The
-  `Task` returned in the worker is waited for, cancelled and killed as any. `Target.LOCAL`, the
-  default, runs the new task in the same worker
+  same scheduler. A `GLOBAL` task takes a slot, or waits for one, as any. An `ISOLATED` task is
+  given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,
+  cancelled and killed as any. `Target.LOCAL`, the default, runs the new task in the same worker
 - a task gives its slot back while it waits and such a task it spawned has not ended: in
   `wait()`, `await`, a Chan's `recv()` or any other wait of the runtime, its own or that of a
-  `LOCAL` task it spawned. Tasks that spawn tasks and wait for them so need only one slot,
-  however deep they nest. A wait by other means (`time.sleep()`, a lock, a request over the
-  network) keeps the slot. The task resumes at once as its wait ends, with no wait for a slot: a
-  worker may then run more tasks than it has slots, and is given none until it does not. Each
-  waiting task still holds its memory, and a plain function its thread
+  `LOCAL` task it spawned, even while the task itself computes. A wait on a Chan counts once it has
+  lasted 10 ms: in a worker, each `send()` and `recv()` on a Chan of another process waits for its
+  answer, most often for less, and longer while that process is busy. Tasks that spawn tasks and
+  wait for them so need only one slot, however deep they nest. A wait by other means
+  (`time.sleep()`, a lock, a request over the network) keeps the slot. The task resumes at once as
+  its wait ends, with no wait for a slot: a worker may then run more tasks than it has slots, and
+  is given none until it does not
+- two plain functions can therefore run at once in one worker, even with `sync_slots=1`: what they
+  share there, such as a module's globals or a library that is not thread-safe, needs a lock
+- only a task spawned in a worker takes a slot given back. Of those spawned outside the workers, a
+  worker never has more than it has slots, the ones that wait included. Nothing bounds how many
+  tasks spawned in workers wait at once. Each waiting task still holds its memory, and a plain
+  function its thread
 - `target=Target.ISOLATED` gives the task a worker process of its own, as `Runtime.spawn()`
   does: started for it at once, outside `max_workers`, given no other task, and retired as the
   task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with
@@ -1250,15 +1258,18 @@ scheduler's. `SchedulerPolicy` decides, by default:
 |--------|----------------|
 | `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
 | `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
-| `place(lane, load)` | the least busy ready worker with a free slot in the lane, the oldest of equals; `None` keeps the task queued |
+| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest; `None` keeps the task queued |
 | `start(load)` | up to `min_workers` (1), then one worker per task queued that no slot will take, up to `max_workers` (every core but one) |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |
 
 The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` task's worker
 is the scheduler's to start and retire, and the default answers leave it out. A worker's load
-counts the slots its tasks hold: a task that gave its slot back is in neither `running` nor
-`busy`, and its worker is not idle.
+counts the slots its tasks hold: a task that gave its slot back is in `waiting`, in neither
+`running` nor `busy`, and its worker is not idle. In the load `place()` is given for a task
+spawned outside the workers, `running` is at least the worker's tasks spawned there, those that
+wait included. A policy that keeps tasks queued until none waits deadlocks: the one that waits may
+wait for one it keeps.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
