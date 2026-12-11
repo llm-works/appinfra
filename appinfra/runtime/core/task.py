@@ -7,10 +7,12 @@ by where the call runs, are in thread.py, loop.py and process.py."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import enum
 import functools
+import threading
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
@@ -19,7 +21,7 @@ from types import CodeType, FunctionType, TracebackType
 from typing import Any, Protocol, final, runtime_checkable
 
 from ...log import Logger
-from ..chan import Chan
+from ..chan import Chan, Promise
 from ..chan.chan import _check_valid
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
@@ -365,6 +367,49 @@ class Task:
         _check_valid(timeout)
         return await self._rt._ajoin(self._t, timeout)
 
+    def wait_accepted(
+        self, timeout: float | None = None, *, stop: StopLike | None = None
+    ) -> None:
+        """Wait up to *timeout* seconds until the task is placed where it runs.
+
+        A task of the runtime is placed as it is spawned. A Scheduler's is
+        once a worker has it, and one a process task's child asked the main
+        runtime for, once that has placed it. A *timeout* of 0 waits for
+        nothing.
+
+        Raises:
+            TimeoutError: If the task is not placed after *timeout*.
+            StoppedError: If the task was stopped before it was placed, or
+                *stop* is set while waiting.
+            RuntimeError: If the wait would block an event loop: ``await
+                task.accepted`` is for there.
+            BaseException: What the task failed with, if it never was placed.
+        """
+        _check_valid(timeout)
+        placed = self._placed()
+        if placed is None:
+            return
+        if timeout != 0 and asyncio._get_running_loop() is not None:
+            raise RuntimeError(
+                "wait_accepted() may block the event loop; await task.accepted, "
+                "or pass timeout=0"
+            )
+        placed.wait(timeout, stop=stop)
+
+    @property
+    def accepted(self) -> _Accepted:
+        """Awaited, ``await task.accepted``: wait_accepted(), on any event loop."""
+        return _Accepted(self)
+
+    def _placed(self) -> Promise[None] | None:
+        """What settles as the task is placed, and fails if it ends before;
+        None once it is placed."""
+        if self._t.acceptance is True:
+            return None
+        placed: Promise[None] = Promise()
+        self._t.when_accepted(functools.partial(_settle_placed, placed))
+        return placed
+
     def cancel(self) -> Task:
         """Set the task's stop and, on the loop, cancel it; returns at once.
 
@@ -474,6 +519,36 @@ class TaskProcess:
         return self._t.process_detail()
 
 
+class _Accepted:
+    """``await task.accepted``: awaited until the task is placed."""
+
+    __slots__ = ("_task",)
+
+    def __init__(self, task: Task) -> None:
+        self._task = task
+
+    def __await__(self) -> Generator[Any, None, None]:
+        return self._until_placed().__await__()
+
+    async def _until_placed(self) -> None:
+        """Return once the task is placed; raise as Task.wait_accepted()."""
+        placed = self._task._placed()
+        if placed is not None:
+            await placed
+
+
+def _settle_placed(placed: Promise[None], error: BaseException | None) -> None:
+    """Settle *placed* for a task placed, or fail it with why it never was."""
+    if error is None:
+        placed.settle(None)
+    else:
+        placed.fail(error)
+
+
+# Guards every task's acceptance: taken for a moment, never across a call
+_ACCEPTING = threading.Lock()
+
+
 def _label(task_id: int, name: str | None) -> str:
     """The name of a task's thread or asyncio task, carrying its id and name."""
     label = f"appinfra-rt-{task_id}"
@@ -506,6 +581,8 @@ class _Task(ABC):
         "detached",
         "wakes",
         "on_returned",
+        "acceptance",
+        "on_accepted",
         "done_chan",
         "done_on_loop",
         "__weakref__",  # its context's _Running holds it weakly
@@ -517,8 +594,18 @@ class _Task(ABC):
     # What this kind of task runs as; each kind sets its own
     kind: TaskKind
 
+    # Whether it is placed where it runs: True, as most kinds are once
+    # spawned. A kind placed later calls pending(): None while it is not
+    # placed, then True, or the error it ended with before. Under _ACCEPTING
+    acceptance: bool | BaseException | None
+    # What is called once that is decided, with None or that error
+    on_accepted: list[Callable[[BaseException | None], None]] | None
+
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
+
+    # The function it calls, None once the call has taken it
+    _fn: Callable[..., Any] | None
 
     def __init__(
         self,
@@ -533,8 +620,7 @@ class _Task(ABC):
         """Initialize task; *on_end* is called once the call has ended."""
         self.id, self.name, self.stop, self._on_end = task_id, name, stop, on_end
         # Until the call takes them (_take_call())
-        self._fn: Callable[..., Any] | None = fn
-        self._args = args
+        self._fn, self._args = fn, args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
         running = _Running(TaskContext(task_id, name, lg, stop), weakref.ref(self))
@@ -557,6 +643,7 @@ class _Task(ABC):
         # What is called once the call itself has ended: a lost task keeps
         # its slot in what limits how many run, until then
         self.on_returned: list[Callable[[], None]] | None = None
+        self.acceptance, self.on_accepted = True, None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None
         # The loop was left to send the end, which found the Chan full
@@ -635,7 +722,44 @@ class _Task(ABC):
             self.exception = e
             self.exception_tb = _past_own_frames(e, self)
 
+    def pending(self) -> None:
+        """Not placed as it is spawned: accept() says when; before the launch."""
+        self.acceptance = None
+
+    def accept(self) -> None:
+        """The task is placed where it runs; from any thread, and never waits."""
+        self._decide(True)
+
+    def when_accepted(self, fn: Callable[[BaseException | None], None]) -> None:
+        """Call *fn* once the task is placed, with None, or has ended before,
+        with why; at once if either has happened. *fn* must not wait."""
+        with _ACCEPTING:
+            decided = self.acceptance
+            if decided is None:
+                self.on_accepted = [*(self.on_accepted or ()), fn]
+                return
+        fn(decided if isinstance(decided, BaseException) else None)
+
+    def _decide(self, how: bool | BaseException) -> None:
+        """Settle the acceptance as *how*, once, and tell who waits for it."""
+        with _ACCEPTING:
+            if self.acceptance is not None:
+                return
+            self.acceptance, told = how, self.on_accepted
+            self.on_accepted = None
+        error = how if isinstance(how, BaseException) else None
+        for fn in told or ():
+            fn(error)
+
+    def _never_placed(self) -> BaseException:
+        """Why the task, ended, was never placed: its error, or its stop."""
+        if self.exception is not None:
+            return self.exception
+        return StoppedError(f"task {self.id} was stopped before it was placed")
+
     def _end(self) -> None:
         """Once the call has ended: set its stop, and report the end."""
         self.stop.set()
+        if self.acceptance is None:
+            self._decide(self._never_placed())
         self._on_end(self)

@@ -494,6 +494,8 @@ class Dispatcher:
         w.jobs.add(job.id)
         w.running[job.lane] += 1
         w.idle_since = None
+        assert job.handle is not None  # set as its Task was made
+        job.handle.accept()
         self._lg.trace(
             "task placed",
             extra={"task_id": job.task_id, "worker": w.id, "lane": job.lane.value},

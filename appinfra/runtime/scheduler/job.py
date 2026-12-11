@@ -46,6 +46,10 @@ class Settles(Protocol):
         """End with *result* or *error*, once."""
         ...
 
+    def accept(self) -> None:
+        """A worker has the job; never waits."""
+        ...
+
 
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
@@ -124,6 +128,7 @@ class _JobTask(_Task):
         self._events = events
         self._job = job
         job.handle, job.task_id = self, task_id
+        self.pending()  # placed once a worker has the job
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: TOLD_CANCEL or TOLD_KILL
 

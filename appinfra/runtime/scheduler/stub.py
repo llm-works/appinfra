@@ -29,6 +29,7 @@ from .policy import Lane, Load, Policy
 
 # From the scheduler's process, on the caller's events Chan
 OUTCOME = "outcome"  # (OUTCOME, job id, result, error): the job ended
+ACCEPTED = "accepted"  # (ACCEPTED, job id): a worker has the job
 DOWN = "down"  # (DOWN,): it shut down, ahead of the jobs it fails for that
 
 # Seconds the scheduler's process waits to hand its events Chan to its
@@ -57,6 +58,11 @@ class _Reports:
             why = RuntimeError(f"the task's outcome does not cross to its caller: {e}")
             with contextlib.suppress(Exception):
                 self._back._offer((OUTCOME, self._jid, None, why))
+
+    def accept(self) -> None:
+        """Tell the caller's process that a worker has the job."""
+        with contextlib.suppress(ClosedError):  # its caller has ended it already
+            self._back._offer((ACCEPTED, self._jid))
 
 
 def serve(
@@ -231,6 +237,10 @@ class Stub:
         """Settle a job with its outcome, or pass *event* on to the process."""
         if event[0] == OUTCOME:
             _settle(handles, event)
+        elif event[0] == ACCEPTED:
+            handle = handles.get(event[1])
+            if handle is not None:  # not ended meanwhile
+                handle.accept()
         elif event[0] == SUBMIT:
             self._submit(remote, handles, event[1])
         elif event[0] == DOWN:  # spawn() refuses from here on

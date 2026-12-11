@@ -574,6 +574,8 @@ class TestHandle:
             "wait",
             "join",
             "ajoin",
+            "wait_accepted",
+            "accepted",
             "cancel",
             "kill",
             "alive",

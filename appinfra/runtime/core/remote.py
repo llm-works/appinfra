@@ -45,6 +45,12 @@ from .task import (
 # ended it. None in its place: the main runtime lost the task
 Ended = tuple[Any, BaseException | None, bool]
 
+# Told a handle ahead of any end: the main runtime has placed its task
+PLACED = "placed"
+
+# What the main runtime tells a handle: PLACED, an end, or None for a loss
+Told = Ended | str | None
+
 # The ask a child's request travels as
 SPAWN = "spawn"
 
@@ -55,7 +61,7 @@ _CANCEL, _KILL, _LET_GO = 1, 2, 3
 _ENVELOPE = 4096
 
 
-class _Ends(Chan["Ended | None"]):
+class _Ends(Chan["Told"]):
     """What the main runtime tells a handle. An end lost on its way here, as
     an error that does not unpickle, is told as a failure."""
 
@@ -90,7 +96,7 @@ class Spawn:
     derive_lg: str | None
     owned: bool
     stops: Chan[int]
-    ends: Chan[Ended | None]
+    ends: Chan[Told]
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +236,7 @@ class _RemoteTask(_Task):
         self._request = request
         self._call: Packed | None = call  # until launch() takes it
         self.kind = kind
+        self.pending()  # placed once the main runtime says so
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: _CANCEL, _KILL or _LET_GO
 
@@ -307,9 +314,13 @@ class _RemoteTask(_Task):
             self.exception = RuntimeError(answer.error)
             self._complete()
 
-    def _told(self, ended: Ended | None) -> None:
+    def _told(self, ended: Told) -> None:
         """rt-io: the main runtime lost the task, its call still running, or
-        its call ended; for one lost, the late end, which frees what it held."""
+        its call ended; for one lost, the late end, which frees what it held.
+        Ahead of those, that it placed the task."""
+        if isinstance(ended, str):  # PLACED
+            self.accept()
+            return
         if self._done.is_set():
             return
         if ended is None:
@@ -378,6 +389,8 @@ def serve(
     except ClosedError:  # the child is gone already
         unfeed = _noop
         gone()
+    # Told first, at once unless the task waits for a worker of a Scheduler
+    task._t.when_accepted(functools.partial(_placed, lg, request.ends, task.id))
     # Before its end is told: the return of one lost is never missed
     task._when_returned(functools.partial(_returned, lg, task, request.ends))
     task._on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
@@ -408,9 +421,7 @@ def _stop(task: Task, level: int) -> None:
         task.cancel()
 
 
-def _tell(
-    lg: Logger, ends: Chan[Ended | None], task_id: int, ended: Ended | None
-) -> None:
+def _tell(lg: Logger, ends: Chan[Told], task_id: int, ended: Told) -> None:
     """Send *ended* to the handle of task *task_id*, never waiting; one that
     does not pickle is logged, and told as a failure that says so. Dropped
     once the child is gone."""
@@ -424,10 +435,19 @@ def _tell(
         ends._offer(_not_told(e.error))
 
 
+def _placed(
+    lg: Logger, ends: Chan[Told], task_id: int, error: BaseException | None
+) -> None:
+    """The task is placed, on any thread: tell its handle. One that ended
+    before (*error*) is told its end, and nothing here."""
+    if error is None:
+        _tell(lg, ends, task_id, PLACED)
+
+
 def _ended(
     lg: Logger,
     task: Task,
-    ends: Chan[Ended | None],
+    ends: Chan[Told],
     unfeed: Callable[[], None],
     end: TaskDone,
 ) -> None:
@@ -438,7 +458,7 @@ def _ended(
         _tell(lg, ends, task.id, None)
 
 
-def _returned(lg: Logger, task: Task, ends: Chan[Ended | None]) -> None:
+def _returned(lg: Logger, task: Task, ends: Chan[Told]) -> None:
     """The task's call ended, on any thread, lost before or not: tell its
     handle how."""
     t = task._t
