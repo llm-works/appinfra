@@ -376,8 +376,8 @@ class Task:
 
         A task of the runtime is placed as it is spawned. A Scheduler's is
         once a worker has it, and one a process task's child asked the main
-        runtime for, once that has placed it. A *timeout* of 0 waits for
-        nothing.
+        runtime for, once that has placed it; one spawned through a Pool,
+        not before it has a slot. A *timeout* of 0 waits for nothing.
 
         Raises:
             TimeoutError: If the task is not placed after *timeout*.

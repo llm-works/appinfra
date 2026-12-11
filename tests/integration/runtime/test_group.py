@@ -17,6 +17,7 @@ import pytest
 
 from appinfra.runtime import (
     Group,
+    Pool,
     Runtime,
     Scope,
     StoppedError,
@@ -25,7 +26,6 @@ from appinfra.runtime import (
     this_task,
 )
 from tests.helpers.lg import quiet_lg
-from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -139,21 +139,21 @@ class TestResults:
 
 
 class TestLimit:
-    def test_a_full_group_refuses_try_spawn_until_a_slot_frees(
+    def test_a_task_past_the_limit_is_pending_until_a_slot_frees(
         self, rt: Runtime
     ) -> None:
         release = threading.Event()
         g = Group(rt, limit=1)
         g.spawn(release.wait, DUE)
-        assert g.try_spawn(double, 1) is None
+        second = g.spawn(double, 2)
+        with pytest.raises(TimeoutError):
+            second.wait_accepted(0)  # not placed: it has no slot yet
         release.set()
-        # The slot frees as the first task ends: spawn() waits for it
-        g.spawn(double, 2)
         assert g.wait(timeout=DUE) == [True, 4]
 
-    def test_without_a_limit_try_spawn_always_spawns(self, rt: Runtime) -> None:
+    def test_without_a_limit_a_task_runs_as_it_is_spawned(self, rt: Runtime) -> None:
         g = Group(rt)
-        assert g.try_spawn(double, 1) is not None
+        g.spawn(double, 1).wait_accepted(0)
         assert g.wait(timeout=DUE) == [2]
 
     def test_no_more_than_limit_tasks_run_at_once(self, rt: Runtime) -> None:
@@ -242,11 +242,11 @@ class TestFailure:
         with contextlib.suppress(StoppedError):
             assert late.wait(DUE) is True  # it ran, and saw the stop
 
-    def test_a_spawn_waiting_for_a_slot_is_refused_once_the_group_fails(
+    def test_a_pending_task_ends_without_its_call_once_the_group_fails(
         self, rt: Runtime
     ) -> None:
-        """The slot frees as the failing task ends: the waiting spawn() takes
-        it, sees the failure, gives the slot back, and starts nothing."""
+        """The slot frees as the failing task ends: the pending task, cancelled
+        by the failure, ends as it is reached."""
         release = threading.Event()
         ran: list[int] = []
 
@@ -256,37 +256,24 @@ class TestFailure:
 
         g = Group(rt, limit=1)
         g.spawn(fails_on_release)
-        raised: list[BaseException] = []
-
-        def spawns() -> None:
-            try:
-                g.spawn(ran.append, 1)
-            except BaseException as e:
-                raised.append(e)
-
-        waiter = threading.Thread(target=spawns)
-        waiter.start()
-        try:
-            # Private: the spawn() waits for the pool's slot
-            assert wait_until(lambda: len(g._pool._slots._receivers) == 1, DUE)
-        finally:
-            release.set()
-        waiter.join(DUE)
-        assert not waiter.is_alive()
-        assert [type(e) for e in raised] == [RuntimeError]
+        late = g.spawn(ran.append, 1)
+        release.set()
+        with pytest.raises(StoppedError):
+            late.wait(DUE)
         assert ran == []
-        assert len(g._pool._slots) == 1  # Private: the slot went back
+        with pytest.raises(ValueError, match="boom"):
+            g.wait(DUE)
 
     def test_a_failure_is_recorded_before_its_slot_frees(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The slot wakes a waiting spawn(), whose check must see the failure
+        """The slot launches the next pending task, which must be cancelled
         already: the group's end hook runs before the pool's."""
         g = Group(rt, limit=1)
-        pool = g._pool  # Private: the gate in front of the spawner
-        assert pool is not None
+        pool = g._spawner  # Private: the pool in front of the spawner
+        assert isinstance(pool, Pool)
         seen: list[Task | None] = []
-        free = pool._free  # Private: called as a task's slot goes back
+        free = pool._give_back  # Private: called as a task's slot goes back
 
         def records() -> None:
             seen.append(g._first_failed())  # Private: what the waiter's check sees
@@ -298,46 +285,22 @@ class TestFailure:
             assert release.wait(DUE)
             raise ValueError("boom")
 
-        monkeypatch.setattr(pool, "_free", records)
+        monkeypatch.setattr(pool, "_give_back", records)
         task = g.spawn(fails_on_release)
         release.set()
         assert task.join(DUE)
         assert seen == [task]
 
-    def test_a_failure_as_the_hooks_register_is_recorded_before_its_slot_frees(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The task's function has returned, its end hooks have not run yet."""
+    def test_a_task_failing_at_once_has_joined_the_group(self, rt: Runtime) -> None:
+        """It joins as it passes the group's gate, before it is launched: its
+        failure cancels the task pending behind it."""
+        ran: list[int] = []
         g = Group(rt, limit=1)
-        pool = g._pool  # Private: the gate in front of the spawner
-        assert pool is not None
-        seen: list[Task | None] = []
-        free, report, spawn = pool._free, rt._report_end, rt.spawn  # Private
-        ending, registered = threading.Event(), threading.Event()
-
-        def records() -> None:
-            seen.append(g._first_failed())  # Private: what the waiter's check sees
-            free()
-
-        def reports_once_registered(t: Any) -> None:
-            ending.set()
-            registered.wait(DUE)
-            report(t)
-
-        def spawns_until_ending(*args: Any, **kwargs: Any) -> Task:
-            task = spawn(*args, **kwargs)
-            assert ending.wait(DUE)
-            return task
-
-        monkeypatch.setattr(pool, "_free", records)
-        monkeypatch.setattr(rt, "_report_end", reports_once_registered)
-        monkeypatch.setattr(rt, "spawn", spawns_until_ending)
-        try:
-            task = g.spawn(fails)
-        finally:
-            registered.set()
-        assert task.join(DUE)
-        assert seen == [task]
+        g.spawn(fails)
+        late = g.spawn(ran.append, 1)
+        with pytest.raises(StoppedError):
+            late.wait(DUE)
+        assert ran == []
 
     def test_only_the_first_failure_cancels_the_others(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -449,11 +412,11 @@ class TestFailure:
 
 
 class TestInACoroutine:
-    def test_aspawn_and_await_give_the_results(self, rt: Runtime) -> None:
+    def test_spawn_and_await_give_the_results(self, rt: Runtime) -> None:
         async def caller() -> list[int]:
             g = Group(this_task(), limit=2)
             for n in range(6):
-                await g.aspawn(adouble, n)
+                g.spawn(adouble, n)
             return await g
 
         assert rt.spawn(caller).wait(DUE) == [0, 2, 4, 6, 8, 10]
@@ -493,7 +456,7 @@ class TestInACoroutine:
     def test_an_awaited_group_raises_its_first_error(self, rt: Runtime) -> None:
         async def caller() -> None:
             g = Group(this_task())
-            await g.aspawn(afails)
+            g.spawn(afails)
             await g
 
         with pytest.raises(ValueError, match="boom"):

@@ -48,7 +48,8 @@ For API stability guarantees and deprecation policy, see
   waited for by any number of callers, across processes as a `Chan`, and a `select()` case as
   `ChanRecv(promise)`),
   `Pool` (a gate in
-  front of anything that spawns, at most so many of its tasks at once), `Scheduler` (tasks in
+  front of anything that spawns, at most so many of its tasks at once, the rest pending:
+  `spawn()` never waits; a `Scope` may be made on one), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside
   `max_workers`; a `GLOBAL` or `ISOLATED` spawn in a worker is the scheduler's too, unless the

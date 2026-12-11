@@ -26,7 +26,6 @@ from .core.task import (
 )
 from .deadline import _deadline, _left
 from .errors import StoppedError
-from .pool import Pool
 
 
 class Scope:
@@ -55,25 +54,18 @@ class Scope:
         timeout: float | None = None,
         owner: TaskContext | None = None,
     ) -> None:
-        """A scope on *spawner*: a Runtime, this_task(), a Scheduler, or a Scope
-        to nest it in. *name* is the default name of its tasks. Leaving the
-        ``with`` block waits up to *timeout* seconds, for ever if None, then
-        kills what is left.
+        """A scope on *spawner*: a Runtime, this_task(), a Scheduler, a Pool,
+        or a Scope to nest it in. *name* is the default name of its tasks.
+        Leaving the ``with`` block waits up to *timeout* seconds, for ever if
+        None, then kills what is left.
 
         Args:
             owner: The task whose stop stops the tasks, as this_task(), if not
                 the one given as *spawner*.
 
         Raises:
-            TypeError: For a Pool, whose spawn() waits: it goes in front,
-                Pool(scope, limit), or spawns onto the scope with on=.
             RuntimeError: For an owner made by hand, not a task's this_task().
         """
-        if isinstance(spawner, Pool):
-            raise TypeError(
-                "a Pool waits inside spawn(): put it in front, Pool(scope, limit), "
-                "or pass on=scope to its spawn()"
-            )
         # this_task(): what that task spawns through, its runtime or its scope
         self._on = spawner
         if isinstance(spawner, TaskContext) and spawner._spawner is not None:

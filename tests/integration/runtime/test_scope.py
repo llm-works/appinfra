@@ -735,97 +735,40 @@ class TestNested:
         assert outer.close(DUE)
 
 
-def test_a_pool_in_front_bounds_the_scope(rt: Runtime) -> None:
-    """Pool(scope, n): at most n at once, and close() still stops them all."""
-    scope = Scope(rt)
-    pool = Pool(scope, 1)
-    entered = threading.Event()
-    task = pool.spawn(parked, entered)
-    assert entered.wait(DUE)
-    assert pool.try_spawn(parked, threading.Event()) is None
-    assert scope.close(DUE)
-    assert task.wait(0) is True
+class TestPool:
+    """A Pool in front of a scope, or below it: at most so many of its tasks
+    run, the rest pending; close() stops them all."""
 
-
-def test_a_pool_behind_a_scope_is_refused(rt: Runtime) -> None:
-    """A Pool waits for a slot inside spawn(), where a scope's spawn must
-    not wait: the Pool goes in front, and spawns onto the scope."""
-    with pytest.raises(TypeError, match="in front"):
-        Scope(Pool(rt, 1))
-
-
-class TestOnePoolSeveralScopes:
-    """pool.spawn(..., on=scope): the pool's slot is waited for first, then
-    the scope spawns at once. One pool bounds the tasks of several scopes."""
-
-    def test_the_slots_are_shared_and_each_scope_owns_its_tasks(
-        self, rt: Runtime
-    ) -> None:
-        pool = Pool(rt, 1)
-        one, other = Scope(rt), Scope(rt)
-        entered = threading.Event()
-        first = pool.spawn(parked, entered, on=one)
+    @pytest.mark.parametrize("below", [False, True], ids=["in front", "below"])
+    def test_close_ends_a_pending_task_too(self, rt: Runtime, below: bool) -> None:
+        scope = Scope(Pool(rt, 1)) if below else Scope(rt)
+        spawner = scope if below else Pool(scope, 1)
+        entered, called = threading.Event(), threading.Event()
+        task = spawner.spawn(parked, entered)
         assert entered.wait(DUE)
-        assert pool.try_spawn(parked, threading.Event(), on=other) is None  # full
-        assert one.tasks == (first,) and other.tasks == ()
-        assert one.close(DUE)  # its task ends: the slot is free again
-        entered = threading.Event()
-        second = pool.spawn(parked, entered, on=other)
-        assert entered.wait(DUE)
-        assert other.tasks == (second,)
-        assert other.close(DUE)
-
-    def test_a_spawn_that_gets_its_slot_once_the_scope_closed_is_refused(
-        self, rt: Runtime
-    ) -> None:
-        """Waiting for a slot, it is not the scope's yet: it is refused when
-        its turn comes, and its slot goes back."""
-        pool = Pool(rt, 1)
-        scope = Scope(rt)
-        entered = threading.Event()
-        pool.spawn(parked, entered, on=scope)
-        assert entered.wait(DUE)
-        errors = queued_spawn_errors(pool, scope)
+        late = spawner.spawn(called.set)
+        assert scope.tasks == (task, late)
+        # Cancelled, the pending task ends as the slot reaches it
         assert scope.close(DUE)
-        assert "closed" in str(errors.recv(DUE))
-        assert pool.try_spawn(fails, on=Scope(rt)) is not None  # the slot is back
+        assert task.wait(0) is True
+        with pytest.raises(StoppedError):
+            late.wait(0)
+        assert not called.is_set()
 
-    def test_a_task_holding_the_last_slot_closes_its_own_scope(
+    def test_one_pool_bounds_several_scopes_each_owning_its_tasks(
         self, rt: Runtime
     ) -> None:
-        """A spawn waits for the slot of the very task that closes the scope:
-        the close refuses it at once, so it ends and the slot is free."""
         pool = Pool(rt, 1)
-        scope = Scope(rt)
-        go = threading.Event()
-
-        async def member() -> bool:
-            await rt_wait(go)
-            return await scope.aclose()
-
-        task = pool.spawn(member, on=scope)
-        errors = queued_spawn_errors(pool, scope)
-        go.set()
-        with pytest.raises(RuntimeError, match="cannot wait for itself"):
-            task.wait(DUE)
-        assert "closed" in str(errors.recv(DUE))
-
-
-def queued_spawn_errors(pool: Pool, scope: Scope) -> Chan[BaseException | None]:
-    """Spawn onto *scope* through *pool* from a thread, which waits for a slot
-    if none is free; its error, or None, comes on the Chan returned."""
-    outcome: Chan[BaseException | None] = Chan(1, process=False)
-
-    def spawn() -> None:
-        try:
-            pool.spawn(parked, threading.Event(), on=scope)
-        except RuntimeError as e:
-            outcome.send(e)
-        else:
-            outcome.send(None)
-
-    threading.Thread(target=spawn, daemon=True).start()
-    return outcome
+        one, other = Scope(pool), Scope(pool)
+        entered, later = threading.Event(), threading.Event()
+        first = one.spawn(parked, entered)
+        assert entered.wait(DUE)
+        second = other.spawn(parked, later)
+        assert one.tasks == (first,) and other.tasks == (second,)
+        assert not later.is_set()  # pending: the one slot is the first's
+        assert one.close(DUE)  # its task ends: the slot launches the second
+        assert later.wait(DUE)
+        assert other.close(DUE)
 
 
 class TestTasks:

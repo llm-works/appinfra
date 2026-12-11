@@ -479,18 +479,23 @@ def loses_a_remote_task(up: Chan[None], gate: Chan[None]) -> tuple[bool, bool, b
 
 def pools_a_lost_remote_task(up: Chan[None], gate: Chan[None]) -> list[object]:
     """Loses a remote task of a Pool of one, then lets it return: whether a
-    slot was free while it was lost, its late end, and whether one was after."""
+    task spawned through the pool was placed while it was lost, its late end,
+    and whether that task ran after."""
     pool = Pool(this_task(), 1)
     done: Chan[TaskDone] = Chan(None)
     remote = pool.spawn(deaf_until_let_go, up, gate, target=Target.GLOBAL, done=done)
     up.recv(DUE)
     remote.kill()
     lost = done.recv(DUE)
-    free_while_lost = pool.try_spawn(int) is not None
+    after = pool.spawn(int)
+    try:
+        after.wait_accepted(0)
+        placed_while_lost = True
+    except TimeoutError:
+        placed_while_lost = False
     gate.send(None)
     late = done.recv(DUE)
-    free_after = pool.try_spawn(int) is not None
-    return [type(lost.error), free_while_lost, late.result, free_after]
+    return [type(lost.error), placed_while_lost, late.result, after.wait(DUE) == 0]
 
 
 def waits_out_a_kill_in_the_main_process(
