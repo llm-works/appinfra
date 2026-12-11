@@ -670,7 +670,7 @@ A pickle method only builds and restores state. If it does more:
   does not return, a stop or a kill does not reach a child, and a `kill_timeout` does not run out.
   If what it blocks on is itself delivered by the I/O thread, it never ends
 
-### Waits the runtime cannot rule out
+### Deadlocks
 
 A wait in a task is the task's own: the runtime ends it at its `timeout`, at the `stop=` given,
 or when what it waits for happens. Two tasks can still wait for each other, as in any concurrent
@@ -681,10 +681,21 @@ for another that needs one. Once every slot is held by such a task, none frees.
   limit above the number that can wait at once, or a pool of their own for the tasks they spawn.
   `Pool.spawn()` waits for good otherwise
 - **`Scheduler`**: a task that waits for a task it spawned there
-  [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. A task
-  that waits for any other task of the scheduler keeps its slot: one that receives on a Chan what
-  another is to send, where its own code did not spawn the sender. Such tasks need more slots
-  than can wait at once. `wait_accepted(timeout)` on a task bounds the wait for its slot
+  [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Two waits
+  keep the slot, and need more slots than there are tasks in them at once:
+  - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send. A task spawned
+    by a spawned task counts as elsewhere once the one between has ended
+  - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
+    that polls
+
+```python
+sub = this_task().spawn(work, target=Target.GLOBAL)
+while sub.alive():  # keeps the slot: work() may never get one
+    time.sleep(0.1)
+
+while not sub.join(timeout=0.1):  # gives it back
+    ...
+```
 
 ## Channels
 
