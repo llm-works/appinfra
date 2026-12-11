@@ -29,6 +29,7 @@ from appinfra.runtime import (
     TaskContext,
     TaskDone,
     this_task,
+    uninterrupted,
 )
 from tests.helpers.lg import quiet_lg
 from tests.helpers.wait import wait_until
@@ -63,6 +64,14 @@ def stubborn(entered: threading.Event, release: threading.Event) -> None:
     """Signal *entered*, then wait for *release*, deaf to the task's stop."""
     entered.set()
     release.wait(DUE)
+
+
+@uninterrupted
+async def deaf(entered: threading.Event, release: threading.Event) -> None:
+    """Signal *entered*, then wait for *release*, deaf to the task's stop:
+    only a kill ends the task first."""
+    entered.set()
+    await asyncio.to_thread(release.wait, DUE)
 
 
 def stopped_then_held(entered: threading.Event, release: threading.Event) -> bool:
@@ -138,6 +147,26 @@ class TestClose:
         finally:
             release.set()
         assert task.join(DUE)
+
+    def test_one_held_once_it_has_killed_is_killed(self, rt: Runtime) -> None:
+        """Held running, as a task a worker announces late is: its cancel
+        alone would leave it running."""
+        entered, release = threading.Event(), threading.Event()
+        with Scope(rt, timeout=0) as scope:
+            scope.spawn(stubborn, entered, release)
+            assert entered.wait(DUE)
+
+        def running(name: str | None) -> Task:
+            up = threading.Event()
+            task = rt.spawn(deaf, up, release, name=name)
+            assert up.wait(DUE)
+            return task
+
+        try:
+            late = scope._hold(running, None, running=True)
+            assert late.join(DUE)
+        finally:
+            release.set()
 
     def test_async_with_kills_what_ignores_its_stop(self, rt: Runtime) -> None:
         entered, release = threading.Event(), threading.Event()

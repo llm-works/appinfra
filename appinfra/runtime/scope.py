@@ -84,6 +84,7 @@ class Scope:
         # a close, so the close sees every task. The spawner must not wait
         self._gate = threading.Lock()
         self._closed = False  # under the gate
+        self._killed = False  # set as the close kills what is left
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
@@ -181,8 +182,11 @@ class Scope:
         # Dropped once marked ended, not as it ends: a close in between still
         # joins it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        # A stop meanwhile. Once it is in _live: one set later finds it there
-        if self._closed or self._is_owner_stopped():
+        # A stop meanwhile. Once it is in _live: one set later finds it there.
+        # One held running once the close has killed: no kill comes after
+        if self._killed:
+            task.kill()
+        elif self._closed or self._is_owner_stopped():
             task.cancel()
         return task
 
@@ -326,6 +330,7 @@ class Scope:
         """Kill each task still running past the close; one lost by it, as a
         thread is, has ended, and is dropped as any ended task. An interrupt
         one's end function raises is raised once all are killed."""
+        self._killed = True  # before the tasks are read: one held later sees it
         interrupt: BaseException | None = None
         for task in self.tasks:
             try:
