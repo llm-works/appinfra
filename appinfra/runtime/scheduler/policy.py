@@ -31,8 +31,11 @@ class WorkerLoad:
     id: int
     ready: bool  # its process has started and takes tasks
     slots: Mapping[Lane, int]  # tasks it runs at once, per lane
-    running: Mapping[Lane, int]  # tasks it runs now, per lane
-    idle_since: float | None  # when it last ran no task; None while it runs one
+    # Tasks that hold a slot now, per lane: each it runs, but for one that waits
+    # for a task it spawned. More than *slots* when such a wait has just ended
+    running: Mapping[Lane, int]
+    # When it last ran no task; None while it runs one, or has one that waits
+    idle_since: float | None
     # Started for one spawn(target=Target.ISOLATED) task, which alone runs on it: outside
     # max_workers, never placed on, retired as its task ends
     dedicated: bool = False
@@ -41,11 +44,11 @@ class WorkerLoad:
         """Free *lane* slots now: 0 until ready, and always 0 if dedicated."""
         if not self.ready or self.dedicated:
             return 0
-        return self.slots[lane] - self.running[lane]
+        return max(0, self.slots[lane] - self.running[lane])
 
     @property
     def busy(self) -> int:
-        """Tasks it runs now, every lane together."""
+        """Tasks that hold a slot now, every lane together."""
         return sum(self.running.values())
 
 

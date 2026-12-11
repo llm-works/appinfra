@@ -24,6 +24,7 @@ from appinfra.runtime.scheduler.worker import (
     JOB,
     KILL,
     _control,
+    _Runners,
     _Running,
     _SyncJobs,
     _wait_for,
@@ -67,9 +68,16 @@ def control_end(error: BaseException | None) -> TaskDone:
     return TaskDone(task_id=CONTROL_ID, name=None, result=None, error=error)
 
 
-def wait_for(chan: MagicMock, runners: int, stop: StopSignal) -> StoppedError | None:
+def runners_ending(ends: int) -> MagicMock:
+    """Runners that _wait_for() has *ends* ends to wait for, the sync jobs'
+    one included."""
+    return MagicMock(spec=_Runners, count=ends - 1)
+
+
+def wait_for(chan: MagicMock, ends: int, stop: StopSignal) -> StoppedError | None:
     """_wait_for() with the control task's id, its sync jobs a mock."""
-    return _wait_for(chan, runners, stop, CONTROL_ID, MagicMock(spec=_SyncJobs))
+    sync = MagicMock(spec=_SyncJobs)
+    return _wait_for(chan, runners_ending(ends), stop, CONTROL_ID, sync)
 
 
 class TestWaitFor:
@@ -80,7 +88,7 @@ class TestWaitFor:
         stop = StoppedError("the control task was stopped")
         chan = ended(control_end(stop), end(StoppedError("the sync jobs stopped")))
         sync = MagicMock(spec=_SyncJobs)
-        returned = _wait_for(chan, 1, stopped(), CONTROL_ID, sync)
+        returned = _wait_for(chan, runners_ending(1), stopped(), CONTROL_ID, sync)
         assert str(returned) == "the sync jobs stopped"
         assert sync.close.mock_calls == [call(stop)]
         assert chan.recv.call_count == 2
@@ -97,7 +105,7 @@ class TestWaitFor:
         """It returns only once its Chan is closed: no job comes any more."""
         chan = ended(control_end(None), end())
         sync = MagicMock(spec=_SyncJobs)
-        assert _wait_for(chan, 1, running(), CONTROL_ID, sync) is None
+        assert _wait_for(chan, runners_ending(1), running(), CONTROL_ID, sync) is None
         (error,) = sync.close.call_args.args
         assert isinstance(error, RuntimeError)
 
@@ -143,6 +151,51 @@ class TestWaitFor:
         chan = ended(end(), end())
         assert wait_for(chan, 2, running()) is None
         assert chan.recv.call_count == 2
+
+    def test_a_runner_added_meanwhile_is_waited_for_too(self) -> None:
+        runners = runners_ending(1)
+
+        def ends_once_it_added_one() -> TaskDone:
+            runners.count = 1
+            return end()
+
+        chan = MagicMock()
+        chan.recv.side_effect = ends_once_it_added_one
+        sync = MagicMock(spec=_SyncJobs)
+        assert _wait_for(chan, runners, running(), CONTROL_ID, sync) is None
+        assert chan.recv.call_count == 2
+
+
+class TestRunners:
+    def test_one_is_added_only_when_none_is_left_to_take_a_job(self) -> None:
+        """Two runners, three jobs that run on: the second job takes the last
+        runner, so a third is added for the third job, and a fourth then."""
+        taken: list[int] = []
+
+        async def run() -> None:
+            lane: asyncio.Queue[int] = asyncio.Queue()
+            spawned: list[asyncio.Task[None]] = []
+            me = MagicMock()
+            me.spawn = lambda fn, done: spawned.append(asyncio.ensure_future(fn()))
+            chan = MagicMock(arecv=lambda stop: lane.get())
+            runners = _Runners(me, chan, MagicMock(), MagicMock(), MagicMock())
+
+            async def runs_on(job: Any, events: Any, running: Any) -> None:
+                taken.append(runners.count)
+                await asyncio.Future()
+
+            with patch.object(worker, "_run_job", runs_on):
+                runners.start(2)
+                for jid in range(3):
+                    lane.put_nowait(jid)
+                while len(taken) < 3:
+                    await asyncio.sleep(0)  # a yield: the runners take a job
+            for task in spawned:
+                task.cancel()
+
+        with patch.object(worker, "this_task", return_value=MagicMock()):
+            asyncio.run(run())
+        assert taken == [2, 3, 4]
 
 
 def stopped_after(*messages: tuple[str, Any]) -> MagicMock:

@@ -15,6 +15,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, Protocol
 
+from ..slot import _waiting
+
 
 class Outcome(enum.Enum):
     """How a wait ended; set under the lock of what it waits on."""
@@ -229,7 +231,9 @@ def park(
         check_off_io("a wait")
         remove = _nothing if stop is None else stop._wakes(waiter)
         try:
-            if not waiter.wait(timeout):
+            with _waiting():
+                woken = waiter.wait(timeout)
+            if not woken:
                 leave(Outcome.TIMEOUT)
             elif stop is not None and stop.is_set():
                 leave(Outcome.STOPPED)
@@ -252,7 +256,8 @@ async def apark(
         try:
             if stop is not None and stop.is_set():
                 await asyncio.sleep(0)  # a cancel sent with the stop lands here
-            await waiter.future
+            with _waiting():
+                await waiter.future
             if stop is not None and stop.is_set():
                 leave(Outcome.STOPPED)
         finally:

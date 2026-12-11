@@ -14,7 +14,7 @@ per task waiting, up to every core but one, and the process running this
 script only coordinates. Watch htop while it runs: every core but one is busy.
 
     python scheduler.py               # a task per core but one, 3 s each
-    python scheduler.py -n 64 -s 1    # more tasks than slots: a pool holds them
+    python scheduler.py -n 64 -s 1    # more tasks than slots: the rest wait
     python scheduler.py -l trace      # every decision, on runtime/sched
 
 A function spawned on a scheduler is defined at module level, as a worker
@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from appinfra.app import App, AppBuilder
 from appinfra.log import Logger
-from appinfra.runtime import Factory, Pool, Scheduler, SchedulerPolicy
+from appinfra.runtime import Factory, Scheduler, SchedulerPolicy
 
 
 def burn(seconds: float) -> tuple[int, int]:
@@ -50,13 +50,11 @@ def burn(seconds: float) -> tuple[int, int]:
 def run(lg: Logger, count: int, seconds: float) -> list[tuple[int, int]]:
     """The whole stack: a runtime from the factory, which logs as runtime; a
     scheduler on it, logging as runtime/sched, its workers as
-    runtime/worker-<id>; every task spawned through a pool of as many slots
-    as the scheduler has, then each waited for. A worker starts per task
-    waiting, up to every core but one."""
+    runtime/worker-<id>; every task spawned at once, then each waited for. A
+    worker starts per task waiting, up to every core but one."""
     with Factory(lg).create() as rt:
-        policy = SchedulerPolicy()
-        pool = Pool(Scheduler(rt, policy), policy.max_workers * policy.sync_slots)
-        tasks = [pool.spawn(burn, seconds) for _ in range(count)]
+        sched = Scheduler(rt)
+        tasks = [sched.spawn(burn, seconds) for _ in range(count)]
         return [t.wait() for t in tasks]
 
 

@@ -51,7 +51,7 @@ def run_on(rt: Runtime, kind: TaskKind, held: float) -> tuple[list[int], float]:
     """Run four tasks on a scheduler of *kind* while the loop is held for
     *held* seconds; their results, and the seconds they took."""
     name = f"sched-{kind.name.lower()}"
-    # A slot per task: spawn() takes four at once
+    # A slot per task: the four run at once
     sched = Scheduler(rt, SchedulerPolicy(max_workers=4), name=name, kind=kind)
     sched.spawn(square, 0).wait()  # its first worker is up: not what is timed
     holding = threading.Event()

@@ -674,11 +674,17 @@ A pickle method only builds and restores state. If it does more:
 
 A wait in a task is the task's own: the runtime ends it at its `timeout`, at the `stop=` given,
 or when what it waits for happens. Two tasks can still wait for each other, as in any concurrent
-program. One case comes with a bounded `Pool` or `Scheduler`: a task that holds a slot and waits
-for tasks it spawns into the same one. Once every slot is held by such a task, none frees.
-`Pool.spawn()` then waits for good, and a spawn straight into a `Scheduler` raises `NoSlotError`.
-Tasks that spawn into their own pool need a limit above the number that can wait at once, or a
-pool of their own for the tasks they spawn.
+program. One case comes with what bounds how many tasks run: a task that holds a slot and waits
+for another that needs one. Once every slot is held by such a task, none frees.
+
+- **`Pool`**: tasks that spawn into the pool they run in, and wait for what they spawned, need a
+  limit above the number that can wait at once, or a pool of their own for the tasks they spawn.
+  `Pool.spawn()` waits for good otherwise
+- **`Scheduler`**: a task that waits for a task it spawned there
+  [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. A task
+  that waits for any other task of the scheduler keeps its slot: one that receives on a Chan what
+  another is to send, where its own code did not spawn the sender. Such tasks need more slots
+  than can wait at once. `wait_accepted(timeout)` on a task bounds the wait for its slot
 
 ## Channels
 
@@ -1122,7 +1128,7 @@ coordinates: the home of every Chan its workers use and every child's link go th
 work holding its GIL would slow every worker down.
 
 ```python
-from appinfra.runtime import Factory, Pool, Scheduler, SchedulerPolicy
+from appinfra.runtime import Factory, Scheduler, SchedulerPolicy
 
 
 def render(path: str) -> int:  # module level: a worker imports it
@@ -1131,11 +1137,10 @@ def render(path: str) -> int:  # module level: a worker imports it
 
 if __name__ == "__main__":
     with Factory(lg).create() as rt:
-        policy = SchedulerPolicy()  # the default: a worker per core but one
-        sched = Scheduler(rt, policy)
-        # A scheduler refuses a task it has no slot for: the pool waits for one
-        pool = Pool(sched, policy.max_workers * policy.sync_slots)
-        tasks = [pool.spawn(render, path) for path in paths]
+        # The default policy: a worker per core but one
+        sched = Scheduler(rt, SchedulerPolicy())
+        # Those past the workers' slots wait their turn
+        tasks = [sched.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
 ```
 
@@ -1152,19 +1157,23 @@ if __name__ == "__main__":
   `Task` ends once the call has, with what the function did: its result, its error, or
   `StoppedError` if its stop ended it. A `cancel()` ends no call by force, a `Target.ISOLATED`
   one included; `kill()`, below, does
-- a scheduler holds no task it has no slot for. It takes `max_workers` times the lane's slots
-  (see [Policy](#policy)) tasks per lane, running or waiting for a worker, and `spawn()` raises
-  `NoSlotError` for one more. A [`Pool`](#pool) in front, of as many slots, waits instead; of
-  fewer, where the tasks spawn tasks of their own on the scheduler, which the pool does not
-  count. A slot is free again once its task's function has ended, a
-  [lost](#the-task-handle) task's included
+- a task with no free slot in any worker waits in its lane's queue, in the order spawned, and
+  `spawn()` never does: what bounds how many run is the workers' slots (see
+  [Policy](#policy)), and nothing bounds how many wait. Each holds its function and arguments
+  in memory until it ends. A caller that is to slow down to the workers' pace calls
+  [`wait_accepted()`](#the-task-handle) on each task before it spawns the next
 - in a worker, `this_task().spawn()` with `Target.GLOBAL` or `Target.ISOLATED` spawns on the
-  same scheduler. A `GLOBAL` task is placed on a worker and counted against the slots as any:
-  with every slot taken, its `Task` ends with `NoSlotError`, raised where it is waited for, so
-  tasks that each wait for one they spawned cannot hold every slot for good. An `ISOLATED` task
-  is given a worker of its own and takes no slot. The `Task` returned in the worker is waited
-  for, cancelled and killed as any. `Target.LOCAL`, the default, runs the new task in the same
-  worker
+  same scheduler. A `GLOBAL` task takes a slot, or waits for one, ahead of the tasks spawned
+  outside the workers. An `ISOLATED` task is given a worker of its own and takes no slot. The
+  `Task` returned in the worker is waited for, cancelled and killed as any. `Target.LOCAL`, the
+  default, runs the new task in the same worker
+- a task gives its slot back while it waits and such a task it spawned has not ended: in
+  `wait()`, `await`, a Chan's `recv()` or any other wait of the runtime, its own or that of a
+  `LOCAL` task it spawned. Tasks that spawn tasks and wait for them so need only one slot,
+  however deep they nest. A wait by other means (`time.sleep()`, a lock, a request over the
+  network) keeps the slot. The task resumes at once as its wait ends, with no wait for a slot: a
+  worker may then run more tasks than it has slots, and is given none until it does not. Each
+  waiting task still holds its memory, and a plain function its thread
 - `target=Target.ISOLATED` gives the task a worker process of its own, as `Runtime.spawn()`
   does: started for it at once, outside `max_workers`, given no other task, and retired as the
   task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with
@@ -1236,15 +1245,17 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |
 
 The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` task's worker
-is the scheduler's to start and retire, and the default answers leave it out.
+is the scheduler's to start and retire, and the default answers leave it out. A worker's load
+counts the slots its tasks hold: a task that gave its slot back is in neither `running` nor
+`busy`, and its worker is not idle.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
 scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
-process. `lane()` runs on the spawning thread in the caller's process, and so does `slots()` as a
-task takes a slot and gives it back; with `kind=TaskKind.PROCESS` that is the caller's own policy,
-which the scheduler's copy does not update. A worker a policy retires gets no more tasks, drains
+process. `lane()` runs on the spawning thread in the caller's process; with
+`kind=TaskKind.PROCESS` that is the caller's own policy, which the scheduler's copy does not
+update. A worker a policy retires gets no more tasks, drains
 what it has, and exits; `place()` returning a worker without a free slot is refused.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
@@ -1300,7 +1311,7 @@ turns on the scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `try_spawn`, `wait` |
 | `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once: `spawn`, `aspawn`, `try_spawn` |
-| `Scheduler`, `NoSlotError` | tasks in worker processes: `spawn`, `load`; the error for a task it has no slot for |
+| `Scheduler` | tasks in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 
 ## Known Issues

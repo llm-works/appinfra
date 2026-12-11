@@ -62,6 +62,7 @@ class _Job:
         "isolated",
         "lg_suffix",
         "name",
+        "nested",
         "task_id",
         "handle",
         "worker",
@@ -77,6 +78,7 @@ class _Job:
         isolated: bool,
         lg_suffix: str | None,
         name: str | None,
+        nested: bool,
     ) -> None:
         self.id = jid  # the scheduler's own: its Task's is task_id
         self.fn = fn
@@ -85,6 +87,7 @@ class _Job:
         self.isolated = isolated  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
+        self.nested = nested  # spawned in a worker, by another job
         # Its Task's handle and id, set as the handle is made: what ends with
         # the job's outcome, and what the scheduler logs it by
         self.handle: Settles | None = None
@@ -97,7 +100,7 @@ class _Job:
     def handed_to(self, handle: Settles) -> _Job:
         """A copy whose outcome goes to *handle*, not yet placed or told."""
         args = (self.fn, self.args, self.lane, self.isolated, self.lg_suffix, self.name)
-        copy = _Job(self.id, *args)
+        copy = _Job(self.id, *args, self.nested)
         copy.task_id, copy.handle = self.task_id, handle
         return copy
 

@@ -29,7 +29,7 @@ def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _
     """A handle with the id 42 of job 7, its events and its end hook; what it
     posts runs at once."""
     events, on_end = MagicMock(), MagicMock()
-    job = _Job(7, len, ("ab",), Lane.SYNC, False, None, "render")
+    job = _Job(7, len, ("ab",), Lane.SYNC, False, None, "render", False)
     stop = StopSignal()
     if stop_set:
         stop.set()
@@ -142,7 +142,7 @@ class TestSettle:
 
         arg = Arg()
         held = weakref.ref(arg)
-        job = _Job(7, len, (arg,), Lane.SYNC, False, None, "render")
+        job = _Job(7, len, (arg,), Lane.SYNC, False, None, "render", False)
         task = _JobTask(MagicMock(), MagicMock(), job, MagicMock(), 42, StopSignal())
         task.settle(1, None)
         del arg

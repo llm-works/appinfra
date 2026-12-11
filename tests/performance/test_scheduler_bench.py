@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 
 from appinfra.log import Logger, LoggingBuilder
-from appinfra.runtime import Factory, Pool, Scheduler, SchedulerPolicy, this_task
+from appinfra.runtime import Factory, Scheduler, SchedulerPolicy, this_task
 from tests.helpers.perf import RATE_SHARE, rates_over
 
 FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
@@ -80,9 +80,8 @@ def job_rate(lg: Logger) -> float:
     with Factory(lg).create() as rt:
         sched = Scheduler(rt, policy())
         ready(sched)
-        pool = Pool(sched, WORKERS)  # a slot per worker: a full scheduler refuses
         start = time.monotonic()
-        tasks = [pool.spawn(identity, i) for i in range(JOBS)]
+        tasks = [sched.spawn(identity, i) for i in range(JOBS)]
         for t in tasks:
             t.wait(DUE)
         return JOBS / (time.monotonic() - start)

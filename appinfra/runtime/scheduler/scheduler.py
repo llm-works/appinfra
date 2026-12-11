@@ -4,7 +4,7 @@
 """Scheduler: runs tasks in worker processes, coordinated by one task of its own.
 
 What that task does is in dispatcher.py. Here is the side its callers see: the
-Task it is, spawn(), and the slots it counts."""
+Task it is, and spawn()."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import contextlib
 import functools
 import itertools
 import pickle
-import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -21,11 +20,11 @@ from ..chan import Chan, ClosedError
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
-from ..errors import NoSlotError, NotRunningError
+from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
 from .job import STOPPED, _Job, _JobTask
-from .policy import DEFAULT_POLICY, Lane, Load, Policy
+from .policy import DEFAULT_POLICY, Load, Policy
 from .stub import Stub
 from .worker import LOST, work
 
@@ -34,10 +33,11 @@ class Scheduler(Task):
     """Runs tasks in worker processes, placed and scaled by a Policy.
 
     spawn() returns a Task at once; the function and its arguments are
-    pickled to a worker. It takes as many tasks as its workers have slots
-    for, and refuses one more with NoSlotError: a Pool in front waits for a
-    slot. In a worker, a spawn() with a target other than LOCAL is this
-    scheduler's too. A Scheduler is a Task: cancel() stops it, as its
+    pickled to a worker. A task its workers have no slot for waits its turn,
+    and any number may: its wait_accepted() returns once a worker has it. In
+    a worker, a spawn() with a target other than LOCAL is this
+    scheduler's too, and a task that waits for what it spawned so gives its
+    slot back meanwhile. A Scheduler is a Task: cancel() stops it, as its
     runtime's shutdown does, or the Scope it was given as ``scope=``,
     and wait() returns once every worker has ended, or raises what the
     scheduler failed with; kill() kills its workers. A task no worker has
@@ -48,9 +48,8 @@ class Scheduler(Task):
     ended, after its wait() has returned.
 
     Example:
-        policy = Policy(max_workers=8)
-        pool = Pool(Scheduler(rt, policy), policy.max_workers * policy.sync_slots)
-        tasks = [pool.spawn(render, path) for path in paths]
+        sched = Scheduler(rt, Policy(max_workers=8))
+        tasks = [sched.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
     """
 
@@ -94,10 +93,6 @@ class Scheduler(Task):
         # To its task: SUBMIT and STOP from a job's Task; READY, DONE and
         # each worker's own TaskDone from the workers
         self._events: Chan[Any] = Chan(None)
-        # Jobs taken and not ended, per lane, against the slots its workers
-        # can have at most: spawn() refuses one more (_take())
-        self._taken = dict.fromkeys(Lane, 0)
-        self._taking = threading.Lock()
         self._serve(on, kind, name)
 
     def _serve(self, on: Runtime | Scope, kind: TaskKind, name: str) -> None:
@@ -169,7 +164,6 @@ class Scheduler(Task):
         Raises:
             TypeError: If *fn* cannot be pickled by name.
             ValueError: If *target* is LOCAL.
-            NoSlotError: If every slot of the task's lane is taken.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
@@ -193,35 +187,13 @@ class Scheduler(Task):
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
-        job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name))
+        nested = task_id is not None
+        job = _Job(jid, fn, args, lane, isolated, suffix, _task_name(name), nested)
         # No call of its own here: a handle, which submits the job as an event
         make = functools.partial(_JobTask, rt.lg, self._events, job)
-        self._take(job, 1)
-        try:
-            task = rt._admit(make, task_id, done, rt)
-        except BaseException:
-            self._take(job, -1)
-            raise
-        # Its slot goes back as a Pool's does, and before one's: once its
-        # call has ended, which for a lost job is when its function returns
-        task._when_returned(functools.partial(self._take, job, -1))
+        task = rt._admit(make, task_id, done, rt)
         task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
-
-    def _take(self, job: _Job, count: int) -> None:
-        """Count *job* in its lane's slots, or out (-1): NoSlotError if none is free."""
-        if job.isolated:  # on a worker of its own: it takes none
-            return
-        lane, policy = job.lane, self._policy
-        limit = policy.max_workers * policy.slots()[lane]
-        with self._taking:
-            if count > 0 and self._taken[lane] >= limit:
-                raise NoSlotError(
-                    f"the scheduler's {limit} {lane.value} slots are all taken: "
-                    "spawn through a Pool, which waits for one, or raise the "
-                    "policy's slots or max_workers"
-                )
-            self._taken[lane] += count
 
     def _task_ended(self, task: Task, jid: int, _: TaskDone) -> None:
         """*task*, job *jid*'s, ended, on any thread: one that was lost is the

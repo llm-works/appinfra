@@ -69,7 +69,7 @@ waiting, up to every core but one, and the process running the script only coord
 
 | Flag | What it sets |
 |------|--------------|
-| `-n`, `--tasks` | tasks to run; past the scheduler's slots, a `Pool` in front holds them |
+| `-n`, `--tasks` | tasks to run; those past the scheduler's slots wait their turn |
 | `-s`, `--seconds` | CPU seconds each task burns |
 | `-l trace` | every scheduling decision, logged on `runtime/sched` |
 

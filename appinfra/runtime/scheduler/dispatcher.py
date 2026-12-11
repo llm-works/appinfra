@@ -28,7 +28,7 @@ from ..errors import NotRunningError, StoppedError, TaskLostError
 from ..stop import StopSignal
 from .job import STOP, STOPPED, STOPS, SUBMIT, TOLD_KILL, _Job
 from .policy import Lane, Load, Policy, WorkerLoad
-from .worker import CANCEL, CLOSE, DONE, JOB, KILL, LOST, READY, Control, Job
+from .worker import CANCEL, CLOSE, DONE, JOB, KILL, LOST, READY, WAITS, Control, Job
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
@@ -58,6 +58,34 @@ class _RuntimeClosingError(Exception):
     """The scheduler's runtime refused a worker: it is shutting down, a stop."""
 
 
+class _Queue:
+    """The jobs of a lane no worker has: those another job spawned first, as
+    that one may wait for them, each kind in the order they came."""
+
+    def __init__(self) -> None:
+        self._nested: deque[_Job] = deque()
+        self._others: deque[_Job] = deque()
+
+    def __len__(self) -> int:
+        return len(self._nested) + len(self._others)
+
+    def add(self, job: _Job) -> None:
+        (self._nested if job.nested else self._others).append(job)
+
+    def take(self) -> _Job:
+        """The next job; IndexError if there is none."""
+        return (self._nested or self._others).popleft()
+
+    def drop(self, job: _Job) -> None:
+        """Take *job* out, if it is here."""
+        with contextlib.suppress(ValueError):
+            (self._nested if job.nested else self._others).remove(job)
+
+    def clear(self) -> None:
+        self._nested.clear()
+        self._others.clear()
+
+
 class _Worker:
     """A worker process as the dispatcher holds it."""
 
@@ -77,8 +105,10 @@ class _Worker:
         self.slots = slots
         # The target=Target.ISOLATED job it was started for, which alone runs on it
         self.dedicated_job = dedicated_job
-        self.running = dict.fromkeys(Lane, 0)
+        self.running = dict.fromkeys(Lane, 0)  # the slots taken
         self.jobs: set[int] = set()
+        # Those of its jobs that wait for a job they spawned: they take no slot
+        self.waiting: set[int] = set()
         # Those of its jobs that were lost and run on: they keep their slots
         self.lost: set[int] = set()
         self.ready = False
@@ -103,6 +133,29 @@ class _Worker:
             self.control.send((JOB, job), timeout=0)
         else:
             self.async_lane.send(job, timeout=0)
+
+    def take(self, job: _Job) -> None:
+        """*job* takes a slot: it was sent, or waits no longer."""
+        self.jobs.add(job.id)
+        self.waiting.discard(job.id)
+        self.running[job.lane] += 1
+        self.idle_since = None
+
+    def lend(self, job: _Job) -> None:
+        """*job*, which waits, needs no slot for now."""
+        self.waiting.add(job.id)
+        self.running[job.lane] -= 1
+
+    def free(self, job: _Job) -> None:
+        """*job* has ended: its slot is free, if it had not given it back."""
+        if job.id in self.waiting:
+            self.waiting.discard(job.id)
+        else:
+            self.running[job.lane] -= 1
+        self.jobs.discard(job.id)
+        self.lost.discard(job.id)
+        if not self.jobs:
+            self.idle_since = time.monotonic()
 
     def close(self) -> None:
         """Send it no more jobs: it ends the jobs it has, then exits."""
@@ -158,7 +211,7 @@ class Dispatcher:
         self._spawner = spawner
         self._worker = worker
         self._worker_ids = itertools.count(1)
-        self._queued: dict[Lane, deque[_Job]] = {lane: deque() for lane in Lane}
+        self._queued = {lane: _Queue() for lane in Lane}
         self._jobs: dict[int, _Job] = {}
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
@@ -410,6 +463,8 @@ class Dispatcher:
             self._job_done(jid, result, error)
         elif event[0] == LOST:
             self._job_lost(event[1])
+        elif event[0] == WAITS:
+            self._job_waits(event[1], event[2])
         elif event[0] == SUBMIT:
             self._submit(event[1])
         elif event[0] == STOP:
@@ -431,7 +486,7 @@ class Dispatcher:
             return
         self._jobs[job.id] = job
         if not job.isolated:
-            self._queued[job.lane].append(job)
+            self._queued[job.lane].add(job)
         self._lg.trace(
             "task queued",
             extra={
@@ -462,7 +517,7 @@ class Dispatcher:
                 wid = self._policy.place(lane, self._loaded())
                 if wid is None:
                     break
-                self._send(queue.popleft(), self._placed(wid, lane))
+                self._send(queue.take(), self._placed(wid, lane))
         for _ in range(self._policy.start(self._loaded())):
             self._start_worker()
         self._publish(self._loaded())
@@ -491,9 +546,7 @@ class Dispatcher:
             self._finish(job, None, e)
             return
         job.worker = w.id
-        w.jobs.add(job.id)
-        w.running[job.lane] += 1
-        w.idle_since = None
+        w.take(job)
         assert job.handle is not None  # set as its Task was made
         job.handle.accept()
         self._lg.trace(
@@ -571,11 +624,7 @@ class Dispatcher:
             error = self._down_error
         w = self._workers.get(job.worker) if job.worker is not None else None
         if w is not None:
-            w.jobs.discard(jid)
-            w.lost.discard(jid)
-            w.running[job.lane] -= 1
-            if not any(w.running.values()):
-                w.idle_since = time.monotonic()
+            w.free(job)
             if w.dedicated_job is not None:
                 self._close(w)
             self._kill_if_only_lost(w)
@@ -588,6 +637,19 @@ class Dispatcher:
             },
         )
         self._finish(job, result, error)
+
+    def _job_waits(self, jid: int, waits: bool) -> None:
+        """Job *jid* waits for a job it spawned, its slot free meanwhile, or
+        no longer does: it has a slot again, if one too many for its worker."""
+        job = self._jobs.get(jid)
+        w = None if job is None or job.worker is None else self._workers.get(job.worker)
+        if w is None or waits is (jid in w.waiting):
+            return
+        assert job is not None  # it has a worker
+        if waits:
+            w.lend(job)
+        else:
+            w.take(job)
 
     def _job_lost(self, jid: int) -> None:
         """Job *jid* was lost, and runs on in its worker: it keeps its slot,
@@ -679,8 +741,7 @@ class Dispatcher:
             for each in list(self._workers.values()):
                 if each.dedicated_job is job:
                     self._close(each)
-        with contextlib.suppress(ValueError):
-            self._queued[job.lane].remove(job)
+        self._queued[job.lane].drop(job)
         self._jobs.pop(job.id, None)
 
     def _finish(self, job: _Job, result: Any, error: BaseException | None) -> None:

@@ -168,12 +168,11 @@ class TestEachKind:
     def test_a_jobs_own_spawn_is_a_job_of_the_scheduler(
         self, rt: Runtime, kind: TaskKind
     ) -> None:
-        """One worker with one sync slot holds the parent: its sub-job needs
-        the second worker, which only the scheduler's policy starts."""
-        policy = SchedulerPolicy(max_workers=2, min_workers=1, sync_slots=1)
-        sched = Scheduler(rt, policy, kind=kind)
+        """The one worker runs its sub-job too, in the slot the parent gives
+        back as it waits; the main process would run a task of the runtime's."""
+        sched = one_worker(rt, kind)
         parent, sub = sched.spawn(spawns, Target.GLOBAL).wait(DUE)
-        assert len({os.getpid(), parent, sub}) == 3
+        assert parent == sub
 
     def test_cancelled_it_ends_once_its_workers_have_and_refuses_jobs(
         self, rt: Runtime, kind: TaskKind
