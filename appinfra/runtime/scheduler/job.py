@@ -46,6 +46,10 @@ class Settles(Protocol):
         """End with *result* or *error*, once."""
         ...
 
+    def accept(self) -> None:
+        """A worker has the job; never waits."""
+        ...
+
 
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
@@ -109,6 +113,9 @@ class _JobTask(_Task):
 
     # Its worker reports a stop as either
     stop_signals = STOPS
+
+    # Placed once a worker has the job
+    accepted_at_spawn = False
 
     def __init__(
         self,

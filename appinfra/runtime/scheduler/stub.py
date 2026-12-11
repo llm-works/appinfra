@@ -29,6 +29,7 @@ from .policy import Lane, Load, Policy
 
 # From the scheduler's process, on the caller's events Chan
 OUTCOME = "outcome"  # (OUTCOME, job id, result, error): the job ended
+ACCEPTED = "accepted"  # (ACCEPTED, job id): a worker has the job
 DOWN = "down"  # (DOWN,): it shut down, ahead of the jobs it fails for that
 
 # Seconds the scheduler's process waits to hand its events Chan to its
@@ -57,6 +58,11 @@ class _Reports:
             why = RuntimeError(f"the task's outcome does not cross to its caller: {e}")
             with contextlib.suppress(Exception):
                 self._back._offer((OUTCOME, self._jid, None, why))
+
+    def accept(self) -> None:
+        """Tell the caller's process that a worker has the job."""
+        with contextlib.suppress(ClosedError):  # its caller has ended it already
+            self._back._offer((ACCEPTED, self._jid))
 
 
 def serve(
@@ -231,6 +237,8 @@ class Stub:
         """Settle a job with its outcome, or pass *event* on to the process."""
         if event[0] == OUTCOME:
             _settle(handles, event)
+        elif event[0] == ACCEPTED:
+            _accept(handles, event[1])
         elif event[0] == SUBMIT:
             self._submit(remote, handles, event[1])
         elif event[0] == DOWN:  # spawn() refuses from here on
@@ -257,7 +265,8 @@ class Stub:
             handles.pop(job.id).settle(None, e)
 
     def _ended(self, handles: dict[int, Settles]) -> None:
-        """Settle the outcomes that came, then end every job left."""
+        """Settle the outcomes and tell the acceptances that came, then end
+        every job left."""
         self._events.close()
         self._up.close()
         with contextlib.suppress(ClosedError, TimeoutError):
@@ -265,6 +274,8 @@ class Stub:
                 event = self._events.recv(timeout=0)
                 if event[0] == OUTCOME:
                     _settle(handles, event)
+                elif event[0] == ACCEPTED:
+                    _accept(handles, event[1])
                 elif event[0] == SUBMIT:
                     handles[event[1].id] = event[1].handle
         error = self._error or StoppedError(STOPPED)
@@ -278,6 +289,13 @@ def _settle(handles: dict[int, Settles], event: tuple[Any, ...]) -> None:
     handle = handles.pop(jid, None)
     if handle is not None:
         handle.settle(result, error)
+
+
+def _accept(handles: dict[int, Settles], jid: int) -> None:
+    """Tell the job *jid* that a worker has it, unless it was ended already."""
+    handle = handles.get(jid)
+    if handle is not None:
+        handle.accept()
 
 
 def _no_load() -> Load:

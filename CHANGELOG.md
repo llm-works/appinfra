@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `Task.wait_accepted(timeout, stop=)` and `await task.accepted` wait until a task is placed where
+  it runs: at once for a task of the runtime, once a worker has it for a `Scheduler`'s, and once
+  the main runtime has placed it for one a process task's child asked for.
 - `LogQueueListener.close(wait)`: handles every record queued before it, then closes the queue,
   holding the caller `wait` seconds at most; later calls wait for the same close.
 - `pgserver.bind` sets the host address the port of the local dev server (`make pg.server.up`,

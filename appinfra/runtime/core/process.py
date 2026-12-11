@@ -88,7 +88,6 @@ class _ProcessTask(_Task):
     ProcessExitError, unless it was stopped."""
 
     __slots__ = (
-        "_lg",
         "_io",
         "_relay",
         "_answer",
@@ -128,7 +127,6 @@ class _ProcessTask(_Task):
     ) -> None:
         """Initialize task; see _Task."""
         super().__init__(lg, on_end, task_id, name, fn, args, stop)
-        self._lg = lg
         self._io = io
         self._relay = relay
         self._answer = answer

@@ -237,6 +237,8 @@ if __name__ == "__main__":
 | `await t` | the same in a coroutine, on any event loop |
 | `t.join(timeout=None, stop=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With `stop=`, a `StopSignal` such as `this_task().stop`, the wait ends with `StoppedError` once it is set, and the task runs on. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop, without `stop=`: a loop task's own stop cancels it at the `await`; with a *timeout* of 0 it answers at once |
+| `t.wait_accepted(timeout=None, stop=None)` | block until the task is placed where it runs; raises `TimeoutError` if it is not after *timeout*, and what the task ended with if it ended before. With a *timeout* of 0 it answers at once, on an event loop as well |
+| `await t.accepted` | the same in a coroutine, on any event loop |
 | `t.cancel()` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
@@ -267,6 +269,18 @@ How a wait ends:
 | was stopped before it returned | raises `StoppedError` |
 | is lost (`t.lost`) | raises `TaskLostError` |
 | is still running after `timeout` | raises `TimeoutError` (`asyncio.wait_for` bounds an `await`) |
+
+A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
+is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
+asked the main runtime for, once that runtime has placed it. `wait_accepted()` and
+`await t.accepted` wait for that and for nothing after it; a task that ended before it was placed
+raises what it ended with, a `StoppedError` for one that was cancelled and a `TaskLostError` for
+one that was lost:
+
+```python
+t = sched.spawn(render, path)
+t.wait_accepted(5.0)  # a worker has it, or TimeoutError
+```
 
 `join()` and `ajoin()` wait for the end alone and say whether it came, which makes a deadline of
 them. They also wait for a detached task, one spawned with `done=` included, which `wait()` and

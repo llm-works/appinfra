@@ -1712,6 +1712,7 @@ class TestRefused:
         job = _Job(
             1, identity, (items,), SchedulerLane.SYNC, False, None, None
         )  # Private
+        job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, (_, _, (sent,), _, _) = control.recv(timeout=0)
@@ -1731,6 +1732,7 @@ class TestRefused:
         items = [1, 2]
         fn = functools.partial(identity, items)
         job = _Job(1, fn, (), SchedulerLane.SYNC, False, None, None)
+        job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
         _, (_, sent, _, _, _) = control.recv(timeout=0)
