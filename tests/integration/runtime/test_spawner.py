@@ -675,6 +675,18 @@ class TestScope:
             names = scope.spawn(names_its_global_spawns).wait(DUE)
         assert names == ["request", "own"]
 
+    @pytest.mark.parametrize("make", [None, make_spawner], ids=["none", "spawner"])
+    def test_its_name_is_given_to_a_process_tasks_handle_of_one_spawned_elsewhere(
+        self, make: Callable[[Runtime], Scheduler] | None
+    ) -> None:
+        with (
+            Runtime(quiet_lg(), make_spawner=make) as rt,
+            Scope(rt, name="request", timeout=DUE) as scope,
+        ):
+            task = scope.spawn(names_its_global_spawns, target=Target.ISOLATED)
+            names = task.wait(DUE)
+        assert names == ["request", "own"]
+
     def test_one_whose_outcome_stays_in_its_worker_is_detached(
         self, on: Spawner
     ) -> None:
