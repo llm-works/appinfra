@@ -139,10 +139,6 @@ async def holds(up: Chan[int], go: Chan[None]) -> None:
         await go.arecv(timeout=DUE)
 
 
-def one() -> int:
-    return 1
-
-
 def chain(depth: int) -> int:
     """The length of a chain of *depth* sub-jobs, each waiting for the next."""
     if depth == 0:

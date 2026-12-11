@@ -71,7 +71,7 @@ async def deaf(entered: threading.Event, release: threading.Event) -> None:
     """Signal *entered*, then wait for *release*, deaf to the task's stop:
     only a kill ends the task first."""
     entered.set()
-    await asyncio.to_thread(release.wait, DUE)
+    await asyncio.to_thread(release.wait)
 
 
 def stopped_then_held(entered: threading.Event, release: threading.Event) -> bool:
