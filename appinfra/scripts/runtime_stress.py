@@ -8,13 +8,13 @@ Stress appinfra.runtime on this Python version: each command repeats one
 scenario at random timings and checks that it always ends: that nothing
 deadlocks. A command exits 1 if a round went wrong. A round that gets stuck
 prints every thread's stack, its processes' included, and one that hangs ends
-the script so. ``all`` runs every command, and is the command when none is
-named. Its progress is logged at debug, the default level; at info, a result
-line for each command is all it prints, with a warning for each round that
-went wrong.
+the script so. ``deadlocks`` runs the commands whose tasks wait for each
+other; ``all`` runs every one, and is the command when none is named. Its
+progress is logged at debug, the default level; at info, a result line for
+each command is all it prints, with a warning for each round that went wrong.
 
     runtime_stress.py
-    runtime_stress.py -n 10000
+    runtime_stress.py -l info deadlocks
     runtime_stress.py -l info nested -n 1000 -s 7
 
 See runtime_stress_all.sh for every supported Python version.
@@ -608,15 +608,28 @@ class All(_Stress):
 
     name = "all"
     help_text = "every command"
+    commands = _COMMANDS
 
     def run(self, **kwargs: Any) -> int:
         """Run each command; 1 if a round of any went wrong."""
         rounds, seed = self.args.rounds, self.args.seed
         results = [
             command(self).stress(self.lg, rounds or command.rounds, seed)
-            for command in _COMMANDS
+            for command in self.commands
         ]
         return max(results)
+
+
+class Deadlocks(All):
+    """Run the commands whose tasks wait for each other."""
+
+    name = "deadlocks"
+    help_text = "nested, chan and shutdown: tasks that wait for each other"
+    commands = (Nested, Chans, Shutdown)
+
+
+# The commands that run others
+_GROUPS: tuple[type[All], ...] = (Deadlocks, All)
 
 
 def _app() -> Any:
@@ -625,7 +638,7 @@ def _app() -> Any:
         "Repeat a runtime scenario at random timings; every round must end"
     )
     tools = tools.logging(level="debug").cli(log_level=True, quiet=True).tools
-    for command in (*_COMMANDS, All):
+    for command in (*_COMMANDS, *_GROUPS):
         tools = tools.with_tool(command())
     return tools.done().build()
 
@@ -633,7 +646,7 @@ def _app() -> Any:
 def _with_command(args: list[str]) -> list[str]:
     """*args*, with ``all`` put in where no command is named: before the
     first of a command's own options, which follow it."""
-    names = {command.name for command in (*_COMMANDS, All)}
+    names = {command.name for command in (*_COMMANDS, *_GROUPS)}
     if names & set(args) or {"-h", "--help"} & set(args):
         return args
     own = [i for i, arg in enumerate(args) if arg in _OWN_OPTIONS]
