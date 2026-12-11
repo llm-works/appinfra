@@ -6,6 +6,7 @@ child processes."""
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import functools
 import itertools
@@ -21,20 +22,27 @@ import time
 from collections.abc import Callable
 from multiprocessing.context import BaseContext
 from types import TracebackType
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, TypeGuard, final
 
 from ...log import Logger
 from .. import fork
+from ..chan import Chan
 from ..chan.link import Answer, Ask, describe
+from ..chan.waiter import check_off_io
 from ..config import DEFAULT_CONFIG, Config
 from ..io import IO
+from ..scope import Scope
 from ..stop import StopSignal
+from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime
 from .process import _ProcessTask
-from .remote import SPAWN, serve
+from .remote import JOIN, SPAWN, Join, RemoteTasks, _JoinedTask, serve
 from .shutdown import IO_STOP_FLOOR
-from .task import SpawnsFor, Target, _Task
+from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
+
+if TYPE_CHECKING:  # A cycle: a Scheduler is made on a Runtime, which may have one
+    from ..scheduler import Scheduler
 
 
 @final
@@ -56,31 +64,92 @@ class Runtime(_Runtime):
                 server.wait(timeout=5.0)
     """
 
-    def __init__(self, lg: Logger, config: Config = DEFAULT_CONFIG) -> None:
-        """A runtime not yet started, configured by *config*."""
+    def __init__(
+        self,
+        lg: Logger,
+        config: Config = DEFAULT_CONFIG,
+        *,
+        make_spawner: Callable[[Runtime], Scheduler] | None = None,
+    ) -> None:
+        """A runtime not yet started, configured by *config*.
+
+        *make_spawner* makes the Scheduler, on the runtime it is called with,
+        that places what is spawned with no target or GLOBAL, in every process
+        of the runtime; start() calls it."""
         super().__init__(lg, config)
+        self._make_spawner = make_spawner
+        self._spawner: Scheduler | None = None  # set by start()
+        self._making = False  # True while make_spawner runs
+        # A child asks for what is the spawner's to place. Known before there
+        # is one: its workers start as it is made
+        self._child_untargeted = Target.LOCAL if make_spawner is None else Target.GLOBAL
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
             SPAWN: self._ask_spawn,
+            JOIN: self._ask_join,
         }
+        self._remote: RemoteTasks | None = None  # set by start()
         # Numbers each child process, for the block of its tasks' ids (ids.py)
         self._blocks = itertools.count(1)
 
     def start(self) -> None:
-        """Start the runtime; RuntimeError if it was started already, and in a
-        process forked while one ran."""
+        """Start the runtime, and make its spawner; it is shut down if that fails.
+
+        Raises:
+            RuntimeError: If it was started already, or in a process forked
+                while one ran; with make_spawner, on an event loop, where
+                ``async with`` starts it.
+            TypeError: If make_spawner made anything but a Scheduler.
+            ValueError: If it made one of another runtime.
+        """
+        if self._make_spawner is not None:
+            _check_may_roll_back()
+        self._start()
+        try:
+            self._set_spawner()
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def _start(self) -> None:
+        """start(), without the spawner."""
         fork.check()
         if self._started_runtime:
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
         io.start()
         self._io = io
+        self._remote = RemoteTasks(self._lg, io, self._end_hook, self._lose)
         self._started_runtime = True
         fork.began(self)
         # Its threads are daemons, ended unwound at exit: a runtime left running
         # is stopped first, so its tasks see their stops
         atexit.register(self._atexit_stop)
+
+    def _set_spawner(self) -> None:
+        """Make the spawner, if there is to be one."""
+        if self._make_spawner is None:
+            return
+        self._making = True
+        try:  # until it is set: a spawn in between would run here
+            self._spawner = self._checked(self._make_spawner(self))
+        finally:
+            self._making = False
+
+    def _checked(self, made: object) -> Scheduler:
+        """*made*, what make_spawner returned, if it is a Scheduler of this runtime."""
+        # Not a Pool, whose spawn() waits, nor a Scope, whose spawns come back here
+        if not _is_scheduler(made):
+            raise TypeError(f"make_spawner must return a Scheduler, not {made!r}")
+        if made._rt is not self:
+            raise ValueError("make_spawner returned a Scheduler of another runtime")
+        return made
+
+    @property
+    def spawner(self) -> Scheduler | None:
+        """The Scheduler make_spawner made; None without one."""
+        return self._spawner
 
     def _atexit_stop(self) -> None:
         """At interpreter exit: shut down a runtime nothing shut down."""
@@ -94,6 +163,37 @@ class Runtime(_Runtime):
         """The multiprocessing context a process task's child starts in; a queue,
         event or value shared with a child is made from it."""
         return mp.get_context(self._config.process.method)
+
+    def _spawn_for(
+        self,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """_Runtime._spawn_for(), or the runtime's spawner's if it is to place
+        the task."""
+        placer = self._placer(target)
+        call = (spawner, fn, args, name, done, target, derive_lg, task_id)
+        if placer is None:
+            return super()._spawn_for(*call)
+        return placer._spawn_for(*call)
+
+    def _placer(self, target: Target | None) -> Scheduler | None:
+        """The runtime's spawner, if a task with *target* is its to place;
+        RuntimeError while make_spawner makes it."""
+        if _task_target(target, Target.GLOBAL) is not Target.GLOBAL:
+            return None
+        if self._making:
+            raise RuntimeError(
+                "the runtime's spawner is still being made: "
+                "spawn with Target.LOCAL or ISOLATED"
+            )
+        return self._spawner
 
     def _task_for(
         self,
@@ -114,7 +214,7 @@ class Runtime(_Runtime):
             self._io,
             self._relay,
             self._answer_ask,
-            _ChildRuntime(self._config, next(self._blocks)),
+            _ChildRuntime(self._config, next(self._blocks), self._child_untargeted),
             self._config.process,
             self._end_hook,
             task_id,
@@ -138,14 +238,94 @@ class Runtime(_Runtime):
             return Answer(ask.seq, error=describe(e))
 
     def _ask_spawn(self, process: _ProcessTask, data: bytes) -> None:
-        """A child's Ask "spawn": spawn the task it requests, as remote.serve(),
-        through what *process* spawns through: this runtime, a Scope, or the
-        Scheduler it is a worker of."""
+        """A child's Ask "spawn": spawn the task it requests, as remote.serve()."""
         assert self._io is not None  # a child asks: started
-        spawner = process.spawner()
-        through: SpawnsFor = spawner if isinstance(spawner, SpawnsFor) else self
-        spawn = functools.partial(through._spawn_for, through)
+        spawn = functools.partial(self._spawn_asked, process)
         serve(self._lg, self._io, spawn, process, data)
+
+    def _spawn_asked(
+        self,
+        process: _ProcessTask,
+        asker: int | None,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """rt-io: spawn what *process*'s child asks for, in the Scope its task
+        *asker* is in, or *process*."""
+        on = self._places(process.spawner(), target)
+        scope = self._scope_of(asker, process.spawner())
+        nested = self._is_nested(process)
+
+        def spawn(name: str | None) -> Task:
+            by = on if scope is None else scope
+            call = (by, fn, args, name, done, target, derive_lg, task_id)
+            if _is_scheduler(on):
+                return on._spawn_for(*call, nested=nested)
+            return on._spawn_for(*call)
+
+        task = spawn(name) if scope is None else scope._hold(spawn, name)
+        if isinstance(task._t, _ProcessTask):
+            task._t.nested = nested  # its child's asks come on rt-io: after this
+        return task
+
+    def _is_nested(self, process: _ProcessTask) -> bool:
+        """True if *process*'s child asks for one of a Scheduler's jobs, for
+        another of its own: itself, or through a process task the job spawned."""
+        if self._spawner is None:
+            return _is_scheduler(process.spawner())
+        # With a spawner of the runtime's, that one's jobs alone
+        return process.nested or process.spawner() is self._spawner
+
+    def _places(self, starter: Spawner | None, target: Target | None) -> SpawnsFor:
+        """What spawns a task with *target* that a child asks for whose process
+        task spawns through *starter*: a Scheduler, or this runtime."""
+        on = starter if isinstance(starter, SpawnsFor) else self
+        # With a spawner of the runtime's, a Scheduler places its own alone
+        routed = self._spawner is not None and _is_scheduler(on)
+        if on is not self and not routed and not isinstance(on, Scope):
+            return on
+        placer = self._placer(target)
+        return self if placer is None else placer
+
+    def _scope_of(self, asker: int | None, starter: Spawner | None) -> Scope | None:
+        """The Scope of task *asker*; if None, the one *starter* is, if any."""
+        if asker is None:
+            return starter if isinstance(starter, Scope) else None
+        with self._lock:
+            t = self._tasks.get(asker)
+        scope = None if t is None else t.spawner()
+        if not isinstance(scope, Scope):
+            raise RuntimeError(f"task {asker} has ended: its scope takes no more of it")
+        return scope
+
+    def _ask_join(self, process: _ProcessTask, data: bytes) -> None:
+        """A child's Ask "join": hold the task it spawns itself, as Joined, in
+        the Scope of the task that spawns it."""
+        request: Join = process.decoded(data)
+        shared, scope = self._remote, self._scope_of(request.asker, None)
+        assert shared is not None and scope is not None  # started; an asker given
+
+        def make(_: Any, task_id: int, stop: StopSignal) -> _Task:
+            return _JoinedTask(shared, stop, request)
+
+        def admit(_: str | None) -> Task:
+            task = self._admit(make, request.key, None, scope)
+            task.detach()  # its outcome is not told: a wait for it is refused
+            return task
+
+        scope._hold(admit, request.name, running=True)
+
+    def _kill(self, t: _Task) -> None:
+        """_Runtime._kill(); a task of a child's is killed, and lost, there."""
+        if isinstance(t, _JoinedTask):
+            t.hard_stop()
+        else:
+            super()._kill(t)
 
     def _on_close(self) -> None:
         """shutdown() has begun: unregister the shutdown at exit."""
@@ -171,8 +351,13 @@ class Runtime(_Runtime):
         self.shutdown()
 
     async def __aenter__(self) -> Runtime:
-        """Start the runtime."""
-        self.start()
+        """Start the runtime; the event loop runs while one that fails is shut down."""
+        self._start()
+        try:
+            self._set_spawner()
+        except BaseException:
+            await self.ashutdown()
+            raise
         return self
 
     async def __aexit__(
@@ -183,6 +368,24 @@ class Runtime(_Runtime):
     ) -> None:
         """As __exit__(), in a coroutine: the event loop runs meanwhile."""
         await self.ashutdown()
+
+
+def _check_may_roll_back() -> None:
+    """Refuse a start() whose rollback, shutdown(), would block an event loop
+    or a runtime's I/O thread."""
+    if asyncio._get_running_loop() is not None:
+        raise RuntimeError(
+            "Runtime.start() with make_spawner would block the event loop; "
+            "use async with"
+        )
+    check_off_io("Runtime.start() with make_spawner")
+
+
+def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:
+    """True if *spawner* is a Scheduler."""
+    from ..scheduler import Scheduler  # a cycle, as above
+
+    return isinstance(spawner, Scheduler)
 
 
 def process_context() -> BaseContext:

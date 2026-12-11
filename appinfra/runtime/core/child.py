@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import threading
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple
 
 from ...log import Logger
 from .. import fork
@@ -17,11 +19,41 @@ from ..errors import NotRunningError
 from ..io import IO
 from ..stop import StopSignal
 from ..waits import _current_watcher
-from .args import _check_has_result, _lg_suffix, _task_name, _task_target
+from .args import (
+    _check_has_result,
+    _lg_suffix,
+    _makes_coroutine,
+    _task_name,
+    _task_target,
+)
 from .base import _Runtime
 from .ids import TaskIds
-from .remote import Packed, RemoteTasks, _RemoteTask, packed
-from .task import Spawner, Target, Task, TaskDone, _Task
+from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
+from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
+
+
+class Asker(NamedTuple):
+    """A task in a Scope of the main process, as what it spawns here asks."""
+
+    task_id: int  # the main runtime's: not its own here if a Scheduler's job
+    name: str | None  # the Scope's, for a task spawned without one
+
+
+# In a task in a Scope of the main process: that task
+_asker: contextvars.ContextVar[Asker | None] = contextvars.ContextVar(
+    "appinfra_runtime_asker", default=None
+)
+
+
+@contextlib.contextmanager
+def _asking_as(asker: Asker | None) -> Iterator[None]:
+    """A task spawned in the block asks the main runtime as *asker*, in a
+    Scope there; as one in no Scope if None."""
+    token = _asker.set(asker)
+    try:
+        yield
+    finally:
+        _asker.reset(token)
 
 
 class _InChildRuntime(_Runtime):
@@ -29,9 +61,17 @@ class _InChildRuntime(_Runtime):
     process: a task not LOCAL is spawned by the main runtime, asked for it."""
 
     def __init__(
-        self, lg: Logger, config: Config, io: IO, ids: TaskIds, stop: StopSignal
+        self,
+        lg: Logger,
+        config: Config,
+        io: IO,
+        ids: TaskIds,
+        stop: StopSignal,
+        untargeted: Target,
     ) -> None:
+        """*untargeted* is the target of a task spawned with none."""
         super().__init__(lg, config)
+        self._untargeted = untargeted
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
         # (cancel_tasks()); no task that runs here outlives it
@@ -54,18 +94,30 @@ class _InChildRuntime(_Runtime):
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
         the main runtime spawns. TypeError if its call does not pickle."""
-        if _task_target(target, Target.LOCAL) is Target.LOCAL:
-            options = (name, done, target, derive_lg, task_id)
-            return super()._spawn_for(spawner, fn, args, *options)
+        target, name = _task_target(target, self._untargeted), _task_name(name)
+        # In a Scope of the main process: what it spawns is to be too
+        asker = _asker.get()
+        if asker is not None:  # the Scope's name, as the main process gives it
+            name = name or asker.name
+        if target is Target.LOCAL:
+            here = (spawner, fn, args, name, done, target, derive_lg)
+            if asker is None:
+                return super()._spawn_for(*here, task_id)
+            return self._spawn_joined(asker, *here)
         _check_has_result(fn)
         # Checked before the call is packed, which hands its Chans over
-        options = (_task_name(name), done, target, _lg_suffix(derive_lg), task_id)
+        options = (name, done, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
-        # Spawned through a Scope of this process, the task is owned. It
-        # stands in for the function until _task_for() makes its handle
-        call: Any = packed(fn, args, owned=spawner is not self)
+        # Spawned through a Scope of this process, the task is owned
+        asker_id = None if asker is None else asker.task_id
+        call = packed(fn, args, owned=spawner is not self, asker=asker_id)
+        return self._spawn_packed(spawner, call, *options)
+
+    def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
+        """The handle of the task the main runtime spawns to make *call*."""
+        fn: Any = call  # stands in for the function until _task_for()
         try:
-            task = super()._spawn_for(spawner, call, (), *options)
+            task = super()._spawn_for(spawner, fn, (), *options)
         except BaseException:
             call.unsent()
             raise
@@ -73,6 +125,44 @@ class _InChildRuntime(_Runtime):
         if watcher is not None:
             watcher.task_spawned()
             task._when_ended(watcher.task_ended)
+        return task
+
+    def _spawn_known(self, asker: Asker | None, *call: Any) -> Task:
+        """_Runtime._spawn_for(), for a task that runs here and asks the main
+        runtime as *asker*."""
+        with _asking_as(asker):
+            return super()._spawn_for(*call)
+
+    def _spawn_joined(
+        self,
+        asker: Asker,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target,
+        derive_lg: str | None,
+    ) -> Task:
+        """_Runtime._spawn_for(), for a task in the main process's Scope that
+        *asker* is in."""
+        # Before the Scope is told of it: one refused is never held there
+        _check_has_result(fn)
+        derive_lg = _lg_suffix(derive_lg)
+        with self._lock:
+            task_id = self._ids.take()
+        kind = TaskKind.LOOP if _makes_coroutine(fn) else TaskKind.THREAD
+        # Before it runs: what it has the main runtime spawn finds its Scope
+        joined = Joined(self._lg, task_id, name, kind, asker.task_id)
+        options = (name, done, target, derive_lg, task_id)
+        try:
+            own = Asker(task_id, asker.name)
+            task = self._spawn_known(own, spawner, fn, args, *options)
+        except BaseException:
+            joined.unspawned()
+            raise
+        assert self._io is not None  # set as made
+        joined.follow(self._io, task)
         return task
 
     def _task_for(
@@ -108,19 +198,21 @@ class _InChildRuntime(_Runtime):
 class _ChildRuntime:
     """What a process task's child spawns on: a runtime of the child's own,
     made with the root's *config* on the first spawn, its tasks' ids those of
-    *block*. Pickled as the two."""
+    *block*, and *untargeted* where one spawned with no target runs. Pickled
+    as the three."""
 
-    def __init__(self, config: Config, block: int) -> None:
+    def __init__(self, config: Config, block: int, untargeted: Target) -> None:
         self._config = config
         self._block = block
+        self._untargeted = untargeted
         self._lock = threading.Lock()  # guards everything below
         self._parts: tuple[Logger, IO, StopSignal] | None = None  # set by open()
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
-    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int]]:
-        """Pickled as its config and block alone."""
-        return (_ChildRuntime, (self._config, self._block))
+    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int, Target]]:
+        """Pickled as what it was made with alone."""
+        return (_ChildRuntime, (self._config, self._block, self._untargeted))
 
     def open(self, lg: Logger, io: IO, stop: StopSignal) -> None:
         """In the child, before its call: set its logger, rt-io and stop."""
@@ -161,9 +253,8 @@ class _ChildRuntime:
         """spawn() the child's own call as a task that keeps *task_id*; called
         before the call spawns anything else."""
         runtime = self._running()
-        return runtime._spawn_for(
-            runtime, fn, args, name, None, None, derive_lg, task_id
-        )
+        options = (name, None, Target.LOCAL, derive_lg, task_id)
+        return runtime._spawn_for(runtime, fn, args, *options)
 
     def cancel_tasks(self) -> None:
         """Cancel every task spawned in the child; the process task was stopped."""
@@ -181,7 +272,9 @@ class _ChildRuntime:
                 assert self._parts is not None  # open() comes before the call
                 lg, io, stop = self._parts
                 ids = TaskIds(self._block)
-                self._runtime = _InChildRuntime(lg, self._config, io, ids, stop)
+                self._runtime = _InChildRuntime(
+                    lg, self._config, io, ids, stop, self._untargeted
+                )
             return self._runtime
 
     def stop(self) -> None:

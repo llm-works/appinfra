@@ -127,17 +127,22 @@ class _Runtime:
         target: Target | None = None,
         derive_lg: str | None = None,
     ) -> Task:
-        """Call *fn*(*args*) as a task: on the loop if async, else on a thread.
+        """Call *fn*(*args*) as a task, where *target* says.
 
         Args:
             done: A channel the task's TaskDone is sent on; detaches the task.
-            target: LOCAL if None; GLOBAL is the same. ISOLATED calls *fn* in a
-                child process: arguments and outcome are pickled.
+            target: LOCAL calls *fn* on the loop if async, else on a thread.
+                None and GLOBAL leave the place to the runtime's spawner.
+                Without one, None is LOCAL, and so is GLOBAL except in a
+                process task's child, which has the main process run it.
+                ISOLATED calls *fn* in a child process: arguments and
+                outcome are pickled.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
             NotRunningError: If the runtime is not running; a RuntimeError.
             RuntimeError: In a process forked while a runtime ran.
+            TypeError: If *fn* is the spawner's to place and does not pickle.
         """
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 

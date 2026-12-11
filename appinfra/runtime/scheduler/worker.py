@@ -15,22 +15,30 @@ import functools
 import threading
 import traceback
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
+from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late
-from ..core.task import Task, TaskContext, TaskDone, this_task
+from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopSignal
 from ..waits import _watched_by
 from .slot import Slot
 
-# A job as a lane carries it: its id, the function, its arguments, the suffix
-# of its logger below its worker's if it has one of its own, and the name its
-# Task was given, which its call there has too
-Job = tuple[int, Callable[..., Any], tuple[Any, ...], str | None, str | None]
+
+class Job(NamedTuple):
+    """A job as it is sent to its worker."""
+
+    id: int
+    fn: Callable[..., Any]
+    args: tuple[Any, ...]
+    lg_suffix: str | None  # its logger's, below its worker's
+    name: str | None  # its Task's, which its call in the worker has too
+    asker: Asker | None  # its Task, if in a Scope
+
 
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
@@ -72,25 +80,21 @@ class _Running:
         # follower spawns it (_SyncJobs keeps the window before that)
         self._cancelled: set[int] = set()
 
-    def spawn(
-        self,
-        jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        own: str | None,
-        name: str | None,
-    ) -> Task | None:
-        """Spawn job *jid*'s call as a task named *name* and keep it, logging
-        under *own* below the worker if given; None if it was cancelled before."""
-        suffix = self._lg_suffix if own is None else f"{self._lg_suffix}/{own}"
-        spawner = this_task()
+    def spawn(self, job: Job) -> Task | None:
+        """Spawn *job*'s call as a task and keep it; None if it was cancelled
+        before."""
+        own, suffix = job.lg_suffix, self._lg_suffix
+        suffix = suffix if own is None else f"{suffix}/{own}"
+        on = this_task()._spawner  # the worker's runtime
+        assert isinstance(on, _InChildRuntime)
+        call = (on, job.fn, job.args, job.name, None, Target.LOCAL, suffix)
         with self._lock:
-            if jid in self._cancelled:
-                self._cancelled.discard(jid)
+            if job.id in self._cancelled:
+                self._cancelled.discard(job.id)
                 return None
-            with _watched_by(Slot(functools.partial(self._waits, jid))):
-                task = spawner.spawn(fn, *args, name=name, derive_lg=suffix)
-            self._tasks[jid] = task
+            with _watched_by(Slot(functools.partial(self._waits, job.id))):
+                task = on._spawn_known(job.asker, *call)
+            self._tasks[job.id] = task
             return task
 
     def _waits(self, jid: int, waits: bool) -> None:
@@ -106,9 +110,12 @@ class _Running:
         """Job *jid*'s call has ended, on its thread or the loop."""
         if task.lost:
             end = _late(task._t)
-            # As a task of the worker's: this must not wait for the send
-            with contextlib.suppress(RuntimeError):  # the worker is ending
-                self._me.spawn(_areport, self._events, jid, end.result, end.error)
+            report = (_areport, self._events, jid, end.result, end.error)
+            ending = contextlib.suppress(RuntimeError)  # the worker is
+            # As a task of the worker's, not the job's: this must not wait for
+            # the send
+            with _watched_by(None), _asking_as(None), ending:
+                self._me.spawn(*report, target=Target.LOCAL)
 
     def finish(self, jid: int) -> None:
         with self._lock:
@@ -156,15 +163,16 @@ class _SyncJobs:
 
     def start(self, job: Job) -> None:
         """Start *job* as a task; one the runtime refuses fails with why."""
-        jid, fn, args, own, name = job
-        if _async_callable(fn):  # A policy's lane, not the function's
+        jid = job.id
+        if _async_callable(job.fn):  # A policy's lane, not the function's
             self._start_followed(job)
             return
         with self._lock:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            task = self._running.spawn(jid, self._call, (jid, fn, args), own, name)
+            args = (jid, job.fn, job.args)
+            task = self._running.spawn(job._replace(fn=self._call, args=args))
         except Exception as e:
             self._drop(jid, e)
             return
@@ -198,30 +206,23 @@ class _SyncJobs:
     def _start_followed(self, job: Job) -> None:
         """Start *job*, a coroutine function's, through a follower on the
         loop, which runs it as itself and reports its outcome."""
-        jid = job[0]
+        jid = job.id
         with self._lock:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            this_task().spawn(self._follow, *job)
+            this_task().spawn(self._follow, job, target=Target.LOCAL)
         except Exception as e:
             self._drop(jid, e)
 
     @uninterrupted
-    async def _follow(
-        self,
-        jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        own: str | None,
-        name: str | None,
-    ) -> None:
-        """Job *jid*'s follower, on the loop: run it and report its outcome,
+    async def _follow(self, job: Job) -> None:
+        """*job*'s follower, on the loop: run it and report its outcome,
         unless the job was dropped before."""
-        if not self._claim(jid):
+        if not self._claim(job.id):
             return
         try:
-            await _run_job((jid, fn, args, own, name), self._events, self._running)
+            await _run_job(job, self._events, self._running)
         finally:  # Its own cancel too: the job is counted as ended
             self._reported()
 
@@ -312,7 +313,9 @@ def _serve(
     runners = _Runners(me, async_lane, events, running, ended)
     runners.start(async_slots)
     # Its end comes on *ended* too, even if its stop came before its call
-    controller = me.spawn(_control, control, running, sync, done=ended)
+    controller = me.spawn(
+        _control, control, running, sync, done=ended, target=Target.LOCAL
+    )
     events.send((READY, wid))
     return _wait_for(ended, runners, me.stop, controller.id, sync)
 
@@ -380,7 +383,7 @@ class _Runners:
     def _add(self) -> None:
         self.count += 1
         self._idle += 1
-        self._me.spawn(self._run, done=self._ended)
+        self._me.spawn(self._run, done=self._ended, target=Target.LOCAL)
 
     @uninterrupted
     async def _run(self) -> None:
@@ -403,9 +406,9 @@ class _Runners:
 async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
     """Spawn *job*'s call as a task, await it and report its outcome, or that
     it was lost: its call runs on then, its outcome reported if it ends."""
-    jid = job[0]
+    jid = job.id
     try:
-        task = running.spawn(*job)
+        task = running.spawn(job)
     except Exception as e:  # The runtime refused it
         await _areport(events, jid, None, e)
         return

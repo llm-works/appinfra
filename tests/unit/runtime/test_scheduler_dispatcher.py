@@ -26,6 +26,7 @@ def job(jid: int, *, nested: bool = False) -> _Job:
         lg_suffix=None,
         name=None,
         nested=nested,
+        scope=None,
     )
     made.handle = MagicMock()
     return made

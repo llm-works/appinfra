@@ -65,8 +65,8 @@ def _wait_of(watcher: Watcher) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _watched_by(watcher: Watcher) -> Iterator[None]:
-    """A task spawned in the block is watched by *watcher*."""
+def _watched_by(watcher: Watcher | None) -> Iterator[None]:
+    """A task spawned in the block is watched by *watcher*, by nothing if None."""
     token = _watcher.set(watcher)
     try:
         yield

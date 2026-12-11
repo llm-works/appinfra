@@ -84,6 +84,7 @@ class Scope:
         # a close, so the close sees every task. The spawner must not wait
         self._gate = threading.Lock()
         self._closed = False  # under the gate
+        self._killed = False  # set as the close kills what is left
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
@@ -99,6 +100,12 @@ class Scope:
     def _base(self) -> Spawner:
         """What spawns its tasks, under every scope it is nested in."""
         return self._on._base() if isinstance(self._on, Scope) else self._on
+
+    def _default_name(self) -> str | None:
+        """The name of a task spawned in it without one, as _hold() gives it."""
+        if self._name is not None or not isinstance(self._on, Scope):
+            return self._name
+        return self._on._default_name()
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -136,23 +143,38 @@ class Scope:
         task_id: int | None = None,
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*: the
-        scope, or one nested in it. *task_id*: as _Runtime._spawn_for()."""
+        scope, or one nested in it. The rest: as SpawnsFor._spawn_for()."""
+        on = self._base()
+
+        def spawn(name: str | None) -> Task:
+            if isinstance(on, SpawnsFor):
+                call = (fn, args, name, done, target, derive_lg, task_id)
+                return on._spawn_for(spawner, *call)
+            # A caller's own: it takes no task id, and binds its own tasks
+            return on.spawn(
+                fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
+            )
+
+        return self._hold(spawn, name)
+
+    def _hold(
+        self,
+        spawn: Callable[[str | None], Task],
+        name: str | None,
+        *,
+        running: bool = False,
+    ) -> Task:
+        """Have *spawn* spawn a task, its name *name* or the scope's, and hold
+        it, in every scope this one is nested in too. With *running* it runs
+        already: one that comes too late is cancelled, not refused."""
         with self._gate:
-            if self._closed:
-                raise RuntimeError("the scope is closed: it takes no more tasks")
-            if self._owner is not None and self._owner.stop.is_set():
-                raise StoppedError(
-                    "the scope's owner is stopped: it takes no more tasks"
-                )
+            if not running:
+                self._check_open()
             name = name or self._name
-            if isinstance(self._on, SpawnsFor):
-                task = self._on._spawn_for(
-                    spawner, fn, args, name, done, target, derive_lg, task_id
-                )
-            else:  # a caller's own: it takes no task id, and binds its own tasks
-                task = self._on.spawn(
-                    fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-                )
+            if isinstance(self._on, Scope):
+                task = self._on._hold(spawn, name, running=running)
+            else:
+                task = spawn(name)
             with self._lock:
                 self._live[task.id] = task
                 if self._owner is not None and self._unwatch is None:
@@ -160,10 +182,23 @@ class Scope:
         # Dropped once marked ended, not as it ends: a close in between still
         # joins it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        # A stop meanwhile. Once it is in _live: one set later finds it there
-        if self._owner is not None and self._owner.stop.is_set():
+        # A stop meanwhile. Once it is in _live: one set later finds it there.
+        # One held running once the close has killed: no kill comes after
+        if self._killed:
+            task.kill()
+        elif self._closed or self._is_owner_stopped():
             task.cancel()
         return task
+
+    def _check_open(self) -> None:
+        """Refuse a spawn once the scope is closing, or its owner was stopped."""
+        if self._closed:
+            raise RuntimeError("the scope is closed: it takes no more tasks")
+        if self._is_owner_stopped():
+            raise StoppedError("the scope's owner is stopped: it takes no more tasks")
+
+    def _is_owner_stopped(self) -> bool:
+        return self._owner is not None and self._owner.stop.is_set()
 
     def _owner_stopped(self) -> None:
         """rt-io: the owner was stopped, or has ended: cancel every task."""
@@ -190,7 +225,13 @@ class Scope:
             )
         if tasks and timeout != 0:
             check_off_io("Scope.close()")
-        return all(task.join(_left(deadline)) for task in tasks)
+        while tasks:
+            if not all(task.join(_left(deadline)) for task in tasks):
+                return False
+            # Those a worker had spawned by then, told of meanwhile: ahead of
+            # the end of the task that spawned each
+            tasks = self.tasks
+        return True
 
     async def aclose(self, timeout: float | None = None) -> bool:
         """close(), on any event loop, which runs meanwhile. A cancel of the
@@ -255,7 +296,10 @@ class Scope:
         self, tasks: tuple[Task, ...], deadline: float | None, kill_left: bool
     ) -> bool:
         """True once each of *tasks* has ended, False at *deadline*."""
-        ended = all([await task.ajoin(_left(deadline)) for task in tasks])
+        ended = True
+        while tasks and ended:
+            ended = all([await task.ajoin(_left(deadline)) for task in tasks])
+            tasks = self.tasks  # as in close()
         if kill_left and not ended:
             self._kill_the_rest()
         return ended
@@ -286,6 +330,7 @@ class Scope:
         """Kill each task still running past the close; one lost by it, as a
         thread is, has ended, and is dropped as any ended task. An interrupt
         one's end function raises is raised once all are killed."""
+        self._killed = True  # before the tasks are read: one held later sees it
         interrupt: BaseException | None = None
         for task in self.tasks:
             try:

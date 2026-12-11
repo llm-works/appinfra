@@ -21,6 +21,7 @@ from typing import Any
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
+from ..core.child import Asker
 from ..core.loop import was_killed
 from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
@@ -59,8 +60,8 @@ class _RuntimeClosingError(Exception):
 
 
 class _Queue:
-    """The jobs of a lane no worker has, in the order they came: those another
-    job spawned, which alone take a slot given back, and the others."""
+    """The jobs of a lane no worker has, in the order they came: the nested
+    ones, which alone take a slot given back, and the others."""
 
     def __init__(self) -> None:
         self._nested: deque[_Job] = deque()
@@ -108,7 +109,7 @@ class _Worker:
         self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)  # the slots taken
         self.lent = dict.fromkeys(Lane, 0)  # those given back by jobs that wait
-        # Its jobs that no other job spawned, those that wait included
+        # Its jobs that are not nested, those that wait included
         self.outside = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
         # Those of its jobs that wait for a job they spawned: they take no slot
@@ -120,8 +121,8 @@ class _Worker:
         self.idle_since: float | None = None
 
     def load(self, *, lent: bool = True) -> WorkerLoad:
-        """Its load; unless *lent*, a slot given back by a job no other job
-        spawned counts as taken, so that those never outnumber the slots."""
+        """Its load; unless *lent*, a slot given back by a job that is not
+        nested counts as taken, so that those never outnumber the slots."""
         running = dict(self.running)
         if not lent:
             running = {n: max(taken, self.outside[n]) for n, taken in running.items()}
@@ -568,7 +569,7 @@ class Dispatcher:
             self._finish(job, None, e)
             return
         try:
-            w.send(job.lane, (job.id, fn, args, job.lg_suffix, job.name))
+            w.send(job.lane, _sent(job, fn, args))
         except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:
@@ -821,6 +822,22 @@ async def _until_ended(
             await asyncio.shield(future)
         except asyncio.CancelledError:
             on_cancel()
+
+
+def _sent(job: _Job, fn: Callable[..., Any], args: tuple[Any, ...]) -> Job:
+    """*job* as its worker gets it, calling *fn* with *args*, its copies."""
+    asker = None
+    if job.scope is not None:
+        assert job.task_id is not None  # set as its handle is made
+        asker = Asker(job.task_id, job.scope.name)
+    return Job(
+        id=job.id,
+        fn=fn,
+        args=args,
+        lg_suffix=job.lg_suffix,
+        name=job.name,
+        asker=asker,
+    )
 
 
 def _task_ids(jobs: Iterable[_Job]) -> list[int]:

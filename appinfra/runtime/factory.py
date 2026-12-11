@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Any
 
 from ..log import Logger, LoggerFactory
 from .config import Config
 from .core.runtime import Runtime
+from .scheduler import Scheduler
 
 DEFAULT = "default"
 _NO_CONFIG: Mapping[str, Any] = MappingProxyType({})
@@ -52,10 +53,17 @@ class Factory:
             raise KeyError(f"no runtime {name!r} in the section; it has {known}")
         return Config.from_config(self._section[name] or {})
 
-    def create(self, name: str = DEFAULT) -> Runtime:
+    def create(
+        self,
+        name: str = DEFAULT,
+        *,
+        make_spawner: Callable[[Runtime], Scheduler] | None = None,
+    ) -> Runtime:
         """A runtime, not started, configured as the one named *name*.
 
-        It logs as runtime, or runtime/<name>. Raises as config()."""
+        It logs as runtime, or runtime/<name>. *make_spawner*: as Runtime's.
+        Raises as config()."""
         config = self.config(name)
         tags = ["runtime"] if name == DEFAULT else ["runtime", name]
-        return Runtime(LoggerFactory.derive(self._lg, tags), config)
+        lg = LoggerFactory.derive(self._lg, tags)
+        return Runtime(lg, config, make_spawner=make_spawner)

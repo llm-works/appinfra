@@ -81,6 +81,7 @@ def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
         lg_suffix=None,
         name=None,
         nested=False,
+        scope=None,
     )
 
 
@@ -323,8 +324,10 @@ class TestPlacement:
         assert sched.spawn(PidCallable()).wait(DUE) != os.getpid()
 
     def test_a_job_its_worker_refuses_fails_and_the_worker_goes_on(
-        self, rt: Runtime
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        check = "appinfra.runtime.scheduler.scheduler._check_has_result"
+        monkeypatch.setattr(check, lambda fn: None)  # Private: else refused here
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(TypeError, match="async generator"):
             sched.spawn(ticks).wait(DUE)
@@ -1707,7 +1710,7 @@ class TestRefused:
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, _, (sent,), _, _) = control.recv(timeout=0)
+        _, (_, _, (sent,), *_) = control.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1727,7 +1730,7 @@ class TestRefused:
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, sent, _, _, _) = control.recv(timeout=0)
+        _, (_, sent, *_) = control.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 

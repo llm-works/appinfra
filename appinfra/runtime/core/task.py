@@ -69,7 +69,8 @@ class SpawnsFor(Spawner, Protocol):
         derive_lg: str | None,
         task_id: int | None = None,
     ) -> Task:
-        """spawn(), for a task that spawns through *spawner*, with the id *task_id*."""
+        """spawn(), for a task that spawns through *spawner*, with the id
+        *task_id*."""
         ...
 
 
@@ -115,7 +116,8 @@ class TaskContext:
         is in the Scope this task is in, if any. In a process task's child a
         LOCAL task runs there and stops with the process task; a GLOBAL or
         ISOLATED one is spawned by the main runtime, and runs on once the
-        child ends unless spawned through a Scope made there.
+        child ends unless spawned through a Scope made there. With no target
+        it is LOCAL, or GLOBAL if the runtime has a spawner.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn(), or

@@ -125,7 +125,7 @@ class Workers:
         derive_lg: str | None = None,
     ) -> Task:
         """As _spawn_for(). Called by nothing: with it Workers is a SpawnsFor,
-        which Runtime._ask_spawn() checks before it spawns through one."""
+        which Runtime._places() checks before it spawns through one."""
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 
     def _spawn_for(
@@ -190,7 +190,8 @@ class Stub:
         options = (name, None, Target.ISOLATED, name)
         self.task = on._spawn_for(self._workers, serve, call, *options)
         try:
-            rt.spawn(self._pump, name=f"{name}-stub").detach()
+            pump = rt.spawn(self._pump, name=f"{name}-stub", target=Target.LOCAL)
+            pump.detach()
         except BaseException:
             self.task.kill()
             raise

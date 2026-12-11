@@ -105,6 +105,7 @@ class _ProcessTask(_Task):
         "_told",
         "_link_ended",
         "_exited",
+        "nested",
     )
 
     kind = TaskKind.PROCESS
@@ -152,9 +153,9 @@ class _ProcessTask(_Task):
         # has been sent its Stop, or has ended and gets none
         self._crossing: Crossing | None = None
         self._told = False
-        # rt-io's: the link has ended; the child has exited
-        self._link_ended = False
-        self._exited = False
+        # rt-io's: the link has ended; the child has exited; and one of a
+        # Scheduler's jobs asked for it, itself or through another process task
+        self._link_ended = self._exited = self.nested = False
 
     def launch(self) -> None:
         """Start the thread that starts the child."""
