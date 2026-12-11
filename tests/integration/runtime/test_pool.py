@@ -26,6 +26,8 @@ from appinfra.runtime import (
     TaskKind,
     this_task,
 )
+from appinfra.runtime.core.process import _ProcessTask
+from appinfra.runtime.core.thread import _ThreadTask
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 
@@ -186,6 +188,40 @@ class TestPending:
         with pytest.raises(StoppedError):
             task.wait(0)
         assert not called.is_set()
+
+    @pytest.mark.parametrize("target", [Target.LOCAL, Target.ISOLATED])
+    @pytest.mark.parametrize("ending", ["reached", "killed", "shutdown"])
+    def test_one_stopped_is_discarded_not_launched(
+        self, monkeypatch: pytest.MonkeyPatch, target: Target, ending: str
+    ) -> None:
+        """Its stop set, a pending task ends where it is: no thread or child
+        is started for it."""
+        rt = Runtime(quiet_lg())
+        rt.start()
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        launched: list[int] = []
+        kind = _ProcessTask if target is Target.ISOLATED else _ThreadTask
+        launch = kind.launch
+
+        def counted(t: Any) -> None:
+            launched.append(t.id)
+            launch(t)
+
+        monkeypatch.setattr(kind, "launch", counted)  # Private: what starts it
+        tasks = [pool.spawn(os.getpid, target=target) for _ in range(3)]
+        if ending == "reached":
+            for task in tasks:
+                task.cancel()
+            first.cancel()
+        elif ending == "killed":
+            for task in tasks:
+                task.kill()
+        rt.shutdown(DUE)
+        for task in tasks:
+            with pytest.raises(StoppedError):
+                task.wait(0)
+        assert launched == []
 
     def test_one_that_fails_to_launch_ends_with_the_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch

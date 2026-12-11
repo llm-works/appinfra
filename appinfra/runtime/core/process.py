@@ -171,6 +171,12 @@ class _ProcessTask(_Task):
         )
         self._starter.start()
 
+    def discard(self) -> None:
+        """_Task.discard(): end here, with neither starter nor child."""
+        self._take_call()
+        self.stopped = True
+        self._complete()
+
     def cancel(self) -> None:
         """Set the task's stop and tell the child, which cancels its own tasks."""
         self.stop.set()

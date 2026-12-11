@@ -73,6 +73,12 @@ class _ThreadTask(_Task):
             # back to it: it keeps nothing of the task or the call
             del self, fn, args
 
+    def discard(self) -> None:
+        """_Task.discard(): end here, with no thread started."""
+        self._take_call()
+        self.stopped = True
+        self._end()
+
     def cancel(self) -> None:
         """Set the task's stop; the function sees it and returns."""
         self.stop.set()

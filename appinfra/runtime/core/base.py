@@ -249,26 +249,44 @@ class _Runtime:
             t.acceptance = None
 
     def _launch_pending(self, t: _Task) -> bool:
-        """Launch *t* if it is pending; False if it is not. One that fails to
-        launch ends with its error. Never raises: a gate calls it."""
+        """Launch *t* if it is pending, or discard it if its stop is set;
+        False if it is not pending. One that fails to launch ends with its
+        error. Never raises: a gate calls it."""
         with self._lock:
             if self._pending.pop(t.id, None) is not t:
                 return False
-            # Placed now, unless it ends without its call
-            if t.accepted_at_spawn and not t.stop.is_set():
-                t.accept()
-            try:
-                self._launch(t)
-                return True
-            except Exception as e:
-                error = e
-        t._raised(error)
-        t._end()
+            error: Exception | None = None
+            if not t.stop.is_set():
+                if t.accepted_at_spawn:  # placed now
+                    t.accept()
+                try:
+                    self._launch(t)
+                    return True
+                except Exception as e:
+                    error = e
+        # Not under the lock: the end is reported here
+        if error is None:
+            self._discard(t)
+        else:
+            t._raised(error)
+            t._end()
         return True
 
+    def _discard(self, t: _Task) -> None:
+        """End *t*, never launched, its stop set, without its call."""
+        try:
+            t.discard()
+        except Exception as e:  # as a loop that has stopped refuses it
+            self._lg.warning(
+                "discard of a pending task failed",
+                extra={"task_id": t.id, "exception": e},
+            )
+            t.stopped = True
+            t._end()
+
     def _end_pending(self, tasks: list[_Task]) -> list[_Task]:
-        """Launch those of *tasks* still pending, each with its stop set, so
-        that it ends without its call; returns them."""
+        """Discard those of *tasks* still pending, each with its stop set:
+        each ends without its call; returns them."""
         ended = []
         for t in tasks:
             if t.id in self._pending:  # read unlocked: _launch_pending() decides

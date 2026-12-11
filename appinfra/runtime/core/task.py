@@ -703,6 +703,12 @@ class _Task(ABC):
     def launch(self) -> None:
         """Start the call; called once, by the runtime."""
 
+    def discard(self) -> None:
+        """In place of launch(), for a task never launched whose stop is set:
+        end it as stopped, without its call. Here, launch(), which a kind
+        whose launch starts a thread overrides."""
+        self.launch()
+
     @abstractmethod
     def cancel(self) -> None:
         """Set the task's stop and, on the loop, cancel it; returns at once."""
