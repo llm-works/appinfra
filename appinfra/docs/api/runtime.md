@@ -686,8 +686,9 @@ for another that needs one. Once every slot is held by such a task, none frees.
 
 - **`Pool`**: tasks that spawn into the pool they run in, and wait for what they spawned, need a
   limit above the number that can wait at once, or a pool of their own for the tasks they spawn.
-  What they spawned stays pending for good otherwise. A `Scope` on a pool counts here: what its
-  tasks spawn through `this_task()` goes through the pool too
+  What they spawned stays pending for good otherwise. What a task spawns through `this_task()`
+  takes no slot, also in a `Scope` on the pool: only a spawn handed to the pool, or to the
+  scope by name, `scope.spawn()`, does
 - **`Scheduler`**: a task that waits for a task it spawned there
   [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Three waits,
   of which the first two keep the slot, need more slots than there are tasks in them at once:
@@ -1080,8 +1081,9 @@ def serve(listener: Listener) -> None:
 - a `Pool` bounds a scope from in front of it, `Pool(scope, 8).spawn(handle, conn)`, or from below
   it, `Scope(pool)`, where one pool can bound several scopes. A task past the limit is in the
   scope as it is spawned, pending; the close cancels it with the rest, and it ends as the slot
-  reaches it. In front, what the tasks spawn through `this_task()` is in the scope but takes no
-  slot; below, it goes through the pool too
+  reaches it. Either way the pool bounds what is handed to it: what the tasks spawn through
+  `this_task()` is in the scope, and takes no slot. A `scope.spawn()` from one of its tasks
+  goes through the pool, as from anywhere
 - a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
   task cannot wait for itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
@@ -1130,6 +1132,11 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 - the pool bounds the task it spawns, not what that one spawns: `this_task().spawn()` in it
   goes to its spawner directly
 - one pool bounds several [scopes](#scope) as the spawner of each, `Scope(pool)`
+- the pending tasks are held in memory, as many as are spawned: nothing slows the caller. For
+  backpressure, wait for each task's slot before spawning the next, `task.wait_accepted()`, or
+  `await task.accepted` in a coroutine: the caller then runs at most one task ahead of the limit.
+  A pool's limit bounds anything only below what its spawner runs at once: a `Scheduler` with
+  fewer slots accepts fewer
 - the function may be a plain one, a coroutine function, or run in a process of its own,
   whatever the spawner takes
 - a task holds its slot until it has ended, however it ends. The slot comes back as the runtime

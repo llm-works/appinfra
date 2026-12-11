@@ -26,6 +26,7 @@ from .core.task import (
 )
 from .deadline import _deadline, _left
 from .errors import StoppedError
+from .pool import Pool
 
 
 class Scope:
@@ -136,7 +137,27 @@ class Scope:
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*: the
         scope, or one nested in it. The rest: as SpawnsFor._spawn_for()."""
-        on = self._base()
+        call = (fn, args, name, done, target, derive_lg, task_id)
+        return self._spawn_on(self._base(), spawner, call)
+
+    def _spawn_nested(
+        self,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+    ) -> Task:
+        """this_task().spawn() in one of its tasks: held as the scope's, and
+        spawned past a Pool under it, which bounds only what is handed to it."""
+        call = (fn, args, name, done, target, derive_lg, None)
+        return self._spawn_on(_past_pools(self._base()), self, call)
+
+    def _spawn_on(self, on: Spawner, spawner: Spawner, call: tuple[Any, ...]) -> Task:
+        """Have *on* spawn *call*, _spawn_for()'s, for a task that spawns
+        through *spawner*, and hold it."""
+        fn, args, name, done, target, derive_lg, task_id = call
 
         def spawn(name: str | None) -> Task:
             if isinstance(on, SpawnsFor):
@@ -342,3 +363,12 @@ class Scope:
             if not self._live and self._unwatch is not None:
                 self._unwatch()
                 self._unwatch = None
+
+
+def _past_pools(on: Spawner) -> Spawner:
+    """*on*, or what the Pools it is in front of spawn on."""
+    while isinstance(on, Pool):
+        on = on._spawner
+        if isinstance(on, TaskContext) and on._spawner is not None:
+            on = on._spawner
+    return on

@@ -223,6 +223,22 @@ class TestPending:
                 task.wait(0)
         assert launched == []
 
+    def test_one_whose_discard_fails_still_ends_stopped(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As a stopped loop refuses a task: the runtime ends it itself."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        task = pool.spawn(double, 21).cancel()
+
+        def refuses(_: Any) -> None:
+            raise RuntimeError("cannot discard")
+
+        monkeypatch.setattr(_ThreadTask, "discard", refuses)  # Private
+        first.cancel()
+        with pytest.raises(StoppedError):
+            task.wait(DUE)
+
     def test_one_that_fails_to_launch_ends_with_the_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:

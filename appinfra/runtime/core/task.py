@@ -38,7 +38,7 @@ class Target(enum.StrEnum):
 
 class Spawner(Protocol):
     """What can spawn tasks, and nothing else: a Runtime, this_task(), a
-    Scheduler or a Scope."""
+    Scheduler, a Scope, a Pool or a Group."""
 
     def spawn(
         self,
@@ -56,7 +56,7 @@ class Spawner(Protocol):
 @runtime_checkable
 class SpawnsFor(Spawner, Protocol):
     """A Spawner a task's own spawn() goes through, which takes the task's
-    id: the runtimes, a Scope or a Scheduler."""
+    id: the runtimes, a Scope, a Scheduler or a Pool."""
 
     def _spawn_for(
         self,
@@ -127,6 +127,11 @@ class TaskContext:
         """
         if self._spawner is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
+        # In a Scope's task: held by the scope, past a Pool under it
+        nested = getattr(self._spawner, "_spawn_nested", None)
+        if nested is not None:
+            spawned: Task = nested(fn, args, name, done, target, derive_lg)
+            return spawned
         return self._spawner.spawn(
             fn,
             *args,

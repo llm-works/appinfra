@@ -755,6 +755,63 @@ class TestPool:
             late.wait(0)
         assert not called.is_set()
 
+    def test_on_a_pool_on_a_scheduler_close_ends_a_pending_job(
+        self, rt: Runtime
+    ) -> None:
+        """rt <- scheduler <- pool <- scope: the pending job is the scope's as it
+        is spawned, never reaches a worker, and ends as the close cancels it."""
+        scope = Scope(Pool(Scheduler(rt), 1))
+        entered: Chan[bool] = Chan(None)
+        job = scope.spawn(parked_on, entered)
+        assert entered.recv(DUE)
+        late = scope.spawn(fails)
+        with pytest.raises(TimeoutError):
+            late.wait_accepted(0)  # pending: no worker has it
+        assert scope.tasks == (job, late)
+        assert scope.close(DUE)
+        assert job.wait(0) is True
+        with pytest.raises(StoppedError):
+            late.wait(0)
+
+    def test_what_its_tasks_spawn_takes_no_slot_of_the_pool_below(
+        self, rt: Runtime
+    ) -> None:
+        """The pool bounds what is handed to it: the scope's tasks, not what
+        those spawn, which is in the scope all the same. Both holding a slot,
+        each parent's child runs."""
+        both = threading.Barrier(2)
+
+        def parent() -> tuple[bool, bool]:
+            both.wait(DUE)
+            checked = threading.Event()
+            child = this_task().spawn(checked.wait, DUE)
+            held = child in scope.tasks  # running until checked
+            checked.set()
+            return held, child.wait(DUE)
+
+        scope = Scope(Pool(rt, 2))
+        parents = [scope.spawn(parent) for _ in range(2)]
+        assert [p.wait(DUE) for p in parents] == [(True, True), (True, True)]
+        assert scope.close(DUE)
+
+    def test_one_of_its_tasks_spawning_on_it_by_name_goes_through_the_pool(
+        self, rt: Runtime
+    ) -> None:
+        """scope.spawn() hands the task to the scope, from anywhere: its one
+        slot held by the caller, the task is pending."""
+
+        def parent() -> bool:
+            child = scope.spawn(int, 1)
+            try:
+                child.wait_accepted(0)
+            except TimeoutError:
+                return True
+            return False
+
+        scope = Scope(Pool(rt, 1))
+        assert scope.spawn(parent).wait(DUE) is True
+        assert scope.close(DUE)
+
     def test_one_pool_bounds_several_scopes_each_owning_its_tasks(
         self, rt: Runtime
     ) -> None:

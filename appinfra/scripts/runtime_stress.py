@@ -51,6 +51,7 @@ from appinfra.app.tools.base import Tool, ToolConfig  # noqa: E402
 from appinfra.log import LogConfig, Logger, LoggerFactory  # noqa: E402
 from appinfra.runtime import (  # noqa: E402
     Chan,
+    Pool,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -399,6 +400,77 @@ class Nested(_Stress):
             return how if _every_slot_free(sched) else f"{_STUCK}: a slot"
 
 
+# -- pool: tasks of a Scope and a Pool that wait for tasks they spawn ----------
+
+# Seconds a round's trees, which only spawn and wait, have to end
+_DUE_POOLED = 1.0
+
+
+def _fanned(seed: int, depth: int) -> list[tuple[Callable[..., Any], int]]:
+    """What the task of a pooled tree made from *seed*, *depth* above its
+    leaves, spawns: the same each time."""
+    if not depth:
+        return []
+    rng = random.Random(seed)
+    fns = rng.choices((_pooled, _apooled), k=rng.randint(1, 2))
+    return [(fn, rng.getrandbits(32)) for fn in fns]
+
+
+def _pooled_size(seed: int, depth: int) -> int:
+    """How many tasks the pooled tree made from *seed* has."""
+    return 1 + sum(_pooled_size(s, depth - 1) for _, s in _fanned(seed, depth))
+
+
+def _pooled(seed: int, depth: int) -> int:
+    """A task of a tree, on a thread: spawn those below through this_task()
+    and wait for each, until stopped; returns how many there were."""
+    me = this_task()
+    subs = [me.spawn(fn, s, depth - 1) for fn, s in _fanned(seed, depth)]
+    for sub in subs:
+        sub.join(stop=me.stop)
+    return 1 + sum(sub.wait(0) for sub in subs)
+
+
+async def _apooled(seed: int, depth: int) -> int:
+    """_pooled(), a coroutine."""
+    subs = [this_task().spawn(fn, s, depth - 1) for fn, s in _fanned(seed, depth)]
+    return 1 + sum([await sub for sub in subs])
+
+
+class Pooled(_Stress):
+    """Trees of tasks spawned through a Pool of few slots and a Scope, the
+    Pool in front of it or below, each task waiting for those it spawned.
+    What a task spawns through this_task() takes no slot: were it to, the
+    tasks that wait would come to hold every slot, and nothing would end."""
+
+    name = "pool"
+    help_text = "tasks of a scope and a pool that wait for tasks they spawn"
+    rounds = 100
+
+    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """Up to four trees; they all end, or the round is stuck."""
+        limit, below = rng.randint(1, 3), rng.random() < 0.5
+        layout = "pool below" if below else "pool in front"
+        seeds = [rng.getrandbits(32) for _ in range(rng.randint(1, 4))]
+        with _running(lg) as rt:
+            scope = Scope(Pool(rt, limit)) if below else Scope(rt)
+            spawner = scope if below else Pool(scope, limit)
+            roots = [
+                spawner.spawn(rng.choice((_pooled, _apooled)), s, 2) for s in seeds
+            ]
+            deadline = time.monotonic() + _DUE_POOLED
+            ended = all(
+                root.join(max(0.0, deadline - time.monotonic())) for root in roots
+            )
+            if not scope.close(_DUE):  # a stuck round's tasks: stopped here
+                return f"{_STUCK}: the close, {layout}"
+            if not ended:
+                return f"{_STUCK}: {layout}"
+            if [root.wait(0) for root in roots] != [_pooled_size(s, 2) for s in seeds]:
+                return f"{_UNEXPECTED} tasks are missing"
+            return layout
+
+
 # -- chan: processes that send to each other both ways -------------------------
 
 # How many values each sends, and the bytes of one: with the largest, what is
@@ -616,7 +688,7 @@ class Shutdown(_Stress):
         return "shut down twice" if twice else "shut down"
 
 
-_COMMANDS: tuple[type[_Stress], ...] = (ThreadStop, Nested, Chans, Shutdown)
+_COMMANDS: tuple[type[_Stress], ...] = (ThreadStop, Nested, Pooled, Chans, Shutdown)
 
 
 class All(_Stress):
@@ -639,8 +711,8 @@ class Deadlocks(All):
     """Run the commands whose tasks wait for each other."""
 
     name = "deadlocks"
-    help_text = "nested, chan and shutdown: tasks that wait for each other"
-    commands = (Nested, Chans, Shutdown)
+    help_text = "nested, pool, chan and shutdown: tasks that wait for each other"
+    commands = (Nested, Pooled, Chans, Shutdown)
 
 
 # The commands that run others
