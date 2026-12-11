@@ -131,8 +131,9 @@ class _Runtime:
 
         Args:
             done: A channel the task's TaskDone is sent on; detaches the task.
-            target: LOCAL if None; GLOBAL is the same. ISOLATED calls *fn* in a
-                child process: arguments and outcome are pickled.
+            target: None and GLOBAL leave the place to the runtime's spawner,
+                and are LOCAL without one. ISOLATED calls *fn* in a child
+                process: arguments and outcome are pickled.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:
@@ -151,9 +152,11 @@ class _Runtime:
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
+        nested: bool = False,
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*.
-        *task_id* is its id if not None: one no other task has."""
+        *task_id* is its id if not None: one no other task has. *nested* is
+        a Scheduler's to act on."""
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
@@ -687,6 +690,10 @@ class _Runtime:
             RuntimeError: If called in a coroutine, on any event loop.
         """
         _check_may_wait("shutdown")
+        self._shut_down(timeout)
+
+    def _shut_down(self, timeout: float | None = None) -> None:
+        """shutdown(), also where it would block an event loop."""
         if timeout is None:
             timeout = self._config.stop_timeout
         if timeout < 0:

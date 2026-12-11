@@ -81,6 +81,7 @@ def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
         lg_suffix=None,
         name=None,
         nested=False,
+        scoped=False,
     )
 
 
@@ -1707,7 +1708,7 @@ class TestRefused:
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, _, (sent,), _, _) = control.recv(timeout=0)
+        _, (_, _, (sent,), *_) = control.recv(timeout=0)
         assert sent == [1, 2]
         assert sent is not items
 
@@ -1727,7 +1728,7 @@ class TestRefused:
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, sent, _, _, _) = control.recv(timeout=0)
+        _, (_, sent, *_) = control.recv(timeout=0)
         assert sent.args == ([1, 2],)
         assert sent.args[0] is not items
 

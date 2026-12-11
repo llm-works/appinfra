@@ -138,9 +138,11 @@ class Workers:
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
+        nested: bool = False,
     ) -> Task:
         """rt-io: spawn what the scheduler's process asked for, its worker."""
-        # *spawner* is not used: a worker spawns through the scheduler
+        # *spawner* is not used: a worker spawns through the scheduler. Nor
+        # *nested*: a worker is no job
         call = (fn, args, name, done, target, derive_lg, task_id)
         task = self._rt._spawn_for(self._sched, *call)
         with self._lock:
@@ -190,7 +192,8 @@ class Stub:
         options = (name, None, Target.ISOLATED, name)
         self.task = on._spawn_for(self._workers, serve, call, *options)
         try:
-            rt.spawn(self._pump, name=f"{name}-stub").detach()
+            pump = rt.spawn(self._pump, name=f"{name}-stub", target=Target.LOCAL)
+            pump.detach()
         except BaseException:
             self.task.kill()
             raise

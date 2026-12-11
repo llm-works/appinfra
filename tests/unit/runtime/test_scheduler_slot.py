@@ -13,7 +13,7 @@ from appinfra.runtime.waits import _wait_of
 def told() -> tuple[Slot, list[bool]]:
     """A slot, and what it has told: True as it was given back."""
     says: list[bool] = []
-    return Slot(says.append), says
+    return Slot(says.append, scoped=False), says
 
 
 class TestSlot:
@@ -76,7 +76,7 @@ class TestSlot:
                 slot.wait_ended()
                 assert says == [True]
 
-        slot = Slot(tell)
+        slot = Slot(tell, scoped=False)
         slot.wait_began()
         slot.task_spawned()
         assert says == [True, False]

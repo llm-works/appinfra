@@ -68,8 +68,26 @@ class SpawnsFor(Spawner, Protocol):
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
+        nested: bool = False,
     ) -> Task:
-        """spawn(), for a task that spawns through *spawner*, with the id *task_id*."""
+        """spawn(), for a task that spawns through *spawner*, with the id
+        *task_id*; *nested*, for a job of the Scheduler it goes to."""
+        ...
+
+
+@runtime_checkable
+class Holds(Spawner, Protocol):
+    """A Spawner that holds its tasks and what they spawn: a Scope."""
+
+    def _hold(
+        self,
+        spawn: Callable[[str | None], Task],
+        name: str | None,
+        *,
+        running: bool = False,
+    ) -> Task:
+        """Hold the task *spawn* makes, given its name; with *running*, one
+        that runs already, and is stopped if it comes too late."""
         ...
 
 
@@ -115,7 +133,8 @@ class TaskContext:
         is in the Scope this task is in, if any. In a process task's child a
         LOCAL task runs there and stops with the process task; a GLOBAL or
         ISOLATED one is spawned by the main runtime, and runs on once the
-        child ends unless spawned through a Scope made there.
+        child ends unless spawned through a Scope made there. With no target
+        it is LOCAL, or GLOBAL if the runtime has a spawner.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn(), or

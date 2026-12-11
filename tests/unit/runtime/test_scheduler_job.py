@@ -36,6 +36,7 @@ def job_on(arg: Any) -> _Job:
         lg_suffix=None,
         name="render",
         nested=False,
+        scoped=False,
     )
 
 

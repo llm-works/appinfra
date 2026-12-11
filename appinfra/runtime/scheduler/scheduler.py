@@ -17,6 +17,7 @@ from typing import Any
 
 from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
+from ..chan.link import describe
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
@@ -140,7 +141,7 @@ class Scheduler(Task):
             worker=self._worker,
         )
         call, ended = _its_call(dispatcher, kind)
-        return dispatcher, on.spawn(call, name=name), ended
+        return dispatcher, on.spawn(call, name=name, target=Target.LOCAL), ended
 
     def spawn(
         self,
@@ -178,15 +179,15 @@ class Scheduler(Task):
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
+        nested: bool = False,
     ) -> Task:
-        """spawn(); a spawn from a worker gives its Task's id as *task_id*."""
-        # *spawner* is not used: the Task here spawns nothing, its call does in a worker
-        if self._stopped():
-            raise NotRunningError(STOPPED)
+        """spawn(); *nested*, for one of its own jobs."""
+        self._check_running()
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
+        scoped = isinstance(spawner, Scope)
         job = _Job(
             jid,
             fn,
@@ -195,12 +196,13 @@ class Scheduler(Task):
             isolated=isolated,
             lg_suffix=suffix,
             name=_task_name(name),
-            # Only a spawn from a worker, another job's, comes with an id
-            nested=task_id is not None,
+            nested=nested,
+            scoped=scoped,
         )
-        # No call of its own here: a handle, which submits the job as an event
+        # No call of its own here: a handle, which submits the job as an event.
+        # Bound to the Scope it is in, for Runtime._scope_of() to find
         make = functools.partial(_JobTask, rt.lg, self._events, job)
-        task = rt._admit(make, task_id, done, rt)
+        task = rt._admit(make, task_id, done, spawner if scoped else rt)
         task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
 
@@ -215,6 +217,15 @@ class Scheduler(Task):
         """The tasks waiting and the live workers, as its task saw them last;
         in a process of its own, empty once that process has ended."""
         return self._dispatcher.snapshot
+
+    def _check_running(self) -> None:
+        """NotRunningError once the scheduler shut down, or was told to stop,
+        from what it failed with if it has."""
+        if self._stopped():
+            error = self._t.exception
+            # In the message too: an error's cause does not cross to a child
+            why = STOPPED if error is None else f"{STOPPED}: {describe(error)}"
+            raise NotRunningError(why) from error
 
     def _stopped(self) -> bool:
         """True once the scheduler shut down, or was told to stop."""

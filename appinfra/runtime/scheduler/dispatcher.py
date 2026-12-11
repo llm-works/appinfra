@@ -568,7 +568,8 @@ class Dispatcher:
             self._finish(job, None, e)
             return
         try:
-            w.send(job.lane, (job.id, fn, args, job.lg_suffix, job.name))
+            carried = (job.lg_suffix, job.name, job.task_id, job.scoped)
+            w.send(job.lane, (job.id, fn, args, *carried))
         except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:

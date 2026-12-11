@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ....log import Logger
-from ....runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
+from ....runtime import Chan, Runtime, StoppedError, Target, Task, TaskDone, this_task
 from ....runtime.core.task import _current_stop
 from ..errors import StartError, StartTimeoutError
 
@@ -108,7 +108,9 @@ class Supervisor:
                 raise StartError(f"{self._name}: stopped while starting")
             self._port = event
             name = f"{self._name}-runs"
-            self._watcher = self._rt.spawn(self._watch, events, name=name)
+            self._watcher = self._rt.spawn(
+                self._watch, events, name=name, target=Target.LOCAL
+            )
 
     def wait(self) -> None:
         """Wait until no run will start again.

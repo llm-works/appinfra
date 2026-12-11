@@ -64,6 +64,7 @@ class _Job:
         "lg_suffix",
         "name",
         "nested",
+        "scoped",
         "task_id",
         "handle",
         "worker",
@@ -81,6 +82,7 @@ class _Job:
         lg_suffix: str | None,
         name: str | None,
         nested: bool,
+        scoped: bool,
     ) -> None:
         self.id = jid  # the scheduler's own: its Task's is task_id
         self.fn = fn
@@ -90,6 +92,7 @@ class _Job:
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
         self.nested = nested  # spawned in a worker, by another job
+        self.scoped = scoped  # its Task is in a Scope
         # Its Task's handle and id, set as the handle is made: what ends with
         # the job's outcome, and what the scheduler logs it by
         self.handle: Settles | None = None
