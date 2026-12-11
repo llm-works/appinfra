@@ -24,7 +24,6 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerLane,
-    SchedulerLoad,
     SchedulerPolicy,
     StoppedError,
     StopSignal,
@@ -49,17 +48,9 @@ def rt() -> Iterator[Runtime]:
     runtime.shutdown(timeout=DUE)
 
 
-class OneAtATime(SchedulerPolicy):
-    """Places a job on a worker that runs none: a second job waits, unplaced."""
-
-    def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
-        idle = [w for w in load.shared if w.ready and w.busy == 0]
-        return idle[0].id if idle else None
-
-
 def one_at_a_time(rt: Runtime, kind: TaskKind) -> Scheduler:
-    """One worker that runs one job; a second one waits in the queue."""
-    return Scheduler(rt, OneAtATime(max_workers=1, sync_slots=2), kind=kind)
+    """One worker that runs one sync job; a second one waits in the queue."""
+    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
 
 
 # -- what the tasks call: module level, so a child imports them ----------------

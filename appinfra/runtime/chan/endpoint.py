@@ -51,6 +51,7 @@ from .waiter import (
     Waiter,
     apark,
     check_off_io,
+    is_brief,
     park,
 )
 
@@ -146,9 +147,9 @@ class Endpoint:
         waiter = ThreadWaiter()
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)
-        park(waiter, leave, None, stop)
+        park(waiter, leave, None, stop, answered=_answered_soon(op, timeout))
         if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
-            park(waiter, leave, None, None)
+            park(waiter, leave, None, None, answered=True)
         return self._kept(pending)
 
     async def acall(
@@ -163,10 +164,10 @@ class Endpoint:
         waiter = LoopWaiter(asyncio.get_running_loop())
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)
-        await apark(waiter, leave, None, stop)
+        await apark(waiter, leave, None, stop, answered=_answered_soon(op, timeout))
         if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
             waiter.rearm()
-            await apark(waiter, leave, None, None)
+            await apark(waiter, leave, None, None, answered=True)
         return self._kept(pending)  # no await before: no cancel between
 
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
@@ -184,10 +185,11 @@ class Endpoint:
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
         """call() without waiting for the Result; nothing once the link is closed."""
         data = self._codec.encode(args)
-        with self._lock:
-            if self._closed:
-                return
-            call_id = next(self._ids)  # no pending call: _settle() drops it
+        # Without the lock: a garbage collection may call this as its thread
+        # holds it. next() is atomic
+        if self._closed:
+            return
+        call_id = next(self._ids)  # no pending call: _settle() drops it
         self._post(Call(call_id, object_id, op, data, None))
 
     def send_control(self, frame: Control) -> None:
@@ -422,6 +424,11 @@ class Endpoint:
         self._end()
         self._link_ended.set()
         self._controls.link_ended()
+
+
+def _answered_soon(op: str, timeout: float | None) -> bool:
+    """Whether a home answers such a call soon, ready or not: it times it."""
+    return op == "len" or is_brief(timeout)
 
 
 def _outcome(answer: Decoded) -> Any:

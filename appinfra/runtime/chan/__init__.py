@@ -28,7 +28,9 @@ both, and the latest value of a state."""
 # Leaves, under which no other lock is taken but IO's through a post:
 # _Sink._lock, _ChildControls._lock, LinkCodec._lock, _ANSWERING and _once()'s.
 # core/task.py's _ACCEPTING, which rt-io takes as a task is accepted, is one
-# too: nothing is called while it is held.
+# too: nothing is called while it is held. So is Slot._lock, of
+# scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under
+# it. It is reentrant, as a garbage collection may take it where it is held.
 # ThreadWaiter._lock is not a mutex: it parks its thread, and wake() releases it.
 
 from .chan import Chan, Reply

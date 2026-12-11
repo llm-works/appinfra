@@ -5,16 +5,17 @@
 
 """
 Stress appinfra.runtime on this Python version: each command repeats one
-scenario at random timings and checks that it always ends, stopped where it
-watches its stop, and the stop back in time. A command exits 1 if a round went
-wrong; a round that hangs ends the script with every thread's stack. ``all``
-runs every command, and is the command when none is named. Its progress is
-logged at debug, the default level; at info, a result line for each command is
-all it prints, with a warning for each round that went wrong.
+scenario at random timings and checks that it always ends: that nothing
+deadlocks. A command exits 1 if a round went wrong. A round that gets stuck
+prints every thread's stack, its processes' included, and one that hangs ends
+the script so. ``deadlocks`` runs the commands whose tasks wait for each
+other; ``all`` runs every one, and is the command when none is named. Its
+progress is logged at debug, the default level; at info, a result line for
+each command is all it prints, with a warning for each round that went wrong.
 
     runtime_stress.py
-    runtime_stress.py -n 10000
-    runtime_stress.py -l info thread -n 10000 -s 7
+    runtime_stress.py -l info deadlocks
+    runtime_stress.py -l info nested -n 1000 -s 7
 
 See runtime_stress_all.sh for every supported Python version.
 """
@@ -22,12 +23,18 @@ See runtime_stress_all.sh for every supported Python version.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import faulthandler
+import multiprocessing
+import os
 import platform
 import random
+import signal
 import sys
+import threading
 import time
 from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -43,17 +50,32 @@ from appinfra.app import AppBuilder  # noqa: E402
 from appinfra.app.tools.base import Tool, ToolConfig  # noqa: E402
 from appinfra.log import LogConfig, Logger, LoggerFactory  # noqa: E402
 from appinfra.runtime import (  # noqa: E402
+    Chan,
     Runtime,
+    Scheduler,
+    SchedulerPolicy,
+    Scope,
     StoppedError,
+    Target,
     Task,
+    TaskKind,
     this_task,
 )
 
 # Seconds a stop has to come back, whatever it stops
 _DUE = 5.0
 
+# Seconds the tasks of a round have to end, where they start processes
+_DUE_PROCESSES = 20.0
+
 # Seconds one round may take before the script is taken for hung
 _HUNG = 60.0
+
+# Has a process of a round print its threads' stacks
+_SHOW_STACKS = signal.SIGUSR1
+
+# Seconds the processes have to print them
+_SHOWN = 1.0
 
 # How a round that went wrong is reported
 _STUCK = "stuck"
@@ -83,23 +105,97 @@ def _steps(rng: random.Random) -> int:
     return rng.randrange(200, 4000)
 
 
+def _prepare_process() -> None:
+    """Set up the script's process, and each child as it imports the script."""
+    # Threads take turns every 5 ms by default: longer than a round's task
+    # spins, so the thread that stops it would get its turn after the end
+    sys.setswitchinterval(0.00002)
+    faulthandler.register(_SHOW_STACKS)
+
+
+def _show_stacks() -> None:
+    """Print the stack of every thread, here and in each child process."""
+    print("stacks of the main process:", file=sys.stderr, flush=True)
+    faulthandler.dump_traceback()
+    for child in multiprocessing.active_children():
+        print(f"stacks of {child.name}:", file=sys.stderr, flush=True)
+        # ValueError: it has ended, and the runtime closed it
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            if pid := child.ident:
+                os.kill(pid, _SHOW_STACKS)
+        time.sleep(_SHOWN)
+
+
+def _hung() -> None:
+    """End the script, a round of which hangs."""
+    try:
+        _show_stacks()
+    finally:
+        os._exit(1)
+
+
+@contextlib.contextmanager
+def _watched() -> Iterator[None]:
+    """End the script if the block, a round, takes _HUNG seconds."""
+    watchdog = threading.Timer(_HUNG, _hung)
+    watchdog.daemon = True
+    watchdog.start()
+    # Where that thread cannot run: whatever hangs holds the GIL
+    faulthandler.dump_traceback_later(_HUNG + 10, exit=True)
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _all_end(tasks: Iterable[Task], due: float) -> bool:
+    """Whether each of *tasks* ends within *due* seconds; the stacks are shown
+    if not."""
+    deadline = time.monotonic() + due
+    if all(task.join(max(0.0, deadline - time.monotonic())) for task in tasks):
+        return True
+    _show_stacks()
+    return False
+
+
 def _ended(task: Task) -> str:
     """How *task* ended, waited for up to _DUE seconds."""
+    if not _all_end([task], _DUE):
+        return _STUCK
     try:
-        task.wait(_DUE)
+        task.wait(0)
     except StoppedError:
         return "stopped"
-    except TimeoutError:
-        return _STUCK
     return "returned"
 
 
+@contextlib.contextmanager
+def _running(lg: Logger) -> Iterator[Runtime]:
+    """A runtime for a round, shut down after it."""
+    rt = Runtime(lg)
+    rt.start()
+    try:
+        yield rt
+    finally:
+        rt.shutdown(_DUE)
+
+
+def _positive(text: str) -> int:
+    """The number *text* gives, 1 or more."""
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, not {number}")
+    return number
+
+
 class _Stress(Tool):
-    """A command: one scenario, repeated. A subclass gives its name, its help
-    and one round."""
+    """A command: one scenario, repeated. A subclass gives its name, its help,
+    how many rounds it runs by default, and one round."""
 
     name = ""
     help_text = ""
+    rounds = 3000
 
     def __init__(self, parent: Any = None) -> None:
         """Initialize tool."""
@@ -107,15 +203,20 @@ class _Stress(Tool):
 
     def add_args(self, parser: argparse.ArgumentParser) -> None:
         """The rounds to run and the seed of their timings."""
-        parser.add_argument("-n", "--rounds", type=int, default=3000)
+        parser.add_argument(
+            "-n", "--rounds", type=_positive, help="default: the command's"
+        )
         parser.add_argument("-s", "--seed", type=int, default=1)
 
     def run(self, **kwargs: Any) -> int:
         """Run the rounds and print how they ended; 1 if one went wrong."""
         return self.stress(self.lg, self.args.rounds, self.args.seed)
 
-    def stress(self, lg: Logger, rounds: int, seed: int) -> int:
-        """Run *rounds* rounds and print how they ended; 1 if one went wrong."""
+    def stress(self, lg: Logger, rounds: int | None, seed: int) -> int:
+        """Run *rounds* rounds, the command's if None, and print how they
+        ended; 1 if one went wrong."""
+        if rounds is None:
+            rounds = self.rounds
         python = f"{platform.python_implementation()} {platform.python_version()}"
         run = {"command": self.name, "python": python, "rounds": rounds, "seed": seed}
         lg.debug("stressing", extra=run)
@@ -140,15 +241,21 @@ class _Stress(Tool):
             "/stressed", LogConfig.from_params(level="error")
         )
         for n in range(rounds):
-            faulthandler.dump_traceback_later(_HUNG, exit=True)
-            end = self.round(quiet, rng, n)
+            with _watched():
+                end = self._end_of_round(quiet, rng, n)
             ends[end] += 1
             if end.startswith(_WRONG):
                 lg.warning("round went wrong", extra={"round": n, "end": end})
             if (n + 1) % max(rounds // 10, 1) == 0:
                 lg.debug("progress", extra={"command": self.name, "rounds": n + 1})
-        faulthandler.cancel_dump_traceback_later()
         return ends
+
+    def _end_of_round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """round(), and what it raised if it did."""
+        try:
+            return self.round(lg, rng, n)
+        except Exception as e:
+            return f"{_UNEXPECTED} {e!r}"
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
         """Run round *n*; how it ended."""
@@ -173,22 +280,371 @@ class ThreadStop(_Stress):
         return _UNEXPECTED + " lost" if task.lost else end
 
 
-_COMMANDS: tuple[type[_Stress], ...] = (ThreadStop,)
+# -- nested: tasks of a Scheduler that wait for tasks they spawn ---------------
+
+# How deep a tree of tasks is: up to 3 spawned by each, 40 in all
+_DEPTH = 3
+
+# Where a task of a tree runs, and how often
+_TARGETS = {Target.GLOBAL: 20, Target.LOCAL: 4, Target.ISOLATED: 1}
+
+# One task of a tree: its function, the arguments and its target
+_Node = tuple[Callable[..., Any], tuple[int, int], Target]
+
+
+def _below(seed: int, depth: int) -> list[_Node]:
+    """What the task of a tree made from *seed*, *depth* above its leaves,
+    spawns: the same each time."""
+    if not depth:
+        return []
+    rng = random.Random(seed)
+    targets = rng.choices(list(_TARGETS), list(_TARGETS.values()), k=rng.randint(1, 3))
+    return [
+        (rng.choice((_tree, _atree)), (rng.getrandbits(32), depth - 1), target)
+        for target in targets
+    ]
+
+
+def _size(seed: int, depth: int) -> int:
+    """How many tasks the tree made from *seed* has."""
+    return 1 + sum(_size(*args) for _, args, _ in _below(seed, depth))
+
+
+def _tree(seed: int, depth: int) -> int:
+    """A task of a tree, on a thread: spawn those below and wait for each;
+    returns how many there were, itself included."""
+    below = _below(seed, depth)
+    subs = [this_task().spawn(fn, *args, target=at) for fn, args, at in below]
+    if seed % 2:
+        subs.reverse()
+    if seed % 3 == 0:
+        for sub in subs:
+            sub.wait_accepted()
+    return 1 + sum(sub.wait() for sub in subs)
+
+
+async def _atree(seed: int, depth: int) -> int:
+    """_tree(), a coroutine."""
+    below = _below(seed, depth)
+    subs = [this_task().spawn(fn, *args, target=at) for fn, args, at in below]
+    if seed % 2:
+        subs.reverse()
+    if seed % 3 == 0:
+        for sub in subs:
+            await sub.accepted
+    return 1 + sum([await sub for sub in subs])
+
+
+def _dies() -> None:
+    """End the worker process this runs in."""
+    os._exit(3)
+
+
+def _disturb(rng: random.Random, sched: Scheduler, roots: list[Task]) -> str:
+    """Leave the trees under *roots* alone, or cancel or kill one, or the
+    worker of some of their tasks; returns which."""
+    how = rng.choice(("left alone", "cancelled", "killed", "worker died"))
+    if how == "left alone":
+        return how
+    time.sleep(rng.random() * 0.2)  # most of it, the first worker is starting
+    if how == "cancelled":
+        rng.choice(roots).cancel()
+    elif how == "killed":
+        rng.choice(roots).kill()
+    else:
+        roots.append(sched.spawn(_dies))
+    return how
+
+
+def _every_slot_free(sched: Scheduler) -> bool:
+    """Whether the scheduler's workers come to hold no task, nor a slot."""
+    deadline = time.monotonic() + _DUE_PROCESSES
+    while True:
+        load = sched.load()
+        held = [n for w in load.workers for n in w.running.values()]
+        idle = all(w.idle_since is not None for w in load.workers if w.ready)
+        if idle and not any(held) and not any(load.queued.values()):
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.002)
+
+
+class Nested(_Stress):
+    """Trees of tasks on a Scheduler with few slots, each task waiting for
+    those it spawned: some left alone, some disturbed."""
+
+    name = "nested"
+    help_text = "tasks of a scheduler that wait for tasks they spawn"
+    rounds = 200
+
+    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """Up to four trees; they all end, and leave every slot free."""
+        policy = SchedulerPolicy(
+            max_workers=rng.randint(1, 3),
+            sync_slots=rng.randint(1, 2),
+            async_slots=rng.randint(1, 2),
+        )
+        seeds = [rng.getrandbits(32) for _ in range(rng.randint(1, 4))]
+        with _running(lg) as rt:
+            sched = Scheduler(rt, policy, kind=rng.choice(list(TaskKind)))
+            roots = [sched.spawn(rng.choice((_tree, _atree)), s, _DEPTH) for s in seeds]
+            how = _disturb(rng, sched, roots)
+            if not _all_end(roots, _DUE_PROCESSES):
+                return _STUCK
+            if how == "left alone":
+                sizes = [root.wait(0) for root in roots]
+                if sizes != [_size(seed, _DEPTH) for seed in seeds]:
+                    return f"{_UNEXPECTED} tasks are missing"
+            return how if _every_slot_free(sched) else f"{_STUCK}: a slot"
+
+
+# -- chan: processes that send to each other both ways -------------------------
+
+# How many values each sends, and the bytes of one: with the largest, what is
+# on its way does not fit a pipe
+_VALUES = 30
+_BYTES = (0, 100, 300_000)
+
+# A value: its number, its bytes, and a Chan its receiver answers on if it is
+# one the sender waits for
+_Value = tuple[int, bytes, "Chan[int] | None"]
+
+
+def _value(rng: random.Random, n: int) -> _Value:
+    """Value *n*, one in three to be answered."""
+    reply = Chan[int](1) if rng.random() < 0.3 else None
+    return n, bytes(rng.choice(_BYTES)), reply
+
+
+def _sends(seed: int, out: Chan[_Value]) -> None:
+    """Send every value, waiting for the answers."""
+    rng, stop = random.Random(seed), this_task().stop
+    for n in range(_VALUES):
+        value = _value(rng, n)
+        out.send(value, stop=stop)
+        if value[2] is not None:
+            value[2].recv(stop=stop)
+
+
+async def _asends(seed: int, out: Chan[_Value]) -> None:
+    """_sends(), a coroutine."""
+    rng, stop = random.Random(seed), this_task().stop
+    for n in range(_VALUES):
+        value = _value(rng, n)
+        await out.asend(value, stop=stop)
+        if value[2] is not None:
+            await value[2].arecv(stop=stop)
+
+
+def _receives(into: Chan[_Value]) -> list[int]:
+    """The numbers of the values received, each answered."""
+    numbers, stop = [], this_task().stop
+    for _ in range(_VALUES):
+        n, _, reply = into.recv(stop=stop)
+        if reply is not None:
+            reply.send(n, stop=stop)
+        numbers.append(n)
+    return numbers
+
+
+async def _areceives(into: Chan[_Value]) -> list[int]:
+    """_receives(), a coroutine."""
+    numbers, stop = [], this_task().stop
+    for _ in range(_VALUES):
+        n, _, reply = await into.arecv(stop=stop)
+        if reply is not None:
+            await reply.asend(n, stop=stop)
+        numbers.append(n)
+    return numbers
+
+
+def _peer(seed: int, out: Chan[_Value], into: Chan[_Value]) -> bool:
+    """Send on *out* and receive on *into* at once; whether the values came
+    in order."""
+    rng = random.Random(seed)
+    with Scope(this_task()) as scope:
+        sending = scope.spawn(rng.choice((_sends, _asends)), seed, out)
+        receiving = scope.spawn(rng.choice((_receives, _areceives)), into)
+        sending.wait()
+        return bool(receiving.wait() == list(range(_VALUES)))
+
+
+def _interrupt(rng: random.Random, chans: list[Any], peers: list[Task]) -> str:
+    """Leave *peers* alone, or stop them as they send; returns how."""
+    how = rng.choice(("left alone", "closed", "cancelled", "killed"))
+    if how == "left alone":
+        return how
+    time.sleep(rng.random() * 0.2)  # most of it, the processes are starting
+    if how == "closed":
+        for chan in chans:
+            chan.close()
+    elif how == "killed":
+        rng.choice(peers[1:]).kill()
+    for peer in peers:  # one whose other side is gone waits for good
+        peer.cancel()
+    return how
+
+
+class Chans(_Stress):
+    """Two or three processes in a ring, each sending to the next over a
+    small Chan and receiving from the last: some interrupted."""
+
+    name = "chan"
+    help_text = "processes that send to each other both ways"
+    rounds = 200
+
+    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """One ring, this process in it; every task of it ends."""
+        count = rng.randint(2, 3)
+        chans = [Chan[_Value](rng.randint(0, 2)) for _ in range(count)]
+        with _running(lg) as rt:
+            peers = [
+                rt.spawn(
+                    _peer,
+                    rng.getrandbits(32),
+                    chans[i],
+                    chans[i - 1],
+                    target=Target.ISOLATED if i else Target.LOCAL,
+                )
+                for i in range(count)
+            ]
+            how = _interrupt(rng, chans, peers)
+            if not _all_end(peers, _DUE_PROCESSES):
+                return _STUCK
+            if how == "left alone" and not all(peer.wait(0) for peer in peers):
+                return f"{_UNEXPECTED} values out of order"
+            return how
+
+
+# -- shutdown: a runtime or a Scope closed as its tasks spawn and wait ---------
+
+
+def _moves(chan: Chan[int]) -> None:
+    """Send and receive until stopped."""
+    stop = this_task().stop
+    with contextlib.suppress(StoppedError):
+        while not stop.is_set():
+            chan.send(0, stop=stop)
+            chan.recv(stop=stop)
+
+
+async def _amoves(chan: Chan[int]) -> None:
+    """_moves(), a coroutine."""
+    stop = this_task().stop
+    with contextlib.suppress(StoppedError):
+        while not stop.is_set():
+            await chan.asend(0, stop=stop)
+            await chan.arecv(stop=stop)
+
+
+def _spawns(seed: int, chan: Chan[int]) -> None:
+    """Spawn tasks until refused, then wait for them all."""
+    rng, me = random.Random(seed), this_task()
+    subs: list[Task] = []
+    with contextlib.suppress(StoppedError, RuntimeError):  # the spawn's refusals
+        while len(subs) < 20:
+            subs.append(me.spawn(rng.choice((_moves, _amoves)), chan))
+            time.sleep(rng.random() * 0.0002)
+    for sub in subs:
+        sub.join()
+
+
+async def _aspawns(seed: int, chan: Chan[int]) -> None:
+    """_spawns(), a coroutine."""
+    rng, me = random.Random(seed), this_task()
+    subs: list[Task] = []
+    with contextlib.suppress(StoppedError, RuntimeError):  # the spawn's refusals
+        while len(subs) < 20:
+            subs.append(me.spawn(rng.choice((_moves, _amoves)), chan))
+            await chan.arecv(stop=me.stop)
+    for sub in subs:
+        await sub.ajoin()
+
+
+class Shutdown(_Stress):
+    """Shut a runtime down, or close a Scope of it, as their tasks spawn, send
+    and wait; one round in eight has processes."""
+
+    name = "shutdown"
+    help_text = "a runtime or a scope closed as its tasks spawn and wait"
+    rounds = 1000
+
+    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """One runtime, closed by one thread or two at once."""
+        with _running(lg) as rt:
+            scope = Scope(rt) if rng.random() < 0.5 else None
+            tasks = self._spawned(rt, scope or rt, rng, processes=n % 8 == 0)
+            if scope is not None and not scope.close(_DUE_PROCESSES):
+                _show_stacks()
+                return _STUCK
+            return self._shut_down(rt, tasks, rng.random() < 0.5)
+
+    def _spawned(
+        self, rt: Runtime, on: Runtime | Scope, rng: random.Random, processes: bool
+    ) -> list[Task]:
+        """The tasks of a round, spawned through *on*, a moment ago."""
+        chan = Chan[int](rng.randint(0, 2))
+        calls = [_spawns, _aspawns, _moves, _amoves]
+        rng.shuffle(calls)
+        tasks = []
+        for call in calls:
+            args = (chan,) if call in (_moves, _amoves) else (rng.getrandbits(32), chan)
+            tasks.append(on.spawn(call, *args))
+        if processes:
+            seed = rng.getrandbits(32)
+            tasks.append(on.spawn(_spawns, seed, chan, target=Target.ISOLATED))
+            scope = on if isinstance(on, Scope) else None
+            sched = Scheduler(rt, scope=scope, kind=rng.choice(list(TaskKind)))
+            tasks += [sched, sched.spawn(_tree, seed, _DEPTH)]
+        time.sleep(rng.random() * (0.3 if processes else 0.003))
+        return tasks
+
+    def _shut_down(self, rt: Runtime, tasks: list[Task], twice: bool) -> str:
+        """Shut *rt* down, from another thread at the same time if *twice*."""
+        begun = time.monotonic()
+        other = threading.Thread(target=rt.shutdown, args=(_DUE_PROCESSES,))
+        if twice:
+            other.start()
+        rt.shutdown(_DUE_PROCESSES)
+        if twice:
+            other.join()
+        if time.monotonic() - begun >= _DUE_PROCESSES:
+            return _STUCK
+        if any(task.alive() or task.lost for task in tasks):
+            return f"{_UNEXPECTED} a task left"
+        return "shut down twice" if twice else "shut down"
+
+
+_COMMANDS: tuple[type[_Stress], ...] = (ThreadStop, Nested, Chans, Shutdown)
 
 
 class All(_Stress):
-    """Run every command with the same rounds and seed."""
+    """Run every command, with the same seed, and the same rounds if given."""
 
     name = "all"
     help_text = "every command"
+    commands = _COMMANDS
 
     def run(self, **kwargs: Any) -> int:
         """Run each command; 1 if a round of any went wrong."""
+        rounds, seed = self.args.rounds, self.args.seed
         results = [
-            command(self).stress(self.lg, self.args.rounds, self.args.seed)
-            for command in _COMMANDS
+            command(self).stress(self.lg, rounds, seed) for command in self.commands
         ]
         return max(results)
+
+
+class Deadlocks(All):
+    """Run the commands whose tasks wait for each other."""
+
+    name = "deadlocks"
+    help_text = "nested, chan and shutdown: tasks that wait for each other"
+    commands = (Nested, Chans, Shutdown)
+
+
+# The commands that run others
+_GROUPS: tuple[type[All], ...] = (Deadlocks, All)
 
 
 def _app() -> Any:
@@ -197,7 +653,7 @@ def _app() -> Any:
         "Repeat a runtime scenario at random timings; every round must end"
     )
     tools = tools.logging(level="debug").cli(log_level=True, quiet=True).tools
-    for command in (*_COMMANDS, All):
+    for command in (*_COMMANDS, *_GROUPS):
         tools = tools.with_tool(command())
     return tools.done().build()
 
@@ -205,7 +661,7 @@ def _app() -> Any:
 def _with_command(args: list[str]) -> list[str]:
     """*args*, with ``all`` put in where no command is named: before the
     first of a command's own options, which follow it."""
-    names = {command.name for command in (*_COMMANDS, All)}
+    names = {command.name for command in (*_COMMANDS, *_GROUPS)}
     if names & set(args) or {"-h", "--help"} & set(args):
         return args
     own = [i for i, arg in enumerate(args) if arg in _OWN_OPTIONS]
@@ -213,9 +669,9 @@ def _with_command(args: list[str]) -> list[str]:
     return [*args[:at], All.name, *args[at:]]
 
 
+if __name__ in ("__main__", "__mp_main__"):  # the latter: in a child process
+    _prepare_process()
+
 if __name__ == "__main__":
     sys.argv[1:] = _with_command(sys.argv[1:])
-    # Threads take turns every 5 ms by default: longer than a round's task
-    # spins, so the thread that stops it would get its turn after the end
-    sys.setswitchinterval(0.00002)
     sys.exit(_app().main())

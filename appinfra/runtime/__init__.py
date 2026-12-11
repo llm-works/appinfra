@@ -28,7 +28,6 @@ from .core.task import (
 )
 from .core.uninterrupted import uninterrupted
 from .errors import (
-    NoSlotError,
     NotRunningError,
     ProcessExitError,
     StoppedError,
@@ -70,7 +69,6 @@ __all__ = [
     "Scope",
     "StopSignal",
     "WorkerLoad",
-    "NoSlotError",
     "NotRunningError",
     "ProcessExitError",
     "Spawner",

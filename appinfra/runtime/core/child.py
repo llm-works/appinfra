@@ -16,6 +16,7 @@ from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
 from ..stop import StopSignal
+from ..waits import _current_watcher
 from .args import _check_has_result, _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .ids import TaskIds
@@ -64,10 +65,15 @@ class _InChildRuntime(_Runtime):
         # stands in for the function until _task_for() makes its handle
         call: Any = packed(fn, args, owned=spawner is not self)
         try:
-            return super()._spawn_for(spawner, call, (), *options)
+            task = super()._spawn_for(spawner, call, (), *options)
         except BaseException:
             call.unsent()
             raise
+        watcher = _current_watcher()
+        if watcher is not None:
+            watcher.task_spawned()
+            task._when_ended(watcher.task_ended)
+        return task
 
     def _task_for(
         self,

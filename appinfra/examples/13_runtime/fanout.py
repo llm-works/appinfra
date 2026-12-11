@@ -17,9 +17,9 @@ once while the coroutine waits. Watch htop while it runs.
     python fanout.py -n 24 -s 10   # 24 cores, for longer
     python fanout.py -l trace      # every decision, on runtime/sched
 
-The scheduler takes as many tasks as it has slots for and refuses one more,
-so it is given a worker per task here. A function spawned in a worker is
-defined at module level, as its worker finds it in this module by name.
+The scheduler is given a worker per task here, so that none waits for one. A
+function spawned in a worker is defined at module level, as its worker finds
+it in this module by name.
 """
 
 import os

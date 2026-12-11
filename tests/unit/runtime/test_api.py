@@ -42,7 +42,6 @@ def test_the_runtime_exports_its_api() -> None:
         "Group",
         "Latest",
         "Lazy",
-        "NoSlotError",
         "NotRunningError",
         "Pool",
         "Promise",

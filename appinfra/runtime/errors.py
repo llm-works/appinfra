@@ -16,11 +16,6 @@ class NotRunningError(RuntimeError):
     """spawn() on a runtime not started yet, shutting down, or shut down."""
 
 
-class NoSlotError(RuntimeError):
-    """spawn() on a Scheduler whose slots for the task are all taken: it holds
-    no task it has no slot for. A Pool in front of it waits for one."""
-
-
 class ProcessExitError(Exception):
     """A task's process exited without reporting how its call ended.
 

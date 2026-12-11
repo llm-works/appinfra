@@ -26,7 +26,6 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Config,
-    NoSlotError,
     NotRunningError,
     Pool,
     ProcessExitError,
@@ -71,18 +70,23 @@ def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(**kwargs))
 
 
-class OneAtATime(SchedulerPolicy):
-    """Places a job on a worker that runs none: with a slot to spare, a second
-    job is taken and waits in the queue."""
-
-    def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
-        idle = [w for w in load.shared if w.ready and w.busy == 0]
-        return idle[0].id if idle else None
+def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
+    """A call of *fn* as a Scheduler carries it. Private."""
+    return _Job(
+        1,
+        fn,
+        args,
+        lane=SchedulerLane.SYNC,
+        isolated=False,
+        lg_suffix=None,
+        name=None,
+        nested=False,
+    )
 
 
 def one_at_a_time(rt: Runtime) -> Scheduler:
-    """One worker that runs one job; a second one waits in the queue."""
-    return Scheduler(rt, OneAtATime(max_workers=1, sync_slots=2))
+    """One worker that runs one sync job; a second one waits in the queue."""
+    return scheduler(rt, max_workers=1)
 
 
 # -- jobs: module level, so a worker imports them -----------------------------
@@ -345,33 +349,19 @@ class TestPlacement:
         for t in tasks:
             t.wait(DUE)
 
-    def test_a_job_with_a_slot_waits_for_a_worker_to_take_it(self, rt: Runtime) -> None:
+    def test_jobs_past_every_slot_wait_for_one(self, rt: Runtime) -> None:
+        """One worker with one sync slot: every job is taken, and those past
+        the slot wait their turn; an async one has slots of its own."""
         sched = one_at_a_time(rt)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         first = sched.spawn(held, report, gate)
         drain(report, 1)
-        second = sched.spawn(pid)
-        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
-        gate.close()
-        assert second.wait(DUE) == first.wait(DUE)
-
-    def test_a_job_is_refused_while_every_slot_is_taken(self, rt: Runtime) -> None:
-        """One worker with one sync slot: a second job is refused, not held,
-        an async one has slots of its own, and the slot is free again once
-        the first job has ended."""
-        sched = scheduler(rt, max_workers=1)
-        report: Chan[int] = Chan(None)
-        gate: Chan[None] = Chan(0)
-        first = sched.spawn(held, report, gate)
-        drain(report, 1)
-        with pytest.raises(NoSlotError, match="1 sync slots are all taken"):
-            sched.spawn(pid)
+        waiting = [sched.spawn(pid) for _ in range(5)]
+        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 5)
         assert sched.spawn(apid).wait(DUE)
         gate.close()
-        first.wait(DUE)
-        until(lambda: sched._taken[SchedulerLane.SYNC] == 0)  # Private: its count
-        assert sched.spawn(pid).wait(DUE)
+        assert {t.wait(DUE) for t in waiting} == {first.wait(DUE)}
 
     def test_an_isolated_job_takes_no_slot(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
@@ -383,10 +373,14 @@ class TestPlacement:
         gate.close()
         first.wait(DUE)
 
-    def test_a_pool_in_front_waits_for_the_slot(self, rt: Runtime) -> None:
-        sched = scheduler(rt, max_workers=1)
-        pool = Pool(sched, limit=1)
-        tasks = [pool.spawn(pid) for _ in range(5)]
+    def test_a_pool_in_front_gets_its_slot_back(self, rt: Runtime) -> None:
+        """Its spawn() waits for the one slot, as each job before has it."""
+        pool = Pool(scheduler(rt, max_workers=1), limit=1)
+
+        def five() -> list[Task]:
+            return [pool.spawn(pid) for _ in range(5)]
+
+        tasks = rt.spawn(five).wait(DUE)  # a task: spawn() takes no timeout
         assert len({t.wait(DUE) for t in tasks}) == 1
 
 
@@ -1463,13 +1457,13 @@ class TestStop:
         down with, as those no worker had: not with a stop."""
         armed = threading.Event()
 
-        class FailsPlacingOnceArmed(OneAtATime):
+        class FailsPlacingOnceArmed(SchedulerPolicy):
             def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
                 if armed.is_set():
                     raise ValueError("place failed")
                 return super().place(lane, load)
 
-        sched = Scheduler(rt, FailsPlacingOnceArmed(max_workers=1, sync_slots=3))
+        sched = Scheduler(rt, FailsPlacingOnceArmed(max_workers=1))
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         try:
@@ -1709,9 +1703,7 @@ class TestRefused:
             0, MagicMock(), Chan(0), control, {}, None
         )
         items = [1, 2]
-        job = _Job(
-            1, identity, (items,), SchedulerLane.SYNC, False, None, None
-        )  # Private
+        job = sync_job(identity, items)
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle
@@ -1731,7 +1723,7 @@ class TestRefused:
         )
         items = [1, 2]
         fn = functools.partial(identity, items)
-        job = _Job(1, fn, (), SchedulerLane.SYNC, False, None, None)
+        job = sync_job(fn)
         job.handle = MagicMock()  # what its Task is: told once the job is placed
         sched._dispatcher._send(job, worker)  # Private
         items.append(threading.Lock())  # after dispatch: it would not pickle

@@ -17,13 +17,21 @@ import time
 from collections.abc import Callable
 
 from appinfra.log import Logger, LoggingBuilder
-from appinfra.runtime import Factory, Pool, Scheduler, SchedulerPolicy, this_task
+from appinfra.runtime import (
+    Chan,
+    Factory,
+    Scheduler,
+    SchedulerPolicy,
+    Target,
+    this_task,
+)
 from tests.helpers.perf import RATE_SHARE, rates_over
 
 FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
 WORKERS = 8 if FULL else 2
 JOBS = 20_000 if FULL else 2_000
 RECORDS = 20_000 if FULL else 5_000
+VALUES = 20_000 if FULL else 2_000
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 60.0
@@ -54,6 +62,37 @@ def chatty(records: int) -> int:
     return records
 
 
+def sends(values: Chan[int]) -> None:
+    for i in range(VALUES):
+        values.send(i, timeout=DUE)
+
+
+def sends_to(handed: Chan[Chan[int]]) -> None:
+    """sends(), on the Chan another job hands over."""
+    sends(handed.recv(timeout=DUE))
+
+
+def receives(values: Chan[int]) -> float:
+    """Values received per second, once the first has come."""
+    values.recv(timeout=DUE)
+    start = time.monotonic()
+    for _ in range(VALUES - 1):
+        values.recv(timeout=DUE)
+    return (VALUES - 1) / (time.monotonic() - start)
+
+
+def receives_from_a_sub_job() -> float:
+    values: Chan[int] = Chan(1)
+    this_task().spawn(sends, values, target=Target.GLOBAL)
+    return receives(values)
+
+
+def receives_from_another_job(handed: Chan[Chan[int]]) -> float:
+    values: Chan[int] = Chan(1)
+    handed.send(values, timeout=DUE)
+    return receives(values)
+
+
 def until(predicate: Callable[[], bool]) -> None:
     """Poll *predicate* until true; the deadline is the failure path. The
     workers' start signals nothing outside the scheduler."""
@@ -80,9 +119,8 @@ def job_rate(lg: Logger) -> float:
     with Factory(lg).create() as rt:
         sched = Scheduler(rt, policy())
         ready(sched)
-        pool = Pool(sched, WORKERS)  # a slot per worker: a full scheduler refuses
         start = time.monotonic()
-        tasks = [pool.spawn(identity, i) for i in range(JOBS)]
+        tasks = [sched.spawn(identity, i) for i in range(JOBS)]
         for t in tasks:
             t.wait(DUE)
         return JOBS / (time.monotonic() - start)
@@ -105,7 +143,29 @@ def log_rate(lg: Logger, sink: Sink) -> float:
         return handled / (time.monotonic() - start)
 
 
+def sub_job_share(lg: Logger) -> float:
+    """The rate a job receives values from its sub-job at, as a share of the
+    rate it receives them from another job at, the same way."""
+    with Factory(lg).create() as rt:
+        sched = Scheduler(rt, policy())
+        ready(sched)
+        from_sub_job = sched.spawn(receives_from_a_sub_job).wait(DUE)
+        handed: Chan[Chan[int]] = Chan(1)
+        receiver = sched.spawn(receives_from_another_job, handed)
+        sched.spawn(sends_to, handed)
+        return float(from_sub_job / receiver.wait(DUE))
+
+
 class TestScheduler:
+    def test_a_sub_jobs_values_come_as_fast_as_another_jobs(self) -> None:
+        """A wait for one costs the scheduling process nothing more."""
+        lg = LoggingBuilder("bench").with_level("warning").build()
+        floor = 0.75  # about 1 measured; 0.5 to 0.6 with each wait told of
+        (share,) = rates_over(floor, lambda: (sub_job_share(lg),))
+
+        print(f"\nsub-job's values: {share:.2f} of another job's rate")
+        assert share > floor, f"sub-job's values: {share:.2f} of another job's rate"
+
     def test_job_rate(self) -> None:
         lg = LoggingBuilder("bench").with_level("warning").build()
         floor = 500 * RATE_SHARE
