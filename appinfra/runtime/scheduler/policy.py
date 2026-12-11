@@ -35,8 +35,8 @@ class WorkerLoad:
     # for a task it spawned. More than *slots* when such a wait has just ended
     running: Mapping[Lane, int]
     # Tasks that wait for one they spawned, their slots given back, per lane. In
-    # the load place() is given for a task spawned outside the workers,
-    # *running* is at least the tasks spawned there, these included
+    # the load place() is given for a task that may not take a slot given
+    # back, *running* is at least the tasks of that kind, these included
     waiting: Mapping[Lane, int]
     # When it last ran no task; None while it runs one, or has one that waits
     idle_since: float | None

@@ -145,7 +145,15 @@ def starts_one_that_fails(gate: Chan[None]) -> None:
 def starts_one_once_it_has_ended(gate: Chan[None], said: Chan[Said]) -> None:
     """Spawn chained() from a thread that outlives this task."""
     run = contextvars.copy_context().run
-    threading.Thread(target=run, args=(starts_once_told, gate, said)).start()
+    threading.Thread(target=run, args=(starts_one_it_waits_for, gate, said)).start()
+
+
+def starts_one_it_waits_for(gate: Chan[None], said: Chan[Said]) -> None:
+    """Spawn chained(), and say that it has ended."""
+    gate.recv(timeout=DUE)
+    task = this_task().spawn(chained, said, (), target=Target.LOCAL)
+    if task.join(DUE):
+        said.send(("ended", task.id), timeout=DUE)
 
 
 def starts_once_told(gate: Chan[None], said: Chan[Said]) -> None:
@@ -561,6 +569,9 @@ class TestScope:
         assert wait_until(lambda: bool(why()), DUE)
         (error,) = why()
         assert error.endswith(f"task {job.id} has ended: its scope takes no more of it")
+        words = list(iter(lambda: said.recv(timeout=DUE)[0], "ended"))
+        # Both, unless its stop came before its call
+        assert words in ([], ["up", "stopped"])
 
     def test_one_that_ignores_its_stop_is_killed(self, on: Spawner) -> None:
         said: Chan[Said] = Chan(None)

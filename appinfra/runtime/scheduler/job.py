@@ -91,7 +91,7 @@ class _Job:
         self.isolated = isolated  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
-        self.nested = nested  # spawned in a worker, by another job
+        self.nested = nested  # spawned by another job, or in a process one started
         self.scoped = scoped  # its Task is in a Scope
         # Its Task's handle and id, set as the handle is made: what ends with
         # the job's outcome, and what the scheduler logs it by

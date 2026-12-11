@@ -140,7 +140,8 @@ if __name__ == "__main__":
   carried out by the main runtime, which alone declares it lost: a task the main runtime loses
   is lost there too. In a [`Scheduler`](#scheduler) worker, that scheduler spawns such a task. On
   a runtime with [a spawner of its own](#the-runtimes-spawner), that one spawns every task with
-  `GLOBAL` or no target, so that only a `LOCAL` one runs in the child
+  `GLOBAL` or no target, so that only a `LOCAL` one runs in the child, and an `ISOLATED` one is
+  a process task of the runtime, in a worker too
 - such a task is a peer of the main process: it runs on once the child has ended, and the `Task`
   in the child ends as stopped when the child stops. One spawned through a `Scope` made in the
   child is stopped by that scope, and by the end or the death of the child. If the process task
@@ -350,7 +351,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `stop` | the task's `StopSignal` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `GLOBAL` or `ISOLATED` task is spawned in the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a task with `GLOBAL` or no target, whichever process spawns it |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `GLOBAL` or `ISOLATED` task is spawned in the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a task with `GLOBAL` or no target, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
@@ -691,8 +692,8 @@ for another that needs one. Once every slot is held by such a task, none frees.
     by a spawned task counts as elsewhere once the one between has ended
   - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
     that polls, by a Chan's `recv()` with a `timeout` of 10 ms or less too
-  - a wait for a spawned task that itself waits for one spawned outside the workers: while that
-    one is queued, no slot given back goes to it
+  - a wait for a spawned task that itself waits for one that may not take a slot given back, for
+    as long as that one is queued
 
 ```python
 sub = this_task().spawn(work, target=Target.GLOBAL)
@@ -1177,11 +1178,11 @@ if __name__ == "__main__":
   `StoppedError` if its stop ended it. A `cancel()` ends no call by force, a `Target.ISOLATED`
   one included; `kill()`, below, does
 - a task with no free slot in any worker waits in its lane's queue, and `spawn()` never does.
-  The oldest goes first, but a slot given back, below, goes to the oldest spawned in a worker.
-  What bounds how many run is the workers' slots (see [Policy](#policy)), and nothing bounds how
-  many wait. Each holds its function and arguments in memory until it ends. A caller that is to
-  slow down to the workers' pace calls [`wait_accepted()`](#the-task-handle) on each task before
-  it spawns the next
+  The oldest goes first, but a slot given back goes to the oldest of those that may take one,
+  below. What bounds how many run is the workers' slots (see [Policy](#policy)), and nothing
+  bounds how many wait. Each holds its function and arguments in memory until it ends. A caller
+  that is to slow down to the workers' pace calls [`wait_accepted()`](#the-task-handle) on each
+  task before it spawns the next
 - in a worker, `this_task().spawn()` with `Target.GLOBAL` or `Target.ISOLATED` spawns on the
   same scheduler. A `GLOBAL` task takes a slot, or waits for one, as any. An `ISOLATED` task is
   given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,
@@ -1199,9 +1200,9 @@ if __name__ == "__main__":
 - two plain functions can therefore run at once in one worker, even with `sync_slots=1`: what they
   share there, such as a module's globals or a library that is not thread-safe, needs a lock
 - only a task spawned in a worker, or in the process of an `ISOLATED` task spawned there, takes a
-  slot given back. Of those spawned outside the workers, a worker never has more than it has slots,
-  the ones that wait included. Nothing bounds how many tasks spawned in workers wait at once. Each
-  waiting task still holds its memory, and a plain function its thread
+  slot given back. Nothing bounds how many of these wait at once. Of the others, a worker never
+  has more than it has slots, the ones that wait included. Each waiting task still holds its
+  memory, and a plain function its thread
 - `target=Target.ISOLATED` gives the task a worker process of its own, as `Runtime.spawn()`
   does: started for it at once, outside `max_workers`, given no other task, and retired as the
   task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with

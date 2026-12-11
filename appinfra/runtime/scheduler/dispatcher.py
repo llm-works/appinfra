@@ -59,8 +59,8 @@ class _RuntimeClosingError(Exception):
 
 
 class _Queue:
-    """The jobs of a lane no worker has, in the order they came: those another
-    job spawned, which alone take a slot given back, and the others."""
+    """The jobs of a lane no worker has, in the order they came: the nested
+    ones, which alone take a slot given back, and the others."""
 
     def __init__(self) -> None:
         self._nested: deque[_Job] = deque()
@@ -108,7 +108,7 @@ class _Worker:
         self.dedicated_job = dedicated_job
         self.running = dict.fromkeys(Lane, 0)  # the slots taken
         self.lent = dict.fromkeys(Lane, 0)  # those given back by jobs that wait
-        # Its jobs that no other job spawned, those that wait included
+        # Its jobs that are not nested, those that wait included
         self.outside = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
         # Those of its jobs that wait for a job they spawned: they take no slot
@@ -120,8 +120,8 @@ class _Worker:
         self.idle_since: float | None = None
 
     def load(self, *, lent: bool = True) -> WorkerLoad:
-        """Its load; unless *lent*, a slot given back by a job no other job
-        spawned counts as taken, so that those never outnumber the slots."""
+        """Its load; unless *lent*, a slot given back by a job that is not
+        nested counts as taken, so that those never outnumber the slots."""
         running = dict(self.running)
         if not lent:
             running = {n: max(taken, self.outside[n]) for n, taken in running.items()}
