@@ -125,10 +125,11 @@ if __name__ == "__main__":
   outcome, and are handled on one thread the runtime shares among its children, started once a
   child logs. A record the child logs after its task has ended, from an `atexit` handler say, is
   dropped
-- `this_task().spawn()` in the child runs thread and async tasks there, on a runtime of the
-  child's own, made on the first spawn. Each child process numbers its tasks in a block of 2^40
-  ids of its own, so a task id is unique across the parent and every child, with nothing asked
-  of the parent.
+- `this_task().spawn()` in the child runs a `LOCAL` task there, and one with no target on a
+  runtime without [a spawner of its own](#the-runtimes-spawner), as a thread or async task, on a
+  runtime of the child's own, made on the first spawn. Each child process numbers its tasks in a
+  block of 2^40 ids of its own, so a task id is unique across the parent and every child, with
+  nothing asked of the parent.
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
 - with `Target.GLOBAL` or `Target.ISOLATED` the child asks the main runtime, which spawns the
@@ -351,7 +352,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
 | `stop` | the task's `StopSignal` |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `GLOBAL` or `ISOLATED` task is spawned in the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a task with `GLOBAL` or no target, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns a `LOCAL` task, and one with no target on a runtime without [a spawner of its own](#the-runtimes-spawner), on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `GLOBAL` or `ISOLATED` task is spawned in the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a task with `GLOBAL` or no target, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
@@ -1067,7 +1068,8 @@ def serve(listener: Listener) -> None:
   task in a `Scheduler` worker that spawns `LOCAL` has the main process told of each such task,
   which costs about 0.1 ms. The scope lists it, and its outcome stays in the worker: the `Task` in
   `tasks` is detached, so its `join()` waits and its `wait()` raises `RuntimeError`. Spawned once
-  the scope is closing, it is cancelled rather than refused, and the close waits for it too. What a
+  the scope is closing, it is cancelled rather than refused, or killed once the close has killed
+  the scope's tasks, and the close waits for it too. What a
   process task spawns `LOCAL` ends with the process task, and the scope does not list it
 - a scope made in a process task's child, or in a worker, holds the tasks spawned through it there,
   those the main runtime spawns for it included
