@@ -33,20 +33,20 @@ from .worker import LOST, work
 class Scheduler(Task):
     """Runs tasks in worker processes, placed and scaled by a Policy.
 
-    spawn() returns a Task at once; the function and its arguments are
-    pickled to a worker. A task its workers have no slot for waits its turn,
-    and any number may: its wait_accepted() returns once a worker has it. In
-    a worker, a spawn() with a target other than LOCAL is this scheduler's
-    too, unless its runtime has a spawner, and a task that waits for what it
-    spawned so gives its slot back meanwhile. A Scheduler is a Task: cancel()
-    stops it, as its runtime's shutdown does, or the Scope it was given as
-    ``scope=``, and wait() returns once every worker has ended, or raises
-    what the scheduler failed with; kill() kills its workers. A task no
-    worker has yet fails then, and a running one ends once its function has.
-    On a thread, its kill is a thread's: it is lost at once, and its thread
-    kills the workers and ends its tasks. In a process of its own, its kill
-    kills that process; its workers are then killed, and its tasks ended,
-    after its wait() has returned.
+    spawn() returns a Task at once; the function and its arguments are pickled
+    to a worker. A task its workers have no slot for waits its turn, and any
+    number may: its wait_accepted() returns once a worker has it. In a worker,
+    a spawn() with a target other than LOCAL is this scheduler's too (on a
+    runtime with a spawner: only if it is that spawner, and not with ISOLATED),
+    and a task that waits for what it spawned so gives its slot back meanwhile.
+    A Scheduler is a Task: cancel() stops it, as its runtime's shutdown does,
+    or the Scope it was given as ``scope=``, and wait() returns once every
+    worker has ended, or raises what the scheduler failed with; kill() kills
+    its workers. A task no worker has yet fails then, and a running one ends
+    once its function has. On a thread, its kill is a thread's: it is lost at
+    once, and its thread kills the workers and ends its tasks. In a process of
+    its own, its kill kills that process; its workers are then killed, and its
+    tasks ended, after its wait() has returned.
 
     Example:
         sched = Scheduler(rt, Policy(max_workers=8))

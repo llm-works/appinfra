@@ -1278,9 +1278,9 @@ The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED
 is the scheduler's to start and retire, and the default answers leave it out. A worker's load
 counts the slots its tasks hold: a task that gave its slot back is in `waiting`, in neither
 `running` nor `busy`, and its worker is not idle. In the load `place()` is given for a task
-spawned outside the workers, `running` is at least the worker's tasks spawned there, those that
-wait included. A policy that keeps tasks queued until none waits deadlocks: the one that waits may
-wait for one it keeps.
+that may not [take a slot given back](#scheduler), `running` is at least the worker's tasks of that
+kind, those that wait included. A policy that keeps tasks queued until none waits deadlocks: the
+one that waits may wait for one it keeps.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
