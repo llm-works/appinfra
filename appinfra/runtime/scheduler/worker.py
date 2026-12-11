@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
-from ..core.child import _asking_as, _InChildRuntime
+from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
@@ -37,7 +37,7 @@ class Job(NamedTuple):
     args: tuple[Any, ...]
     lg_suffix: str | None  # its logger's, below its worker's
     name: str | None  # its Task's, which its call in the worker has too
-    asker: int | None  # its Task's id, if in a Scope
+    asker: Asker | None  # its Task, if in a Scope
 
 
 # What a worker sends the scheduling process

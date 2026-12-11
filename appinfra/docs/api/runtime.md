@@ -69,7 +69,7 @@ t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)
 
 | `Target` | The task runs |
 |----------|---------------|
-| `LOCAL` | in the caller's process; the default of a `Runtime` and `this_task()` |
+| `LOCAL` | in the caller's process; the default of a `Runtime` and `this_task()` without [a spawner of its own](#the-runtimes-spawner) |
 | `GLOBAL` | where the spawner puts it, in whichever process; the default of a [`Scheduler`](#scheduler), which picks a worker. On a `Runtime` it is `LOCAL`; in a process task's child, the main process, where what spawned the process task puts it: the runtime, or the `Scheduler` whose worker it is |
 | `ISOLATED` | in a process of its own |
 
@@ -1186,8 +1186,9 @@ if __name__ == "__main__":
 - in a worker, `this_task().spawn()` with `Target.GLOBAL` or `Target.ISOLATED` spawns on the
   same scheduler. A `GLOBAL` task takes a slot, or waits for one, as any. An `ISOLATED` task is
   given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,
-  cancelled and killed as any. `Target.LOCAL`, the default, runs the new task in the same worker.
-  A runtime with [a spawner of its own](#the-runtimes-spawner) places these tasks by its own rule
+  cancelled and killed as any. `Target.LOCAL` runs the new task in the same worker. It is the
+  default unless the runtime has [a spawner of its own](#the-runtimes-spawner), which places a
+  task spawned with no target, or with `GLOBAL`, as its own; the runtime spawns an `ISOLATED` one
 - a task gives its slot back while it waits and such a task it spawned has not ended: in
   `wait()`, `await`, a Chan's `recv()` or any other wait of the runtime, its own or that of a
   `LOCAL` task it spawned, even while the task itself computes. A wait on a Chan counts once it has
@@ -1199,10 +1200,10 @@ if __name__ == "__main__":
   is given none until it does not
 - two plain functions can therefore run at once in one worker, even with `sync_slots=1`: what they
   share there, such as a module's globals or a library that is not thread-safe, needs a lock
-- only a task spawned in a worker, or in the process of an `ISOLATED` task spawned there, takes a
-  slot given back. Nothing bounds how many of these wait at once. Of the others, a worker never
-  has more than it has slots, the ones that wait included. Each waiting task still holds its
-  memory, and a plain function its thread
+- only a task spawned in a worker, or in the process of an `ISOLATED` task spawned there or by
+  one such task in turn, however deep, takes a slot given back. Nothing bounds how many of these
+  wait at once. Of the others, a worker never has more than it has slots, the ones that wait
+  included. Each waiting task still holds its memory, and a plain function its thread
 - `target=Target.ISOLATED` gives the task a worker process of its own, as `Runtime.spawn()`
   does: started for it at once, outside `max_workers`, given no other task, and retired as the
   task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with
@@ -1335,7 +1336,10 @@ process, a process task's child and a worker of any scheduler:
 
 - `start()` calls `make_spawner` with the runtime. It returns a `Scheduler` made on that runtime:
   anything else raises `TypeError`, and one of another runtime `ValueError`. Whatever it raises,
-  `start()` raises, the runtime shut down. `rt.spawner` is what it returned, and `None` without one
+  `start()` raises, the runtime shut down. That shutdown blocks, so in a coroutine `start()`
+  raises `RuntimeError` before it calls `make_spawner`: `async with` starts the runtime there.
+  While `make_spawner` runs, a spawn with `GLOBAL` or no target raises `RuntimeError`, in every
+  process of the runtime. `rt.spawner` is what it returned, and `None` without one
 - a task for the spawner is pickled, in the main process too: `spawn()` raises `TypeError` for a
   function that does not pickle, a lambda say. `target=Target.LOCAL` runs that one
 - another `Scheduler` of the runtime places the tasks spawned on it, and not what those spawn. A

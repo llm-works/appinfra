@@ -24,7 +24,7 @@ from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
-from .job import STOPPED, _Job, _JobTask
+from .job import STOPPED, Scoped, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Load, Policy
 from .stub import Stub
 from .worker import LOST, work
@@ -191,6 +191,7 @@ class Scheduler(Task):
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
         scoped = isinstance(spawner, Scope)
+        scope = Scoped(spawner._default_name()) if isinstance(spawner, Scope) else None
         job = _Job(
             jid,
             fn,
@@ -200,7 +201,7 @@ class Scheduler(Task):
             lg_suffix=suffix,
             name=_task_name(name),
             nested=nested,
-            scoped=scoped,
+            scope=scope,
         )
         # No call of its own here: a handle, which submits the job as an event.
         # Bound to the Scope it is in, for Runtime._scope_of() to find

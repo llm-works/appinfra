@@ -21,6 +21,7 @@ from typing import Any
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _copied
+from ..core.child import Asker
 from ..core.loop import was_killed
 from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
@@ -825,13 +826,17 @@ async def _until_ended(
 
 def _sent(job: _Job, fn: Callable[..., Any], args: tuple[Any, ...]) -> Job:
     """*job* as its worker gets it, calling *fn* with *args*, its copies."""
+    asker = None
+    if job.scope is not None:
+        assert job.task_id is not None  # set as its handle is made
+        asker = Asker(job.task_id, job.scope.name)
     return Job(
         id=job.id,
         fn=fn,
         args=args,
         lg_suffix=job.lg_suffix,
         name=job.name,
-        asker=job.task_id if job.scoped else None,
+        asker=asker,
     )
 
 

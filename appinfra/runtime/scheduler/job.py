@@ -13,7 +13,7 @@ import contextlib
 import copy
 import threading
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
@@ -52,6 +52,12 @@ class Settles(Protocol):
         ...
 
 
+class Scoped(NamedTuple):
+    """The Scope a job's Task is in, as the job's worker needs it."""
+
+    name: str | None  # of a task spawned in it without one
+
+
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
 
@@ -64,7 +70,7 @@ class _Job:
         "lg_suffix",
         "name",
         "nested",
-        "scoped",
+        "scope",
         "task_id",
         "handle",
         "worker",
@@ -82,7 +88,7 @@ class _Job:
         lg_suffix: str | None,
         name: str | None,
         nested: bool,
-        scoped: bool,
+        scope: Scoped | None,
     ) -> None:
         self.id = jid  # the scheduler's own: its Task's is task_id
         self.fn = fn
@@ -92,7 +98,7 @@ class _Job:
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
         self.nested = nested  # spawned by another job, or in a process one started
-        self.scoped = scoped  # its Task is in a Scope
+        self.scope = scope  # its Task's, if in one
         # Its Task's handle and id, set as the handle is made: what ends with
         # the job's outcome, and what the scheduler logs it by
         self.handle: Settles | None = None

@@ -100,6 +100,12 @@ class Scope:
         """What spawns its tasks, under every scope it is nested in."""
         return self._on._base() if isinstance(self._on, Scope) else self._on
 
+    def _default_name(self) -> str | None:
+        """The name of a task spawned in it without one, as _hold() gives it."""
+        if self._name is not None or not isinstance(self._on, Scope):
+            return self._name
+        return self._on._default_name()
+
     @property
     def tasks(self) -> tuple[Task, ...]:
         """The tasks still running, in spawn order."""

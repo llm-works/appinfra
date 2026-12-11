@@ -81,7 +81,7 @@ def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
         lg_suffix=None,
         name=None,
         nested=False,
-        scoped=False,
+        scope=None,
     )
 
 

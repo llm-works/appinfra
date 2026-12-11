@@ -14,6 +14,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -35,6 +36,7 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from appinfra.runtime.core import child
 from appinfra.runtime.scheduler.worker import work
 from tests.helpers.lg import quiet_lg
 from tests.helpers.wait import wait_until
@@ -156,19 +158,21 @@ def starts_one_it_waits_for(gate: Chan[None], said: Chan[Said]) -> None:
         said.send(("ended", task.id), timeout=DUE)
 
 
-def starts_once_told(gate: Chan[None], said: Chan[Said]) -> None:
+def starts_once_told(gate: Chan[None], said: Chan[Said]) -> int:
+    """Say that it has started; once told, spawn chained(), and return its id."""
+    said.send(("entered", this_task().id), timeout=DUE)
     gate.recv(timeout=DUE)
-    starts(said, (Target.LOCAL,))
+    return this_task().spawn(chained, said, (), target=Target.LOCAL).id
 
 
 @uninterrupted
-async def ignores_its_stop(said: Chan[Said]) -> None:
+async def ignores_its_stop(said: Chan[Said], gate: Chan[None]) -> None:
     await said.asend(("up", this_task().id), timeout=DUE)
-    await asyncio.sleep(DUE)  # until killed
+    await gate.arecv()  # until killed, or gate is closed
 
 
-def starts_one_that_ignores_its_stop(said: Chan[Said]) -> None:
-    this_task().spawn(ignores_its_stop, said, target=Target.LOCAL)
+def starts_one_that_ignores_its_stop(said: Chan[Said], gate: Chan[None]) -> None:
+    this_task().spawn(ignores_its_stop, said, gate, target=Target.LOCAL)
 
 
 def dies() -> None:
@@ -194,6 +198,25 @@ def waits_for_a_process(gate: Chan[None]) -> None:
 
 async def ticks() -> AsyncIterator[int]:
     yield 1
+
+
+def joins_refused_spawns() -> int:
+    """How many of two LOCAL spawns that are refused the Scope was told of."""
+    with mock.patch.object(child, "Joined", wraps=child.Joined) as joined:
+        for fn, derive_lg in ((ticks, None), (os.getpid, "")):
+            with pytest.raises((TypeError, ValueError)):
+                this_task().spawn(fn, target=Target.LOCAL, derive_lg=derive_lg)
+        return joined.call_count
+
+
+def says_its_name(names: Chan[str | None], gate: Chan[None]) -> None:
+    names.send(this_task().name, timeout=DUE)
+    gate.recv(timeout=DUE)
+
+
+def spawns_one_unnamed_one_named(names: Chan[str | None], gate: Chan[None]) -> None:
+    for name in (None, "own"):
+        this_task().spawn(says_its_name, names, gate, name=name, target=Target.LOCAL)
 
 
 def spawns_a_lambda() -> str:
@@ -398,6 +421,23 @@ class TestMade:
         with Runtime(quiet_lg(), make_spawner=make) as rt:
             assert [rt.spawner] == made
 
+    def test_what_is_its_to_place_is_refused_while_it_is_made(self) -> None:
+        refused: list[Target | None] = []
+        ran: list[tuple[int, str | None]] = []
+
+        def make(rt: Runtime) -> Scheduler:
+            for target in (None, Target.GLOBAL):
+                with pytest.raises(RuntimeError, match="still being made"):
+                    rt.spawn(where, target=target)
+                refused.append(target)
+            ran.append(rt.spawn(where, target=Target.LOCAL).wait(DUE))
+            return Scheduler(rt, ONE_WORKER)
+
+        with Runtime(quiet_lg(), make_spawner=make):
+            pass
+        assert refused == [None, Target.GLOBAL]
+        assert ran == [(os.getpid(), None)]
+
     def test_a_factorys_runtime_has_one_too(self) -> None:
         with Factory(quiet_lg()).create(make_spawner=make_spawner) as rt:
             assert rt.spawn(where).wait(DUE)[1] == "spawner"
@@ -439,15 +479,16 @@ class TestMade:
             asyncio.run(main())
         assert tasks[0].wait(DUE)  # not lost: the loop released it
 
-    def test_one_refused_by_start_on_a_loop_says_why(self) -> None:
-        def make(rt: Runtime) -> Any:
-            return Pool(other(rt), 1)
+    def test_start_on_a_loop_is_refused_before_it_is_made(self) -> None:
+        """Its rollback would block the loop: async with rolls back on it."""
+        make = mock.Mock()
 
         async def main() -> None:
             Runtime(quiet_lg(), make_spawner=make).start()
 
-        with pytest.raises(TypeError, match="make_spawner must return a Scheduler"):
+        with pytest.raises(RuntimeError, match="async with"):
             asyncio.run(main())
+        make.assert_not_called()
 
     @pytest.mark.parametrize("made", [lambda rt: rt, Scope, lambda rt: Pool(rt, 1)])
     def test_only_a_scheduler_is_taken(self, made: Any) -> None:
@@ -546,10 +587,11 @@ class TestScope:
         said: Chan[Said] = Chan(None)
         scope = Scope(on)
         job = scope.spawn(starts_once_told, gate, said)
-        job.wait_accepted(DUE)
+        assert said.recv(timeout=DUE)[0] == "entered"  # its call has started
         assert not scope.close(0)
         gate.send(None)
         assert scope.close(DUE)
+        assert isinstance(job.wait(0), int)  # it spawned once the close began
         said.close()
         # Both, unless its stop came before its call
         assert [word for word, _ in said] in ([], ["up", "stopped"])
@@ -575,12 +617,37 @@ class TestScope:
 
     def test_one_that_ignores_its_stop_is_killed(self, on: Spawner) -> None:
         said: Chan[Said] = Chan(None)
-        with Scope(on, timeout=0) as scope:
-            scope.spawn(starts_one_that_ignores_its_stop, said).wait(DUE)
-            said.recv(timeout=DUE)
-            (left,) = scope.tasks
-        assert left.join(DUE)
-        assert not left.lost
+        gate: Chan[None] = Chan(None)
+        try:
+            with Scope(on, timeout=0) as scope:
+                scope.spawn(starts_one_that_ignores_its_stop, said, gate).wait(DUE)
+                said.recv(timeout=DUE)
+                (left,) = scope.tasks
+            assert left.join(DUE)
+            assert not left.lost
+        finally:
+            gate.close()  # ends it if no kill did
+
+    def test_a_local_spawn_refused_in_a_worker_is_never_told_to_it(
+        self, on: Spawner
+    ) -> None:
+        with Scope(on, timeout=DUE) as scope:
+            assert scope.spawn(joins_refused_spawns).wait(DUE) == 0
+
+    def test_its_name_is_given_to_what_its_tasks_spawn_in_a_worker(
+        self, on: Spawner
+    ) -> None:
+        """There and in its tasks; a name given is kept."""
+        names: Chan[str | None] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        with Scope(on, name="request", timeout=DUE) as scope:
+            job = scope.spawn(spawns_one_unnamed_one_named, names, gate)
+            job.wait(DUE)
+            said = [names.recv(timeout=DUE) for _ in range(2)]
+            held = [t.name for t in scope.tasks if t is not job]
+            for _ in range(2):
+                gate.send(None, timeout=DUE)
+        assert sorted(said, key=str) == sorted(held, key=str) == ["own", "request"]
 
     def test_one_whose_outcome_stays_in_its_worker_is_detached(
         self, on: Spawner

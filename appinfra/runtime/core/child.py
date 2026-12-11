@@ -9,7 +9,7 @@ import contextlib
 import contextvars
 import threading
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...log import Logger
 from .. import fork
@@ -31,18 +31,25 @@ from .ids import TaskIds
 from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 
-# In a task in a Scope of the main process: the id the main runtime knows it
-# by, which is not its own here if it is the call of a Scheduler's job
-_asker: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+
+class Asker(NamedTuple):
+    """A task in a Scope of the main process, as what it spawns here asks."""
+
+    task_id: int  # the main runtime's: not its own here if a Scheduler's job
+    name: str | None  # the Scope's, for a task spawned without one
+
+
+# In a task in a Scope of the main process: that task
+_asker: contextvars.ContextVar[Asker | None] = contextvars.ContextVar(
     "appinfra_runtime_asker", default=None
 )
 
 
 @contextlib.contextmanager
-def _asking_as(task_id: int | None) -> Iterator[None]:
-    """A task spawned in the block asks the main runtime as task *task_id*,
-    in a Scope there; as one in no Scope if None."""
-    token = _asker.set(task_id)
+def _asking_as(asker: Asker | None) -> Iterator[None]:
+    """A task spawned in the block asks the main runtime as *asker*, in a
+    Scope there; as one in no Scope if None."""
+    token = _asker.set(asker)
     try:
         yield
     finally:
@@ -100,7 +107,8 @@ class _InChildRuntime(_Runtime):
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
         # Spawned through a Scope of this process, the task is owned
-        call = packed(fn, args, owned=spawner is not self, asker=asker)
+        asker_id = None if asker is None else asker.task_id
+        call = packed(fn, args, owned=spawner is not self, asker=asker_id)
         return self._spawn_packed(spawner, call, *options)
 
     def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
@@ -117,15 +125,15 @@ class _InChildRuntime(_Runtime):
             task._when_ended(watcher.task_ended)
         return task
 
-    def _spawn_known(self, asker: int | None, *call: Any) -> Task:
+    def _spawn_known(self, asker: Asker | None, *call: Any) -> Task:
         """_Runtime._spawn_for(), for a task that runs here and asks the main
-        runtime as task *asker*."""
+        runtime as *asker*."""
         with _asking_as(asker):
             return super()._spawn_for(*call)
 
     def _spawn_joined(
         self,
-        asker: int,
+        asker: Asker,
         spawner: Spawner,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
@@ -135,15 +143,19 @@ class _InChildRuntime(_Runtime):
         derive_lg: str | None,
     ) -> Task:
         """_Runtime._spawn_for(), for a task in the main process's Scope that
-        task *asker* is in."""
+        *asker* is in."""
+        # Before the Scope is told of it: one refused is never held there
+        _check_has_result(fn)
+        derive_lg, name = _lg_suffix(derive_lg), name or asker.name
         with self._lock:
             task_id = self._ids.take()
         kind = TaskKind.LOOP if _makes_coroutine(fn) else TaskKind.THREAD
         # Before it runs: what it has the main runtime spawn finds its Scope
-        joined = Joined(self._lg, task_id, name, kind, asker)
+        joined = Joined(self._lg, task_id, name, kind, asker.task_id)
         options = (name, done, target, derive_lg, task_id)
         try:
-            task = self._spawn_known(task_id, spawner, fn, args, *options)
+            own = Asker(task_id, asker.name)
+            task = self._spawn_known(own, spawner, fn, args, *options)
         except BaseException:
             joined.unspawned()
             raise

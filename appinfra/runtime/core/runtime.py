@@ -6,6 +6,7 @@ child processes."""
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import functools
 import itertools
@@ -19,7 +20,6 @@ import multiprocessing.util  # noqa: F401
 import pickle
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.context import BaseContext
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeGuard, final
@@ -28,6 +28,7 @@ from ...log import Logger
 from .. import fork
 from ..chan import Chan
 from ..chan.link import Answer, Ask, describe
+from ..chan.waiter import check_off_io
 from ..config import DEFAULT_CONFIG, Config
 from ..io import IO
 from ..scope import Scope
@@ -78,6 +79,7 @@ class Runtime(_Runtime):
         super().__init__(lg, config)
         self._make_spawner = make_spawner
         self._spawner: Scheduler | None = None  # set by start()
+        self._making = False  # True while make_spawner runs
         # A child asks for what is the spawner's to place. Known before there
         # is one: its workers start as it is made
         self._child_untargeted = Target.LOCAL if make_spawner is None else Target.GLOBAL
@@ -96,17 +98,18 @@ class Runtime(_Runtime):
 
         Raises:
             RuntimeError: If it was started already, or in a process forked
-                while one ran.
+                while one ran; with make_spawner, on an event loop, where
+                ``async with`` starts it.
             TypeError: If make_spawner made anything but a Scheduler.
             ValueError: If it made one of another runtime.
         """
+        if self._make_spawner is not None:
+            _check_may_roll_back()
         self._start()
         try:
             self._set_spawner()
         except BaseException:
-            # On a thread of its own: shutdown() refuses to wait on a loop
-            with ThreadPoolExecutor(1) as thread:
-                thread.submit(self.shutdown).result()
+            self.shutdown()
             raise
 
     def _start(self) -> None:
@@ -126,8 +129,14 @@ class Runtime(_Runtime):
 
     def _set_spawner(self) -> None:
         """Make the spawner, if there is to be one."""
-        if self._make_spawner is not None:
-            self._spawner = self._checked(self._make_spawner(self))
+        if self._make_spawner is None:
+            return
+        self._making = True
+        try:
+            made = self._make_spawner(self)
+        finally:
+            self._making = False
+        self._spawner = self._checked(made)
 
     def _checked(self, made: object) -> Scheduler:
         """*made*, what make_spawner returned, if it is a Scheduler of this runtime."""
@@ -176,9 +185,16 @@ class Runtime(_Runtime):
         return placer._spawn_for(*call)
 
     def _placer(self, target: Target | None) -> Scheduler | None:
-        """The runtime's spawner, if a task with *target* is its to place."""
-        is_global = _task_target(target, Target.GLOBAL) is Target.GLOBAL
-        return self._spawner if is_global else None
+        """The runtime's spawner, if a task with *target* is its to place;
+        RuntimeError while make_spawner makes it."""
+        if _task_target(target, Target.GLOBAL) is not Target.GLOBAL:
+            return None
+        if self._making:
+            raise RuntimeError(
+                "the runtime's spawner is still being made: "
+                "spawn with Target.LOCAL or ISOLATED"
+            )
+        return self._spawner
 
     def _task_for(
         self,
@@ -353,6 +369,17 @@ class Runtime(_Runtime):
     ) -> None:
         """As __exit__(), in a coroutine: the event loop runs meanwhile."""
         await self.ashutdown()
+
+
+def _check_may_roll_back() -> None:
+    """Refuse a start() whose rollback, shutdown(), would block an event loop
+    or a runtime's I/O thread."""
+    if asyncio._get_running_loop() is not None:
+        raise RuntimeError(
+            "Runtime.start() with make_spawner would block the event loop; "
+            "use async with"
+        )
+    check_off_io("Runtime.start() with make_spawner")
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:
