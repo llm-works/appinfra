@@ -69,20 +69,20 @@ class Runtime(_Runtime):
         lg: Logger,
         config: Config = DEFAULT_CONFIG,
         *,
-        make_spawner: Callable[[Runtime], Scheduler] | None = None,
+        spawner: Callable[[Runtime], Scheduler] | None = None,
     ) -> None:
         """A runtime not yet started, configured by *config*.
 
-        *make_spawner* makes the Scheduler, on the runtime it is called with,
-        that places what is spawned with no target or GLOBAL, in every process
-        of the runtime; start() calls it."""
+        *spawner* makes the runtime's spawner: the Scheduler, on the runtime
+        it is called with, that places what is spawned with no target or
+        GLOBAL, in every process of the runtime; start() calls it."""
         super().__init__(lg, config)
-        self._make_spawner = make_spawner
+        self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
-        self._making = False  # True while make_spawner runs
+        self._making = False  # True while the spawner is made
         # A child asks for what is the spawner's to place. Known before there
         # is one: its workers start as it is made
-        self._child_untargeted = Target.LOCAL if make_spawner is None else Target.GLOBAL
+        self._child_untargeted = Target.LOCAL if spawner is None else Target.GLOBAL
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
@@ -98,9 +98,9 @@ class Runtime(_Runtime):
 
         Raises:
             RuntimeError: If it was started already, or in a process forked
-                while one ran; with make_spawner, on an event loop, where
+                while one ran; with a spawner, on an event loop, where
                 ``async with`` starts it.
-            TypeError: If make_spawner made anything but a Scheduler.
+            TypeError: If the spawner function made anything but a Scheduler.
             ValueError: If it made one of another runtime.
         """
         if self._make_spawner is not None:
@@ -138,17 +138,18 @@ class Runtime(_Runtime):
             self._making = False
 
     def _checked(self, made: object) -> Scheduler:
-        """*made*, what make_spawner returned, if it is a Scheduler of this runtime."""
+        """*made*, what the spawner function returned, if it is a Scheduler of
+        this runtime."""
         # Not a Pool, whose spawn() waits, nor a Scope, whose spawns come back here
         if not _is_scheduler(made):
-            raise TypeError(f"make_spawner must return a Scheduler, not {made!r}")
+            raise TypeError(f"spawner must return a Scheduler, not {made!r}")
         if made._rt is not self:
-            raise ValueError("make_spawner returned a Scheduler of another runtime")
+            raise ValueError("spawner returned a Scheduler of another runtime")
         return made
 
     @property
     def spawner(self) -> Scheduler | None:
-        """The Scheduler make_spawner made; None without one."""
+        """The Scheduler the spawner function made; None without one."""
         return self._spawner
 
     def _atexit_stop(self) -> None:
@@ -185,7 +186,7 @@ class Runtime(_Runtime):
 
     def _placer(self, target: Target | None) -> Scheduler | None:
         """The runtime's spawner, if a task with *target* is its to place;
-        RuntimeError while make_spawner makes it."""
+        RuntimeError while it is being made."""
         if _task_target(target, Target.GLOBAL) is not Target.GLOBAL:
             return None
         if self._making:
@@ -375,10 +376,9 @@ def _check_may_roll_back() -> None:
     or a runtime's I/O thread."""
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(
-            "Runtime.start() with make_spawner would block the event loop; "
-            "use async with"
+            "Runtime.start() with a spawner would block the event loop; use async with"
         )
-    check_off_io("Runtime.start() with make_spawner")
+    check_off_io("Runtime.start() with a spawner")
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:

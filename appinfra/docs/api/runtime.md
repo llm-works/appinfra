@@ -1312,17 +1312,17 @@ class OneWorker(SchedulerPolicy):
 
 ### The runtime's spawner
 
-`Runtime(lg, config, make_spawner=...)`, or `Factory(lg).create(make_spawner=...)`, gives a runtime
-a scheduler of its own, which spreads what is spawned over its workers, with no `sched` to pass
-around:
+`Runtime(lg, config, spawner=...)`, or `Factory(lg).create(spawner=...)`, gives a runtime a
+scheduler of its own, which spreads what is spawned over its workers, with no `sched` to pass
+around. `spawner` is a function that makes it, since a `Scheduler` is made on a running runtime:
 
 ```python
-def spawner(rt: Runtime) -> Scheduler:
+def make_scheduler(rt: Runtime) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(max_workers=8))
 
 
 if __name__ == "__main__":
-    with Runtime(lg, make_spawner=spawner) as rt:
+    with Runtime(lg, spawner=make_scheduler) as rt:
         rt.spawn(render, path)  # in a worker, as what render() spawns
         rt.spawn(serve, target=Target.LOCAL)  # here
 ```
@@ -1336,11 +1336,11 @@ process, a process task's child and a worker of any scheduler:
 | `LOCAL` | in the process that spawned it |
 | `ISOLATED` | in a process of its own, started by the main runtime |
 
-- `start()` calls `make_spawner` with the runtime. It returns a `Scheduler` made on that runtime:
+- `start()` calls `spawner` with the runtime. It returns a `Scheduler` made on that runtime:
   anything else raises `TypeError`, and one of another runtime `ValueError`. Whatever it raises,
   `start()` raises, the runtime shut down. That shutdown blocks, so in a coroutine `start()`
-  raises `RuntimeError` before it calls `make_spawner`: `async with` starts the runtime there.
-  While `make_spawner` runs, a spawn with `GLOBAL` or no target raises `RuntimeError`, in every
+  raises `RuntimeError` before it calls `spawner`: `async with` starts the runtime there.
+  While `spawner` runs, a spawn with `GLOBAL` or no target raises `RuntimeError`, in every
   process of the runtime. `rt.spawner` is what it returned, and `None` without one
 - a task for the spawner is pickled, in the main process too: `spawn()` raises `TypeError` for a
   function that does not pickle, a lambda say. `target=Target.LOCAL` runs that one
@@ -1366,7 +1366,7 @@ turns on the scheduler's decisions alone.
 |------|------|
 | `Runtime` | runs tasks: `start`, `spawn`, `flush`, `shutdown`, `config`, `lg`, `spawner`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
-| `Factory` | runtimes by name from a runtime section: `create(name, make_spawner=None)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
+| `Factory` | runtimes by name from a runtime section: `create(name, spawner=None)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
 | `Task` | the handle `spawn()` returns |
 | `Target` | where `spawn()` runs a task: `LOCAL`, `GLOBAL`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |

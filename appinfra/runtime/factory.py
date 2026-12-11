@@ -57,13 +57,13 @@ class Factory:
         self,
         name: str = DEFAULT,
         *,
-        make_spawner: Callable[[Runtime], Scheduler] | None = None,
+        spawner: Callable[[Runtime], Scheduler] | None = None,
     ) -> Runtime:
         """A runtime, not started, configured as the one named *name*.
 
-        It logs as runtime, or runtime/<name>. *make_spawner*: as Runtime's.
+        It logs as runtime, or runtime/<name>. *spawner*: as Runtime's.
         Raises as config()."""
         config = self.config(name)
         tags = ["runtime"] if name == DEFAULT else ["runtime", name]
         lg = LoggerFactory.derive(self._lg, tags)
-        return Runtime(lg, config, make_spawner=make_spawner)
+        return Runtime(lg, config, spawner=spawner)
