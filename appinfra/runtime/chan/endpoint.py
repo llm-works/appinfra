@@ -51,6 +51,7 @@ from .waiter import (
     Waiter,
     apark,
     check_off_io,
+    is_brief,
     park,
 )
 
@@ -146,7 +147,7 @@ class Endpoint:
         waiter = ThreadWaiter()
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)
-        park(waiter, leave, None, stop, answered=_never_parked(op, timeout))
+        park(waiter, leave, None, stop, answered=_answered_soon(op, timeout))
         if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
             park(waiter, leave, None, None, answered=True)
         return self._kept(pending)
@@ -163,7 +164,7 @@ class Endpoint:
         waiter = LoopWaiter(asyncio.get_running_loop())
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)
-        await apark(waiter, leave, None, stop, answered=_never_parked(op, timeout))
+        await apark(waiter, leave, None, stop, answered=_answered_soon(op, timeout))
         if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
             waiter.rearm()
             await apark(waiter, leave, None, None, answered=True)
@@ -425,9 +426,9 @@ class Endpoint:
         self._controls.link_ended()
 
 
-def _never_parked(op: str, timeout: float | None) -> bool:
-    """Whether a home answers such a call at once, ready or not."""
-    return op == "len" or timeout == 0
+def _answered_soon(op: str, timeout: float | None) -> bool:
+    """Whether a home answers such a call soon, ready or not: it times it."""
+    return op == "len" or is_brief(timeout)
 
 
 def _outcome(answer: Decoded) -> Any:

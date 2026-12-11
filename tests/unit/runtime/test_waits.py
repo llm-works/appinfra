@@ -23,6 +23,9 @@ from appinfra.runtime.chan.waiter import (
 from appinfra.runtime.until import _until
 from appinfra.runtime.waits import Watcher, _current_watcher, _waiting, _watched_by
 
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 5.0
+
 # What a watcher is told of one wait
 WAITED = [call.wait_began(), call.wait_ended()]
 
@@ -124,6 +127,23 @@ class TestApark:
             asyncio.run(main())
         assert watching.mock_calls == []
 
+    def test_one_that_ended_before_the_telling_was_due_is_not_told_of(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As on a busy loop, which gets to both in one turn: the wake first."""
+        monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
+        watching = watcher()
+
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+            waiter = LoopWaiter(loop)
+            loop.call_soon(waiter.wake)
+            await apark(waiter, MagicMock(), None, None)
+
+        with _watched_by(watching):
+            asyncio.run(main())
+        assert watching.mock_calls == []
+
     def test_one_that_lasts_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Woken by the telling: it ends only if told of."""
         monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
@@ -132,7 +152,7 @@ class TestApark:
         async def main() -> None:
             waiter = LoopWaiter(asyncio.get_running_loop())
             watching.wait_began.side_effect = waiter.wake
-            await apark(waiter, MagicMock(), None, None)
+            await asyncio.wait_for(apark(waiter, MagicMock(), None, None), DUE)
 
         with _watched_by(watching):
             asyncio.run(main())

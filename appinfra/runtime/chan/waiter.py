@@ -227,6 +227,11 @@ def check_off_io(what: str) -> None:
 _BRIEF = 0.01
 
 
+def is_brief(timeout: float | None) -> bool:
+    """Whether a wait with *timeout* ends too soon for a watcher to be told."""
+    return timeout is not None and timeout <= _BRIEF
+
+
 def park(
     waiter: ThreadWaiter,
     leave: Leave,
@@ -265,7 +270,7 @@ def _wait_watched(
     waiter: ThreadWaiter, timeout: float | None, watcher: Watcher
 ) -> bool:
     """waiter.wait(), *watcher* told of it once it has lasted."""
-    if timeout is not None and timeout <= _BRIEF:
+    if is_brief(timeout):
         return waiter.wait(timeout)
     if waiter.wait(_BRIEF):
         return True
@@ -312,6 +317,8 @@ async def _await_watched(waiter: LoopWaiter, watcher: Watcher) -> None:
 
     def tell() -> None:
         nonlocal told
+        if waiter.future.done():  # already: the loop was busy
+            return
         told = True
         watcher.wait_began()
 

@@ -681,12 +681,14 @@ for another that needs one. Once every slot is held by such a task, none frees.
   limit above the number that can wait at once, or a pool of their own for the tasks they spawn.
   `Pool.spawn()` waits for good otherwise
 - **`Scheduler`**: a task that waits for a task it spawned there
-  [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Two waits
-  keep the slot, and need more slots than there are tasks in them at once:
+  [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Three waits,
+  of which the first two keep the slot, need more slots than there are tasks in them at once:
   - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send. A task spawned
     by a spawned task counts as elsewhere once the one between has ended
   - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
     that polls, by a Chan's `recv()` with a `timeout` of 10 ms or less too
+  - a wait for a spawned task that itself waits for one spawned outside the workers: while that
+    one is queued, no slot given back goes to it
 
 ```python
 sub = this_task().spawn(work, target=Target.GLOBAL)

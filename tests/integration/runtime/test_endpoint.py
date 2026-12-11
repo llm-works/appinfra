@@ -21,7 +21,7 @@ from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import codec as codec_module
 from appinfra.runtime.chan import waiter as waiter_module
-from appinfra.runtime.chan.endpoint import Endpoint
+from appinfra.runtime.chan.endpoint import Endpoint, _answered_soon
 from appinfra.runtime.chan.link import Log, link
 from appinfra.runtime.io import IO
 from appinfra.runtime.waits import _watched_by
@@ -81,6 +81,22 @@ class TestCall:
             with pytest.raises(TimeoutError):
                 asyncio.run(pair.caller.acall(pair.object_id, "recv", (), 0))
         assert watching.mock_calls == []
+
+    @pytest.mark.parametrize(
+        ("op", "timeout", "soon"),
+        [
+            ("len", None, True),
+            ("recv", 0, True),
+            ("recv", 0.01, True),
+            ("recv", 0.02, False),
+            ("recv", None, False),
+        ],
+    )
+    def test_one_with_a_brief_timeout_counts_as_answered_at_once(
+        self, op: str, timeout: float | None, soon: bool
+    ) -> None:
+        """The home times it: the wait for its answer here has no timeout."""
+        assert _answered_soon(op, timeout) is soon
 
     def test_one_posted_waits_for_no_lock(self, pair: Pair) -> None:
         """A garbage collection may post one on a thread that holds the link's."""
