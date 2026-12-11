@@ -17,9 +17,6 @@ class Watcher(Protocol):
     """Told of waits and spawns, from any thread, rt-io included: it must
     neither wait nor raise."""
 
-    # True if the task is in a Scope of the main process
-    scoped: bool
-
     def wait_began(self) -> None:
         """A wait begins."""
         ...

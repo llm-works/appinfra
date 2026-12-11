@@ -15,11 +15,9 @@ class Slot:
     through the main runtime has not ended. The Watcher of the job's task, so
     that of the tasks the job spawns in its worker too."""
 
-    def __init__(self, tell: Callable[[bool], None], scoped: bool) -> None:
-        """The slot of a job, *scoped* if its Task is in a Scope. *tell* is
-        called with True as it is given back, False as it is taken again. It
-        must not wait: it may be called on rt-io."""
-        self.scoped = scoped
+    def __init__(self, tell: Callable[[bool], None]) -> None:
+        """*tell* is called with True as the slot is given back, False as it is
+        taken again. It must not wait: it may be called on rt-io."""
         self._tell = tell
         # Guards everything below. Reentrant: a garbage collection as it is held
         # may close a coroutine that waits, on this thread, which ends its wait

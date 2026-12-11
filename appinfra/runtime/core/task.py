@@ -68,26 +68,9 @@ class SpawnsFor(Spawner, Protocol):
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
-        nested: bool = False,
     ) -> Task:
         """spawn(), for a task that spawns through *spawner*, with the id
-        *task_id*; *nested*, for a job of the Scheduler it goes to."""
-        ...
-
-
-@runtime_checkable
-class Holds(Spawner, Protocol):
-    """A Spawner that holds its tasks and what they spawn: a Scope."""
-
-    def _hold(
-        self,
-        spawn: Callable[[str | None], Task],
-        name: str | None,
-        *,
-        running: bool = False,
-    ) -> Task:
-        """Hold the task *spawn* makes, given its name; with *running*, one
-        that runs already, and is stopped if it comes too late."""
+        *task_id*."""
         ...
 
 

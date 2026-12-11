@@ -568,8 +568,7 @@ class Dispatcher:
             self._finish(job, None, e)
             return
         try:
-            carried = (job.lg_suffix, job.name, job.task_id, job.scoped)
-            w.send(job.lane, (job.id, fn, args, *carried))
+            w.send(job.lane, _sent(job, fn, args))
         except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:
@@ -822,6 +821,18 @@ async def _until_ended(
             await asyncio.shield(future)
         except asyncio.CancelledError:
             on_cancel()
+
+
+def _sent(job: _Job, fn: Callable[..., Any], args: tuple[Any, ...]) -> Job:
+    """*job* as its worker gets it, calling *fn* with *args*, its copies."""
+    return Job(
+        id=job.id,
+        fn=fn,
+        args=args,
+        lg_suffix=job.lg_suffix,
+        name=job.name,
+        asker=job.task_id if job.scoped else None,
+    )
 
 
 def _task_ids(jobs: Iterable[_Job]) -> list[int]:

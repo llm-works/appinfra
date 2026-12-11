@@ -56,11 +56,11 @@ For API stability guarantees and deprecation policy, see
   spawned gives its slot back meanwhile; itself a `Task`,
   stopped by its `cancel()`, or with a `Scope` given as `scope=`, and on a thread or in a
   process of its own with `kind=TaskKind.THREAD` or `TaskKind.PROCESS`; made by
-  `Runtime(lg, make_spawner=...)`, it places every task spawned with no target), `Target` (where
-  `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where the spawner puts it,
-  `ISOLATED` in a process of its own; asked for in a process task, a `GLOBAL` or `ISOLATED` task
-  is spawned in the main process by what spawned that process task, and outlives it, unless
-  spawned through a `Scope` made there),
+  `Runtime(lg, make_spawner=...)`, it places every task spawned with `GLOBAL` or no target),
+  `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where the
+  spawner puts it, `ISOLATED` in a process of its own; asked for in a process task, a `GLOBAL` or
+  `ISOLATED` task is spawned from the main process, by the runtime's own spawner or what spawned
+  that process task, and outlives it, unless spawned through a `Scope` made there),
   and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
   config. See `docs/api/runtime.md`.
 

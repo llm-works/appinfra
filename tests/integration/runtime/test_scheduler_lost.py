@@ -25,6 +25,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     StoppedError,
+    Target,
     TaskDone,
     TaskLostError,
     this_task,
@@ -160,6 +161,14 @@ async def aloses_a_task(report: Chan[int]) -> None:
         await task.kill()
     finally:
         release.set()
+
+
+def kills_a_sub_job(gate: Chan[None]) -> tuple[bool, bool]:
+    """Kill a sub-job that is lost: whether it has ended here, and is lost."""
+    report: Chan[int] = Chan(None)
+    task = this_task().spawn(deaf, report, gate, target=Target.GLOBAL)
+    assert report.recv(timeout=DUE) == os.getpid(), "not in this worker"
+    return task.kill().join(DUE), task.lost
 
 
 def until(predicate: Callable[[], bool]) -> None:
@@ -314,6 +323,14 @@ class TestAJobThatRaisesATasksLostError:
             task.wait(DUE)
         assert not task.lost
         assert sched.spawn(pid).wait(DUE) == worker_pid
+
+
+class TestAJobThatKillsItsSubJob:
+    def test_one_lost_in_its_own_worker_has_ended(
+        self, rt: Runtime, gate: Chan[None]
+    ) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        assert sched.spawn(kills_a_sub_job, gate).wait(2 * DUE) == (True, True)
 
 
 class TestALossTheWorkerReports:

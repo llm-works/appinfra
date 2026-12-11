@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from ...log import Logger
@@ -27,7 +29,24 @@ from .args import (
 from .base import _Runtime
 from .ids import TaskIds
 from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task, this_task
+from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
+
+# In a task in a Scope of the main process: the id the main runtime knows it
+# by, which is not its own here if it is the call of a Scheduler's job
+_asker: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "appinfra_runtime_asker", default=None
+)
+
+
+@contextlib.contextmanager
+def _asking_as(task_id: int | None) -> Iterator[None]:
+    """A task spawned in the block asks the main runtime as task *task_id*,
+    in a Scope there; as one in no Scope if None."""
+    token = _asker.set(task_id)
+    try:
+        yield
+    finally:
+        _asker.reset(token)
 
 
 class _InChildRuntime(_Runtime):
@@ -65,35 +84,44 @@ class _InChildRuntime(_Runtime):
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
-        nested: bool = False,
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
         the main runtime spawns. TypeError if its call does not pickle."""
         target, name = _task_target(target, self._untargeted), _task_name(name)
-        watcher = _current_watcher()
         # In a Scope of the main process: what it spawns is to be too
-        asker = this_task().id if watcher is not None and watcher.scoped else None
+        asker = _asker.get()
         if target is Target.LOCAL:
             here = (spawner, fn, args, name, done, target, derive_lg)
-            if asker is None or task_id is not None:
+            if asker is None:
                 return super()._spawn_for(*here, task_id)
             return self._spawn_joined(asker, *here)
         _check_has_result(fn)
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
-        # Spawned through a Scope of this process, the task is owned. It
-        # stands in for the function until _task_for() makes its handle
-        call: Any = packed(fn, args, owned=spawner is not self, asker=asker)
+        # Spawned through a Scope of this process, the task is owned
+        call = packed(fn, args, owned=spawner is not self, asker=asker)
+        return self._spawn_packed(spawner, call, *options)
+
+    def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
+        """The handle of the task the main runtime spawns to make *call*."""
+        fn: Any = call  # stands in for the function until _task_for()
         try:
-            task = super()._spawn_for(spawner, call, (), *options)
+            task = super()._spawn_for(spawner, fn, (), *options)
         except BaseException:
             call.unsent()
             raise
+        watcher = _current_watcher()
         if watcher is not None:
             watcher.task_spawned()
             task._when_ended(watcher.task_ended)
         return task
+
+    def _spawn_known(self, asker: int | None, *call: Any) -> Task:
+        """_Runtime._spawn_for(), for a task that runs here and asks the main
+        runtime as task *asker*."""
+        with _asking_as(asker):
+            return super()._spawn_for(*call)
 
     def _spawn_joined(
         self,
@@ -112,15 +140,15 @@ class _InChildRuntime(_Runtime):
             task_id = self._ids.take()
         kind = TaskKind.LOOP if _makes_coroutine(fn) else TaskKind.THREAD
         # Before it runs: what it has the main runtime spawn finds its Scope
-        joined = Joined(task_id, name, kind, asker)
+        joined = Joined(self._lg, task_id, name, kind, asker)
         options = (name, done, target, derive_lg, task_id)
         try:
-            task = super()._spawn_for(spawner, fn, args, *options)
+            task = self._spawn_known(task_id, spawner, fn, args, *options)
         except BaseException:
             joined.unspawned()
             raise
         assert self._io is not None  # set as made
-        joined.follow(self._lg, self._io, task)
+        joined.follow(self._io, task)
         return task
 
     def _task_for(

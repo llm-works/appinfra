@@ -125,7 +125,7 @@ class Workers:
         derive_lg: str | None = None,
     ) -> Task:
         """As _spawn_for(). Called by nothing: with it Workers is a SpawnsFor,
-        which Runtime._ask_spawn() checks before it spawns through one."""
+        which Runtime._places() checks before it spawns through one."""
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 
     def _spawn_for(
@@ -138,11 +138,9 @@ class Workers:
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
-        nested: bool = False,
     ) -> Task:
         """rt-io: spawn what the scheduler's process asked for, its worker."""
-        # *spawner* is not used: a worker spawns through the scheduler. Nor
-        # *nested*: a worker is no job
+        # *spawner* is not used: a worker spawns through the scheduler
         call = (fn, args, name, done, target, derive_lg, task_id)
         task = self._rt._spawn_for(self._sched, *call)
         with self._lock:

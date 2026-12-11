@@ -15,25 +15,30 @@ import functools
 import threading
 import traceback
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
 from ..core.args import _async_callable
+from ..core.child import _asking_as, _InChildRuntime
 from ..core.ends import _late
-from ..core.task import SpawnsFor, Target, Task, TaskContext, TaskDone, this_task
+from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
 from ..stop import StopSignal
 from ..waits import _watched_by
 from .slot import Slot
 
-# A job as a lane carries it: its id, the function, its arguments, the suffix
-# of its logger below its worker's if it has one of its own, the name its Task
-# was given and that Task's id, which its call there has too, and whether that
-# Task is in a Scope
-Job = tuple[
-    int, Callable[..., Any], tuple[Any, ...], str | None, str | None, int | None, bool
-]
+
+class Job(NamedTuple):
+    """A job as it is sent to its worker."""
+
+    id: int
+    fn: Callable[..., Any]
+    args: tuple[Any, ...]
+    lg_suffix: str | None  # its logger's, below its worker's
+    name: str | None  # its Task's, which its call in the worker has too
+    asker: int | None  # its Task's id, if in a Scope
+
 
 # What a worker sends the scheduling process
 READY = "ready"  # (READY, worker id): it takes jobs from now on
@@ -75,30 +80,21 @@ class _Running:
         # follower spawns it (_SyncJobs keeps the window before that)
         self._cancelled: set[int] = set()
 
-    def spawn(
-        self,
-        jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        own: str | None,
-        name: str | None,
-        task_id: int | None,
-        scoped: bool,
-    ) -> Task | None:
-        """Spawn job *jid*'s call as a task named *name* and keep it, its id
-        that of the job's Task, logging under *own* below the worker if
-        given; None if it was cancelled before."""
-        suffix = self._lg_suffix if own is None else f"{self._lg_suffix}/{own}"
+    def spawn(self, job: Job) -> Task | None:
+        """Spawn *job*'s call as a task and keep it; None if it was cancelled
+        before."""
+        own, suffix = job.lg_suffix, self._lg_suffix
+        suffix = suffix if own is None else f"{suffix}/{own}"
         on = this_task()._spawner  # the worker's runtime
-        assert isinstance(on, SpawnsFor)
-        options = (name, None, Target.LOCAL, suffix, task_id)
+        assert isinstance(on, _InChildRuntime)
+        call = (on, job.fn, job.args, job.name, None, Target.LOCAL, suffix)
         with self._lock:
-            if jid in self._cancelled:
-                self._cancelled.discard(jid)
+            if job.id in self._cancelled:
+                self._cancelled.discard(job.id)
                 return None
-            with _watched_by(Slot(functools.partial(self._waits, jid), scoped)):
-                task = on._spawn_for(on, fn, args, *options)
-            self._tasks[jid] = task
+            with _watched_by(Slot(functools.partial(self._waits, job.id))):
+                task = on._spawn_known(job.asker, *call)
+            self._tasks[job.id] = task
             return task
 
     def _waits(self, jid: int, waits: bool) -> None:
@@ -115,9 +111,10 @@ class _Running:
         if task.lost:
             end = _late(task._t)
             report = (_areport, self._events, jid, end.result, end.error)
+            ending = contextlib.suppress(RuntimeError)  # the worker is
             # As a task of the worker's, not the job's: this must not wait for
-            # the send. RuntimeError: the worker is ending
-            with _watched_by(None), contextlib.suppress(RuntimeError):
+            # the send
+            with _watched_by(None), _asking_as(None), ending:
                 self._me.spawn(*report, target=Target.LOCAL)
 
     def finish(self, jid: int) -> None:
@@ -166,16 +163,16 @@ class _SyncJobs:
 
     def start(self, job: Job) -> None:
         """Start *job* as a task; one the runtime refuses fails with why."""
-        jid, fn, args, own, name, task_id, scoped = job
-        if _async_callable(fn):  # A policy's lane, not the function's
+        jid = job.id
+        if _async_callable(job.fn):  # A policy's lane, not the function's
             self._start_followed(job)
             return
         with self._lock:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            call = (jid, self._call, (jid, fn, args))
-            task = self._running.spawn(*call, own, name, task_id, scoped)
+            args = (jid, job.fn, job.args)
+            task = self._running.spawn(job._replace(fn=self._call, args=args))
         except Exception as e:
             self._drop(jid, e)
             return
@@ -209,7 +206,7 @@ class _SyncJobs:
     def _start_followed(self, job: Job) -> None:
         """Start *job*, a coroutine function's, through a follower on the
         loop, which runs it as itself and reports its outcome."""
-        jid = job[0]
+        jid = job.id
         with self._lock:
             self._left += 1
             self._unbegun.add(jid)
@@ -222,7 +219,7 @@ class _SyncJobs:
     async def _follow(self, job: Job) -> None:
         """*job*'s follower, on the loop: run it and report its outcome,
         unless the job was dropped before."""
-        if not self._claim(job[0]):
+        if not self._claim(job.id):
             return
         try:
             await _run_job(job, self._events, self._running)
@@ -409,9 +406,9 @@ class _Runners:
 async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
     """Spawn *job*'s call as a task, await it and report its outcome, or that
     it was lost: its call runs on then, its outcome reported if it ends."""
-    jid = job[0]
+    jid = job.id
     try:
-        task = running.spawn(*job)
+        task = running.spawn(job)
     except Exception as e:  # The runtime refused it
         await _areport(events, jid, None, e)
         return

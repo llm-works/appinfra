@@ -324,8 +324,10 @@ class TestPlacement:
         assert sched.spawn(PidCallable()).wait(DUE) != os.getpid()
 
     def test_a_job_its_worker_refuses_fails_and_the_worker_goes_on(
-        self, rt: Runtime
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        check = "appinfra.runtime.scheduler.scheduler._check_has_result"
+        monkeypatch.setattr(check, lambda fn: None)  # Private: else refused here
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(TypeError, match="async generator"):
             sched.spawn(ticks).wait(DUE)

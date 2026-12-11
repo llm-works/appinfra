@@ -18,7 +18,7 @@ from typing import Any
 from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
 from ..chan.link import describe
-from ..core.args import _lg_suffix, _task_name, _task_target
+from ..core.args import _check_has_result, _lg_suffix, _task_name, _task_target
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NotRunningError
@@ -36,12 +36,12 @@ class Scheduler(Task):
     spawn() returns a Task at once; the function and its arguments are
     pickled to a worker. A task its workers have no slot for waits its turn,
     and any number may: its wait_accepted() returns once a worker has it. In
-    a worker, a spawn() with a target other than LOCAL is this
-    scheduler's too, and a task that waits for what it spawned so gives its
-    slot back meanwhile. A Scheduler is a Task: cancel() stops it, as its
-    runtime's shutdown does, or the Scope it was given as ``scope=``,
-    and wait() returns once every worker has ended, or raises what the
-    scheduler failed with; kill() kills its workers. A task no worker has
+    a worker, a spawn() with a target other than LOCAL is this scheduler's
+    too, unless another is its runtime's spawner, and a task that waits for
+    what it spawned so gives its slot back meanwhile. A Scheduler is a
+    Task: cancel() stops it, as its runtime's shutdown does, or the Scope it
+    was given as ``scope=``, and wait() returns once every worker has ended,
+    or raises what the scheduler failed with; kill() kills its workers. A task no worker has
     yet fails then, and a running one ends once its function has. On a
     thread, its kill is a thread's: it is lost at once, and its thread
     kills the workers and ends its tasks. In a process of its own, its
@@ -163,7 +163,8 @@ class Scheduler(Task):
         task's logger below its worker's.
 
         Raises:
-            TypeError: If *fn* cannot be pickled by name.
+            TypeError: If *fn* cannot be pickled by name, or is an async
+                generator function.
             ValueError: If *target* is LOCAL.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
@@ -179,10 +180,12 @@ class Scheduler(Task):
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
+        *,
         nested: bool = False,
     ) -> Task:
         """spawn(); *nested*, for one of its own jobs."""
         self._check_running()
+        _check_has_result(fn)
         _check_picklable(fn)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED

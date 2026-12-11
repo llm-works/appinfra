@@ -7,9 +7,11 @@ it has ended."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 import signal
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +19,7 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    Factory,
     NotRunningError,
     Pool,
     Runtime,
@@ -130,6 +133,21 @@ def chained(said: Chan[Said], targets: Targets) -> None:
         said.send(("stopped", me.id), timeout=DUE)
 
 
+def fails_once_told(gate: Chan[None]) -> None:
+    gate.recv(timeout=DUE)
+    raise ValueError("boom")
+
+
+def starts_one_that_fails(gate: Chan[None]) -> None:
+    this_task().spawn(fails_once_told, gate, target=Target.LOCAL)
+
+
+def starts_one_once_it_has_ended(gate: Chan[None], said: Chan[Said]) -> None:
+    """Spawn chained() from a thread that outlives this task."""
+    run = contextvars.copy_context().run
+    threading.Thread(target=run, args=(starts_once_told, gate, said)).start()
+
+
 def starts_once_told(gate: Chan[None], said: Chan[Said]) -> None:
     gate.recv(timeout=DUE)
     starts(said, (Target.LOCAL,))
@@ -155,9 +173,19 @@ def fans_out(count: int) -> list[str | None]:
     return [task.wait(DUE)[1] for task in tasks]
 
 
+def fans_out_in_a_process(depth: int) -> list[str | None]:
+    """fans_out(), by a process task *depth* process tasks down."""
+    call = (fans_out, 1) if depth == 1 else (fans_out_in_a_process, depth - 1)
+    return this_task().spawn(*call, target=Target.ISOLATED).wait(DUE)
+
+
 def waits_for_a_process(gate: Chan[None]) -> None:
     """Wait for a task in a process of its own: it takes no slot."""
     this_task().spawn(held, gate, target=Target.ISOLATED).wait(DUE)
+
+
+async def ticks() -> AsyncIterator[int]:
+    yield 1
 
 
 def spawns_a_lambda() -> str:
@@ -216,7 +244,7 @@ def setup(request: pytest.FixtureRequest) -> Iterator[Setup]:
             "worker": caller(other(rt).spawn),
         }
         if state == "ended":
-            assert isinstance(rt.spawner, Scheduler)
+            assert rt.spawner is not None
             rt.spawner.cancel()
             assert rt.spawner.join(DUE)
         yield Setup(state, shared, callers)
@@ -286,6 +314,14 @@ class TestPlacement:
         """Refused at spawn(), in a child as well."""
         assert rt.spawn(spawns_a_lambda, target=target).wait(DUE) == "spawn"
 
+    @pytest.mark.parametrize("by_name", [False, True], ids=["runtime", "scheduler"])
+    def test_a_spawn_that_goes_to_it_must_have_a_result(
+        self, rt: Runtime, by_name: bool
+    ) -> None:
+        on: Spawner = other(rt) if by_name else rt
+        with pytest.raises(TypeError, match="async generator"):
+            on.spawn(ticks)
+
 
 class TestSlots:
     @pytest.mark.parametrize("kind", [TaskKind.LOOP, TaskKind.THREAD, TaskKind.PROCESS])
@@ -300,12 +336,24 @@ class TestSlots:
         with Runtime(quiet_lg(), make_spawner=make) as rt:
             assert rt.spawn(fans_out, 3).wait(DUE) == ["spawner"] * 3
 
+    @pytest.mark.parametrize("depth", [1, 2])
+    def test_one_given_back_is_for_what_its_tasks_process_spawns(
+        self, depth: int
+    ) -> None:
+        policy = SchedulerPolicy(max_workers=1, sync_slots=1)
+
+        def make(rt: Runtime) -> Scheduler:
+            return _Spawner(rt, policy)
+
+        with Runtime(quiet_lg(), make_spawner=make) as rt:
+            assert rt.spawn(fans_out_in_a_process, depth).wait(DUE) == ["spawner"]
+
     def test_one_given_back_is_not_for_what_another_process_spawns(self) -> None:
         """Only for what the spawner's own jobs do, which one may wait for."""
         policy = SchedulerPolicy(max_workers=1, sync_slots=1)
         sync = SchedulerLane.SYNC
         with Runtime(quiet_lg(), make_spawner=lambda rt: Scheduler(rt, policy)) as rt:
-            assert isinstance(rt.spawner, Scheduler)
+            assert rt.spawner is not None
             load = rt.spawner.load
             by = caller(rt.spawn, Target.ISOLATED)
             gate: Chan[None] = Chan(None)
@@ -342,6 +390,10 @@ class TestMade:
         with Runtime(quiet_lg(), make_spawner=make) as rt:
             assert [rt.spawner] == made
 
+    def test_a_factorys_runtime_has_one_too(self) -> None:
+        with Factory(quiet_lg()).create(make_spawner=make_spawner) as rt:
+            assert rt.spawn(where).wait(DUE)[1] == "spawner"
+
     def test_one_that_raises_fails_the_start(self) -> None:
         def make(rt: Runtime) -> Scheduler:
             raise ValueError("no spawner")
@@ -363,6 +415,32 @@ class TestMade:
         with pytest.raises(ValueError, match="no spawner"):
             asyncio.run(main())
 
+    def test_one_that_fails_with_a_task_running_leaves_the_loop_to_run(self) -> None:
+        released, tasks = threading.Event(), list[Task]()
+
+        def make(rt: Runtime) -> Scheduler:
+            tasks.append(rt.spawn(released.wait, DUE, target=Target.LOCAL))
+            raise ValueError("no spawner")
+
+        async def main() -> None:
+            asyncio.get_running_loop().call_soon(released.set)
+            async with Runtime(quiet_lg(), make_spawner=make):
+                pass
+
+        with pytest.raises(ValueError, match="no spawner"):
+            asyncio.run(main())
+        assert tasks[0].wait(DUE)  # not lost: the loop released it
+
+    def test_one_refused_by_start_on_a_loop_says_why(self) -> None:
+        def make(rt: Runtime) -> Any:
+            return Pool(other(rt), 1)
+
+        async def main() -> None:
+            Runtime(quiet_lg(), make_spawner=make).start()
+
+        with pytest.raises(TypeError, match="make_spawner must return a Scheduler"):
+            asyncio.run(main())
+
     @pytest.mark.parametrize("made", [lambda rt: rt, Scope, lambda rt: Pool(rt, 1)])
     def test_only_a_scheduler_is_taken(self, made: Any) -> None:
         with pytest.raises(TypeError, match="Scheduler"):
@@ -380,7 +458,7 @@ class TestEnded:
 
         with Runtime(quiet_lg(), make_spawner=make) as rt:
             by = caller(rt.spawn, Target.ISOLATED)
-            assert isinstance(rt.spawner, Scheduler)
+            assert rt.spawner is not None
             rt.spawn(where).join(DUE)  # its placing fails the spawner
             assert rt.spawner.join(DUE)
             with pytest.raises(NotRunningError) as refused:
@@ -431,7 +509,7 @@ def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
 class TestScope:
     def test_its_task_is_placed_by_the_spawner(self, rt: Runtime) -> None:
         gate: Chan[None] = Chan(None)
-        with Scope(rt) as scope:
+        with Scope(rt, timeout=DUE) as scope:
             task = scope.spawn(held, gate)
             assert task in scope.tasks
             gate.send(None)
@@ -447,7 +525,7 @@ class TestScope:
         scope = Scope(on)
         scope.spawn(starts, said, targets).wait(DUE)
         ups = {said.recv(timeout=DUE) for _ in targets}
-        assert ups == {("up", task.id) for task in scope.tasks}
+        assert len(scope.tasks) == len(ups) == len(targets)
         assert scope.close(DUE)
         stops = {said.recv(timeout=0) for _ in targets}
         assert stops == {("stopped", task_id) for _, task_id in ups}
@@ -468,6 +546,22 @@ class TestScope:
         # Both, unless its stop came before its call
         assert [word for word, _ in said] in ([], ["up", "stopped"])
 
+    def test_one_spawned_by_a_task_that_has_ended_is_stopped_with_a_warning(
+        self, rt: Runtime, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gate: Chan[None] = Chan(None)
+        said: Chan[Said] = Chan(None)
+        job = Scope(rt).spawn(starts_one_once_it_has_ended, gate, said)
+        job.wait(DUE)
+        gate.send(None)
+
+        def why() -> list[Any]:
+            return [r.error for r in list(caplog.records) if hasattr(r, "error")]
+
+        assert wait_until(lambda: bool(why()), DUE)
+        (error,) = why()
+        assert error.endswith(f"task {job.id} has ended: its scope takes no more of it")
+
     def test_one_that_ignores_its_stop_is_killed(self, on: Spawner) -> None:
         said: Chan[Said] = Chan(None)
         with Scope(on, timeout=0) as scope:
@@ -477,9 +571,22 @@ class TestScope:
         assert left.join(DUE)
         assert not left.lost
 
+    def test_one_whose_outcome_stays_in_its_worker_is_detached(
+        self, on: Spawner
+    ) -> None:
+        """Waited for, it would seem to have succeeded."""
+        gate: Chan[None] = Chan(None)
+        with Scope(on, timeout=DUE) as scope:
+            scope.spawn(starts_one_that_fails, gate).wait(DUE)
+            (local,) = scope.tasks
+            gate.send(None)
+            assert local.join(DUE)
+            with pytest.raises(RuntimeError, match="detached"):
+                local.wait(DUE)
+
     def test_one_in_a_worker_that_dies_has_ended(self, on: Spawner) -> None:
         said: Chan[Said] = Chan(None)
-        with Scope(on) as scope:
+        with Scope(on, timeout=DUE) as scope:
             scope.spawn(starts, said, (Target.LOCAL,)).wait(DUE)
             said.recv(timeout=DUE)
             (left,) = scope.tasks
@@ -487,5 +594,5 @@ class TestScope:
             assert left.join(DUE)
 
     def test_one_on_another_scheduler_places_there(self, rt: Runtime) -> None:
-        with Scope(other(rt)) as scope:
+        with Scope(other(rt), timeout=DUE) as scope:
             assert scope.spawn(where).wait(DUE)[1] == "other"

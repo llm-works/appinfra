@@ -134,7 +134,6 @@ class Scope:
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
-        nested: bool = False,
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*: the
         scope, or one nested in it. The rest: as SpawnsFor._spawn_for()."""
@@ -142,7 +141,7 @@ class Scope:
 
         def spawn(name: str | None) -> Task:
             if isinstance(on, SpawnsFor):
-                call = (fn, args, name, done, target, derive_lg, task_id, nested)
+                call = (fn, args, name, done, target, derive_lg, task_id)
                 return on._spawn_for(spawner, *call)
             # A caller's own: it takes no task id, and binds its own tasks
             return on.spawn(
