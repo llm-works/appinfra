@@ -114,6 +114,9 @@ class _JobTask(_Task):
     # Its worker reports a stop as either
     stop_signals = STOPS
 
+    # Placed once a worker has the job
+    accepted_at_spawn = False
+
     def __init__(
         self,
         lg: Logger,
@@ -128,7 +131,6 @@ class _JobTask(_Task):
         self._events = events
         self._job = job
         job.handle, job.task_id = self, task_id
-        self.pending()  # placed once a worker has the job
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: TOLD_CANCEL or TOLD_KILL
 

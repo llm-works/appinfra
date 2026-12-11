@@ -18,7 +18,7 @@ import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
@@ -46,10 +46,10 @@ from .task import (
 Ended = tuple[Any, BaseException | None, bool]
 
 # Told a handle ahead of any end: the main runtime has placed its task
-PLACED = "placed"
+ACCEPTED: Final = "accepted"
 
-# What the main runtime tells a handle: PLACED, an end, or None for a loss
-Told = Ended | str | None
+# What the main runtime tells a handle: ACCEPTED, an end, or None for a loss
+Told = Ended | Literal["accepted"] | None
 
 # The ask a child's request travels as
 SPAWN = "spawn"
@@ -87,7 +87,8 @@ class Spawn:
     the id of the handle, which the task gets too. The task is cancelled or
     killed as the handle sends _CANCEL or _KILL on *stops*; *owned*, it is
     also cancelled once the child is gone. On *ends* the main runtime sends
-    how its call ended, whenever that is, and None before if it lost it."""
+    ACCEPTED once it has placed the task, then how its call ended, whenever
+    that is, and None before if it lost it."""
 
     key: int
     call: bytes
@@ -219,6 +220,9 @@ class _RemoteTask(_Task):
 
     __slots__ = ("_shared", "_request", "_call", "_done", "_sent", "kind")
 
+    # Placed once the main runtime says so
+    accepted_at_spawn = False
+
     def __init__(
         self,
         shared: RemoteTasks,
@@ -236,7 +240,6 @@ class _RemoteTask(_Task):
         self._request = request
         self._call: Packed | None = call  # until launch() takes it
         self.kind = kind
-        self.pending()  # placed once the main runtime says so
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: _CANCEL, _KILL or _LET_GO
 
@@ -314,19 +317,19 @@ class _RemoteTask(_Task):
             self.exception = RuntimeError(answer.error)
             self._complete()
 
-    def _told(self, ended: Told) -> None:
+    def _told(self, told: Told) -> None:
         """rt-io: the main runtime lost the task, its call still running, or
         its call ended; for one lost, the late end, which frees what it held.
         Ahead of those, that it placed the task."""
-        if isinstance(ended, str):  # PLACED
+        if told == ACCEPTED:
             self.accept()
             return
         if self._done.is_set():
             return
-        if ended is None:
+        if told is None:
             self._shared.lose(self)
             return
-        self.result, error, self.stopped = ended
+        self.result, error, self.stopped = told
         if error is not None and not self.stopped:
             self.exception, self.exception_tb = error, error.__traceback__
         self._complete()
@@ -390,7 +393,7 @@ def serve(
         unfeed = _noop
         gone()
     # Told first, at once unless the task waits for a worker of a Scheduler
-    task._t.when_accepted(functools.partial(_placed, lg, request.ends, task.id))
+    task._t.when_accepted(functools.partial(_accepted, lg, request.ends, task.id))
     # Before its end is told: the return of one lost is never missed
     task._when_returned(functools.partial(_returned, lg, task, request.ends))
     task._on_end(functools.partial(_ended, lg, task, request.ends, unfeed))
@@ -421,12 +424,12 @@ def _stop(task: Task, level: int) -> None:
         task.cancel()
 
 
-def _tell(lg: Logger, ends: Chan[Told], task_id: int, ended: Told) -> None:
-    """Send *ended* to the handle of task *task_id*, never waiting; one that
-    does not pickle is logged, and told as a failure that says so. Dropped
-    once the child is gone."""
+def _tell(lg: Logger, ends: Chan[Told], task_id: int, told: Told) -> None:
+    """Send *told* to the handle of task *task_id*, never waiting; an end
+    that does not pickle is logged, and told as a failure that says so.
+    Dropped once the child is gone."""
     try:
-        ends._offer(ended)
+        ends._offer(told)
     except _UnsendableError as e:
         lg.warning(
             "task end cannot be sent to the process that asked for it",
@@ -435,13 +438,13 @@ def _tell(lg: Logger, ends: Chan[Told], task_id: int, ended: Told) -> None:
         ends._offer(_not_told(e.error))
 
 
-def _placed(
+def _accepted(
     lg: Logger, ends: Chan[Told], task_id: int, error: BaseException | None
 ) -> None:
     """The task is placed, on any thread: tell its handle. One that ended
     before (*error*) is told its end, and nothing here."""
     if error is None:
-        _tell(lg, ends, task_id, PLACED)
+        _tell(lg, ends, task_id, ACCEPTED)
 
 
 def _ended(

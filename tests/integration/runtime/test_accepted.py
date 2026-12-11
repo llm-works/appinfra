@@ -30,6 +30,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskKind,
+    TaskLostError,
     this_task,
 )
 
@@ -114,6 +115,10 @@ def refused_from_a_child() -> str:
     except Exception as e:
         return type(e).__name__
     return "accepted"
+
+
+def raises(error: BaseException | None) -> None:
+    raise ValueError("an acceptance callback's own")
 
 
 def queued(sched: Scheduler) -> bool:
@@ -222,6 +227,50 @@ class TestSchedulerJob:
             pending.second.wait_accepted(DUE, stop=stop)
         pending.release()
         pending.second.wait_accepted(DUE)
+
+    def test_a_wait_that_gives_up_leaves_nothing_on_the_task(self, rt: Runtime) -> None:
+        pending = Pending(rt, TaskKind.THREAD)
+        for _ in range(3):
+            with pytest.raises(TimeoutError):
+                pending.second.wait_accepted(0)
+        stop = StopSignal()
+        stop.set()
+        with pytest.raises(StoppedError):
+            pending.second.wait_accepted(DUE, stop=stop)
+        assert not pending.second._t.on_accepted
+        pending.release()
+        pending.second.wait_accepted(DUE)
+
+    def test_a_job_lost_before_it_is_placed_is_not_accepted(self, rt: Runtime) -> None:
+        pending = Pending(rt, TaskKind.THREAD)
+        # Lost here, not by kill(): the dispatcher would settle the job first
+        rt._lose(pending.second._t)
+        with pytest.raises(TaskLostError):
+            pending.second.wait_accepted(0)
+        pending.release()
+        pending.first.wait(DUE)
+        with pytest.raises(TaskLostError):  # whatever became of the job since
+            pending.second.wait_accepted(DUE)
+
+    def test_a_callback_that_raises_keeps_neither_the_next_nor_the_end(
+        self, rt: Runtime
+    ) -> None:
+        pending = Pending(rt, TaskKind.THREAD)
+        told: list[BaseException | None] = []
+        pending.second._t.when_accepted(raises)
+        pending.second._t.when_accepted(told.append)
+        rt._lose(pending.second._t)
+        assert [type(error) for error in told] == [TaskLostError]
+        assert pending.second.join(0)
+        pending.release()
+
+    def test_a_wait_refused_on_a_loop_leaves_nothing_on_the_task(
+        self, rt: Runtime
+    ) -> None:
+        pending = Pending(rt, TaskKind.LOOP)
+        rt.spawn(waits_accepted_on_the_loop, pending.second).wait(DUE)
+        assert not pending.second._t.on_accepted
+        pending.release()
 
 
 class TestAskedByAChild:

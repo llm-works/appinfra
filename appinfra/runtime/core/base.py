@@ -20,7 +20,7 @@ from ..chan import Chan, ClosedError
 from ..chan.proxy import _ChanProxy
 from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
 from ..config import Config
-from ..errors import NotRunningError, StoppedError
+from ..errors import NotRunningError, StoppedError, TaskLostError
 from ..io import IO
 from ..relay import ThreadRelay
 from ..stop import StopSignal
@@ -658,6 +658,9 @@ class _Runtime:
             t.lost, t.lost_at = True, time.monotonic()
             self._begin_report(t)
         try:
+            # Before the end is reported: a wait it wakes finds this settled,
+            # and neither a late end nor a late placement changes it
+            t.never_accepted(TaskLostError(t.id))
             self._report_loss(t)
         finally:
             self._finish_report(t)

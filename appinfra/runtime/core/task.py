@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
-from typing import Any, Protocol, final, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, final, runtime_checkable
 
 from ...log import Logger
 from ..chan import Chan, Promise
@@ -381,34 +381,39 @@ class Task:
             TimeoutError: If the task is not placed after *timeout*.
             StoppedError: If the task was stopped before it was placed, or
                 *stop* is set while waiting.
+            TaskLostError: If the task was lost before it was placed.
             RuntimeError: If the wait would block an event loop: ``await
                 task.accepted`` is for there.
             BaseException: What the task failed with, if it never was placed.
         """
         _check_valid(timeout)
-        placed = self._placed()
-        if placed is None:
+        if self._t.is_accepted():
             return
-        if timeout != 0 and asyncio._get_running_loop() is not None:
+        # Before anything is registered: neither refusal leaves a callback
+        if timeout == 0:
+            raise TimeoutError(f"task {self._t.id} is not placed yet")
+        if asyncio._get_running_loop() is not None:
             raise RuntimeError(
                 "wait_accepted() may block the event loop; await task.accepted, "
                 "or pass timeout=0"
             )
-        placed.wait(timeout, stop=stop)
+        accepted, forget = self._accepting()
+        try:
+            accepted.wait(timeout, stop=stop)
+        finally:
+            forget()
 
     @property
     def accepted(self) -> _Accepted:
         """Awaited, ``await task.accepted``: wait_accepted(), on any event loop."""
         return _Accepted(self)
 
-    def _placed(self) -> Promise[None] | None:
+    def _accepting(self) -> tuple[Promise[None], Callable[[], None]]:
         """What settles as the task is placed, and fails if it ends before;
-        None once it is placed."""
-        if self._t.acceptance is True:
-            return None
-        placed: Promise[None] = Promise()
-        self._t.when_accepted(functools.partial(_settle_placed, placed))
-        return placed
+        with what unregisters it, for a wait that gives up."""
+        accepted: Promise[None] = Promise()
+        settle = functools.partial(_settle_accepted, accepted)
+        return accepted, self._t.when_accepted(settle)
 
     def cancel(self) -> Task:
         """Set the task's stop and, on the loop, cancel it; returns at once.
@@ -528,21 +533,25 @@ class _Accepted:
         self._task = task
 
     def __await__(self) -> Generator[Any, None, None]:
-        return self._until_placed().__await__()
+        return self._until_accepted().__await__()
 
-    async def _until_placed(self) -> None:
+    async def _until_accepted(self) -> None:
         """Return once the task is placed; raise as Task.wait_accepted()."""
-        placed = self._task._placed()
-        if placed is not None:
-            await placed
+        if self._task._t.is_accepted():
+            return
+        accepted, forget = self._task._accepting()
+        try:
+            await accepted
+        finally:
+            forget()
 
 
-def _settle_placed(placed: Promise[None], error: BaseException | None) -> None:
-    """Settle *placed* for a task placed, or fail it with why it never was."""
+def _settle_accepted(accepted: Promise[None], error: BaseException | None) -> None:
+    """Settle *accepted* for a task placed, or fail it with why it never was."""
     if error is None:
-        placed.settle(None)
+        accepted.settle(None)
     else:
-        placed.fail(error)
+        accepted.fail(error)
 
 
 # Guards every task's acceptance: taken for a moment, never across a call
@@ -565,6 +574,7 @@ class _Task(ABC):
         "id",
         "name",
         "stop",
+        "_lg",
         "_on_end",
         "_fn",
         "_args",
@@ -594,10 +604,13 @@ class _Task(ABC):
     # What this kind of task runs as; each kind sets its own
     kind: TaskKind
 
-    # Whether it is placed where it runs: True, as most kinds are once
-    # spawned. A kind placed later calls pending(): None while it is not
-    # placed, then True, or the error it ended with before. Under _ACCEPTING
-    acceptance: bool | BaseException | None
+    # Whether this kind of task is placed where it runs as it is spawned; a
+    # kind placed later says so, and accept() says when
+    accepted_at_spawn: ClassVar[bool] = True
+
+    # Whether it is placed where it runs: None while it is not, then True,
+    # or the error it ended with before. Under _ACCEPTING
+    acceptance: Literal[True] | BaseException | None
     # What is called once that is decided, with None or that error
     on_accepted: list[Callable[[BaseException | None], None]] | None
 
@@ -618,9 +631,9 @@ class _Task(ABC):
         stop: StopSignal,
     ) -> None:
         """Initialize task; *on_end* is called once the call has ended."""
-        self.id, self.name, self.stop, self._on_end = task_id, name, stop, on_end
-        # Until the call takes them (_take_call())
-        self._fn, self._args = fn, args
+        self.id, self.name, self.stop, self._lg = task_id, name, stop, lg
+        # The function and arguments are held until the call takes them (_take_call())
+        self._on_end, self._fn, self._args = on_end, fn, args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
         running = _Running(TaskContext(task_id, name, lg, stop), weakref.ref(self))
@@ -643,7 +656,7 @@ class _Task(ABC):
         # What is called once the call itself has ended: a lost task keeps
         # its slot in what limits how many run, until then
         self.on_returned: list[Callable[[], None]] | None = None
-        self.acceptance, self.on_accepted = True, None
+        self.acceptance, self.on_accepted = self.accepted_at_spawn or None, None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None
         # The loop was left to send the end, which found the Chan full
@@ -722,25 +735,50 @@ class _Task(ABC):
             self.exception = e
             self.exception_tb = _past_own_frames(e, self)
 
-    def pending(self) -> None:
-        """Not placed as it is spawned: accept() says when; before the launch."""
-        self.acceptance = None
-
     def accept(self) -> None:
         """The task is placed where it runs; from any thread, and never waits."""
         self._decide(True)
 
-    def when_accepted(self, fn: Callable[[BaseException | None], None]) -> None:
+    def never_accepted(self, error: BaseException) -> None:
+        """The task has ended for the runtime with *error*: one not placed by
+        then never is. Nothing for one placed, or ended, already."""
+        self._decide(error)
+
+    def is_accepted(self) -> bool:
+        """True once the task is placed; raise why, if it ended before it was."""
+        with _ACCEPTING:
+            decided = self.acceptance
+        if isinstance(decided, BaseException):
+            raise decided
+        return decided is True
+
+    def when_accepted(
+        self, fn: Callable[[BaseException | None], None]
+    ) -> Callable[[], None]:
         """Call *fn* once the task is placed, with None, or has ended before,
-        with why; at once if either has happened. *fn* must not wait."""
+        with why; at once if either has happened. *fn* must not wait; an
+        exception it raises once registered is logged. Returns what
+        unregisters it."""
+        forget = functools.partial(self._forget_accepted, fn)
         with _ACCEPTING:
             decided = self.acceptance
             if decided is None:
-                self.on_accepted = [*(self.on_accepted or ()), fn]
-                return
+                # In place: _decide() takes the list and leaves None, under
+                # this lock, so none that is being called is appended to
+                if self.on_accepted is None:
+                    self.on_accepted = []
+                self.on_accepted.append(fn)
+                return forget
         fn(decided if isinstance(decided, BaseException) else None)
+        return forget
 
-    def _decide(self, how: bool | BaseException) -> None:
+    def _forget_accepted(self, fn: Callable[[BaseException | None], None]) -> None:
+        """Unregister *fn* from the acceptance, if it is still registered."""
+        with _ACCEPTING:
+            if self.on_accepted is not None and fn in self.on_accepted:
+                self.on_accepted.remove(fn)
+
+    def _decide(self, how: Literal[True] | BaseException) -> None:
         """Settle the acceptance as *how*, once, and tell who waits for it."""
         with _ACCEPTING:
             if self.acceptance is not None:
@@ -749,9 +787,17 @@ class _Task(ABC):
             self.on_accepted = None
         error = how if isinstance(how, BaseException) else None
         for fn in told or ():
-            fn(error)
+            # One that raises keeps neither the next from being told nor the
+            # task's end, which follows this, from being reported
+            try:
+                fn(error)
+            except Exception as e:
+                self._lg.warning(
+                    "task acceptance hook failed",
+                    extra={"task_id": self.id, "task_name": self.name, "exception": e},
+                )
 
-    def _never_placed(self) -> BaseException:
+    def _why_unaccepted(self) -> BaseException:
         """Why the task, ended, was never placed: its error, or its stop."""
         if self.exception is not None:
             return self.exception
@@ -761,5 +807,5 @@ class _Task(ABC):
         """Once the call has ended: set its stop, and report the end."""
         self.stop.set()
         if self.acceptance is None:
-            self._decide(self._never_placed())
+            self._decide(self._why_unaccepted())
         self._on_end(self)

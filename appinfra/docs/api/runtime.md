@@ -274,7 +274,8 @@ A task is accepted once it is placed where it runs. A task spawned on a `Runtime
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
 asked the main runtime for, once that runtime has placed it. `wait_accepted()` and
 `await t.accepted` wait for that and for nothing after it; a task that ended before it was placed
-raises what it ended with, a `StoppedError` for one that was cancelled:
+raises what it ended with, a `StoppedError` for one that was cancelled and a `TaskLostError` for
+one that was lost:
 
 ```python
 t = sched.spawn(render, path)
