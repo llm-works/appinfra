@@ -238,9 +238,7 @@ class Stub:
         if event[0] == OUTCOME:
             _settle(handles, event)
         elif event[0] == ACCEPTED:
-            handle = handles.get(event[1])
-            if handle is not None:  # not ended meanwhile
-                handle.accept()
+            _accept(handles, event[1])
         elif event[0] == SUBMIT:
             self._submit(remote, handles, event[1])
         elif event[0] == DOWN:  # spawn() refuses from here on
@@ -267,7 +265,8 @@ class Stub:
             handles.pop(job.id).settle(None, e)
 
     def _ended(self, handles: dict[int, Settles]) -> None:
-        """Settle the outcomes that came, then end every job left."""
+        """Settle the outcomes and tell the acceptances that came, then end
+        every job left."""
         self._events.close()
         self._up.close()
         with contextlib.suppress(ClosedError, TimeoutError):
@@ -275,6 +274,8 @@ class Stub:
                 event = self._events.recv(timeout=0)
                 if event[0] == OUTCOME:
                     _settle(handles, event)
+                elif event[0] == ACCEPTED:
+                    _accept(handles, event[1])
                 elif event[0] == SUBMIT:
                     handles[event[1].id] = event[1].handle
         error = self._error or StoppedError(STOPPED)
@@ -288,6 +289,13 @@ def _settle(handles: dict[int, Settles], event: tuple[Any, ...]) -> None:
     handle = handles.pop(jid, None)
     if handle is not None:
         handle.settle(result, error)
+
+
+def _accept(handles: dict[int, Settles], jid: int) -> None:
+    """Tell the job *jid* that a worker has it, unless it was ended already."""
+    handle = handles.get(jid)
+    if handle is not None:
+        handle.accept()
 
 
 def _no_load() -> Load:

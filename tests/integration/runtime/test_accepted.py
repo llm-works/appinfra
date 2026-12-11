@@ -13,6 +13,7 @@ import threading
 import types
 from collections.abc import Callable, Iterator
 from typing import Any
+from unittest.mock import ANY, MagicMock, call
 
 import pytest
 
@@ -33,6 +34,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
+from appinfra.runtime.scheduler.stub import ACCEPTED, Stub
 
 # Seconds a wait may take at most: the failure path
 DUE = 30.0
@@ -271,6 +273,16 @@ class TestSchedulerJob:
         rt.spawn(waits_accepted_on_the_loop, pending.second).wait(DUE)
         assert not pending.second._t.on_accepted
         pending.release()
+
+
+class TestSchedulerProcessEnded:
+    def test_an_acceptance_that_came_is_told_before_the_job_is_ended(self) -> None:
+        stub = Stub.__new__(Stub)  # Private: its thread's last step, without a process
+        stub._events, stub._up, stub._error = Chan(None), Chan(1), None
+        handle = MagicMock()
+        stub._events.send((ACCEPTED, 7), timeout=0)
+        stub._ended({7: handle})
+        assert handle.mock_calls == [call.accept(), call.settle(None, ANY)]
 
 
 class TestAskedByAChild:
