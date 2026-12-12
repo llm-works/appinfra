@@ -330,14 +330,18 @@ class TestPending:
         tasks' own: one stopped frees its slot for those pending."""
         pool = Pool(rt, 2)
         subs: Chan[Task] = Chan(None)
+        both_hold: Chan[None] = Chan(None)
 
         async def spawns_into_its_pool() -> int:
+            await both_hold.arecv(timeout=DUE)  # the other holds its slot too
             sub = pool.spawn(double, 21)
             await subs.asend(sub)
             result: int = await sub  # a cancel interrupts it here
             return result
 
         holders = [pool.spawn(spawns_into_its_pool) for _ in range(2)]
+        for _ in holders:
+            both_hold.send(None)
         assert all(pending(subs.recv(timeout=DUE)) for _ in holders)
         holders[0].cancel()
         with pytest.raises(StoppedError):
