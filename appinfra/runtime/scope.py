@@ -214,8 +214,9 @@ class Scope:
 
     @staticmethod
     def _cancel(tasks: tuple[Task, ...]) -> None:
-        """Cancel *tasks*, latest first: a pool launches its pending tasks in
-        spawn order, so each is cancelled before a running one frees its slot."""
+        """Cancel *tasks*, latest first."""
+        # A pool launches its pending tasks in spawn order: each is cancelled
+        # before a running one frees its slot
         for task in reversed(tasks):
             task.cancel()
 

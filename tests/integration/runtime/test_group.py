@@ -308,6 +308,36 @@ class TestFailure:
         with pytest.raises(ValueError, match="boom"):
             g.wait(DUE)
 
+    def test_a_failure_cancels_a_pending_task_before_a_running_one(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The running one, ending, frees no slot for the pending one to launch on."""
+        release, entered = threading.Event(), threading.Event()
+        ran: list[int] = []
+
+        def fails_on_release() -> None:
+            assert release.wait(DUE)
+            raise ValueError("boom")
+
+        g = Group(rt, limit=2)
+        g.spawn(fails_on_release)
+        running = g.spawn(until_stopped_after, entered)
+        assert entered.wait(DUE)
+        pending = g.spawn(ran.append, 1)
+        cancelled: list[int] = []
+        cancel = Task.cancel
+
+        def recorded(task: Task) -> Task:
+            cancelled.append(task.id)
+            return cancel(task)
+
+        monkeypatch.setattr(Task, "cancel", recorded)
+        release.set()
+        with pytest.raises(ValueError, match="boom"):
+            g.wait(DUE)
+        assert cancelled == [pending.id, running.id]
+        assert ran == []
+
     def test_only_the_first_failure_cancels_the_others(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:

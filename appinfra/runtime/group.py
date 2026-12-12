@@ -155,7 +155,9 @@ class Group:
                 return
             self._failed = task
             others = [each for each in self._tasks if each is not task]
-        for each in others:
+        # Latest first: a pool launches its pending tasks in spawn order, so each
+        # is cancelled before a running one frees its slot
+        for each in reversed(others):
             each.cancel()
 
     def _snapshot(self) -> tuple[list[Task], Task | None]:
