@@ -224,15 +224,16 @@ watcher.remove_section_callback("proxy.plugins", on_plugins_changed)
 ## Hot-Reload in Child Processes
 
 The watcher runs in the application's process and reloads that process's loggers. A runtime
-process task (`spawn(..., target=Target.ISOLATED)`) logs through the runtime's logger,
-which crosses to the child as it starts:
+process task (`spawn(..., target=Target.ISOLATED)`) or Scheduler worker logs through the
+runtime's logger, which crosses to the child as it starts:
 
 - formatting follows a reload: the child's records are formatted by the parent's handlers
 - the parent's handler levels follow a reload too, and apply to the child's records: raising
   the level filters a running child's records as well
 - the child's own level and topic rules are the ones it started with: a record below its
-  starting level is dropped in the child, so lowering the level, or a topic rule, reaches
-  only the children started after the reload
+  starting level, the lowest level the runtime's logger let through when the child started, is
+  dropped in the child, so lowering the level, or a topic rule, reaches only the children
+  started after the reload
 
 ### Using Ticker for Periodic Tasks
 

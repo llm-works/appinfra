@@ -364,6 +364,36 @@ class TestLoggerQueueConfig:
             lg = LoggerFactory.derive(lg, "b")
         assert lg.queue_config(None)["level"] == level
 
+    def test_queue_config_carries_a_global_logging_disable(self) -> None:
+        """logging.disable() turns isEnabledFor() off; the child gets the same."""
+        from appinfra.log import LogConfig, LoggerFactory
+
+        root = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        lg = LoggerFactory.derive(root, "globally-disabled")
+        logging.disable(logging.CRITICAL)
+        try:
+            assert lg.queue_config(None)["level"] == logging.CRITICAL + 1
+        finally:
+            logging.disable(logging.NOTSET)
+
+    def test_from_queue_config_keeps_the_carried_level_under_its_own_rule(
+        self,
+    ) -> None:
+        """A rule on the carried logger's own name is already in the carried
+        level; the child does not apply it again above the parent's ancestors."""
+        from queue import SimpleQueue
+
+        from appinfra.log import LogConfig, Logger, LoggerFactory, LogLevelManager
+
+        root = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        LogLevelManager.get_instance().add_rule(
+            "/own-rule", "debug", source="test", priority=1
+        )
+        lg = LoggerFactory.derive(root, "own-rule")
+        child = Logger.from_queue_config(lg.queue_config(SimpleQueue()), name=lg.name)
+        assert not child.isEnabledFor(logging.DEBUG)
+        assert child.isEnabledFor(logging.WARNING)
+
     def test_from_queue_config_creates_logger(self, queue):
         """Test from_queue_config creates a logger with queue handler."""
         from appinfra.log import Logger

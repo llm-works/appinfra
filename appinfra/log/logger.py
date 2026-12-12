@@ -141,25 +141,29 @@ class Logger(logging.Logger):
         if not super().isEnabledFor(level):
             return False
 
-        # Only check parent if it's one of our loggers (has _root_logger attribute)
-        # This avoids interference when Logger class is used by plain logging.getLogger()
+        parent = self._appinfra_parent()
+        return parent is None or parent.isEnabledFor(level)
+
+    def _appinfra_parent(self) -> logging.Logger | None:
+        """The parent the level walk goes on to, or None where it stops."""
+        # Only our loggers (with _root_logger set) are walked, so a plain
+        # logging.getLogger() parent does not interfere
         if self.parent and hasattr(self.parent, "_root_logger"):
-            return self.parent.isEnabledFor(level)
+            return self.parent
+        return None
 
-        return True
-
-    def _walked_level(self) -> int:
+    def _lowest_enabled_level(self) -> int:
         """The lowest level isEnabledFor() lets through; above CRITICAL if a
         logger on the walk is disabled."""
-        lg: logging.Logger = self
-        level = logging.NOTSET
-        while True:
+        # logging.disable(n) turns off every level up to n, as super() checks
+        level = self.manager.disable + 1 if self.manager.disable else logging.NOTSET
+        lg: logging.Logger | None = self
+        while lg is not None:
             if lg.disabled:
                 return logging.CRITICAL + 1
             level = max(level, lg.getEffectiveLevel())
-            if not (lg.parent and hasattr(lg.parent, "_root_logger")):
-                return level
-            lg = lg.parent
+            lg = lg._appinfra_parent() if isinstance(lg, Logger) else None
+        return level
 
     def setLevel(self, level: int | str) -> None:
         """Set level and clear this logger's cache.
@@ -445,7 +449,8 @@ class Logger(logging.Logger):
         Returns a picklable dict containing everything a worker process needs
         to send log records back to this logger's queue, including:
         - The queue for sending records
-        - The base log level
+        - The lowest level this logger lets through, its ancestors and a
+          disable included, and this logger's name
         - LogLevelManager rules for pattern-based level filtering
         - The pre-populated extra fields, pickled with the rest: a value
           that does not pickle fails the worker's start
@@ -479,9 +484,10 @@ class Logger(logging.Logger):
         level_manager = LogLevelManager.get_instance()
         return {
             "queue": queue,
-            # A child's logger has no ancestors to walk: it gets what the
-            # walk from this logger lets through
-            "level": self._walked_level(),
+            # A child's logger has no ancestors: it gets the lowest level
+            # this logger lets through
+            "level": self._lowest_enabled_level(),
+            "name": self.name,
             "level_rules": level_manager.to_dict(),
             "extra": self._extra.copy(),
         }
@@ -492,10 +498,10 @@ class Logger(logging.Logger):
         Create a logger from queue configuration.
 
         This creates a logger that sends records to a queue, where a parent
-        process listener will format and emit them. The logger's level is
-        determined by:
-        1. LogLevelManager pattern rules (if the name matches a pattern)
-        2. The base level from config (fallback)
+        process listener will format and emit them. The logger's level is:
+        1. The carried level, if name is the carried logger's own name
+        2. Otherwise a LogLevelManager rule matching name, else the carried
+           level
         It adds the parent's pre-populated extra fields to every record.
 
         Args:
@@ -522,8 +528,11 @@ class Logger(logging.Logger):
         if "level_rules" in config:
             level_manager.from_dict(config["level_rules"])
 
-        # Determine effective level: pattern match or fallback to base level
-        effective_level = level_manager.get_effective_level(name)
+        # The carried logger's own rule is already in its carried level; applying
+        # it again would lift the child above the parent's ancestors
+        effective_level = None
+        if name != config.get("name"):
+            effective_level = level_manager.get_effective_level(name)
         if effective_level is None:
             effective_level = config["level"]
 
