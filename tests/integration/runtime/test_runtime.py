@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import sys
 import threading
 import time
 import traceback
@@ -30,6 +31,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
+from appinfra.runtime.core.task import _STARTING, _Task
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
 from tests.helpers.loop_clock import hold_clock, record_settles, settled
@@ -486,6 +488,20 @@ class TestThreadTask:
         with pytest.raises(ValueError, match="boom"):
             t.wait(timeout=5.0)
         assert _wait_until(lambda: freed() is None)
+
+    def test_its_start_calls_no_python_code_under_the_start_lock(self, rt, monkeypatch):
+        """A Python call is where a pending GC pass runs, and with it any
+        finalizer: one that starts or kills a task would deadlock on the lock."""
+        is_set, seen = StopSignal.is_set, []
+
+        def recorded(signal: StopSignal) -> bool:
+            if sys._getframe(1).f_code is _Task._start_call.__code__:  # Private
+                seen.append(_STARTING.locked())  # Private
+            return is_set(signal)
+
+        monkeypatch.setattr(StopSignal, "is_set", recorded)
+        rt.spawn(int).wait(timeout=5.0)
+        assert seen == [False]
 
     def test_an_ended_task_is_collected_before_its_thread_finishes(
         self, rt, monkeypatch

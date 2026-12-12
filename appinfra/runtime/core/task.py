@@ -696,12 +696,14 @@ class _Task(ABC):
         """The runner starts the call: its function and arguments, taken from
         here. None if its stop came first: the call never begins, and the
         task has ended as stopped, here or by a kill."""
-        # The old values are held in locals and any tuple is built past the
-        # lock: a finalizer that runs under it and starts or kills a task
-        # deadlocks every task start in the process
+        # Nothing under the lock allocates, frees or calls Python code, where a
+        # GC pass runs: a finalizer that starts or kills a task there
+        # deadlocks every task start in the process. A stop set past this
+        # read is one that came just after the start
+        stopped = self.stop.is_set()
         with _STARTING:
             fn, args = self._fn, self._args
-            begins = fn is not _no_call and not self.stop.is_set()
+            begins = fn is not _no_call and not stopped
             if begins:
                 self._fn, self._args = None, ()
             else:
