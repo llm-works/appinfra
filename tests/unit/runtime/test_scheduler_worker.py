@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from appinfra.runtime import StoppedError, StopSignal, TaskDone, TaskLostError
+from appinfra.runtime.chan.chan import _pickled
+from appinfra.runtime.core.args import _async_callable
 from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
     CANCEL,
@@ -35,9 +37,29 @@ from appinfra.runtime.scheduler.worker import (
 DUE = 30.0
 
 
+# The calls of the jobs made here, by key: a mock does not pickle, its key does
+_CALLS: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+
+
+def _kept_call(key: int) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+    return _CALLS[key]
+
+
+class _Kept:
+    """Pickles as its key in _CALLS, and restores as the call kept there."""
+
+    def __init__(self, key: int) -> None:
+        self.key = key
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_kept_call, (self.key,))
+
+
 def job_of(fn: Callable[..., Any], *args: Any, jid: int = 7) -> Job:
     """Job *jid*, a call of *fn* with *args*."""
-    return Job(jid, fn, args, lg_suffix=None, name=None, asker=None)
+    _CALLS.append((fn, args))
+    call = _pickled(_Kept(len(_CALLS) - 1))
+    return Job(jid, call, _async_callable(fn), lg_suffix=None, name=None, asker=None)
 
 
 def end(error: BaseException | None = None) -> TaskDone:
@@ -275,11 +297,11 @@ def sync_jobs() -> tuple[_SyncJobs, MagicMock, MagicMock, MagicMock]:
 def call_of(running: MagicMock, *, stop_set: bool = False) -> None:
     """Make the call the last started job's task would, on its thread, its
     stop set if *stop_set*."""
-    (job,) = running.spawn.call_args.args
+    _, fn, args = running.spawn.call_args.args
     task = MagicMock()
     task.stop = stopped() if stop_set else StopSignal()
     with patch.object(worker, "this_task", return_value=task):
-        job.fn(*job.args)
+        fn(*args)
 
 
 def reported(events: MagicMock) -> list[tuple[Any, ...]]:
@@ -507,3 +529,38 @@ class TestFollowedJobs:
             sync.start(job_of(acoroutine))
         assert running.spawn.mock_calls == []
         assert reported(events) == [(7, None, RuntimeError)]
+
+
+def _not_restored(kind: type[BaseException]) -> None:
+    raise kind("not restored")
+
+
+class _NotRestored:
+    """Pickles, and raises *kind* as it is restored."""
+
+    def __init__(self, kind: type[BaseException]) -> None:
+        self.kind = kind
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_not_restored, (self.kind,))
+
+
+class TestACallThatDoesNotRestore:
+    @pytest.mark.parametrize("cancelled", [False, True])
+    # Not only an Exception: whatever its pickle code raises, as on the sync lane
+    @pytest.mark.parametrize("kind", [ValueError, SystemExit])
+    def test_fails_its_job_alone(
+        self, cancelled: bool, kind: type[BaseException]
+    ) -> None:
+        """Its error is the job's outcome, or the cancel, should one have
+        come first: either way no task is spawned."""
+        running = _Running(MagicMock(), MagicMock(), "worker")
+        if cancelled:
+            running.cancel(7)
+        events = MagicMock(asend=AsyncMock())
+        job = Job(7, _pickled(_NotRestored(kind)), False, None, None, None)
+        asyncio.run(worker._run_job(job, events, running))
+        ((_, jid, result, error),) = [c.args[0] for c in events.asend.mock_calls]
+        assert (jid, result) == (7, None)
+        assert type(error) is (StoppedError if cancelled else kind)
+        assert not running.take_cancel(7)

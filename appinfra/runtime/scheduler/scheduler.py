@@ -11,14 +11,21 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
-import pickle
 from collections.abc import Callable
 from typing import Any
 
 from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
+from ..chan.chan import Pickled, _pickled
+from ..chan.codec import MAX_CALL
 from ..chan.link import describe
-from ..core.args import _check_has_result, _lg_suffix, _task_name, _task_target
+from ..core.args import (
+    _async_callable,
+    _check_has_result,
+    _lg_suffix,
+    _task_name,
+    _task_target,
+)
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NotRunningError
@@ -163,8 +170,8 @@ class Scheduler(Task):
         task's logger below its worker's.
 
         Raises:
-            TypeError: If *fn* cannot be pickled by name, or is an async
-                generator function.
+            TypeError: If *fn* and *args* do not pickle, *fn* by name, or
+                exceed a frame; or if *fn* is an async generator function.
             ValueError: If *target* is LOCAL.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
@@ -186,15 +193,15 @@ class Scheduler(Task):
         """spawn(); *nested*, for one of its own jobs."""
         self._check_running()
         _check_has_result(fn)
-        _check_picklable(fn)
+        call = _packed(fn, args)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
         scope = Scoped(spawner._default_name()) if isinstance(spawner, Scope) else None
         job = _Job(
             jid,
-            fn,
-            args,
+            call,
+            coroutine=_async_callable(fn),
             lane=lane,
             isolated=isolated,
             lg_suffix=suffix,
@@ -269,11 +276,21 @@ def _its_call(
     )
 
 
-def _check_picklable(fn: Callable[..., Any]) -> None:
-    """Raise TypeError if *fn* cannot be pickled to a worker."""
+def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:
+    """*fn* and *args*, pickled once for the worker; TypeError if they do not
+    pickle, or exceed a frame."""
     try:
-        pickle.dumps(fn)
-    except Exception as e:
-        raise TypeError(
-            f"a job's function is pickled to its worker: {fn!r} cannot be: {e}"
-        ) from e
+        call = _pickled((fn, args))
+    except Exception as e:  # A TimeoutError too: not a full lane
+        raise _not_pickled(fn, e) from e
+    if len(call.data) > MAX_CALL:
+        raise _not_pickled(fn, ValueError(f"{len(call.data)} bytes exceed a frame"))
+    return call
+
+
+def _not_pickled(fn: Callable[..., Any], error: Exception) -> TypeError:
+    """What spawn() raises for a call of *fn* that pickling failed for with *error*."""
+    return TypeError(
+        "a job's function and arguments are pickled to its worker: "
+        f"{fn!r} or its arguments cannot be: {error}"
+    )

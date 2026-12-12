@@ -45,3 +45,9 @@ class TaskLostError(Exception):
     def __str__(self) -> str:
         """``task 7 was lost: still running after its hard stop``."""
         return f"task {self.task_id} was lost: still running after its hard stop"
+
+
+class WorkerNotReadyError(Exception):
+    """A Scheduler worker was not ready within its policy's ready_timeout, and
+    was killed: what its dedicated task, or a scheduler that fails of it,
+    ends with."""

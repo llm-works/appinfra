@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
-from ..core.args import _async_callable
+from ..chan.chan import Pickled, _unpickled
 from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
@@ -33,8 +33,8 @@ class Job(NamedTuple):
     """A job as it is sent to its worker."""
 
     id: int
-    fn: Callable[..., Any]
-    args: tuple[Any, ...]
+    call: Pickled  # its function and arguments, restored as it starts
+    coroutine: bool  # its function's call makes one, or an async generator
     lg_suffix: str | None  # its logger's, below its worker's
     name: str | None  # its Task's, which its call in the worker has too
     asker: Asker | None  # its Task, if in a Scope
@@ -80,14 +80,16 @@ class _Running:
         # follower spawns it (_SyncJobs keeps the window before that)
         self._cancelled: set[int] = set()
 
-    def spawn(self, job: Job) -> Task | None:
-        """Spawn *job*'s call as a task and keep it; None if it was cancelled
-        before."""
+    def spawn(
+        self, job: Job, fn: Callable[..., Any], args: tuple[Any, ...]
+    ) -> Task | None:
+        """Spawn *job* as a task calling *fn* with *args*, and keep it; None if
+        it was cancelled before."""
         own, suffix = job.lg_suffix, self._lg_suffix
         suffix = suffix if own is None else f"{suffix}/{own}"
         on = this_task()._spawner  # the worker's runtime
         assert isinstance(on, _InChildRuntime)
-        call = (on, job.fn, job.args, job.name, None, Target.LOCAL, suffix)
+        call = (on, fn, args, job.name, None, Target.LOCAL, suffix)
         with self._lock:
             if job.id in self._cancelled:
                 self._cancelled.discard(job.id)
@@ -96,6 +98,15 @@ class _Running:
                 task = on._spawn_known(job.asker, *call)
             self._tasks[job.id] = task
             return task
+
+    def take_cancel(self, jid: int) -> bool:
+        """Take job *jid*'s cancel, recorded before it was spawned: True if
+        there was one; it is never spawned."""
+        with self._lock:
+            if jid not in self._cancelled:
+                return False
+            self._cancelled.discard(jid)
+            return True
 
     def _waits(self, jid: int, waits: bool) -> None:
         """Tell the scheduler that job *jid* waits for a task it spawned, or
@@ -164,15 +175,14 @@ class _SyncJobs:
     def start(self, job: Job) -> None:
         """Start *job* as a task; one the runtime refuses fails with why."""
         jid = job.id
-        if _async_callable(job.fn):  # A policy's lane, not the function's
+        if job.coroutine:  # A policy's lane, not the function's
             self._start_followed(job)
             return
         with self._lock:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            args = (jid, job.fn, job.args)
-            task = self._running.spawn(job._replace(fn=self._call, args=args))
+            task = self._running.spawn(job, self._call, (jid, job.call))
         except Exception as e:
             self._drop(jid, e)
             return
@@ -226,15 +236,16 @@ class _SyncJobs:
         finally:  # Its own cancel too: the job is counted as ended
             self._reported()
 
-    def _call(self, jid: int, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
-        """Job *jid*'s task, on its thread: call it and report the outcome,
-        unless it was dropped before."""
+    def _call(self, jid: int, call: Pickled) -> None:
+        """Job *jid*'s task, on its thread: restore its call, make it and
+        report the outcome, unless it was dropped before."""
         if not self._claim(jid):
             return
         if this_task().stop.is_set():  # Stopped before its call began
             self._done(jid, None, StoppedError("the task was stopped"))
             return
-        try:
+        try:  # A call that does not restore fails as the call would
+            fn, args = _unpickled(call)
             result, error = fn(*args), None
         except BaseException as e:  # The job's outcome, not this thread's
             result, error = None, e
@@ -408,7 +419,15 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
     it was lost: its call runs on then, its outcome reported if it ends."""
     jid = job.id
     try:
-        task = running.spawn(job)
+        fn, args = _unpickled(job.call)
+    # Whatever the caller's pickle code raises is the job's failure, as on the
+    # sync lane: the worker serves on. No await here: no cancel lands in it
+    except BaseException as e:
+        cancelled = StoppedError("the task was cancelled")
+        await _areport(events, jid, None, cancelled if running.take_cancel(jid) else e)
+        return
+    try:
+        task = running.spawn(job, fn, args)
     except Exception as e:  # The runtime refused it
         await _areport(events, jid, None, e)
         return

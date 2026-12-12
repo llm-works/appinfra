@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from appinfra.runtime.chan.chan import _pickled
 from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Queue, _Worker
 from appinfra.runtime.scheduler.job import _Job
 from appinfra.runtime.scheduler.policy import Lane, Policy
@@ -19,8 +20,8 @@ from appinfra.runtime.scheduler.worker import DONE, LOST, WAITS
 def job(jid: int, *, nested: bool = False) -> _Job:
     made = _Job(
         jid,
-        len,
-        ("ab",),
+        _pickled((len, ("ab",))),
+        coroutine=False,
         lane=Lane.SYNC,
         isolated=False,
         lg_suffix=None,

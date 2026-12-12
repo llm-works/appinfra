@@ -95,9 +95,11 @@ python scheduler_kinds.py -s 3
 
 ## `fanout.py`
 
-One coroutine, a task in a worker, spawns CPU-bound functions with `Target.GLOBAL` and awaits
-them: in a worker, `GLOBAL` is the `Scheduler`'s, which places each on a worker of its own, so
-the cores work at once while the coroutine waits.
+One coroutine, a task in a worker, spawns coroutines that compute with `Target.GLOBAL` and awaits
+them: in a worker, `GLOBAL` is the `Scheduler`'s, whose default policy gives each task, async
+ones too, a worker of its own, so the cores work at once while the spawner waits. A coroutine
+that computes holds its worker's loop: packed into one worker, the tasks would run one after
+another.
 
 | Flag | What it sets |
 |------|--------------|

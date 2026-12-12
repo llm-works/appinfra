@@ -666,7 +666,9 @@ It is the runtime's own, but two kinds of the caller's code run on it:
 - **pickling**: a value that crosses between processes is unpickled on the I/O thread of the
   process that receives it, and a value another process receives from a `Chan` made here is
   pickled on this one. What a type defines for pickle runs there: `__reduce__`, `__getstate__`,
-  `__setstate__`, and the import of its module if it was not imported yet
+  `__setstate__`, and the import of its module if it was not imported yet. A `Scheduler` task
+  spawned in one of its workers is unpickled there in the main process, and its function and
+  arguments pickled again, for the worker it goes to
 
 A pickle method only builds and restores state. If it does more:
 - **it waits on the runtime** (`recv()`, the `wait()` or `join()` of a task still running,
@@ -1235,6 +1237,13 @@ if __name__ == "__main__":
   comes back with the worker's traceback as a note
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
+- a worker not ready within the policy's `ready_timeout` (60 s) is killed, as the scheduler
+  serves or as it stops, with `WorkerNotReadyError` as what ended it: a `Target.ISOLATED`
+  task's own worker fails that task with it. While no shared worker is ready (one a task can be
+  placed on), its end counts as one before it was ready, and the scheduler fails with it as the
+  last of the workers that keep ending before they are ready (below). Beside a ready shared
+  worker, it is replaced while a task waits for a worker, and no task is held back for the
+  replacement, which may hang too
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what
@@ -1272,11 +1281,16 @@ if __name__ == "__main__":
   it has, and is killed once the lost ones are all it still runs, at once if there is no other.
   A `done` channel then hears how the call ended after all: with its function's outcome, or
   with its worker
-- `load()` is a `SchedulerLoad` snapshot: the tasks queued per lane, and each worker's load
+- `load()` is a `SchedulerLoad` snapshot: the tasks queued per lane, each worker's load, and
+  `late`, the shared workers killed in a row for their ready deadline (0 again once one gets
+  ready)
 
 A function spawned on a scheduler is pickled to its worker by name: it is defined at module
-level, and `spawn()` refuses one that does not pickle, a lambda say. Its arguments are pickled
-too, through the scheduling process: keep them small. On a scheduler with
+level. The function and its arguments are pickled once, by `spawn()`, which raises `TypeError` for
+a call that does not pickle (a lambda, a lock) or is longer than a frame. A change the caller makes
+to the arguments after `spawn()` is not what the task gets. The call is restored in the worker as
+the task starts: one that does not restore there fails that task, and the worker serves on. The
+call goes through the scheduling process: keep it small. On a scheduler with
 `kind=TaskKind.PROCESS` they cross twice more: into the scheduler's process, and from it to the
 worker through the main process; each task is handed to it with one local round trip, so very
 short tasks run at a lower rate there than on the other kinds. A task given a path, a key or a
@@ -1292,8 +1306,8 @@ scheduler's. `SchedulerPolicy` decides, by default:
 |--------|----------------|
 | `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
 | `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
-| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest; `None` keeps the task queued |
-| `start(load)` | up to `min_workers` (1), then one worker per task queued that no slot will take, up to `max_workers` (every core but one) |
+| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does. No task waits for a starting worker while `load.late` |
+| `start(load)` | up to `min_workers` (1), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |
 
@@ -1305,14 +1319,34 @@ that may not [take a slot given back](#scheduler), `running` is at least the wor
 kind, those that wait included. A policy that keeps tasks queued until none waits deadlocks: the
 one that waits may wait for one it keeps.
 
+A task may wait for its worker's process to start. A coroutine that computes holds its worker's
+loop, so a worker each is what spreads async tasks over the cores; one that mostly waits gains
+nothing from a process of its own. Measured on 32 cores, 0.5 s per task, with one worker up as
+by default:
+
+| Tasks | Load | Packed in a worker's async slots | A worker each, then shared |
+|-------|------|----------------------------------|-----------------------------|
+| 10 | async, computes | 5.00 s, 1 process | 0.52 s, 10 processes |
+| 100 | async, computes | 50.0 s, 1 process | 2.09 s, 31 processes |
+| 100 | async, waits | 0.51 s, 1 process | 0.58 s, 31 processes |
+| 100 | sync, computes | 2.07 s, 31 processes | 2.07 s, 31 processes |
+
+A load of async tasks that only wait runs best on a policy of its own with `max_workers=1`.
+
+The counts are `int`s and `idle_timeout` is seconds, an `int` or a `float`. `SchedulerPolicy()`
+raises `TypeError` for any other type, a `bool` or a float count read from a config file
+included, and `ValueError` for a value out of range.
+
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
 scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
 process. `lane()` runs on the spawning thread in the caller's process; with
 `kind=TaskKind.PROCESS` that is the caller's own policy, which the scheduler's copy does not
-update. A worker a policy retires gets no more tasks, drains
-what it has, and exits; `place()` returning a worker without a free slot is refused.
+update. In each dispatch the scheduler asks `start()` first, then `place()` for each queued
+task, the sync lane before the async one: the load `place()` is given shows the workers just
+started. A worker a policy retires gets no more tasks, drains what it has, and exits; `place()`
+returning a worker without a free slot is refused.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.
@@ -1400,6 +1434,7 @@ turns on the scheduler's decisions alone.
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
+| `WorkerNotReadyError` | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Latest` | one value, the newest, read and waited on by any number of readers: `get`, `set`, `wait`, `awaited`, `follow`, `close` |

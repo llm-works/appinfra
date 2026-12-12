@@ -6,6 +6,7 @@ to, when workers start and retire. Pure decisions over a Load snapshot."""
 
 from __future__ import annotations
 
+import math
 import os
 
 import pytest
@@ -40,8 +41,15 @@ def own(wid: int, **kwargs: object) -> WorkerLoad:
     return worker(wid, slots=(1, 0), dedicated=True, **kwargs)  # type: ignore[arg-type]
 
 
-def load(*workers: WorkerLoad, sync: int = 0, aio: int = 0, now: float = 100.0) -> Load:
-    return Load(now=now, queued={Lane.SYNC: sync, Lane.ASYNC: aio}, workers=workers)
+def load(
+    *workers: WorkerLoad,
+    sync: int = 0,
+    aio: int = 0,
+    now: float = 100.0,
+    late: int = 0,
+) -> Load:
+    queued = {Lane.SYNC: sync, Lane.ASYNC: aio}
+    return Load(now=now, queued=queued, workers=workers, late=late)
 
 
 def plain(n: int) -> int:
@@ -57,6 +65,11 @@ class AsyncCallable:
 
 
 class TestDefaults:
+    def test_a_worker_has_a_minute_to_get_ready(self) -> None:
+        """Enough for a worker whose imports are heavy: the deadline is for
+        one that hangs."""
+        assert Policy().ready_timeout == 60.0
+
     def test_max_workers_counts_the_cores_the_process_may_run_on(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -104,6 +117,38 @@ class TestPlace:
     def test_a_worker_full_in_one_lane_takes_the_other(self) -> None:
         assert Policy().place(Lane.ASYNC, load(worker(1, sync=1))) == 1
 
+    def test_not_beside_a_running_one_while_a_worker_starts_for_it(self) -> None:
+        starting = worker(2, ready=False)
+        assert (
+            Policy().place(Lane.ASYNC, load(worker(1, aio=1), starting, aio=1)) is None
+        )
+
+    def test_beside_a_running_one_while_starts_hang(self) -> None:
+        """A worker was killed as late: the one starting now may hang too, and
+        no job waits for it."""
+        starting = worker(2, ready=False)
+        jobs = load(worker(1, aio=1), starting, aio=1, late=1)
+        assert Policy().place(Lane.ASYNC, jobs) == 1
+
+    def test_an_idle_worker_while_another_starts(self) -> None:
+        starting = worker(2, ready=False)
+        assert Policy().place(Lane.ASYNC, load(worker(1), starting, aio=1)) == 1
+
+    def test_beside_a_running_one_once_none_starts(self) -> None:
+        assert Policy().place(Lane.ASYNC, load(worker(1, aio=1), aio=1)) == 1
+
+    def test_not_held_for_a_worker_a_sync_job_takes_first(self) -> None:
+        """The sync lane is placed first: the worker starting is for the sync
+        job queued, so an async job gains nothing by waiting for it."""
+        starting = worker(2, ready=False)
+        jobs = load(worker(1, sync=1), starting, sync=1, aio=1)
+        assert Policy().place(Lane.ASYNC, jobs) == 1
+
+    def test_held_for_a_worker_left_once_the_sync_jobs_have_theirs(self) -> None:
+        starting = (worker(2, ready=False), worker(3, ready=False))
+        jobs = load(worker(1, sync=1), *starting, sync=1, aio=1)
+        assert Policy().place(Lane.ASYNC, jobs) is None
+
 
 class TestStart:
     def test_up_to_min_workers_first(self) -> None:
@@ -121,9 +166,18 @@ class TestStart:
         starting = worker(2, ready=False)
         assert Policy(max_workers=8).start(load(full, starting, sync=3)) == 2
 
-    def test_async_jobs_fill_a_worker_before_another_starts(self) -> None:
-        full = worker(1, aio=100)
-        assert Policy(max_workers=8).start(load(full, aio=150)) == 2
+    def test_one_per_async_job_waiting(self) -> None:
+        """Not packed into a worker's async slots: a coroutine that computes
+        holds its worker's loop."""
+        running = worker(1, aio=1)
+        assert Policy(max_workers=8).start(load(running, aio=3)) == 3
+
+    def test_idle_workers_take_the_jobs_waiting_first(self) -> None:
+        assert Policy(max_workers=8).start(load(worker(1), worker(2), aio=3)) == 1
+
+    def test_a_worker_whose_job_waits_is_not_idle(self) -> None:
+        """The slot its job gave back is for what that job waits for."""
+        assert Policy(max_workers=8).start(load(worker(1, waiting=1), sync=1)) == 1
 
     def test_never_past_max_workers(self) -> None:
         full = worker(1, sync=1)
@@ -194,8 +248,46 @@ class TestRefused:
             {"sync_slots": 0},
             {"async_slots": 0},
             {"idle_timeout": -1.0},
+            {"ready_timeout": 0.0},
+            {"idle_timeout": float("nan")},
+            {"ready_timeout": float("nan")},
         ],
     )
     def test_invalid_settings(self, kwargs: dict[str, float]) -> None:
         with pytest.raises(ValueError):
             Policy(**kwargs)  # type: ignore[arg-type]
+
+    def test_timeouts_may_be_infinite(self) -> None:
+        """Never: not refused with NaN."""
+        policy = Policy(idle_timeout=float("inf"), ready_timeout=float("inf"))
+        assert (policy.idle_timeout, policy.ready_timeout) == (math.inf, math.inf)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_workers": 2.0},  # as YAML gives "2.0"
+            {"min_workers": "1"},
+            {"sync_slots": True},
+            {"async_slots": 1.5},
+            {"idle_timeout": "30"},
+            {"idle_timeout": True},
+            {"ready_timeout": "60"},
+        ],
+        ids=[
+            "float count",
+            "str count",
+            "bool count",
+            "fraction",
+            "str",
+            "bool",
+            "ready",
+        ],
+    )
+    def test_a_setting_of_the_wrong_type(self, kwargs: dict[str, object]) -> None:
+        """Refused as it is made, not at the Scheduler's first dispatch."""
+        name = next(iter(kwargs))
+        with pytest.raises(TypeError, match=name):
+            Policy(**kwargs)  # type: ignore[arg-type]
+
+    def test_idle_timeout_takes_whole_seconds(self) -> None:
+        assert Policy(idle_timeout=5).idle_timeout == 5

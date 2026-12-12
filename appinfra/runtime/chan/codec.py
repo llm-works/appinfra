@@ -28,6 +28,9 @@ _HOMED = "h"  # homed at the side that encoded it
 # The longest payload an encoding gives: a frame's own fields (its class,
 # ids, op and timeout) take far under the room left to MAX_FRAME
 MAX_PAYLOAD = MAX_FRAME - (64 << 10)
+# The longest pickled call of a task: room is left for the rest of the message
+# it goes in, a child's spawn request or a Scheduler's job
+MAX_CALL = MAX_PAYLOAD - 4096
 _BACK = "b"  # going back to its home, the side that decodes it
 
 

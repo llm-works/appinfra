@@ -32,6 +32,7 @@ from .errors import (
     ProcessExitError,
     StoppedError,
     TaskLostError,
+    WorkerNotReadyError,
 )
 from .factory import Factory
 from .group import Group
@@ -80,6 +81,7 @@ __all__ = [
     "TaskKind",
     "TaskLostError",
     "TaskProcess",
+    "WorkerNotReadyError",
     "aselect",
     "process_context",
     "select",

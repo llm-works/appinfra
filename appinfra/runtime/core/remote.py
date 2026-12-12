@@ -23,7 +23,7 @@ from typing import Any, Final, Literal, Protocol
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _UnsendableError
-from ..chan.codec import MAX_PAYLOAD
+from ..chan.codec import MAX_CALL
 from ..chan.crossing import ask, child_endpoint, child_link_ended
 from ..chan.link import Answer, describe
 from ..chan.waiter import Outcome, Waiter
@@ -58,9 +58,6 @@ JOIN = "join"
 
 # The stops a handle has sent, the last one never sent: it let its task go
 _CANCEL, _KILL, _LET_GO = 1, 2, 3
-
-# Bytes the rest of a Spawn takes beside its call, with room to spare
-_ENVELOPE = 4096
 
 
 class _Ends(Chan["Told"]):
@@ -150,7 +147,7 @@ def packed(
         data, handed = endpoint.encode_handed((fn, args))
     except Exception as e:
         raise _not_pickled(fn, e) from e
-    if len(data) > MAX_PAYLOAD - _ENVELOPE:
+    if len(data) > MAX_CALL:
         endpoint.unsent(handed)
         raise _not_pickled(fn, ValueError(f"{len(data)} bytes exceed a frame"))
     return Packed(data, _makes_coroutine(fn), owned, asker, handed)

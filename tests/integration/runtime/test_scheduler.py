@@ -17,7 +17,6 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, ClassVar, cast
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -42,8 +41,11 @@ from appinfra.runtime import (
     TaskDone,
     TaskKind,
     TaskLostError,
+    WorkerNotReadyError,
     this_task,
 )
+from appinfra.runtime.scheduler import dispatcher as dispatcher_module
+from appinfra.runtime.scheduler import scheduler as scheduler_module
 from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Worker
 from appinfra.runtime.scheduler.job import _Job
 from appinfra.runtime.scheduler.worker import work
@@ -68,21 +70,6 @@ def rt() -> Iterator[Runtime]:
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(**kwargs))
-
-
-def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
-    """A call of *fn* as a Scheduler carries it. Private."""
-    return _Job(
-        1,
-        fn,
-        args,
-        lane=SchedulerLane.SYNC,
-        isolated=False,
-        lg_suffix=None,
-        name=None,
-        nested=False,
-        scope=None,
-    )
 
 
 def one_at_a_time(rt: Runtime) -> Scheduler:
@@ -246,6 +233,16 @@ class _TimesOut:
         raise TimeoutError("timed out pickling")
 
 
+class CountsPickles:
+    """Counts each time it is pickled, in the process that does."""
+
+    pickled = 0
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        type(self).pickled += 1
+        return (CountsPickles, ())
+
+
 def _restore_here(pid: int) -> OnlyHere:
     if os.getpid() != pid:
         raise RuntimeError("restored outside its process")
@@ -280,6 +277,41 @@ class HeldWorkers(Scheduler):
     def __init__(self, rt: Runtime, policy: SchedulerPolicy, gate: Chan[None]) -> None:
         # Private: the call each worker runs; set before the first can start
         self._worker = functools.partial(held_work, gate)
+        super().__init__(rt, policy)
+
+
+def own_gate_work(gates: tuple[Chan[None], ...], wid: int, *args: Any) -> None:
+    """A worker that gets ready once a value comes on its own gate, the
+    *wid*-th of *gates*."""
+    gates[wid - 1].recv(timeout=DUE)
+    work(wid, *args)
+
+
+class OwnGateWorkers(Scheduler):
+    """Workers each ready once a value comes on its own gate."""
+
+    def __init__(
+        self, rt: Runtime, policy: SchedulerPolicy, gates: tuple[Chan[None], ...]
+    ) -> None:
+        # Private: the call each worker runs; set before the first can start
+        self._worker = functools.partial(own_gate_work, gates)
+        super().__init__(rt, policy)
+
+
+def deaf_work(hung: Chan[None], *args: Any) -> None:
+    """A worker hung in its start, deaf to its stop, once it says so on
+    *hung*: what only a kill ends."""
+    hung.send(None, timeout=DUE)
+    threading.Event().wait(DUE)
+    work(*args)
+
+
+class DeafWorkers(Scheduler):
+    """Workers that hang in their start, deaf to their stop."""
+
+    def __init__(self, rt: Runtime, policy: SchedulerPolicy, hung: Chan[None]) -> None:
+        # Private: the call each worker runs; set before the first can start
+        self._worker = functools.partial(deaf_work, hung)
         super().__init__(rt, policy)
 
 
@@ -342,12 +374,14 @@ class TestPlacement:
         gate.close()
         assert len({t.wait(DUE) for t in tasks}) == 3
 
-    def test_async_jobs_share_a_worker(self, rt: Runtime) -> None:
+    def test_async_jobs_take_one_worker_each_then_share(self, rt: Runtime) -> None:
+        """A worker each up to max_workers: a coroutine that computes holds
+        its worker's loop. Past that, they share."""
         sched = scheduler(rt, max_workers=3)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(aheld, report, gate) for _ in range(5)]
-        assert len(set(drain(report, 5))) == 1
+        assert len(set(drain(report, 5))) == 3
         gate.close()
         for t in tasks:
             t.wait(DUE)
@@ -652,6 +686,303 @@ class TestScaling:
         assert sched.spawn(pid).wait(DUE) > 0
 
 
+def a_clock(monkeypatch: pytest.MonkeyPatch, now: float = 100.0) -> list[float]:
+    """The dispatcher's clock for ready deadlines, set by the test: [now]."""
+    clock = [now]
+    monkeypatch.setattr(dispatcher_module, "_now", lambda: clock[0])  # Private
+    return clock
+
+
+class TestReadyDeadline:
+    """A worker not ready within the policy's ready_timeout is killed: counted
+    as one that ended before it was ready while no shared worker is ready,
+    else replaced."""
+
+    def test_three_late_in_a_row_stop_the_scheduler(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each spawn() wakes the serving task, which finds its worker late;
+        the jobs fail with the deadline's error."""
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)  # never sent: no worker gets ready
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        job = sched.spawn(pid)
+        workers = sched._dispatcher._workers  # Private: the live ones
+        for wid in (1, 2, 3):
+            until(lambda wid=wid: wid in workers)  # type: ignore[misc]
+            clock[0] += 5.0
+            sched.spawn(pid)  # an event: the serving task takes a turn
+        with pytest.raises(
+            WorkerNotReadyError, match="worker 3 was not ready within 5.0 s"
+        ):
+            job.wait(DUE)
+        with pytest.raises(NotRunningError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_one_retired_before_it_is_ready_is_killed_too(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An isolated task cancelled before its worker is ready retires that
+        worker: one that hangs in its start is killed all the same."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        gate: Chan[None] = Chan(None)
+        sched = HeldWorkers(rt, policy, gate)
+        task = sched.spawn(pid, target=Target.ISOLATED)
+        workers = sched._dispatcher._workers  # Private: the live ones
+        until(lambda: 1 in workers)
+        task.cancel()
+        until(lambda: 1 not in workers or workers[1].retiring)
+        clock[0] += 5.0
+        job = sched.spawn(pid)  # an event: the serving task takes a turn
+        until(lambda: 1 not in workers)
+        gate.send(None)  # the worker started for the job gets ready
+        assert job.wait(DUE) > 0
+
+    def test_late_ones_beside_a_ready_one_leave_it_serving(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Workers that start slowly, not ones that cannot: the scheduler goes
+        on, and replaces them."""
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=2, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        report: Chan[int] = Chan(None)
+        hold: Chan[None] = Chan(None)
+        busy = sched.spawn(held, report, hold)
+        gate.send(None)  # worker 1 gets ready, and runs it
+        report.recv(timeout=DUE)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        job = sched.spawn(pid)
+        for wid in (2, 3, 4):
+            until(lambda wid=wid: wid in dispatcher._workers)  # type: ignore[misc]
+            clock[0] += 5.0
+            sched.spawn(pid)  # an event: the serving task takes a turn
+        until(lambda: 5 in dispatcher._workers or dispatcher.down)
+        assert not dispatcher.down
+        gate.send(None)
+        assert job.wait(DUE) > 0
+        hold.close()
+        assert busy.wait(DUE) > 0
+
+    def test_late_ones_beside_a_ready_one_hold_no_task_back(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Once one was late, a task the ready worker has a slot for runs there
+        at once, not after the worker starting, which may hang too."""
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=2, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        report: Chan[int] = Chan(None)
+        hold: Chan[None] = Chan(None)
+        busy = sched.spawn(aheld, report, hold)
+        gate.send(None)  # worker 1 gets ready, and runs it
+        report.recv(timeout=DUE)
+        jobs = [sched.spawn(apid)]  # held for worker 2, which never gets ready
+        until(lambda: 2 in sched._dispatcher._workers)  # Private: the live ones
+        clock[0] += 5.0
+        jobs.append(sched.spawn(apid))  # an event: the serving task takes a turn
+        assert all(job.wait(DUE) > 0 for job in jobs)
+        hold.close()
+        assert busy.wait(DUE) > 0
+
+    def test_an_isolated_task_fails_with_its_late_worker(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not with TimeoutError: what a wait that ran out raises."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, Chan(None))
+        job = sched.spawn(pid, target=Target.ISOLATED)
+        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        clock[0] += 5.0
+        sched.spawn(pid)  # an event: the serving task takes a turn
+        with pytest.raises(WorkerNotReadyError, match="worker 1 was not ready") as e:
+            job.wait(DUE)
+        assert not isinstance(e.value, TimeoutError)
+
+    def test_one_in_time_is_left_alone(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        job = sched.spawn(pid)
+        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        clock[0] += 4.9
+        gate.send(None)
+        assert job.wait(DUE) > 0
+
+    def test_one_ready_in_time_but_heard_late_is_left_alone(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its READY, queued behind another event as the deadline passes, is
+        heard before a worker is judged late."""
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=2, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        jobs = [sched.spawn(pid), sched.spawn(pid)]
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        until(lambda: len(dispatcher._workers) == 2)
+        release = hold_loop(rt)
+        gate.send(None)
+        gate.send(None)
+        # Private: the first READY went to the serving task's parked receive,
+        # the second is buffered behind it
+        until(lambda: len(dispatcher._events) == 1)
+        clock[0] += 5.0
+        release.set()
+        assert all(job.wait(DUE) > 0 for job in jobs)
+
+    def test_the_serving_task_wakes_by_the_deadline(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not only when an event comes: no event comes once the clock has
+        passed the deadline, and the worker is killed all the same. Its
+        deadline a millisecond off, the serving task wakes each millisecond."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        sched = HeldWorkers(rt, policy, Chan(None))  # no worker gets ready
+        job = sched.spawn(pid, target=Target.ISOLATED)
+        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        clock[0] += 1.0  # no spawn after: only the serving task's wake finds it
+        with pytest.raises(WorkerNotReadyError, match="worker 1 was not ready"):
+            job.wait(DUE)
+
+    def test_one_late_only_as_the_queued_events_are_heard_waits_a_turn(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its deadline passes while the events queued before the judging are
+        handled, and its READY comes meanwhile: it is judged by the next turn,
+        which hears that READY first."""
+        clock = a_clock(monkeypatch)
+        gates: tuple[Chan[None], ...] = (Chan(None), Chan(None))
+        policy = SchedulerPolicy(max_workers=2, min_workers=0, ready_timeout=5.0)
+        sched = OwnGateWorkers(rt, policy, gates)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        jobs = [sched.spawn(pid)]
+        until(lambda: 1 in dispatcher._workers)
+        clock[0] += 3.0  # worker 2 starts 3 s after worker 1
+        jobs.append(sched.spawn(pid))
+        until(lambda: 2 in dispatcher._workers)
+        ready = dispatcher._worker_ready
+
+        def worker_ready(wid: int) -> None:
+            ready(wid)
+            if wid == 1:  # in the drain: worker 2's deadline passes, its READY comes
+                clock[0] += 3.0
+                gates[1].send(None, timeout=0)
+                until(lambda: len(dispatcher._events) == 1)
+
+        monkeypatch.setattr(dispatcher, "_worker_ready", worker_ready)  # Private
+        release = hold_loop(rt)
+        jobs.append(sched.spawn(pid))  # the serving task's parked receive takes it
+        gates[0].send(None, timeout=0)
+        until(lambda: len(dispatcher._events) == 1)  # worker 1's READY, behind it
+        clock[0] += 2.0  # past worker 1's deadline only
+        release.set()
+        assert all(job.wait(DUE) > 0 for job in jobs)
+        workers = dispatcher._workers
+        until(lambda: 2 not in workers or workers[2].ready)
+        assert 2 in workers  # not killed as late
+
+    def test_a_stopped_scheduler_kills_one_not_ready_by_then(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its drain waits for every worker to end: one hung in its start, deaf
+        to the stop, is killed at its deadline rather than waited for."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        hung: Chan[None] = Chan(None)
+        sched = DeafWorkers(rt, policy, hung)
+        sched.spawn(pid)
+        hung.recv(timeout=DUE)  # worker 1 is in its start
+        sched.cancel()
+        # Private: it has stopped serving; only the drain can kill it now
+        until(lambda: sched._dispatcher.down)
+        clock[0] += 1.0
+        assert sched.join(DUE / 2)
+
+    def test_a_drain_never_quiet_kills_one_not_ready_all_the_same(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Events from the workers still serving keep its every receive short
+        of a timeout: an event handled is followed by the judging too."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        hung: Chan[None] = Chan(None)
+        sched = DeafWorkers(rt, policy, hung)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        # Private: its receive never times out, as if events kept coming
+        monkeypatch.setattr(dispatcher, "_soonest_ready", lambda: None)
+        sched.spawn(pid)
+        hung.recv(timeout=DUE)  # worker 1 is in its start
+        sched.cancel()
+        until(lambda: dispatcher.down)  # stopped serving: the drain is next
+        clock[0] += 1.0
+        dispatcher._events.send((dispatcher_module._WAKE,), timeout=0)  # Private
+        assert sched.join(DUE / 2)
+
+    def test_a_failed_drain_kills_one_not_ready_rather_than_join_it(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its events no longer trusted, it waits for the workers' Tasks: one
+        hung in its start is not heard getting ready, and is killed."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        hung: Chan[None] = Chan(None)
+        sched = DeafWorkers(rt, policy, hung)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+
+        def fails(late: list[_Worker]) -> None:
+            raise RuntimeError("drain failed")
+
+        monkeypatch.setattr(dispatcher, "_kill_overdue", fails)  # Private
+        sched.spawn(pid)
+        hung.recv(timeout=DUE)  # worker 1 is in its start
+        sched.cancel()
+        until(lambda: dispatcher.down)  # stopped serving: the drain is next
+        clock[0] += 1.0
+        assert sched.join(DUE / 2)
+        with pytest.raises(RuntimeError, match="drain failed"):
+            sched.wait(DUE)
+
+    def test_an_infinite_one_is_no_deadline(self, rt: Runtime) -> None:
+        """Not a wait a thread's receive takes: a serving thread would fail."""
+        policy = SchedulerPolicy(
+            max_workers=1, min_workers=0, ready_timeout=float("inf")
+        )
+        sched = Scheduler(rt, policy, kind=TaskKind.THREAD)
+        assert sched.spawn(pid).wait(DUE) > 0
+
+    def test_one_past_a_threads_longest_wait_is_no_deadline(self, rt: Runtime) -> None:
+        """Finite, but longer than threading.TIMEOUT_MAX: a thread's receive
+        refuses it as it does an infinite one."""
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=1e10)
+        sched = Scheduler(rt, policy, kind=TaskKind.THREAD)
+        assert sched.spawn(pid).wait(DUE) > 0
+
+
+class TestClock:
+    def test_one_clock_for_deadlines_and_idleness(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The load's time and a worker's idleness are on the clock the ready
+        deadline is kept by: one fake clock drives retirement too."""
+        clock = a_clock(monkeypatch)
+        sched = scheduler(rt, max_workers=1)
+        sched.spawn(pid).wait(DUE)
+        until(lambda: any(w.idle_since is not None for w in sched.load().workers))
+        load = sched.load()
+        assert load.now == clock[0]
+        assert [w.idle_since for w in load.workers] == [clock[0]]
+
+
 def threads() -> int:
     """The threads of the process this runs in."""
     return threading.active_count()
@@ -805,17 +1136,17 @@ class TestEnds:
         "error", [ValueError, StoppedError], ids=["error", "stopped-error"]
     )
     @pytest.mark.parametrize("fn", [identity, aidentity], ids=["sync", "async"])
-    def test_a_runner_dying_ends_its_worker_and_fails_its_job(
+    def test_a_call_its_worker_cannot_restore_fails_it_alone(
         self, rt: Runtime, fn: Callable[..., Any], error: type[Exception]
     ) -> None:
-        """A job its runner cannot restore is lost in the worker's receive,
-        no end of it reported: the runner's error ends the worker, whose end
-        fails the job, and another worker starts. A StoppedError is a
-        failure as any: the worker was not stopped."""
+        """Restored as the job starts, not in the worker's receive: the
+        error is the job's outcome, and the worker serves on. A StoppedError
+        is a failure as any: the job was not stopped."""
         sched = scheduler(rt, max_workers=1)
+        before = sched.spawn(pid).wait(DUE)
         with pytest.raises(error, match="restored in another process"):
             sched.spawn(fn, RestoresWhereMade(error)).wait(DUE)
-        assert sched.spawn(pid).wait(DUE) > 0
+        assert sched.spawn(pid).wait(DUE) == before
 
     def test_workers_that_never_get_ready_stop_the_scheduler(self, rt: Runtime) -> None:
         """A worker dead before it is ready has no job to fail: the jobs
@@ -1645,94 +1976,87 @@ class TestRefused:
         with pytest.raises(TypeError, match="pickled"):
             sched.spawn(lambda: 1)
 
-    def test_arguments_that_do_not_pickle_fail_the_job(self, rt: Runtime) -> None:
+    def test_arguments_that_do_not_pickle(self, rt: Runtime) -> None:
+        """Refused at spawn(), as a function that does not pickle is."""
         sched = scheduler(rt, max_workers=1)
-        with pytest.raises(TypeError):
-            sched.spawn(identity, threading.Lock()).wait(DUE)
+        with pytest.raises(TypeError, match="pickled"):
+            sched.spawn(identity, threading.Lock())
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
-    def test_a_sync_job_its_busy_worker_cannot_restore_fails_it(self) -> None:
-        """Restored at dispatch, it fails to in the worker, as another sync
-        job there runs on, deaf to its stop: the worker fails at once, and
-        its jobs with it, that one too, which no worker ever had to report.
-        The worker gives up on the deaf job after its runtime's stop_timeout,
-        short here."""
-        lg = LoggerFactory.create_root(LogConfig.from_params(level="error"))
+    def test_a_pickle_that_times_out(self, rt: Runtime) -> None:
+        """Its TimeoutError is a call that does not pickle, not a full lane."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="pickled"):
+            sched.spawn(identity, _TimesOut(False))
+
+    def test_a_call_past_a_frame(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Too long to go to a worker in one frame: a gigabyte, cut short here."""
+        monkeypatch.setattr(scheduler_module, "MAX_CALL", 1_000)
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="exceed a frame"):
+            sched.spawn(identity, b"x" * 2_000)
+        assert sched.spawn(identity, 1).wait(DUE) == 1
+
+    def test_a_sync_job_its_busy_worker_cannot_restore_fails_it_alone(
+        self, rt: Runtime
+    ) -> None:
+        """Restored as it starts in the worker: it fails as its own call
+        would, and the job beside it runs on."""
+        sched = scheduler(rt, max_workers=1, sync_slots=2)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
-        with Runtime(lg, Config(stop_timeout=0.1)) as rt:
-            sched = scheduler(rt, max_workers=1, sync_slots=2)
-            holding = sched.spawn(held_deaf_to_its_stop, report, gate)
-            drain(report, 1)
-            try:
-                bad = sched.spawn(identity, OnlyHere(os.getpid()))
-                with pytest.raises(RuntimeError, match="restored outside its"):
-                    bad.wait(DUE)
-                with pytest.raises(RuntimeError, match="restored outside its"):
-                    holding.wait(DUE)
-            finally:
-                gate.close()
+        holding = sched.spawn(held, report, gate)
+        drain(report, 1)
+        try:
+            bad = sched.spawn(identity, OnlyHere(os.getpid()))
+            with pytest.raises(RuntimeError, match="restored outside its"):
+                bad.wait(DUE)
+        finally:
+            gate.close()
+        assert holding.wait(DUE) > 0
 
     def test_arguments_that_do_not_unpickle_fail_the_job(self, rt: Runtime) -> None:
-        """They pickle, so only restoring them fails: that fails the job at
-        dispatch, not the worker that would take it, which serves on."""
+        """They pickle, so only restoring them, in the worker, fails: that
+        fails the job, and the worker serves on."""
         sched = scheduler(rt, max_workers=1)
         before = sched.spawn(pid).wait(DUE)
         with pytest.raises(ValueError):
             sched.spawn(identity, _RestoresWithAnError()).wait(DUE)
         assert sched.spawn(pid).wait(DUE) == before
 
-    @pytest.mark.parametrize("restoring", [False, True], ids=["pickling", "restoring"])
-    def test_a_copy_that_times_out_fails_only_its_job(
-        self, rt: Runtime, restoring: bool
-    ) -> None:
-        """A TimeoutError copying a job is the job's failure, not a full
-        lane: the scheduler serves on."""
+    def test_a_restore_that_times_out_fails_only_its_job(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(TimeoutError):
-            sched.spawn(identity, _TimesOut(restoring)).wait(DUE)
+            sched.spawn(identity, _TimesOut(True)).wait(DUE)
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
-    def test_arguments_changed_after_dispatch_are_not_what_is_sent(
-        self, rt: Runtime
-    ) -> None:
-        """What is sent is a copy made at dispatch: a caller changing its
-        arguments after, before a worker takes the job, changes nothing
-        sent. Driven through _send() itself: the window between dispatch
-        and a worker's take is too short to hit through spawn()."""
+    def test_a_call_changed_after_spawn_is_not_what_runs(self, rt: Runtime) -> None:
+        """Pickled at spawn(): a caller changing the arguments, or the state
+        a callable carries, while the job is queued changes nothing it gets."""
         sched = scheduler(rt, max_workers=1)
-        control: Chan[Any] = Chan(None)
-        worker = _Worker(  # Private: a worker nobody takes a job from
-            0, MagicMock(), Chan(0), control, {}, None
-        )
-        items = [1, 2]
-        job = sync_job(identity, items)
-        job.handle = MagicMock()  # what its Task is: told once the job is placed
-        sched._dispatcher._send(job, worker)  # Private
-        items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, _, (sent,), *_) = control.recv(timeout=0)
-        assert sent == [1, 2]
-        assert sent is not items
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        holding = sched.spawn(held, report, gate)  # the one slot: the rest queue
+        drain(report, 1)
+        args, carried = [1, 2], [1, 2]
+        by_args = sched.spawn(identity, args)
+        by_fn = sched.spawn(functools.partial(identity, carried))
+        args.append(3)
+        carried.append(3)
+        gate.close()
+        assert (by_args.wait(DUE), by_fn.wait(DUE)) == ([1, 2], [1, 2])
+        holding.wait(DUE)
 
-    def test_a_function_changed_after_dispatch_is_not_what_is_sent(
-        self, rt: Runtime
+    def test_a_call_is_pickled_once(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """As the arguments: a callable that carries state, a partial over a
-        list here, goes as a copy made at dispatch too."""
+        """At spawn(): not again to copy it, nor to send it to its worker."""
+        monkeypatch.setattr(CountsPickles, "pickled", 0)
         sched = scheduler(rt, max_workers=1)
-        control: Chan[Any] = Chan(None)
-        worker = _Worker(  # Private: a worker nobody takes a job from
-            0, MagicMock(), Chan(0), control, {}, None
-        )
-        items = [1, 2]
-        fn = functools.partial(identity, items)
-        job = sync_job(fn)
-        job.handle = MagicMock()  # what its Task is: told once the job is placed
-        sched._dispatcher._send(job, worker)  # Private
-        items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, sent, *_) = control.recv(timeout=0)
-        assert sent.args == ([1, 2],)
-        assert sent.args[0] is not items
+        sched.spawn(identity, CountsPickles()).wait(DUE)
+        assert CountsPickles.pickled == 1
 
 
 class FirstWorkerOnly(SchedulerPolicy):
