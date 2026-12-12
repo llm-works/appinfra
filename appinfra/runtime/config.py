@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any
 
 from ..time.delta import InvalidDurationError, delta_to_secs
+from .core.task import Target
 
 # The start methods a process task's child may use. Not fork: a running
 # runtime always has threads, and a forked child can inherit a lock one of
@@ -49,26 +50,34 @@ class Config:
             called without a timeout.
         kill_timeout: Seconds a task has to end after its hard stop, before
             it is lost; a task on a thread is lost at once.
+        default_target: Where spawn() puts a task given no target, in every
+            process of the runtime; GLOBAL needs the runtime's spawner.
     """
 
     process: ProcessConfig = field(default_factory=ProcessConfig)
     stop_timeout: float = 5.0
     kill_timeout: float = 1.0
+    default_target: Target = Target.LOCAL
 
     def __post_init__(self) -> None:
-        """Validate the timeouts; ValueError if one is invalid."""
+        """Validate the fields; ValueError if one is invalid."""
         _check_positive("stop_timeout", self.stop_timeout)
         if isinstance(self.kill_timeout, bool) or not 0 <= self.kill_timeout < math.inf:
             raise ValueError(
                 "kill_timeout must be a finite number of seconds, 0 or more, "
                 f"not {self.kill_timeout!r}"
             )
+        if not isinstance(self.default_target, Target):
+            raise ValueError(
+                f"default_target must be a Target, not {self.default_target!r}"
+            )
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:
         """The config a section gives, a key left out keeping its default.
 
-        A timeout is seconds, or a duration string such as "500ms" or "1m30s".
+        A timeout is seconds, or a duration string such as "500ms" or "1m30s";
+        default_target is a Target's value: local, global or isolated.
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
@@ -76,12 +85,14 @@ class Config:
         _check_keys("runtime", section, {f.name for f in fields(cls)})
         process = section.get("process") or {}
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})
-        timeouts = {
+        given: dict[str, Any] = {
             name: _seconds(name, section[name])
             for name in ("stop_timeout", "kill_timeout")
             if name in section
         }
-        return cls(process=ProcessConfig(**process), **timeouts)
+        if "default_target" in section:
+            given["default_target"] = _target(section["default_target"])
+        return cls(process=ProcessConfig(**process), **given)
 
 
 def _check_positive(name: str, value: float) -> None:
@@ -97,6 +108,17 @@ def _check_keys(where: str, section: Mapping[str, Any], known: set[str]) -> None
     unknown = sorted(set(section) - known)
     if unknown:
         raise ValueError(f"unknown {where} keys {unknown}; known: {sorted(known)}")
+
+
+def _target(value: Any) -> Target:
+    """*value*, a Target's value, as that Target."""
+    try:
+        return Target(value)
+    except ValueError:
+        known = [t.value for t in Target]
+        raise ValueError(
+            f"default_target must be one of {known}, not {value!r}"
+        ) from None
 
 
 def _seconds(name: str, value: Any) -> float:

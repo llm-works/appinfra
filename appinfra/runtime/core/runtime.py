@@ -74,15 +74,19 @@ class Runtime(_Runtime):
         """A runtime not yet started, configured by *config*.
 
         *spawner* makes the runtime's spawner: the Scheduler, on the runtime
-        it is called with, that places what is spawned with no target or
-        GLOBAL, in every process of the runtime; start() calls it."""
+        it is called with, that places what is spawned GLOBAL, in every
+        process of the runtime; start() calls it.
+
+        Raises:
+            ValueError: If the config's default_target is GLOBAL, and there
+                is no spawner.
+        """
+        if config.default_target is Target.GLOBAL and spawner is None:
+            raise ValueError("default_target GLOBAL needs the runtime's spawner")
         super().__init__(lg, config)
         self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
         self._making = False  # True while the spawner is made
-        # A child asks for what is the spawner's to place. Known before there
-        # is one: its workers start as it is made
-        self._child_untargeted = Target.LOCAL if spawner is None else Target.GLOBAL
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
@@ -177,17 +181,18 @@ class Runtime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(), or the runtime's spawner's if it is to place
-        the task."""
+        the task; *target* None is the config's default_target."""
+        target = _task_target(target, self._config.default_target)
         placer = self._placer(target)
         call = (spawner, fn, args, name, done, target, derive_lg, task_id)
         if placer is None:
             return super()._spawn_for(*call)
         return placer._spawn_for(*call)
 
-    def _placer(self, target: Target | None) -> Scheduler | None:
+    def _placer(self, target: Target) -> Scheduler | None:
         """The runtime's spawner, if a task with *target* is its to place;
         RuntimeError while it is being made."""
-        if _task_target(target, Target.GLOBAL) is not Target.GLOBAL:
+        if target is not Target.GLOBAL:
             return None
         if self._making:
             raise RuntimeError(
@@ -215,7 +220,7 @@ class Runtime(_Runtime):
             self._io,
             self._relay,
             self._answer_ask,
-            _ChildRuntime(self._config, next(self._blocks), self._child_untargeted),
+            _ChildRuntime(self._config, next(self._blocks)),
             self._config.process,
             self._end_hook,
             task_id,
@@ -290,7 +295,7 @@ class Runtime(_Runtime):
         routed = self._spawner is not None and _is_scheduler(on)
         if on is not self and not routed and not isinstance(on, Scope):
             return on
-        placer = self._placer(target)
+        placer = self._placer(_task_target(target, self._config.default_target))
         return self if placer is None else placer
 
     def _scope_of(self, asker: int | None, starter: Spawner | None) -> Scope | None:

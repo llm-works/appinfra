@@ -134,11 +134,11 @@ class _Runtime:
         Args:
             done: A channel the task's TaskDone is sent on; detaches the task.
             target: LOCAL calls *fn* on the loop if async, else on a thread.
-                None and GLOBAL leave the place to the runtime's spawner.
-                Without one, None is LOCAL, and so is GLOBAL except in a
-                process task's child, which has the main process run it.
-                ISOLATED calls *fn* in a child process: arguments and
-                outcome are pickled.
+                GLOBAL leaves the place to the runtime's spawner; without
+                one, it is LOCAL except in a process task's child, which has
+                the main process run it. ISOLATED calls *fn* in a child
+                process: arguments and outcome are pickled. None is the
+                runtime config's default_target.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
 
         Raises:

@@ -20,6 +20,7 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    Config,
     Factory,
     NotRunningError,
     Pool,
@@ -43,6 +44,9 @@ from tests.helpers.wait import wait_until
 
 # Seconds a step expected now may take: the failure path, not a wait
 DUE = 30.0
+
+# A runtime whose spawner places what is spawned with no target
+ROUTED = Config(default_target=Target.GLOBAL)
 
 # One shared worker, so that its pid is known once a task has run on it
 ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=2)
@@ -84,10 +88,15 @@ def other(rt: Runtime) -> Scheduler:
     return _Other(rt, ONE_WORKER, name="other")
 
 
+def routed(make: Callable[[Runtime], Scheduler] | None) -> Config:
+    """ROUTED for a runtime with a spawner made by *make*, else the default."""
+    return Config() if make is None else ROUTED
+
+
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a spawner."""
-    with Runtime(quiet_lg(), spawner=make_spawner) as runtime:
+    with Runtime(quiet_lg(), ROUTED, spawner=make_spawner) as runtime:
         yield runtime
 
 
@@ -252,7 +261,8 @@ class Caller:
 
 @dataclass
 class Setup:
-    """A runtime's callers, with its spawner "none", "set" or "ended"."""
+    """A runtime's callers, with its spawner "none", "set" or "ended"; or
+    "local", set with the default config, which leaves no target LOCAL."""
 
     spawner: str
     shared_pid: int | None  # the spawner's worker
@@ -273,7 +283,8 @@ def setup(request: pytest.FixtureRequest) -> Iterator[Setup]:
     """One runtime for all the cells of a state of the spawner."""
     state: str = request.param
     make = None if state == "none" else make_spawner
-    with Runtime(quiet_lg(), spawner=make) as rt:
+    config = ROUTED if state in ("set", "ended") else Config()
+    with Runtime(quiet_lg(), config, spawner=make) as rt:
         shared = None if rt.spawner is None else rt.spawner.spawn(where).wait(DUE)[0]
         callers = {
             "main": caller(rt.spawn, Target.LOCAL),
@@ -300,14 +311,17 @@ WITHOUT = {
     "worker": ("caller", "caller", "caller", "other worker"),
 }
 WITH = ("worker", "worker", "caller", "process")
+LOCAL_DEFAULT = ("caller", "worker", "caller", "process")
 ENDED = ("refused", "refused", "caller", "process")
 
 CELLS = [
     pytest.param(state, name, target, expected, id=f"{name}-{state}-{target}")
-    for state in ("none", "set", "ended")
+    for state in ("none", "set", "local", "ended")
     for name, without in WITHOUT.items()
     for target, expected in zip(
-        TARGETS, {"none": without, "set": WITH, "ended": ENDED}[state], strict=True
+        TARGETS,
+        {"none": without, "set": WITH, "local": LOCAL_DEFAULT, "ended": ENDED}[state],
+        strict=True,
     )
 ]
 
@@ -370,7 +384,7 @@ class TestSlots:
         def make(rt: Runtime) -> Scheduler:
             return _Spawner(rt, policy, kind=kind)
 
-        with Runtime(quiet_lg(), spawner=make) as rt:
+        with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             assert rt.spawn(fans_out, 3).wait(DUE) == ["spawner"] * 3
 
     @pytest.mark.parametrize("depth", [1, 2])
@@ -382,14 +396,16 @@ class TestSlots:
         def make(rt: Runtime) -> Scheduler:
             return _Spawner(rt, policy)
 
-        with Runtime(quiet_lg(), spawner=make) as rt:
+        with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             assert rt.spawn(fans_out_in_a_process, depth).wait(DUE) == ["spawner"]
 
     def test_one_given_back_is_not_for_what_another_process_spawns(self) -> None:
         """Only for what the spawner's own jobs do, which one may wait for."""
         policy = SchedulerPolicy(max_workers=1, sync_slots=1)
         sync = SchedulerLane.SYNC
-        with Runtime(quiet_lg(), spawner=lambda rt: Scheduler(rt, policy)) as rt:
+        with Runtime(
+            quiet_lg(), ROUTED, spawner=lambda rt: Scheduler(rt, policy)
+        ) as rt:
             assert rt.spawner is not None
             load = rt.spawner.load
             by = caller(rt.spawn, Target.ISOLATED)
@@ -424,7 +440,7 @@ class TestMade:
             made.append(Scheduler(rt, ONE_WORKER))
             return made[0]
 
-        with Runtime(quiet_lg(), spawner=make) as rt:
+        with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             assert [rt.spawner] == made
 
     def test_what_is_its_to_place_is_refused_while_it_is_made(self) -> None:
@@ -439,7 +455,7 @@ class TestMade:
             ran.append(rt.spawn(where, target=Target.LOCAL).wait(DUE))
             return Scheduler(rt, ONE_WORKER)
 
-        with Runtime(quiet_lg(), spawner=make):
+        with Runtime(quiet_lg(), ROUTED, spawner=make):
             pass
         assert refused == [None, Target.GLOBAL]
         assert ran == [(os.getpid(), None)]
@@ -454,18 +470,19 @@ class TestMade:
 
         with mock.patch.object(Runtime, "_checked", autospec=True) as patched:
             patched.side_effect = spawning
-            with Runtime(quiet_lg(), spawner=make_spawner) as rt:
+            with Runtime(quiet_lg(), ROUTED, spawner=make_spawner) as rt:
                 assert rt.spawner is not None
 
     def test_a_factorys_runtime_has_one_too(self) -> None:
-        with Factory(quiet_lg()).create(spawner=make_spawner) as rt:
+        section = {"default": {"default_target": "global"}}
+        with Factory(quiet_lg(), section).create(spawner=make_spawner) as rt:
             assert rt.spawn(where).wait(DUE)[1] == "spawner"
 
     def test_one_that_raises_fails_the_start(self) -> None:
         def make(rt: Runtime) -> Scheduler:
             raise ValueError("no spawner")
 
-        rt = Runtime(quiet_lg(), spawner=make)
+        rt = Runtime(quiet_lg(), ROUTED, spawner=make)
         with pytest.raises(ValueError, match="no spawner"):
             rt.start()
         with pytest.raises(NotRunningError):  # shut down, not left half-started
@@ -476,7 +493,7 @@ class TestMade:
             raise ValueError("no spawner")
 
         async def main() -> None:
-            async with Runtime(quiet_lg(), spawner=make):
+            async with Runtime(quiet_lg(), ROUTED, spawner=make):
                 pass
 
         with pytest.raises(ValueError, match="no spawner"):
@@ -491,7 +508,7 @@ class TestMade:
 
         async def main() -> None:
             asyncio.get_running_loop().call_soon(released.set)
-            async with Runtime(quiet_lg(), spawner=make):
+            async with Runtime(quiet_lg(), ROUTED, spawner=make):
                 pass
 
         with pytest.raises(ValueError, match="no spawner"):
@@ -503,7 +520,7 @@ class TestMade:
         make = mock.Mock()
 
         async def main() -> None:
-            Runtime(quiet_lg(), spawner=make).start()
+            Runtime(quiet_lg(), ROUTED, spawner=make).start()
 
         with pytest.raises(RuntimeError, match="async with"):
             asyncio.run(main())
@@ -512,7 +529,7 @@ class TestMade:
     @pytest.mark.parametrize("made", [lambda rt: rt, Scope, lambda rt: Pool(rt, 1)])
     def test_only_a_scheduler_is_taken(self, made: Any) -> None:
         with pytest.raises(TypeError, match="Scheduler"):
-            Runtime(quiet_lg(), spawner=made).start()
+            Runtime(quiet_lg(), ROUTED, spawner=made).start()
 
     def test_a_scheduler_of_another_runtime_is_refused(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="another runtime"):
@@ -524,7 +541,7 @@ class TestEnded:
         def make(rt: Runtime) -> Scheduler:
             return Scheduler(rt, _PlacesNothing(max_workers=1))
 
-        with Runtime(quiet_lg(), spawner=make) as rt:
+        with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             by = caller(rt.spawn, Target.ISOLATED)
             assert rt.spawner is not None
             rt.spawn(where).join(DUE)  # its placing fails the spawner
@@ -567,7 +584,7 @@ def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
         return Scheduler(rt, policy, kind=kind)
 
     if request.param == "spawner":
-        with Runtime(quiet_lg(), spawner=make) as rt:
+        with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             yield rt
     else:
         with Runtime(quiet_lg()) as rt:
@@ -680,7 +697,7 @@ class TestScope:
         self, make: Callable[[Runtime], Scheduler] | None
     ) -> None:
         with (
-            Runtime(quiet_lg(), spawner=make) as rt,
+            Runtime(quiet_lg(), routed(make), spawner=make) as rt,
             Scope(rt, name="request", timeout=DUE) as scope,
         ):
             task = scope.spawn(names_its_global_spawns, target=Target.ISOLATED)

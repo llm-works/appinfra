@@ -95,6 +95,11 @@ def child_pid() -> int:
     return os.getpid()
 
 
+def pids_of_one_spawned_with_no_target() -> tuple[int, int]:
+    """This process's pid, and that of a task it spawns with no target."""
+    return os.getpid(), this_task().spawn(child_pid).wait(DUE)
+
+
 def returns_on_stop(started: Any) -> int:
     """Waits for its stop, then returns its task id, as the child sees it."""
     started.set()
@@ -180,6 +185,13 @@ class TestOutcome:
             rt.spawn(child_pid, target=Target.ISOLATED).wait(timeout=30.0)
             != os.getpid()
         )
+
+    def test_no_target_is_isolated_where_the_config_says(self) -> None:
+        """In the main process and in a child alike."""
+        config = Config(default_target=Target.ISOLATED)
+        with Runtime(quiet_lg(), config) as rt:
+            child, spawned = rt.spawn(pids_of_one_spawned_with_no_target).wait(DUE)
+        assert len({os.getpid(), child, spawned}) == 3
 
     def test_an_exception_comes_back_with_the_childs_traceback(
         self, rt: Runtime

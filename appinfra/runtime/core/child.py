@@ -67,13 +67,11 @@ class _InChildRuntime(_Runtime):
         io: IO,
         ids: TaskIds,
         stop: StopSignal,
-        untargeted: Target,
         scope_name: str | None,
     ) -> None:
-        """*untargeted* is the target of a task spawned with none; *scope_name*
-        the name of one spawned without one, if the process task is in a Scope."""
+        """*scope_name* is the name of a task spawned without one, if the
+        process task is in a Scope."""
         super().__init__(lg, config)
-        self._untargeted = untargeted
         self._scope_name = scope_name
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
@@ -97,7 +95,8 @@ class _InChildRuntime(_Runtime):
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
         the main runtime spawns. TypeError if its call does not pickle."""
-        target, name = _task_target(target, self._untargeted), _task_name(name)
+        target = _task_target(target, self._config.default_target)
+        name = _task_name(name)
         # In a Scope of the main process: what it spawns is to be too
         asker = _asker.get()
         # The Scope's name, as the main process gives it
@@ -205,22 +204,20 @@ class _InChildRuntime(_Runtime):
 class _ChildRuntime:
     """What a process task's child spawns on: a runtime of the child's own,
     made with the root's *config* on the first spawn, its tasks' ids those of
-    *block*, and *untargeted* where one spawned with no target runs. Pickled
-    as the three."""
+    *block*. Pickled as the two."""
 
-    def __init__(self, config: Config, block: int, untargeted: Target) -> None:
+    def __init__(self, config: Config, block: int) -> None:
         self._config = config
         self._block = block
-        self._untargeted = untargeted
         self._lock = threading.Lock()  # guards everything below
         # Set by open()
         self._parts: tuple[Logger, IO, StopSignal, str | None] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
-    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int, Target]]:
+    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int]]:
         """Pickled as what it was made with alone."""
-        return (_ChildRuntime, (self._config, self._block, self._untargeted))
+        return (_ChildRuntime, (self._config, self._block))
 
     def open(
         self, lg: Logger, io: IO, stop: StopSignal, scope_name: str | None
@@ -284,7 +281,7 @@ class _ChildRuntime:
                 lg, io, stop, scope_name = self._parts
                 ids = TaskIds(self._block)
                 self._runtime = _InChildRuntime(
-                    lg, self._config, io, ids, stop, self._untargeted, scope_name
+                    lg, self._config, io, ids, stop, scope_name
                 )
             return self._runtime
 
