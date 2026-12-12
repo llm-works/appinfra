@@ -17,11 +17,26 @@ PLUGIN_DIR = (
     Path(__file__).resolve().parents[2] / "appinfra" / "scripts" / "check_pytest"
 )
 
+# test_slow runs until the plugin has reported it, however slow the machine, and no longer;
+# with no threshold set there is no report to wait for
 _SLOW_TEST = """
-import time
+import os
+import threading
+
+import pytest_hang
+
+reported = threading.Event()
+_report = pytest_hang._report
+
+def _reporting(item, seconds):
+    _report(item, seconds)
+    reported.set()
+
+pytest_hang._report = _reporting
 
 def test_slow():
-    time.sleep(1.0)
+    if float(os.environ.get(pytest_hang.ENV_VAR) or 0) > 0:
+        assert reported.wait(30.0)
 
 def test_fast():
     pass

@@ -6,8 +6,8 @@
 import logging
 import queue as queue_module
 import threading
-import time
 from multiprocessing import Queue
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -149,17 +149,34 @@ class TestLogQueueListenerErrorHandling:
 
     def test_listen_handles_queue_empty_timeout(self, queue, mock_logger):
         """Test _listen handles queue.Empty timeout gracefully."""
-        listener = LogQueueListener(queue, mock_logger)
+        empty = EmptyAtFirst(queue, times=2)
+        listener = LogQueueListener(empty, mock_logger)
         listener.start()
 
         try:
-            # Don't put anything on queue - let it timeout a few times
-            time.sleep(0.7)  # > 0.5s timeout * 1
-
-            # Listener should still be alive
+            assert empty.exhausted.wait(_TIMEOUT)  # it read on through both
             assert listener.is_alive
         finally:
             listener.stop()
+
+
+class EmptyAtFirst:
+    """*queue*, whose first *times* reads find it empty at once."""
+
+    def __init__(self, queue: Any, times: int) -> None:
+        self._queue = queue
+        self._left = times
+        self.exhausted = threading.Event()  # set by the read after the last empty one
+
+    def get(self, timeout: float | None = None) -> Any:
+        if self._left:
+            self._left -= 1
+            raise queue_module.Empty
+        self.exhausted.set()
+        return self._queue.get(timeout=timeout)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._queue, name)
 
 
 def _raises(error: type[Exception]) -> None:

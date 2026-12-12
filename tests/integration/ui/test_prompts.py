@@ -23,17 +23,25 @@ def _run_select_with_keys(keys: str) -> tuple[str | None, list[BaseException]]:
     exception handler, where prompt_toolkit reports errors raised in key
     handlers.
     """
-    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.application import Application, create_app_session
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
     loop_errors: list[BaseException] = []
+    init = Application.__init__
 
     def record(_loop: asyncio.AbstractEventLoop, context: dict) -> None:
         loop_errors.append(context["exception"])
 
+    def without_esc_delay(app: Application, *args: object, **kwargs: object) -> None:
+        # A lone Esc is held for these, 1.5s by default, in case a sequence
+        # follows; the piped keys have all arrived by then
+        init(app, *args, **kwargs)
+        app.ttimeoutlen = app.timeoutlen = 0.01
+
     with (
         patch.object(asyncio.BaseEventLoop, "call_exception_handler", record),
+        patch.object(Application, "__init__", without_esc_delay),
         create_pipe_input() as pipe,
     ):
         pipe.send_text(keys)
