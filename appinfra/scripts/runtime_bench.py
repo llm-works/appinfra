@@ -33,7 +33,14 @@ for _ancestor in (_script_dir, *_script_dir.parents):
 from appinfra import size_str  # noqa: E402
 from appinfra.app import App, AppBuilder  # noqa: E402
 from appinfra.log import Logger  # noqa: E402
-from appinfra.runtime import Chan, Runtime, Target, TaskDone, this_task  # noqa: E402
+from appinfra.runtime import (  # noqa: E402
+    Chan,
+    Config,
+    Runtime,
+    Target,
+    TaskDone,
+    this_task,
+)
 from appinfra.runtime.bench import (  # noqa: E402
     loop_cost,
     loop_rates,
@@ -154,7 +161,8 @@ Job = Callable[[Logger, int, int], JobResult]
 
 def _on_runtime(lg: Logger, measure: Callable[[Runtime, int], Any], n: int) -> Any:
     """*measure*(runtime, *n*), on a runtime of its own."""
-    with Runtime(lg) as rt:
+    # LOCAL whatever the default: the tasks measured run in this process
+    with Runtime(lg, Config(default_target=Target.LOCAL)) as rt:
         return measure(rt, n)
 
 
