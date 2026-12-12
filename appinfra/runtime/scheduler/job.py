@@ -17,6 +17,7 @@ from typing import Any, NamedTuple, Protocol
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
+from ..chan.chan import Pickled
 from ..core.ends import _noop
 from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
@@ -36,6 +37,9 @@ STOPS = (asyncio.CancelledError, StoppedError)
 
 # What a job ends with, or spawn() raises, once the scheduler has stopped
 STOPPED = "the scheduler is stopped"
+
+# What a settled job keeps of its call
+_NO_CALL = Pickled(b"", ())
 
 
 class Settles(Protocol):
@@ -63,8 +67,8 @@ class _Job:
 
     __slots__ = (
         "id",
-        "fn",
-        "args",
+        "call",
+        "coroutine",
         "lane",
         "isolated",
         "lg_suffix",
@@ -80,9 +84,9 @@ class _Job:
     def __init__(
         self,
         jid: int,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
+        call: Pickled,
         *,
+        coroutine: bool,
         lane: Lane,
         isolated: bool,
         lg_suffix: str | None,
@@ -91,8 +95,8 @@ class _Job:
         scope: Scoped | None,
     ) -> None:
         self.id = jid  # the scheduler's own: its Task's is task_id
-        self.fn = fn
-        self.args = args
+        self.call = call  # its function and arguments, pickled at spawn()
+        self.coroutine = coroutine  # its function's call makes one, or an async gen
         self.lane = lane
         self.isolated = isolated  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
@@ -189,7 +193,7 @@ class _JobTask(_Task):
         if self._done.is_set():
             return
         # Its worker ran a copy: a Task kept holds none of the job's inputs
-        self._job.fn, self._job.args = _noop, ()
+        self._job.call = _NO_CALL
         self.result = result
         if error is not None:
             self._raised(error)

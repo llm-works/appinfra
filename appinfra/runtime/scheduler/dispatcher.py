@@ -20,7 +20,6 @@ from typing import Any
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
-from ..chan.chan import _copied
 from ..core.child import Asker
 from ..core.loop import was_killed
 from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
@@ -599,14 +598,9 @@ class Dispatcher:
         return w
 
     def _send(self, job: _Job, w: _Worker) -> None:
-        """Hand a copy of *job* to *w*; one that does not pickle fails the job."""
-        try:  # Any error copying is the job's, a TimeoutError too
-            fn, args = _copied((job.fn, job.args))
-        except Exception as e:
-            self._finish(job, None, e)
-            return
+        """Hand *job* to *w*; one that cannot be sent fails."""
         try:
-            w.send(job.lane, _sent(job, fn, args))
+            w.send(job.lane, _sent(job))
         except TimeoutError:  # A full async lane; a sync job is never refused
             raise
         except Exception as e:
@@ -861,16 +855,16 @@ async def _until_ended(
             on_cancel()
 
 
-def _sent(job: _Job, fn: Callable[..., Any], args: tuple[Any, ...]) -> Job:
-    """*job* as its worker gets it, calling *fn* with *args*, its copies."""
+def _sent(job: _Job) -> Job:
+    """*job* as its worker gets it."""
     asker = None
     if job.scope is not None:
         assert job.task_id is not None  # set as its handle is made
         asker = Asker(job.task_id, job.scope.name)
     return Job(
         id=job.id,
-        fn=fn,
-        args=args,
+        call=job.call,
+        coroutine=job.coroutine,
         lg_suffix=job.lg_suffix,
         name=job.name,
         asker=asker,

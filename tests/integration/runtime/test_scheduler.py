@@ -17,7 +17,6 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, ClassVar, cast
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -45,6 +44,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.scheduler import dispatcher as dispatcher_module
+from appinfra.runtime.scheduler import scheduler as scheduler_module
 from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Worker
 from appinfra.runtime.scheduler.job import _Job
 from appinfra.runtime.scheduler.worker import work
@@ -69,21 +69,6 @@ def rt() -> Iterator[Runtime]:
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(**kwargs))
-
-
-def sync_job(fn: Callable[..., Any], *args: Any) -> _Job:
-    """A call of *fn* as a Scheduler carries it. Private."""
-    return _Job(
-        1,
-        fn,
-        args,
-        lane=SchedulerLane.SYNC,
-        isolated=False,
-        lg_suffix=None,
-        name=None,
-        nested=False,
-        scope=None,
-    )
 
 
 def one_at_a_time(rt: Runtime) -> Scheduler:
@@ -245,6 +230,16 @@ class _TimesOut:
         if self.restoring:
             return (_time_out, ())
         raise TimeoutError("timed out pickling")
+
+
+class CountsPickles:
+    """Counts each time it is pickled, in the process that does."""
+
+    pickled = 0
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        type(self).pickled += 1
+        return (CountsPickles, ())
 
 
 def _restore_here(pid: int) -> OnlyHere:
@@ -867,17 +862,17 @@ class TestEnds:
         "error", [ValueError, StoppedError], ids=["error", "stopped-error"]
     )
     @pytest.mark.parametrize("fn", [identity, aidentity], ids=["sync", "async"])
-    def test_a_runner_dying_ends_its_worker_and_fails_its_job(
+    def test_a_call_its_worker_cannot_restore_fails_it_alone(
         self, rt: Runtime, fn: Callable[..., Any], error: type[Exception]
     ) -> None:
-        """A job its runner cannot restore is lost in the worker's receive,
-        no end of it reported: the runner's error ends the worker, whose end
-        fails the job, and another worker starts. A StoppedError is a
-        failure as any: the worker was not stopped."""
+        """Restored as the job starts, not in the worker's receive: the
+        error is the job's outcome, and the worker serves on. A StoppedError
+        is a failure as any: the job was not stopped."""
         sched = scheduler(rt, max_workers=1)
+        before = sched.spawn(pid).wait(DUE)
         with pytest.raises(error, match="restored in another process"):
             sched.spawn(fn, RestoresWhereMade(error)).wait(DUE)
-        assert sched.spawn(pid).wait(DUE) > 0
+        assert sched.spawn(pid).wait(DUE) == before
 
     def test_workers_that_never_get_ready_stop_the_scheduler(self, rt: Runtime) -> None:
         """A worker dead before it is ready has no job to fail: the jobs
@@ -1707,94 +1702,87 @@ class TestRefused:
         with pytest.raises(TypeError, match="pickled"):
             sched.spawn(lambda: 1)
 
-    def test_arguments_that_do_not_pickle_fail_the_job(self, rt: Runtime) -> None:
+    def test_arguments_that_do_not_pickle(self, rt: Runtime) -> None:
+        """Refused at spawn(), as a function that does not pickle is."""
         sched = scheduler(rt, max_workers=1)
-        with pytest.raises(TypeError):
-            sched.spawn(identity, threading.Lock()).wait(DUE)
+        with pytest.raises(TypeError, match="pickled"):
+            sched.spawn(identity, threading.Lock())
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
-    def test_a_sync_job_its_busy_worker_cannot_restore_fails_it(self) -> None:
-        """Restored at dispatch, it fails to in the worker, as another sync
-        job there runs on, deaf to its stop: the worker fails at once, and
-        its jobs with it, that one too, which no worker ever had to report.
-        The worker gives up on the deaf job after its runtime's stop_timeout,
-        short here."""
-        lg = LoggerFactory.create_root(LogConfig.from_params(level="error"))
+    def test_a_pickle_that_times_out(self, rt: Runtime) -> None:
+        """Its TimeoutError is a call that does not pickle, not a full lane."""
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="pickled"):
+            sched.spawn(identity, _TimesOut(False))
+
+    def test_a_call_past_a_frame(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Too long to go to a worker in one frame: a gigabyte, cut short here."""
+        monkeypatch.setattr(scheduler_module, "_MAX_CALL", 1_000)  # Private
+        sched = scheduler(rt, max_workers=1)
+        with pytest.raises(TypeError, match="exceed a frame"):
+            sched.spawn(identity, b"x" * 2_000)
+        assert sched.spawn(identity, 1).wait(DUE) == 1
+
+    def test_a_sync_job_its_busy_worker_cannot_restore_fails_it_alone(
+        self, rt: Runtime
+    ) -> None:
+        """Restored as it starts in the worker: it fails as its own call
+        would, and the job beside it runs on."""
+        sched = scheduler(rt, max_workers=1, sync_slots=2)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
-        with Runtime(lg, Config(stop_timeout=0.1)) as rt:
-            sched = scheduler(rt, max_workers=1, sync_slots=2)
-            holding = sched.spawn(held_deaf_to_its_stop, report, gate)
-            drain(report, 1)
-            try:
-                bad = sched.spawn(identity, OnlyHere(os.getpid()))
-                with pytest.raises(RuntimeError, match="restored outside its"):
-                    bad.wait(DUE)
-                with pytest.raises(RuntimeError, match="restored outside its"):
-                    holding.wait(DUE)
-            finally:
-                gate.close()
+        holding = sched.spawn(held, report, gate)
+        drain(report, 1)
+        try:
+            bad = sched.spawn(identity, OnlyHere(os.getpid()))
+            with pytest.raises(RuntimeError, match="restored outside its"):
+                bad.wait(DUE)
+        finally:
+            gate.close()
+        assert holding.wait(DUE) > 0
 
     def test_arguments_that_do_not_unpickle_fail_the_job(self, rt: Runtime) -> None:
-        """They pickle, so only restoring them fails: that fails the job at
-        dispatch, not the worker that would take it, which serves on."""
+        """They pickle, so only restoring them, in the worker, fails: that
+        fails the job, and the worker serves on."""
         sched = scheduler(rt, max_workers=1)
         before = sched.spawn(pid).wait(DUE)
         with pytest.raises(ValueError):
             sched.spawn(identity, _RestoresWithAnError()).wait(DUE)
         assert sched.spawn(pid).wait(DUE) == before
 
-    @pytest.mark.parametrize("restoring", [False, True], ids=["pickling", "restoring"])
-    def test_a_copy_that_times_out_fails_only_its_job(
-        self, rt: Runtime, restoring: bool
-    ) -> None:
-        """A TimeoutError copying a job is the job's failure, not a full
-        lane: the scheduler serves on."""
+    def test_a_restore_that_times_out_fails_only_its_job(self, rt: Runtime) -> None:
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(TimeoutError):
-            sched.spawn(identity, _TimesOut(restoring)).wait(DUE)
+            sched.spawn(identity, _TimesOut(True)).wait(DUE)
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
-    def test_arguments_changed_after_dispatch_are_not_what_is_sent(
-        self, rt: Runtime
-    ) -> None:
-        """What is sent is a copy made at dispatch: a caller changing its
-        arguments after, before a worker takes the job, changes nothing
-        sent. Driven through _send() itself: the window between dispatch
-        and a worker's take is too short to hit through spawn()."""
+    def test_a_call_changed_after_spawn_is_not_what_runs(self, rt: Runtime) -> None:
+        """Pickled at spawn(): a caller changing the arguments, or the state
+        a callable carries, while the job is queued changes nothing it gets."""
         sched = scheduler(rt, max_workers=1)
-        control: Chan[Any] = Chan(None)
-        worker = _Worker(  # Private: a worker nobody takes a job from
-            0, MagicMock(), Chan(0), control, {}, None
-        )
-        items = [1, 2]
-        job = sync_job(identity, items)
-        job.handle = MagicMock()  # what its Task is: told once the job is placed
-        sched._dispatcher._send(job, worker)  # Private
-        items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, _, (sent,), *_) = control.recv(timeout=0)
-        assert sent == [1, 2]
-        assert sent is not items
+        report: Chan[int] = Chan(None)
+        gate: Chan[None] = Chan(0)
+        holding = sched.spawn(held, report, gate)  # the one slot: the rest queue
+        drain(report, 1)
+        args, carried = [1, 2], [1, 2]
+        by_args = sched.spawn(identity, args)
+        by_fn = sched.spawn(functools.partial(identity, carried))
+        args.append(3)
+        carried.append(3)
+        gate.close()
+        assert (by_args.wait(DUE), by_fn.wait(DUE)) == ([1, 2], [1, 2])
+        holding.wait(DUE)
 
-    def test_a_function_changed_after_dispatch_is_not_what_is_sent(
-        self, rt: Runtime
+    def test_a_call_is_pickled_once(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """As the arguments: a callable that carries state, a partial over a
-        list here, goes as a copy made at dispatch too."""
+        """At spawn(): not again to copy it, nor to send it to its worker."""
+        monkeypatch.setattr(CountsPickles, "pickled", 0)
         sched = scheduler(rt, max_workers=1)
-        control: Chan[Any] = Chan(None)
-        worker = _Worker(  # Private: a worker nobody takes a job from
-            0, MagicMock(), Chan(0), control, {}, None
-        )
-        items = [1, 2]
-        fn = functools.partial(identity, items)
-        job = sync_job(fn)
-        job.handle = MagicMock()  # what its Task is: told once the job is placed
-        sched._dispatcher._send(job, worker)  # Private
-        items.append(threading.Lock())  # after dispatch: it would not pickle
-        _, (_, sent, *_) = control.recv(timeout=0)
-        assert sent.args == ([1, 2],)
-        assert sent.args[0] is not items
+        sched.spawn(identity, CountsPickles()).wait(DUE)
+        assert CountsPickles.pickled == 1
 
 
 class FirstWorkerOnly(SchedulerPolicy):

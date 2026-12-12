@@ -1279,8 +1279,11 @@ if __name__ == "__main__":
 - `load()` is a `SchedulerLoad` snapshot: the tasks queued per lane, and each worker's load
 
 A function spawned on a scheduler is pickled to its worker by name: it is defined at module
-level, and `spawn()` refuses one that does not pickle, a lambda say. Its arguments are pickled
-too, through the scheduling process: keep them small. On a scheduler with
+level. The function and its arguments are pickled once, by `spawn()`, which raises `TypeError` for
+a call that does not pickle (a lambda, a lock) or is longer than a frame. A change the caller makes
+to the arguments after `spawn()` is not what the task gets. The call is restored in the worker as
+the task starts: one that does not restore there fails that task, and the worker serves on. The
+call goes through the scheduling process: keep it small. On a scheduler with
 `kind=TaskKind.PROCESS` they cross twice more: into the scheduler's process, and from it to the
 worker through the main process; each task is handed to it with one local round trip, so very
 short tasks run at a lower rate there than on the other kinds. A task given a path, a key or a

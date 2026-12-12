@@ -14,7 +14,7 @@ import pickle
 import threading
 from collections import deque
 from collections.abc import Callable, Generator
-from typing import Any, Generic, NoReturn, TypeVar, cast
+from typing import Any, Generic, NamedTuple, NoReturn, TypeVar, cast
 
 from .. import fork
 from ..deadline import _deadline, _left
@@ -450,13 +450,31 @@ _LOCAL_ONLY = (
 )
 
 
-def _copied(value: Any) -> Any:
-    """A pickled-and-unpickled copy of *value*, its channels kept as themselves."""
+class Pickled(NamedTuple):
+    """A value pickled once, its channels apart: sent to another process, the
+    bytes go as they are and each channel as itself, over the link."""
+
+    data: bytes
+    chans: tuple[Chan[Any], ...]
+
+
+def _pickled(value: Any) -> Pickled:
+    """*value* pickled, each channel in it kept apart; TypeError for a channel
+    that stays in its process, and what pickling raises for the rest."""
     refs: list[Chan[Any]] = []
     buffer = io.BytesIO()
     _Copier(buffer, refs).dump(value)
-    buffer.seek(0)
-    return _Restorer(buffer, refs).load()
+    return Pickled(buffer.getvalue(), tuple(refs))
+
+
+def _unpickled(pickled: Pickled) -> Any:
+    """The value _pickled() pickled, its channels back in their places."""
+    return _Restorer(io.BytesIO(pickled.data), list(pickled.chans)).load()
+
+
+def _copied(value: Any) -> Any:
+    """A pickled-and-unpickled copy of *value*, its channels kept as themselves."""
+    return _unpickled(_pickled(value))
 
 
 class _Copier(pickle.Pickler):

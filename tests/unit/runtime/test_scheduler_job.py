@@ -6,14 +6,13 @@ on a mocked events channel and a post that runs at once; no runtime."""
 
 from __future__ import annotations
 
-import gc
-import weakref
 from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
 
-from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
+from appinfra.runtime import Chan, ChanClosedError, StoppedError, StopSignal
+from appinfra.runtime.chan.chan import _pickled
 from appinfra.runtime.scheduler.job import (
     STOP,
     SUBMIT,
@@ -29,8 +28,8 @@ def job_on(arg: Any) -> _Job:
     """Job 7, a call of len() on *arg*."""
     return _Job(
         7,
-        len,
-        (arg,),
+        _pickled((len, (arg,))),
+        coroutine=False,
         lane=Lane.SYNC,
         isolated=False,
         lg_suffix=None,
@@ -151,18 +150,12 @@ class TestSettle:
         assert (task.result, task.exception) == (2, None)
         assert on_end.mock_calls == [call(task)]
 
-    def test_it_lets_go_of_the_jobs_arguments(self) -> None:
-        class Arg:
-            pass
-
-        arg = Arg()
-        held = weakref.ref(arg)
-        job = job_on(arg)
+    def test_it_lets_go_of_the_jobs_call(self) -> None:
+        """Its bytes, and the channels in its arguments."""
+        job = job_on(Chan(None))
         task = _JobTask(MagicMock(), MagicMock(), job, MagicMock(), 42, StopSignal())
         task.settle(1, None)
-        del arg
-        gc.collect()
-        assert held() is None and task.result == 1
+        assert job.call == (b"", ()) and task.result == 1
 
     def test_it_has_ended_even_if_reporting_its_end_raises(self) -> None:
         task, _, on_end, _ = handle()
