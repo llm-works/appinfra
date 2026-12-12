@@ -6,12 +6,14 @@
 # ci-run: -n 2 -s 0.2
 # ci-timeout: 30
 
-"""Fan-out: one async task spawns CPU-bound tasks, each on a core of its own.
+"""Fan-out: one async task spawns CPU-bound async tasks, each on a core of its own.
 
-One coroutine runs as a task in a worker process. It spawns ten plain
-functions with the GLOBAL target and awaits them: in a worker, GLOBAL is the
-scheduler's, which places each on a worker of its own, so ten cores work at
-once while the coroutine waits. Watch htop while it runs.
+One coroutine runs as a task in a worker process. It spawns ten coroutines
+that compute, with the GLOBAL target, and awaits them: in a worker, GLOBAL is
+the scheduler's, whose default policy gives each task, async ones too, a
+worker of its own. A coroutine that computes holds its worker's loop, so ten
+packed into one worker would run one after another; spread, ten cores work
+at once while the spawner waits. Watch htop while it runs.
 
     python fanout.py               # 10 tasks, 5 s of CPU each
     python fanout.py -n 24 -s 10   # 24 cores, for longer
@@ -35,8 +37,9 @@ from appinfra.log import Logger
 from appinfra.runtime import Factory, Scheduler, SchedulerPolicy, Target, this_task
 
 
-def burn(seconds: float) -> int:
-    """In a worker: spin on the CPU for *seconds* of CPU time; its pid."""
+async def burn(seconds: float) -> int:
+    """In a worker, on its loop: spin on the CPU for *seconds* of CPU time,
+    never yielding; its pid."""
     end = time.process_time() + seconds
     while time.process_time() < end:
         sum(i * i for i in range(1_000))
@@ -53,7 +56,7 @@ async def fan_out(count: int, seconds: float) -> tuple[int, list[int]]:
 
 
 def run(lg: Logger, count: int, seconds: float) -> tuple[int, list[int]]:
-    """A runtime, a scheduler with a sync slot per task, and the one task that
+    """A runtime, a scheduler with a worker per task, and the one task that
     spawns them."""
     with Factory(lg).create() as rt:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=count))
