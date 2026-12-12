@@ -17,7 +17,7 @@ from typing import Any
 from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled, _pickled
-from ..chan.codec import MAX_PAYLOAD
+from ..chan.codec import MAX_CALL
 from ..chan.link import describe
 from ..core.args import (
     _async_callable,
@@ -35,10 +35,6 @@ from .job import STOPPED, Scoped, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Load, Policy
 from .stub import Stub
 from .worker import LOST, work
-
-# The longest call a job may carry: what a frame holds, less room for the rest
-# of the Job it goes to its worker in
-_MAX_CALL = MAX_PAYLOAD - 4096
 
 
 class Scheduler(Task):
@@ -287,7 +283,7 @@ def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:
         call = _pickled((fn, args))
     except Exception as e:  # A TimeoutError too: not a full lane
         raise _not_pickled(fn, e) from e
-    if len(call.data) > _MAX_CALL:
+    if len(call.data) > MAX_CALL:
         raise _not_pickled(fn, ValueError(f"{len(call.data)} bytes exceed a frame"))
     return call
 

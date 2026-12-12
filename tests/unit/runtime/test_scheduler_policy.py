@@ -6,6 +6,7 @@ to, when workers start and retire. Pure decisions over a Load snapshot."""
 
 from __future__ import annotations
 
+import math
 import os
 
 import pytest
@@ -234,11 +235,18 @@ class TestRefused:
             {"async_slots": 0},
             {"idle_timeout": -1.0},
             {"ready_timeout": 0.0},
+            {"idle_timeout": float("nan")},
+            {"ready_timeout": float("nan")},
         ],
     )
     def test_invalid_settings(self, kwargs: dict[str, float]) -> None:
         with pytest.raises(ValueError):
             Policy(**kwargs)  # type: ignore[arg-type]
+
+    def test_timeouts_may_be_infinite(self) -> None:
+        """Never: not refused with NaN."""
+        policy = Policy(idle_timeout=float("inf"), ready_timeout=float("inf"))
+        assert (policy.idle_timeout, policy.ready_timeout) == (math.inf, math.inf)
 
     @pytest.mark.parametrize(
         "kwargs",

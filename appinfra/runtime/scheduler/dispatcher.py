@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -24,7 +25,12 @@ from ..core.child import Asker
 from ..core.loop import was_killed
 from ..core.task import SpawnsFor, Target, Task, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
-from ..errors import NotRunningError, StoppedError, TaskLostError
+from ..errors import (
+    NotRunningError,
+    StoppedError,
+    TaskLostError,
+    WorkerNotReadyError,
+)
 from ..stop import StopSignal
 from .job import STOP, STOPPED, STOPS, SUBMIT, TOLD_KILL, _Job
 from .policy import Lane, Load, Policy, WorkerLoad
@@ -47,7 +53,7 @@ _WAKE = "wake"  # (_WAKE,): a worker's Task has ended, while its events are not 
 
 
 def _now() -> float:
-    """The clock a worker's ready deadline is kept by."""
+    """The dispatcher's clock: ready deadlines, idleness and the load's time."""
     return time.monotonic()
 
 
@@ -124,7 +130,7 @@ class _Worker:
         self.retiring = False
         self.idle_since: float | None = None
         self.started_at = _now()  # its ready deadline counts from here
-        self.late: TimeoutError | None = None  # set as it is killed for it
+        self.late_error: WorkerNotReadyError | None = None  # once killed as late
 
     def load(self, *, lent: bool = True) -> WorkerLoad:
         """Its load; unless *lent*, a slot given back by a job that is not
@@ -179,7 +185,7 @@ class _Worker:
         self.jobs.discard(job.id)
         self.lost.discard(job.id)
         if not self.jobs:
-            self.idle_since = time.monotonic()
+            self.idle_since = _now()
 
     def close(self) -> None:
         """Send it no more jobs: it ends the jobs it has, then exits."""
@@ -247,7 +253,7 @@ class Dispatcher:
         self._gone_run = False  # _gone() has ended the jobs left
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
-        self._snapshot = Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
+        self._snapshot = Load(_now(), dict.fromkeys(Lane, 0), ())
         self._on_load = on_load
         self._on_down = on_down
 
@@ -344,41 +350,61 @@ class Dispatcher:
         waits = [self._policy.next_check(self._loaded())]
         now = _now()
         waits += [self._deadline(w) - now for w in self._unready()]
-        due = [wait for wait in waits if wait is not None]
+        # An infinite one is none: a thread's receive refuses it (OverflowError)
+        due = [wait for wait in waits if wait is not None and wait != math.inf]
         return max(min(due), _MIN_CHECK) if due else None
 
     def _turn(self, event: Any, stop: StopSignal) -> None:
         """Handle *event*, None if a check came due instead; one that comes
         with *stop* set hands out no job."""
         if event is not None:
-            if stop.is_set():
-                self._shut_down(StoppedError(STOPPED))
-            self._on(event)
-        self._kill_late()
+            self._handle(event, stop)
+        self._kill_late(stop)
         self._retire()
         self._publish(self._loaded())
 
+    def _handle(self, event: Any, stop: StopSignal) -> None:
+        """Handle *event*; one that comes with *stop* set hands out no job."""
+        if stop.is_set():
+            self._shut_down(StoppedError(STOPPED))
+        self._on(event)
+
     def _unready(self) -> list[_Worker]:
-        """The workers starting that a ready deadline still applies to."""
+        """The workers starting that a ready deadline still applies to: one
+        retired before it was ready too, which may hang in its start."""
         return [
-            w
-            for w in self._workers.values()
-            if not w.ready and not w.retiring and w.late is None
+            w for w in self._workers.values() if not w.ready and w.late_error is None
         ]
 
     def _deadline(self, w: _Worker) -> float:
         """When *w* must be ready by, on _now()'s clock."""
         return w.started_at + self._policy.ready_timeout
 
-    def _kill_late(self) -> None:
+    def _late(self) -> list[_Worker]:
+        """The workers starting that are past their ready deadline."""
+        now = _now()
+        return [w for w in self._unready() if now >= self._deadline(w)]
+
+    def _kill_late(self, stop: StopSignal) -> None:
         """Kill each worker past its ready deadline: its end then counts as
         one before ready, and fails its jobs with the deadline's error."""
-        now = _now()
-        for w in self._unready():
-            if now < self._deadline(w):
-                continue
+        if not self._late():
+            return
+        # A READY queued meanwhile came in time: the events already queued are
+        # handled first, only those, so that a steady flow cannot hold it off
+        for _ in range(len(self._events)):
+            try:
+                event = self._events.recv(timeout=0)
+            except (ClosedError, TimeoutError):
+                break
+            self._handle(event, stop)
+        if self.down:
+            return
+        for w in self._late():
             timeout = self._policy.ready_timeout
-            w.late = TimeoutError(f"worker {w.id} was not ready within {timeout} s")
+            w.late_error = WorkerNotReadyError(
+                f"worker {w.id} was not ready within {timeout} s"
+            )
             self._lg.warning("worker not ready in time", extra={"worker": w.id})
             w.task.kill()
 
@@ -663,9 +689,9 @@ class Dispatcher:
     def _worker_ready(self, wid: int) -> None:
         """Mark worker *wid* ready; a dedicated one gets its job, or is closed."""
         w = self._workers.get(wid)
-        if w is None:
+        if w is None or w.late_error is not None:  # killed as late: it ends instead
             return
-        w.ready, w.idle_since = True, time.monotonic()
+        w.ready, w.idle_since = True, _now()
         self._lg.trace("worker ready", extra={"worker": w.id})
         job = w.dedicated_job
         if job is None:
@@ -734,12 +760,13 @@ class Dispatcher:
 
     def _worker_ended(self, end: TaskDone) -> None:
         """Fail the ended worker's unfinished jobs; raise _WorkersNeverReadyError
-        at _UNSTARTED_LIMIT shared workers in a row ended before ready."""
+        at _UNSTARTED_LIMIT shared workers in a row ended before ready, a late
+        one counted only while no shared worker is ready."""
         wid = self._by_task.pop(end.task_id, None)
         w = self._workers.pop(wid, None) if wid is not None else None
         if w is None:
             return
-        error = w.late or end.error or RuntimeError(f"worker {wid} exited")
+        error = w.late_error or end.error or RuntimeError(f"worker {wid} exited")
         if self._down_error is not None:
             error = self._down_error
         self._lg.trace(
@@ -759,10 +786,19 @@ class Dispatcher:
                 self._finish(job, None, error)
         if self.down:
             return  # stopped before it was ready: not one that cannot start
+        if w.late_error is not None and self._serving():
+            return  # slow to start, beside one that did: it is replaced
         if dedicated is None and not w.ready and not w.retiring:
             self._unstarted += 1
             if self._unstarted >= _UNSTARTED_LIMIT:
                 raise _WorkersNeverReadyError(error)
+
+    def _serving(self) -> bool:
+        """True if a shared worker is ready and not retiring."""
+        return any(
+            w.ready and not w.retiring and w.dedicated_job is None
+            for w in self._workers.values()
+        )
 
     def _retire(self) -> None:
         """Close the shared workers the policy retires."""
@@ -840,7 +876,7 @@ class Dispatcher:
         live = (w for w in self._workers.values() if not w.retiring)
         workers = tuple(w.load(lent=lent) for w in live)
         queued = {lane: len(queue) for lane, queue in self._queued.items()}
-        return Load(time.monotonic(), queued, workers)
+        return Load(_now(), queued, workers)
 
 
 async def _until_ended(

@@ -99,8 +99,9 @@ class _Running:
             self._tasks[job.id] = task
             return task
 
-    def unspawned(self, jid: int) -> bool:
-        """Job *jid* is never spawned; True if it was cancelled before."""
+    def take_cancel(self, jid: int) -> bool:
+        """Take job *jid*'s cancel, recorded before it was spawned: True if
+        there was one; it is never spawned."""
         with self._lock:
             if jid not in self._cancelled:
                 return False
@@ -421,7 +422,7 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
         fn, args = _unpickled(job.call)
     except Exception as e:  # The job's failure: the worker serves on
         cancelled = StoppedError("the task was cancelled")
-        await _areport(events, jid, None, cancelled if running.unspawned(jid) else e)
+        await _areport(events, jid, None, cancelled if running.take_cancel(jid) else e)
         return
     try:
         task = running.spawn(job, fn, args)

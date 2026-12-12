@@ -666,7 +666,9 @@ It is the runtime's own, but two kinds of the caller's code run on it:
 - **pickling**: a value that crosses between processes is unpickled on the I/O thread of the
   process that receives it, and a value another process receives from a `Chan` made here is
   pickled on this one. What a type defines for pickle runs there: `__reduce__`, `__getstate__`,
-  `__setstate__`, and the import of its module if it was not imported yet
+  `__setstate__`, and the import of its module if it was not imported yet. A `Scheduler` task
+  spawned in one of its workers is unpickled there in the main process, and its function and
+  arguments pickled again, for the worker it goes to
 
 A pickle method only builds and restores state. If it does more:
 - **it waits on the runtime** (`recv()`, the `wait()` or `join()` of a task still running,
@@ -1235,10 +1237,11 @@ if __name__ == "__main__":
   comes back with the worker's traceback as a note
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
-- a worker not ready within the policy's `ready_timeout` (60 s) is killed, and its end counts as
-  one before it was ready, with `TimeoutError` as what ended it: a `Target.ISOLATED` task's own
-  worker fails that task with it, and the scheduler fails with it as the last of the workers that
-  keep ending before they are ready (below)
+- a worker not ready within the policy's `ready_timeout` (60 s) is killed, with
+  `WorkerNotReadyError` as what ended it: a `Target.ISOLATED` task's own worker fails that task
+  with it. While no other worker is ready, its end counts as one before it was ready, and the
+  scheduler fails with it as the last of the workers that keep ending before they are ready
+  (below); beside a ready worker, it is only replaced
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what
@@ -1336,8 +1339,10 @@ scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` 
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
 process. `lane()` runs on the spawning thread in the caller's process; with
 `kind=TaskKind.PROCESS` that is the caller's own policy, which the scheduler's copy does not
-update. A worker a policy retires gets no more tasks, drains
-what it has, and exits; `place()` returning a worker without a free slot is refused.
+update. In each dispatch the scheduler asks `start()` first, then `place()` for each queued
+task, the sync lane before the async one: the load `place()` is given shows the workers just
+started. A worker a policy retires gets no more tasks, drains what it has, and exits; `place()`
+returning a worker without a free slot is refused.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.
@@ -1425,6 +1430,7 @@ turns on the scheduler's decisions alone.
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
+| `WorkerNotReadyError` | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Latest` | one value, the newest, read and waited on by any number of readers: `get`, `set`, `wait`, `awaited`, `follow`, `close` |

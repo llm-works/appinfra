@@ -99,6 +99,7 @@ class Policy:
     free slot first. *min_workers* always run; a worker idle for
     *idle_timeout* seconds beyond those retires; one not ready within
     *ready_timeout* seconds is killed, as one that ended before it was ready.
+    Either timeout may be ``float("inf")``: never.
     A sync task takes one of *sync_slots* per worker, an async task one of
     *async_slots*.
     The counts are of the shared workers: a spawn(target=Target.ISOLATED)
@@ -123,9 +124,10 @@ class Policy:
             )
         if self.sync_slots < 1 or self.async_slots < 1:
             raise ValueError("a worker has 1 slot or more per lane")
-        if self.idle_timeout < 0:
+        # Negated, so that NaN fails them too
+        if not self.idle_timeout >= 0:
             raise ValueError(f"idle_timeout must not be negative: {self.idle_timeout}")
-        if self.ready_timeout <= 0:
+        if not self.ready_timeout > 0:
             raise ValueError(f"ready_timeout must be positive: {self.ready_timeout}")
 
     def _check_types(self) -> None:

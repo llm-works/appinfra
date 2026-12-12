@@ -556,4 +556,4 @@ class TestACallThatDoesNotRestore:
         ((_, jid, result, error),) = [c.args[0] for c in events.asend.mock_calls]
         assert (jid, result) == (7, None)
         assert type(error) is (StoppedError if cancelled else ValueError)
-        assert not running.unspawned(7)
+        assert not running.take_cancel(7)
