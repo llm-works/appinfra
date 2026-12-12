@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from types import NoneType, UnionType
-from typing import Any, get_args
+from typing import Any, Union, get_args, get_origin
 
 from ..config import _check_keys, _seconds
 from ..core.task import TaskKind
@@ -45,8 +45,8 @@ class Config:
         """The config a section gives: ``kind`` (loop, thread or process), and
         *policy* with the section's values of its fields set on it. A policy of
         an application's own class keeps its class, its own fields read too; a
-        field annotated float, or float | None, takes seconds or a duration
-        such as "2s".
+        field annotated float, or float | None (Optional[float] too), takes
+        seconds or a duration such as "2s".
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
@@ -78,22 +78,44 @@ def _policy_values(
 ) -> dict[str, Any]:
     """The values *section* gives *policy*'s fields; a float one in seconds."""
     floats = {f.name for f in fields(policy) if _takes_seconds(f.type)}
+    optional = {f.name for f in fields(policy) if "None" in _members(f.type)}
     values = {name: section[name] for name in known if name in section}
     for name, value in values.items():
-        if name in floats and value is not None:
+        if name in floats and not (value is None and name in optional):
             values[name] = _seconds(name, value)
     return values
 
 
 def _takes_seconds(annotation: Any) -> bool:
     """Whether a field annotated *annotation* is float, or float | None."""
+    members = _members(annotation)
+    return "float" in members and members <= {"float", "None"}
+
+
+_NAMES = {float: "float", NoneType: "None"}
+
+
+def _members(annotation: Any) -> set[str]:
+    """The types a field annotated *annotation* holds, float and None by name."""
     # The annotation as written, never evaluated: a string under postponed
     # annotations may name a type its module's globals do not have
     if isinstance(annotation, str):
-        members = {part.strip() for part in annotation.split("|")}
-        return "float" in members and members <= {"float", "None"}
-    types = set(get_args(annotation)) if isinstance(annotation, UnionType) else set()
-    return annotation is float or (float in types and types <= {float, NoneType})
+        return _named_members(annotation)
+    union = get_origin(annotation) in (Union, UnionType)
+    types = get_args(annotation) if union else (annotation,)
+    return {_NAMES.get(t, repr(t)) for t in types}
+
+
+def _named_members(annotation: str) -> set[str]:
+    """The type names in *annotation*: X | Y, Optional[X] or Union[X, Y]."""
+    text = annotation.strip().removeprefix("typing.")
+    for form, extra in (("Optional[", {"None"}), ("Union[", set())):
+        if text.startswith(form) and text.endswith("]"):
+            # Split at every comma: a nested type's fragments, such as
+            # "float]", never match a plain name
+            inner = text[len(form) : -1].split(",")
+            return {part.strip() for part in inner} | extra
+    return {part.strip() for part in text.split("|")}
 
 
 def _with(policy: Policy, values: dict[str, Any]) -> Policy:

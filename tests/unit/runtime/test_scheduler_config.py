@@ -7,6 +7,7 @@ runtime entry's scheduler section."""
 from __future__ import annotations
 
 import dataclasses
+import typing
 
 import pytest
 
@@ -76,14 +77,25 @@ class TestFromConfig:
         policy = SchedulerConfig.from_config(section, LocalPolicy()).policy
         assert policy == LocalPolicy(idle_timeout=2.0)
 
-    @pytest.mark.parametrize("evaluated", [False, True])
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            "float | None",
+            float | None,
+            "Optional[float]",
+            "typing.Optional[float]",
+            "Union[float, None]",
+            "Union[None, float]",
+            # The typing forms an application's own policy may still use
+            typing.Optional[float],  # noqa: UP045
+            typing.Union[float, None],  # noqa: UP007
+        ],
+    )
     @pytest.mark.parametrize(("value", "seconds"), [("2s", 2.0), (None, None)])
     def test_a_field_of_float_or_none_takes_a_duration(
-        self, evaluated: bool, value: str | None, seconds: float | None
+        self, annotation: object, value: str | None, seconds: float | None
     ) -> None:
-        """Its annotation the string this module's postponed ones are, or the
-        union itself."""
-        annotation = float | None if evaluated else "float | None"
+        """Its annotation the string a postponed one is, or the union itself."""
         policy_class = dataclasses.make_dataclass(
             "OptionalPolicy",
             [("grace", annotation, dataclasses.field(default=None))],
@@ -94,7 +106,29 @@ class TestFromConfig:
         policy = SchedulerConfig.from_config(section, policy_class()).policy
         assert policy.grace == seconds  # type: ignore[attr-defined]
 
-    @pytest.mark.parametrize("annotation", ["list[float]", "str | float"])
+    @pytest.mark.parametrize("annotation", [float, "float"])
+    def test_a_float_field_refuses_none(self, annotation: object) -> None:
+        """Only a field that admits None takes it."""
+        policy_class = dataclasses.make_dataclass(
+            "FloatPolicy",
+            [("grace", annotation, dataclasses.field(default=1.0))],
+            bases=(SchedulerPolicy,),
+            frozen=True,
+        )
+        with pytest.raises(ValueError, match="grace"):
+            SchedulerConfig.from_config({"grace": None}, policy_class())
+
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            "list[float]",
+            "str | float",
+            "Union[float, str]",
+            "Optional[list[float]]",
+            "Union[dict[str, float], None]",
+            typing.Optional[str],  # noqa: UP045
+        ],
+    )
     def test_a_field_of_another_type_takes_the_value_as_given(
         self, annotation: str
     ) -> None:
