@@ -280,6 +280,41 @@ class HeldWorkers(Scheduler):
         super().__init__(rt, policy)
 
 
+def own_gate_work(gates: tuple[Chan[None], ...], wid: int, *args: Any) -> None:
+    """A worker that gets ready once a value comes on its own gate, the
+    *wid*-th of *gates*."""
+    gates[wid - 1].recv(timeout=DUE)
+    work(wid, *args)
+
+
+class OwnGateWorkers(Scheduler):
+    """Workers each ready once a value comes on its own gate."""
+
+    def __init__(
+        self, rt: Runtime, policy: SchedulerPolicy, gates: tuple[Chan[None], ...]
+    ) -> None:
+        # Private: the call each worker runs; set before the first can start
+        self._worker = functools.partial(own_gate_work, gates)
+        super().__init__(rt, policy)
+
+
+def deaf_work(hung: Chan[None], *args: Any) -> None:
+    """A worker hung in its start, deaf to its stop, once it says so on
+    *hung*: what only a kill ends."""
+    hung.send(None, timeout=DUE)
+    threading.Event().wait(DUE)
+    work(*args)
+
+
+class DeafWorkers(Scheduler):
+    """Workers that hang in their start, deaf to their stop."""
+
+    def __init__(self, rt: Runtime, policy: SchedulerPolicy, hung: Chan[None]) -> None:
+        # Private: the call each worker runs; set before the first can start
+        self._worker = functools.partial(deaf_work, hung)
+        super().__init__(rt, policy)
+
+
 def hold_loop(rt: Runtime) -> threading.Event:
     """Block the runtime's loop until the returned event is set; returns once
     it is blocked, so what is scheduled meanwhile runs after."""
@@ -818,6 +853,58 @@ class TestReadyDeadline:
         clock[0] += 1.0  # no spawn after: only the serving task's wake finds it
         with pytest.raises(WorkerNotReadyError, match="worker 1 was not ready"):
             job.wait(DUE)
+
+    def test_one_late_only_as_the_queued_events_are_heard_waits_a_turn(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its deadline passes while the events queued before the judging are
+        handled, and its READY comes meanwhile: it is judged by the next turn,
+        which hears that READY first."""
+        clock = a_clock(monkeypatch)
+        gates: tuple[Chan[None], ...] = (Chan(None), Chan(None))
+        policy = SchedulerPolicy(max_workers=2, min_workers=0, ready_timeout=5.0)
+        sched = OwnGateWorkers(rt, policy, gates)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        jobs = [sched.spawn(pid)]
+        until(lambda: 1 in dispatcher._workers)
+        clock[0] += 3.0  # worker 2 starts 3 s after worker 1
+        jobs.append(sched.spawn(pid))
+        until(lambda: 2 in dispatcher._workers)
+        ready = dispatcher._worker_ready
+
+        def worker_ready(wid: int) -> None:
+            ready(wid)
+            if wid == 1:  # in the drain: worker 2's deadline passes, its READY comes
+                clock[0] += 3.0
+                gates[1].send(None, timeout=0)
+                until(lambda: len(dispatcher._events) == 1)
+
+        monkeypatch.setattr(dispatcher, "_worker_ready", worker_ready)  # Private
+        release = hold_loop(rt)
+        jobs.append(sched.spawn(pid))  # the serving task's parked receive takes it
+        gates[0].send(None, timeout=0)
+        until(lambda: len(dispatcher._events) == 1)  # worker 1's READY, behind it
+        clock[0] += 2.0  # past worker 1's deadline only
+        release.set()
+        assert all(job.wait(DUE) > 0 for job in jobs)
+        workers = dispatcher._workers
+        until(lambda: 2 not in workers or workers[2].ready)
+        assert 2 in workers  # not killed as late
+
+    def test_a_stopped_scheduler_kills_one_not_ready_by_then(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its drain waits for every worker to end: one hung in its start, deaf
+        to the stop, is killed at its deadline rather than waited for."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        hung: Chan[None] = Chan(None)
+        sched = DeafWorkers(rt, policy, hung)
+        sched.spawn(pid)
+        hung.recv(timeout=DUE)  # worker 1 is in its start
+        sched.cancel()
+        clock[0] += 1.0
+        assert sched.join(DUE / 2)
 
     def test_an_infinite_one_is_no_deadline(self, rt: Runtime) -> None:
         """Not a wait a thread's receive takes: a serving thread would fail."""

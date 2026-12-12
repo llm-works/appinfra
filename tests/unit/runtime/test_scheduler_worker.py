@@ -531,29 +531,36 @@ class TestFollowedJobs:
         assert reported(events) == [(7, None, RuntimeError)]
 
 
-def _not_restored() -> None:
-    raise ValueError("not restored")
+def _not_restored(kind: type[BaseException]) -> None:
+    raise kind("not restored")
 
 
 class _NotRestored:
-    """Pickles, and raises ValueError as it is restored."""
+    """Pickles, and raises *kind* as it is restored."""
+
+    def __init__(self, kind: type[BaseException]) -> None:
+        self.kind = kind
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_not_restored, ())
+        return (_not_restored, (self.kind,))
 
 
 class TestACallThatDoesNotRestore:
     @pytest.mark.parametrize("cancelled", [False, True])
-    def test_fails_its_job_alone(self, cancelled: bool) -> None:
+    # Not only an Exception: whatever its pickle code raises, as on the sync lane
+    @pytest.mark.parametrize("kind", [ValueError, SystemExit])
+    def test_fails_its_job_alone(
+        self, cancelled: bool, kind: type[BaseException]
+    ) -> None:
         """Its error is the job's outcome, or the cancel, should one have
         come first: either way no task is spawned."""
         running = _Running(MagicMock(), MagicMock(), "worker")
         if cancelled:
             running.cancel(7)
         events = MagicMock(asend=AsyncMock())
-        job = Job(7, _pickled(_NotRestored()), False, None, None, None)
+        job = Job(7, _pickled(_NotRestored(kind)), False, None, None, None)
         asyncio.run(worker._run_job(job, events, running))
         ((_, jid, result, error),) = [c.args[0] for c in events.asend.mock_calls]
         assert (jid, result) == (7, None)
-        assert type(error) is (StoppedError if cancelled else ValueError)
+        assert type(error) is (StoppedError if cancelled else kind)
         assert not running.take_cancel(7)

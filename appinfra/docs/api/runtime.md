@@ -1237,12 +1237,13 @@ if __name__ == "__main__":
   comes back with the worker's traceback as a note
 - a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
   another as tasks need one
-- a worker not ready within the policy's `ready_timeout` (60 s) is killed, with
-  `WorkerNotReadyError` as what ended it: a `Target.ISOLATED` task's own worker fails that task
-  with it. While no shared worker is ready (one a task can be placed on), its end counts as one
-  before it was ready, and the scheduler fails with it as the last of the workers that keep
-  ending before they are ready (below). Beside a ready shared worker, it is replaced while a
-  task waits for a worker, and no task is held back for the replacement, which may hang too
+- a worker not ready within the policy's `ready_timeout` (60 s) is killed, as the scheduler
+  serves or as it stops, with `WorkerNotReadyError` as what ended it: a `Target.ISOLATED`
+  task's own worker fails that task with it. While no shared worker is ready (one a task can be
+  placed on), its end counts as one before it was ready, and the scheduler fails with it as the
+  last of the workers that keep ending before they are ready (below). Beside a ready shared
+  worker, it is replaced while a task waits for a worker, and no task is held back for the
+  replacement, which may hang too
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what

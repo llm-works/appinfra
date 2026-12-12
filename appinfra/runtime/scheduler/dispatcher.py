@@ -57,6 +57,14 @@ def _now() -> float:
     return time.monotonic()
 
 
+def _soonest(waits: Iterable[float | None]) -> float | None:
+    """The shortest of *waits*, _MIN_CHECK at least; None if there is none."""
+    # One a thread's receive refuses (OverflowError), infinite or past
+    # TIMEOUT_MAX, is none
+    due = [w for w in waits if w is not None and w < threading.TIMEOUT_MAX]
+    return max(min(due), _MIN_CHECK) if due else None
+
+
 class _WorkersNeverReadyError(Exception):
     """Ends the serving task: workers keep ending before they are ready."""
 
@@ -348,13 +356,16 @@ class Dispatcher:
     def _next_wait(self) -> float | None:
         """Seconds until the policy's next check or a worker's ready deadline,
         whichever comes first; None if there is neither."""
-        waits = [self._policy.next_check(self._loaded())]
+        return _soonest([self._policy.next_check(self._loaded()), *self._ready_waits()])
+
+    def _ready_waits(self) -> list[float]:
+        """Seconds until each starting worker's ready deadline."""
         now = _now()
-        waits += [self._deadline(w) - now for w in self._unready()]
-        # One a thread's receive refuses (OverflowError), infinite or past
-        # TIMEOUT_MAX, is none
-        due = [w for w in waits if w is not None and w < threading.TIMEOUT_MAX]
-        return max(min(due), _MIN_CHECK) if due else None
+        return [self._deadline(w) - now for w in self._unready()]
+
+    def _soonest_ready(self) -> float | None:
+        """Seconds until the first ready deadline, for a drain; None if none."""
+        return _soonest(self._ready_waits())
 
     def _turn(self, event: Any, stop: StopSignal) -> None:
         """Handle *event*, None if a check came due instead; one that comes
@@ -390,7 +401,8 @@ class Dispatcher:
     def _kill_late(self, stop: StopSignal) -> None:
         """Kill each worker past its ready deadline: its end fails its jobs with
         the deadline's error, and is counted as _count_unready() says."""
-        if not self._late():
+        late = self._late()
+        if not late:
             return
         # A READY queued meanwhile came in time: the events already queued are
         # handled first, only those, so that a steady flow cannot hold it off
@@ -400,9 +412,15 @@ class Dispatcher:
             except (ClosedError, TimeoutError):
                 break
             self._handle(event, stop)
-        if self.down:
-            return
-        for w in self._late():
+        if not self.down:
+            # Only those late before: one late since may have a READY queued
+            # meanwhile, which the next turn hears first
+            unready = self._unready()
+            self._kill_overdue([w for w in late if w in unready])
+
+    def _kill_overdue(self, late: list[_Worker]) -> None:
+        """Kill each worker of *late*, past its ready deadline."""
+        for w in late:
             timeout = self._policy.ready_timeout
             w.late_error = WorkerNotReadyError(
                 f"worker {w.id} was not ready within {timeout} s"
@@ -441,12 +459,16 @@ class Dispatcher:
             self._kill_workers()
 
     async def _drain(self) -> None:
-        """Handle the workers' events once shut down, until every worker has ended."""
+        """Handle the workers' events once shut down, until every worker has
+        ended; one hung in its start is killed at its ready deadline."""
         try:
             while self._workers:
                 try:
-                    event = await self._events.arecv()
+                    event = await self._events.arecv(timeout=self._soonest_ready())
                 except asyncio.CancelledError:
+                    continue
+                except TimeoutError:  # No event meanwhile, a READY neither
+                    self._kill_overdue(self._late())
                     continue
                 self._on(event)
                 self._publish(self._loaded())
@@ -461,7 +483,12 @@ class Dispatcher:
         """_drain(), for run_on_thread(): its kill comes as an event."""
         try:
             while self._workers:
-                self._on(self._events.recv())
+                try:
+                    event = self._events.recv(timeout=self._soonest_ready())
+                except TimeoutError:  # No event meanwhile, a READY neither
+                    self._kill_overdue(self._late())
+                    continue
+                self._on(event)
                 self._publish(self._loaded())
         except Exception as e:
             self._drain_failed(e)

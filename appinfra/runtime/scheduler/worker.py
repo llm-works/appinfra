@@ -420,7 +420,9 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
     jid = job.id
     try:
         fn, args = _unpickled(job.call)
-    except Exception as e:  # The job's failure: the worker serves on
+    # Whatever the caller's pickle code raises is the job's failure, as on the
+    # sync lane: the worker serves on. No await here: no cancel lands in it
+    except BaseException as e:
         cancelled = StoppedError("the task was cancelled")
         await _areport(events, jid, None, cancelled if running.take_cancel(jid) else e)
         return
