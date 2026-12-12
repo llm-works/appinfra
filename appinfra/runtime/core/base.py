@@ -34,7 +34,7 @@ from .args import (
     _task_target,
 )
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
-from .gate import passed, take_gates
+from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
@@ -204,12 +204,12 @@ class _Runtime:
             # Under the lock, so shutdown() never finds a task here neither
             # launched nor pending
             if gates:
-                self._hold(t)
+                self._keep_pending(t)
             else:
                 self._launch(t)
         task = Task._of(self, t)
         if gates:
-            passed(gates, task, functools.partial(self._launch_pending, t))
+            run_gates(gates, task, functools.partial(self._launch_pending, t))
         return task
 
     def _task_for(
@@ -242,7 +242,7 @@ class _Runtime:
             t.stop.set()
             raise
 
-    def _hold(self, t: _Task) -> None:
+    def _keep_pending(self, t: _Task) -> None:
         """Keep *t* pending, under the lock: placed once it is launched."""
         self._pending[t.id] = t
         if t.accepted_at_spawn:
@@ -710,6 +710,13 @@ class _Runtime:
             timer.cancel()
 
         self._at_end(t, forget)
+
+    def _cancel(self, t: _Task) -> None:
+        """Task.cancel(): set *t*'s stop and cancel its call. One still
+        pending ends at once."""
+        if self._end_pending([t]):
+            return
+        t.cancel()
 
     def _kill(self, t: _Task) -> None:
         """Task.kill(): hard-stop *t*. One still running the config's

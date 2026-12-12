@@ -38,7 +38,7 @@ class Group:
     def __init__(
         self, spawner: Spawner, limit: int | None = None, *, name: str | None = None
     ) -> None:
-        """A group on *spawner* (a Runtime, this_task() or a Scheduler);
+        """A group on *spawner* (a Runtime, this_task(), a Scheduler or a Scope);
         *limit* None is no limit, *name* the default name of its tasks."""
         self._spawner = spawner if limit is None else Pool(spawner, limit)
         self._name = name
@@ -58,7 +58,9 @@ class Group:
         a slot.
 
         Raises:
-            RuntimeError: Once a task of the group has failed.
+            RuntimeError: Once a task of the group has failed; and for a
+                spawner that spawned the task on another thread, which
+                does not join the group.
         """
         self._check()
         # Its gate before the pool's: the task joins the group before it runs,

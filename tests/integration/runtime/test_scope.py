@@ -10,7 +10,7 @@ import asyncio
 import gc
 import threading
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -748,7 +748,7 @@ class TestPool:
         assert entered.wait(DUE)
         late = spawner.spawn(called.set)
         assert scope.tasks == (task, late)
-        # Cancelled, the pending task ends as the slot reaches it
+        # Cancelled, the pending task ends at once
         assert scope.close(DUE)
         assert task.wait(0) is True
         with pytest.raises(StoppedError):
@@ -812,6 +812,52 @@ class TestPool:
         assert scope.spawn(parent).wait(DUE) is True
         assert scope.close(DUE)
 
+    @pytest.mark.parametrize(
+        "nest",
+        [
+            lambda: Scope(this_task(), timeout=0),
+            lambda: Scope(Pool(this_task(), 1), timeout=0),
+        ],
+        ids=["scope", "scope-on-pool"],
+    )
+    def test_a_scope_on_this_task_in_one_of_its_tasks_takes_no_slot(
+        self, rt: Runtime, nest: Callable[[], Scope]
+    ) -> None:
+        """A scope made on this_task() in one of its tasks spawns as
+        this_task() does: its one slot held by the parent, the child runs,
+        and is in the outer scope too."""
+
+        def parent() -> tuple[bool, bool]:
+            with nest() as inner:
+                checked = threading.Event()
+                child = inner.spawn(checked.wait, DUE)
+                held = child in scope.tasks  # running until checked
+                checked.set()
+                return held, child.wait(DUE)
+
+        scope = Scope(Pool(rt, 1))
+        assert scope.spawn(parent).wait(DUE) == (True, True)
+        assert scope.close(DUE)
+
+    def test_what_its_tasks_spawn_takes_no_slot_of_any_pool_below(
+        self, rt: Runtime
+    ) -> None:
+        """Through a pool in front of a scope on a pool: the parent holds a slot
+        of each, the child takes neither, and is in both scopes."""
+
+        def parent() -> tuple[bool, bool]:
+            checked = threading.Event()
+            child = this_task().spawn(checked.wait, DUE)
+            held = child in outer.tasks and child in inner.tasks
+            checked.set()
+            return held, child.wait(DUE)
+
+        inner = Scope(Pool(rt, 1))
+        outer = Scope(Pool(inner, 1))
+        assert outer.spawn(parent).wait(DUE) == (True, True)
+        assert outer.close(DUE)
+        assert inner.close(DUE)
+
     def test_one_pool_bounds_several_scopes_each_owning_its_tasks(
         self, rt: Runtime
     ) -> None:
@@ -826,6 +872,25 @@ class TestPool:
         assert one.close(DUE)  # its task ends: the slot launches the second
         assert later.wait(DUE)
         assert other.close(DUE)
+
+    def test_its_close_ends_a_pending_task_while_another_scope_holds_the_slot(
+        self, rt: Runtime
+    ) -> None:
+        """The close cancels the pending task, which ends at once: it does not
+        wait for the other scope's task to give the slot back."""
+        pool = Pool(rt, 1)
+        one, other = Scope(pool), Scope(pool)
+        entered = threading.Event()
+        holder = other.spawn(parked, entered)
+        assert entered.wait(DUE)
+        called = threading.Event()
+        late = one.spawn(called.set)
+        assert one.close(0)
+        assert holder.alive()
+        with pytest.raises(StoppedError):
+            late.wait(0)
+        assert other.close(DUE)
+        assert not called.is_set()
 
 
 class TestTasks:

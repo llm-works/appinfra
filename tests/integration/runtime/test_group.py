@@ -245,8 +245,7 @@ class TestFailure:
     def test_a_pending_task_ends_without_its_call_once_the_group_fails(
         self, rt: Runtime
     ) -> None:
-        """The slot frees as the failing task ends: the pending task, cancelled
-        by the failure, ends as it is reached."""
+        """The pending task, cancelled by the failure, ends without its call."""
         release = threading.Event()
         ran: list[int] = []
 

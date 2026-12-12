@@ -357,7 +357,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
 cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, `this_task()`, a
-`Scheduler` and a `Scope` satisfy; code that only starts tasks takes a `Spawner`:
+`Scheduler`, a `Scope` and a `Pool` satisfy; code that only starts tasks takes a `Spawner`:
 
 ```python
 from appinfra.runtime import Scope, Spawner, this_task
@@ -405,8 +405,8 @@ so its plain `await jobs.arecv()` ends all the same.
 
 - `set()` ends the waits on the signal and does nothing else. `cancel()` is what stops a task,
   and a `Scope` what stops several together
-- a task pending for a slot, in a `Pool` or a `Group` with a limit, that is cancelled ends as the
-  slot reaches it, without its call; `kill()`, `flush()` and `shutdown()` end it at once
+- a task pending for a slot, in a `Pool` or a `Group` with a limit, ends at once, without its call,
+  as `cancel()`, `kill()`, `flush()` or `shutdown()` stops it
 - a wait for a task: `join(stop=)` ends with the stop given, and the task runs on. `wait()` takes
   no `stop=`: its `StoppedError` says the task waited for was stopped. `await t` and `ajoin()`
   take none either; in a loop task, its own stop cancels them at the `await`. `Group.wait()`
@@ -1018,7 +1018,8 @@ def versions_of(names: list[str]) -> list[str]:
   then on. A task that was stopped or
   lost is no failure: the others run on, and the wait raises its `StoppedError` or
   `TaskLostError` if nothing failed
-- a task the spawner refuses to start fails that `spawn()`, not the group
+- a task the spawner refuses to start fails that `spawn()`, not the group. One registered whose
+  launch fails, as a thread that cannot start, ends with the error, as a `Pool`'s does
 
 A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
 is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps nothing.
@@ -1080,10 +1081,10 @@ def serve(listener: Listener) -> None:
   those the main runtime spawns for it included
 - a `Pool` bounds a scope from in front of it, `Pool(scope, 8).spawn(handle, conn)`, or from below
   it, `Scope(pool)`, where one pool can bound several scopes. A task past the limit is in the
-  scope as it is spawned, pending; the close cancels it with the rest, and it ends as the slot
-  reaches it. Either way the pool bounds what is handed to it: what the tasks spawn through
-  `this_task()` is in the scope, and takes no slot. A `scope.spawn()` from one of its tasks
-  goes through the pool, as from anywhere
+  scope as it is spawned, pending; the close cancels it with the rest, and it ends at once,
+  whoever holds the slots. Either way the pool bounds what is handed to it: what the tasks
+  spawn through `this_task()` is in the scope, and takes no slot. A `scope.spawn()` from one of
+  its tasks goes through the pool, as from anywhere
 - a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
   task cannot wait for itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
@@ -1112,7 +1113,9 @@ for tasks that live as long as their owner, each on its own.
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`,
 a `Scheduler` or a `Scope`, each a `Spawner`. At most `limit` of the tasks spawned through it run
 at once. It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`,
-`done`, `target` and `derive_lg` go to the spawner as given.
+`done`, `target` and `derive_lg` go to the spawner as given. A `Spawner` of the caller's own has
+one of these spawn the task within its `spawn()` call, on the calling thread: one that spawns on
+another thread is refused with `RuntimeError`, the same for a `Group`.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -1127,8 +1130,11 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   `limit` tasks run, the task is pending: made and registered with the runtime, launched in
   spawn order as a slot frees. It is [placed](#the-task-handle) once launched: `wait_accepted()`
   waits for its slot
-- a pending task that is cancelled ends as its slot reaches it, without its call; `kill()`
-  ends it at once, and so do `flush()` and `shutdown()`. Neither takes a slot
+- a pending task that is cancelled or killed ends at once, without its call, and so does one
+  `flush()` or `shutdown()` stops. It takes no slot
+- a task whose launch fails, as a thread that cannot start, ends with the error, and `wait()`
+  raises it, with a slot free at the spawn or not: `spawn()` raises only what the spawner raises
+  before the task is registered
 - the pool bounds the task it spawns, not what that one spawns: `this_task().spawn()` in it
   goes to its spawner directly
 - one pool bounds several [scopes](#scope) as the spawner of each, `Scope(pool)`
@@ -1386,7 +1392,7 @@ turns on the scheduler's decisions alone.
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
 | `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
-| `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler` or a `Scope` |
+| `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Scope` or a `Pool` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |

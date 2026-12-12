@@ -26,6 +26,7 @@ from ..chan.chan import _check_valid
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
 from ..stop import StopSignal
+from .gate import ungated
 
 
 class Target(enum.StrEnum):
@@ -38,7 +39,7 @@ class Target(enum.StrEnum):
 
 class Spawner(Protocol):
     """What can spawn tasks, and nothing else: a Runtime, this_task(), a
-    Scheduler, a Scope, a Pool or a Group."""
+    Scheduler, a Scope or a Pool."""
 
     def spawn(
         self,
@@ -127,19 +128,16 @@ class TaskContext:
         """
         if self._spawner is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
-        # In a Scope's task: held by the scope, past a Pool under it
-        nested = getattr(self._spawner, "_spawn_nested", None)
-        if nested is not None:
-            spawned: Task = nested(fn, args, name, done, target, derive_lg)
-            return spawned
-        return self._spawner.spawn(
-            fn,
-            *args,
-            name=name,
-            done=done,
-            target=target,
-            derive_lg=derive_lg,
-        )
+        # In a Scope's task: held by the scope, and no Pool under it bounds it
+        with ungated():
+            return self._spawner.spawn(
+                fn,
+                *args,
+                name=name,
+                done=done,
+                target=target,
+                derive_lg=derive_lg,
+            )
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if
@@ -276,6 +274,8 @@ class _TaskOps(Protocol):
     ) -> Callable[[], None]: ...
 
     def _detach(self, t: _Task) -> None: ...
+
+    def _cancel(self, t: _Task) -> None: ...
 
     def _kill(self, t: _Task) -> None: ...
 
@@ -425,10 +425,11 @@ class Task:
     def cancel(self) -> Task:
         """Set the task's stop and, on the loop, cancel it; returns at once.
 
-        A task on a thread sees its stop and returns. Returns the task, to
-        wait for what was cancelled: ``task.cancel().join(5)``.
+        A task on a thread sees its stop and returns; one pending for a slot
+        ends at once, without its call. Returns the task, to wait for what
+        was cancelled: ``task.cancel().join(5)``.
         """
-        self._t.cancel()
+        self._rt._cancel(self._t)
         return self
 
     def kill(self) -> Task:
@@ -710,8 +711,9 @@ class _Task(ABC):
 
     def discard(self) -> None:
         """In place of launch(), for a task never launched whose stop is set:
-        end it as stopped, without its call. Here, launch(), which a kind
-        whose launch starts a thread overrides."""
+        end it as stopped, without its call; not under the runtime's lock.
+        Here, launch(), which must end a task whose stop is set that way; a
+        kind whose launch starts a thread overrides it."""
         self.launch()
 
     @abstractmethod

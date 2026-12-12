@@ -16,6 +16,7 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    Group,
     Pool,
     Runtime,
     Scope,
@@ -94,6 +95,22 @@ class Refusing:
         raise RuntimeError("refused to spawn")
 
 
+class HandsOff:
+    """A spawner that has *rt* spawn the task on another thread."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self._rt = rt
+
+    def spawn(self, fn: Callable[..., Any], *args: Any, **options: Any) -> Task:
+        spawned: list[Task] = []
+        thread = threading.Thread(
+            target=lambda: spawned.append(self._rt.spawn(fn, *args, **options))
+        )
+        thread.start()
+        thread.join(DUE)
+        return spawned[0]
+
+
 class TestLimit:
     def test_a_limit_below_one_is_refused(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="limit"):
@@ -150,17 +167,17 @@ class TestPending:
 
         assert rt.spawn(spawns).wait(DUE) == 42
 
-    def test_a_cancelled_one_ends_once_reached_without_its_call(
-        self, rt: Runtime
-    ) -> None:
+    def test_a_cancelled_one_ends_at_once_and_takes_no_slot(self, rt: Runtime) -> None:
         pool = Pool(rt, 1)
         first = hold(pool)
         called = threading.Event()
         task = pool.spawn(called.set).cancel()
-        assert pending(task)
-        first.cancel()
         with pytest.raises(StoppedError):
-            task.wait(DUE)
+            task.wait(0)
+        assert first.alive()
+        after = pool.spawn(double, 21)
+        first.cancel()
+        assert after.wait(DUE) == 42
         assert not called.is_set()
 
     def test_a_killed_one_ends_at_once_and_takes_no_slot(self, rt: Runtime) -> None:
@@ -298,6 +315,18 @@ class TestPending:
         for _ in range(2):
             with pytest.raises(RuntimeError, match="refused to spawn"):
                 pool.spawn(double, 1)
+
+    @pytest.mark.parametrize(
+        "make",
+        [lambda s: Pool(s, 1), lambda s: Group(s, 1)],
+        ids=["pool", "group"],
+    )
+    def test_a_spawner_that_spawns_outside_its_call_is_refused(
+        self, rt: Runtime, make: Callable[[HandsOff], Pool | Group]
+    ) -> None:
+        """Its task passes no gate: neither bound nor joined, it is an error."""
+        with pytest.raises(RuntimeError, match="outside its spawn"):
+            make(HandsOff(rt)).spawn(int)
 
 
 class TestTheTask:

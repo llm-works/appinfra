@@ -14,6 +14,7 @@ from typing import Any
 
 from .chan import Chan
 from .chan.waiter import check_off_io
+from .core.gate import ungated
 from .core.loop import was_killed
 from .core.task import (
     Spawner,
@@ -26,7 +27,6 @@ from .core.task import (
 )
 from .deadline import _deadline, _left
 from .errors import StoppedError
-from .pool import Pool
 
 
 class Scope:
@@ -67,16 +67,19 @@ class Scope:
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
         """
-        # this_task(): what that task spawns through, its runtime or its scope
+        # this_task(): what that task spawns through, its runtime or its scope;
+        # as this_task() does, no Pool under that scope bounds it
         self._on = spawner
+        self._in_task = False
         if isinstance(spawner, TaskContext) and spawner._spawner is not None:
             self._on = spawner._spawner
+            self._in_task = True
         self._name = name
         self._timeout = timeout
         # Held across a spawn, and taken as a close begins: no spawn straddles
         # a close, so the close sees every task. The spawner must not wait
-        self._gate = threading.Lock()
-        self._closed = False  # under the gate
+        self._spawn_lock = threading.Lock()
+        self._closed = False  # under the spawn lock
         self._killed = False  # set as the close kills what is left
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
@@ -138,21 +141,10 @@ class Scope:
         """spawn(), for a task whose this_task() spawns through *spawner*: the
         scope, or one nested in it. The rest: as SpawnsFor._spawn_for()."""
         call = (fn, args, name, done, target, derive_lg, task_id)
-        return self._spawn_on(self._base(), spawner, call)
-
-    def _spawn_nested(
-        self,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        name: str | None,
-        done: Chan[TaskDone] | None,
-        target: Target | None,
-        derive_lg: str | None,
-    ) -> Task:
-        """this_task().spawn() in one of its tasks: held as the scope's, and
-        spawned past a Pool under it, which bounds only what is handed to it."""
-        call = (fn, args, name, done, target, derive_lg, None)
-        return self._spawn_on(_past_pools(self._base()), self, call)
+        if not self._in_task:
+            return self._spawn_on(self._base(), spawner, call)
+        with ungated():
+            return self._spawn_on(self._base(), spawner, call)
 
     def _spawn_on(self, on: Spawner, spawner: Spawner, call: tuple[Any, ...]) -> Task:
         """Have *on* spawn *call*, _spawn_for()'s, for a task that spawns
@@ -180,7 +172,7 @@ class Scope:
         """Have *spawn* spawn a task, its name *name* or the scope's, and hold
         it, in every scope this one is nested in too. With *running* it runs
         already: one that comes too late is cancelled, not refused."""
-        with self._gate:
+        with self._spawn_lock:
             if not running:
                 self._check_open()
             name = name or self._name
@@ -215,7 +207,7 @@ class Scope:
 
     def _owner_stopped(self) -> None:
         """rt-io: the owner was stopped, or has ended: cancel every task."""
-        # Not the gate: the spawn that holds it may wait for rt-io. A task it
+        # Not the spawn lock: the spawn that holds it may wait for rt-io. A task it
         # adds after this is cancelled by it
         for task in self.tasks:
             task.cancel()
@@ -284,7 +276,7 @@ class Scope:
     def _close(self) -> tuple[Task, ...]:
         """Refuse spawns from now on and cancel every task; returns them.
         RuntimeError from one of them: it cannot wait for itself."""
-        with self._gate:  # a spawn under way has added its task by now
+        with self._spawn_lock:  # a spawn under way has added its task by now
             self._closed = True
         tasks = self.tasks
         for task in tasks:
@@ -363,12 +355,3 @@ class Scope:
             if not self._live and self._unwatch is not None:
                 self._unwatch()
                 self._unwatch = None
-
-
-def _past_pools(on: Spawner) -> Spawner:
-    """*on*, or what the Pools it is in front of spawn on."""
-    while isinstance(on, Pool):
-        on = on._spawner
-        if isinstance(on, TaskContext) and on._spawner is not None:
-            on = on._spawner
-    return on

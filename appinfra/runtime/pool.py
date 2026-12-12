@@ -7,12 +7,13 @@ slots for each running task spawned through it."""
 from __future__ import annotations
 
 import collections
+import contextlib
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.gate import gated
+from .core.gate import gated, ungated
 from .core.task import Spawner, SpawnsFor, Target, Task, TaskContext, TaskDone
 
 
@@ -21,8 +22,8 @@ class Pool:
     never waits: a task past the limit is pending, and launched in spawn
     order as a slot frees. The task is the spawner's, returned unchanged; it
     holds its slot until it has ended, however it ends, a lost one until its
-    function returns. A pending task that is cancelled ends once it is
-    reached; one killed, at once.
+    function returns. A pending task that is cancelled or killed ends at
+    once, without its call.
 
     Example:
         pool = Pool(this_task(), limit=8)
@@ -55,8 +56,13 @@ class Pool:
         derive_lg: str | None = None,
     ) -> Task:
         """Spawn *fn*(*args*) on the spawner, as its spawn() does; the task
-        runs once it has a slot."""
-        with gated(self._admit):
+        runs once it has a slot.
+
+        Raises:
+            RuntimeError: As the spawner's spawn(); and for a spawner that
+                spawned the task on another thread, which no slot bounds.
+        """
+        with gated(self._take_slot):
             return self._spawner.spawn(
                 fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
             )
@@ -74,10 +80,14 @@ class Pool:
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*: a
         Scope on the pool. The rest: as SpawnsFor._spawn_for()."""
-        on = self._spawner
+        on, from_task = self._spawner, False
         if isinstance(on, TaskContext) and on._spawner is not None:
-            on = on._spawner
-        with gated(self._admit):
+            on, from_task = on._spawner, True
+        # This pool's gate; through this_task(), none of a Pool under its scope
+        with (
+            gated(self._take_slot),
+            ungated() if from_task else contextlib.nullcontext(),
+        ):
             if isinstance(on, SpawnsFor):
                 call = (fn, args, name, done, target, derive_lg, task_id)
                 return on._spawn_for(spawner, *call)
@@ -85,7 +95,7 @@ class Pool:
                 fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
             )
 
-    def _admit(self, task: Task, go: Callable[[], None]) -> None:
+    def _take_slot(self, task: Task, go: Callable[[], None]) -> None:
         """The pool's gate: *task* runs now if a slot is free, else once one is."""
         with self._lock:
             now = self._free > 0

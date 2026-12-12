@@ -339,8 +339,8 @@ class _RemoteTask(_Handle):
         self._call: Packed | None = call  # until launch() takes it
 
     def launch(self) -> None:
-        """Send the request, unless the stop is set. Under the runtime's lock:
-        nothing here ends the task."""
+        """Send the request, unless the stop is set. Under the runtime's lock,
+        or outside it as discard(): nothing here ends the task."""
         self._take_call()
         io, request, call = self._shared.io, self._request, self._call
         assert call is not None, "a task is launched once"
