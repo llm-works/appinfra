@@ -56,6 +56,11 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         _asker.reset(token)
 
 
+def sched_refused() -> ValueError:
+    """The refusal of a SCHED task with no Scheduler to place it."""
+    return ValueError("a SCHED task needs the runtime's spawner: it has none")
+
+
 class _InChildRuntime(_Runtime):
     """A process task's child's runtime: running as made. It starts no
     process: a task not LOCAL is spawned by the main runtime, asked for it."""
@@ -68,11 +73,14 @@ class _InChildRuntime(_Runtime):
         ids: TaskIds,
         stop: StopSignal,
         scope_name: str | None,
+        sched: bool,
     ) -> None:
         """*scope_name* is the name of a task spawned without one, if the
-        process task is in a Scope."""
+        process task is in a Scope; *sched* whether a SCHED task has a
+        Scheduler to place it."""
         super().__init__(lg, config)
         self._scope_name = scope_name
+        self._sched = sched
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
         # (cancel_tasks()); no task that runs here outlives it
@@ -94,8 +102,11 @@ class _InChildRuntime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
-        the main runtime spawns. TypeError if its call does not pickle."""
+        the main runtime spawns. TypeError if its call does not pickle;
+        ValueError for SCHED with no Scheduler to place it."""
         target = _task_target(target, self._config.default_target)
+        if target is Target.SCHED and not self._sched:
+            raise sched_refused()
         name = _task_name(name)
         # In a Scope of the main process: what it spawns is to be too
         asker = _asker.get()
@@ -176,10 +187,12 @@ class _InChildRuntime(_Runtime):
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
+        spawner: Spawner,
     ) -> _Task:
         """_Runtime._task_for(); for a call packed by _spawn_for(), its handle."""
         if not isinstance(fn, Packed):
-            return super()._task_for(task_id, name, fn, args, stop, target, derive_lg)
+            call = (task_id, name, fn, args, stop, target, derive_lg)
+            return super()._task_for(*call, spawner)
         return self._remote.task(task_id, stop, name, fn, target, derive_lg)
 
     def _kill(self, t: _Task) -> None:
@@ -204,20 +217,22 @@ class _InChildRuntime(_Runtime):
 class _ChildRuntime:
     """What a process task's child spawns on: a runtime of the child's own,
     made with the root's *config* on the first spawn, its tasks' ids those of
-    *block*. Pickled as the two."""
+    *block*, and *sched* whether a SCHED task it asks for has a Scheduler to
+    place it. Pickled as the three."""
 
-    def __init__(self, config: Config, block: int) -> None:
+    def __init__(self, config: Config, block: int, sched: bool) -> None:
         self._config = config
         self._block = block
+        self._sched = sched
         self._lock = threading.Lock()  # guards everything below
         # Set by open()
         self._parts: tuple[Logger, IO, StopSignal, str | None] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
-    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int]]:
+    def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int, bool]]:
         """Pickled as what it was made with alone."""
-        return (_ChildRuntime, (self._config, self._block))
+        return (_ChildRuntime, (self._config, self._block, self._sched))
 
     def open(
         self, lg: Logger, io: IO, stop: StopSignal, scope_name: str | None
@@ -281,7 +296,7 @@ class _ChildRuntime:
                 lg, io, stop, scope_name = self._parts
                 ids = TaskIds(self._block)
                 self._runtime = _InChildRuntime(
-                    lg, self._config, io, ids, stop, scope_name
+                    lg, self._config, io, ids, stop, scope_name, self._sched
                 )
             return self._runtime
 

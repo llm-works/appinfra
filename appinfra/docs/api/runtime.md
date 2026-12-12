@@ -70,7 +70,7 @@ t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)
 | `Target` | The task runs |
 |----------|---------------|
 | `LOCAL` | in the caller's process |
-| `SCHED` | in a worker of a [`Scheduler`](#scheduler), which picks the worker: the runtime's [spawner of its own](#the-runtimes-spawner), or in a `Scheduler`'s worker that one; the default of a `Scheduler`. A runtime without a spawner of its own refuses it with `ValueError`, in every process of the runtime |
+| `SCHED` | in a worker of a [`Scheduler`](#scheduler), which picks the worker: the runtime's [spawner of its own](#the-runtimes-spawner), or in a `Scheduler`'s worker that one; the default of a `Scheduler`. With no `Scheduler` to place it, `spawn()` raises `ValueError`: the runtime has no spawner of its own, and the caller is not a `Scheduler`'s worker |
 | `ISOLATED` | in a process of its own |
 
 `None` is the spawner's default: on a `Runtime` and through `this_task()`, the runtime's
@@ -135,9 +135,10 @@ if __name__ == "__main__":
   They stop with the process task: told as it is stopped or its call ends, and then waited for,
   `stop_timeout` at most, before the outcome goes back
 - with `Target.SCHED` or `Target.ISOLATED` the child asks the main runtime, which spawns the
-  task: in a worker, or in a process of its own. A `SCHED` task the main runtime refuses, on a
-  runtime without a spawner of its own, fails the `Task`'s wait with the `ValueError`, since
-  `spawn()` in a child does not wait for the main process. The function and its arguments are
+  task: in a worker, or in a process of its own. On a runtime without a spawner of its own,
+  `spawn()` in the child raises `ValueError` for a `SCHED` task, as in the main process, unless
+  the child is a `Scheduler`'s worker: the main runtime tells the child as it starts it. The
+  function and its arguments are
   pickled, so `spawn()` raises `TypeError` for what does not pickle, and what does not unpickle
   in the main process fails the task. The `Task` returned is an ordinary one, with the task's
   own id: `wait()`, `await`, `cancel()`, `kill()`, `done=`, and a `Group`, `Pool` or `Scope`

@@ -144,7 +144,8 @@ class _Runtime:
             NotRunningError: If the runtime is not running; a RuntimeError.
             RuntimeError: In a process forked while a runtime ran.
             TypeError: If *fn* is the spawner's to place and does not pickle.
-            ValueError: For SCHED on a runtime without a spawner.
+            ValueError: For SCHED with no Scheduler to place it: the runtime
+                has no spawner, and this is not a Scheduler's worker.
         """
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 
@@ -168,7 +169,8 @@ class _Runtime:
 
         def make(_: Callable[[_Task], None], task_id: int, stop: StopSignal) -> _Task:
             # e.g. derive_lg's name held by a library's logger: raises
-            return self._task_for(task_id, name, fn, args, stop, target, derive_lg)
+            call = (task_id, name, fn, args, stop, target, derive_lg)
+            return self._task_for(*call, spawner)
 
         return self._admit(make, task_id, done, spawner)
 
@@ -221,8 +223,10 @@ class _Runtime:
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
+        spawner: Spawner,
     ) -> _Task:
-        """The task for *fn*: on the loop if it makes a coroutine, else on a thread."""
+        """The task for *fn*: on the loop if it makes a coroutine, else on a
+        thread. *spawner* is what its this_task() spawns through."""
         assert target is not Target.ISOLATED, "made by a subclass"
         lg = (
             self._lg if derive_lg is None else LoggerFactory.derive(self._lg, derive_lg)

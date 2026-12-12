@@ -60,7 +60,8 @@ class Config:
     default_target: Target = Target.LOCAL
 
     def __post_init__(self) -> None:
-        """Validate the fields; ValueError if one is invalid."""
+        """Validate the fields; ValueError if one is invalid, TypeError for a
+        default_target that is not a Target."""
         _check_positive("stop_timeout", self.stop_timeout)
         if isinstance(self.kill_timeout, bool) or not 0 <= self.kill_timeout < math.inf:
             raise ValueError(
@@ -68,9 +69,8 @@ class Config:
                 f"not {self.kill_timeout!r}"
             )
         if not isinstance(self.default_target, Target):
-            raise ValueError(
-                f"default_target must be a Target, not {self.default_target!r}"
-            )
+            kind = type(self.default_target).__name__
+            raise TypeError(f"default_target must be a Target, not {kind}")
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> Config:

@@ -60,8 +60,9 @@ For API stability guarantees and deprecation policy, see
   `Runtime(lg, spawner=...)`, it places every task spawned with `SCHED`, but one spawned on
   another `Scheduler`),
   `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `SCHED` in a worker of
-  a `Scheduler`, refused on a runtime without a spawner, `ISOLATED` in a process of its own; with
-  no target, the config's `default_target`, `LOCAL` unless set; asked for in a process task, a
+  a `Scheduler`, refused by `spawn()` with no `Scheduler` to place it (no spawner, and not in a
+  `Scheduler`'s worker), `ISOLATED` in a process of its own; with no target, the config's
+  `default_target`, `LOCAL` unless set; asked for in a process task, a
   `SCHED` or `ISOLATED` task is spawned from the main process, by what spawned that process
   task, or with a runtime's own spawner, by that one if `SCHED` and by the runtime if
   `ISOLATED`, and outlives it, unless spawned through a `Scope` made there),

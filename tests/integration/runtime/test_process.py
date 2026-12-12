@@ -639,11 +639,11 @@ def asks_for_nothing_known() -> str | None:
 
 
 def spawns_where_asking_fails() -> tuple[str, str]:
-    """In a child: spawn in the main process, twice, while its spawn handler
+    """In a child: have the main process spawn, twice, while its spawn handler
     raises; how each spawn ended."""
     came = []
     for _ in range(2):
-        task = this_task().spawn(len, "abc", target=Target.SCHED)
+        task = this_task().spawn(len, "abc", target=Target.ISOLATED)
         try:
             came.append(f"returned {task.wait(DUE)}")
         except Exception as e:

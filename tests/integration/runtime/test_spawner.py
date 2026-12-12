@@ -228,10 +228,11 @@ def spawns_one_unnamed_one_named(names: Chan[str | None], gate: Chan[None]) -> N
         this_task().spawn(says_its_name, names, gate, name=name, target=Target.LOCAL)
 
 
-def names_its_sched_spawns() -> list[str | None]:
-    """The names of the handles, here, of two SCHED tasks, one named."""
+def names_its_spawns(target: Target) -> list[str | None]:
+    """The names of the handles, here, of two tasks spawned with *target*,
+    one named."""
     spawn = this_task().spawn
-    return [spawn(os.getpid, name=n, target=Target.SCHED).name for n in (None, "own")]
+    return [spawn(os.getpid, name=n, target=target).name for n in (None, "own")]
 
 
 def spawns_a_lambda() -> str:
@@ -351,14 +352,26 @@ class TestPlacement:
             # SCHED without a spawner, or with one that has ended
             refusal = ValueError if setup.spawner == "none" else NotRunningError
             assert isinstance(error, refusal), repr(error)
-            # From another process it is asked for without waiting
-            assert step == ("spawn" if name == "main" else "wait")
+            # SCHED with nowhere to go is refused at spawn(), in every process;
+            # an ended spawner is known in the main process alone
+            at_once = name == "main" or setup.spawner == "none"
+            assert step == ("spawn" if at_once else "wait")
         assert ("refused" if kind == "raised" else landed(setup, by, *answer)) == (
             expected
         )
 
     def test_an_explicit_scheduler_places_its_own_task(self, rt: Runtime) -> None:
         assert other(rt).spawn(where).wait(DUE)[1] == "other"
+
+    def test_sched_in_a_child_spawned_through_a_pool_is_refused_at_spawn(
+        self,
+    ) -> None:
+        """Without a spawner: the Pool spawns on the runtime, no Scheduler."""
+        with Runtime(quiet_lg()) as bare:
+            by = caller(Pool(bare, 1).spawn, Target.ISOLATED)
+            kind, step, error = by.ask(Target.SCHED)
+            by.asks.close()
+        assert (kind, step, type(error)) == ("raised", "spawn", ValueError)
 
     @pytest.mark.parametrize("target", [Target.LOCAL, Target.ISOLATED])
     def test_a_spawn_that_goes_to_it_must_pickle(
@@ -474,6 +487,26 @@ class TestMade:
             patched.side_effect = spawning
             with Runtime(quiet_lg(), ROUTED, spawner=make_spawner) as rt:
                 assert rt.spawner is not None
+
+    def test_one_spawned_once_started_before_it_is_made_is_refused_too(
+        self,
+    ) -> None:
+        """Started, the runtime takes spawns: SCHED never runs here meanwhile."""
+        set_spawner, seen = Runtime._set_spawner, list[str]()
+
+        def spawning(rt: Runtime) -> None:
+            try:
+                rt.spawn(where, target=Target.SCHED).wait(DUE)
+                seen.append("ran")
+            except RuntimeError as e:
+                seen.append(str(e))
+            set_spawner(rt)
+
+        with mock.patch.object(Runtime, "_set_spawner", autospec=True) as patched:
+            patched.side_effect = spawning
+            with Runtime(quiet_lg(), spawner=make_spawner) as rt:
+                assert rt.spawner is not None
+        assert len(seen) == 1 and "still being made" in seen[0], seen
 
     def test_a_factorys_runtime_has_one_too(self) -> None:
         section = {"default": {"default_target": "sched"}}
@@ -691,18 +724,20 @@ class TestScope:
         self, on: Spawner
     ) -> None:
         with Scope(on, name="request", timeout=DUE) as scope:
-            names = scope.spawn(names_its_sched_spawns).wait(DUE)
+            names = scope.spawn(names_its_spawns, Target.SCHED).wait(DUE)
         assert names == ["request", "own"]
 
     @pytest.mark.parametrize("make", [None, make_spawner], ids=["none", "spawner"])
     def test_its_name_is_given_to_a_process_tasks_handle_of_one_spawned_elsewhere(
         self, make: Callable[[Runtime], Scheduler] | None
     ) -> None:
+        """Without a spawner, only an ISOLATED task is spawned elsewhere."""
+        target = Target.ISOLATED if make is None else Target.SCHED
         with (
             Runtime(quiet_lg(), routed(make), spawner=make) as rt,
             Scope(rt, name="request", timeout=DUE) as scope,
         ):
-            task = scope.spawn(names_its_sched_spawns, target=Target.ISOLATED)
+            task = scope.spawn(names_its_spawns, target, target=Target.ISOLATED)
             names = task.wait(DUE)
         assert names == ["request", "own"]
 

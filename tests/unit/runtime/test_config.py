@@ -25,7 +25,7 @@ class TestConfig:
 
     def test_a_default_target_must_be_a_target(self) -> None:
         """Its value is read as one from a section alone."""
-        with pytest.raises(ValueError, match="default_target"):
+        with pytest.raises(TypeError, match="default_target must be a Target, not str"):
             Config(default_target="local")  # type: ignore[arg-type]
 
     def test_sched_by_default_needs_the_runtimes_spawner(self) -> None:

@@ -102,7 +102,7 @@ def function_of_a_module_made_here() -> Callable[..., Any]:
 def refused_from_a_child() -> str:
     """In a child: what the acceptance wait raises for a task the main
     runtime cannot make."""
-    task = this_task().spawn(function_of_a_module_made_here(), target=Target.SCHED)
+    task = this_task().spawn(function_of_a_module_made_here(), target=Target.ISOLATED)
     try:
         task.wait_accepted(DUE)
     except Exception as e:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import multiprocessing as mp
 import os
 import sys
 import threading
@@ -30,6 +31,7 @@ from appinfra.runtime import (
     SchedulerPolicy,
     Scope,
     Target,
+    TaskDone,
     TaskKind,
     TaskLostError,
     this_task,
@@ -268,6 +270,31 @@ def error_of_an_end_that_does_not_pickle() -> str:
     return "no error"
 
 
+class PicklesOutsideTheMain:
+    """A value that pickles in a child, and not in the main process."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        if mp.parent_process() is None:
+            raise TypeError("not pickled in the main process")
+        return (PicklesOutsideTheMain, ())
+
+
+def returns_one_the_main_cannot_send_on() -> PicklesOutsideTheMain:
+    return PicklesOutsideTheMain()
+
+
+def error_of_an_end_the_main_cannot_send_on() -> str:
+    """The kind of error the wait raised for an ISOLATED task whose result
+    crosses to the main process, and cannot cross on to this one."""
+    fn = returns_one_the_main_cannot_send_on
+    remote = this_task().spawn(fn, target=Target.ISOLATED)
+    try:
+        remote.wait(DUE / 3)
+    except Exception as e:
+        return type(e).__name__
+    return "no error"
+
+
 def raises_with_notes_not_a_list() -> None:
     error = ValueError("noted")
     error.__notes__ = ("set by hand",)  # type: ignore[assignment]
@@ -479,6 +506,36 @@ def loses_a_remote_task(up: Chan[None], gate: Chan[None]) -> tuple[bool, bool, b
     return ended, remote.lost, False
 
 
+def pools_a_lost_remote_task(
+    up: Chan[None], gate: Chan[None], held: Chan[None], hold: Chan[None]
+) -> list[object]:
+    """Loses a remote task of a Pool of one, then lets it return: whether a
+    task spawned through the pool was placed while it was lost, its late end,
+    and whether that task ran after. Another job keeps the worker up, so the
+    lost one's function can return."""
+    spawn = this_task().spawn
+    holder = spawn(deaf_until_let_go, held, hold, target=Target.SCHED)
+    held.recv(DUE)
+    pool = Pool(this_task(), 1)
+    done: Chan[TaskDone] = Chan(None)
+    remote = pool.spawn(deaf_until_let_go, up, gate, target=Target.SCHED, done=done)
+    up.recv(DUE)
+    remote.kill()
+    lost = done.recv(DUE)
+    after = pool.spawn(int)
+    try:
+        after.wait_accepted(0)
+        placed_while_lost = True
+    except TimeoutError:
+        placed_while_lost = False
+    gate.send(None)
+    late = done.recv(DUE)
+    ran_after = after.wait(DUE) == 0
+    hold.send(None)
+    holder.wait(DUE)
+    return [type(lost.error), placed_while_lost, late.result, ran_after]
+
+
 def kills_a_pending_remote_task() -> tuple[bool, bool]:
     """Kills a remote task pending in a Pool of one whose slot a local task
     holds: whether it ended, and whether the holder still ran as it did."""
@@ -668,6 +725,15 @@ class TestWhatDoesNotCross:
         t = rt.spawn(error_of_an_end_that_does_not_pickle, target=Target.ISOLATED)
         assert t.wait(DUE) == "RuntimeError"
 
+    def test_an_end_the_main_process_cannot_send_on_is_logged_and_fails_its_wait(
+        self, rt: Runtime
+    ) -> None:
+        with patch.object(rt.lg, "warning", wraps=rt.lg.warning) as warning:
+            fn = error_of_an_end_the_main_cannot_send_on
+            assert rt.spawn(fn, target=Target.ISOLATED).wait(DUE) == "RuntimeError"
+        logged = [c.args[0] for c in warning.call_args_list]
+        assert logged == ["task end cannot be sent to the process that asked for it"]
+
     def test_an_error_that_does_not_unpickle_still_ends_its_wait(
         self, rt: Runtime
     ) -> None:
@@ -790,6 +856,17 @@ class TestALostRemoteTask:
             assert t.wait(DUE) == (True, True, True)
         finally:
             gate.send(None)
+
+    def test_it_keeps_its_slot_until_it_returns_and_its_late_end_is_sent(
+        self, rt: Runtime
+    ) -> None:
+        chans: list[Chan[None]] = [Chan(None) for _ in range(4)]
+        t = rt.spawn(pools_a_lost_remote_task, *chans, target=Target.ISOLATED)
+        try:
+            assert t.wait(DUE) == [TaskLostError, False, "returned late", True]
+        finally:
+            for chan in chans:
+                chan.close()
 
     def test_one_the_main_runtime_loses_is_lost_there_too(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)

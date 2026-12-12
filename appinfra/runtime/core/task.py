@@ -125,6 +125,8 @@ class TaskContext:
                 as Scope.spawn() in a task of one, StoppedError too.
             TypeError: In a process task's child, for a SCHED or ISOLATED
                 task whose function or arguments do not pickle.
+            ValueError: For SCHED with no Scheduler to place it: the runtime
+                has no spawner, and this is not a Scheduler's worker.
         """
         if self._spawner is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
