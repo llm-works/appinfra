@@ -31,6 +31,7 @@ from appinfra.runtime.chan.link import link
 from appinfra.runtime.chan.proxy import _ChanProxy
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -39,7 +40,7 @@ DUE = 30.0
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(quiet_lg())
+    runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)

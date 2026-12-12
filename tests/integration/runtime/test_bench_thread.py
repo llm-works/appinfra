@@ -15,6 +15,7 @@ import pytest
 
 from appinfra.runtime import Runtime
 from appinfra.runtime.bench import thread as bench_thread
+from tests.helpers.runtime import local_config
 
 COUNT = 8
 # Seconds the released threads may take to end: the failure path, not a wait
@@ -23,7 +24,7 @@ DUE = 10.0
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    rt = Runtime(MagicMock())
+    rt = Runtime(MagicMock(), local_config())
     rt.start()
     yield rt
     rt.shutdown(timeout=DUE)

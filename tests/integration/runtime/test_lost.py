@@ -19,7 +19,6 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
-    Config,
     Group,
     Pool,
     Runtime,
@@ -37,6 +36,7 @@ from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -65,7 +65,7 @@ class Deaf:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(MagicMock())
+    runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -364,7 +364,7 @@ class TestAnInterruptAsOneIsLost:
             swallows.release()
             raise KeyboardInterrupt
 
-        with Runtime(MagicMock(), Config(kill_timeout=DUE)) as rt:
+        with Runtime(MagicMock(), local_config(kill_timeout=DUE)) as rt:
             thread, other = rt.spawn(deaf), rt.spawn(swallows.run)
             assert deaf.entered.wait(DUE) and swallows.entered.wait(DUE)
             thread._on_end(interrupt)
@@ -491,7 +491,7 @@ class TestAnAsyncTaskLost:
     def rt(self) -> Iterator[Runtime]:
         """A runtime whose hard stops are given no time: what one did not
         end at once is lost."""
-        runtime = Runtime(MagicMock(), Config(kill_timeout=0))
+        runtime = Runtime(MagicMock(), local_config(kill_timeout=0))
         runtime.start()
         yield runtime
         runtime.shutdown()
@@ -592,7 +592,7 @@ class TestATaskKilledBeforeItsCallBegins:
     @pytest.fixture
     def rt(self) -> Iterator[Runtime]:
         """A runtime whose hard stops are given no time."""
-        runtime = Runtime(MagicMock(), Config(kill_timeout=0))
+        runtime = Runtime(MagicMock(), local_config(kill_timeout=0))
         runtime.start()
         yield runtime
         runtime.shutdown()
@@ -676,7 +676,7 @@ class TestATaskKilledBeforeItsCallBegins:
             release.wait(DUE)  # blocks the loop, and the scheduler served on it
 
         # A real logger: a Scheduler refuses a mock
-        with Runtime(quiet_lg(), Config(kill_timeout=0)) as rt:
+        with Runtime(quiet_lg(), local_config(kill_timeout=0)) as rt:
             sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.LOOP)
             holder = rt.spawn(holds_the_loop)
             try:

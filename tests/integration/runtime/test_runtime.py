@@ -19,7 +19,6 @@ import pytest
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
-    Config,
     Runtime,
     StoppedError,
     StopSignal,
@@ -34,6 +33,7 @@ from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
 from tests.helpers.loop_clock import hold_clock, record_settles, settled
+from tests.helpers.runtime import local_config
 
 # Where stop() reads the clock: its budget, its waits, and rt-io's share
 STOP_CLOCKS = [
@@ -216,7 +216,7 @@ async def _async_boom() -> None:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(MagicMock())
+    runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -634,7 +634,7 @@ class TestNames:
 
     def test_a_detached_failure_is_logged_with_its_name(self):
         lg = MagicMock()
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             rt.spawn(_boom, name="db").detach()
             assert _wait_until(lambda: lg.warning.called)
         assert lg.warning.call_args.kwargs["extra"]["task_name"] == "db"
@@ -770,7 +770,7 @@ class TestOutcomes:
 
     def test_detaching_an_ended_task_logs_its_failure_once(self):
         lg = MagicMock()
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             t = rt.spawn(_boom)
             assert _wait_until(lambda: not t.alive())
             lg.warning.assert_not_called()  # not detached as it ended
@@ -787,7 +787,7 @@ class TestOutcomes:
 
     def test_a_detached_failure_is_logged(self):
         lg = MagicMock()
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             rt.spawn(_boom).detach()
             assert _wait_until(lambda: lg.warning.called)
         lg.warning.assert_called_once()
@@ -797,13 +797,13 @@ class TestOutcomes:
 
     def test_a_failure_collected_by_wait_is_not_logged(self):
         lg = MagicMock()
-        with Runtime(lg) as rt, pytest.raises(ValueError):
+        with Runtime(lg, local_config()) as rt, pytest.raises(ValueError):
             rt.spawn(_boom).wait(timeout=5.0)
         lg.warning.assert_not_called()
 
     def test_outcomes_stay_to_be_waited_for_after_stop(self):
         fn = WaitsForStop()
-        with Runtime(MagicMock()) as rt:
+        with Runtime(MagicMock(), local_config()) as rt:
             done = rt.spawn(lambda: 42)
             stopped = rt.spawn(fn)
             assert fn.entered.wait(5.0)
@@ -917,7 +917,7 @@ class TestStops:
 
     def test_a_detached_task_failing_with_a_stopped_error_is_logged(self):
         lg = MagicMock()
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             rt.spawn(_raises_stopped_error).detach()
             assert _wait_until(lambda: lg.warning.called)
         args, _ = lg.warning.call_args
@@ -949,7 +949,7 @@ class TestStopReaction:
 
     def test_one_that_raises_is_logged_and_stops_nothing_else(self):
         lg = MagicMock()
-        rt = Runtime(lg)
+        rt = Runtime(lg, local_config())
         rt.start()
         entered = threading.Event()
 
@@ -1138,7 +1138,7 @@ class TestStopInterrupted:
 
 class TestSpawn:
     def test_spawn_needs_a_running_runtime(self):
-        runtime = Runtime(MagicMock())
+        runtime = Runtime(MagicMock(), local_config())
         with pytest.raises(RuntimeError, match="not running"):
             runtime.spawn(_waits_for_stop)
         runtime.start()
@@ -1148,7 +1148,7 @@ class TestSpawn:
 
     def test_a_runtime_starts_once(self):
         """Single use: not started again while running nor after stop()."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         with pytest.raises(RuntimeError, match="started already"):
             rt.start()
@@ -1187,7 +1187,7 @@ class TestSpawn:
     def test_spawns_racing_stop_are_refused_or_ended(self, on_loop):
         """Every spawn either raises, or its task has ended once stop() returns:
         none slips past stop() and runs on."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         start = threading.Barrier(5)
         spawned: list[Task] = []
@@ -1229,7 +1229,7 @@ class TestSpawnHooks:
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
     def test_its_end_is_sent_with_its_failure_which_is_not_logged(self, on_loop):
         lg, done = MagicMock(), Chan[TaskDone](1)
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             rt.spawn(_async_boom if on_loop else _boom, done=done)
             assert isinstance(done.recv(timeout=5.0).error, ValueError)
         lg.warning.assert_not_called()
@@ -1282,7 +1282,7 @@ class TestSpawnHooks:
     def test_an_end_on_a_closed_channel_is_dropped(self, reported):
         lg, done = MagicMock(), Chan[TaskDone](1)
         done.close()
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             t = rt.spawn(_boom, done=done)
             assert _wait_until(lambda: not t.alive())
         lg.warning.assert_not_called()
@@ -1328,7 +1328,10 @@ class TestSpawnHooks:
         scheduled before that, and this end's send never is."""
         ends: list[TaskDone] = []
         monkeypatch.setattr(Runtime, "_send_later", lambda *a: ends.append(a[-1]))
-        rt, finish = Runtime(MagicMock(), Config(kill_timeout=0)), threading.Event()
+        rt, finish = (
+            Runtime(MagicMock(), local_config(kill_timeout=0)),
+            threading.Event(),
+        )
         done = Chan[TaskDone](1)
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
@@ -1350,7 +1353,11 @@ class TestSpawnHooks:
     def test_shutdown_waits_for_an_end_still_waiting_for_room(self):
         """A task its stop ended finds its channel full: the loop is kept,
         within the shutdown's timeout, until that end is sent."""
-        rt, done, waits = Runtime(MagicMock()), Chan[TaskDone](1), WaitsForStop()
+        rt, done, waits = (
+            Runtime(MagicMock(), local_config()),
+            Chan[TaskDone](1),
+            WaitsForStop(),
+        )
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         t = rt.spawn(waits, done=done)
@@ -1368,7 +1375,11 @@ class TestSpawnHooks:
 
     def test_shutdown_gives_up_on_an_end_nobody_makes_room_for(self):
         """At its timeout: the runtime is closed, and the end is dropped."""
-        rt, done, waits = Runtime(MagicMock()), Chan[TaskDone](1), WaitsForStop()
+        rt, done, waits = (
+            Runtime(MagicMock(), local_config()),
+            Chan[TaskDone](1),
+            WaitsForStop(),
+        )
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         rt.spawn(waits, done=done)
@@ -1383,7 +1394,7 @@ class TestSpawnHooks:
             done.recv(timeout=0)
 
     def test_the_ends_a_shutdown_gives_up_on_are_logged(self):
-        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt, done = Runtime(lg := MagicMock(), local_config()), Chan[TaskDone](1)
         rt.start()
         for _ in range(3):
             assert rt.spawn(int, done=done).join(5.0)
@@ -1395,7 +1406,7 @@ class TestSpawnHooks:
 
     def test_a_shutdown_that_delivers_every_end_logs_nothing(self):
         done = Chan[TaskDone](1)
-        with Runtime(lg := MagicMock()) as rt:
+        with Runtime(lg := MagicMock(), local_config()) as rt:
             assert rt.spawn(int, done=done).join(5.0)
         assert lg.warning.mock_calls == []
 
@@ -1403,7 +1414,7 @@ class TestSpawnHooks:
     def test_shutdown_waits_for_an_end_still_being_reported(self, monkeypatch, lost):
         """One whose end function runs: it is not on its way to the full
         channel yet, and its task is the runtime's no more."""
-        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt, done = Runtime(lg := MagicMock(), local_config()), Chan[TaskDone](1)
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         finish, reporting = threading.Event(), _HeldReport()
@@ -1427,7 +1438,11 @@ class TestSpawnHooks:
 
     def test_shutdown_waits_for_an_end_that_comes_as_it_waits(self):
         """A lost task's second one, behind the first in a full channel."""
-        rt, done, fn = Runtime(MagicMock()), Chan[TaskDone](1), IgnoresItsStop()
+        rt, done, fn = (
+            Runtime(MagicMock(), local_config()),
+            Chan[TaskDone](1),
+            IgnoresItsStop(),
+        )
         rt.start()
         done.send(TaskDone(0, None, None, None))  # full
         t = rt.spawn(fn, done=done)
@@ -1454,7 +1469,7 @@ class TestSpawnHooks:
     def test_an_end_reported_after_the_shutdown_is_logged_if_dropped(self, full):
         """Sent at once if its channel has room; the loop that would wait for
         room is closed."""
-        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt, done = Runtime(lg := MagicMock(), local_config()), Chan[TaskDone](1)
         rt.start()
         if full:
             done.send(TaskDone(0, None, None, None))
@@ -1476,7 +1491,7 @@ class TestSpawnHooks:
     def test_an_end_function_can_shut_down(self, full):
         """It does not wait for the end it is itself called for, which is
         reported after."""
-        rt, done = Runtime(lg := MagicMock()), Chan[TaskDone](1)
+        rt, done = Runtime(lg := MagicMock(), local_config()), Chan[TaskDone](1)
         rt.start()
         if full:
             done.send(TaskDone(0, None, None, None))
@@ -1497,7 +1512,7 @@ class TestSpawnHooks:
     def test_stop_sends_the_end_of_each_task_it_ends(self):
         parked, waits = Parked(), WaitsForStop()
         done = Chan[TaskDone](2)
-        with Runtime(MagicMock()) as rt:
+        with Runtime(MagicMock(), local_config()) as rt:
             on_loop = rt.spawn(parked.run, done=done)
             on_thread = rt.spawn(waits, done=done)
             assert parked.entered.wait(5.0)
@@ -1511,7 +1526,7 @@ class TestSpawnHooks:
     def test_a_refused_spawn_sends_no_end(self):
         done = Chan[TaskDone](1)
         with pytest.raises(RuntimeError, match="not running"):
-            Runtime(MagicMock()).spawn(lambda: None, done=done)
+            Runtime(MagicMock(), local_config()).spawn(lambda: None, done=done)
         with pytest.raises(TimeoutError):
             done.recv(0)
 
@@ -1942,7 +1957,7 @@ class TestFlush:
 
 
 # A runtime whose shutdown, called without a timeout, hard-stops at once
-_SHORT_STOP = Config(stop_timeout=0.01, kill_timeout=0)
+_SHORT_STOP = local_config(stop_timeout=0.01, kill_timeout=0)
 
 
 class TestShutdown:
@@ -2004,7 +2019,7 @@ class TestStop:
         """Ctrl-C in the loop's stop reaches the caller, and rt-io is stopped
         all the same: a second stop() returns at once, so nothing else
         would."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         io_thread = rt._io._thread  # Private: rt-io's thread
         host_stop = rt._host.stop
@@ -2024,7 +2039,7 @@ class TestStop:
         """rt-io's stop waits for what is left of stop()'s budget, at least
         IO_STOP_FLOOR: a busy rt-io adds at most that past the budget, not
         IO.stop()'s own default; an idle one is still joined."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         given: list[float] = []
         io_stop = rt._io.stop  # Private: rt-io's stop, wrapped to see its wait
@@ -2042,7 +2057,7 @@ class TestStop:
 
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()
-        with Runtime(MagicMock()) as rt:
+        with Runtime(MagicMock(), local_config()) as rt:
             on_loop = rt.spawn(fn.run)
             on_thread = rt.spawn(_waits_for_stop)
             assert fn.entered.wait(timeout=5.0)
@@ -2055,7 +2070,7 @@ class TestStop:
         """The runtime sets each task's stop before it cancels the task: a
         task that waits for its worker on cancel would otherwise wait for a
         stop that only its end sets."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         fn = JoinsItsWorkerOnCancel()
         t = rt.spawn(fn.run)
@@ -2071,7 +2086,7 @@ class TestStop:
     def test_shutdown_releases_work_waiting_on_the_stop(self):
         """The thread waiting on the task's stop holds the loop's default
         executor; unless that stop is set, the loop never ends."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         fn = WaitsOnAThread()
         t = rt.spawn(fn.run)
@@ -2087,7 +2102,7 @@ class TestStop:
     def test_a_task_not_begun_when_stop_comes_never_runs(self):
         """The runtime stopping between a task's spawn and its first step still
         ends it, without calling it."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         release = _hold_loop(rt)
         fn = Parked()
@@ -2104,7 +2119,7 @@ class TestStop:
         assert not t.alive()
 
     def test_spawn_while_the_runtime_stops_is_refused(self):
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         release = _hold_loop(rt)
         stopper = threading.Thread(target=rt.shutdown)
@@ -2123,7 +2138,7 @@ class TestStop:
         """shutdown() raises for none and closes the runtime; the thread ends
         when its call returns."""
         fn = IgnoresItsStop()
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         t = rt.spawn(fn)
         assert fn.entered.wait(5.0)
@@ -2137,7 +2152,7 @@ class TestStop:
     def test_the_loop_gets_what_is_left_of_the_budget(self, monkeypatch):
         """Time stop() spends before the loop's stop counts against the one
         budget: the loop gets what is left, not the full timeout."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         rt.spawn(Parked().run)
         loop_timeouts: list[float] = []
@@ -2164,7 +2179,7 @@ class TestStop:
         """Tasks that ignore their stops get what is left of one budget, not
         the full timeout each, a loop task included; the threads are lost then."""
         fns = [IgnoresItsStop() for _ in range(3)]
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         hung = [rt.spawn(fn) for fn in fns]
         assert all(fn.entered.wait(5.0) for fn in fns)
@@ -2197,7 +2212,7 @@ class TestStop:
         """A task spawned by another runtime's task is this runtime's:
         shutdown() stops it."""
         lg = MagicMock()
-        rt_a, rt_b = Runtime(MagicMock()), Runtime(lg)
+        rt_a, rt_b = Runtime(MagicMock(), local_config()), Runtime(lg, local_config())
         rt_a.start()
         rt_b.start()
         onto_b: list[Task] = []
@@ -2245,7 +2260,7 @@ class TestStop:
     async def test_a_coroutine_shuts_a_runtime_down(self):
         """ashutdown(), on a loop that is not the runtime's: it runs on
         meanwhile, and the runtime is closed once it returns."""
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         try:
             fn = WaitsForStop()
@@ -2269,7 +2284,7 @@ class TestStop:
 
     @pytest.mark.asyncio
     async def test_an_async_with_block_starts_and_shuts_down(self):
-        async with Runtime(MagicMock()) as rt:
+        async with Runtime(MagicMock(), local_config()) as rt:
             assert await rt.spawn(lambda: 42) == 42
         with pytest.raises(RuntimeError, match="runtime is not running"):
             rt.spawn(lambda: None)
@@ -2278,7 +2293,7 @@ class TestStop:
     async def test_an_error_leaving_the_async_with_block_goes_through(self):
         """As the with block's: the error is the one raised."""
         with pytest.raises(ValueError, match="the block's"):
-            async with Runtime(MagicMock()) as rt:
+            async with Runtime(MagicMock(), local_config()) as rt:
                 raise ValueError("the block's")
         assert rt._closing  # Private: shut down all the same
 
@@ -2292,7 +2307,7 @@ class TestStop:
             rt.spawn(stops).wait(timeout=5.0)
 
     def test_a_task_stopping_the_runtime_does_not_wait_for_itself(self):
-        rt = Runtime(MagicMock())
+        rt = Runtime(MagicMock(), local_config())
         rt.start()
         t = rt.spawn(rt.shutdown, 5.0)
         assert t.wait(timeout=10.0) is None

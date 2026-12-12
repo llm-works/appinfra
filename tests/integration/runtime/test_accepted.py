@@ -33,6 +33,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.scheduler.stub import ACCEPTED, Stub
+from tests.helpers.runtime import local_config
 
 # Seconds a wait may take at most: the failure path
 DUE = 30.0
@@ -41,7 +42,10 @@ DUE = 30.0
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each child."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -288,7 +292,7 @@ class TestAskedByAChild:
         """SCHED on a runtime with a spawner, whose worker runs it."""
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         spawner = Scheduler if target is Target.SCHED else None
-        with Runtime(lg, spawner=spawner) as rt:
+        with Runtime(lg, local_config(), spawner=spawner) as rt:
             child, ran_in = rt.spawn(
                 accepted_from_a_child, target, target=Target.ISOLATED
             ).wait(DUE)

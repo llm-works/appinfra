@@ -32,6 +32,7 @@ from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.runtime.pool import _COMPACT_MIN
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -39,7 +40,7 @@ DUE = 10.0
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(quiet_lg())
+    runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -230,7 +231,7 @@ class TestPending:
         assert not called.is_set()
 
     def test_shutdown_ends_one_without_its_call(self) -> None:
-        rt = Runtime(quiet_lg())
+        rt = Runtime(quiet_lg(), local_config())
         rt.start()
         pool = Pool(rt, 1)
         first = hold(pool)
@@ -249,7 +250,7 @@ class TestPending:
     ) -> None:
         """Its stop set, a pending task ends where it is: no thread or child
         is started for it."""
-        rt = Runtime(quiet_lg())
+        rt = Runtime(quiet_lg(), local_config())
         rt.start()
         pool = Pool(rt, 1)
         first = hold(pool)

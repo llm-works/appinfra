@@ -33,6 +33,7 @@ from appinfra.runtime import ChanRecv as Recv
 from appinfra.runtime import ChanSend as Send
 from tests.helpers.lg import quiet_lg
 from tests.helpers.loop_clock import hold_clock, settled
+from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -83,7 +84,7 @@ def joined(thread: threading.Thread) -> None:
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A running runtime, shut down as the test ends."""
-    with Runtime(quiet_lg()) as runtime:
+    with Runtime(quiet_lg(), local_config()) as runtime:
         yield runtime
 
 

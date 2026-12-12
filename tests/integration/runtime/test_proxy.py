@@ -24,6 +24,7 @@ from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
 from appinfra.runtime.chan.proxy import _ChanProxy
 from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.runtime import local_config
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -63,7 +64,7 @@ def homed() -> Iterator[Callable[[int | None], Homed]]:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(MagicMock())
+    runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()

@@ -12,6 +12,7 @@ import pytest
 
 from appinfra.dot_dict import DotDict
 from appinfra.runtime import Config, ProcessConfig, Runtime, Target
+from tests.helpers.runtime import local_config
 
 
 class TestConfig:
@@ -36,7 +37,7 @@ class TestConfig:
     def test_a_sched_spawn_is_refused_without_the_runtimes_spawner(self) -> None:
         """Before anything else is checked: the runtime is not even started."""
         with pytest.raises(ValueError, match="SCHED task needs the runtime's spawner"):
-            Runtime(MagicMock()).spawn(abs, 1, target=Target.SCHED)
+            Runtime(MagicMock(), local_config()).spawn(abs, 1, target=Target.SCHED)
 
     def test_no_kill_timeout_is_allowed(self) -> None:
         """A task its hard stop did not end at once is lost then."""

@@ -37,6 +37,7 @@ if not _fastapi_available():
     pytest.skip("FastAPI not available (may be shadowed)", allow_module_level=True)
 
 from appinfra.app.fastapi.errors import StartError  # noqa: E402  # after the skip
+from tests.helpers.runtime import local_config
 
 NAME = "test-server-runtime"
 # Seconds a child process may take to start or end; reached only on a failure
@@ -61,7 +62,7 @@ async def _never_shuts_down(_app: Any) -> None:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(Logger(NAME))
+    runtime = Runtime(Logger(NAME), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=10.0)

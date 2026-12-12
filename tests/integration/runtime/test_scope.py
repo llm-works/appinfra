@@ -32,6 +32,7 @@ from appinfra.runtime import (
     uninterrupted,
 )
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -42,7 +43,7 @@ ROUNDS = 200
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(quiet_lg())
+    runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()

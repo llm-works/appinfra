@@ -40,6 +40,7 @@ from appinfra.runtime import (
 )
 from tests.helpers.interleave import DUE, Round, rounds
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 
 # Rounds per variant: raise them for a soak run
 ROUNDS = 30
@@ -59,7 +60,7 @@ def _started(runtime: Runtime) -> Runtime:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = _started(Runtime(quiet_lg()))
+    runtime = _started(Runtime(quiet_lg(), local_config()))
     yield runtime
     runtime.shutdown()
 
@@ -69,7 +70,7 @@ def prt() -> Iterator[Runtime]:
     """A runtime with a real logger: the runtime carries it into each
     child, which a mock cannot be."""
     lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
-    runtime = _started(Runtime(lg))
+    runtime = _started(Runtime(lg, local_config()))
     yield runtime
     runtime.shutdown()
 
@@ -655,7 +656,7 @@ class TestTaskEnds:
     def test_ends_nobody_receives_are_dropped_at_stop(self) -> None:
         """The ends wait on the loop, not on the ending tasks; a stop drops
         them at its timeout and leaves nothing waiting."""
-        rt = Runtime(quiet_lg())
+        rt = Runtime(quiet_lg(), local_config())
         rt.start()
         done: Chan[TaskDone] = Chan(0)
         count = 50

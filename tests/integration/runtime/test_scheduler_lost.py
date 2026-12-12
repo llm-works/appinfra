@@ -20,7 +20,6 @@ from appinfra.log import LogConfig, Logger, LoggerFactory
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
-    Config,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -32,6 +31,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.task import _running
 from appinfra.runtime.scheduler.worker import LOST
+from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -46,7 +46,7 @@ def _lg() -> Logger:
 def rt() -> Iterator[Runtime]:
     """A runtime, and so its workers', whose hard stops are given no time:
     what one did not end at once is lost."""
-    runtime = Runtime(_lg(), Config(kill_timeout=0))
+    runtime = Runtime(_lg(), local_config(kill_timeout=0))
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -57,7 +57,7 @@ def warned_rt() -> Iterator[Runtime]:
     """As rt, logging warnings: made before caplog, whose handler it would
     otherwise replace."""
     lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
-    runtime = Runtime(lg, Config(kill_timeout=0))
+    runtime = Runtime(lg, local_config(kill_timeout=0))
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -66,7 +66,7 @@ def warned_rt() -> Iterator[Runtime]:
 @pytest.fixture
 def patient_rt() -> Iterator[Runtime]:
     """A runtime with the default kill_timeout: none is lost during a test."""
-    runtime = Runtime(_lg())
+    runtime = Runtime(_lg(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)

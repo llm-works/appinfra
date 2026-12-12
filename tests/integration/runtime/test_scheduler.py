@@ -24,7 +24,6 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
-    Config,
     NotRunningError,
     Pool,
     ProcessExitError,
@@ -50,6 +49,7 @@ from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Worker
 from appinfra.runtime.scheduler.job import _Job
 from appinfra.runtime.scheduler.worker import work
 from tests.helpers.restore import RestoresWhereMade
+from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -62,7 +62,10 @@ SPIN_LIMIT = 10_000
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each worker, which a
     mock cannot be."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -1029,7 +1032,7 @@ class TestThreads:
             return sorted(t.name for t in new if t.name.startswith("appinfra-rt"))
 
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             sched = scheduler(rt, max_workers=1)
             sched.spawn(pid).wait(DUE)
             assert added() == ["appinfra-rt-io", "appinfra-rt-loop"]
@@ -1663,7 +1666,7 @@ class TestStop:
     ) -> None:
         """The runtime's shutdown ends its worker by force, past its
         stop_timeout: the Task ends then, not before, as stopped."""
-        config = Config(stop_timeout=0.2)
+        config = local_config(stop_timeout=0.2)
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
             sched = scheduler(quick, max_workers=1)
@@ -1680,7 +1683,7 @@ class TestStop:
         """load() follows a stopped scheduler's workers as each ends, not
         only once the last has: one whose function ignores its stop may run
         long after the others."""
-        config = Config(stop_timeout=0.2)
+        config = local_config(stop_timeout=0.2)
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         with Runtime(lg, config) as quick:
             sched = one_at_a_time(quick)
@@ -1915,7 +1918,7 @@ class TestStop:
     def test_a_scope_on_another_runtime_is_refused(self, rt: Runtime) -> None:
         """Its task runs where its workers do: on a scope of another runtime
         it would outlive the shutdown of its own."""
-        other = Runtime(rt.lg)
+        other = Runtime(rt.lg, local_config())
         other.start()
         try:
             with pytest.raises(ValueError, match="spawns on its runtime"):

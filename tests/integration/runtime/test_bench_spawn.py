@@ -20,6 +20,7 @@ from appinfra.runtime.bench import loop as bench_loop
 from appinfra.runtime.bench import process as bench_process
 from appinfra.runtime.bench import thread as bench_thread
 from appinfra.runtime.bench.measure import Arrivals
+from tests.helpers.runtime import local_config
 
 COUNT = 4
 DUE = 30.0
@@ -69,7 +70,7 @@ def _recording(rt: Runtime, monkeypatch: pytest.MonkeyPatch) -> list[Task]:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    rt = Runtime(MagicMock())
+    rt = Runtime(MagicMock(), local_config())
     rt.start()
     yield rt
     rt.shutdown(timeout=DUE)
@@ -79,7 +80,10 @@ def rt() -> Iterator[Runtime]:
 def prt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each child, which a
     mock cannot be."""
-    rt = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    rt = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     rt.start()
     yield rt
     rt.shutdown(timeout=DUE)

@@ -28,6 +28,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
+from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -37,7 +38,10 @@ DUE = 30.0
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each worker."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)

@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from ...log import Logger
+from ..config import Config
 from ..core.runtime import Runtime
-from ..core.task import Task
+from ..core.task import Target, Task
 from ..errors import StoppedError
 
 T = TypeVar("T")
@@ -129,7 +130,8 @@ def spawn_and_stop_rates(
     """Tasks per second spawned and running, over *count* that *spawn_parked*
     parks on a runtime of its own, and tasks per second its one shutdown(),
     given *timeout*, then ends."""
-    with Runtime(lg) as rt:
+    # LOCAL whatever the default: the tasks measured run in this process
+    with Runtime(lg, Config(default_target=Target.LOCAL)) as rt:
         _, spawn = spawn_parked(rt, count)
         began = time.perf_counter()
         rt.shutdown(timeout=timeout)

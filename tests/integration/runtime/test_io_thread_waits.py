@@ -16,6 +16,7 @@ import pytest
 
 from appinfra.runtime import Chan, Runtime, Target, TaskDone, this_task
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 
 DUE = 30.0
 REFUSED = "on the runtime's I/O thread"
@@ -124,7 +125,7 @@ def sends_what_waits(out: Chan[Any]) -> str:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    with Runtime(quiet_lg()) as runtime:
+    with Runtime(quiet_lg(), local_config()) as runtime:
         yield runtime
 
 

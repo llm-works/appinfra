@@ -32,6 +32,7 @@ from appinfra.runtime import (
     uninterrupted,
 )
 from tests.helpers.crash import crash
+from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -231,7 +232,10 @@ class Ways:
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into processes, which a
     mock cannot be."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)

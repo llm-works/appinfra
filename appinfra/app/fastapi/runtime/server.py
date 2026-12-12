@@ -12,7 +12,15 @@ import time
 from typing import Any
 
 from ....log import Logger
-from ....runtime import Chan, Runtime, StoppedError, Target, Task, TaskProcess
+from ....runtime import (
+    Chan,
+    Config,
+    Runtime,
+    StoppedError,
+    Target,
+    Task,
+    TaskProcess,
+)
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
@@ -252,7 +260,8 @@ class Server:
         if self._runtime is not None:
             return self._runtime
         if self._own_runtime is None:
-            runtime = Runtime(self._lg)
+            # It has no Scheduler: LOCAL whatever the default
+            runtime = Runtime(self._lg, Config(default_target=Target.LOCAL))
             runtime.start()
             self._own_runtime = runtime
         return self._own_runtime

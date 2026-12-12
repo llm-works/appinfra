@@ -45,6 +45,7 @@ from appinfra.runtime.bench import (
     thread_runtime_rates,
 )
 from tests.helpers.perf import RATE_SHARE, rates_over
+from tests.helpers.runtime import local_config
 
 FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
 TASKS = 100_000 if FULL else 1_000
@@ -77,7 +78,7 @@ LG = MagicMock()
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    rt = Runtime(LG)
+    rt = Runtime(LG, local_config())
     rt.start()
     yield rt
     rt.shutdown(timeout=60.0)
@@ -93,7 +94,7 @@ def real_lg():
 @pytest.fixture
 def prt(real_lg) -> Iterator[Runtime]:
     """A runtime for process tasks."""
-    rt = Runtime(real_lg)
+    rt = Runtime(real_lg, local_config())
     rt.start()
     yield rt
     rt.shutdown(timeout=60.0)

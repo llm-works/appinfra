@@ -36,6 +36,7 @@ from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from appinfra.runtime.scheduler.stub import Stub
+from tests.helpers.runtime import local_config
 from tests.integration.runtime.test_scheduler import (
     DUE,
     apid,
@@ -57,7 +58,10 @@ KINDS = [TaskKind.LOOP, TaskKind.THREAD, TaskKind.PROCESS]
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each worker."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -360,7 +364,7 @@ def test_at_trace_level_its_log_lines_are_accepted(kind: TaskKind) -> None:
     """Every decision is logged at trace: none uses a key the logger refuses,
     which would fail the scheduler."""
     lg = LoggerFactory.create_root(LogConfig.from_params(level="trace"))
-    with Runtime(lg) as runtime:
+    with Runtime(lg, local_config()) as runtime:
         sched = one_worker(runtime, kind)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
         assert sched.spawn(pid, target=Target.ISOLATED).wait(DUE) != os.getpid()
