@@ -41,8 +41,15 @@ def own(wid: int, **kwargs: object) -> WorkerLoad:
     return worker(wid, slots=(1, 0), dedicated=True, **kwargs)  # type: ignore[arg-type]
 
 
-def load(*workers: WorkerLoad, sync: int = 0, aio: int = 0, now: float = 100.0) -> Load:
-    return Load(now=now, queued={Lane.SYNC: sync, Lane.ASYNC: aio}, workers=workers)
+def load(
+    *workers: WorkerLoad,
+    sync: int = 0,
+    aio: int = 0,
+    now: float = 100.0,
+    late: int = 0,
+) -> Load:
+    queued = {Lane.SYNC: sync, Lane.ASYNC: aio}
+    return Load(now=now, queued=queued, workers=workers, late=late)
 
 
 def plain(n: int) -> int:
@@ -115,6 +122,13 @@ class TestPlace:
         assert (
             Policy().place(Lane.ASYNC, load(worker(1, aio=1), starting, aio=1)) is None
         )
+
+    def test_beside_a_running_one_while_starts_hang(self) -> None:
+        """A worker was killed as late: the one starting now may hang too, and
+        no job waits for it."""
+        starting = worker(2, ready=False)
+        jobs = load(worker(1, aio=1), starting, aio=1, late=1)
+        assert Policy().place(Lane.ASYNC, jobs) == 1
 
     def test_an_idle_worker_while_another_starts(self) -> None:
         starting = worker(2, ready=False)

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
-import math
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -246,6 +246,7 @@ class Dispatcher:
         self._workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
         self._unstarted = 0  # workers in a row that ended before ready
+        self._late_in_a_row = 0  # shared workers killed as late: Load.late
         # What it shut down with, None until then (down): what a job ends
         # with that its stop ended
         self._down_error: BaseException | None = None
@@ -253,7 +254,7 @@ class Dispatcher:
         self._gone_run = False  # _gone() has ended the jobs left
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
-        self._snapshot = Load(_now(), dict.fromkeys(Lane, 0), ())
+        self._snapshot = Load(_now(), dict.fromkeys(Lane, 0), (), 0)
         self._on_load = on_load
         self._on_down = on_down
 
@@ -350,8 +351,9 @@ class Dispatcher:
         waits = [self._policy.next_check(self._loaded())]
         now = _now()
         waits += [self._deadline(w) - now for w in self._unready()]
-        # An infinite one is none: a thread's receive refuses it (OverflowError)
-        due = [wait for wait in waits if wait is not None and wait != math.inf]
+        # One a thread's receive refuses (OverflowError), infinite or past
+        # TIMEOUT_MAX, is none
+        due = [w for w in waits if w is not None and w < threading.TIMEOUT_MAX]
         return max(min(due), _MIN_CHECK) if due else None
 
     def _turn(self, event: Any, stop: StopSignal) -> None:
@@ -386,8 +388,8 @@ class Dispatcher:
         return [w for w in self._unready() if now >= self._deadline(w)]
 
     def _kill_late(self, stop: StopSignal) -> None:
-        """Kill each worker past its ready deadline: its end then counts as
-        one before ready, and fails its jobs with the deadline's error."""
+        """Kill each worker past its ready deadline: its end fails its jobs with
+        the deadline's error, and is counted as _count_unready() says."""
         if not self._late():
             return
         # A READY queued meanwhile came in time: the events already queued are
@@ -695,7 +697,7 @@ class Dispatcher:
         self._lg.trace("worker ready", extra={"worker": w.id})
         job = w.dedicated_job
         if job is None:
-            self._unstarted = 0
+            self._unstarted = self._late_in_a_row = 0
             return
         if job.id in self._jobs:
             self._send(job, w)
@@ -759,9 +761,8 @@ class Dispatcher:
             w.task.kill()
 
     def _worker_ended(self, end: TaskDone) -> None:
-        """Fail the ended worker's unfinished jobs; raise _WorkersNeverReadyError
-        at _UNSTARTED_LIMIT shared workers in a row ended before ready, a late
-        one counted only while no shared worker is ready."""
+        """Fail the ended worker's unfinished jobs, and count it if it ended
+        before it was ready (_count_unready)."""
         wid = self._by_task.pop(end.task_id, None)
         w = self._workers.pop(wid, None) if wid is not None else None
         if w is None:
@@ -784,11 +785,17 @@ class Dispatcher:
             job = self._jobs.get(jid)
             if job is not None:
                 self._finish(job, None, error)
-        if self.down:
-            return  # stopped before it was ready: not one that cannot start
+        if not self.down:  # else stopped before it was ready: not one that cannot start
+            self._count_unready(w, dedicated is not None, error)
+
+    def _count_unready(self, w: _Worker, dedicated: bool, error: BaseException) -> None:
+        """Count *w*, ended before it was ready, toward _UNSTARTED_LIMIT; a late
+        one only while no shared worker is ready, and toward Load.late."""
+        if w.late_error is not None and not dedicated:
+            self._late_in_a_row += 1
         if w.late_error is not None and self._serving():
             return  # slow to start, beside one that did: it is replaced
-        if dedicated is None and not w.ready and not w.retiring:
+        if not dedicated and not w.ready and not w.retiring:
             self._unstarted += 1
             if self._unstarted >= _UNSTARTED_LIMIT:
                 raise _WorkersNeverReadyError(error)
@@ -876,7 +883,7 @@ class Dispatcher:
         live = (w for w in self._workers.values() if not w.retiring)
         workers = tuple(w.load(lent=lent) for w in live)
         queued = {lane: len(queue) for lane, queue in self._queued.items()}
-        return Load(_now(), queued, workers)
+        return Load(_now(), queued, workers, self._late_in_a_row)
 
 
 async def _until_ended(

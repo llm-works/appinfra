@@ -1239,9 +1239,10 @@ if __name__ == "__main__":
   another as tasks need one
 - a worker not ready within the policy's `ready_timeout` (60 s) is killed, with
   `WorkerNotReadyError` as what ended it: a `Target.ISOLATED` task's own worker fails that task
-  with it. While no other worker is ready, its end counts as one before it was ready, and the
-  scheduler fails with it as the last of the workers that keep ending before they are ready
-  (below); beside a ready worker, it is only replaced
+  with it. While no shared worker is ready (one a task can be placed on), its end counts as one
+  before it was ready, and the scheduler fails with it as the last of the workers that keep
+  ending before they are ready (below). Beside a ready shared worker, it is replaced while a
+  task waits for a worker, and no task is held back for the replacement, which may hang too
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
   worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
   end with: a policy's own error, or, for workers that keep ending before they are ready, what
@@ -1279,7 +1280,9 @@ if __name__ == "__main__":
   it has, and is killed once the lost ones are all it still runs, at once if there is no other.
   A `done` channel then hears how the call ended after all: with its function's outcome, or
   with its worker
-- `load()` is a `SchedulerLoad` snapshot: the tasks queued per lane, and each worker's load
+- `load()` is a `SchedulerLoad` snapshot: the tasks queued per lane, each worker's load, and
+  `late`, the shared workers killed in a row for their ready deadline (0 again once one gets
+  ready)
 
 A function spawned on a scheduler is pickled to its worker by name: it is defined at module
 level. The function and its arguments are pickled once, by `spawn()`, which raises `TypeError` for
@@ -1302,7 +1305,7 @@ scheduler's. `SchedulerPolicy` decides, by default:
 |--------|----------------|
 | `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
 | `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
-| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does |
+| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does. No task waits for a starting worker while `load.late` |
 | `start(load)` | up to `min_workers` (1), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |

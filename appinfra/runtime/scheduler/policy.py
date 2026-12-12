@@ -63,6 +63,9 @@ class Load:
     now: float  # time.monotonic()
     queued: Mapping[Lane, int]
     workers: tuple[WorkerLoad, ...]
+    # Shared workers killed in a row for their ready deadline: 0 again once
+    # one gets ready. While it is not, a worker starting may hang too
+    late: int
 
     @property
     def starting(self) -> int:
@@ -98,7 +101,8 @@ class Policy:
     *max_workers* run; past that, tasks share, the least busy worker with a
     free slot first. *min_workers* always run; a worker idle for
     *idle_timeout* seconds beyond those retires; one not ready within
-    *ready_timeout* seconds is killed, as one that ended before it was ready.
+    *ready_timeout* seconds is killed; while no shared worker is ready, as one
+    that ended before it was ready.
     Either timeout may be ``float("inf")``: never.
     A sync task takes one of *sync_slots* per worker, an async task one of
     *async_slots*.
@@ -174,6 +178,8 @@ class Policy:
     def _starting_for(self, lane: Lane, load: Load) -> bool:
         """True if a worker starting now is left for the first task waiting
         in *lane*, once the tasks of the lanes placed before it have theirs."""
+        if load.late:
+            return False  # starts hang: no task waits for one
         starting = sum(1 for w in load.shared if not w.ready)
         # The dispatcher places the lanes in Lane's order: the sync one first
         ahead = sum(load.queued[each] for each in Lane if _before(each, lane))

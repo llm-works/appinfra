@@ -659,8 +659,9 @@ def a_clock(monkeypatch: pytest.MonkeyPatch, now: float = 100.0) -> list[float]:
 
 
 class TestReadyDeadline:
-    """A worker not ready within the policy's ready_timeout is killed, and
-    counted as one that ended before it was ready."""
+    """A worker not ready within the policy's ready_timeout is killed: counted
+    as one that ended before it was ready while no shared worker is ready,
+    else replaced."""
 
     def test_three_late_in_a_row_stop_the_scheduler(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -728,6 +729,28 @@ class TestReadyDeadline:
         assert not dispatcher.down
         gate.send(None)
         assert job.wait(DUE) > 0
+        hold.close()
+        assert busy.wait(DUE) > 0
+
+    def test_late_ones_beside_a_ready_one_hold_no_task_back(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Once one was late, a task the ready worker has a slot for runs there
+        at once, not after the worker starting, which may hang too."""
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=2, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        report: Chan[int] = Chan(None)
+        hold: Chan[None] = Chan(None)
+        busy = sched.spawn(aheld, report, hold)
+        gate.send(None)  # worker 1 gets ready, and runs it
+        report.recv(timeout=DUE)
+        jobs = [sched.spawn(apid)]  # held for worker 2, which never gets ready
+        until(lambda: 2 in sched._dispatcher._workers)  # Private: the live ones
+        clock[0] += 5.0
+        jobs.append(sched.spawn(apid))  # an event: the serving task takes a turn
+        assert all(job.wait(DUE) > 0 for job in jobs)
         hold.close()
         assert busy.wait(DUE) > 0
 
@@ -801,6 +824,13 @@ class TestReadyDeadline:
         policy = SchedulerPolicy(
             max_workers=1, min_workers=0, ready_timeout=float("inf")
         )
+        sched = Scheduler(rt, policy, kind=TaskKind.THREAD)
+        assert sched.spawn(pid).wait(DUE) > 0
+
+    def test_one_past_a_threads_longest_wait_is_no_deadline(self, rt: Runtime) -> None:
+        """Finite, but longer than threading.TIMEOUT_MAX: a thread's receive
+        refuses it as it does an infinite one."""
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=1e10)
         sched = Scheduler(rt, policy, kind=TaskKind.THREAD)
         assert sched.spawn(pid).wait(DUE) > 0
 

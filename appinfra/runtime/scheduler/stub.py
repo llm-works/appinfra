@@ -300,4 +300,4 @@ def _accept(handles: dict[int, Settles], jid: int) -> None:
 
 
 def _no_load() -> Load:
-    return Load(time.monotonic(), dict.fromkeys(Lane, 0), ())
+    return Load(time.monotonic(), dict.fromkeys(Lane, 0), (), 0)
