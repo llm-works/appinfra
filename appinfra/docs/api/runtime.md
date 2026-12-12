@@ -1504,6 +1504,13 @@ turns on the scheduler's decisions alone.
   runtime runs (see [Processes](#processes)), within the microsecond or so that another thread
   holds the signal's lock. A later wait on that signal in the child then blocks for good, whatever
   its `timeout`. The `spawn` and `forkserver` start methods are not affected
+- **Never in code that ends its event loops properly, and extremely rarely otherwise, a thread
+  deadlocks collecting a dropped loop's task.** It takes a loop dropped with a task still waiting
+  on a `Chan`, a `Latest` or a call to another process, a bug Python reports as "Task was
+  destroyed but it is pending!", and that wait answered after the drop. The task's coroutine,
+  closed as it is collected, takes the lock of what it waited on, on whichever thread collects it:
+  one that holds that lock at that moment, for the microseconds of a queue operation, blocks for
+  good. Cancel a loop's tasks before dropping it, as `asyncio.run()` and the runtime's own loops do
 
 ## See Also
 
