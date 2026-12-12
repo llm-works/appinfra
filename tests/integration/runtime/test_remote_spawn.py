@@ -779,6 +779,9 @@ class TestWhatDoesNotCross:
         fn = error_of_an_end_that_does_not_unpickle_here
         came = rt.spawn(fn, target=Target.ISOLATED).wait(DUE)
         assert came.startswith("RuntimeError: how the task ended could not be sent")
+        assert "not unpickled in the process that asked" in came, (
+            came
+        )  # here, not there
 
     def test_a_refused_spawn_keeps_no_chan_of_its_arguments(self, rt: Runtime) -> None:
         t = rt.spawn(holds_after_a_refused_spawn, target=Target.ISOLATED)

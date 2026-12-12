@@ -612,6 +612,9 @@ class TestEnded:
             assert isinstance(error, NotRunningError)
             assert "place failed" in str(error)
             by.asks.close()
+        with pytest.raises(NotRunningError) as refused:  # shut down: the same
+            rt.spawn(where)
+        assert str(refused.value.__cause__) == "place failed"
 
 
 # -- a Scope keeps its tasks, whoever places them ------------------------------

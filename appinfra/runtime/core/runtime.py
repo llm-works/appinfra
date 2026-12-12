@@ -86,8 +86,8 @@ class Runtime(_Runtime):
         super().__init__(lg, config)
         self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
-        # True from start() until the spawner is set, or the runtime shut down
-        # as making it failed: SCHED is refused
+        # True from start() until the spawner is set, and for good if making it
+        # fails: SCHED is refused meanwhile (_placer checks _closing first)
         self._making = False
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
@@ -199,7 +199,7 @@ class Runtime(_Runtime):
             return None
         if self._make_spawner is None:
             raise sched_refused()
-        if self._closing:  # its spawn is refused as the runtime's: not running
+        if self._closing and self._spawner is None:  # never made: not running
             return None
         if self._making:
             raise RuntimeError(
