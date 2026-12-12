@@ -287,7 +287,7 @@ class ThreadStop(_Stress):
 _DEPTH = 3
 
 # Where a task of a tree runs, and how often
-_TARGETS = {Target.GLOBAL: 20, Target.LOCAL: 4, Target.ISOLATED: 1}
+_TARGETS = {Target.SCHED: 20, Target.LOCAL: 4, Target.ISOLATED: 1}
 
 # One task of a tree: its function, the arguments and its target
 _Node = tuple[Callable[..., Any], tuple[int, int], Target]

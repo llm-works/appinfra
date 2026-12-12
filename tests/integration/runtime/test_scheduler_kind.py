@@ -171,7 +171,7 @@ class TestEachKind:
         """The one worker runs its sub-job too, in the slot the parent gives
         back as it waits; the main process would run a task of the runtime's."""
         sched = one_worker(rt, kind)
-        parent, sub = sched.spawn(spawns, Target.GLOBAL).wait(DUE)
+        parent, sub = sched.spawn(spawns, Target.SCHED).wait(DUE)
         assert parent == sub
 
     def test_cancelled_it_ends_once_its_workers_have_and_refuses_jobs(

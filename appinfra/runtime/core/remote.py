@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A spawn() with a GLOBAL or ISOLATED target in a process task's child: the
+"""A spawn() with a SCHED or ISOLATED target in a process task's child: the
 child asks the main runtime, which spawns the task (serve()), and a task of
 the child's runtime is its handle there (_RemoteTask).
 

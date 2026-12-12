@@ -52,18 +52,20 @@ For API stability guarantees and deprecation policy, see
   `spawn()` never waits; a `Scope` may be made on one), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside
-  `max_workers`; a `GLOBAL` or `ISOLATED` spawn in a worker is the scheduler's too, unless the
+  `max_workers`; a `SCHED` or `ISOLATED` spawn in a worker is the scheduler's too, unless the
   runtime has a spawner of its own; a task with no free slot waits for one, and `spawn()` never
   does; a task that waits for one it spawned gives its slot back meanwhile; itself a `Task`,
   stopped by its `cancel()`, or with a `Scope` given as `scope=`, and on a thread or in a
   process of its own with `kind=TaskKind.THREAD` or `TaskKind.PROCESS`; made by
-  `Runtime(lg, spawner=...)`, it places every task spawned with `GLOBAL` or no target, but
-  one spawned on another `Scheduler`),
-  `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where the
-  spawner puts it, `ISOLATED` in a process of its own; asked for in a process task, a `GLOBAL` or
-  `ISOLATED` task is spawned from the main process, by what spawned that process task, or with a
-  runtime's own spawner, by that one if `GLOBAL` and by the runtime if `ISOLATED`, and outlives
-  it, unless spawned through a `Scope` made there),
+  `Runtime(lg, spawner=...)`, it places every task spawned with `SCHED`, but one spawned on
+  another `Scheduler`),
+  `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `SCHED` in a worker of
+  a `Scheduler`, refused by `spawn()` with no `Scheduler` to place it (no spawner, and not in a
+  `Scheduler`'s worker), `ISOLATED` in a process of its own; with no target, the config's
+  `default_target`, `LOCAL` unless set; asked for in a process task, a
+  `SCHED` or `ISOLATED` task is spawned from the main process, by what spawned that process
+  task, or with a runtime's own spawner, by that one if `SCHED` and by the runtime if
+  `ISOLATED`, and outlives it, unless spawned through a `Scope` made there),
   and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
   config. See `docs/api/runtime.md`.
 

@@ -164,7 +164,7 @@ class Scheduler(Task):
         Its cancel() stops the call and its kill() hard-stops it; it ends
         with the call's outcome. A task lost by its kill keeps its slot, and
         its worker takes no more tasks: see Task.lost. *name* and *done* are
-        as for Runtime.spawn(). *target* is GLOBAL if None: the policy picks
+        as for Runtime.spawn(). *target* is SCHED if None: the policy picks
         the worker. An ISOLATED task gets one of its own, outside
         max_workers, which kill() kills. *derive_lg* is the suffix of the
         task's logger below its worker's.
@@ -243,8 +243,8 @@ class Scheduler(Task):
 
 
 def _job_target(target: object) -> Target:
-    """Scheduler.spawn()'s *target*, GLOBAL for None; ValueError if LOCAL."""
-    checked = _task_target(target, Target.GLOBAL)
+    """Scheduler.spawn()'s *target*, SCHED for None; ValueError if LOCAL."""
+    checked = _task_target(target, Target.SCHED)
     if checked is Target.LOCAL:
         raise ValueError("a job runs in a worker process: it cannot be LOCAL")
     return checked

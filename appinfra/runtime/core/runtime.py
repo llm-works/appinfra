@@ -30,12 +30,13 @@ from ..chan import Chan
 from ..chan.link import Answer, Ask, describe
 from ..chan.waiter import check_off_io
 from ..config import DEFAULT_CONFIG, Config
+from ..errors import NotRunningError
 from ..io import IO
 from ..scope import Scope
 from ..stop import StopSignal
 from .args import _task_target
 from .base import _Runtime
-from .child import _ChildRuntime
+from .child import _ChildRuntime, sched_refused
 from .process import _ProcessTask
 from .remote import JOIN, SPAWN, Join, RemoteTasks, _JoinedTask, serve
 from .shutdown import IO_STOP_FLOOR
@@ -74,15 +75,21 @@ class Runtime(_Runtime):
         """A runtime not yet started, configured by *config*.
 
         *spawner* makes the runtime's spawner: the Scheduler, on the runtime
-        it is called with, that places what is spawned with no target or
-        GLOBAL, in every process of the runtime; start() calls it."""
+        it is called with, that places what is spawned SCHED, in every
+        process of the runtime; start() calls it.
+
+        Raises:
+            ValueError: If the config's default_target is SCHED, and there
+                is no spawner.
+        """
+        if config.default_target is Target.SCHED and spawner is None:
+            raise ValueError("default_target SCHED needs the runtime's spawner")
         super().__init__(lg, config)
         self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
-        self._making = False  # True while the spawner is made
-        # A child asks for what is the spawner's to place. Known before there
-        # is one: its workers start as it is made
-        self._child_untargeted = Target.LOCAL if spawner is None else Target.GLOBAL
+        # True from start() until the spawner is set, and for good if making it
+        # fails: SCHED is refused meanwhile (_placer checks _closing too)
+        self._making = False
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
@@ -121,6 +128,8 @@ class Runtime(_Runtime):
         io.start()
         self._io = io
         self._remote = RemoteTasks(self._lg, io, self._end_hook, self._lose)
+        # Before spawns are taken: one with SCHED is refused until the spawner is set
+        self._making = self._make_spawner is not None
         self._started_runtime = True
         fork.began(self)
         # Its threads are daemons, ended unwound at exit: a runtime left running
@@ -131,11 +140,10 @@ class Runtime(_Runtime):
         """Make the spawner, if there is to be one."""
         if self._make_spawner is None:
             return
-        self._making = True
-        try:  # until it is set: a spawn in between would run here
-            self._spawner = self._checked(self._make_spawner(self))
-        finally:
-            self._making = False
+        # _making, set by _start(), refuses a SCHED spawn until it is set; on a
+        # failure, until shutdown()
+        self._spawner = self._checked(self._make_spawner(self))
+        self._making = False
 
     def _checked(self, made: object) -> Scheduler:
         """*made*, what the spawner function returned, if it is a Scheduler of
@@ -177,24 +185,32 @@ class Runtime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(), or the runtime's spawner's if it is to place
-        the task."""
+        the task; *target* None is the config's default_target."""
+        target = _task_target(target, self._config.default_target)
         placer = self._placer(target)
         call = (spawner, fn, args, name, done, target, derive_lg, task_id)
         if placer is None:
             return super()._spawn_for(*call)
         return placer._spawn_for(*call)
 
-    def _placer(self, target: Target | None) -> Scheduler | None:
-        """The runtime's spawner, if a task with *target* is its to place;
-        RuntimeError while it is being made."""
-        if _task_target(target, Target.GLOBAL) is not Target.GLOBAL:
+    def _placer(self, target: Target) -> Scheduler | None:
+        """The runtime's spawner for a SCHED task, None for any other: a
+        SCHED one never runs here. ValueError without a spawner function,
+        RuntimeError while the spawner is made, NotRunningError without it."""
+        if target is not Target.SCHED:
             return None
-        if self._making:
+        if self._make_spawner is None:
+            raise sched_refused()
+        spawner = self._spawner
+        if spawner is not None:
+            return spawner
+        if self._making and not self._closing:
             raise RuntimeError(
                 "the runtime's spawner is still being made: "
                 "spawn with Target.LOCAL or ISOLATED"
             )
-        return self._spawner
+        # Not started, or shut down as making it failed
+        raise NotRunningError("runtime is not running")
 
     def _task_for(
         self,
@@ -205,17 +221,20 @@ class Runtime(_Runtime):
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
+        spawner: Spawner,
     ) -> _Task:
         """The task that calls *fn*: in a process if ISOLATED, else as _Runtime's."""
         if target is not Target.ISOLATED:
-            return super()._task_for(task_id, name, fn, args, stop, target, derive_lg)
+            call = (task_id, name, fn, args, stop, target, derive_lg)
+            return super()._task_for(*call, spawner)
         assert self._io is not None  # started: spawn() checked it
+        child = _ChildRuntime(self._config, next(self._blocks), self._sched(spawner))
         return _ProcessTask(
             self._lg,
             self._io,
             self._relay,
             self._answer_ask,
-            _ChildRuntime(self._config, next(self._blocks), self._child_untargeted),
+            child,
             self._config.process,
             self._end_hook,
             task_id,
@@ -290,8 +309,14 @@ class Runtime(_Runtime):
         routed = self._spawner is not None and _is_scheduler(on)
         if on is not self and not routed and not isinstance(on, Scope):
             return on
-        placer = self._placer(target)
+        placer = self._placer(_task_target(target, self._config.default_target))
         return self if placer is None else placer
+
+    def _sched(self, starter: Spawner) -> bool:
+        """True if a SCHED task that a child asks for, whose process task spawns
+        through *starter*, has a Scheduler to place it, as _places() finds one:
+        the runtime's spawner, or the Scheduler whose worker the child is."""
+        return self._make_spawner is not None or _is_scheduler(starter)
 
     def _scope_of(self, asker: int | None, starter: Spawner | None) -> Scope | None:
         """The Scope of task *asker*; if None, the one *starter* is, if any."""

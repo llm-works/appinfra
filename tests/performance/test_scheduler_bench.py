@@ -83,7 +83,7 @@ def receives(values: Chan[int]) -> float:
 
 def receives_from_a_sub_job() -> float:
     values: Chan[int] = Chan(1)
-    this_task().spawn(sends, values, target=Target.GLOBAL)
+    this_task().spawn(sends, values, target=Target.SCHED)
     return receives(values)
 
 

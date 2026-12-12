@@ -9,7 +9,7 @@
 """Fan-out: one async task spawns CPU-bound async tasks, each on a core of its own.
 
 One coroutine runs as a task in a worker process. It spawns ten coroutines
-that compute, with the GLOBAL target, and awaits them: in a worker, GLOBAL is
+that compute, with the SCHED target, and awaits them: in a worker, SCHED is
 the scheduler's, whose default policy gives each task, async ones too, a
 worker of its own. A coroutine that computes holds its worker's loop, so ten
 packed into one worker would run one after another; spread, ten cores work
@@ -50,7 +50,7 @@ async def fan_out(count: int, seconds: float) -> tuple[int, list[int]]:
     """In a worker, on its event loop: spawn *count* burn() tasks on the
     scheduler and await them all; its own pid, and theirs."""
     me = this_task()
-    tasks = [me.spawn(burn, seconds, target=Target.GLOBAL) for _ in range(count)]
+    tasks = [me.spawn(burn, seconds, target=Target.SCHED) for _ in range(count)]
     me.lg.info("spawned", extra={"tasks": count, "pid": os.getpid()})
     return os.getpid(), [await t for t in tasks]
 
