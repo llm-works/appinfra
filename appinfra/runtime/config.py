@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import Any
 
 from ..time.delta import InvalidDurationError, delta_to_secs
@@ -17,6 +18,9 @@ from .core.task import Target
 # runtime always has threads, and a forked child can inherit a lock one of
 # them held
 METHODS = ("forkserver", "spawn")
+
+# A section with no keys: what a key absent, or None, stands for
+_NO_SECTION: Mapping[str, Any] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -83,7 +87,7 @@ class Config:
             ValueError: If a key is unknown, or a value invalid.
         """
         _check_keys("runtime", section, {f.name for f in fields(cls)})
-        process = section.get("process") or {}
+        process = _subsection(section, "process")
         _check_keys("runtime process", process, {f.name for f in fields(ProcessConfig)})
         given: dict[str, Any] = {
             name: _seconds(name, section[name])
@@ -104,10 +108,24 @@ def _check_positive(name: str, value: float) -> None:
 
 
 def _check_keys(where: str, section: Mapping[str, Any], known: set[str]) -> None:
-    """Raise ValueError for a key of *section* outside *known*."""
+    """Raise ValueError for a *section* that is not a mapping, or a key of it
+    outside *known*."""
+    _check_mapping(f"the {where} section", section)
     unknown = sorted(set(section) - known)
     if unknown:
         raise ValueError(f"unknown {where} keys {unknown}; known: {sorted(known)}")
+
+
+def _check_mapping(what: str, value: Any) -> None:
+    """Raise ValueError unless *value* is a mapping."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{what} must be a mapping, not {value!r}")
+
+
+def _subsection(section: Mapping[str, Any], key: str) -> Any:
+    """*section*'s *key*, an empty mapping for none or None (no value in YAML)."""
+    value = section.get(key)
+    return _NO_SECTION if value is None else value
 
 
 def _target(value: Any) -> Target:

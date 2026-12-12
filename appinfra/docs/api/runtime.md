@@ -602,8 +602,9 @@ factory = Factory(lg, config.runtime)
 with factory.runtime("compute") as rt:
     # At most 16 of the tasks spawned through it at once
     pool = factory.pool(rt, "compute")
-    # Another scheduler on the same runtime
-    other = factory.scheduler(rt, "compute")
+    # Another scheduler on the same runtime, of the io entry, logging as
+    # runtime/compute/sched-io; its max_workers is its own, on top of the first's
+    io = factory.scheduler(rt, "io")
 ```
 
 ```yaml
@@ -623,6 +624,9 @@ runtime:
       idle_timeout: 1m
     pool:
       limit: 16
+  io:
+    scheduler:
+      max_workers: 2
 ```
 
 | Key | Default | Meaning |
@@ -632,15 +636,16 @@ runtime:
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
 | `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
-| `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `sync_slots`, `async_slots`, `idle_timeout`, `ready_timeout`, and a subclass's own; a float one in seconds or a duration |
+| `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `sync_slots`, `async_slots`, `idle_timeout`, `ready_timeout`, and a subclass's own, which may not be named `kind`; one annotated `float` in seconds or a duration |
 | `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
   `default`, which has the defaults when the section leaves it out
-- `Factory.runtime(name, policy)` gives a runtime not started, which makes
-  `Factory.scheduler(rt, name, policy)` its spawner as it starts. `Factory.scheduler()` makes one
-  on a running runtime, and `Factory.pool(spawner, name)` a `Pool` in front of any spawner. The
+- `Factory.runtime(name, policy)` gives a runtime not started, which makes a `Scheduler` named
+  `sched` its spawner as it starts. `Factory.scheduler(rt, name, policy)` makes another on a
+  running runtime, named `sched-<name>`, and `Factory.pool(spawner, name)` a `Pool` in front of
+  any spawner. Each scheduler has its own `max_workers`. The
   `policy` given, `SchedulerPolicy()` unless told, has the entry's `scheduler` fields set on it,
   so a policy of an application's own class keeps that class
 - `Factory.runtime_config(name)` and `Factory.scheduler_config(name, policy)` give what those are
@@ -653,8 +658,8 @@ runtime:
   through `appinfra.config.Config` (an App's, `Config.from_path()`, `Config.from_spec()`), which
   applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/infra.yaml`
   declares a `default` runtime with every key but the policy's fields and `pool`, so
-  `INFRA_RUNTIME_DEFAULT_...` works there out of the box; `max_workers`' default depends on the
-  machine, so a policy field is declared by the application that sets it
+  `INFRA_RUNTIME_DEFAULT_...` works there out of the box; a policy field's default is the policy
+  class's, so the application that overrides one declares it in its own config
 - `rt.config` is what a runtime was configured with. An application that also uses
   `appinfra.config.Config` imports it under another name: `from appinfra.runtime import Config as
   RuntimeConfig`

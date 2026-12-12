@@ -53,6 +53,9 @@ class TestScheduler:
         with factory.runtime() as rt:
             other = factory.scheduler(rt, "threaded")
             assert other is not rt.spawner and other.kind is TaskKind.THREAD
+            # Named for its entry: its log is not the runtime's own scheduler's
+            assert rt.spawner is not None and rt.spawner.name == "sched"
+            assert other.name == "sched-threaded"
             assert other.spawn(os.getpid).wait(DUE) != os.getpid()
 
 

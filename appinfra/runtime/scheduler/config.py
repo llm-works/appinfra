@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
-from typing import Any, get_type_hints
+from typing import Any
 
 from ..config import _check_keys, _seconds
 from ..core.task import TaskKind
@@ -44,28 +44,43 @@ class Config:
         """The config a section gives: ``kind`` (loop, thread or process), and
         *policy* with the section's values of its fields set on it. A policy of
         an application's own class keeps its class, its own fields read too; a
-        float field takes seconds or a duration such as "2s".
+        field annotated float takes seconds or a duration such as "2s".
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
+            TypeError: If *policy* has a field named kind, the section's key
+                for the scheduler's own.
         """
         known = {f.name for f in fields(policy)}
+        if "kind" in known:
+            raise TypeError(
+                f"{type(policy).__name__} has a field named kind, which the "
+                "scheduler section keeps for the scheduler's kind"
+            )
         _check_keys("runtime scheduler", section, known | {"kind"})
-        kind = section.get("kind", TaskKind.LOOP.value)
-        if kind not in _KINDS:
-            raise ValueError(f"kind must be one of {list(_KINDS)}, not {kind!r}")
+        kind = _kind(section.get("kind", TaskKind.LOOP))
         values = _policy_values(policy, section, known)
-        return cls(kind=TaskKind(kind), policy=_with(policy, values))
+        return cls(kind=kind, policy=_with(policy, values))
+
+
+def _kind(value: Any) -> TaskKind:
+    """*value*, a TaskKind or its value, as that TaskKind."""
+    try:
+        return TaskKind(value)
+    except ValueError:
+        raise ValueError(f"kind must be one of {list(_KINDS)}, not {value!r}") from None
 
 
 def _policy_values(
     policy: Policy, section: Mapping[str, Any], known: set[str]
 ) -> dict[str, Any]:
     """The values *section* gives *policy*'s fields; a float one in seconds."""
-    hints = get_type_hints(type(policy))
+    # The annotation as written, never evaluated: a string under postponed
+    # annotations may name a type its module's globals do not have
+    floats = {f.name for f in fields(policy) if f.type in (float, "float")}
     values = {name: section[name] for name in known if name in section}
     for name, value in values.items():
-        if hints.get(name) is float:
+        if name in floats:
             values[name] = _seconds(name, value)
     return values
 

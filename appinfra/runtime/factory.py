@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..log import Logger, LoggerFactory
-from .config import Config, _check_keys
+from .config import Config, _check_keys, _check_mapping, _subsection
 from .core.runtime import Runtime
 from .core.task import Spawner, Target
 from .pool import Pool
@@ -32,7 +32,8 @@ class Factory:
     """Makes what a runtime section describes, by name. Each <name> in it
     holds the fields of a Config, under ``scheduler`` those of a
     SchedulerConfig, and under ``pool`` a Pool's ``limit``; a key left out
-    keeps its default. The default name needs no entry.
+    keeps its default, but for the limit, which has none. The default name
+    needs no entry.
 
     runtime() gives a runtime that starts with a Scheduler of its own for its
     spawner; its default_target is SCHED unless the entry sets one.
@@ -75,18 +76,20 @@ class Factory:
         """The config of the Scheduler named *name*: *policy*, of a class of
         the application's own say, with the section's fields set on it, as
         SchedulerConfig.from_config() does. Raises as runtime_config()."""
-        section = self._entry(name).get(SCHEDULER) or _NO_CONFIG
+        section = _subsection(self._entry(name), SCHEDULER)
         return SchedulerConfig.from_config(section, policy)
 
     def runtime(
         self, name: str = DEFAULT, policy: SchedulerPolicy = DEFAULT_POLICY
     ) -> Runtime:
         """A runtime, not started, configured as the one named *name*. As it
-        starts, it makes scheduler(rt, name, policy) its spawner.
+        starts, it makes its spawner: a Scheduler named sched, configured as
+        scheduler_config(name, policy) gives it.
 
         It logs as runtime, or runtime/<name>. Raises as runtime_config()."""
         config = self.runtime_config(name)
-        spawner = functools.partial(_scheduler, self.scheduler_config(name, policy))
+        sched = self.scheduler_config(name, policy)
+        spawner = functools.partial(_scheduler, sched, "sched")
         tags = ["runtime"] if name == DEFAULT else ["runtime", name]
         lg = LoggerFactory.derive(self._lg, tags)
         return Runtime(lg, config, spawner=spawner)
@@ -94,9 +97,9 @@ class Factory:
     def scheduler(
         self, rt: Runtime, name: str = DEFAULT, policy: SchedulerPolicy = DEFAULT_POLICY
     ) -> Scheduler:
-        """A Scheduler on the running *rt*, configured as scheduler_config()
-        gives it; raises as that, and as Scheduler()."""
-        return _scheduler(self.scheduler_config(name, policy), rt)
+        """A Scheduler named sched-<name> on the running *rt*, configured as
+        scheduler_config() gives it; raises as that, and as Scheduler()."""
+        return _scheduler(self.scheduler_config(name, policy), f"sched-{name}", rt)
 
     def pool(self, spawner: Spawner, name: str = DEFAULT) -> Pool:
         """A Pool in front of *spawner*, with the limit of the one named *name*.
@@ -106,14 +109,14 @@ class Factory:
                 no pool limit.
             ValueError: If the pool's section is invalid.
         """
-        section = self._entry(name).get(POOL) or _NO_CONFIG
+        section = _subsection(self._entry(name), POOL)
         _check_keys("runtime pool", section, {"limit"})
         if "limit" not in section:
             raise KeyError(f"no pool limit in the section for {name!r}")
-        limit = section["limit"]
-        if type(limit) is not int:
-            raise ValueError(f"pool limit must be an int, not {limit!r}")
-        return Pool(spawner, limit)
+        try:
+            return Pool(spawner, section["limit"])
+        except TypeError as e:  # a value read, not a call: as any invalid one
+            raise ValueError(f"pool {e}") from e
 
     def _entry(self, name: str) -> Mapping[str, Any]:
         """The section's entry named *name*; KeyError as runtime_config()."""
@@ -122,9 +125,11 @@ class Factory:
                 return _NO_CONFIG
             known = ", ".join(repr(k) for k in sorted(self._section)) or "none"
             raise KeyError(f"no runtime {name!r} in the section; it has {known}")
-        return self._section[name] or _NO_CONFIG
+        entry: Mapping[str, Any] = _subsection(self._section, name)
+        _check_mapping(f"runtime {name!r}", entry)
+        return entry
 
 
-def _scheduler(config: SchedulerConfig, rt: Runtime) -> Scheduler:
-    """A Scheduler on the running *rt*, as *config* says."""
-    return Scheduler(rt, config.policy, kind=config.kind)
+def _scheduler(config: SchedulerConfig, name: str, rt: Runtime) -> Scheduler:
+    """A Scheduler named *name* on the running *rt*, as *config* says."""
+    return Scheduler(rt, config.policy, name=name, kind=config.kind)

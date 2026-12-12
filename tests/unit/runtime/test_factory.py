@@ -135,3 +135,34 @@ class TestPool:
         factory = Factory(MagicMock(), {"x": {"pool": section}})
         with pytest.raises(ValueError, match="pool"):
             factory.pool(MagicMock(), "x")
+
+
+def read(factory: Factory, what: str) -> object:
+    """What *factory* makes of its entry "x": the config, or the pool."""
+    if what == "pool":
+        return factory.pool(MagicMock(), "x")
+    return getattr(factory, f"{what}_config")("x")
+
+
+class TestNotAMapping:
+    @pytest.mark.parametrize(
+        ("entry", "what"),
+        [
+            (5, "runtime"),
+            ({"process": []}, "runtime"),
+            ({"scheduler": "thread"}, "scheduler"),
+            ({"scheduler": 0}, "scheduler"),
+            ({"pool": 16}, "pool"),
+        ],
+    )
+    def test_it_is_refused(self, entry: object, what: str) -> None:
+        with pytest.raises(ValueError, match="must be a mapping"):
+            read(Factory(MagicMock(), {"x": entry}), what)
+
+    @pytest.mark.parametrize("what", ["runtime", "scheduler"])
+    def test_none_is_an_empty_one(self, what: str) -> None:
+        """A key with no value in YAML."""
+        entries = {"x": {"process": None, "scheduler": None}}
+        assert read(Factory(MagicMock(), entries), what) == read(
+            Factory(MagicMock(), {"x": None}), what
+        )

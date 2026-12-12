@@ -45,6 +45,11 @@ class TestFromConfig:
     def test_the_kind_is_read_by_its_value(self, kind: TaskKind) -> None:
         assert SchedulerConfig.from_config({"kind": kind.value}).kind is kind
 
+    @pytest.mark.parametrize("kind", list(TaskKind))
+    def test_the_kind_is_read_as_a_member_too(self, kind: TaskKind) -> None:
+        """A section made in code, as default_target takes a Target."""
+        assert SchedulerConfig.from_config({"kind": kind}).kind is kind
+
     def test_the_policys_fields_are_read(self) -> None:
         section = {"max_workers": 4, "min_workers": 0, "idle_timeout": "1m30s"}
         policy = SchedulerConfig.from_config(section).policy
@@ -55,6 +60,31 @@ class TestFromConfig:
         section = {"burst": 3, "grace": "500ms", "sync_slots": 2}
         policy = SchedulerConfig.from_config(section, OwnPolicy()).policy
         assert policy == OwnPolicy(burst=3, grace=0.5, sync_slots=2)
+
+    def test_a_policy_with_a_field_of_a_local_type_is_read(self) -> None:
+        """Its annotations, strings that name a class only the function has,
+        are never evaluated."""
+
+        class Local:
+            pass
+
+        @dataclasses.dataclass(frozen=True)
+        class LocalPolicy(SchedulerPolicy):
+            tag: Local | None = None
+
+        section = {"idle_timeout": "2s"}
+        policy = SchedulerConfig.from_config(section, LocalPolicy()).policy
+        assert policy == LocalPolicy(idle_timeout=2.0)
+
+    def test_a_policy_with_a_field_named_kind_is_refused(self) -> None:
+        """The section's kind is the scheduler's: one key would set both."""
+
+        @dataclasses.dataclass(frozen=True)
+        class KindPolicy(SchedulerPolicy):
+            kind: str = "fast"
+
+        with pytest.raises(TypeError, match="field named kind"):
+            SchedulerConfig.from_config({}, KindPolicy())
 
     def test_the_policy_given_keeps_what_the_section_leaves_out(self) -> None:
         given = SchedulerPolicy(max_workers=6, async_slots=10)
