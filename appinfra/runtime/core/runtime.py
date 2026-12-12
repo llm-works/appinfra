@@ -30,6 +30,7 @@ from ..chan import Chan
 from ..chan.link import Answer, Ask, describe
 from ..chan.waiter import check_off_io
 from ..config import DEFAULT_CONFIG, Config
+from ..errors import NotRunningError
 from ..io import IO
 from ..scope import Scope
 from ..stop import StopSignal
@@ -87,7 +88,7 @@ class Runtime(_Runtime):
         self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
         # True from start() until the spawner is set, and for good if making it
-        # fails: SCHED is refused meanwhile (_placer checks _closing first)
+        # fails: SCHED is refused meanwhile (_placer checks _closing too)
         self._making = False
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
@@ -193,20 +194,23 @@ class Runtime(_Runtime):
         return placer._spawn_for(*call)
 
     def _placer(self, target: Target) -> Scheduler | None:
-        """The runtime's spawner, if a task with *target* is its to place;
-        ValueError for SCHED without one, RuntimeError while it is made."""
+        """The runtime's spawner for a SCHED task, None for any other: a
+        SCHED one never runs here. ValueError without a spawner function,
+        RuntimeError while the spawner is made, NotRunningError without it."""
         if target is not Target.SCHED:
             return None
         if self._make_spawner is None:
             raise sched_refused()
-        if self._closing and self._spawner is None:  # never made: not running
-            return None
-        if self._making:
+        spawner = self._spawner
+        if spawner is not None:
+            return spawner
+        if self._making and not self._closing:
             raise RuntimeError(
                 "the runtime's spawner is still being made: "
                 "spawn with Target.LOCAL or ISOLATED"
             )
-        return self._spawner
+        # Not started, or shut down as making it failed
+        raise NotRunningError("runtime is not running")
 
     def _task_for(
         self,

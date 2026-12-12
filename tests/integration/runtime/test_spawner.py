@@ -546,6 +546,27 @@ class TestMade:
                 rt.start()
         assert len(seen) == 1 and "still being made" in seen[0], seen
 
+    def test_sched_asked_for_as_it_starts_is_refused(self) -> None:
+        """Placed before the start, admitted after: never run here."""
+        placer, seen = Runtime._placer, list[str]()
+        rt = Runtime(quiet_lg(), spawner=make_spawner)
+
+        def starting(runtime: Runtime, target: Target) -> Scheduler | None:
+            placed = placer(runtime, target)
+            if not seen:
+                seen.append("placed")
+                runtime.start()  # between the placing and the admission
+            return placed
+
+        try:
+            with mock.patch.object(Runtime, "_placer", autospec=True) as patched:
+                patched.side_effect = starting
+                with pytest.raises(NotRunningError):
+                    rt.spawn(where, target=Target.SCHED).wait(DUE)
+        finally:
+            rt.shutdown()
+        assert seen == []  # refused as it was placed: the start never came
+
     def test_one_that_raises_fails_the_start_on_a_loop(self) -> None:
         def make(rt: Runtime) -> Scheduler:
             raise ValueError("no spawner")
