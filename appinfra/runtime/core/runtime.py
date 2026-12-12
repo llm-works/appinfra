@@ -140,7 +140,7 @@ class Runtime(_Runtime):
     def _checked(self, made: object) -> Scheduler:
         """*made*, what the spawner function returned, if it is a Scheduler of
         this runtime."""
-        # Not a Pool, whose spawn() waits, nor a Scope, whose spawns come back here
+        # A Scheduler alone places a task: a Pool or a Scope only passes it on
         if not _is_scheduler(made):
             raise TypeError(f"spawner must return a Scheduler, not {made!r}")
         if made._rt is not self:

@@ -713,7 +713,7 @@ class _Runtime:
 
     def _cancel(self, t: _Task) -> None:
         """Task.cancel(): set *t*'s stop and cancel its call. One still
-        pending ends at once."""
+        pending is discarded, without waiting for a slot."""
         if self._end_pending([t]):
             return
         t.cancel()
@@ -721,7 +721,7 @@ class _Runtime:
     def _kill(self, t: _Task) -> None:
         """Task.kill(): hard-stop *t*. One still running the config's
         kill_timeout later is lost; a thread, which nothing ends, at once. One
-        still pending ends at once."""
+        still pending is discarded, without waiting for a slot."""
         if self._end_pending([t]):
             return
         t.hard_stop()

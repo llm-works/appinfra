@@ -405,8 +405,10 @@ so its plain `await jobs.arecv()` ends all the same.
 
 - `set()` ends the waits on the signal and does nothing else. `cancel()` is what stops a task,
   and a `Scope` what stops several together
-- a task pending for a slot, in a `Pool` or a `Group` with a limit, ends at once, without its call,
-  as `cancel()`, `kill()`, `flush()` or `shutdown()` stops it
+- a task pending for a slot, in a `Pool` or a `Group` with a limit, ends without its call and
+  without waiting for a slot, as `cancel()`, `kill()`, `flush()` or `shutdown()` stops it: a
+  thread or process task before the call returns, a loop, remote or scheduler task on its next
+  loop or io turn
 - a wait for a task: `join(stop=)` ends with the stop given, and the task runs on. `wait()` takes
   no `stop=`: its `StoppedError` says the task waited for was stopped. `await t` and `ajoin()`
   take none either; in a loop task, its own stop cancels them at the `await`. `Group.wait()`
@@ -1081,10 +1083,10 @@ def serve(listener: Listener) -> None:
   those the main runtime spawns for it included
 - a `Pool` bounds a scope from in front of it, `Pool(scope, 8).spawn(handle, conn)`, or from below
   it, `Scope(pool)`, where one pool can bound several scopes. A task past the limit is in the
-  scope as it is spawned, pending; the close cancels it with the rest, and it ends at once,
-  whoever holds the slots. Either way the pool bounds what is handed to it: what the tasks
-  spawn through `this_task()` is in the scope, and takes no slot. A `scope.spawn()` from one of
-  its tasks goes through the pool, as from anywhere
+  scope as it is spawned, pending; the close cancels it with the rest, and it ends without
+  waiting for a slot, whoever holds the slots. Either way the pool bounds what is handed to it:
+  what the tasks spawn through `this_task()` is in the scope, and takes no slot. A
+  `scope.spawn()` from one of its tasks goes through the pool, as from anywhere
 - a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
   task cannot wait for itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
@@ -1130,8 +1132,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   `limit` tasks run, the task is pending: made and registered with the runtime, launched in
   spawn order as a slot frees. It is [placed](#the-task-handle) once launched: `wait_accepted()`
   waits for its slot
-- a pending task that is cancelled or killed ends at once, without its call, and so does one
-  `flush()` or `shutdown()` stops. It takes no slot
+- a pending task that is cancelled or killed ends without its call and without waiting for a
+  slot, and so does one `flush()` or `shutdown()` stops: a thread or process task before the
+  call returns, a loop, remote or scheduler task on its next loop or io turn. It takes no slot
 - a task whose launch fails, as a thread that cannot start, ends with the error, and `wait()`
   raises it, with a slot free at the spawn or not: `spawn()` raises only what the spawner raises
   before the task is registered

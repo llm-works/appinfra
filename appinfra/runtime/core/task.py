@@ -426,8 +426,8 @@ class Task:
         """Set the task's stop and, on the loop, cancel it; returns at once.
 
         A task on a thread sees its stop and returns; one pending for a slot
-        ends at once, without its call. Returns the task, to wait for what
-        was cancelled: ``task.cancel().join(5)``.
+        ends without its call and without waiting for a slot. Returns the
+        task, to wait for what was cancelled: ``task.cancel().join(5)``.
         """
         self._rt._cancel(self._t)
         return self

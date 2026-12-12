@@ -29,6 +29,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
+from appinfra.runtime.pool import _COMPACT_MIN
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 
@@ -188,6 +189,41 @@ class TestPending:
         with pytest.raises(StoppedError):
             task.wait(DUE)
         assert first.alive() and not task.lost
+        after = pool.spawn(double, 21)
+        first.cancel()
+        assert after.wait(DUE) == 42
+        assert not called.is_set()
+
+    def test_cancelled_ones_are_not_kept_while_the_slots_are_held(
+        self, rt: Runtime
+    ) -> None:
+        """A pending task cancelled is dropped from the pool's queue before a
+        slot frees; the live ones keep their place."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        for _ in range(1000):
+            pool.spawn(double, 1).cancel()
+        assert len(pool._pending) <= _COMPACT_MIN  # Private
+        after = pool.spawn(double, 21)
+        first.cancel()
+        assert after.wait(DUE) == 42
+
+    def test_a_cancelled_coroutine_ends_without_its_call_and_takes_no_slot(
+        self, rt: Runtime
+    ) -> None:
+        """A loop task ends on the loop's next turn, not before cancel() returns."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        called = threading.Event()
+
+        async def sets() -> None:
+            called.set()
+
+        task = pool.spawn(sets).cancel()
+        assert task.join(DUE)
+        with pytest.raises(StoppedError):
+            task.wait(0)
+        assert first.alive()
         after = pool.spawn(double, 21)
         first.cancel()
         assert after.wait(DUE) == 42

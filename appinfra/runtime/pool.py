@@ -16,14 +16,17 @@ from .chan import Chan
 from .core.gate import gated, ungated
 from .core.task import Spawner, SpawnsFor, Target, Task, TaskContext, TaskDone
 
+# The fewest pending entries at which the ended ones are dropped
+_COMPACT_MIN = 64
+
 
 class Pool:
     """At most *limit* of the tasks spawned through it run at once. spawn()
     never waits: a task past the limit is pending, and launched in spawn
     order as a slot frees. The task is the spawner's, returned unchanged; it
     holds its slot until it has ended, however it ends, a lost one until its
-    function returns. A pending task that is cancelled or killed ends at
-    once, without its call.
+    function returns. A pending task that is cancelled or killed ends
+    without its call and without waiting for a slot.
 
     Example:
         pool = Pool(this_task(), limit=8)
@@ -43,6 +46,8 @@ class Pool:
         self._pending: collections.deque[tuple[Task, Callable[[], None]]] = (
             collections.deque()
         )
+        # The length at which ended ones are dropped from _pending
+        self._compact_at = _COMPACT_MIN
         self._returned = 0  # slots given back, not yet passed on
         self._passing = False  # a thread passes them on
 
@@ -102,9 +107,18 @@ class Pool:
             if now:
                 self._free -= 1
             else:
+                self._compact()
                 self._pending.append((task, go))
         if now:
             self._run(task, go)
+
+    def _compact(self) -> None:
+        """Under the lock: drop the pending tasks that have ended, as a cancel
+        ends them, once there are enough; amortized O(1) per append."""
+        if len(self._pending) < self._compact_at:
+            return
+        self._pending = collections.deque(e for e in self._pending if e[0].alive())
+        self._compact_at = max(_COMPACT_MIN, 2 * len(self._pending))
 
     def _run(self, task: Task, go: Callable[[], None]) -> None:
         """Launch *task*, which holds a slot. Not at its end: a lost task
