@@ -908,6 +908,26 @@ class TestReadyDeadline:
         clock[0] += 1.0
         assert sched.join(DUE / 2)
 
+    def test_a_drain_never_quiet_kills_one_not_ready_all_the_same(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Events from the workers still serving keep its every receive short
+        of a timeout: an event handled is followed by the judging too."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        hung: Chan[None] = Chan(None)
+        sched = DeafWorkers(rt, policy, hung)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        # Private: its receive never times out, as if events kept coming
+        monkeypatch.setattr(dispatcher, "_soonest_ready", lambda: None)
+        sched.spawn(pid)
+        hung.recv(timeout=DUE)  # worker 1 is in its start
+        sched.cancel()
+        until(lambda: dispatcher.down)  # stopped serving: the drain is next
+        clock[0] += 1.0
+        dispatcher._events.send((dispatcher_module._WAKE,), timeout=0)  # Private
+        assert sched.join(DUE / 2)
+
     def test_a_failed_drain_kills_one_not_ready_rather_than_join_it(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:

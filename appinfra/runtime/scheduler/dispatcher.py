@@ -372,7 +372,7 @@ class Dispatcher:
         with *stop* set hands out no job."""
         if event is not None:
             self._handle(event, stop)
-        self._kill_late(stop)
+        self._kill_late(lambda queued: self._handle(queued, stop), draining=False)
         self._retire()
         self._publish(self._loaded())
 
@@ -398,9 +398,11 @@ class Dispatcher:
         now = _now()
         return [w for w in self._unready() if now >= self._deadline(w)]
 
-    def _kill_late(self, stop: StopSignal) -> None:
-        """Kill each worker past its ready deadline: its end fails its jobs with
-        the deadline's error, and is counted as _count_unready() says."""
+    def _kill_late(self, handle: Callable[[Any], None], *, draining: bool) -> None:
+        """Kill each worker past its ready deadline, the events queued handled
+        first with *handle*: its end fails its jobs with the deadline's error,
+        and is counted as _count_unready() says. Serving, not once shut down:
+        the drain then does it, *draining*."""
         late = self._late()
         if not late:
             return
@@ -411,8 +413,8 @@ class Dispatcher:
                 event = self._events.recv(timeout=0)
             except (ClosedError, TimeoutError):
                 break
-            self._handle(event, stop)
-        if not self.down:
+            handle(event)
+        if draining or not self.down:
             # Only those late before: one late since may have a READY queued
             # meanwhile, which the next turn hears first
             unready = self._unready()
@@ -471,6 +473,7 @@ class Dispatcher:
                     self._kill_overdue(self._late())
                     continue
                 self._on(event)
+                self._kill_late(self._on, draining=True)  # through a steady flow too
                 self._publish(self._loaded())
         except Exception as e:
             self._drain_failed(e)
@@ -489,6 +492,7 @@ class Dispatcher:
                     self._kill_overdue(self._late())
                     continue
                 self._on(event)
+                self._kill_late(self._on, draining=True)  # through a steady flow too
                 self._publish(self._loaded())
         except Exception as e:
             self._drain_failed(e)
