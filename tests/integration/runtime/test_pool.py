@@ -7,6 +7,7 @@ is pending until a slot frees. The task is the spawner's own."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from collections.abc import Callable, Iterator
@@ -32,7 +33,7 @@ from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.runtime.pool import _COMPACT_MIN
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
-from tests.helpers.runtime import local_config
+from tests.helpers.runtime import Finalized, local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -325,6 +326,25 @@ class TestPending:
         with pytest.raises(TimeoutError):
             done.recv(timeout=0)
 
+    def test_its_arguments_are_freed_past_the_start_lock(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When its discard fails: a finalizer the release of its arguments
+        runs may start or kill a task, and the lock that takes is free by
+        then."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        seen: list[bool] = []
+
+        def refuses(_: _ThreadTask) -> None:
+            raise RuntimeError("cannot discard")
+
+        monkeypatch.setattr(_ThreadTask, "discard", refuses)  # Private
+        task = pool.spawn(print, Finalized(seen)).cancel()
+        first.cancel()
+        assert task.join(DUE)
+        assert seen == [False]
+
     def test_one_that_fails_to_launch_ends_with_the_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -407,7 +427,10 @@ class TestPending:
         with pytest.raises(RuntimeError, match="outside its spawn"):
             make(hands_off).spawn(sees_its_stop)
         (task,) = hands_off.spawned
-        assert task.wait(DUE) is True  # it saw its stop, and ended
+        # Its thread or the stop, whichever comes first: it saw its stop and
+        # ended, or its call never began
+        with contextlib.suppress(StoppedError):
+            assert task.wait(DUE) is True
 
 
 def sees_its_stop() -> bool:

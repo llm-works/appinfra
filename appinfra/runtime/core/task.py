@@ -696,13 +696,19 @@ class _Task(ABC):
         """The runner starts the call: its function and arguments, taken from
         here. None if its stop came first: the call never begins, and the
         task has ended as stopped, here or by a kill."""
+        # The old values are held in locals and any tuple is built past the
+        # lock: a finalizer that runs under it and starts or kills a task
+        # deadlocks every task start in the process
         with _STARTING:
             fn, args = self._fn, self._args
-            if fn is not _no_call and not self.stop.is_set():
-                assert fn is not None, "a task's function is called once"
+            begins = fn is not _no_call and not self.stop.is_set()
+            if begins:
                 self._fn, self._args = None, ()
-                return fn, args
-            self._fn, self._args = _no_call, ()
+            else:
+                self._fn, self._args = _no_call, ()
+        if begins:
+            assert fn is not None, "a task's function is called once"
+            return fn, args
         if fn is not _no_call:  # not a kill's: end it here
             self._called_off()
         return None
@@ -714,10 +720,11 @@ class _Task(ABC):
         if not self.claims_start:
             return False
         with _STARTING:
-            fn = self._fn
+            fn, args = self._fn, self._args  # freed past the lock
             if fn is None:
                 return False
             self._fn, self._args = _no_call, ()
+        del args
         if fn is not _no_call:  # before its runner: the kill ends it
             self._called_off()
         return True
@@ -726,9 +733,11 @@ class _Task(ABC):
         """Claim that the call never begins, for a caller that then ends the
         task: False if a kill or the runner ended it first."""
         with _STARTING:
-            if self._fn is _no_call:
+            fn, args = self._fn, self._args  # freed past the lock
+            if fn is _no_call:
                 return False
             self._fn, self._args = _no_call, ()
+        del fn, args
         return True
 
     def _called_off(self) -> None:

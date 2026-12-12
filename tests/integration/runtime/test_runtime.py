@@ -470,6 +470,23 @@ class TestThreadTask:
         with pytest.raises(ValueError, match="boom"):
             rt.spawn(_boom).wait(timeout=5.0)
 
+    def test_the_failure_it_keeps_holds_nothing_of_the_call(self, rt):
+        """The failure's traceback reaches the runner's frame through its
+        callee's: with the task still held, an argument the callee let go of
+        is freed."""
+
+        def drops(held: _Held) -> None:
+            del held
+            raise ValueError("boom")
+
+        held = _Held()
+        freed = weakref.ref(held)
+        t = rt.spawn(drops, held)
+        del held
+        with pytest.raises(ValueError, match="boom"):
+            t.wait(timeout=5.0)
+        assert _wait_until(lambda: freed() is None)
+
     def test_an_ended_task_is_collected_before_its_thread_finishes(
         self, rt, monkeypatch
     ):

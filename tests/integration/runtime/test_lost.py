@@ -36,7 +36,7 @@ from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
 from tests.helpers.lg import quiet_lg
-from tests.helpers.runtime import local_config
+from tests.helpers.runtime import Finalized, local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -599,12 +599,16 @@ class TestATaskKilledBeforeItsCallBegins:
 
     def test_a_thread_task_its_thread_has_not_started_yet(self, rt: Runtime) -> None:
         reached, release, fn = threading.Event(), threading.Event(), Called()
+        ran = threading.Event()
         run = _ThreadTask._run
 
         def held(task: _ThreadTask) -> None:
             reached.set()
             release.wait(DUE)
-            run(task)
+            try:
+                run(task)
+            finally:
+                ran.set()
 
         with pytest.MonkeyPatch.context() as patch:
             # Private: the thread's start, held before its call can begin
@@ -618,18 +622,45 @@ class TestATaskKilledBeforeItsCallBegins:
                 assert not task.lost
             finally:
                 release.set()
+        # The kill ended it: the runner, released, must still not call it
+        assert ran.wait(DUE)
         assert task.join(DUE)
         assert not fn.called.is_set()
         rt.lg.warning.assert_not_called()
 
+    def test_its_arguments_are_freed_past_the_start_lock(self, rt: Runtime) -> None:
+        """A finalizer the kill's release of the arguments runs may start or
+        kill a task: the lock that takes is free by then."""
+        reached, release, seen = threading.Event(), threading.Event(), []
+        run = _ThreadTask._run
+
+        def held(task: _ThreadTask) -> None:
+            reached.set()
+            release.wait(DUE)
+            run(task)
+
+        with pytest.MonkeyPatch.context() as patch:
+            # Private: the thread's start, held before its call can begin
+            patch.setattr(_ThreadTask, "_run", held)
+            task = rt.spawn(print, Finalized(seen))
+            assert reached.wait(DUE)
+            try:
+                task.kill()
+            finally:
+                release.set()
+        assert seen == [False]
+
     def test_a_process_task_its_child_has_not_started_yet(self, rt: Runtime) -> None:
-        reached, release = threading.Event(), threading.Event()
+        reached, release, ran = threading.Event(), threading.Event(), threading.Event()
         start = _ProcessTask._start
 
         def held(task: _ProcessTask) -> None:
             reached.set()
             release.wait(DUE)
-            start(task)
+            try:
+                start(task)
+            finally:
+                ran.set()
 
         with pytest.MonkeyPatch.context() as patch:
             # Private: the thread that starts the child, held before it does
@@ -643,6 +674,8 @@ class TestATaskKilledBeforeItsCallBegins:
                 assert not task.lost
             finally:
                 release.set()
+        # The kill ended it: the starter, released, must still start no child
+        assert ran.wait(DUE)
         assert task.join(DUE)
         rt.lg.warning.assert_not_called()
 

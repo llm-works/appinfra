@@ -60,6 +60,7 @@ class _ThreadTask(_Task):
             call = self._start_call()
             if call is not None:  # else its stop came first: it has ended
                 fn, args = call
+                del call  # the finally can't: unbound if _start_call() raised
                 try:
                     self.result = fn(*args)
                 except BaseException as e:
