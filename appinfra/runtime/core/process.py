@@ -174,9 +174,8 @@ class _ProcessTask(_Task):
 
     def discard(self) -> None:
         """_Task.discard(): end here, with neither starter nor child."""
-        if self._start_call():  # its stop is set: no call; True unless a kill ended it
-            self.stopped = True
-            self._complete()
+        call = self._start_call()  # its stop is set: it ends, without its call
+        assert call is None, "discard() is for a task whose stop is set"
 
     def _called_off(self) -> None:
         """_Task._called_off(): ended as stopped, with neither child nor link."""
@@ -243,14 +242,13 @@ class _ProcessTask(_Task):
 
     def _start(self) -> None:
         """The starting thread: start the child, unless the stop was set first."""
+        # Outside the try: its stop came first, and it has ended, once
+        call = self._start_call()
+        if call is None:
+            return
         try:
-            call = self._start_call()
-            if isinstance(call, tuple):
-                self._start_child(*call)
-                return  # rt-io ends the task
-            if not call:  # a kill came first, and has ended the task
-                return
-            self.stopped = True
+            self._start_child(*call)
+            return  # rt-io ends the task
         except BaseException as e:
             self._raised(e)
         self._complete()

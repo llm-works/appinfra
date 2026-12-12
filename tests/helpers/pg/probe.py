@@ -19,13 +19,17 @@ from typing import TypedDict
 from urllib.parse import urlparse
 
 import pytest
-import sqlalchemy_utils
 
 from appinfra.config import Config
+from appinfra.db.pg import PG
 from appinfra.envelope import Envelope
+from appinfra.log import LogConfig, LoggerFactory
 
 PG_SKIP_REASON = "pg-unavailable"
 REQUIRE_PG_MARKER = "require_pg"
+
+# The logger of the PG that creates the test database, for that moment only
+_SETUP_LG = "/test-pg-setup"
 
 # Default endpoint used when neither etc/pg.yaml nor INFRA_PGSERVER_* env vars
 # are present. Matches the canonical port in etc/pg.yaml so a fresh checkout
@@ -111,24 +115,23 @@ def ensure_test_database() -> str | None:
     if infra_yaml is None:
         return None
     try:
-        url = _unittest_url(infra_yaml)
-        if url:
-            create_if_missing(url)
+        section = Config(str(infra_yaml)).get("dbs.unittest")
+        if section:
+            _create_through_pg(section)
     except Exception as e:
         return repr(e)
     return None
 
 
-def create_if_missing(url: str) -> None:
-    """Create the database of *url* unless it exists; one made meanwhile by
-    another session is no failure."""
-    if sqlalchemy_utils.database_exists(url):
-        return
+def _create_through_pg(section: object) -> None:
+    """Build *section*'s PG, which creates its missing database as the
+    section says, and let it go."""
+    # A name of its own, destroyed after: tests create and destroy the root
+    lg = LoggerFactory.create(_SETUP_LG, LogConfig.from_params(level="warning"))
     try:
-        sqlalchemy_utils.create_database(url)
-    except Exception:
-        if not sqlalchemy_utils.database_exists(url):
-            raise
+        PG(lg, section).dispose()
+    finally:
+        LoggerFactory.destroy(_SETUP_LG)
 
 
 def _unittest_url(infra_yaml: Path) -> str | None:

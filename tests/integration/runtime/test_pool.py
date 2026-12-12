@@ -280,7 +280,8 @@ class TestPending:
     def test_one_whose_discard_fails_still_ends_stopped(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """As a stopped loop refuses a task: the runtime ends it itself."""
+        """As a stopped loop refuses a task: the runtime ends it itself, once,
+        a later kill included."""
         pool = Pool(rt, 1)
         first = hold(pool)
         refused: list[int] = []
@@ -291,20 +292,25 @@ class TestPending:
 
         # Before the cancel: it discards the pending task at once
         monkeypatch.setattr(_ThreadTask, "discard", refuses)  # Private
-        task = pool.spawn(double, 21).cancel()
+        done: Chan[TaskDone] = Chan(None)
+        task = pool.spawn(double, 21, done=done).cancel()
         first.cancel()
-        with pytest.raises(StoppedError):
-            task.wait(DUE)
+        assert task.join(DUE)
         assert refused == [task.id]
+        task.kill()
+        assert isinstance(done.recv(timeout=DUE).error, StoppedError)
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
 
     def test_one_that_fails_to_launch_ends_with_the_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Its spawn() has returned: the error ends the task instead, and the
-        slot goes on to the next."""
+        """Its spawn() has returned: the error ends the task instead, once, a
+        later kill included, and the slot goes on to the next."""
         pool = Pool(rt, 1)
         first = hold(pool)
-        task = pool.spawn(double, 21)
+        done: Chan[TaskDone] = Chan(None)
+        task = pool.spawn(double, 21, done=done)
 
         def refuses(_: Any) -> None:
             raise RuntimeError("cannot launch")
@@ -312,8 +318,11 @@ class TestPending:
         launch = rt._launch  # Private: what launches a registered task
         monkeypatch.setattr(rt, "_launch", refuses)
         first.cancel()
-        with pytest.raises(RuntimeError, match="cannot launch"):
-            task.wait(DUE)
+        assert task.join(DUE)
+        task.kill()
+        assert "cannot launch" in str(done.recv(timeout=DUE).error)
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
         monkeypatch.setattr(rt, "_launch", launch)
         assert pool.spawn(double, 4).wait(DUE) == 8
 

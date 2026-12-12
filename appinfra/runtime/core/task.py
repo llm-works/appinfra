@@ -639,7 +639,8 @@ class _Task(ABC):
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
 
-    # The function it calls, None once the call has taken it
+    # The function it calls: None once its call has begun, _no_call once it
+    # never will
     _fn: Callable[..., Any] | None
 
     def __init__(
@@ -654,7 +655,7 @@ class _Task(ABC):
     ) -> None:
         """Initialize task; *on_end* is called once the call has ended."""
         self.id, self.name, self.stop, self._lg = task_id, name, stop, lg
-        # The function and arguments are held until the call takes them (_take_call())
+        # Held until the call takes them: _start_call(), or _take_call()
         self._on_end, self._fn, self._args = on_end, fn, args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
@@ -691,10 +692,10 @@ class _Task(ABC):
         self._fn, self._args = None, ()
         return fn, args
 
-    def _start_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]] | bool:
+    def _start_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]] | None:
         """The runner starts the call: its function and arguments, taken from
-        here. If its stop came first, the call never begins: True if the
-        runner is to end the task as stopped, False if a kill has."""
+        here. None if its stop came first: the call never begins, and the
+        task has ended as stopped, here or by a kill."""
         with _STARTING:
             fn, args = self._fn, self._args
             if fn is not _no_call and not self.stop.is_set():
@@ -702,7 +703,9 @@ class _Task(ABC):
                 self._fn, self._args = None, ()
                 return fn, args
             self._fn, self._args = _no_call, ()
-        return fn is not _no_call
+        if fn is not _no_call:  # not a kill's: end it here
+            self._called_off()
+        return None
 
     def call_off(self) -> bool:
         """A kill, its stop set: end the task as stopped if its call has not
@@ -719,8 +722,14 @@ class _Task(ABC):
             self._called_off()
         return True
 
+    def _never_called(self) -> None:
+        """The task ends without its call, which then never begins: a later
+        kill has nothing to call off."""
+        with _STARTING:
+            self._fn, self._args = _no_call, ()
+
     def _called_off(self) -> None:
-        """call_off() won: end the task as stopped, its call never begun."""
+        """Its stop came before its call: end the task as stopped."""
         self.stopped = True
         self._end()
 

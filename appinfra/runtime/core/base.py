@@ -272,6 +272,7 @@ class _Runtime:
         if error is None:
             self._discard(t)
         else:
+            t._never_called()
             t._raised(error)
             t._end()
         return True
@@ -285,6 +286,7 @@ class _Runtime:
                 "discard of a pending task failed",
                 extra={"task_id": t.id, "exception": e},
             )
+            t._never_called()
             t.stopped = True
             t._end()
 
@@ -686,12 +688,14 @@ class _Runtime:
         return self._block(t, t.ended, timeout, None)
 
     def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
-        """Lose each of *tasks*; returns the first exception one raised, an
-        interrupt from an end function, None if none did."""
+        """Lose each of *tasks*, but end one whose call has not begun as
+        stopped; returns the first exception one raised, an interrupt from an
+        end function, None if none did."""
         interrupt: BaseException | None = None
         for t in tasks:
             try:
-                self._lose(t)
+                if not t.call_off():
+                    self._lose(t)
             except BaseException as e:
                 interrupt = interrupt or e
         return interrupt
@@ -741,10 +745,7 @@ class _Runtime:
     def _lose(self, t: _Task) -> None:
         """Declare *t*, still running after its hard stop, lost: it has ended
         for the runtime, with a TaskLostError, and its call is left running.
-        Not one that ended meanwhile, or is lost already, nor one whose call
-        has not begun: it ends as stopped (_Task.call_off())."""
-        if t.call_off():
-            return
+        Not one that ended meanwhile, or is lost already."""
         with self._lock:
             if self._tasks.pop(t.id, None) is not t:
                 return

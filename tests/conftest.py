@@ -117,10 +117,11 @@ def pytest_configure(config):
     available = probe(host, port)
     if available and not hasattr(config, "workerinput"):
         # Once, before any xdist worker starts: a test that connects to the
-        # test database without creating it then depends on no other test
+        # test database without creating it then depends on no other test.
+        # Without it no PG test can pass: one reason, not each test's error
         error = ensure_test_database()
         if error is not None:
-            print(f"PG test database not created: {error}", file=sys.stderr)
+            pytest.exit(f"PG test database not created: {error}", returncode=1)
     config.stash[PG_STATUS_KEY] = {
         "host": host,
         "port": port,

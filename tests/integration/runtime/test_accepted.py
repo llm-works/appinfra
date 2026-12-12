@@ -44,7 +44,8 @@ def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each child."""
     runtime = Runtime(
         LoggerFactory.create_root(LogConfig.from_params(level="warning")),
-        local_config(),
+        # No test here waits for a kill's loss: its timer is the failure path
+        local_config(kill_timeout=DUE),
     )
     runtime.start()
     yield runtime

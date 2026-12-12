@@ -202,7 +202,7 @@ class _JobTask(_Task):
     def begin(self) -> bool:
         """Settles.begin(): claim the job's start, which a kill then cannot
         call off; False if its stop came first."""
-        return isinstance(self._start_call(), tuple)
+        return self._start_call() is not None
 
     def _called_off(self) -> None:
         """_Task._called_off(): killed before a worker had the job."""

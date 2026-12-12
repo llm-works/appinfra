@@ -179,12 +179,8 @@ class _LoopTask(_Task):
         """On the loop: start the call's coroutine as the asyncio task, unless its
         stop is set already."""
         call = self._start_call()
-        if not isinstance(call, tuple):
-            if call:  # its stop came first
-                self.stopped = True
-                self._ended_on_loop()
-            else:  # a kill came first, and has ended the task
-                self._joined()
+        if call is None:  # its stop came first: it has ended
+            self._joined()
             return
         try:
             fn, args = call

@@ -661,6 +661,9 @@ class TestATaskKilledBeforeItsCallBegins:
             with pytest.raises(StoppedError):
                 task.wait(DUE)
             assert not task.lost
+            # Ended for every waiter alike, though the loop has not run yet
+            assert task.join(0)
+            assert not task.alive()
         finally:
             release.set()
         assert holder.join(DUE)
