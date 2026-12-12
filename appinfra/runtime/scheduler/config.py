@@ -107,15 +107,24 @@ def _members(annotation: Any) -> set[str]:
 
 
 def _named_members(annotation: str) -> set[str]:
-    """The type names in *annotation*: X | Y, Optional[X] or Union[X, Y]."""
-    text = annotation.strip().removeprefix("typing.")
+    """The type names in *annotation*: X | Y, Optional[X] or Union[X, Y], any
+    of them quoted as a postponed annotation keeps it."""
+    text = _unquoted(annotation).removeprefix("typing.")
     for form, extra in (("Optional[", {"None"}), ("Union[", set())):
         if text.startswith(form) and text.endswith("]"):
             # Split at every comma: a nested type's fragments, such as
             # "float]", never match a plain name
             inner = text[len(form) : -1].split(",")
-            return {part.strip() for part in inner} | extra
-    return {part.strip() for part in text.split("|")}
+            return {_unquoted(part) for part in inner} | extra
+    return {_unquoted(part) for part in text.split("|")}
+
+
+def _unquoted(text: str) -> str:
+    """*text* stripped, and without one pair of quotes around it."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1].strip()
+    return text
 
 
 def _with(policy: Policy, values: dict[str, Any]) -> Policy:

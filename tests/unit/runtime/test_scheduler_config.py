@@ -86,6 +86,10 @@ class TestFromConfig:
             "typing.Optional[float]",
             "Union[float, None]",
             "Union[None, float]",
+            # Quoted as written, kept with its quotes under postponed annotations
+            "'float | None'",
+            '"Optional[float]"',
+            "'float' | None",
             # The typing forms an application's own policy may still use
             typing.Optional[float],  # noqa: UP045
             typing.Union[float, None],  # noqa: UP007
@@ -106,7 +110,7 @@ class TestFromConfig:
         policy = SchedulerConfig.from_config(section, policy_class()).policy
         assert policy.grace == seconds  # type: ignore[attr-defined]
 
-    @pytest.mark.parametrize("annotation", [float, "float"])
+    @pytest.mark.parametrize("annotation", [float, "float", "'float'"])
     def test_a_float_field_refuses_none(self, annotation: object) -> None:
         """Only a field that admits None takes it."""
         policy_class = dataclasses.make_dataclass(
