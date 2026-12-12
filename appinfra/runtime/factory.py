@@ -50,7 +50,9 @@ class Factory:
     """
 
     def __init__(self, lg: Logger, runtimes: Mapping[str, Any] = _NO_CONFIG) -> None:
-        """What the section *runtimes* describes, logging to *lg*."""
+        """What the section *runtimes* describes, logging to *lg*; ValueError
+        if it is not a mapping."""
+        _check_mapping("the runtime section", runtimes)
         self._lg = lg
         self._section: Mapping[str, Any] = runtimes
 
@@ -75,7 +77,8 @@ class Factory:
     ) -> SchedulerConfig:
         """The config of the Scheduler named *name*: *policy*, of a class of
         the application's own say, with the section's fields set on it, as
-        SchedulerConfig.from_config() does. Raises as runtime_config()."""
+        SchedulerConfig.from_config() does. Raises as runtime_config() and
+        SchedulerConfig.from_config()."""
         section = _subsection(self._entry(name), SCHEDULER)
         return SchedulerConfig.from_config(section, policy)
 
@@ -86,7 +89,7 @@ class Factory:
         starts, it makes its spawner: a Scheduler named sched, configured as
         scheduler_config(name, policy) gives it.
 
-        It logs as runtime, or runtime/<name>. Raises as runtime_config()."""
+        It logs as runtime, or runtime/<name>. Raises as scheduler_config()."""
         config = self.runtime_config(name)
         sched = self.scheduler_config(name, policy)
         spawner = functools.partial(_scheduler, sched, "sched")

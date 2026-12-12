@@ -76,6 +76,37 @@ class TestFromConfig:
         policy = SchedulerConfig.from_config(section, LocalPolicy()).policy
         assert policy == LocalPolicy(idle_timeout=2.0)
 
+    @pytest.mark.parametrize("evaluated", [False, True])
+    @pytest.mark.parametrize(("value", "seconds"), [("2s", 2.0), (None, None)])
+    def test_a_field_of_float_or_none_takes_a_duration(
+        self, evaluated: bool, value: str | None, seconds: float | None
+    ) -> None:
+        """Its annotation the string this module's postponed ones are, or the
+        union itself."""
+        annotation = float | None if evaluated else "float | None"
+        policy_class = dataclasses.make_dataclass(
+            "OptionalPolicy",
+            [("grace", annotation, dataclasses.field(default=None))],
+            bases=(SchedulerPolicy,),
+            frozen=True,
+        )
+        section = {"grace": value}
+        policy = SchedulerConfig.from_config(section, policy_class()).policy
+        assert policy.grace == seconds  # type: ignore[attr-defined]
+
+    @pytest.mark.parametrize("annotation", ["list[float]", "str | float"])
+    def test_a_field_of_another_type_takes_the_value_as_given(
+        self, annotation: str
+    ) -> None:
+        policy_class = dataclasses.make_dataclass(
+            "OtherPolicy",
+            [("other", annotation, dataclasses.field(default=None))],
+            bases=(SchedulerPolicy,),
+            frozen=True,
+        )
+        policy = SchedulerConfig.from_config({"other": "2s"}, policy_class()).policy
+        assert policy.other == "2s"  # type: ignore[attr-defined]
+
     def test_a_policy_with_a_field_named_kind_is_refused(self) -> None:
         """The section's kind is the scheduler's: one key would set both."""
 

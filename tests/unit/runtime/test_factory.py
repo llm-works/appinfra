@@ -159,6 +159,11 @@ class TestNotAMapping:
         with pytest.raises(ValueError, match="must be a mapping"):
             read(Factory(MagicMock(), {"x": entry}), what)
 
+    @pytest.mark.parametrize("section", ["compute", None, ["default"]])
+    def test_the_section_is_refused(self, section: object) -> None:
+        with pytest.raises(ValueError, match="must be a mapping"):
+            Factory(MagicMock(), section)  # type: ignore[arg-type]
+
     @pytest.mark.parametrize("what", ["runtime", "scheduler"])
     def test_none_is_an_empty_one(self, what: str) -> None:
         """A key with no value in YAML."""
