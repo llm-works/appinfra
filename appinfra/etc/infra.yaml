@@ -17,7 +17,6 @@
 # See etc/lg.yaml for complete logging configuration
 logging: !include lg.yaml#logging
 
-
 # PostgreSQL Configuration
 # =========================
 # PostgreSQL server and database configurations are in a separate file
@@ -27,28 +26,12 @@ dbs: !include pg.yaml#dbs
 
 # Runtime Configuration
 # =====================
-# Runtimes by name for appinfra.runtime.Factory: Factory(lg, config.runtime).runtime("default").
-# Declared here so INFRA_RUNTIME_DEFAULT_* can override them as appinfra.config.Config loads this
-# file; a key left out keeps its default
-runtime:
-  default:
-    process:
-      method: forkserver       # start method of a process task's child: forkserver or spawn
-    stop_timeout: 5s           # how long Runtime.shutdown() and flush() wait for the tasks when given no timeout
-    kill_timeout: 1s           # how long a task has to end after its hard stop, before it is lost
-    default_target: sched      # where a task spawned with no target runs: local, sched or isolated
-    scheduler:
-      kind: loop               # what the runtime's Scheduler's own task runs as: loop, thread or process
+# Runtimes by name for appinfra.runtime.Factory are in a separate file
+# See etc/runtime.yaml for the runtime configuration
+runtime: !include runtime.yaml#runtime
 
 # Test Configuration
 # ==================
-# Controls test execution behavior and cleanup
-# Note: No timeout configured - CursorIDE and test runners handle timeouts
-test:
-  cleanup: true                # Cleanup test data after tests complete (default: true)
-  create_test_tables: true     # Automatically create test tables if they don't exist (default: true)
-  logging:
-    level: false               # Test logging level (false = disabled to reduce noise, can be overridden with INFRA_TEST_LOGGING_LEVEL)
-    colors: true               # Enable colored output in test logs (default: true, can be overridden with INFRA_TEST_LOGGING_COLORS)
-    location_color: null       # Color for code locations in test logs (null = default BLACK)
-
+# Test execution and cleanup settings are in a separate file
+# See etc/test.yaml for the test configuration
+test: !include test.yaml#test

@@ -1,0 +1,15 @@
+# Runtime Configuration
+# =====================
+# Runtimes by name for appinfra.runtime.Factory: Factory(lg, config.runtime).runtime("default").
+# INFRA_RUNTIME_DEFAULT_* overrides the keys declared here as appinfra.config.Config loads them; a
+# key left out keeps its default
+
+runtime:
+  default:
+    process:
+      method: forkserver       # start method of a process task's child: forkserver or spawn
+    stop_timeout: 5s           # how long Runtime.shutdown() and flush() wait for the tasks when given no timeout
+    kill_timeout: 1s           # how long a task has to end after its hard stop, before it is lost
+    default_target: sched      # where a task spawned with no target runs: local, sched or isolated
+    scheduler:
+      kind: loop               # what the runtime's Scheduler's own task runs as: loop, thread or process
