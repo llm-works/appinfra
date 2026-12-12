@@ -508,7 +508,13 @@ def _noted(error: BaseException | None) -> BaseException | None:
     """*error* with the worker's traceback added as a note."""
     if error is not None and error.__traceback__ is not None:
         tb = "".join(traceback.format_exception(error))
-        error.add_note(f"in the worker:\n{tb}")
+        try:
+            error.add_note(f"in the worker:\n{tb}")
+        except TypeError as e:  # its __notes__ is not a list: sent without
+            this_task().lg.warning(
+                "task traceback cannot be attached to its error",
+                extra={"exception": e},
+            )
     return error
 
 

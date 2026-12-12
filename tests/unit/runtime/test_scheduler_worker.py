@@ -564,3 +564,27 @@ class TestACallThatDoesNotRestore:
         assert (jid, result) == (7, None)
         assert type(error) is (StoppedError if cancelled else kind)
         assert not running.take_cancel(7)
+
+
+def _raised_with_notes_not_a_list() -> ValueError:
+    """A ValueError as raised, whose __notes__ is a tuple."""
+    try:
+        error = ValueError("noted")
+        error.__notes__ = ("set by hand",)  # type: ignore[assignment]
+        raise error
+    except ValueError as e:
+        return e
+
+
+class TestReport:
+    def test_an_error_whose_notes_are_not_a_list_is_sent_without_the_note(
+        self,
+    ) -> None:
+        """The note cannot be added: the error goes as it is, and that is told."""
+        error = _raised_with_notes_not_a_list()
+        events = MagicMock()
+        with patch.object(worker, "this_task") as me:
+            worker._report(events, 7, None, error)
+        events.send.assert_called_once_with((worker.DONE, 7, None, error))
+        assert error.__notes__ == ("set by hand",)
+        me.return_value.lg.warning.assert_called_once()
