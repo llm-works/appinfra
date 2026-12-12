@@ -529,12 +529,13 @@ class Dispatcher:
         self._tell(job, level)
 
     def _dispatch(self) -> None:
-        """Place the waiting jobs the policy finds a worker for; start workers."""
+        """Start workers, then place the waiting jobs the policy finds one for."""
+        # Workers first: place() then sees the ones coming up for the waiting
+        for _ in range(self._policy.start(self._loaded())):
+            self._start_worker()
         for lane, queue in self._queued.items():
             while self._place_next(lane, queue):
                 pass
-        for _ in range(self._policy.start(self._loaded())):
-            self._start_worker()
         self._publish(self._loaded())
 
     def _place_next(self, lane: Lane, queue: _Queue) -> bool:

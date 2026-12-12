@@ -342,12 +342,14 @@ class TestPlacement:
         gate.close()
         assert len({t.wait(DUE) for t in tasks}) == 3
 
-    def test_async_jobs_share_a_worker(self, rt: Runtime) -> None:
+    def test_async_jobs_take_one_worker_each_then_share(self, rt: Runtime) -> None:
+        """A worker each up to max_workers: a coroutine that computes holds
+        its worker's loop. Past that, they share."""
         sched = scheduler(rt, max_workers=3)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(aheld, report, gate) for _ in range(5)]
-        assert len(set(drain(report, 5))) == 1
+        assert len(set(drain(report, 5))) == 3
         gate.close()
         for t in tasks:
             t.wait(DUE)

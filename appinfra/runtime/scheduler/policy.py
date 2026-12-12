@@ -8,7 +8,6 @@ queues and the workers; subclass Policy to change any of them."""
 from __future__ import annotations
 
 import enum
-import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -76,6 +75,12 @@ class Load:
         return tuple(w for w in self.workers if not w.dedicated)
 
 
+def _before(lane: Lane, other: Lane) -> bool:
+    """True if *lane* comes before *other* in Lane's order."""
+    order = list(Lane)
+    return order.index(lane) < order.index(other)
+
+
 def _cores_but_one() -> int:
     """The cores this process may run on, less one; at least 1."""
     if hasattr(os, "sched_getaffinity"):
@@ -89,10 +94,11 @@ def _cores_but_one() -> int:
 class Policy:
     """The default decisions; subclass to change any.
 
-    Tasks go to the least busy worker with a free slot; a worker starts for
-    each task no slot takes, up to *max_workers*; *min_workers* always run; a
-    worker idle for *idle_timeout* seconds beyond those retires. A sync task
-    takes one of *sync_slots* per worker, an async task one of *async_slots*.
+    Each task, sync or async, gets a worker of its own while fewer than
+    *max_workers* run; past that, tasks share, the least busy worker with a
+    free slot first. *min_workers* always run; a worker idle for
+    *idle_timeout* seconds beyond those retires. A sync task takes one of
+    *sync_slots* per worker, an async task one of *async_slots*.
     The counts are of the shared workers: a spawn(target=Target.ISOLATED)
     task's worker is outside them. The methods must answer at once, without blocking.
     """
@@ -143,20 +149,27 @@ class Policy:
         free = [w for w in load.shared if w.free(lane) > 0]
         if not free:
             return None
-        return min(free, key=lambda w: (w.busy, sum(w.waiting.values()), w.id)).id
+        best = min(free, key=lambda w: (w.busy, sum(w.waiting.values()), w.id))
+        if best.busy and self._starting_for(lane, load):
+            return None  # not beside a running task: a worker is coming up for it
+        return best.id
 
     def start(self, load: Load) -> int:
-        """How many workers to start now."""
+        """How many workers to start now: one for each task waiting that no
+        idle or starting worker will take."""
         shared = load.shared
         live = len(shared)
-        if live < self.min_workers:
-            return self.min_workers - live
-        starting = sum(1 for w in shared if not w.ready)
-        need = 0
-        for lane, slots in self.slots().items():
-            waiting = load.queued[lane] - starting * slots
-            need = max(need, math.ceil(waiting / slots))
-        return max(0, min(self.max_workers - live, need))
+        spare = sum(1 for w in shared if not w.busy and not any(w.waiting.values()))
+        need = sum(load.queued.values()) - spare
+        return max(self.min_workers - live, min(self.max_workers - live, need), 0)
+
+    def _starting_for(self, lane: Lane, load: Load) -> bool:
+        """True if a worker starting now is left for the first task waiting
+        in *lane*, once the tasks of the lanes placed before it have theirs."""
+        starting = sum(1 for w in load.shared if not w.ready)
+        # The dispatcher places the lanes in Lane's order: the sync one first
+        ahead = sum(load.queued[each] for each in Lane if _before(each, lane))
+        return starting > ahead
 
     def retire(self, load: Load) -> list[int]:
         """The ids of the workers to retire now; dedicated ones are ignored."""

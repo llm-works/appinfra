@@ -1292,8 +1292,8 @@ scheduler's. `SchedulerPolicy` decides, by default:
 |--------|----------------|
 | `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
 | `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
-| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest; `None` keeps the task queued |
-| `start(load)` | up to `min_workers` (1), then one worker per task queued that no slot will take, up to `max_workers` (every core but one) |
+| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does |
+| `start(load)` | up to `min_workers` (1), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |
 
@@ -1304,6 +1304,20 @@ counts the slots its tasks hold: a task that gave its slot back is in `waiting`,
 that may not [take a slot given back](#scheduler), `running` is at least the worker's tasks of that
 kind, those that wait included. A policy that keeps tasks queued until none waits deadlocks: the
 one that waits may wait for one it keeps.
+
+A task may wait for its worker's process to start. A coroutine that computes holds its worker's
+loop, so a worker each is what spreads async tasks over the cores; one that mostly waits gains
+nothing from a process of its own. Measured on 32 cores, 0.5 s per task, with one worker up as
+by default:
+
+| Tasks | Load | Packed in a worker's async slots | A worker each, then shared |
+|-------|------|----------------------------------|-----------------------------|
+| 10 | async, computes | 5.00 s, 1 process | 0.52 s, 10 processes |
+| 100 | async, computes | 50.0 s, 1 process | 2.09 s, 31 processes |
+| 100 | async, waits | 0.51 s, 1 process | 0.58 s, 31 processes |
+| 100 | sync, computes | 2.07 s, 31 processes | 2.07 s, 31 processes |
+
+A load of async tasks that only wait runs best on a policy of its own with `max_workers=1`.
 
 The counts are `int`s and `idle_timeout` is seconds, an `int` or a `float`. `SchedulerPolicy()`
 raises `TypeError` for any other type, a `bool` or a float count read from a config file
