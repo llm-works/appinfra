@@ -104,6 +104,7 @@ class Policy:
     idle_timeout: float = 30.0
 
     def __post_init__(self) -> None:
+        self._check_types()
         if self.max_workers < 1:
             raise ValueError(f"max_workers must be 1 or more, not {self.max_workers}")
         if not 0 <= self.min_workers <= self.max_workers:
@@ -115,6 +116,18 @@ class Policy:
             raise ValueError("a worker has 1 slot or more per lane")
         if self.idle_timeout < 0:
             raise ValueError(f"idle_timeout must not be negative: {self.idle_timeout}")
+
+    def _check_types(self) -> None:
+        """Raise TypeError for a count that is not an int, or a timeout that is
+        not a number; a bool is neither."""
+        # A float count passes the value checks and fails range() at dispatch
+        for name in ("max_workers", "min_workers", "sync_slots", "async_slots"):
+            value = getattr(self, name)
+            if type(value) is not int:
+                raise TypeError(f"{name} must be an int, not {value!r}")
+        idle = self.idle_timeout
+        if isinstance(idle, bool) or not isinstance(idle, int | float):
+            raise TypeError(f"idle_timeout must be seconds, not {idle!r}")
 
     def lane(self, fn: Callable[..., Any]) -> Lane:
         """The lane a task calling *fn* takes: async for a coroutine function."""

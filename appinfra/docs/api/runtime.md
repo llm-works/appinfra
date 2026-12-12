@@ -1305,6 +1305,10 @@ that may not [take a slot given back](#scheduler), `running` is at least the wor
 kind, those that wait included. A policy that keeps tasks queued until none waits deadlocks: the
 one that waits may wait for one it keeps.
 
+The counts are `int`s and `idle_timeout` is seconds, an `int` or a `float`. `SchedulerPolicy()`
+raises `TypeError` for any other type, a `bool` or a float count read from a config file
+included, and `ValueError` for a value out of range.
+
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
 scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the

@@ -199,3 +199,24 @@ class TestRefused:
     def test_invalid_settings(self, kwargs: dict[str, float]) -> None:
         with pytest.raises(ValueError):
             Policy(**kwargs)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_workers": 2.0},  # as YAML gives "2.0"
+            {"min_workers": "1"},
+            {"sync_slots": True},
+            {"async_slots": 1.5},
+            {"idle_timeout": "30"},
+            {"idle_timeout": True},
+        ],
+        ids=["float count", "str count", "bool count", "fraction", "str", "bool"],
+    )
+    def test_a_setting_of_the_wrong_type(self, kwargs: dict[str, object]) -> None:
+        """Refused as it is made, not at the Scheduler's first dispatch."""
+        name = next(iter(kwargs))
+        with pytest.raises(TypeError, match=name):
+            Policy(**kwargs)  # type: ignore[arg-type]
+
+    def test_idle_timeout_takes_whole_seconds(self) -> None:
+        assert Policy(idle_timeout=5).idle_timeout == 5
