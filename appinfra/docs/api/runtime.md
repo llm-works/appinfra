@@ -87,6 +87,9 @@ Whether it is a coroutine or a thread there is the function's:
 | any other callable | a daemon thread of its own |
 | any callable, `Target.ISOLATED` | a child process of its own; an `async def` runs on an event loop of the child's |
 
+An async generator function has no result to wait for: `spawn()` raises `TypeError` for one,
+whatever the target, and a coroutine function that iterates it is spawned instead.
+
 `spawn()` raises `NotRunningError`, a `RuntimeError`, once the runtime is not running.
 `derive_lg` gives the task a logger of its own (see [Inside a task](#inside-a-task)); a suffix
 that is not a string raises `TypeError`, an empty one `ValueError`.
@@ -229,8 +232,8 @@ if __name__ == "__main__":
 - `factory` is `"module.path:attr"`; `resolve()` raises `ValueError` for one without both parts
 - `config` is passed to the factory; left out, the factory is called with no argument, while an
   explicit `None` is passed as `None`
-- needed under `forkserver` and `spawn` (the defaults from Python 3.14, and on macOS), which pickle
-  a child's arguments; under `fork` a closure crosses as is
+- needed for any value that does not pickle: both start methods a runtime takes, `forkserver` and
+  `spawn`, pickle a child's arguments
 - parent state made after the child started, an `mp.Value` say, cannot cross `forkserver`, and
   `Lazy` does not change that
 - the FastAPI layer takes `Lazy` for every handler, router, middleware, exception handler,
@@ -328,10 +331,11 @@ becomes a `RuntimeError` caused by it, as in a coroutine.
 
 Refused with `RuntimeError`:
 - `wait()` or `join()` in a coroutine while the task runs, on the runtime's loop or any other:
-  it would block that loop (`await t` and `await t.ajoin()` are for there). One rule for every
-  call that blocks: `Chan.send()` and `recv()`, `Runtime.flush()` and
-  `shutdown()` refuse the same way, and each has an async form. A task that has ended is still
-  collected there
+  it would block that loop (`await t` and `await t.ajoin()` are for there). A task that has ended
+  is still collected there. The calls that may block refuse the same way, each with an async
+  form: `Chan.recv()` and a bounded channel's `send()` with a timeout other than 0,
+  `Runtime.flush()` and `shutdown()`. An unbounded channel's `send()` never waits, and is not
+  refused
 - a task waiting for itself, also from a worker it handed its context to
   (`asyncio.to_thread`)
 - `wait()` or `await` on a detached task
@@ -361,7 +365,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 |---------------|---------|
 | `id` | the id the runtime assigned, as on the `Task` handle |
 | `name` | the name given to `spawn()`, or `None` |
-| `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg` |
+| `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg`; a `Scheduler`'s task logs below its worker, `<runtime lg>/worker-<id>` (see [Scheduler](#scheduler)) |
 | `stop` | the task's `StopSignal` |
 | `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns a `LOCAL` task on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `SCHED` or `ISOLATED` task is spawned from the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a `SCHED` task, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
 
@@ -370,7 +374,7 @@ cannot shut down the runtime it runs on. `Spawner` is the protocol a `Runtime`, 
 `Scheduler`, a `Scope` and a `Pool` satisfy; code that only starts tasks takes a `Spawner`:
 
 ```python
-from appinfra.runtime import Scope, Spawner, this_task
+from appinfra.runtime import Chan, Scope, Spawner, Task, this_task
 
 
 def start_workers(spawner: Spawner, jobs: Chan[int]) -> list[Task]:
@@ -384,7 +388,8 @@ with Scope(this_task()) as scope:  # in a task: they stop with it
     feed(jobs)  # the task's own work; leaving the block stops the workers
 ```
 
-`spawn(..., derive_lg="worker")` derives a logger named `<runtime lg>/worker` for the task. The
+`spawn(..., derive_lg="worker")` derives a logger named `<runtime lg>/worker` for the task, and
+`<runtime lg>/worker-<id>/worker` for a `Scheduler`'s, below the worker that runs it. The
 logger factory keeps every derived logger: a suffix tasks share is one logger however many use it,
 a suffix of each task's own (its id, say) adds one per task. The caller picks the suffix, and owns
 a clash with another logger's name. A process task derives it in its child.
@@ -646,8 +651,8 @@ runtime:
 | `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
-  silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
-  `default`, which has the defaults when the section leaves it out
+  silently ignored; a runtime name the section does not have raises `KeyError` naming the ones it
+  has, but for `default`, which has the defaults when the section leaves it out
 - `Factory.runtime(name, policy)` gives a runtime not started, which makes a `Scheduler` named
   `sched` its spawner as it starts. `Factory.scheduler(rt, name, policy)` makes another on a
   running runtime, named `sched-<name>`, and `Factory.pool(spawner, name)` a `Pool` in front of
@@ -662,8 +667,9 @@ runtime:
 - `INFRA_RUNTIME_<NAME>_<KEY>` overrides a key the config declares, e.g.
   `INFRA_RUNTIME_COMPUTE_PROCESS_METHOD=forkserver`, when the section given to `Factory` is loaded
   through `appinfra.config.Config` (an App's, `Config.from_path()`, `Config.from_spec()`), which
-  applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/infra.yaml`
-  declares a `default` runtime with every key but the policy's fields and `pool`, so
+  applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/runtime.yaml`,
+  which `etc/infra.yaml` includes, declares a `default` runtime with every key but the policy's
+  fields and `pool`, so
   `INFRA_RUNTIME_DEFAULT_...` works there out of the box; a policy field's default is the policy
   class's, so the application that overrides one declares it in its own config
 - `rt.config` is what a runtime was configured with. An application that also uses
@@ -679,8 +685,9 @@ never wait there. A call with nothing left to wait for may answer there instead,
 
 | Thread | What runs on it | A call that blocks there |
 |--------|-----------------|--------------------------|
-| the caller's threads, and one per sync task (`appinfra-rt-<id>`) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()` and `join()` wait here |
-| the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await. A call that blocks by other means holds every async task |
+| the caller's threads, and one per sync task (`appinfra-rt-<id>`, `appinfra-rt-<id>-<name>` for one with a name) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()` and `join()` wait here |
+| a process task's starting thread, in the parent (named as a task's) | the start of its child: the pickle methods of its function and arguments | a call that blocks delays the start |
+| the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await, but for `shutdown()`, whose `ashutdown()` is refused on the runtime's own loop. A call that blocks by other means holds every async task |
 | the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
 | the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, and any thread that logs through it meanwhile, the I/O thread included |
 
@@ -693,7 +700,7 @@ handlers, on whichever thread logs.
 
 ### The I/O thread
 
-One per process: started with the runtime in the main process, and with each process task's
+One per runtime: started with each runtime in the main process, and with each process task's
 child. It delivers everything that crosses between processes:
 - the values of a `Chan` or `Promise` handed to a process task, in both directions
 - a process task's end and outcome, and a `Scheduler`'s tasks and their outcomes
@@ -710,7 +717,9 @@ It is the runtime's own, but two kinds of the caller's code run on it:
   pickled on this one. What a type defines for pickle runs there: `__reduce__`, `__getstate__`,
   `__setstate__`, and the import of its module if it was not imported yet. A `Scheduler` task
   spawned in one of its workers is unpickled there in the main process, and its function and
-  arguments pickled again, for the worker it goes to
+  arguments pickled again, for the worker it goes to. A process task's own function and
+  arguments are the exception: pickled on its starting thread, unpickled as its child starts,
+  and its outcome pickled on the child's task thread, unpickled on the parent's I/O thread
 
 A pickle method only builds and restores state. If it does more:
 - **it waits on the runtime** (`recv()`, the `wait()` or `join()` of a task still running,
@@ -792,7 +801,7 @@ a send). Among cases ready at once, one is chosen at random. `aselect()` is the 
 coroutine.
 
 ```python
-from appinfra.runtime import ChanClosedError, ChanRecv, aselect
+from appinfra.runtime import Chan, ChanClosedError, ChanRecv, aselect
 
 
 async def merge(a: Chan[str], b: Chan[str]) -> list[str]:
@@ -933,14 +942,15 @@ result = reply.recv(timeout=5.0)
   Its calls go through the main process, which unpickles each value and pickles it again, so
   the value's classes must be importable there too
 - `Chan(n, process=False)` stays in its home: handed to a process task, the task fails with a
-  `TypeError` naming `process=False`; inside a value sent to another process, the receiver
-  there fails with it, as with any value that cannot cross. For a channel meant to stay local,
-  so that its crossing raises
+  `TypeError` naming `process=False`; inside a value sent to another process, it is a value
+  that cannot cross, as above: a proxy's send raises that `TypeError` at the sender, and a value
+  sent in the home fails the receiver with `pickle.PicklingError`. For a channel meant to stay
+  local, so that its crossing raises
 - a close on any side closes the channel for all of them; the home exiting fails the calls of
   every proxy with `ChanClosedError`; a proxy's process exiting drops its waiting calls, and the
   values it already sent stay
-- on an event loop's thread a proxy takes no sync call: coroutines `await asend()` and
-  `arecv()`
+- on an event loop's thread a proxy refuses `send()`, `recv()` and `len()`, `timeout=0`
+  included: coroutines `await asend()` and `arecv()`. Its `close()` only posts, and is taken there
 - `select` works on a channel in its home; on a proxy, in another process, it raises
   `TypeError`: a select must complete exactly one case, and a proxy's are decided in its home
 
@@ -1094,7 +1104,9 @@ outer scope's other tasks running.
 A scope with an owner is stopped with it: once the owner is cancelled or ends, every task of the
 scope is cancelled, whichever task spawned it. The owner is the task whose `this_task()` the scope
 is given, or the one passed as `owner=`: `Scope(sched, owner=this_task())`. The tasks are told and
-no more: one that ignores its stop is killed by the close, or by whoever stopped the owner. A
+no more: one that ignores its stop runs on. Leaving `with` or `async with` kills it once the
+scope's `timeout` has run out, never with the default `None`; `close()` and `aclose()` leave it
+in `tasks`; a kill of the owner while it awaits the close kills it too. A
 scope on a `Runtime` or a `Scheduler` with no `owner=` has none: the close alone stops its tasks
 together.
 
@@ -1160,8 +1172,9 @@ for tasks that live as long as their owner, each on its own.
 a `Scheduler` or a `Scope`, each a `Spawner`. At most `limit` of the tasks spawned through it run
 at once. It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`,
 `done`, `target` and `derive_lg` go to the spawner as given. A `Spawner` of the caller's own has
-one of these spawn the task within its `spawn()` call, on the calling thread: one that spawns on
-another thread is refused with `RuntimeError`, the same for a `Group`.
+one of these spawn the task within its `spawn()` call, on the calling thread: for one that spawns
+on another thread, `spawn()` raises `RuntimeError` once the spawner has returned, and cancels the
+task it launched there, which no slot bounds; the same for a `Group`.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -1355,7 +1368,7 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does. No task waits for a starting worker while `load.late` |
 | `start(load)` | up to `min_workers` (0: none before a task comes), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
-| `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |
+| `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending, 0 once one is due; `None` while no idle worker is beyond `min_workers`. The scheduler waits 1 ms at least, whatever a policy answers |
 
 The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` task's worker
 is the scheduler's to start and retire, and the default answers leave it out. A worker's load
@@ -1380,34 +1393,40 @@ by default:
 A load of async tasks that only wait runs best on a policy of its own with `max_workers=1`.
 
 The counts are `int`s and `idle_timeout` is seconds, an `int` or a `float`. `SchedulerPolicy()`
-raises `TypeError` for any other type, a `bool` or a float count read from a config file
-included, and `ValueError` for a value out of range.
+raises `TypeError` for any other type, a `bool` included, and `ValueError` for a value out of
+range. A value of the wrong type read from a config section, a float count say, raises
+`ValueError` there, as any invalid entry does.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
 otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
 scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
-process. `lane()` runs on the spawning thread in the caller's process; with
-`kind=TaskKind.PROCESS` that is the caller's own policy, which the scheduler's copy does not
-update. In each dispatch the scheduler asks `start()` first, then `place()` for each queued
+process. `lane()` runs as the task is spawned, in the main process: on the spawning thread, or
+on the I/O thread for a task a worker or a process task's child asks for. With
+`kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy does
+not update. In each dispatch the scheduler asks `start()` first, then `place()` for each queued
 task, the sync lane before the async one: the load `place()` is given shows the workers just
-started. A worker a policy retires gets no more tasks, drains what it has, and exits; `place()`
-returning a worker without a free slot is refused.
+started. A worker a policy retires gets no more tasks, drains what it has, and exits. A
+`place()` that names a worker without a free slot is a policy's error: the scheduler fails with
+it, as with any error its policy raises, and so do its tasks.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.
 The one choice a spawn has is `target=Target.ISOLATED`, a worker of its own.
 
 ```python
+from appinfra.runtime import SchedulerLane, SchedulerLoad, SchedulerPolicy
+
+
 class OneWorker(SchedulerPolicy):
     """Every task on one worker, however busy."""
 
     def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
-        ready = [w.id for w in load.workers if w.free(lane) > 0]
+        ready = [w.id for w in load.shared if w.free(lane) > 0]
         return min(ready, default=None)
 
     def start(self, load: SchedulerLoad) -> int:
-        return 0 if load.workers else 1
+        return 0 if load.shared else 1
 ```
 
 ### The runtime's spawner
@@ -1470,7 +1489,8 @@ turns on the scheduler's decisions alone.
 | Name | Kind |
 |------|------|
 | `Runtime` | runs tasks: `start`, `spawn`, `flush`, `shutdown`, `config`, `lg`, `spawner`, `process_context`, context manager |
-| `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
+| `Config`, `ProcessConfig` | what a runtime is configured with: start method, stop and kill timeouts, default target |
+| `NotRunningError` | a `RuntimeError`: `spawn()` on a runtime that is not running |
 | `Factory` | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `runtime_config(name)`, `scheduler_config(name, policy)` |
 | `SchedulerConfig` | a Scheduler's `kind` and `policy`; `from_config(section, policy)` |
 | `Task` | the handle `spawn()` returns |
@@ -1483,6 +1503,7 @@ turns on the scheduler's decisions alone.
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Scope` or a `Pool` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
+| `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
@@ -1500,10 +1521,12 @@ turns on the scheduler's decisions alone.
 
 ## Known Issues
 
-- **In very rare cases, a forked process hangs on a `StopSignal`.** The fork has to come while a
-  runtime runs (see [Processes](#processes)), within the microsecond or so that another thread
-  holds the signal's lock. A later wait on that signal in the child then blocks for good, whatever
-  its `timeout`. The `spawn` and `forkserver` start methods are not affected
+- **In very rare cases, a forked process hangs on a `StopSignal`.** It takes a signal waited on
+  before the fork, and a fork within the microsecond or so that another thread holds that
+  signal's lock, setting it or entering or leaving a wait. In the child, `set()`, and a wait on
+  it with a `timeout` other than 0, then block for good. A signal first waited on in a child
+  forked while a runtime ran raises `RuntimeError` instead (see [Processes](#processes)). The
+  `spawn` and `forkserver` start methods are not affected
 - **Never in code that ends its event loops properly, and extremely rarely otherwise, a thread
   deadlocks collecting a dropped loop's task.** It takes a loop dropped with a task still waiting
   on a `Chan`, a `Latest` or a call to another process, a bug Python reports as "Task was
