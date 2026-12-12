@@ -19,6 +19,7 @@ from typing import TypedDict
 from urllib.parse import urlparse
 
 import pytest
+import sqlalchemy_utils
 
 from appinfra.config import Config
 from appinfra.envelope import Envelope
@@ -78,10 +79,9 @@ def resolve_pgserver_endpoint() -> tuple[str, int]:
     infra_yaml = _find_upwards("etc/infra.yaml")
     if infra_yaml is not None:
         try:
-            cfg = Config(str(infra_yaml))
-            url = cfg.get("dbs.unittest.url")
+            url = _unittest_url(infra_yaml)
             if url:
-                parsed = urlparse(Envelope(url).reveal())
+                parsed = urlparse(url)
                 if parsed.hostname:
                     return parsed.hostname, (
                         parsed.port if parsed.port is not None else DEFAULT_PG_PORT
@@ -102,6 +102,40 @@ def resolve_pgserver_endpoint() -> tuple[str, int]:
     except ValueError:
         port = DEFAULT_PG_PORT
     return host, port
+
+
+def ensure_test_database() -> str | None:
+    """Create the test database, dbs.unittest's, if it is missing; why it
+    could not be, else None."""
+    infra_yaml = _find_upwards("etc/infra.yaml")
+    if infra_yaml is None:
+        return None
+    try:
+        url = _unittest_url(infra_yaml)
+        if url:
+            create_if_missing(url)
+    except Exception as e:
+        return repr(e)
+    return None
+
+
+def create_if_missing(url: str) -> None:
+    """Create the database of *url* unless it exists; one made meanwhile by
+    another session is no failure."""
+    if sqlalchemy_utils.database_exists(url):
+        return
+    try:
+        sqlalchemy_utils.create_database(url)
+    except Exception:
+        if not sqlalchemy_utils.database_exists(url):
+            raise
+
+
+def _unittest_url(infra_yaml: Path) -> str | None:
+    """dbs.unittest.url of *infra_yaml*, overrides applied and revealed; None
+    without one."""
+    url = Config(str(infra_yaml)).get("dbs.unittest.url")
+    return Envelope(url).reveal() if url else None
 
 
 def _find_upwards(relpath: str) -> Path | None:
