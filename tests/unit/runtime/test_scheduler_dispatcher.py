@@ -12,9 +12,9 @@ import pytest
 
 from appinfra.runtime.chan.chan import _pickled
 from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Queue, _Worker
-from appinfra.runtime.scheduler.job import _Job
+from appinfra.runtime.scheduler.job import TOLD_CANCEL, TOLD_KILL, _Job
 from appinfra.runtime.scheduler.policy import Lane, Policy
-from appinfra.runtime.scheduler.worker import DONE, LOST, WAITS
+from appinfra.runtime.scheduler.worker import DONE, FORGET, LOST, WAITS
 
 
 def job(jid: int, *, nested: bool = False) -> _Job:
@@ -185,3 +185,33 @@ class TestAJobThatWaits:
         worker.take(job(9))
         dispatcher._on((WAITS, 7, False))
         assert (worker.running[Lane.SYNC], free(worker)) == (3, 0)
+
+
+def forgets(worker: _Worker) -> list[int]:
+    """The jobs *worker* was told to forget, in order."""
+    sent = [c.args[0] for c in worker.control.send.call_args_list]
+    return [jid for kind, jid in sent if kind == FORGET]
+
+
+class TestAJobToldToStop:
+    @pytest.mark.parametrize("level", [TOLD_CANCEL, TOLD_KILL])
+    def test_its_worker_forgets_it_once_it_has_ended(self, level: int) -> None:
+        """Its worker may have ended it before the stop came, and keeps the
+        stop for a job that never comes but for this."""
+        dispatcher, worker = placed(7)
+        dispatcher._stop_job(7, level)
+        dispatcher._on((DONE, 7, None, None))
+        assert forgets(worker) == [7]
+
+    def test_one_never_told_is_not_forgotten(self) -> None:
+        dispatcher, worker = placed(7)
+        dispatcher._on((DONE, 7, None, None))
+        assert forgets(worker) == []
+
+    def test_on_a_dedicated_worker_it_is_not_forgotten(self) -> None:
+        """That worker closes as its job ends, and what it kept goes with it."""
+        dispatcher, worker = placed(7)
+        worker.dedicated_job = dispatcher._jobs[7]
+        dispatcher._stop_job(7, TOLD_CANCEL)
+        dispatcher._on((DONE, 7, None, None))
+        assert forgets(worker) == []

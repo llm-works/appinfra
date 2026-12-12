@@ -23,6 +23,7 @@ from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
     CANCEL,
     CLOSE,
+    FORGET,
     JOB,
     KILL,
     Job,
@@ -285,6 +286,29 @@ class TestControl:
         job = job_of(len, "ab")
         _, sync = controlled((JOB, job), (CLOSE, None))
         assert sync.mock_calls == [call.start(job), call.close(None)]
+
+    def test_it_forgets_a_job_told_to_stop_once_it_has_ended(self) -> None:
+        """Not a stop: no sync job is dropped for it."""
+        running, sync = controlled((CANCEL, 7), (FORGET, 7))
+        assert running.mock_calls == [call.cancel(7), call.forget(7)]
+        assert sync.drop.mock_calls == [call(7)]
+
+
+class TestRunning:
+    @pytest.mark.parametrize("stop", ["cancel", "kill"])
+    def test_a_stop_that_came_after_its_job_ended_is_forgotten(self, stop: str) -> None:
+        """The stop of a job no runner has is kept for when one takes it; the
+        job had ended, so none does, and forget() drops it."""
+        running = _Running(MagicMock(), MagicMock(), "worker")
+        getattr(running, stop)(7)
+        running.forget(7)
+        assert not running.take_cancel(7)
+
+    def test_one_forgotten_before_it_came_is_not_kept_either(self) -> None:
+        """A forget for a job with no stop kept is nothing."""
+        running = _Running(MagicMock(), MagicMock(), "worker")
+        running.forget(7)
+        assert not running.take_cancel(7)
 
 
 def sync_jobs() -> tuple[_SyncJobs, MagicMock, MagicMock, MagicMock]:
