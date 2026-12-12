@@ -40,31 +40,47 @@ _gates: contextvars.ContextVar[_Gates | None] = contextvars.ContextVar(
 )
 
 
+class Spawned:
+    """What the block of gated() spawned: the block sets *task* to the Task
+    the spawner returned."""
+
+    __slots__ = ("task",)
+
+    task: Task
+
+
 @contextlib.contextmanager
-def gated(gate: Gate) -> Iterator[None]:
+def gated(gate: Gate) -> Iterator[Spawned]:
     """The task the block spawns passes *gate*: after those of the spawn the
     block is in, if any.
 
     Raises:
         RuntimeError: The block spawned no task in its own context, as a
-            spawner that spawns on another thread does: the task passed no gate.
+            spawner that spawns on another thread does: the task passed no
+            gate, and is cancelled.
     """
+    spawned = Spawned()
     held = _gates.get()
     if held is not None and not held.taken:
         if not held.open:
             held.gates.append(gate)
-        yield
+        yield spawned  # the outer gated() checks the spawn
         return
     gates = _Gates([gate])
     token = _gates.set(gates)
     try:
-        yield
+        yield spawned
     finally:
         _gates.reset(token)
     if not gates.taken:
+        # Launched already, by the spawner's other thread: no gate holds it,
+        # and the caller gets no handle to it
+        task: Task | None = getattr(spawned, "task", None)
+        if task is not None:
+            task.cancel()
         raise RuntimeError(
             "the spawner launched the task outside its spawn() call: "
-            "a Pool or a Group cannot bound it"
+            "a Pool or a Group cannot bound it, and it is cancelled"
         )
 
 

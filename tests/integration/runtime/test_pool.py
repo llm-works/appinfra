@@ -102,15 +102,15 @@ class HandsOff:
 
     def __init__(self, rt: Runtime) -> None:
         self._rt = rt
+        self.spawned: list[Task] = []
 
     def spawn(self, fn: Callable[..., Any], *args: Any, **options: Any) -> Task:
-        spawned: list[Task] = []
         thread = threading.Thread(
-            target=lambda: spawned.append(self._rt.spawn(fn, *args, **options))
+            target=lambda: self.spawned.append(self._rt.spawn(fn, *args, **options))
         )
         thread.start()
         thread.join(DUE)
-        return spawned[0]
+        return self.spawned[-1]
 
 
 class TestLimit:
@@ -369,9 +369,18 @@ class TestPending:
     def test_a_spawner_that_spawns_outside_its_call_is_refused(
         self, rt: Runtime, make: Callable[[HandsOff], Pool | Group]
     ) -> None:
-        """Its task passes no gate: neither bound nor joined, it is an error."""
+        """Its task passes no gate: neither bound nor joined, it is an error,
+        and the task, launched already, is stopped."""
+        hands_off = HandsOff(rt)
         with pytest.raises(RuntimeError, match="outside its spawn"):
-            make(HandsOff(rt)).spawn(int)
+            make(hands_off).spawn(sees_its_stop)
+        (task,) = hands_off.spawned
+        assert task.wait(DUE) is True  # it saw its stop, and ended
+
+
+def sees_its_stop() -> bool:
+    """Wait for this task's stop; True if it came."""
+    return this_task().stop.wait(DUE * 2)
 
 
 class TestTheTask:

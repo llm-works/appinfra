@@ -74,10 +74,11 @@ class Pool:
             RuntimeError: As the spawner's spawn(); and for a spawner that
                 spawned the task on another thread, which no slot bounds.
         """
-        with gated(self._take_slot):
-            return self._spawner.spawn(
+        with gated(self._take_slot) as spawned:
+            spawned.task = self._spawner.spawn(
                 fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
             )
+        return spawned.task
 
     def _spawn_for(
         self,
@@ -97,15 +98,17 @@ class Pool:
             on, from_task = on._spawner, True
         # This pool's gate; through this_task(), none of a Pool under its scope
         with (
-            gated(self._take_slot),
+            gated(self._take_slot) as spawned,
             ungated() if from_task else contextlib.nullcontext(),
         ):
             if isinstance(on, SpawnsFor):
                 call = (fn, args, name, done, target, derive_lg, task_id)
-                return on._spawn_for(spawner, *call)
-            return on.spawn(
-                fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-            )
+                spawned.task = on._spawn_for(spawner, *call)
+            else:
+                spawned.task = on.spawn(
+                    fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
+                )
+        return spawned.task
 
     def _take_slot(self, task: Task, go: Callable[[], None]) -> None:
         """The pool's gate: *task* runs now if a slot is free, else once one is."""

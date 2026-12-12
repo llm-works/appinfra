@@ -65,14 +65,15 @@ class Group:
         self._check()
         # Its gate before the pool's: the task joins the group before it runs,
         # so its failure is recorded before its slot launches the next
-        with gated(self._join):
-            return self._spawner.spawn(
+        with gated(self._join) as spawned:
+            spawned.task = self._spawner.spawn(
                 fn,
                 *args,
                 name=name or self._name,
                 target=target,
                 derive_lg=derive_lg,
             )
+        return spawned.task
 
     def _join(self, task: Task, go: Callable[[], None]) -> None:
         """The group's gate: *task* joins the group, then runs."""
