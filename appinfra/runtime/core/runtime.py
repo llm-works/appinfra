@@ -86,7 +86,9 @@ class Runtime(_Runtime):
         super().__init__(lg, config)
         self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
-        self._making = False  # True while the spawner is made
+        # True from start() until the spawner is set, or the runtime shut down
+        # as making it failed: SCHED is refused
+        self._making = False
         # What a process task's child may ask this runtime, by op: each gets
         # the process task whose child asks, and the value it sent
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
@@ -137,10 +139,10 @@ class Runtime(_Runtime):
         """Make the spawner, if there is to be one."""
         if self._make_spawner is None:
             return
-        try:  # _making, set by _start(), refuses a SCHED spawn until it is set
-            self._spawner = self._checked(self._make_spawner(self))
-        finally:
-            self._making = False
+        # _making, set by _start(), refuses a SCHED spawn until it is set; on a
+        # failure, until shutdown()
+        self._spawner = self._checked(self._make_spawner(self))
+        self._making = False
 
     def _checked(self, made: object) -> Scheduler:
         """*made*, what the spawner function returned, if it is a Scheduler of
@@ -197,6 +199,8 @@ class Runtime(_Runtime):
             return None
         if self._make_spawner is None:
             raise sched_refused()
+        if self._closing:  # its spawn is refused as the runtime's: not running
+            return None
         if self._making:
             raise RuntimeError(
                 "the runtime's spawner is still being made: "

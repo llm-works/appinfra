@@ -523,6 +523,29 @@ class TestMade:
         with pytest.raises(NotRunningError):  # shut down, not left half-started
             rt.spawn(where)
 
+    def test_sched_before_the_failed_starts_shutdown_is_refused(self) -> None:
+        """Its spawner not made, the runtime runs no SCHED task here meanwhile."""
+        shutdown, seen = Runtime.shutdown, list[str]()
+
+        def make(rt: Runtime) -> Scheduler:
+            raise ValueError("no spawner")
+
+        def spawning(rt: Runtime, *args: Any, **kwargs: Any) -> None:
+            if not seen:  # the rollback's, not those after it
+                try:
+                    rt.spawn(where, target=Target.SCHED).wait(DUE)
+                    seen.append("ran")
+                except RuntimeError as e:
+                    seen.append(str(e))
+            shutdown(rt, *args, **kwargs)
+
+        rt = Runtime(quiet_lg(), spawner=make)
+        with mock.patch.object(Runtime, "shutdown", autospec=True) as patched:
+            patched.side_effect = spawning
+            with pytest.raises(ValueError, match="no spawner"):
+                rt.start()
+        assert len(seen) == 1 and "still being made" in seen[0], seen
+
     def test_one_that_raises_fails_the_start_on_a_loop(self) -> None:
         def make(rt: Runtime) -> Scheduler:
             raise ValueError("no spawner")

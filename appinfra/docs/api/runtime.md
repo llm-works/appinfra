@@ -138,16 +138,15 @@ if __name__ == "__main__":
   task: in a worker, or in a process of its own. On a runtime without a spawner of its own,
   `spawn()` in the child raises `ValueError` for a `SCHED` task, as in the main process, unless
   the child is a `Scheduler`'s worker: the main runtime tells the child as it starts it. The
-  function and its arguments are
-  pickled, so `spawn()` raises `TypeError` for what does not pickle, and what does not unpickle
-  in the main process fails the task. The `Task` returned is an ordinary one, with the task's
-  own id: `wait()`, `await`, `cancel()`, `kill()`, `done=`, and a `Group`, `Pool` or `Scope`
-  take it as any; `process.detail()` of an `ISOLATED` one has no `pid` there. Its `kill()` is
-  carried out by the main runtime, which alone declares it lost: a task the main runtime loses
-  is lost there too. In a [`Scheduler`](#scheduler) worker, that scheduler spawns such a task. On
-  a runtime with [a spawner of its own](#the-runtimes-spawner), that one spawns every `SCHED`
-  task, so that only a `LOCAL` one runs in the child, and an `ISOLATED` one is a process task of
-  the runtime, in a worker too
+  function and its arguments are pickled, so `spawn()` raises `TypeError` for what does not
+  pickle, and what does not unpickle in the main process fails the task. The `Task` returned is
+  an ordinary one, with the task's own id: `wait()`, `await`, `cancel()`, `kill()`, `done=`, and
+  a `Group`, `Pool` or `Scope` take it as any; `process.detail()` of an `ISOLATED` one has no
+  `pid` there. Its `kill()` is carried out by the main runtime, which alone declares it lost: a
+  task the main runtime loses is lost there too. In a [`Scheduler`](#scheduler) worker, that
+  scheduler spawns such a task. On a runtime with [a spawner of its own](#the-runtimes-spawner),
+  that one spawns every `SCHED` task, so that only a `LOCAL` one runs in the child, and an
+  `ISOLATED` one is a process task of the runtime, in a worker too
 - such a task is a peer of the main process: it runs on once the child has ended, and the `Task`
   in the child ends as stopped when the child stops. One spawned through a `Scope` made in the
   child is stopped by that scope, and by the end or the death of the child. If the process task

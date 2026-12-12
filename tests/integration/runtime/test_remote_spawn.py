@@ -327,6 +327,39 @@ def error_that_does_not_unpickle_here() -> str:
     return "no error"
 
 
+def _rebuilt_unless_in(pid: int) -> NotUnpickledInError:
+    if os.getpid() == pid:
+        raise TypeError("not unpickled in the process that asked")
+    return NotUnpickledInError(pid)
+
+
+class NotUnpickledInError(Exception):
+    """Unpickles in every process but the one of *pid*."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(pid)
+        self.pid = pid
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_rebuilt_unless_in, (self.pid,))
+
+
+def raises_one_that_fails_to_unpickle_in(pid: int) -> None:
+    raise NotUnpickledInError(pid)
+
+
+def error_of_an_end_that_does_not_unpickle_here() -> str:
+    """What the wait raised for an ISOLATED task whose error unpickles in the
+    main process, and not in this one."""
+    fn = raises_one_that_fails_to_unpickle_in
+    remote = this_task().spawn(fn, os.getpid(), target=Target.ISOLATED)
+    try:
+        remote.wait(DUE / 3)
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    return "no error"
+
+
 def held_here() -> int:
     """How many Chans this process's link holds as handed to the other side."""
     return len(child_endpoint().home._objects)
@@ -739,6 +772,13 @@ class TestWhatDoesNotCross:
     ) -> None:
         t = rt.spawn(error_that_does_not_unpickle_here, target=Target.ISOLATED)
         assert t.wait(DUE) == "RuntimeError"
+
+    def test_an_end_that_unpickles_in_the_main_process_alone_fails_its_wait(
+        self, rt: Runtime
+    ) -> None:
+        fn = error_of_an_end_that_does_not_unpickle_here
+        came = rt.spawn(fn, target=Target.ISOLATED).wait(DUE)
+        assert came.startswith("RuntimeError: how the task ended could not be sent")
 
     def test_a_refused_spawn_keeps_no_chan_of_its_arguments(self, rt: Runtime) -> None:
         t = rt.spawn(holds_after_a_refused_spawn, target=Target.ISOLATED)
