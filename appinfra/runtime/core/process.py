@@ -113,6 +113,7 @@ class _ProcessTask(_Task):
     )
 
     kind = TaskKind.PROCESS
+    claims_start = True
 
     def __init__(
         self,
@@ -173,7 +174,11 @@ class _ProcessTask(_Task):
 
     def discard(self) -> None:
         """_Task.discard(): end here, with neither starter nor child."""
-        self._take_call()
+        call = self._start_call()  # its stop is set: it ends, without its call
+        assert call is None, "discard() is for a task whose stop is set"
+
+    def _called_off(self) -> None:
+        """_Task._called_off(): ended as stopped, with neither child nor link."""
         self.stopped = True
         self._complete()
 
@@ -237,11 +242,13 @@ class _ProcessTask(_Task):
 
     def _start(self) -> None:
         """The starting thread: start the child, unless the stop was set first."""
+        # Outside the try: its stop came first, and it has ended, once
+        call = self._start_call()
+        if call is None:
+            return
         try:
-            if not self.stop.is_set():
-                self._start_child(*self._take_call())
-                return  # rt-io ends the task
-            self.stopped = True
+            self._start_child(*call)
+            return  # rt-io ends the task
         except BaseException as e:
             self._raised(e)
         self._complete()

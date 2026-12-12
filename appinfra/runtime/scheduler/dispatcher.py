@@ -34,7 +34,19 @@ from ..errors import (
 from ..stop import StopSignal
 from .job import STOP, STOPPED, STOPS, SUBMIT, TOLD_KILL, _Job
 from .policy import Lane, Load, Policy, WorkerLoad
-from .worker import CANCEL, CLOSE, DONE, JOB, KILL, LOST, READY, WAITS, Control, Job
+from .worker import (
+    CANCEL,
+    CLOSE,
+    DONE,
+    FORGET,
+    JOB,
+    KILL,
+    LOST,
+    READY,
+    WAITS,
+    Control,
+    Job,
+)
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
@@ -665,7 +677,12 @@ class Dispatcher:
         return w
 
     def _send(self, job: _Job, w: _Worker) -> None:
-        """Hand *job* to *w*; one that cannot be sent fails."""
+        """Hand *job* to *w*; one that cannot be sent fails, and one whose Task
+        was stopped meanwhile ends as stopped, never sent."""
+        assert job.handle is not None  # set as its Task was made
+        if not job.handle.begin():
+            self._finish(job, None, StoppedError("the task was stopped"))
+            return
         try:
             w.send(job.lane, _sent(job))
         except TimeoutError:  # A full async lane; a sync job is never refused
@@ -755,6 +772,8 @@ class Dispatcher:
             w.release(job)
             if w.dedicated_job is not None:
                 self._close(w)
+            elif job.told:  # a stop that came after its end is kept there
+                w.control.send((FORGET, jid), timeout=0)
             self._kill_if_only_lost(w)
         self._lg.trace(
             "task ended",

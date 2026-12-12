@@ -567,6 +567,14 @@ def _settle_accepted(accepted: Promise[None], error: BaseException | None) -> No
 # Guards every task's acceptance: taken for a moment, never across a call
 _ACCEPTING = threading.Lock()
 
+# Guards the start of a call, which its runner or a kill claims once
+# (_Task._start_call(), call_off()): taken for a moment, never across a call
+_STARTING = threading.Lock()
+
+
+def _no_call(*_: Any) -> None:
+    """Where a task's function was, once its call is never to begin."""
+
 
 def _label(task_id: int, name: str | None) -> str:
     """The name of a task's thread or asyncio task, carrying its id and name."""
@@ -618,6 +626,10 @@ class _Task(ABC):
     # kind placed later says so, and accept() says when
     accepted_at_spawn: ClassVar[bool] = True
 
+    # Whether its runner starts the call through _start_call(), so that a
+    # kill before then calls it off (call_off())
+    claims_start: ClassVar[bool] = False
+
     # Whether it is placed where it runs: None while it is not, then True,
     # or the error it ended with before. Under _ACCEPTING
     acceptance: Literal[True] | BaseException | None
@@ -627,7 +639,8 @@ class _Task(ABC):
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
 
-    # The function it calls, None once the call has taken it
+    # The function it calls: None once its call has begun, _no_call once it
+    # never will
     _fn: Callable[..., Any] | None
 
     def __init__(
@@ -642,7 +655,7 @@ class _Task(ABC):
     ) -> None:
         """Initialize task; *on_end* is called once the call has ended."""
         self.id, self.name, self.stop, self._lg = task_id, name, stop, lg
-        # The function and arguments are held until the call takes them (_take_call())
+        # Held until the call takes them: _start_call(), or _take_call()
         self._on_end, self._fn, self._args = on_end, fn, args
         # The context the call runs in, with the task current in it
         self._context = contextvars.copy_context()
@@ -678,6 +691,61 @@ class _Task(ABC):
         assert fn is not None, "a task's function is called once"
         self._fn, self._args = None, ()
         return fn, args
+
+    def _start_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]] | None:
+        """The runner starts the call: its function and arguments, taken from
+        here. None if its stop came first: the call never begins, and the
+        task has ended as stopped, here or by a kill."""
+        # Nothing under the lock allocates, frees or calls Python code, where a
+        # GC pass runs: a finalizer that starts or kills a task there
+        # deadlocks every task start in the process. A stop set past this
+        # read is one that came just after the start
+        stopped = self.stop.is_set()
+        with _STARTING:
+            fn, args = self._fn, self._args
+            begins = fn is not _no_call and not stopped
+            if begins:
+                self._fn, self._args = None, ()
+            else:
+                self._fn, self._args = _no_call, ()
+        if begins:
+            assert fn is not None, "a task's function is called once"
+            return fn, args
+        if fn is not _no_call:  # not a kill's: end it here
+            self._called_off()
+        return None
+
+    def call_off(self) -> bool:
+        """A kill, its stop set: end the task as stopped if its call has not
+        begun, which then never does. False if it has begun, or this kind's
+        runner does not claim its start."""
+        if not self.claims_start:
+            return False
+        with _STARTING:
+            fn, args = self._fn, self._args  # freed past the lock
+            if fn is None:
+                return False
+            self._fn, self._args = _no_call, ()
+        del args
+        if fn is not _no_call:  # before its runner: the kill ends it
+            self._called_off()
+        return True
+
+    def _never_called(self) -> bool:
+        """Claim that the call never begins, for a caller that then ends the
+        task: False if a kill or the runner ended it first."""
+        with _STARTING:
+            fn, args = self._fn, self._args  # freed past the lock
+            if fn is _no_call:
+                return False
+            self._fn, self._args = _no_call, ()
+        del fn, args
+        return True
+
+    def _called_off(self) -> None:
+        """Its stop came before its call: end the task as stopped."""
+        self.stopped = True
+        self._end()
 
     def bind(self, spawner: Spawner, post: Post) -> None:
         """Make *spawner* what this_task().spawn() spawns through, and *post*

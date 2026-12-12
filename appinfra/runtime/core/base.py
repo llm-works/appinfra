@@ -271,7 +271,7 @@ class _Runtime:
         # Not under the lock: the end is reported here
         if error is None:
             self._discard(t)
-        else:
+        elif t._never_called():  # else a kill ended it meanwhile
             t._raised(error)
             t._end()
         return True
@@ -281,6 +281,8 @@ class _Runtime:
         try:
             t.discard()
         except Exception as e:  # as a loop that has stopped refuses it
+            if not t._never_called():  # a kill ended it meanwhile
+                return
             self._lg.warning(
                 "discard of a pending task failed",
                 extra={"task_id": t.id, "exception": e},
@@ -686,12 +688,14 @@ class _Runtime:
         return self._block(t, t.ended, timeout, None)
 
     def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
-        """Lose each of *tasks*; returns the first exception one raised, an
-        interrupt from an end function, None if none did."""
+        """Lose each of *tasks*, but end one whose call has not begun as
+        stopped; returns the first exception one raised, an interrupt from an
+        end function, None if none did."""
         interrupt: BaseException | None = None
         for t in tasks:
             try:
-                self._lose(t)
+                if not t.call_off():
+                    self._lose(t)
             except BaseException as e:
                 interrupt = interrupt or e
         return interrupt
@@ -725,10 +729,13 @@ class _Runtime:
     def _kill(self, t: _Task) -> None:
         """Task.kill(): hard-stop *t*. One still running the config's
         kill_timeout later is lost; a thread, which nothing ends, at once. One
-        still pending is discarded, without waiting for a slot."""
+        still pending is discarded, without waiting for a slot; one whose call
+        has not begun ends as stopped."""
         if self._end_pending([t]):
             return
         t.hard_stop()
+        if t.call_off():
+            return
         if t.kind is TaskKind.THREAD:
             self._lose(t)
         else:  # once rt-io has stopped, shutdown() loses it

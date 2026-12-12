@@ -18,6 +18,7 @@ from appinfra.app.fastapi.errors import StartError
 from appinfra.app.fastapi.runtime.supervisor import Restarts, Supervisor
 from appinfra.runtime import Chan, Runtime, StoppedError, Task, this_task
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -56,7 +57,7 @@ class Runs:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    with Runtime(quiet_lg()) as runtime:
+    with Runtime(quiet_lg(), local_config()) as runtime:
         yield runtime
 
 

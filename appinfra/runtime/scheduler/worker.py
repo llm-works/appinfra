@@ -57,6 +57,9 @@ Control = tuple[str, Any]
 JOB = "job"  # (JOB, job): a sync job to start
 CANCEL = "cancel"  # (CANCEL, job id)
 KILL = "kill"  # (KILL, job id), the job's hard stop
+# (FORGET, job id): the job, told to stop, has ended; a CANCEL or KILL of it
+# that came after its end is dropped
+FORGET = "forget"
 CLOSE = "close"  # (CLOSE, None): no sync job comes after
 
 # The task id the sync jobs' end carries among the runners' ends: no task's,
@@ -90,6 +93,8 @@ class _Running:
         on = this_task()._spawner  # the worker's runtime
         assert isinstance(on, _InChildRuntime)
         call = (on, fn, args, job.name, None, Target.LOCAL, suffix)
+        # The spawn under the lock: a cancel landing between the check and the
+        # record would miss the job. A LOCAL spawn waits for nothing
         with self._lock:
             if job.id in self._cancelled:
                 self._cancelled.discard(job.id)
@@ -149,6 +154,11 @@ class _Running:
                 self._cancelled.add(jid)
                 return
         task.kill()
+
+    def forget(self, jid: int) -> None:
+        """Job *jid* has ended: drop a stop of it kept as if not taken yet."""
+        with self._lock:
+            self._cancelled.discard(jid)
 
 
 class _SyncJobs:
@@ -478,6 +488,8 @@ def _control(control: Chan[Control], running: _Running, sync: _SyncJobs) -> None
             sync.start(what)
         elif kind == CLOSE:
             sync.close(None)
+        elif kind == FORGET:
+            running.forget(what)
         elif kind not in (CANCEL, KILL):
             raise ValueError(f"unknown control message {kind!r}")
         elif not sync.drop(what):  # A sync job not begun ends there

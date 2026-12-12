@@ -28,6 +28,7 @@ from appinfra.runtime import (
     this_task,
 )
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -58,7 +59,7 @@ def lg() -> Iterator[Logger]:
 @pytest.fixture
 def rt(lg: Logger) -> Iterator[Runtime]:
     """A runtime on *lg*."""
-    runtime = Runtime(lg)
+    runtime = Runtime(lg, local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -166,7 +167,7 @@ def spawn_through(spawner: Spawner) -> Task:
 def spawns_a_logging_child(message: str) -> str:
     """In a child: a runtime of its own on this task's logger, and a process
     task on it that logs *message* under a derived name; returns that name."""
-    with Runtime(this_task().lg) as rt:
+    with Runtime(this_task().lg, local_config()) as rt:
         task = rt.spawn(logs, message, derive_lg="grand", target=Target.ISOLATED)
         name: str = task.wait(timeout=DUE)
         return name
@@ -354,7 +355,7 @@ class TestDeriveLg:
     def test_a_process_task_logs_at_a_derived_loggers_level(self) -> None:
         """A runtime's logger derived from a warning root, as Factory gives,
         has its own level 0; its process task's child keeps warning."""
-        runtime = Runtime(LoggerFactory.derive(quiet_lg(), "runtime"))
+        runtime = Runtime(LoggerFactory.derive(quiet_lg(), "runtime"), local_config())
         runtime.start()
         try:
             task = runtime.spawn(levels_enabled, target=Target.ISOLATED)
@@ -410,7 +411,7 @@ class TestDeriveLg:
         lg = quiet_lg()
         held = Held()
         lg.addHandler(held)
-        with Runtime(lg) as rt:
+        with Runtime(lg, local_config()) as rt:
             rt.spawn(logs, "held", target=Target.ISOLATED)
             assert held.entered.wait(DUE)  # the log thread is in the handler
             out: Chan[str] = Chan(1)

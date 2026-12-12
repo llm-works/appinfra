@@ -30,10 +30,10 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskKind,
-    TaskLostError,
     this_task,
 )
 from appinfra.runtime.scheduler.stub import ACCEPTED, Stub
+from tests.helpers.runtime import local_config
 
 # Seconds a wait may take at most: the failure path
 DUE = 30.0
@@ -42,7 +42,11 @@ DUE = 30.0
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: it is carried into each child."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        # No test here waits for a kill's loss: its timer is the failure path
+        local_config(kill_timeout=DUE),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=DUE)
@@ -234,15 +238,20 @@ class TestSchedulerJob:
         pending.release()
         pending.second.wait_accepted(DUE)
 
-    def test_a_job_lost_before_it_is_placed_is_not_accepted(self, rt: Runtime) -> None:
-        pending = Pending(rt, TaskKind.THREAD)
-        # Lost here, not by kill(): the dispatcher would settle the job first
-        rt._lose(pending.second._t)
-        with pytest.raises(TaskLostError):
-            pending.second.wait_accepted(0)
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_a_job_killed_before_it_is_placed_is_not_accepted_nor_lost(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        pending = Pending(rt, kind)
+        # Its call never began: it ends as stopped, here at once; on a PROCESS
+        # scheduler, once the scheduler's process has dropped it
+        pending.second.kill()
+        with pytest.raises(StoppedError):
+            pending.second.wait_accepted(DUE)
+        assert not pending.second.lost
         pending.release()
         pending.first.wait(DUE)
-        with pytest.raises(TaskLostError):  # whatever became of the job since
+        with pytest.raises(StoppedError):  # whatever became of the job since
             pending.second.wait_accepted(DUE)
 
     def test_a_callback_that_raises_keeps_neither_the_next_nor_the_end(
@@ -252,8 +261,8 @@ class TestSchedulerJob:
         told: list[BaseException | None] = []
         pending.second._t.when_accepted(raises)
         pending.second._t.when_accepted(told.append)
-        rt._lose(pending.second._t)
-        assert [type(error) for error in told] == [TaskLostError]
+        pending.second.kill()
+        assert [type(error) for error in told] == [StoppedError]
         assert pending.second.join(0)
         pending.release()
 
@@ -284,7 +293,7 @@ class TestAskedByAChild:
         """SCHED on a runtime with a spawner, whose worker runs it."""
         lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
         spawner = Scheduler if target is Target.SCHED else None
-        with Runtime(lg, spawner=spawner) as rt:
+        with Runtime(lg, local_config(), spawner=spawner) as rt:
             child, ran_in = rt.spawn(
                 accepted_from_a_child, target, target=Target.ISOLATED
             ).wait(DUE)

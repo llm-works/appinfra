@@ -59,6 +59,10 @@ class _Reports:
             with contextlib.suppress(Exception):
                 self._back._offer((OUTCOME, self._jid, None, why))
 
+    def begin(self) -> bool:
+        """Settles.begin(): always; a stop comes here as an event."""
+        return True
+
     def accept(self) -> None:
         """Tell the caller's process that a worker has the job."""
         with contextlib.suppress(ClosedError):  # its caller has ended it already
@@ -253,7 +257,7 @@ class Stub:
         """Send a copy of *job* whose outcome comes back here. A send, not a
         post: what pickling or unpickling it raised fails the job."""
         assert job.handle is not None  # set as its Task was made
-        if job.handle.stop.is_set():  # cancelled before this was read: never sent
+        if not job.handle.begin():  # stopped before this was read: never sent
             job.handle.settle(None, StoppedError("the task was stopped"))
             return
         handles[job.id] = job.handle

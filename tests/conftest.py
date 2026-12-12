@@ -22,6 +22,7 @@ from tests.helpers.pg.probe import (
     PG_SKIP_REASON,
     PG_STATUS_KEY,
     REQUIRE_PG_MARKER,
+    ensure_test_database,
     probe,
     resolve_pgserver_endpoint,
 )
@@ -114,6 +115,13 @@ def pytest_configure(config):
     # the suite resolved anyway, so DB-backed tests are unaffected.
     os.environ.setdefault("INFRA_PGSERVER_HOST", host)
     available = probe(host, port)
+    if available and not hasattr(config, "workerinput"):
+        # Once, before any xdist worker starts: a test that connects to the
+        # test database without creating it then depends on no other test.
+        # Without it no PG test can pass: one reason, not each test's error
+        error = ensure_test_database()
+        if error is not None:
+            pytest.exit(f"PG test database not created: {error}", returncode=1)
     config.stash[PG_STATUS_KEY] = {
         "host": host,
         "port": port,

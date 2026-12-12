@@ -142,6 +142,13 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- A task killed before its function is called ends as stopped at once, never lost: a thread not
+  yet run, an async function behind a held loop, a process task whose child is not being started,
+  a Scheduler job no worker has. It was lost after `kill_timeout`, and then its call never began.
+- A Scheduler worker no longer keeps, for its whole life, the id of each job whose cancel or kill
+  reached it just after the job ended.
+- A `Pool` or `Group` in front of a spawner that spawns on another thread cancels the task that
+  spawner launched as it raises `RuntimeError`. The task ran on, unbounded, its handle lost.
 - A process task, a Scheduler worker or another child given a derived logger's
   `Logger.queue_config()` logs at the level that logger lets through. It had every level enabled,
   trace included, and sent those records to handlers in the parent that set no level of their own.

@@ -49,7 +49,7 @@ class Config:
     """What a runtime is configured with; every field has a default.
 
     Attributes:
-        process: How its process tasks start and log.
+        process: How its process tasks start.
         stop_timeout: Seconds shutdown() and flush() wait for the tasks when
             called without a timeout.
         kill_timeout: Seconds a task has to end after its hard stop, before

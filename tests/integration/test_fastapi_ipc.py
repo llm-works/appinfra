@@ -36,6 +36,8 @@ if not _fastapi_available():
 
 from starlette.requests import Request  # noqa: E402  # after the skip: FastAPI's
 
+from tests.helpers.runtime import local_config
+
 NAME = "test-ipc"
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -80,7 +82,7 @@ async def _impatient_handler(data: str, request: Request) -> dict[str, Any]:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(Logger(NAME))
+    runtime = Runtime(Logger(NAME), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown(timeout=10.0)

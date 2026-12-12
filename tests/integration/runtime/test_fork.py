@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import ChanReply, Runtime, StopSignal, fork
+from tests.helpers.runtime import local_config
 
 DUE = 10.0  # seconds: the failure path, not a wait
 
@@ -27,7 +28,7 @@ def exitcode(fn: Callable[..., None], *args: Any) -> int | None:
 
 def is_refused(rt: Runtime) -> None:
     for use in (
-        Runtime(MagicMock()).start,
+        Runtime(MagicMock(), local_config()).start,
         lambda: rt.spawn(abs, -1),
         lambda: StopSignal().wait(0.1),
         lambda: ChanReply[int]().answer(1),
@@ -37,7 +38,7 @@ def is_refused(rt: Runtime) -> None:
 
 
 def runs_its_own() -> None:
-    with Runtime(MagicMock()) as rt:
+    with Runtime(MagicMock(), local_config()) as rt:
         assert rt.spawn(abs, -1).wait(DUE) == 1
 
 
@@ -45,6 +46,6 @@ def test_only_a_child_forked_while_one_runs_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(fork, "_running", set())  # Private: other tests' runtimes
-    with Runtime(MagicMock()) as rt:
+    with Runtime(MagicMock(), local_config()) as rt:
         assert exitcode(is_refused, rt) == 0
     assert exitcode(runs_its_own) == 0

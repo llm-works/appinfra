@@ -39,6 +39,7 @@ from appinfra.runtime import (
 from appinfra.runtime.chan.crossing import _Child, child_endpoint
 from appinfra.runtime.core.process import _ProcessTask
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 
 # Seconds a step expected now may take: the failure path
 DUE = 30.0
@@ -51,7 +52,9 @@ ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a spawner: a child's SCHED task goes to its worker."""
-    with Runtime(quiet_lg(), spawner=lambda rt: Scheduler(rt, ONE_WORKER)) as runtime:
+    with Runtime(
+        quiet_lg(), local_config(), spawner=lambda rt: Scheduler(rt, ONE_WORKER)
+    ) as runtime:
         yield runtime
 
 

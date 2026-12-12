@@ -22,6 +22,7 @@ class _ThreadTask(_Task):
     __slots__ = ("_thread", "_finished")
 
     kind = TaskKind.THREAD
+    claims_start = True
 
     def __init__(
         self,
@@ -56,15 +57,15 @@ class _ThreadTask(_Task):
         fn: Callable[..., Any] | None = None
         args: tuple[Any, ...] = ()
         try:
-            if self.stop.is_set():
-                self.stopped = True
-            else:
+            call = self._start_call()
+            if call is not None:  # else its stop came first: it has ended
+                fn, args = call
+                del call  # the finally can't: unbound if _start_call() raised
                 try:
-                    fn, args = self._take_call()
                     self.result = fn(*args)
                 except BaseException as e:
                     self._raised(e)
-            self._end()
+                self._end()
         finally:
             # Last, so the outcome is settled before is_running() reports the
             # end
@@ -75,9 +76,8 @@ class _ThreadTask(_Task):
 
     def discard(self) -> None:
         """_Task.discard(): end here, with no thread started."""
-        self._take_call()
-        self.stopped = True
-        self._end()
+        call = self._start_call()  # its stop is set: it ends, without its call
+        assert call is None, "discard() is for a task whose stop is set"
 
     def cancel(self) -> None:
         """Set the task's stop; the function sees it and returns."""

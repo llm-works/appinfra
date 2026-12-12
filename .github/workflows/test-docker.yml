@@ -238,14 +238,15 @@ jobs:
       - name: Create coverage output directory
         run: mkdir -p appinfra/scripts/cicd/.cover && chmod 777 appinfra/scripts/cicd/.cover
 
-      - name: Create test database
+      - name: Start postgres
         working-directory: appinfra/scripts/cicd
         run: |
           docker compose -f docker-compose.yml \
                         -f docker-compose.override.py3.12.yml \
                         up -d postgres
           # The server listens on 25432 (docker-compose.yml), once its first-boot
-          # init is done; after 60s the CREATE below fails with the reason
+          # init is done; after 60s the last check below fails with the reason.
+          # The test session creates its database itself
           for _ in $(seq 60); do
             docker compose -f docker-compose.yml \
                           -f docker-compose.override.py3.12.yml \
@@ -254,7 +255,7 @@ jobs:
           done
           docker compose -f docker-compose.yml \
                         -f docker-compose.override.py3.12.yml \
-                        exec -T postgres psql -U postgres -p 25432 -c "CREATE DATABASE infra_test;"
+                        exec -T postgres pg_isready -U postgres -p 25432
 
       - name: Run tests with coverage
         working-directory: appinfra/scripts/cicd
@@ -332,9 +333,6 @@ jobs:
 
       - name: Start postgres under podman
         run: make pg.server.up
-
-      - name: Create test database
-        run: psql -h 127.0.0.1 -p 25432 -U postgres -c "CREATE DATABASE infra_test;"
 
       - name: Run integration tests
         env:
@@ -500,9 +498,6 @@ jobs:
         run: |
           pg_ctl -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/pg.log" \
                  -o "-p 25432 -k /tmp" -w start
-
-      - name: Create test database
-        run: psql -h 127.0.0.1 -p 25432 -U postgres -c "CREATE DATABASE infra_test;"
 
       - name: Set up Python
         uses: actions/setup-python@v7

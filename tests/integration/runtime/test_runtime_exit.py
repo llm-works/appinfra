@@ -17,7 +17,7 @@ SCRIPT = """
 import threading
 from unittest.mock import MagicMock
 
-from appinfra.runtime import Runtime, this_task
+from appinfra.runtime import Config, Runtime, Target, this_task
 
 entered = threading.Event()
 
@@ -28,7 +28,7 @@ def marks():
     print("stopped", flush=True)
 
 
-rt = Runtime(MagicMock())
+rt = Runtime(MagicMock(), Config(default_target=Target.LOCAL))
 rt.start()
 rt.spawn(marks)
 entered.wait(5.0)

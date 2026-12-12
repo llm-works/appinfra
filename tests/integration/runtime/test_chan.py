@@ -27,11 +27,12 @@ from appinfra.runtime import (
 )
 from appinfra.runtime import ChanRecv as Recv
 from appinfra.runtime import ChanSend as Send
+from tests.helpers.runtime import local_config
 
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(MagicMock())
+    runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -438,7 +439,7 @@ class TestStop:
 
     def test_a_detached_task_ended_by_a_stop_is_not_logged_as_failed(self):
         lg = MagicMock()
-        rt = Runtime(lg)
+        rt = Runtime(lg, local_config())
         rt.start()
         ch = Chan[int](0)
         t = rt.spawn(lambda: ch.recv(stop=this_task().stop))

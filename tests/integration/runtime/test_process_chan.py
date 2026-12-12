@@ -26,6 +26,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.chan import ClosedError
 from tests.helpers.crash import crash
+from tests.helpers.runtime import local_config
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -35,7 +36,10 @@ DUE = 10.0
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: the runtime carries it into each
     child, which a mock cannot be."""
-    runtime = Runtime(LoggerFactory.create_root(LogConfig.from_params(level="warning")))
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
+    )
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -100,7 +104,8 @@ def report_ends(done: Chan[TaskDone], quit_: Chan[bool]) -> None:
     each reporting its end on *done*; stay until told to go, so the runtime
     does not stop them first."""
     with Runtime(
-        LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
     ) as rt:
         rt.spawn(doubled, 21, name="loop", done=done)
         rt.spawn(abs, -5, name="thread", done=done)
@@ -148,7 +153,8 @@ def report_end(kind: str, done: Chan[TaskDone], quit_: Chan[bool]) -> None:
     reported on *done*, a proxy of the parent's Chan; stay until told to go,
     so the runtime does not stop it first."""
     with Runtime(
-        LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(),
     ) as rt:
         rt.spawn(ENDS[kind], done=done)
         quit_.recv(timeout=DUE)

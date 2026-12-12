@@ -39,6 +39,7 @@ from appinfra.runtime import (
 from appinfra.runtime.core import child
 from appinfra.runtime.scheduler.worker import work
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
 # Seconds a step expected now may take: the failure path, not a wait
@@ -89,7 +90,7 @@ def other(rt: Runtime) -> Scheduler:
 
 def routed(make: Callable[[Runtime], Scheduler] | None) -> Config:
     """ROUTED for a runtime with a spawner made by *make*, else the default."""
-    return Config() if make is None else ROUTED
+    return local_config() if make is None else ROUTED
 
 
 @pytest.fixture
@@ -283,7 +284,7 @@ def setup(request: pytest.FixtureRequest) -> Iterator[Setup]:
     """One runtime for all the cells of a state of the spawner."""
     state: str = request.param
     make = None if state == "none" else make_spawner
-    config = ROUTED if state in ("set", "ended") else Config()
+    config = ROUTED if state in ("set", "ended") else local_config()
     with Runtime(quiet_lg(), config, spawner=make) as rt:
         shared = None if rt.spawner is None else rt.spawner.spawn(where).wait(DUE)[0]
         callers = {
@@ -366,7 +367,7 @@ class TestPlacement:
         self,
     ) -> None:
         """Without a spawner: the Pool spawns on the runtime, no Scheduler."""
-        with Runtime(quiet_lg()) as bare:
+        with Runtime(quiet_lg(), local_config()) as bare:
             by = caller(Pool(bare, 1).spawn, Target.ISOLATED)
             kind, step, error = by.ask(Target.SCHED)
             by.asks.close()
@@ -444,7 +445,7 @@ class _PlacesNothing(SchedulerPolicy):
 
 class TestMade:
     def test_a_runtime_has_none_unless_told(self) -> None:
-        with Runtime(quiet_lg()) as rt:
+        with Runtime(quiet_lg(), local_config()) as rt:
             assert rt.spawner is None
 
     def test_what_the_spawner_function_returns_is_it(self) -> None:
@@ -503,7 +504,7 @@ class TestMade:
 
         with mock.patch.object(Runtime, "_set_spawner", autospec=True) as patched:
             patched.side_effect = spawning
-            with Runtime(quiet_lg(), spawner=make_spawner) as rt:
+            with Runtime(quiet_lg(), local_config(), spawner=make_spawner) as rt:
                 assert rt.spawner is not None
         assert len(seen) == 1 and "still being made" in seen[0], seen
 
@@ -533,7 +534,7 @@ class TestMade:
                     seen.append(str(e))
             shutdown(rt, *args, **kwargs)
 
-        rt = Runtime(quiet_lg(), spawner=make)
+        rt = Runtime(quiet_lg(), local_config(), spawner=make)
         with mock.patch.object(Runtime, "shutdown", autospec=True) as patched:
             patched.side_effect = spawning
             with pytest.raises(ValueError, match="no spawner"):
@@ -543,7 +544,7 @@ class TestMade:
     def test_sched_asked_for_as_it_starts_is_refused(self) -> None:
         """Placed before the start, admitted after: never run here."""
         placer, seen = Runtime._placer, list[str]()
-        rt = Runtime(quiet_lg(), spawner=make_spawner)
+        rt = Runtime(quiet_lg(), local_config(), spawner=make_spawner)
 
         def starting(runtime: Runtime, target: Target) -> Scheduler | None:
             placed = placer(runtime, target)
@@ -606,7 +607,7 @@ class TestMade:
 
     def test_a_scheduler_of_another_runtime_is_refused(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="another runtime"):
-            Runtime(rt.lg, spawner=lambda _: Scheduler(rt)).start()
+            Runtime(rt.lg, local_config(), spawner=lambda _: Scheduler(rt)).start()
 
 
 class TestEnded:
@@ -663,7 +664,7 @@ def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
         with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             yield rt
     else:
-        with Runtime(quiet_lg()) as rt:
+        with Runtime(quiet_lg(), local_config()) as rt:
             yield make(rt)
 
 

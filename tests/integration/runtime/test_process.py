@@ -46,6 +46,7 @@ from appinfra.runtime.core.ids import BLOCK_SIZE
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
+from tests.helpers.runtime import local_config
 
 # Seconds a frame or a call expected now may take: the failure path
 DUE = 10.0
@@ -159,7 +160,7 @@ class SlowToPickle:
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(quiet_lg())
+    runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
     runtime.shutdown()
@@ -473,7 +474,7 @@ class TestKindAndDetail:
         assert rt.process_context.get_start_method() == "forkserver"
 
     def test_a_spawn_runtime_starts_its_children_by_spawn(self) -> None:
-        config = Config(process=ProcessConfig(method="spawn"))
+        config = local_config(process=ProcessConfig(method="spawn"))
         with Runtime(quiet_lg(), config) as rt:
             assert rt.process_context.get_start_method() == "spawn"
             assert rt.spawn(double, 3, target=Target.ISOLATED).wait(timeout=30.0) == 6
@@ -501,7 +502,7 @@ class TestStop:
     def test_the_runtimes_stop_kills_a_child_that_ignores_it(self) -> None:
         """Past the stop's timeout the child is terminated, then killed: it
         ignores SIGTERM too. Without an outcome, the stopped task is stopped."""
-        rt = Runtime(quiet_lg())
+        rt = Runtime(quiet_lg(), local_config())
         rt.start()
         started = mp.get_context("spawn").Event()
         t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
@@ -532,7 +533,7 @@ class TestStop:
 
         monkeypatch.setattr(process_module.mp, "get_context", lambda _: SpawnsHeld())
         started = real.Event()
-        rt = Runtime(quiet_lg())
+        rt = Runtime(quiet_lg(), local_config())
         rt.start()
         try:
             t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
@@ -556,7 +557,7 @@ class TestStop:
         """The runtime's stop forces a child whose start() is still pickling
         its arguments: once it starts, it is killed, not left running."""
         slow = SlowToPickle()
-        rt = Runtime(quiet_lg())
+        rt = Runtime(quiet_lg(), local_config())
         rt.start()
         try:
             t = rt.spawn(holds_its_argument, slow, target=Target.ISOLATED)
@@ -775,7 +776,7 @@ class TestLocalRuntime:
         assert t.cancel().wait(timeout=30.0) is True
 
     def test_the_runtimes_stop_tells_the_childs_tasks(self) -> None:
-        with Runtime(quiet_lg()) as rt:
+        with Runtime(quiet_lg(), local_config()) as rt:
             up: Chan[None] = Chan(None)
             t = rt.spawn(waits_for_a_task, up, target=Target.ISOLATED)
             up.recv(timeout=30.0)

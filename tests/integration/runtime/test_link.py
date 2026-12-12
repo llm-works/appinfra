@@ -38,6 +38,7 @@ from appinfra.runtime.chan.link import (
 from appinfra.runtime.io import IO, Conn
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
+from tests.helpers.runtime import local_config
 
 # Seconds a frame expected now may take: the failure path, not a wait
 DUE = 5.0
@@ -203,7 +204,7 @@ class TestLink:
             conn = near.open(
                 io, lambda c, p: frames.put(pickle.loads(p)), lambda c: ended.set()
             )
-            rt = Runtime(quiet_lg())
+            rt = Runtime(quiet_lg(), local_config())
             rt.start()
             try:
                 rt.spawn(child, far, target=Target.ISOLATED)

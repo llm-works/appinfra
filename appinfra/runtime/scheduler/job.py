@@ -41,6 +41,10 @@ STOPPED = "the scheduler is stopped"
 # What a settled job keeps of its call
 _NO_CALL = Pickled(b"", ())
 
+# Guards a handle's settle(), which the serving task and a kill may race:
+# taken for a moment, never across a call
+_SETTLING = threading.Lock()
+
 
 class Settles(Protocol):
     """What a job's outcome ends: its Task's handle."""
@@ -53,6 +57,11 @@ class Settles(Protocol):
 
     def accept(self) -> None:
         """A worker has the job; never waits."""
+        ...
+
+    def begin(self) -> bool:
+        """A worker is about to get the job; False if its Task's stop came
+        first: it is not sent, and ends as stopped."""
         ...
 
 
@@ -122,11 +131,13 @@ class _Job:
 class _JobTask(_Task):
     """The handle of a job: no thread and no coroutine of its own."""
 
-    __slots__ = ("_events", "_job", "_done", "_sent")
+    __slots__ = ("_events", "_job", "_done", "_sent", "_settled")
 
     # Killed, it is lost once the runtime's kill_timeout has passed, as a
-    # coroutine is: its worker is told first
+    # coroutine is: its worker is told first. Killed before a worker has
+    # the job (begin()), it ends as stopped
     kind = TaskKind.LOOP
+    claims_start = True
 
     # Its worker reports a stop as either
     stop_signals = STOPS
@@ -150,12 +161,12 @@ class _JobTask(_Task):
         job.handle, job.task_id = self, task_id
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: TOLD_CANCEL or TOLD_KILL
+        self._settled = False  # under _SETTLING: settle() has begun
 
     def launch(self) -> None:
         """Submit the job, unless its stop is set or the scheduler gone.
         Under the runtime's lock, or outside it as discard(): nothing here
         ends the task."""
-        self._take_call()
         if not self.stop.is_set():
             with contextlib.suppress(ClosedError):
                 self._events.send((SUBMIT, self._job), timeout=0)
@@ -188,10 +199,21 @@ class _JobTask(_Task):
         """True until the handle has ended."""
         return not self._done.is_set()
 
+    def begin(self) -> bool:
+        """Settles.begin(): claim the job's start, which a kill then cannot
+        call off; False if its stop came first."""
+        return self._start_call() is not None
+
+    def _called_off(self) -> None:
+        """_Task._called_off(): killed before a worker had the job."""
+        self.settle(None, StoppedError("the task was stopped"))
+
     def settle(self, result: Any, error: BaseException | None) -> None:
         """End the handle with how the job ended, once: a later outcome is dropped."""
-        if self._done.is_set():
-            return
+        with _SETTLING:
+            if self._settled:
+                return
+            self._settled = True
         # Its worker ran a copy: a Task kept holds none of the job's inputs
         self._job.call = _NO_CALL
         self.result = result

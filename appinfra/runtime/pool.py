@@ -13,7 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.gate import gated, ungated
+from .core.gate import gated_spawn, ungated
 from .core.task import Spawner, SpawnsFor, Target, Task, TaskContext, TaskDone
 
 # The fewest pending entries at which the ended ones are dropped
@@ -74,10 +74,12 @@ class Pool:
             RuntimeError: As the spawner's spawn(); and for a spawner that
                 spawned the task on another thread, which no slot bounds.
         """
-        with gated(self._take_slot):
-            return self._spawner.spawn(
+        return gated_spawn(
+            self._take_slot,
+            lambda: self._spawner.spawn(
                 fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-            )
+            ),
+        )
 
     def _spawn_for(
         self,
@@ -95,17 +97,18 @@ class Pool:
         on, from_task = self._spawner, False
         if isinstance(on, TaskContext) and on._spawner is not None:
             on, from_task = on._spawner, True
-        # This pool's gate; through this_task(), none of a Pool under its scope
-        with (
-            gated(self._take_slot),
-            ungated() if from_task else contextlib.nullcontext(),
-        ):
-            if isinstance(on, SpawnsFor):
-                call = (fn, args, name, done, target, derive_lg, task_id)
-                return on._spawn_for(spawner, *call)
-            return on.spawn(
-                fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-            )
+        call = (fn, args, name, done, target, derive_lg, task_id)
+
+        def spawn() -> Task:
+            # Through this_task(), no gate of a Pool under the pool's scope
+            with ungated() if from_task else contextlib.nullcontext():
+                if isinstance(on, SpawnsFor):
+                    return on._spawn_for(spawner, *call)
+                return on.spawn(
+                    fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
+                )
+
+        return gated_spawn(self._take_slot, spawn)  # this pool's gate
 
     def _take_slot(self, task: Task, go: Callable[[], None]) -> None:
         """The pool's gate: *task* runs now if a slot is free, else once one is."""

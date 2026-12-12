@@ -21,10 +21,15 @@ from urllib.parse import urlparse
 import pytest
 
 from appinfra.config import Config
+from appinfra.db.pg import PG
 from appinfra.envelope import Envelope
+from appinfra.log import LogConfig, LoggerFactory
 
 PG_SKIP_REASON = "pg-unavailable"
 REQUIRE_PG_MARKER = "require_pg"
+
+# The logger of the PG that creates the test database, for that moment only
+_SETUP_LG = "/test-pg-setup"
 
 # Default endpoint used when neither etc/pg.yaml nor INFRA_PGSERVER_* env vars
 # are present. Matches the canonical port in etc/pg.yaml so a fresh checkout
@@ -78,10 +83,9 @@ def resolve_pgserver_endpoint() -> tuple[str, int]:
     infra_yaml = _find_upwards("etc/infra.yaml")
     if infra_yaml is not None:
         try:
-            cfg = Config(str(infra_yaml))
-            url = cfg.get("dbs.unittest.url")
+            url = _unittest_url(infra_yaml)
             if url:
-                parsed = urlparse(Envelope(url).reveal())
+                parsed = urlparse(url)
                 if parsed.hostname:
                     return parsed.hostname, (
                         parsed.port if parsed.port is not None else DEFAULT_PG_PORT
@@ -102,6 +106,39 @@ def resolve_pgserver_endpoint() -> tuple[str, int]:
     except ValueError:
         port = DEFAULT_PG_PORT
     return host, port
+
+
+def ensure_test_database() -> str | None:
+    """Create the test database, dbs.unittest's, if it is missing; why it
+    could not be, else None."""
+    infra_yaml = _find_upwards("etc/infra.yaml")
+    if infra_yaml is None:
+        return None
+    try:
+        section = Config(str(infra_yaml)).get("dbs.unittest")
+        if section:
+            _create_through_pg(section)
+    except Exception as e:
+        return repr(e)
+    return None
+
+
+def _create_through_pg(section: object) -> None:
+    """Build *section*'s PG, which creates its missing database as the
+    section says, and let it go."""
+    # A name of its own, destroyed after: tests create and destroy the root
+    lg = LoggerFactory.create(_SETUP_LG, LogConfig.from_params(level="warning"))
+    try:
+        PG(lg, section).dispose()
+    finally:
+        LoggerFactory.destroy(_SETUP_LG)
+
+
+def _unittest_url(infra_yaml: Path) -> str | None:
+    """dbs.unittest.url of *infra_yaml*, overrides applied and revealed; None
+    without one."""
+    url = Config(str(infra_yaml)).get("dbs.unittest.url")
+    return Envelope(url).reveal() if url else None
 
 
 def _find_upwards(relpath: str) -> Path | None:

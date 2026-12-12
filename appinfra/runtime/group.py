@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable, Generator
 from typing import Any
 
-from .core.gate import gated
+from .core.gate import gated_spawn
 from .core.task import Spawner, Target, Task
 from .deadline import _deadline, _left
 from .pool import Pool
@@ -65,14 +65,16 @@ class Group:
         self._check()
         # Its gate before the pool's: the task joins the group before it runs,
         # so its failure is recorded before its slot launches the next
-        with gated(self._join):
-            return self._spawner.spawn(
+        return gated_spawn(
+            self._join,
+            lambda: self._spawner.spawn(
                 fn,
                 *args,
                 name=name or self._name,
                 target=target,
                 derive_lg=derive_lg,
-            )
+            ),
+        )
 
     def _join(self, task: Task, go: Callable[[], None]) -> None:
         """The group's gate: *task* joins the group, then runs."""

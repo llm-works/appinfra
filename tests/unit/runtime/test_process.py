@@ -21,6 +21,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.process import _payload, _preload, _ProcessTask
+from tests.helpers.runtime import local_config
 
 
 async def ticks() -> AsyncIterator[int]:
@@ -31,7 +32,7 @@ async def ticks() -> AsyncIterator[int]:
 def test_an_async_generator_function_is_refused_a_process() -> None:
     """Refused by spawn() itself: the runtime here is not even running."""
     with pytest.raises(TypeError, match="async generator"):
-        Runtime(MagicMock()).spawn(ticks, target=Target.ISOLATED)
+        Runtime(MagicMock(), local_config()).spawn(ticks, target=Target.ISOLATED)
 
 
 class LockChecking:
