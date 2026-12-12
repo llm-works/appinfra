@@ -185,7 +185,8 @@ class _InChildRuntime(_Runtime):
 
     def _kill(self, t: _Task) -> None:
         """_Runtime._kill(); a remote task is killed, and lost, by the main
-        runtime. One still pending ends here, at once: none was sent."""
+        runtime. One still pending is discarded here, without waiting for a
+        slot: none was sent."""
         if self._end_pending([t]):
             return
         if isinstance(t, _RemoteTask):  # how it runs there is not known here
