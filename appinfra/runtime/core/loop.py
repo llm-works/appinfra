@@ -144,6 +144,7 @@ class _LoopTask(_Task):
     stop_signals = (asyncio.CancelledError, StoppedError)
 
     kind = TaskKind.LOOP
+    claims_start = True
 
     def __init__(
         self,
@@ -177,12 +178,17 @@ class _LoopTask(_Task):
     def _spawn(self) -> None:
         """On the loop: start the call's coroutine as the asyncio task, unless its
         stop is set already."""
-        if self.stop.is_set():
-            self.stopped = True
-            self._ended_on_loop()
+        call = self._start_call()
+        if not isinstance(call, tuple):
+            if call:  # its stop came first
+                self.stopped = True
+                self._ended_on_loop()
+            else:  # a kill came first, and has ended the task
+                self._joined()
             return
         try:
-            coro = self._coroutine()
+            fn, args = call
+            coro = fn(*args)
         except BaseException as e:  # Calling the function made no coroutine
             self._raised(e)
             self._ended_on_loop()
@@ -211,11 +217,6 @@ class _LoopTask(_Task):
         if self.stop.is_set() and self._aio is not None:
             self._aio.cancel()
 
-    def _coroutine(self) -> Any:
-        """The call's coroutine."""
-        fn, args = self._take_call()
-        return fn(*args)
-
     def _finish(self, aio: asyncio.Task[Any]) -> None:
         """On the loop: record the ended asyncio task's outcome and end the task."""
         self._aio = None
@@ -242,9 +243,13 @@ class _LoopTask(_Task):
 
     def _ended_on_loop(self) -> None:
         """On the loop: end the task and wake the join() calls waiting for it."""
-        waiters, self._waiters = self._waiters, None
         self._end()
         # Last, so the outcome is settled before is_running() reports the end
+        self._joined()
+
+    def _joined(self) -> None:
+        """On the loop: the call is over; wake the join() calls waiting for it."""
+        waiters, self._waiters = self._waiters, None
         self._finished = True
         for waiter in waiters or ():
             waiter.set()

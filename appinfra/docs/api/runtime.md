@@ -250,7 +250,7 @@ if __name__ == "__main__":
 | `t.wait_accepted(timeout=None, stop=None)` | block until the task is placed where it runs; raises `TimeoutError` if it is not after *timeout*, and what the task ended with if it ended before. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.accepted` | the same in a coroutine, on any event loop |
 | `t.cancel()` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; returns the task |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; returns the task |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; one whose function was not called yet ends as stopped. Returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.detach()` | give up waiting: a failure is logged instead |
@@ -314,8 +314,14 @@ function that must be killable for certain is spawned with `target=Target.ISOLAT
 
 A task of another kind is lost the same way if it is still running the config's `kill_timeout`
 after its hard stop, 1 second unless set:
-an async function that swallows every interruption, or a process task whose child has not
-started yet, which is killed once it has.
+an async function that swallows every interruption, or a process task whose child is still
+starting, which is killed once it has.
+
+A task killed before its function is called is never lost: it ends as stopped at once, and its
+function is never called. That covers a thread task whose thread has not run yet, an async
+function behind a held loop, a process task whose child is not being started yet, and a
+[`Scheduler`](#scheduler) job no worker has. A job sent to a scheduler in another process is that
+process's to drop.
 
 A function that sees its stop and returns ends with its result. A `StopIteration` from a task
 becomes a `RuntimeError` caused by it, as in a coroutine.

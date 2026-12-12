@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import pickle
 import threading
 from collections.abc import Iterator
@@ -22,13 +23,20 @@ from appinfra.runtime import (
     Group,
     Pool,
     Runtime,
+    Scheduler,
+    SchedulerPolicy,
     Scope,
     StoppedError,
+    Target,
     Task,
     TaskDone,
+    TaskKind,
     TaskLostError,
 )
+from appinfra.runtime.core.process import _ProcessTask
+from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
+from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -562,6 +570,125 @@ class TestATaskItsHardStopEnded:
         with pytest.raises(StoppedError):
             task.wait(0)
         rt.lg.warning.assert_not_called()
+
+
+class Called:
+    """A function that notes it was called."""
+
+    def __init__(self) -> None:
+        self.called = threading.Event()
+
+    def __call__(self) -> None:
+        self.called.set()
+
+    async def run(self) -> None:
+        self.called.set()
+
+
+class TestATaskKilledBeforeItsCallBegins:
+    """It never ran, so it cannot have failed to comply: it ends as stopped
+    at once, is never lost, and its call never begins."""
+
+    @pytest.fixture
+    def rt(self) -> Iterator[Runtime]:
+        """A runtime whose hard stops are given no time."""
+        runtime = Runtime(MagicMock(), Config(kill_timeout=0))
+        runtime.start()
+        yield runtime
+        runtime.shutdown()
+
+    def test_a_thread_task_its_thread_has_not_started_yet(self, rt: Runtime) -> None:
+        reached, release, fn = threading.Event(), threading.Event(), Called()
+        run = _ThreadTask._run
+
+        def held(task: _ThreadTask) -> None:
+            reached.set()
+            release.wait(DUE)
+            run(task)
+
+        with pytest.MonkeyPatch.context() as patch:
+            # Private: the thread's start, held before its call can begin
+            patch.setattr(_ThreadTask, "_run", held)
+            task = rt.spawn(fn)
+            assert reached.wait(DUE)
+            task.kill()
+            try:
+                with pytest.raises(StoppedError):
+                    task.wait(DUE)
+                assert not task.lost
+            finally:
+                release.set()
+        assert task.join(DUE)
+        assert not fn.called.is_set()
+        rt.lg.warning.assert_not_called()
+
+    def test_a_process_task_its_child_has_not_started_yet(self, rt: Runtime) -> None:
+        reached, release = threading.Event(), threading.Event()
+        start = _ProcessTask._start
+
+        def held(task: _ProcessTask) -> None:
+            reached.set()
+            release.wait(DUE)
+            start(task)
+
+        with pytest.MonkeyPatch.context() as patch:
+            # Private: the thread that starts the child, held before it does
+            patch.setattr(_ProcessTask, "_start", held)
+            task = rt.spawn(os.getpid, target=Target.ISOLATED)
+            assert reached.wait(DUE)
+            task.kill()
+            try:
+                with pytest.raises(StoppedError):
+                    task.wait(DUE)
+                assert not task.lost
+            finally:
+                release.set()
+        assert task.join(DUE)
+        rt.lg.warning.assert_not_called()
+
+    def test_an_async_task_behind_a_held_loop(self, rt: Runtime) -> None:
+        holding, release, fn = threading.Event(), threading.Event(), Called()
+
+        async def holds_the_loop() -> None:
+            holding.set()
+            release.wait(DUE)  # blocks the loop on purpose
+
+        holder = rt.spawn(holds_the_loop)
+        try:
+            assert holding.wait(DUE)
+            task = rt.spawn(fn.run)
+            task.kill()
+            with pytest.raises(StoppedError):
+                task.wait(DUE)
+            assert not task.lost
+        finally:
+            release.set()
+        assert holder.join(DUE)
+        assert task.join(DUE)
+        assert not fn.called.is_set()
+        rt.lg.warning.assert_not_called()
+
+    def test_a_scheduler_job_behind_a_held_loop(self) -> None:
+        holding, release = threading.Event(), threading.Event()
+
+        async def holds_the_loop() -> None:
+            holding.set()
+            release.wait(DUE)  # blocks the loop, and the scheduler served on it
+
+        # A real logger: a Scheduler refuses a mock
+        with Runtime(quiet_lg(), Config(kill_timeout=0)) as rt:
+            sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.LOOP)
+            holder = rt.spawn(holds_the_loop)
+            try:
+                assert holding.wait(DUE)
+                task = sched.spawn(os.getpid)
+                task.kill()
+                with pytest.raises(StoppedError):
+                    task.wait(DUE)
+                assert not task.lost
+            finally:
+                release.set()
+            assert holder.join(DUE)
 
 
 def test_the_lost_error_names_its_task_across_a_pickle() -> None:

@@ -725,10 +725,13 @@ class _Runtime:
     def _kill(self, t: _Task) -> None:
         """Task.kill(): hard-stop *t*. One still running the config's
         kill_timeout later is lost; a thread, which nothing ends, at once. One
-        still pending is discarded, without waiting for a slot."""
+        still pending is discarded, without waiting for a slot; one whose call
+        has not begun ends as stopped."""
         if self._end_pending([t]):
             return
         t.hard_stop()
+        if t.call_off():
+            return
         if t.kind is TaskKind.THREAD:
             self._lose(t)
         else:  # once rt-io has stopped, shutdown() loses it
@@ -738,7 +741,10 @@ class _Runtime:
     def _lose(self, t: _Task) -> None:
         """Declare *t*, still running after its hard stop, lost: it has ended
         for the runtime, with a TaskLostError, and its call is left running.
-        Not one that ended meanwhile, or is lost already."""
+        Not one that ended meanwhile, or is lost already, nor one whose call
+        has not begun: it ends as stopped (_Task.call_off())."""
+        if t.call_off():
+            return
         with self._lock:
             if self._tasks.pop(t.id, None) is not t:
                 return

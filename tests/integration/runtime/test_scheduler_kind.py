@@ -331,8 +331,8 @@ class TestOnAThread:
     def test_killed_before_its_thread_starts_its_jobs_still_end(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Its call never runs then, and its kill loses it at once: a job it
-        never took ends all the same, as stopped."""
+        """Its call never runs then, and its kill ends it as stopped, not
+        lost: a job it never took ends all the same, as stopped."""
         started = threading.Event()
         run = _ThreadTask._run
 
@@ -345,7 +345,10 @@ class TestOnAThread:
         sched = one_worker(rt, TaskKind.THREAD)
         task = sched.spawn(pid)
         try:
-            assert sched.kill().lost
+            killed = sched.kill()
+            with pytest.raises(StoppedError):
+                killed.wait(DUE)
+            assert not killed.lost
         finally:
             started.set()  # a failure above leaves no thread held
         with pytest.raises(StoppedError):

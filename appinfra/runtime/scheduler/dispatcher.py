@@ -665,7 +665,12 @@ class Dispatcher:
         return w
 
     def _send(self, job: _Job, w: _Worker) -> None:
-        """Hand *job* to *w*; one that cannot be sent fails."""
+        """Hand *job* to *w*; one that cannot be sent fails, and one whose Task
+        was stopped meanwhile ends as stopped, never sent."""
+        assert job.handle is not None  # set as its Task was made
+        if not job.handle.begin():
+            self._finish(job, None, StoppedError("the task was stopped"))
+            return
         try:
             w.send(job.lane, _sent(job))
         except TimeoutError:  # A full async lane; a sync job is never refused
