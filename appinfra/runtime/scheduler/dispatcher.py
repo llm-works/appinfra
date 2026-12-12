@@ -47,6 +47,11 @@ _KILL_WORKERS = "kill-workers"  # (_KILL_WORKERS,): its task was lost, by a kill
 _WAKE = "wake"  # (_WAKE,): a worker's Task has ended, while its events are not read
 
 
+def _now() -> float:
+    """The clock a worker's ready deadline is kept by."""
+    return time.monotonic()
+
+
 class _WorkersNeverReadyError(Exception):
     """Ends the serving task: workers keep ending before they are ready."""
 
@@ -119,6 +124,8 @@ class _Worker:
         self.ready = False
         self.retiring = False
         self.idle_since: float | None = None
+        self.started_at = _now()  # its ready deadline counts from here
+        self.late: TimeoutError | None = None  # set as it is killed for it
 
     def load(self, *, lent: bool = True) -> WorkerLoad:
         """Its load; unless *lent*, a slot given back by a job that is not
@@ -333,19 +340,48 @@ class Dispatcher:
             self._gone()
 
     def _next_wait(self) -> float | None:
-        """Seconds until the policy's next check, None if it asks for none."""
-        wait = self._policy.next_check(self._loaded())
-        return None if wait is None else max(wait, _MIN_CHECK)
+        """Seconds until the policy's next check or a worker's ready deadline,
+        whichever comes first; None if there is neither."""
+        waits = [self._policy.next_check(self._loaded())]
+        now = _now()
+        waits += [self._deadline(w) - now for w in self._unready()]
+        due = [wait for wait in waits if wait is not None]
+        return max(min(due), _MIN_CHECK) if due else None
 
     def _turn(self, event: Any, stop: StopSignal) -> None:
-        """Handle *event*, None if the policy's check came due instead; one
-        that comes with *stop* set hands out no job."""
+        """Handle *event*, None if a check came due instead; one that comes
+        with *stop* set hands out no job."""
         if event is not None:
             if stop.is_set():
                 self._shut_down(StoppedError(STOPPED))
             self._on(event)
+        self._kill_late()
         self._retire()
         self._publish(self._loaded())
+
+    def _unready(self) -> list[_Worker]:
+        """The workers starting that a ready deadline still applies to."""
+        return [
+            w
+            for w in self._workers.values()
+            if not w.ready and not w.retiring and w.late is None
+        ]
+
+    def _deadline(self, w: _Worker) -> float:
+        """When *w* must be ready by, on _now()'s clock."""
+        return w.started_at + self._policy.ready_timeout
+
+    def _kill_late(self) -> None:
+        """Kill each worker past its ready deadline: its end then counts as
+        one before ready, and fails its jobs with the deadline's error."""
+        now = _now()
+        for w in self._unready():
+            if now < self._deadline(w):
+                continue
+            timeout = self._policy.ready_timeout
+            w.late = TimeoutError(f"worker {w.id} was not ready within {timeout} s")
+            self._lg.warning("worker not ready in time", extra={"worker": w.id})
+            w.task.kill()
 
     @contextlib.contextmanager
     def _failing(self) -> Iterator[None]:
@@ -709,7 +745,7 @@ class Dispatcher:
         w = self._workers.pop(wid, None) if wid is not None else None
         if w is None:
             return
-        error = end.error or RuntimeError(f"worker {wid} exited")
+        error = w.late or end.error or RuntimeError(f"worker {wid} exited")
         if self._down_error is not None:
             error = self._down_error
         self._lg.trace(

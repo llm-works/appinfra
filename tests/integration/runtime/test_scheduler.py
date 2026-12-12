@@ -44,6 +44,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
+from appinfra.runtime.scheduler import dispatcher as dispatcher_module
 from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Worker
 from appinfra.runtime.scheduler.job import _Job
 from appinfra.runtime.scheduler.worker import work
@@ -652,6 +653,65 @@ class TestScaling:
             t.wait(DUE)
         until(lambda: len(sched.load().workers) == 1)
         assert sched.spawn(pid).wait(DUE) > 0
+
+
+def a_clock(monkeypatch: pytest.MonkeyPatch, now: float = 100.0) -> list[float]:
+    """The dispatcher's clock for ready deadlines, set by the test: [now]."""
+    clock = [now]
+    monkeypatch.setattr(dispatcher_module, "_now", lambda: clock[0])  # Private
+    return clock
+
+
+class TestReadyDeadline:
+    """A worker not ready within the policy's ready_timeout is killed, and
+    counted as one that ended before it was ready."""
+
+    def test_three_late_in_a_row_stop_the_scheduler(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each spawn() wakes the serving task, which finds its worker late;
+        the jobs fail with the deadline's error."""
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)  # never sent: no worker gets ready
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        job = sched.spawn(pid)
+        workers = sched._dispatcher._workers  # Private: the live ones
+        for wid in (1, 2, 3):
+            until(lambda wid=wid: wid in workers)  # type: ignore[misc]
+            clock[0] += 5.0
+            sched.spawn(pid)  # an event: the serving task takes a turn
+        with pytest.raises(TimeoutError, match="worker 3 was not ready within 5.0 s"):
+            job.wait(DUE)
+        with pytest.raises(NotRunningError, match="stopped"):
+            sched.spawn(pid)
+
+    def test_one_in_time_is_left_alone(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = a_clock(monkeypatch)
+        gate: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, gate)
+        job = sched.spawn(pid)
+        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        clock[0] += 4.9
+        gate.send(None)
+        assert job.wait(DUE) > 0
+
+    def test_the_serving_task_wakes_by_the_deadline(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not only when an event comes: else a late worker is found only
+        by the next spawn."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
+        sched = HeldWorkers(rt, policy, Chan(None))
+        sched.spawn(pid)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+        until(lambda: 1 in dispatcher._workers)
+        clock[0] += 3.0
+        assert dispatcher._next_wait() == pytest.approx(2.0)
 
 
 def threads() -> int:

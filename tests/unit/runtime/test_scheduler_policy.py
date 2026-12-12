@@ -57,6 +57,11 @@ class AsyncCallable:
 
 
 class TestDefaults:
+    def test_a_worker_has_a_minute_to_get_ready(self) -> None:
+        """Enough for a worker whose imports are heavy: the deadline is for
+        one that hangs."""
+        assert Policy().ready_timeout == 60.0
+
     def test_max_workers_counts_the_cores_the_process_may_run_on(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -228,6 +233,7 @@ class TestRefused:
             {"sync_slots": 0},
             {"async_slots": 0},
             {"idle_timeout": -1.0},
+            {"ready_timeout": 0.0},
         ],
     )
     def test_invalid_settings(self, kwargs: dict[str, float]) -> None:
@@ -243,8 +249,17 @@ class TestRefused:
             {"async_slots": 1.5},
             {"idle_timeout": "30"},
             {"idle_timeout": True},
+            {"ready_timeout": "60"},
         ],
-        ids=["float count", "str count", "bool count", "fraction", "str", "bool"],
+        ids=[
+            "float count",
+            "str count",
+            "bool count",
+            "fraction",
+            "str",
+            "bool",
+            "ready",
+        ],
     )
     def test_a_setting_of_the_wrong_type(self, kwargs: dict[str, object]) -> None:
         """Refused as it is made, not at the Scheduler's first dispatch."""

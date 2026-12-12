@@ -97,8 +97,10 @@ class Policy:
     Each task, sync or async, gets a worker of its own while fewer than
     *max_workers* run; past that, tasks share, the least busy worker with a
     free slot first. *min_workers* always run; a worker idle for
-    *idle_timeout* seconds beyond those retires. A sync task takes one of
-    *sync_slots* per worker, an async task one of *async_slots*.
+    *idle_timeout* seconds beyond those retires; one not ready within
+    *ready_timeout* seconds is killed, as one that ended before it was ready.
+    A sync task takes one of *sync_slots* per worker, an async task one of
+    *async_slots*.
     The counts are of the shared workers: a spawn(target=Target.ISOLATED)
     task's worker is outside them. The methods must answer at once, without blocking.
     """
@@ -108,6 +110,7 @@ class Policy:
     sync_slots: int = 1
     async_slots: int = 100
     idle_timeout: float = 30.0
+    ready_timeout: float = 60.0  # for a worker that hangs, not heavy imports
 
     def __post_init__(self) -> None:
         self._check_types()
@@ -122,6 +125,8 @@ class Policy:
             raise ValueError("a worker has 1 slot or more per lane")
         if self.idle_timeout < 0:
             raise ValueError(f"idle_timeout must not be negative: {self.idle_timeout}")
+        if self.ready_timeout <= 0:
+            raise ValueError(f"ready_timeout must be positive: {self.ready_timeout}")
 
     def _check_types(self) -> None:
         """Raise TypeError for a count that is not an int, or a timeout that is
@@ -131,9 +136,10 @@ class Policy:
             value = getattr(self, name)
             if type(value) is not int:
                 raise TypeError(f"{name} must be an int, not {value!r}")
-        idle = self.idle_timeout
-        if isinstance(idle, bool) or not isinstance(idle, int | float):
-            raise TypeError(f"idle_timeout must be seconds, not {idle!r}")
+        for name in ("idle_timeout", "ready_timeout"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"{name} must be seconds, not {value!r}")
 
     def lane(self, fn: Callable[..., Any]) -> Lane:
         """The lane a task calling *fn* takes: async for a coroutine function."""
