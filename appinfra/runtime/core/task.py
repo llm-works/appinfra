@@ -26,6 +26,7 @@ from ..chan.chan import _check_valid
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
 from ..stop import StopSignal
+from .gate import ungated
 
 
 class Target(enum.StrEnum):
@@ -38,7 +39,7 @@ class Target(enum.StrEnum):
 
 class Spawner(Protocol):
     """What can spawn tasks, and nothing else: a Runtime, this_task(), a
-    Scheduler or a Scope."""
+    Scheduler, a Scope or a Pool."""
 
     def spawn(
         self,
@@ -56,7 +57,7 @@ class Spawner(Protocol):
 @runtime_checkable
 class SpawnsFor(Spawner, Protocol):
     """A Spawner a task's own spawn() goes through, which takes the task's
-    id: the runtimes, a Scope or a Scheduler."""
+    id: the runtimes, a Scope, a Scheduler or a Pool."""
 
     def _spawn_for(
         self,
@@ -127,14 +128,16 @@ class TaskContext:
         """
         if self._spawner is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
-        return self._spawner.spawn(
-            fn,
-            *args,
-            name=name,
-            done=done,
-            target=target,
-            derive_lg=derive_lg,
-        )
+        # In a Scope's task: held by the scope, and no Pool under it bounds it
+        with ungated():
+            return self._spawner.spawn(
+                fn,
+                *args,
+                name=name,
+                done=done,
+                target=target,
+                derive_lg=derive_lg,
+            )
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if
@@ -272,6 +275,8 @@ class _TaskOps(Protocol):
 
     def _detach(self, t: _Task) -> None: ...
 
+    def _cancel(self, t: _Task) -> None: ...
+
     def _kill(self, t: _Task) -> None: ...
 
     def _kill_after(self, t: _Task, timeout: float) -> None: ...
@@ -376,8 +381,8 @@ class Task:
 
         A task of the runtime is placed as it is spawned. A Scheduler's is
         once a worker has it, and one a process task's child asked the main
-        runtime for, once that has placed it. A *timeout* of 0 waits for
-        nothing.
+        runtime for, once that has placed it; one spawned through a Pool,
+        not before it has a slot. A *timeout* of 0 waits for nothing.
 
         Raises:
             TimeoutError: If the task is not placed after *timeout*.
@@ -420,10 +425,11 @@ class Task:
     def cancel(self) -> Task:
         """Set the task's stop and, on the loop, cancel it; returns at once.
 
-        A task on a thread sees its stop and returns. Returns the task, to
-        wait for what was cancelled: ``task.cancel().join(5)``.
+        A task on a thread sees its stop and returns; one pending for a slot
+        ends without its call and without waiting for a slot. Returns the
+        task, to wait for what was cancelled: ``task.cancel().join(5)``.
         """
-        self._t.cancel()
+        self._rt._cancel(self._t)
         return self
 
     def kill(self) -> Task:
@@ -702,6 +708,13 @@ class _Task(ABC):
     @abstractmethod
     def launch(self) -> None:
         """Start the call; called once, by the runtime."""
+
+    def discard(self) -> None:
+        """In place of launch(), for a task never launched whose stop is set:
+        end it as stopped, without its call; not under the runtime's lock.
+        Here, launch(), which must end a task whose stop is set that way; a
+        kind whose launch starts a thread overrides it."""
+        self.launch()
 
     @abstractmethod
     def cancel(self) -> None:

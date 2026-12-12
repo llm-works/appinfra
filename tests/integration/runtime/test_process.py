@@ -583,7 +583,7 @@ class TestStop:
                 parent.close()
                 assert parent.closed.wait(DUE)
             process_module._child(
-                (1, None, called.set, ()),
+                (1, None, None, called.set, ()),
                 (({}, "lg"), None),
                 (far, {}, "lg"),
                 MagicMock(),  # the call is skipped: nothing spawns

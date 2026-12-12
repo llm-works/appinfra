@@ -48,7 +48,8 @@ For API stability guarantees and deprecation policy, see
   waited for by any number of callers, across processes as a `Chan`, and a `select()` case as
   `ChanRecv(promise)`),
   `Pool` (a gate in
-  front of anything that spawns, at most so many of its tasks at once), `Scheduler` (tasks in
+  front of anything that spawns, at most so many of its tasks at once, the rest pending:
+  `spawn()` never waits; a `Scope` may be made on one), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside
   `max_workers`; a `GLOBAL` or `ISOLATED` spawn in a worker is the scheduler's too, unless the
@@ -56,7 +57,7 @@ For API stability guarantees and deprecation policy, see
   does; a task that waits for one it spawned gives its slot back meanwhile; itself a `Task`,
   stopped by its `cancel()`, or with a `Scope` given as `scope=`, and on a thread or in a
   process of its own with `kind=TaskKind.THREAD` or `TaskKind.PROCESS`; made by
-  `Runtime(lg, make_spawner=...)`, it places every task spawned with `GLOBAL` or no target, but
+  `Runtime(lg, spawner=...)`, it places every task spawned with `GLOBAL` or no target, but
   one spawned on another `Scheduler`),
   `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `GLOBAL` where the
   spawner puts it, `ISOLATED` in a process of its own; asked for in a process task, a `GLOBAL` or

@@ -36,6 +36,7 @@ from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
 from ..io import IO
 from ..relay import Relay
+from ..scope import Scope
 from ..stop import StopSignal
 from .args import _makes_coroutine
 from .task import (
@@ -53,8 +54,11 @@ from .thread import _ThreadTask
 class _ChildSpawner(Spawner, Protocol):
     """What a process task's child spawns on, pickled to it."""
 
-    def open(self, lg: Logger, io: IO, stop: StopSignal) -> None:
-        """In the child, before the call: its logger, rt-io and stop."""
+    def open(
+        self, lg: Logger, io: IO, stop: StopSignal, scope_name: str | None
+    ) -> None:
+        """In the child, before the call: its logger, rt-io and stop; and the
+        name of a task spawned without one, that of the Scope the task is in."""
         ...
 
     def spawn_own(
@@ -167,6 +171,12 @@ class _ProcessTask(_Task):
         )
         self._starter.start()
 
+    def discard(self) -> None:
+        """_Task.discard(): end here, with neither starter nor child."""
+        self._take_call()
+        self.stopped = True
+        self._complete()
+
     def cancel(self) -> None:
         """Set the task's stop and tell the child, which cancels its own tasks."""
         self.stop.set()
@@ -267,7 +277,9 @@ class _ProcessTask(_Task):
         if self._config.method == "forkserver":
             _preload(ctx)
         carried = (crossing.carried(), self._derive_lg)
-        call = (self.id, self.name, fn, args)
+        scope = self.spawner()
+        scope_name = scope._default_name() if isinstance(scope, Scope) else None
+        call = (self.id, self.name, scope_name, fn, args)
         return ctx.Process(
             target=_child,
             args=(call, carried, crossing.linked, self._spawner),
@@ -401,7 +413,7 @@ def _preload(ctx: Any) -> None:
 
 
 def _child(
-    call: tuple[int, str | None, Callable[..., Any], tuple[Any, ...]],
+    call: tuple[int, str | None, str | None, Callable[..., Any], tuple[Any, ...]],
     lg_carry: tuple[Carried, str | None],
     linked: Linked,
     spawner: _ChildSpawner,
@@ -412,9 +424,9 @@ def _child(
     read_sent()
     carried, _ = lg_carry
     lg = child_lg(*carried)
-    spawner.open(lg, child_io(), stop)
+    task_id, name, scope_name, fn, args = call
+    spawner.open(lg, child_io(), stop, scope_name)
     end = functools.partial(_end, lg, spawner)
-    task_id, name, fn, args = call
     if _makes_coroutine(fn):
         fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)
     task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, stop)

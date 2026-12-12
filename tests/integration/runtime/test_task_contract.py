@@ -211,11 +211,11 @@ class Ways:
             return self.sched.spawn(fn, *args, done=done)
         return self.sched.spawn(fn, *args, done=done, target=Target.ISOLATED)
 
-    def gated(self, pool: Pool, what: str, *args: Any) -> Task | None:
+    def gated(self, pool: Pool, what: str, *args: Any) -> Task:
         """As spawn(), through *pool*, which is in front of what the way
-        spawns on (spawner()): None if it has no slot free."""
+        spawns on (spawner())."""
         fn = FUNCTIONS[what][self.flavor]
-        return pool.try_spawn(fn, *args, target=self.target)
+        return pool.spawn(fn, *args, target=self.target)
 
     @property
     def target(self) -> Target | None:
@@ -668,21 +668,18 @@ class TestPool:
     runs, whatever runs it."""
 
     def test_a_slot_comes_back_once_the_function_has_ended(self, ways: Ways) -> None:
-        """Held while the function runs, its stop included. Back by the time
-        a hook registered after the pool's own is called, which is after the
-        function's last act."""
+        """Held while the function runs, its stop included. Back once the
+        task's end hooks have run, which is after the function's last act:
+        only then does the pending task run."""
         pool = Pool(ways.spawner(), 1)
         report: Chan[Any] = Chan(None)
         task = ways.gated(pool, "cooperative", report)
-        assert task is not None
         assert next_on(report) == "running"
-        assert ways.gated(pool, "cooperative", report) is None
+        again = ways.gated(pool, "cooperative", report)  # pending: no slot
         task._when_ended(lambda: report.send("ended", timeout=0))
         task.cancel()
         assert next_on(report) == "stopping"
         assert next_on(report) == "ended"
-        again = ways.gated(pool, "cooperative", report)
-        assert again is not None
         assert next_on(report) == "running"
         assert again.cancel().join(DUE) is True
 

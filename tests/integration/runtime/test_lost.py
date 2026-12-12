@@ -431,18 +431,18 @@ class TestAPoolWithALostTask:
         assert deaf.entered.wait(DUE)
         task.kill()
         assert task.lost
-        assert pool.try_spawn(lambda: None) is None
+        after = pool.spawn(lambda: "next")
+        with pytest.raises(TimeoutError):
+            after.wait_accepted(0)  # pending: the lost task's function runs
         deaf.release.set()
-        task._t.join(DUE)  # Private: its thread, until the function returned
-        after = pool.try_spawn(lambda: "next")
-        assert after is not None and after.wait(DUE) == "next"
+        assert after.wait(DUE) == "next"
 
     def test_a_task_that_ends_frees_its_slot_before_a_wait_sees_the_end(
         self, rt: Runtime
     ) -> None:
         pool = Pool(rt, limit=1)
         assert pool.spawn(lambda: None).join(DUE)
-        assert pool.try_spawn(lambda: None) is not None
+        pool.spawn(lambda: None).wait_accepted(0)  # placed as it is spawned
 
 
 class Swallows:

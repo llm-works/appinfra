@@ -68,10 +68,13 @@ class _InChildRuntime(_Runtime):
         ids: TaskIds,
         stop: StopSignal,
         untargeted: Target,
+        scope_name: str | None,
     ) -> None:
-        """*untargeted* is the target of a task spawned with none."""
+        """*untargeted* is the target of a task spawned with none; *scope_name*
+        the name of one spawned without one, if the process task is in a Scope."""
         super().__init__(lg, config)
         self._untargeted = untargeted
+        self._scope_name = scope_name
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
         # (cancel_tasks()); no task that runs here outlives it
@@ -97,8 +100,8 @@ class _InChildRuntime(_Runtime):
         target, name = _task_target(target, self._untargeted), _task_name(name)
         # In a Scope of the main process: what it spawns is to be too
         asker = _asker.get()
-        if asker is not None:  # the Scope's name, as the main process gives it
-            name = name or asker.name
+        # The Scope's name, as the main process gives it
+        name = name or (self._scope_name if asker is None else asker.name)
         if target is Target.LOCAL:
             here = (spawner, fn, args, name, done, target, derive_lg)
             if asker is None:
@@ -181,7 +184,11 @@ class _InChildRuntime(_Runtime):
         return self._remote.task(task_id, stop, name, fn, target, derive_lg)
 
     def _kill(self, t: _Task) -> None:
-        """_Runtime._kill(); a remote task is killed, and lost, by the main runtime."""
+        """_Runtime._kill(); a remote task is killed, and lost, by the main
+        runtime. One still pending is discarded here, without waiting for a
+        slot: none was sent."""
+        if self._end_pending([t]):
+            return
         if isinstance(t, _RemoteTask):  # how it runs there is not known here
             t.hard_stop()
         else:
@@ -206,7 +213,8 @@ class _ChildRuntime:
         self._block = block
         self._untargeted = untargeted
         self._lock = threading.Lock()  # guards everything below
-        self._parts: tuple[Logger, IO, StopSignal] | None = None  # set by open()
+        # Set by open()
+        self._parts: tuple[Logger, IO, StopSignal, str | None] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
@@ -214,9 +222,12 @@ class _ChildRuntime:
         """Pickled as what it was made with alone."""
         return (_ChildRuntime, (self._config, self._block, self._untargeted))
 
-    def open(self, lg: Logger, io: IO, stop: StopSignal) -> None:
-        """In the child, before its call: set its logger, rt-io and stop."""
-        self._parts = (lg, io, stop)
+    def open(
+        self, lg: Logger, io: IO, stop: StopSignal, scope_name: str | None
+    ) -> None:
+        """In the child, before its call: set its logger, rt-io and stop, and
+        the name of a task spawned without one."""
+        self._parts = (lg, io, stop, scope_name)
         fork.began(self)  # before the first spawn makes a runtime: rt-io runs
 
     def spawn(
@@ -270,10 +281,10 @@ class _ChildRuntime:
                 raise NotRunningError("runtime is not running")
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
-                lg, io, stop = self._parts
+                lg, io, stop, scope_name = self._parts
                 ids = TaskIds(self._block)
                 self._runtime = _InChildRuntime(
-                    lg, self._config, io, ids, stop, self._untargeted
+                    lg, self._config, io, ids, stop, self._untargeted, scope_name
                 )
             return self._runtime
 

@@ -149,7 +149,8 @@ class _JobTask(_Task):
 
     def launch(self) -> None:
         """Submit the job, unless its stop is set or the scheduler gone.
-        Under the runtime's lock: nothing here ends the task."""
+        Under the runtime's lock, or outside it as discard(): nothing here
+        ends the task."""
         self._take_call()
         if not self.stop.is_set():
             with contextlib.suppress(ClosedError):

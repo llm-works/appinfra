@@ -34,6 +34,7 @@ from .args import (
     _task_target,
 )
 from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
+from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
@@ -91,10 +92,11 @@ class _Runtime:
         self._lock = threading.Lock()  # guards everything below
         # The tasks still running, for shutdown(); a task keeps its own outcome
         self._tasks: dict[int, _Task] = {}
+        # Those of them not yet launched: each waits for a gate (gate.py)
+        self._pending: dict[int, _Task] = {}
         # The root's block; a child's runtime is given its own
         self._ids = TaskIds(0)
-        self._started_runtime = False
-        self._closing = False
+        self._started_runtime = self._closing = False
         # What shutdown() waits for: the thread of each end report under way
         # that sends a TaskDone, and how many of those the loop has yet to send
         self._reporting: list[int] = []
@@ -178,9 +180,11 @@ class _Runtime:
         spawner: Spawner,
     ) -> Task:
         """Take the task *make*(on_end, id, stop) makes among the runtime's,
-        bound to *spawner*, and launch it; its id is *task_id* if not None.
-        *on_end* is what the task reports its end to."""
+        bound to *spawner*, and launch it, once it has passed the gates of the
+        spawn under way; its id is *task_id* if not None. *on_end* is what the
+        task reports its end to."""
         fork.check()
+        gates = take_gates()  # before the task is made: it does not inherit them
         stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
@@ -197,9 +201,16 @@ class _Runtime:
             t.done_chan = done
             t.detached = done is not None
             self._tasks[task_id] = t
-            # Under the lock, so shutdown() never finds a task here not launched
-            self._launch(t)
-        return Task._of(self, t)
+            # Under the lock, so shutdown() never finds a task here neither
+            # launched nor pending
+            if gates:
+                self._keep_pending(t)
+            else:
+                self._launch(t)
+        task = Task._of(self, t)
+        if gates:
+            run_gates(gates, task, functools.partial(self._launch_pending, t))
+        return task
 
     def _task_for(
         self,
@@ -230,6 +241,59 @@ class _Runtime:
             del self._tasks[t.id]
             t.stop.set()
             raise
+
+    def _keep_pending(self, t: _Task) -> None:
+        """Keep *t* pending, under the lock: placed once it is launched."""
+        self._pending[t.id] = t
+        if t.accepted_at_spawn:
+            t.acceptance = None
+
+    def _launch_pending(self, t: _Task) -> bool:
+        """Launch *t* if it is pending, or discard it if its stop is set;
+        False if it is not pending. One that fails to launch ends with its
+        error. Never raises: a gate calls it."""
+        with self._lock:
+            if self._pending.pop(t.id, None) is not t:
+                return False
+            error: Exception | None = None
+            if not t.stop.is_set():
+                if t.accepted_at_spawn:  # placed now
+                    t.accept()
+                try:
+                    self._launch(t)
+                    return True
+                except Exception as e:
+                    error = e
+        # Not under the lock: the end is reported here
+        if error is None:
+            self._discard(t)
+        else:
+            t._raised(error)
+            t._end()
+        return True
+
+    def _discard(self, t: _Task) -> None:
+        """End *t*, never launched, its stop set, without its call."""
+        try:
+            t.discard()
+        except Exception as e:  # as a loop that has stopped refuses it
+            self._lg.warning(
+                "discard of a pending task failed",
+                extra={"task_id": t.id, "exception": e},
+            )
+            t.stopped = True
+            t._end()
+
+    def _end_pending(self, tasks: list[_Task]) -> list[_Task]:
+        """Discard those of *tasks* still pending, each with its stop set:
+        each ends without its call; returns them."""
+        ended = []
+        for t in tasks:
+            if t.id in self._pending:  # read unlocked: _launch_pending() decides
+                t.stop.set()
+                if self._launch_pending(t):
+                    ended.append(t)
+        return ended
 
     # -- a task's waits: Task.wait(), await task, Task.detach() --------------
 
@@ -592,6 +656,8 @@ class _Runtime:
         """Wait until *deadline* for *told*, then hard-stop those still running:
         one still running the config's kill_timeout later is lost, a thread at
         once. Returns the first interrupt an end function raised as one was."""
+        # Told to stop, one still pending ends now, not when its gate lets it
+        self._end_pending(told)
         # One lost meanwhile, by a kill, has ended: it is not waited for either
         late = _unjoined(told, deadline, self._ends_within)
         for t in late:
@@ -645,9 +711,19 @@ class _Runtime:
 
         self._at_end(t, forget)
 
+    def _cancel(self, t: _Task) -> None:
+        """Task.cancel(): set *t*'s stop and cancel its call. One still
+        pending is discarded, without waiting for a slot."""
+        if self._end_pending([t]):
+            return
+        t.cancel()
+
     def _kill(self, t: _Task) -> None:
         """Task.kill(): hard-stop *t*. One still running the config's
-        kill_timeout later is lost; a thread, which nothing ends, at once."""
+        kill_timeout later is lost; a thread, which nothing ends, at once. One
+        still pending is discarded, without waiting for a slot."""
+        if self._end_pending([t]):
+            return
         t.hard_stop()
         if t.kind is TaskKind.THREAD:
             self._lose(t)

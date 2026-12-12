@@ -479,18 +479,37 @@ def loses_a_remote_task(up: Chan[None], gate: Chan[None]) -> tuple[bool, bool, b
 
 def pools_a_lost_remote_task(up: Chan[None], gate: Chan[None]) -> list[object]:
     """Loses a remote task of a Pool of one, then lets it return: whether a
-    slot was free while it was lost, its late end, and whether one was after."""
+    task spawned through the pool was placed while it was lost, its late end,
+    and whether that task ran after."""
     pool = Pool(this_task(), 1)
     done: Chan[TaskDone] = Chan(None)
     remote = pool.spawn(deaf_until_let_go, up, gate, target=Target.GLOBAL, done=done)
     up.recv(DUE)
     remote.kill()
     lost = done.recv(DUE)
-    free_while_lost = pool.try_spawn(int) is not None
+    after = pool.spawn(int)
+    try:
+        after.wait_accepted(0)
+        placed_while_lost = True
+    except TimeoutError:
+        placed_while_lost = False
     gate.send(None)
     late = done.recv(DUE)
-    free_after = pool.try_spawn(int) is not None
-    return [type(lost.error), free_while_lost, late.result, free_after]
+    return [type(lost.error), placed_while_lost, late.result, after.wait(DUE) == 0]
+
+
+def kills_a_pending_remote_task() -> tuple[bool, bool]:
+    """Kills a remote task pending in a Pool of one whose slot a local task
+    holds: whether it ended, and whether the holder still ran as it did."""
+    release = threading.Event()
+    pool = Pool(this_task(), 1)
+    holder = pool.spawn(release.wait, DUE)
+    late = pool.spawn(os.getpid, target=Target.GLOBAL)
+    late.kill()
+    ended = late.join(DUE)
+    held = holder.alive()
+    release.set()
+    return ended, held
 
 
 def waits_out_a_kill_in_the_main_process(
@@ -621,6 +640,10 @@ class TestFromAProcessTask:
     def test_a_group_and_a_pool_pass_it_on(self, rt: Runtime) -> None:
         t = rt.spawn(pids_through_a_group_and_a_pool, target=Target.ISOLATED)
         assert t.wait(DUE) == ([os.getpid()], os.getpid())
+
+    def test_a_kill_ends_it_at_once_while_pending_in_a_pool(self, rt: Runtime) -> None:
+        t = rt.spawn(kills_a_pending_remote_task, target=Target.ISOLATED)
+        assert t.wait(DUE * 2) == (True, True)
 
     def test_a_scope_stops_it_and_waits_for_it(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)
