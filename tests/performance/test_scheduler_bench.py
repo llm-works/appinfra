@@ -20,6 +20,7 @@ from appinfra.log import Logger, LoggingBuilder
 from appinfra.runtime import (
     Chan,
     Factory,
+    Runtime,
     Scheduler,
     SchedulerPolicy,
     Target,
@@ -114,10 +115,16 @@ def policy() -> SchedulerPolicy:
     return SchedulerPolicy(max_workers=WORKERS, min_workers=WORKERS)
 
 
+def spawner_of(rt: Runtime) -> Scheduler:
+    """The Scheduler a Factory's runtime started with."""
+    assert rt.spawner is not None
+    return rt.spawner
+
+
 def job_rate(lg: Logger) -> float:
     """Jobs out to the workers and back, per second, all spawned at once."""
-    with Factory(lg).create() as rt:
-        sched = Scheduler(rt, policy())
+    with Factory(lg).runtime(policy=policy()) as rt:
+        sched = spawner_of(rt)
         ready(sched)
         start = time.monotonic()
         tasks = [sched.spawn(identity, i) for i in range(JOBS)]
@@ -129,8 +136,8 @@ def job_rate(lg: Logger) -> float:
 def log_rate(lg: Logger, sink: Sink) -> float:
     """Records the workers log, handled in the scheduling process, per
     second; the runtime's stop waits for the last of them."""
-    with Factory(lg).create() as rt:
-        sched = Scheduler(rt, policy())
+    with Factory(lg).runtime(policy=policy()) as rt:
+        sched = spawner_of(rt)
         ready(sched)
         before = sink.lines
         start = time.monotonic()
@@ -146,8 +153,8 @@ def log_rate(lg: Logger, sink: Sink) -> float:
 def sub_job_share(lg: Logger) -> float:
     """The rate a job receives values from its sub-job at, as a share of the
     rate it receives them from another job at, the same way."""
-    with Factory(lg).create() as rt:
-        sched = Scheduler(rt, policy())
+    with Factory(lg).runtime(policy=policy()) as rt:
+        sched = spawner_of(rt)
         ready(sched)
         from_sub_job = sched.spawn(receives_from_a_sub_job).wait(DUE)
         handed: Chan[Chan[int]] = Chan(1)

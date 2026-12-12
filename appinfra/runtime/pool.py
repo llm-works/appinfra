@@ -36,7 +36,14 @@ class Pool:
 
     def __init__(self, spawner: Spawner, limit: int) -> None:
         """A pool of *limit* slots in front of *spawner*: a Runtime,
-        this_task(), a Scheduler or a Scope."""
+        this_task(), a Scheduler or a Scope.
+
+        Raises:
+            TypeError: If *limit* is not an int; a bool is none.
+            ValueError: If it is below 1.
+        """
+        if type(limit) is not int:
+            raise TypeError(f"limit must be an int, not {limit!r}")
         if limit < 1:
             raise ValueError(f"limit must be 1 or more, not {limit}")
         self._spawner = spawner

@@ -154,6 +154,9 @@ class TestStart:
     def test_up_to_min_workers_first(self) -> None:
         assert Policy(min_workers=2).start(load()) == 2
 
+    def test_by_default_none_before_a_job_comes(self) -> None:
+        assert Policy().start(load()) == 0
+
     def test_nothing_while_no_job_waits(self) -> None:
         assert Policy(max_workers=8).start(load(worker(1))) == 0
 
@@ -206,7 +209,7 @@ class TestRetire:
         assert policy.next_check(load(*workers, now=100.0)) == pytest.approx(5.0)
 
     def test_no_next_check_without_a_worker_to_retire(self) -> None:
-        policy = Policy(idle_timeout=30.0)
+        policy = Policy(min_workers=1, idle_timeout=30.0)
         assert policy.next_check(load(worker(1, idle_since=0.0))) is None
 
 

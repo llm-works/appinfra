@@ -38,6 +38,7 @@ from .factory import Factory
 from .group import Group
 from .lazy import Lazy
 from .pool import Pool
+from .scheduler import Config as SchedulerConfig
 from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
@@ -64,6 +65,7 @@ __all__ = [
     "ProcessDetail",
     "Runtime",
     "Scheduler",
+    "SchedulerConfig",
     "SchedulerLane",
     "SchedulerLoad",
     "SchedulerPolicy",

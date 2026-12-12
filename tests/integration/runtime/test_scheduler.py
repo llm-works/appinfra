@@ -649,7 +649,7 @@ class TestProcessJobs:
     ) -> None:
         """The limit on workers ending before ready is the shared workers':
         a dedicated one's death fails its job alone, however many in a row."""
-        sched = DedicatedWorkersExit(rt, SchedulerPolicy(max_workers=1))
+        sched = DedicatedWorkersExit(rt, SchedulerPolicy(max_workers=1, min_workers=1))
         until(lambda: any(w.ready for w in sched.load().workers))
         for _ in range(3):
             with pytest.raises(ProcessExitError):
@@ -673,8 +673,11 @@ class TestScaling:
         sched = scheduler(rt, max_workers=4, min_workers=2)
         until(lambda: sum(w.ready for w in sched.load().workers) == 2)
 
-    def test_idle_workers_beyond_the_minimum_retire(self, rt: Runtime) -> None:
-        sched = scheduler(rt, max_workers=3, idle_timeout=0.0)
+    @pytest.mark.parametrize("minimum", [0, 1])
+    def test_idle_workers_beyond_the_minimum_retire(
+        self, rt: Runtime, minimum: int
+    ) -> None:
+        sched = scheduler(rt, max_workers=3, min_workers=minimum, idle_timeout=0.0)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         tasks = [sched.spawn(held, report, gate) for _ in range(3)]
@@ -682,7 +685,7 @@ class TestScaling:
         gate.close()
         for t in tasks:
             t.wait(DUE)
-        until(lambda: len(sched.load().workers) == 1)
+        until(lambda: len(sched.load().workers) == minimum)
         assert sched.spawn(pid).wait(DUE) > 0
 
 
@@ -1452,7 +1455,7 @@ class TestStop:
     ) -> None:
         """Its control task is never called, so the control loop never ends
         the sync jobs: the worker ends all the same, at once."""
-        sched = StoppedWorkers(rt, SchedulerPolicy(max_workers=1))
+        sched = StoppedWorkers(rt, SchedulerPolicy(max_workers=1, min_workers=1))
         # Read once: the worker ends at once, and leaves _workers as it does
         found: list[Any] = []
 
@@ -1859,7 +1862,7 @@ class TestStop:
     ) -> None:
         """Stopped through its stop alone, as the runtime's stop stops it
         first: quietly, not logged as a failure."""
-        sched = one_at_a_time(rt)
+        sched = scheduler(rt, max_workers=1, min_workers=1)
         until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
         sched.cancel()
         until(lambda: sched._dispatcher.down)
@@ -1870,7 +1873,7 @@ class TestStop:
     def test_its_wait_returns_once_it_has_stopped(self, rt: Runtime) -> None:
         """Its task learns of its stop from its wait for an event, and
         returns: no cancel ends it at an await of its shutdown."""
-        sched = one_at_a_time(rt)
+        sched = scheduler(rt, max_workers=1, min_workers=1)
         until(lambda: len(sched.load().workers) == 1)  # it serves: its loop task runs
         assert sched.cancel().wait(DUE) is None
         assert sched.load().workers == ()  # every worker has ended
