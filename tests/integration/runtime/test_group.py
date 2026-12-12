@@ -292,14 +292,21 @@ class TestFailure:
 
     def test_a_task_failing_at_once_has_joined_the_group(self, rt: Runtime) -> None:
         """It joins as it passes the group's gate, before it is launched: its
-        failure cancels the task pending behind it."""
+        failure cancels the task pending behind it, or refuses its spawn if
+        it lands first."""
         ran: list[int] = []
         g = Group(rt, limit=1)
         g.spawn(fails)
-        late = g.spawn(ran.append, 1)
-        with pytest.raises(StoppedError):
-            late.wait(DUE)
+        try:
+            late = g.spawn(ran.append, 1)
+        except RuntimeError:
+            pass  # the failure was recorded before the spawn
+        else:
+            with pytest.raises(StoppedError):
+                late.wait(DUE)
         assert ran == []
+        with pytest.raises(ValueError, match="boom"):
+            g.wait(DUE)
 
     def test_only_the_first_failure_cancels_the_others(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch

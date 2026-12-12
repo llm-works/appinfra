@@ -464,6 +464,19 @@ def an_owner(on: Spawner) -> tuple[Task, TaskContext]:
     return on.spawn(owner), contexts.recv(DUE)
 
 
+def cancels_seen(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The ids of the tasks cancelled from now on, in order."""
+    seen: list[int] = []
+    cancel = Task.cancel
+
+    def recorded(task: Task) -> Task:
+        seen.append(task.id)
+        return cancel(task)
+
+    monkeypatch.setattr(Task, "cancel", recorded)
+    return seen
+
+
 class TestOwner:
     """A stop of a scope's owner stops its tasks, whoever spawns them."""
 
@@ -740,7 +753,11 @@ class TestPool:
     run, the rest pending; close() stops them all."""
 
     @pytest.mark.parametrize("below", [False, True], ids=["in front", "below"])
-    def test_close_ends_a_pending_task_too(self, rt: Runtime, below: bool) -> None:
+    def test_close_ends_a_pending_task_too(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, below: bool
+    ) -> None:
+        """The pending task is cancelled first: the running one, ending,
+        frees no slot for it to launch on."""
         scope = Scope(Pool(rt, 1)) if below else Scope(rt)
         spawner = scope if below else Pool(scope, 1)
         entered, called = threading.Event(), threading.Event()
@@ -748,11 +765,30 @@ class TestPool:
         assert entered.wait(DUE)
         late = spawner.spawn(called.set)
         assert scope.tasks == (task, late)
+        cancelled = cancels_seen(monkeypatch)
         # Cancelled, the pending task ends at once
         assert scope.close(DUE)
+        assert cancelled == [late.id, task.id]
         assert task.wait(0) is True
         with pytest.raises(StoppedError):
             late.wait(0)
+        assert not called.is_set()
+
+    def test_an_owners_stop_ends_a_pending_task_first(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        owning, context = an_owner(rt)
+        scope = Scope(Pool(rt, 1), owner=context)
+        entered, called = threading.Event(), threading.Event()
+        task = scope.spawn(parked, entered)
+        assert entered.wait(DUE)
+        late = scope.spawn(called.set)
+        cancelled = cancels_seen(monkeypatch)
+        owning.cancel()
+        assert task.wait(DUE) is True
+        with pytest.raises(StoppedError):
+            late.wait(DUE)
+        assert [i for i in cancelled if i != owning.id] == [late.id, task.id]
         assert not called.is_set()
 
     def test_on_a_pool_on_a_scheduler_close_ends_a_pending_job(
@@ -817,8 +853,9 @@ class TestPool:
         [
             lambda: Scope(this_task(), timeout=0),
             lambda: Scope(Pool(this_task(), 1), timeout=0),
+            lambda: Scope(Scope(this_task()), timeout=0),
         ],
-        ids=["scope", "scope-on-pool"],
+        ids=["scope", "scope-on-pool", "scope-on-scope"],
     )
     def test_a_scope_on_this_task_in_one_of_its_tasks_takes_no_slot(
         self, rt: Runtime, nest: Callable[[], Scope]

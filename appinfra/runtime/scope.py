@@ -68,9 +68,10 @@ class Scope:
             RuntimeError: For an owner made by hand, not a task's this_task().
         """
         # this_task(): what that task spawns through, its runtime or its scope;
-        # as this_task() does, no Pool under that scope bounds it
+        # as this_task() does, no Pool under that scope bounds it. Nor under a
+        # scope nested on one made so
         self._on = spawner
-        self._in_task = False
+        self._in_task: bool = isinstance(spawner, Scope) and spawner._in_task
         if isinstance(spawner, TaskContext) and spawner._spawner is not None:
             self._on = spawner._spawner
             self._in_task = True
@@ -209,7 +210,13 @@ class Scope:
         """rt-io: the owner was stopped, or has ended: cancel every task."""
         # Not the spawn lock: the spawn that holds it may wait for rt-io. A task it
         # adds after this is cancelled by it
-        for task in self.tasks:
+        self._cancel(self.tasks)
+
+    @staticmethod
+    def _cancel(tasks: tuple[Task, ...]) -> None:
+        """Cancel *tasks*, latest first: a pool launches its pending tasks in
+        spawn order, so each is cancelled before a running one frees its slot."""
+        for task in reversed(tasks):
             task.cancel()
 
     def close(self, timeout: float | None = None) -> bool:
@@ -279,8 +286,7 @@ class Scope:
         with self._spawn_lock:  # a spawn under way has added its task by now
             self._closed = True
         tasks = self.tasks
-        for task in tasks:
-            task.cancel()
+        self._cancel(tasks)
         running = _running()
         own = None if running is None else running.task()
         for task in tasks:
