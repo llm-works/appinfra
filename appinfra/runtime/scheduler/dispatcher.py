@@ -511,6 +511,7 @@ class Dispatcher:
 
     async def _until_workers_ended(self) -> None:
         """Wait, through any cancel, until each worker's Task has ended."""
+        self._kill_unready()
         for w in list(self._workers.values()):
             while True:
                 try:
@@ -522,6 +523,7 @@ class Dispatcher:
     def _until_workers_ended_on_thread(self) -> None:
         """_until_workers_ended(), for run_on_thread(): its kill still comes
         as an event, and each worker's end as one after its Task has ended."""
+        self._kill_unready()
         workers = list(self._workers.values())
         for w in workers:
             w.task._on_end(self._wake)
@@ -529,6 +531,12 @@ class Dispatcher:
             while any(w.task.alive() for w in workers):
                 if self._events.recv() == (_KILL_WORKERS,):
                     self._kill_workers()
+
+    def _kill_unready(self) -> None:
+        """Kill each worker not ready: with the events no longer trusted, one
+        cannot be heard getting ready, and it runs no job yet."""
+        for w in self._unready():
+            w.task.kill()
 
     def _wake(self, _: TaskDone) -> None:
         """End a wait for an event, from any thread: there is something to see."""

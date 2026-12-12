@@ -903,8 +903,34 @@ class TestReadyDeadline:
         sched.spawn(pid)
         hung.recv(timeout=DUE)  # worker 1 is in its start
         sched.cancel()
+        # Private: it has stopped serving; only the drain can kill it now
+        until(lambda: sched._dispatcher.down)
         clock[0] += 1.0
         assert sched.join(DUE / 2)
+
+    def test_a_failed_drain_kills_one_not_ready_rather_than_join_it(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its events no longer trusted, it waits for the workers' Tasks: one
+        hung in its start is not heard getting ready, and is killed."""
+        clock = a_clock(monkeypatch)
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        hung: Chan[None] = Chan(None)
+        sched = DeafWorkers(rt, policy, hung)
+        dispatcher = sched._dispatcher  # Private: what its task runs
+
+        def fails(late: list[_Worker]) -> None:
+            raise RuntimeError("drain failed")
+
+        monkeypatch.setattr(dispatcher, "_kill_overdue", fails)  # Private
+        sched.spawn(pid)
+        hung.recv(timeout=DUE)  # worker 1 is in its start
+        sched.cancel()
+        until(lambda: dispatcher.down)  # stopped serving: the drain is next
+        clock[0] += 1.0
+        assert sched.join(DUE / 2)
+        with pytest.raises(RuntimeError, match="drain failed"):
+            sched.wait(DUE)
 
     def test_an_infinite_one_is_no_deadline(self, rt: Runtime) -> None:
         """Not a wait a thread's receive takes: a serving thread would fail."""
