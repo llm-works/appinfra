@@ -423,11 +423,10 @@ class TestKindAndDetail:
         [
             (double, Target.LOCAL, TaskKind.THREAD),
             (returns_on_the_loop, Target.LOCAL, TaskKind.LOOP),
-            (double, Target.GLOBAL, TaskKind.THREAD),
             (double, None, TaskKind.THREAD),
             (double, Target.ISOLATED, TaskKind.PROCESS),
         ],
-        ids=["thread", "loop", "global", "default", "process"],
+        ids=["thread", "loop", "default", "process"],
     )
     def test_a_task_tells_its_kind(
         self, rt: Runtime, fn: Any, target: Target | None, kind: TaskKind
@@ -644,7 +643,7 @@ def spawns_where_asking_fails() -> tuple[str, str]:
     raises; how each spawn ended."""
     came = []
     for _ in range(2):
-        task = this_task().spawn(len, "abc", target=Target.GLOBAL)
+        task = this_task().spawn(len, "abc", target=Target.SCHED)
         try:
             came.append(f"returned {task.wait(DUE)}")
         except Exception as e:

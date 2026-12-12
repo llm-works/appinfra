@@ -28,11 +28,16 @@ class TestConfig:
         with pytest.raises(ValueError, match="default_target"):
             Config(default_target="local")  # type: ignore[arg-type]
 
-    def test_global_by_default_needs_the_runtimes_spawner(self) -> None:
-        config = Config(default_target=Target.GLOBAL)
+    def test_sched_by_default_needs_the_runtimes_spawner(self) -> None:
+        config = Config(default_target=Target.SCHED)
         with pytest.raises(ValueError, match="spawner"):
             Runtime(MagicMock(), config)
         Runtime(MagicMock(), config, spawner=MagicMock())  # not started
+
+    def test_a_sched_spawn_is_refused_without_the_runtimes_spawner(self) -> None:
+        """Before anything else is checked: the runtime is not even started."""
+        with pytest.raises(ValueError, match="SCHED task needs the runtime's spawner"):
+            Runtime(MagicMock()).spawn(abs, 1, target=Target.SCHED)
 
     def test_no_kill_timeout_is_allowed(self) -> None:
         """A task its hard stop did not end at once is lost then."""
@@ -104,7 +109,7 @@ class TestFromConfig:
     def test_an_unknown_default_target_is_refused_with_the_known_ones(
         self, bad: object
     ) -> None:
-        with pytest.raises(ValueError, match="'local', 'global', 'isolated'"):
+        with pytest.raises(ValueError, match="'local', 'sched', 'isolated'"):
             Config.from_config({"default_target": bad})
 
     @pytest.mark.parametrize("bad", ["soon", True, None])

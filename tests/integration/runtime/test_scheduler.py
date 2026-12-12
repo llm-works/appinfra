@@ -487,7 +487,7 @@ class TestDeriveLg:
     """spawn(derive_lg=): the job's logger, below its worker's."""
 
     @pytest.mark.parametrize("fn", [lg_name, alg_name])
-    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_a_job_logs_under_its_suffix_below_its_workers(
         self, rt: Runtime, fn: Callable[..., Any], target: Target
     ) -> None:
@@ -527,7 +527,7 @@ class TestName:
     """spawn(name=): the task's name in its worker too."""
 
     @pytest.mark.parametrize("fn", [task_name, atask_name])
-    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_a_task_has_the_name_it_was_given_in_its_worker(
         self, rt: Runtime, fn: Callable[..., Any], target: Target
     ) -> None:
@@ -554,12 +554,12 @@ class TestProcessJobs:
         with pytest.raises(ValueError, match="LOCAL"):
             sched.spawn(pid, target=Target.LOCAL)
 
-    def test_a_job_is_global_unless_told(self, rt: Runtime) -> None:
+    def test_a_job_is_sched_unless_told(self, rt: Runtime) -> None:
         """Through a Pool too, which passes on that it was not told."""
         sched = scheduler(rt, max_workers=1)
         pids = {
             sched.spawn(pid).wait(DUE),
-            sched.spawn(pid, target=Target.GLOBAL).wait(DUE),
+            sched.spawn(pid, target=Target.SCHED).wait(DUE),
             Pool(sched, 1).spawn(pid).wait(DUE),
         }
         assert len(pids) == 1 and os.getpid() not in pids
@@ -1581,7 +1581,7 @@ class TestStop:
     # did once it was told to stop: the cases below
 
     @pytest.mark.parametrize(
-        "target", [Target.GLOBAL, Target.ISOLATED], ids=["shared", "dedicated"]
+        "target", [Target.SCHED, Target.ISOLATED], ids=["shared", "dedicated"]
     )
     def test_stop_gives_the_result_of_a_function_that_returns(
         self, rt: Runtime, target: Target
@@ -1943,7 +1943,7 @@ class TestStop:
         )
         assert len({sched, sched}) == 1 and sched != sched.spawn(pid)
 
-    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_no_job_is_handed_out_once_stopped(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, target: Target
     ) -> None:

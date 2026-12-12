@@ -166,7 +166,7 @@ async def aloses_a_task(report: Chan[int]) -> None:
 def kills_a_sub_job(gate: Chan[None]) -> tuple[bool, bool]:
     """Kill a sub-job that is lost: whether it has ended here, and is lost."""
     report: Chan[int] = Chan(None)
-    task = this_task().spawn(deaf, report, gate, target=Target.GLOBAL)
+    task = this_task().spawn(deaf, report, gate, target=Target.SCHED)
     assert report.recv(timeout=DUE) == os.getpid(), "not in this worker"
     return task.kill().join(DUE), task.lost
 

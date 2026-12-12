@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler job's spawn with the GLOBAL or ISOLATED target: the sub-job is
+"""A Scheduler job's spawn with the SCHED or ISOLATED target: the sub-job is
 a job of the same Scheduler, placed on a worker."""
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def fails(message: str) -> None:
 
 def spawns_one_that_fails(message: str) -> str:
     try:
-        this_task().spawn(fails, message, target=Target.GLOBAL).wait(timeout=DUE)
+        this_task().spawn(fails, message, target=Target.SCHED).wait(timeout=DUE)
     except ValueError as e:
         return str(e)
     return "no error"
@@ -86,7 +86,7 @@ def sends(said: Chan[str], word: str) -> None:
 
 def spawns_a_sender(said: Chan[str], word: str) -> None:
     """Hand *said*, of the scheduling process, on to a sub-job."""
-    this_task().spawn(sends, said, word, target=Target.GLOBAL).wait(timeout=DUE)
+    this_task().spawn(sends, said, word, target=Target.SCHED).wait(timeout=DUE)
 
 
 def until_stopped(up: Chan[int]) -> bool:
@@ -97,7 +97,7 @@ def until_stopped(up: Chan[int]) -> bool:
 
 def cancels_its_sub_job(up: Chan[int]) -> tuple[int, bool]:
     """The pid its sub-job ran in, and whether that saw its stop."""
-    sub = this_task().spawn(until_stopped, up, target=Target.GLOBAL)
+    sub = this_task().spawn(until_stopped, up, target=Target.SCHED)
     ran_in = up.recv(timeout=DUE)
     sub.cancel()
     return ran_in, sub.wait(timeout=DUE)
@@ -105,7 +105,7 @@ def cancels_its_sub_job(up: Chan[int]) -> tuple[int, bool]:
 
 def kills_its_sub_job(up: Chan[int]) -> str:
     """How the wait for a sub-job ends that returns as it is killed."""
-    sub = this_task().spawn(until_stopped, up, target=Target.GLOBAL)
+    sub = this_task().spawn(until_stopped, up, target=Target.SCHED)
     up.recv(timeout=DUE)
     sub.kill()
     try:
@@ -124,12 +124,12 @@ def told(up: Chan[str], go: Chan[None]) -> None:
 def waits_once_told(up: Chan[str], go: Chan[None]) -> None:
     """Once told(), wait for a sub-job, which reports."""
     told(up, go)
-    this_task().spawn(sends, up, "sub-job", target=Target.GLOBAL).wait(timeout=DUE)
+    this_task().spawn(sends, up, "sub-job", target=Target.SCHED).wait(timeout=DUE)
 
 
 async def awaits_one_until_stopped(up: Chan[int]) -> None:
     """Await a sub-job that reports, and runs until it is stopped."""
-    await this_task().spawn(until_stopped, up, target=Target.GLOBAL)
+    await this_task().spawn(until_stopped, up, target=Target.SCHED)
 
 
 async def holds(up: Chan[int], go: Chan[None]) -> None:
@@ -143,27 +143,27 @@ def chain(depth: int) -> int:
     """The length of a chain of *depth* sub-jobs, each waiting for the next."""
     if depth == 0:
         return 1
-    return 1 + this_task().spawn(chain, depth - 1, target=Target.GLOBAL).wait(DUE)
+    return 1 + this_task().spawn(chain, depth - 1, target=Target.SCHED).wait(DUE)
 
 
 async def achain(depth: int) -> int:
     """chain(), of coroutines."""
     if depth == 0:
         return 1
-    return 1 + await this_task().spawn(achain, depth - 1, target=Target.GLOBAL)
+    return 1 + await this_task().spawn(achain, depth - 1, target=Target.SCHED)
 
 
 def mixed(depth: int) -> int:
     """chain(), every other one a coroutine."""
     if depth == 0:
         return 1
-    return 1 + this_task().spawn(amixed, depth - 1, target=Target.GLOBAL).wait(DUE)
+    return 1 + this_task().spawn(amixed, depth - 1, target=Target.SCHED).wait(DUE)
 
 
 async def amixed(depth: int) -> int:
     if depth == 0:
         return 1
-    return 1 + await this_task().spawn(mixed, depth - 1, target=Target.GLOBAL)
+    return 1 + await this_task().spawn(mixed, depth - 1, target=Target.SCHED)
 
 
 def through_a_local_task(depth: int) -> int:
@@ -179,7 +179,7 @@ def through_an_isolated_task(depth: int) -> int:
 def by_chan(depth: int) -> int:
     """chain(), its length received on a Chan."""
     length: Chan[int] = Chan(1)
-    this_task().spawn(sends_length, length, depth - 1, target=Target.GLOBAL)
+    this_task().spawn(sends_length, length, depth - 1, target=Target.SCHED)
     return 1 + length.recv(timeout=DUE)
 
 
@@ -189,7 +189,7 @@ def sends_length(length: Chan[int], depth: int) -> None:
 
 def once_accepted(depth: int) -> int:
     """chain(), waited for once it is placed."""
-    sub = this_task().spawn(chain, depth - 1, target=Target.GLOBAL)
+    sub = this_task().spawn(chain, depth - 1, target=Target.SCHED)
     sub.wait_accepted(DUE)
     return 1 + sub.wait(DUE)
 
@@ -197,7 +197,7 @@ def once_accepted(depth: int) -> int:
 def in_a_group(depth: int) -> int:
     """chain(), waited for as a Group's."""
     group = Group(this_task())
-    group.spawn(chain, depth - 1, target=Target.GLOBAL)
+    group.spawn(chain, depth - 1, target=Target.SCHED)
     return 1 + sum(group.wait(DUE))
 
 
@@ -305,7 +305,7 @@ class TestASubJob:
         self, rt: Runtime, job: Any
     ) -> None:
         sched = scheduler(rt, max_workers=2)
-        parent, sub = sched.spawn(job, Target.GLOBAL).wait(timeout=DUE)
+        parent, sub = sched.spawn(job, Target.SCHED).wait(timeout=DUE)
         assert os.getpid() not in (parent, sub)
 
     def test_isolated_runs_in_a_worker_of_its_own(self, rt: Runtime) -> None:
@@ -316,7 +316,7 @@ class TestASubJob:
     def test_counts_as_a_job_of_the_scheduler(self, rt: Runtime) -> None:
         """It waits for a slot as any job: the one its parent gives back."""
         sched = scheduler(rt, max_workers=1, sync_slots=1)
-        parent, sub = sched.spawn(spawns, Target.GLOBAL).wait(timeout=DUE)
+        parent, sub = sched.spawn(spawns, Target.SCHED).wait(timeout=DUE)
         assert parent == sub
 
     def test_its_error_is_raised_to_the_job_that_waits(self, rt: Runtime) -> None:

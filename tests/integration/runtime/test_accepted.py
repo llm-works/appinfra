@@ -102,7 +102,7 @@ def function_of_a_module_made_here() -> Callable[..., Any]:
 def refused_from_a_child() -> str:
     """In a child: what the acceptance wait raises for a task the main
     runtime cannot make."""
-    task = this_task().spawn(function_of_a_module_made_here(), target=Target.GLOBAL)
+    task = this_task().spawn(function_of_a_module_made_here(), target=Target.SCHED)
     try:
         task.wait_accepted(DUE)
     except Exception as e:
@@ -277,15 +277,18 @@ class TestSchedulerProcessEnded:
 
 
 class TestAskedByAChild:
-    @pytest.mark.parametrize("target", [Target.GLOBAL, Target.ISOLATED])
+    @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_a_childs_task_is_accepted_once_the_main_runtime_has_it(
-        self, rt: Runtime, target: Target
+        self, target: Target
     ) -> None:
-        child, ran_in = rt.spawn(
-            accepted_from_a_child, target, target=Target.ISOLATED
-        ).wait(DUE)
-        assert child != os.getpid()
-        assert (ran_in == os.getpid()) == (target is Target.GLOBAL)
+        """SCHED on a runtime with a spawner, whose worker runs it."""
+        lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        spawner = Scheduler if target is Target.SCHED else None
+        with Runtime(lg, spawner=spawner) as rt:
+            child, ran_in = rt.spawn(
+                accepted_from_a_child, target, target=Target.ISOLATED
+            ).wait(DUE)
+        assert len({os.getpid(), child, ran_in}) == 3
 
     def test_a_task_the_main_runtime_cannot_make_is_not_accepted(
         self, rt: Runtime

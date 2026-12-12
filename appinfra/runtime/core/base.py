@@ -134,9 +134,8 @@ class _Runtime:
         Args:
             done: A channel the task's TaskDone is sent on; detaches the task.
             target: LOCAL calls *fn* on the loop if async, else on a thread.
-                GLOBAL leaves the place to the runtime's spawner; without
-                one, it is LOCAL except in a process task's child, which has
-                the main process run it. ISOLATED calls *fn* in a child
+                SCHED leaves the place to the runtime's spawner, or in a
+                Scheduler's worker to that Scheduler. ISOLATED calls *fn* in a child
                 process: arguments and outcome are pickled. None is the
                 runtime config's default_target.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
@@ -145,6 +144,7 @@ class _Runtime:
             NotRunningError: If the runtime is not running; a RuntimeError.
             RuntimeError: In a process forked while a runtime ran.
             TypeError: If *fn* is the spawner's to place and does not pickle.
+            ValueError: For SCHED on a runtime without a spawner.
         """
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 

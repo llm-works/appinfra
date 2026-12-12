@@ -33,7 +33,7 @@ class Target(enum.StrEnum):
     """Where spawn() runs a task."""
 
     LOCAL = "local"  # the caller's process: on its loop, or a thread
-    GLOBAL = "global"  # where the spawner puts it, in whichever process
+    SCHED = "sched"  # a worker of a Scheduler: the runtime's spawner, or the caller's
     ISOLATED = "isolated"  # a process of its own
 
 
@@ -115,15 +115,15 @@ class TaskContext:
 
         The new task is a peer: this task's end or stop does not stop it. It
         is in the Scope this task is in, if any. In a process task's child a
-        LOCAL task runs there and stops with the process task; a GLOBAL or
+        LOCAL task runs there and stops with the process task; a SCHED or
         ISOLATED one is spawned by the main runtime, and runs on once the
         child ends unless spawned through a Scope made there. With no target
-        it is LOCAL, or GLOBAL if the runtime has a spawner.
+        it is the runtime config's default_target.
 
         Raises:
             RuntimeError: In a context made by hand; and as Runtime.spawn(), or
                 as Scope.spawn() in a task of one, StoppedError too.
-            TypeError: In a process task's child, for a GLOBAL or ISOLATED
+            TypeError: In a process task's child, for a SCHED or ISOLATED
                 task whose function or arguments do not pickle.
         """
         if self._spawner is None:

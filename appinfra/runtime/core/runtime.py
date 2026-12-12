@@ -74,15 +74,15 @@ class Runtime(_Runtime):
         """A runtime not yet started, configured by *config*.
 
         *spawner* makes the runtime's spawner: the Scheduler, on the runtime
-        it is called with, that places what is spawned GLOBAL, in every
+        it is called with, that places what is spawned SCHED, in every
         process of the runtime; start() calls it.
 
         Raises:
-            ValueError: If the config's default_target is GLOBAL, and there
+            ValueError: If the config's default_target is SCHED, and there
                 is no spawner.
         """
-        if config.default_target is Target.GLOBAL and spawner is None:
-            raise ValueError("default_target GLOBAL needs the runtime's spawner")
+        if config.default_target is Target.SCHED and spawner is None:
+            raise ValueError("default_target SCHED needs the runtime's spawner")
         super().__init__(lg, config)
         self._make_spawner = spawner
         self._spawner: Scheduler | None = None  # set by start()
@@ -191,9 +191,11 @@ class Runtime(_Runtime):
 
     def _placer(self, target: Target) -> Scheduler | None:
         """The runtime's spawner, if a task with *target* is its to place;
-        RuntimeError while it is being made."""
-        if target is not Target.GLOBAL:
+        ValueError for SCHED without one, RuntimeError while it is made."""
+        if target is not Target.SCHED:
             return None
+        if self._make_spawner is None:
+            raise ValueError("a SCHED task needs the runtime's spawner: it has none")
         if self._making:
             raise RuntimeError(
                 "the runtime's spawner is still being made: "

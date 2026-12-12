@@ -51,7 +51,7 @@ class Config:
         kill_timeout: Seconds a task has to end after its hard stop, before
             it is lost; a task on a thread is lost at once.
         default_target: Where spawn() puts a task given no target, in every
-            process of the runtime; GLOBAL needs the runtime's spawner.
+            process of the runtime; SCHED needs the runtime's spawner.
     """
 
     process: ProcessConfig = field(default_factory=ProcessConfig)
@@ -77,7 +77,7 @@ class Config:
         """The config a section gives, a key left out keeping its default.
 
         A timeout is seconds, or a duration string such as "500ms" or "1m30s";
-        default_target is a Target's value: local, global or isolated.
+        default_target is a Target's value: local, sched or isolated.
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
