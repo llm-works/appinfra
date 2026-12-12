@@ -722,11 +722,14 @@ class _Task(ABC):
             self._called_off()
         return True
 
-    def _never_called(self) -> None:
-        """The task ends without its call, which then never begins: a later
-        kill has nothing to call off."""
+    def _never_called(self) -> bool:
+        """Claim that the call never begins, for a caller that then ends the
+        task: False if a kill or the runner ended it first."""
         with _STARTING:
+            if self._fn is _no_call:
+                return False
             self._fn, self._args = _no_call, ()
+        return True
 
     def _called_off(self) -> None:
         """Its stop came before its call: end the task as stopped."""

@@ -271,8 +271,7 @@ class _Runtime:
         # Not under the lock: the end is reported here
         if error is None:
             self._discard(t)
-        else:
-            t._never_called()
+        elif t._never_called():  # else a kill ended it meanwhile
             t._raised(error)
             t._end()
         return True
@@ -282,11 +281,12 @@ class _Runtime:
         try:
             t.discard()
         except Exception as e:  # as a loop that has stopped refuses it
+            if not t._never_called():  # a kill ended it meanwhile
+                return
             self._lg.warning(
                 "discard of a pending task failed",
                 extra={"task_id": t.id, "exception": e},
             )
-            t._never_called()
             t.stopped = True
             t._end()
 

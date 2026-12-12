@@ -302,6 +302,29 @@ class TestPending:
         with pytest.raises(TimeoutError):
             done.recv(timeout=0)
 
+    def test_a_kill_as_its_discard_fails_ends_it_once(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The kill lands after the task left the pending ones and before the
+        failed discard ends it: whichever ends it first, it ends once."""
+        pool = Pool(rt, 1)
+        first = hold(pool)
+        spawned: list[Task] = []
+
+        def killed_then_refuses(_: _ThreadTask) -> None:
+            spawned[0].kill()
+            raise RuntimeError("cannot discard")
+
+        monkeypatch.setattr(_ThreadTask, "discard", killed_then_refuses)  # Private
+        done: Chan[TaskDone] = Chan(None)
+        spawned.append(pool.spawn(double, 21, done=done))
+        spawned[0].cancel()
+        first.cancel()
+        assert spawned[0].join(DUE)
+        assert isinstance(done.recv(timeout=DUE).error, StoppedError)
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
     def test_one_that_fails_to_launch_ends_with_the_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
