@@ -403,10 +403,10 @@ listener.close()
 ```
 
 **Key points:**
-- `logger.queue_config(queue)` captures everything workers need: queue, log level, and
-  `LogLevelManager` pattern rules
-- `Logger.from_queue_config(config, name)` restores the configuration and applies pattern-based
-  level rules to the logger name
+- `logger.queue_config(queue)` captures everything workers need: queue, the lowest level the
+  logger lets through (its ancestors included), its name, and `LogLevelManager` pattern rules
+- `Logger.from_queue_config(config, name)` restores the configuration; under the carried logger's
+  own name it keeps the carried level, and under another name it applies the pattern rules
 - Call `from_queue_config()` once per process, then use `derive_lg()` for additional loggers
 - `MPQueueHandler` automatically formats exceptions before pickling (traceback preserved)
 - `LogQueueListener` runs in a background daemon thread
