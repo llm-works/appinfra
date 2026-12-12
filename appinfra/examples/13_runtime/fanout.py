@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from appinfra.app import App, AppBuilder
 from appinfra.log import Logger
-from appinfra.runtime import Factory, Scheduler, SchedulerPolicy, Target, this_task
+from appinfra.runtime import Factory, SchedulerPolicy, Target, this_task
 
 
 async def burn(seconds: float) -> int:
@@ -56,11 +56,10 @@ async def fan_out(count: int, seconds: float) -> tuple[int, list[int]]:
 
 
 def run(lg: Logger, count: int, seconds: float) -> tuple[int, list[int]]:
-    """A runtime, a scheduler with a worker per task, and the one task that
-    spawns them."""
-    with Factory(lg).create() as rt:
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=count))
-        result: tuple[int, list[int]] = sched.spawn(fan_out, count, seconds).wait()
+    """A runtime whose scheduler has a worker per task, and the one task that
+    spawns them, given no target: on that scheduler."""
+    with Factory(lg).runtime(policy=SchedulerPolicy(max_workers=count)) as rt:
+        result: tuple[int, list[int]] = rt.spawn(fan_out, count, seconds).wait()
         return result
 
 

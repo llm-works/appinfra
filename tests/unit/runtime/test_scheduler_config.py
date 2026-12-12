@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""runtime.SchedulerConfig: a Scheduler's kind and policy, in code or from a
+runtime entry's scheduler section."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from appinfra.runtime import SchedulerConfig, SchedulerPolicy, TaskKind
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnPolicy(SchedulerPolicy):
+    """An application's policy, with a field of its own."""
+
+    burst: int = 1
+    grace: float = 1.0
+
+
+class TestSchedulerConfig:
+    def test_the_defaults(self) -> None:
+        config = SchedulerConfig()
+        assert config.kind is TaskKind.LOOP
+        assert config.policy == SchedulerPolicy()
+
+    @pytest.mark.parametrize(
+        ("field", "value"), [("kind", "thread"), ("policy", {"max_workers": 2})]
+    )
+    def test_a_field_of_the_wrong_type_is_refused(
+        self, field: str, value: object
+    ) -> None:
+        with pytest.raises(TypeError, match=field):
+            SchedulerConfig(**{field: value})  # type: ignore[arg-type]
+
+
+class TestFromConfig:
+    def test_an_empty_section_gives_the_defaults(self) -> None:
+        assert SchedulerConfig.from_config({}) == SchedulerConfig()
+
+    @pytest.mark.parametrize("kind", list(TaskKind))
+    def test_the_kind_is_read_by_its_value(self, kind: TaskKind) -> None:
+        assert SchedulerConfig.from_config({"kind": kind.value}).kind is kind
+
+    def test_the_policys_fields_are_read(self) -> None:
+        section = {"max_workers": 4, "min_workers": 0, "idle_timeout": "1m30s"}
+        policy = SchedulerConfig.from_config(section).policy
+        assert (policy.max_workers, policy.min_workers) == (4, 0)
+        assert policy.idle_timeout == 90.0
+
+    def test_a_policy_of_the_apps_own_class_keeps_it(self) -> None:
+        section = {"burst": 3, "grace": "500ms", "sync_slots": 2}
+        policy = SchedulerConfig.from_config(section, OwnPolicy()).policy
+        assert policy == OwnPolicy(burst=3, grace=0.5, sync_slots=2)
+
+    def test_the_policy_given_keeps_what_the_section_leaves_out(self) -> None:
+        given = SchedulerPolicy(max_workers=6, async_slots=10)
+        policy = SchedulerConfig.from_config({"max_workers": 2}, given).policy
+        assert policy == SchedulerPolicy(max_workers=2, async_slots=10)
+
+    @pytest.mark.parametrize(
+        ("section", "match"),
+        [
+            ({"max_worker": 2}, "unknown runtime scheduler keys"),
+            ({"kind": "fiber"}, "kind must be one of"),
+            ({"max_workers": "4"}, "max_workers must be an int"),
+            ({"max_workers": 0}, "max_workers must be 1 or more"),
+            ({"idle_timeout": "soon"}, "idle_timeout"),
+            ({"burst": 1}, "unknown runtime scheduler keys"),
+        ],
+    )
+    def test_a_bad_section_is_refused(
+        self, section: dict[str, object], match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            SchedulerConfig.from_config(section)

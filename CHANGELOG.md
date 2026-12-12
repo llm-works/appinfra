@@ -51,10 +51,11 @@ For API stability guarantees and deprecation policy, see
   front of anything that spawns, at most so many of its tasks at once, the rest pending:
   `spawn()` never waits; a `Scope` may be made on one), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
-  subclassing; `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside
-  `max_workers`; a `SCHED` or `ISOLATED` spawn in a worker is the scheduler's too, unless the
-  runtime has a spawner of its own; a task with no free slot waits for one, and `spawn()` never
-  does; a task that waits for one it spawned gives its slot back meanwhile; itself a `Task`,
+  subclassing; no worker starts before a task comes, unless `min_workers` is set;
+  `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside `max_workers`; a
+  `SCHED` or `ISOLATED` spawn in a worker is the scheduler's too, unless the runtime has a
+  spawner of its own; a task with no free slot waits for one, and `spawn()` never does; a task
+  that waits for one it spawned gives its slot back meanwhile; itself a `Task`,
   stopped by its `cancel()`, or with a `Scope` given as `scope=`, and on a thread or in a
   process of its own with `kind=TaskKind.THREAD` or `TaskKind.PROCESS`; made by
   `Runtime(lg, spawner=...)`, it places every task spawned with `SCHED`, but one spawned on
@@ -66,8 +67,10 @@ For API stability guarantees and deprecation policy, see
   `SCHED` or `ISOLATED` task is spawned from the main process, by what spawned that process
   task, or with a runtime's own spawner, by that one if `SCHED` and by the runtime if
   `ISOLATED`, and outlives it, unless spawned through a `Scope` made there),
-  and `Config`. A runtime from `Factory` logs as `runtime`; `Factory(lg).create()` needs no
-  config. See `docs/api/runtime.md`.
+  `Config`, and `Factory` (by name from a runtime section: `runtime()`, which starts with a
+  `Scheduler` of its own and `default_target` `SCHED`, `scheduler()` and `pool()`;
+  `SchedulerConfig` reads a scheduler section). A runtime from `Factory` logs as `runtime`;
+  `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native

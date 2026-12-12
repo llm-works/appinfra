@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from appinfra.app import App, AppBuilder
 from appinfra.log import Logger
-from appinfra.runtime import Factory, Scheduler, SchedulerPolicy
+from appinfra.runtime import Factory, SchedulerPolicy
 
 
 def burn(seconds: float) -> tuple[int, int]:
@@ -48,13 +48,13 @@ def burn(seconds: float) -> tuple[int, int]:
 
 
 def run(lg: Logger, count: int, seconds: float) -> list[tuple[int, int]]:
-    """The whole stack: a runtime from the factory, which logs as runtime; a
-    scheduler on it, logging as runtime/sched, its workers as
-    runtime/worker-<id>; every task spawned at once, then each waited for. A
-    worker starts per task waiting, up to every core but one."""
-    with Factory(lg).create() as rt:
-        sched = Scheduler(rt)
-        tasks = [sched.spawn(burn, seconds) for _ in range(count)]
+    """The whole stack: a runtime from the factory, which logs as runtime and
+    starts with a scheduler of its own, logging as runtime/sched, its workers
+    as runtime/worker-<id>; every task spawned at once, with no target, so on
+    that scheduler, then each waited for. A worker starts per task waiting, up
+    to every core but one."""
+    with Factory(lg).runtime() as rt:
+        tasks = [rt.spawn(burn, seconds) for _ in range(count)]
         return [t.wait() for t in tasks]
 
 

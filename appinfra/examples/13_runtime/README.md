@@ -63,9 +63,10 @@ python processes.py
 
 ## `scheduler.py`
 
-CPU-bound tasks in worker processes, one core each: a `Scheduler` starts a worker per task
-waiting, up to every core but one, and the process running the script only coordinates. Watch
-`htop` while it runs.
+CPU-bound tasks in worker processes, one core each: the runtime from `Factory(lg).runtime()`
+starts with a `Scheduler` of its own, which takes every task spawned with no target and starts a
+worker per task waiting, up to every core but one, and the process running the script only
+coordinates. Watch `htop` while it runs.
 
 | Flag | What it sets |
 |------|--------------|
@@ -87,7 +88,7 @@ once the loop is free again, on a thread or in a process at once.
 | Flag | What it sets |
 |------|--------------|
 | `-s`, `--seconds` | seconds the loop is held |
-| `-l trace` | every scheduling decision, logged on `runtime/sched-<kind>` |
+| `-l trace` | every scheduling decision, logged on `sched-<kind>` |
 
 ```bash
 python scheduler_kinds.py -s 3

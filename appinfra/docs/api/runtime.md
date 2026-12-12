@@ -584,24 +584,31 @@ rt.flush(5.0)  # each has ended: by itself, by its hard stop, or lost
 ### Configuration
 
 Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides them in code, and
-`Factory` builds a runtime by name from a runtime section, an app config's `runtime`:
+`Factory` builds by name what a runtime section, an app config's `runtime`, describes: a runtime
+that starts with a [`Scheduler`](#scheduler) of its own for its
+[spawner](#the-runtimes-spawner), and the Schedulers and Pools made on one:
 
 ```python
 from appinfra.runtime import Config, Factory, ProcessConfig, Runtime
 
-rt = Runtime(lg)  # forkserver, a 5 s stop
+rt = Runtime(lg)  # forkserver, a 5 s stop, no scheduler
 rt = Runtime(lg, Config(process=ProcessConfig(method="spawn"), stop_timeout=10.0))
 
-# The defaults, logging as runtime
-rt = Factory(lg).create()
+# The defaults, logging as runtime: a task given no target runs in a worker
+rt = Factory(lg).runtime()
 
 # The section's compute entry, logging as runtime/compute
-rt = Factory(lg, config.runtime).create("compute")
+factory = Factory(lg, config.runtime)
+with factory.runtime("compute") as rt:
+    # At most 16 of the tasks spawned through it at once
+    pool = factory.pool(rt, "compute")
+    # Another scheduler on the same runtime
+    other = factory.scheduler(rt, "compute")
 ```
 
 ```yaml
 runtime:
-  default:            # what Factory.create() with no name builds; the defaults if left out
+  default:            # what Factory.runtime() with no name builds; the defaults if left out
     process:
       method: forkserver
   compute:
@@ -610,6 +617,12 @@ runtime:
     stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
     kill_timeout: 2s
     default_target: isolated  # local, sched or isolated
+    scheduler:
+      kind: thread    # loop, thread or process
+      max_workers: 8  # and any other field of the policy
+      idle_timeout: 1m
+    pool:
+      limit: 16
 ```
 
 | Key | Default | Meaning |
@@ -617,19 +630,31 @@ runtime:
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
-| `default_target` | `local` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner) |
+| `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
+| `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
+| `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `sync_slots`, `async_slots`, `idle_timeout`, `ready_timeout`, and a subclass's own; a float one in seconds or a duration |
+| `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; an unknown runtime name raises `KeyError` naming the known ones, all but
   `default`, which has the defaults when the section leaves it out
+- `Factory.runtime(name, policy)` gives a runtime not started, which makes
+  `Factory.scheduler(rt, name, policy)` its spawner as it starts. `Factory.scheduler()` makes one
+  on a running runtime, and `Factory.pool(spawner, name)` a `Pool` in front of any spawner. The
+  `policy` given, `SchedulerPolicy()` unless told, has the entry's `scheduler` fields set on it,
+  so a policy of an application's own class keeps that class
+- `Factory.runtime_config(name)` and `Factory.scheduler_config(name, policy)` give what those are
+  made with: a `Config`, and a `SchedulerConfig` of `kind` and `policy`;
+  `SchedulerConfig.from_config(section, policy)` reads a scheduler section on its own
 - the section is any mapping of names to runtime configs: a plain dict, or an app config's
   `runtime`; an app whose config may have none passes `config.get("runtime", {})`
 - `INFRA_RUNTIME_<NAME>_<KEY>` overrides a key the config declares, e.g.
   `INFRA_RUNTIME_COMPUTE_PROCESS_METHOD=forkserver`, when the section given to `Factory` is loaded
   through `appinfra.config.Config` (an App's, `Config.from_path()`, `Config.from_spec()`), which
   applies the overrides as it loads; a plain mapping gets none. appinfra's own `etc/infra.yaml`
-  declares a `default` runtime with every key, so `INFRA_RUNTIME_DEFAULT_...` works there out of
-  the box
+  declares a `default` runtime with every key but the policy's fields and `pool`, so
+  `INFRA_RUNTIME_DEFAULT_...` works there out of the box; `max_workers`' default depends on the
+  machine, so a policy field is declared by the application that sets it
 - `rt.config` is what a runtime was configured with. An application that also uses
   `appinfra.config.Config` imports it under another name: `from appinfra.runtime import Config as
   RuntimeConfig`
@@ -1178,7 +1203,7 @@ coordinates: the home of every Chan its workers use and every child's link go th
 work holding its GIL would slow every worker down.
 
 ```python
-from appinfra.runtime import Factory, Scheduler, SchedulerPolicy
+from appinfra.runtime import Runtime, Scheduler, SchedulerPolicy
 
 
 def render(path: str) -> int:  # module level: a worker imports it
@@ -1186,13 +1211,16 @@ def render(path: str) -> int:  # module level: a worker imports it
 
 
 if __name__ == "__main__":
-    with Factory(lg).create() as rt:
+    with Runtime(lg) as rt:
         # The default policy: a worker per core but one
         sched = Scheduler(rt, SchedulerPolicy())
         # Those past the workers' slots wait their turn
         tasks = [sched.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
 ```
+
+A runtime from [`Factory`](#configuration) starts with one of its own: `Factory(lg).runtime()`
+spawns what is given no target on it, as `rt.spawner`.
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` takes
   `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling
@@ -1314,7 +1342,7 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
 | `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
 | `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does. No task waits for a starting worker while `load.late` |
-| `start(load)` | up to `min_workers` (1), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
+| `start(load)` | up to `min_workers` (0: none before a task comes), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending; 1 ms at least |
 
@@ -1373,11 +1401,12 @@ class OneWorker(SchedulerPolicy):
 
 ### The runtime's spawner
 
-`Runtime(lg, config, spawner=...)`, or `Factory(lg).create(spawner=...)`, gives a runtime a
-scheduler of its own, which spreads what is spawned over its workers, with no `sched` to pass
-around. `spawner` is a function that makes it, since a `Scheduler` is made on a running runtime.
-`default_target` `SCHED` in the runtime's config has the spawner place what is spawned with no
-target; it needs the spawner, and `Runtime()` raises `ValueError` without one:
+`Runtime(lg, config, spawner=...)` gives a runtime a scheduler of its own, which spreads what is
+spawned over its workers, with no `sched` to pass around; `Factory(lg).runtime()` gives every
+runtime it makes one, configured from its entry, with `default_target` `SCHED`. `spawner` is a
+function that makes it, since a `Scheduler` is made on a running runtime. `default_target`
+`SCHED` in the runtime's config has the spawner place what is spawned with no target; it needs
+the spawner, and `Runtime()` raises `ValueError` without one:
 
 ```python
 def make_scheduler(rt: Runtime) -> Scheduler:
@@ -1431,7 +1460,8 @@ turns on the scheduler's decisions alone.
 |------|------|
 | `Runtime` | runs tasks: `start`, `spawn`, `flush`, `shutdown`, `config`, `lg`, `spawner`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, logs, stop timeout |
-| `Factory` | runtimes by name from a runtime section: `create(name, spawner=None)`, logging as `runtime` or `runtime/<name>`; `config(name)` |
+| `Factory` | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `runtime_config(name)`, `scheduler_config(name, policy)` |
+| `SchedulerConfig` | a Scheduler's `kind` and `policy`; `from_config(section, policy)` |
 | `Task` | the handle `spawn()` returns |
 | `Target` | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |

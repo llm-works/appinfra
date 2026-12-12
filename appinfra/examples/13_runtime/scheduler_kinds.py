@@ -19,7 +19,7 @@ is free again, on a thread or in a process they end at once.
 
     python scheduler_kinds.py           # the loop held for 1 s
     python scheduler_kinds.py -s 3      # held for 3 s
-    python scheduler_kinds.py -l trace  # every decision, on runtime/sched-<kind>
+    python scheduler_kinds.py -l trace  # every decision, on sched-<kind>
 """
 
 import sys
@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from appinfra.app import App, AppBuilder
 from appinfra.log import Logger
-from appinfra.runtime import Factory, Runtime, Scheduler, SchedulerPolicy, TaskKind
+from appinfra.runtime import Runtime, Scheduler, SchedulerPolicy, TaskKind
 
 
 def square(n: int) -> int:
@@ -66,8 +66,9 @@ def run_on(rt: Runtime, kind: TaskKind, held: float) -> tuple[list[int], float]:
 
 
 def run(lg: Logger, held: float) -> None:
-    """A scheduler of each kind in turn, on one runtime."""
-    with Factory(lg).create() as rt:
+    """A scheduler of each kind in turn, on one runtime of no scheduler of its
+    own: a task given no target runs on its loop."""
+    with Runtime(lg) as rt:
         for kind in TaskKind:
             results, elapsed = run_on(rt, kind, held)
             lg.info(

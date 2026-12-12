@@ -21,7 +21,6 @@ import pytest
 from appinfra.runtime import (
     Chan,
     Config,
-    Factory,
     NotRunningError,
     Pool,
     Runtime,
@@ -507,11 +506,6 @@ class TestMade:
             with Runtime(quiet_lg(), spawner=make_spawner) as rt:
                 assert rt.spawner is not None
         assert len(seen) == 1 and "still being made" in seen[0], seen
-
-    def test_a_factorys_runtime_has_one_too(self) -> None:
-        section = {"default": {"default_target": "sched"}}
-        with Factory(quiet_lg(), section).create(spawner=make_spawner) as rt:
-            assert rt.spawn(where).wait(DUE)[1] == "spawner"
 
     def test_one_that_raises_fails_the_start(self) -> None:
         def make(rt: Runtime) -> Scheduler:

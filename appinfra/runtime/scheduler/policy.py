@@ -111,7 +111,7 @@ class Policy:
     """
 
     max_workers: int = field(default_factory=_cores_but_one)
-    min_workers: int = 1
+    min_workers: int = 0
     sync_slots: int = 1
     async_slots: int = 100
     idle_timeout: float = 30.0
