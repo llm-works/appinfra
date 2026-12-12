@@ -337,6 +337,33 @@ class TestLoggerQueueConfig:
 
         assert config["level"] == logging.WARNING
 
+    @pytest.mark.parametrize(
+        ("case", "level"),
+        [
+            ("derived", logging.WARNING),
+            ("under_a_louder_rule", logging.WARNING),
+            ("under_a_disabled_logger", logging.CRITICAL + 1),
+        ],
+    )
+    def test_queue_config_carries_the_level_the_walk_lets_through(
+        self, case: str, level: int
+    ) -> None:
+        """What isEnabledFor() lets through from the logger up, which a child
+        with no ancestors to walk cannot find itself."""
+        from appinfra.log import LogConfig, LoggerFactory, LogLevelManager
+
+        root = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
+        name = f"walk-{case}"
+        if case == "under_a_louder_rule":
+            LogLevelManager.get_instance().add_rule(
+                f"/{name}", "debug", source="test", priority=1
+            )
+        lg = LoggerFactory.derive(root, name)
+        if case != "derived":
+            lg.disabled = case == "under_a_disabled_logger"
+            lg = LoggerFactory.derive(lg, "b")
+        assert lg.queue_config(None)["level"] == level
+
     def test_from_queue_config_creates_logger(self, queue):
         """Test from_queue_config creates a logger with queue handler."""
         from appinfra.log import Logger

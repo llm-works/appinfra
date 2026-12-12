@@ -142,6 +142,9 @@ For API stability guarantees and deprecation policy, see
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 
 ### Fixed
+- A process task, a Scheduler worker or another child given a derived logger's
+  `Logger.queue_config()` logs at the level that logger lets through. It had every level enabled,
+  trace included, and sent those records to handlers in the parent that set no level of their own.
 - Requests to a FastAPI app `ServerBuilder` builds no longer fail with `TypeError` under
   opentelemetry-api 1.46: FastAPI's OTel log records, which fail there, are off by default
   (`ApiConfig.telemetry`).

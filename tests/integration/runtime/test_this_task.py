@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from appinfra.log import Logger, LoggerExistsError
+from appinfra.log import LogConstants, Logger, LoggerExistsError, LoggerFactory
 from appinfra.runtime import (
     Chan,
     Runtime,
@@ -31,6 +31,7 @@ from tests.helpers.lg import quiet_lg
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 30.0
+TRACE = LogConstants.CUSTOM_LEVELS["TRACE"]
 
 
 class Captured(logging.Handler):
@@ -88,6 +89,12 @@ def logs(message: str) -> str:
     me = this_task()
     me.lg.warning(message)
     return me.lg.name
+
+
+def levels_enabled() -> tuple[bool, bool, bool]:
+    """Whether this task's logger builds trace, debug and warning records."""
+    lg = this_task().lg
+    return tuple(lg.isEnabledFor(n) for n in (TRACE, logging.DEBUG, logging.WARNING))
 
 
 def logs_and_sends(message: str, out: Chan[str]) -> None:
@@ -343,6 +350,17 @@ class TestDeriveLg:
         rt.spawn(logs, "plain", target=Target.ISOLATED).wait(timeout=DUE)
         assert captured(lg).arrived.wait(DUE)
         assert captured(lg).records[0].name == lg.name
+
+    def test_a_process_task_logs_at_a_derived_loggers_level(self) -> None:
+        """A runtime's logger derived from a warning root, as Factory gives,
+        has its own level 0; its process task's child keeps warning."""
+        runtime = Runtime(LoggerFactory.derive(quiet_lg(), "runtime"))
+        runtime.start()
+        try:
+            task = runtime.spawn(levels_enabled, target=Target.ISOLATED)
+            assert task.wait(timeout=DUE) == (False, False, True)
+        finally:
+            runtime.shutdown()
 
     def test_a_process_task_carries_the_runtime_loggers_extra(
         self, rt: Runtime, lg: Logger

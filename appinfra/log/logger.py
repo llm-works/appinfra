@@ -148,6 +148,19 @@ class Logger(logging.Logger):
 
         return True
 
+    def _walked_level(self) -> int:
+        """The lowest level isEnabledFor() lets through; above CRITICAL if a
+        logger on the walk is disabled."""
+        lg: logging.Logger = self
+        level = logging.NOTSET
+        while True:
+            if lg.disabled:
+                return logging.CRITICAL + 1
+            level = max(level, lg.getEffectiveLevel())
+            if not (lg.parent and hasattr(lg.parent, "_root_logger")):
+                return level
+            lg = lg.parent
+
     def setLevel(self, level: int | str) -> None:
         """Set level and clear this logger's cache.
 
@@ -466,7 +479,9 @@ class Logger(logging.Logger):
         level_manager = LogLevelManager.get_instance()
         return {
             "queue": queue,
-            "level": self.level,
+            # A child's logger has no ancestors to walk: it gets what the
+            # walk from this logger lets through
+            "level": self._walked_level(),
             "level_rules": level_manager.to_dict(),
             "extra": self._extra.copy(),
         }
