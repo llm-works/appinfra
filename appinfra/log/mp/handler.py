@@ -1,64 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""
-Multiprocessing-safe queue handler for appinfra logging.
-
-This module provides a QueueHandler that properly serializes log records
-for cross-process communication, handling exceptions and custom attributes
-that are not picklable.
-"""
+"""The handler of a runtime process task's child logger: each record made
+safe to pickle, then put on the sink that sends it to the parent. Internal."""
 
 from __future__ import annotations
 
 import logging
 import sys
 import traceback
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from multiprocessing import Queue as QueueType
+from typing import Any, Protocol
 
 
-class MPQueueHandler(logging.Handler):
+class Sink(Protocol):
+    """Where a child's records go: put_nowait() never waits."""
+
+    def put_nowait(self, record: logging.LogRecord) -> None:
+        """Take *record*, prepared for pickling."""
+
+
+class SinkHandler(logging.Handler):
     """
-    Multiprocessing-safe queue handler for appinfra.
+    Puts each record on its sink, prepared for pickling.
 
     Unlike Python's standard QueueHandler, this handler properly handles:
     - Exception tracebacks (formatted to string before pickling)
     - appinfra's __infra__extra with exception objects
     - Format arguments that may not be picklable
-
-    Usage:
-        # In subprocess
-        from multiprocessing import Queue
-        from . import MPQueueHandler
-
-        queue = Queue()
-        handler = MPQueueHandler(queue)
-        logger.addHandler(handler)
     """
 
-    def __init__(self, queue: QueueType[logging.LogRecord | None]) -> None:
-        """
-        Initialize the queue handler.
-
-        Args:
-            queue: multiprocessing.Queue to send records to
-        """
+    def __init__(self, sink: Sink) -> None:
+        """The handler putting records on *sink*."""
         super().__init__()
-        self.queue = queue
+        self.sink = sink
 
     def emit(self, record: logging.LogRecord) -> None:
-        """
-        Emit a record by preparing it and putting it on the queue.
-
-        Args:
-            record: Log record to emit
-        """
+        """Put *record* on the sink, prepared for pickling."""
         try:
             prepared = self._prepare(record)
-            self.queue.put_nowait(prepared)
+            self.sink.put_nowait(prepared)
         except Exception:
             self.handleError(record)
 

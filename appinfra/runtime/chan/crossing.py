@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from ...log import Logger
+from ...log.mp.carry import Carried
 from ..io import IO
 from ..relay import Relay
 from ..stop import StopSignal
@@ -32,11 +33,8 @@ from .proxy import _ChanProxy
 # their handling goes on, on the relay's thread
 _DRAIN_WAIT = 5.0
 
-# The config of the logger carried over to a child, and that logger's name
-Carried = tuple[dict[str, Any], str]
-
 # The child's end of the run's link, with the logger carried over to it
-Linked = tuple[LinkEnd, dict[str, Any], str]
+Linked = tuple[LinkEnd, Carried]
 
 
 class Crossing:
@@ -46,12 +44,12 @@ class Crossing:
         """Open the run's link on *io*, its control frames going to *controls*."""
         self._io = io
         self._relay = relay
-        # The logger as the child rebuilds it; its queue is the child's own
-        self._carried: Carried = (lg.queue_config(None), lg.name)
+        # The logger as the child rebuilds it, its records going to a sink there
+        self._carried = Carried.of(lg)
         self.endpoint, far = _opened(lg, io, controls)
         self._far: LinkEnd | None = far  # the child's end, until it has it
         # What the child gets: its end of the link, and the logger
-        self.linked: Linked = (far, *self._carried)
+        self.linked: Linked = (far, self._carried)
 
     @contextlib.contextmanager
     def starting(self) -> Iterator[None]:
@@ -63,7 +61,7 @@ class Crossing:
             del _starting.reference
 
     def carried(self) -> Carried:
-        """The config and name of the runtime's logger, as the child rebuilds it."""
+        """The runtime's logger, as the child rebuilds it."""
         return self._carried
 
     def handed(self) -> None:
@@ -153,7 +151,7 @@ class _Child:
 
 
 class _Sink:
-    """The queue of the child's logger: each record goes out as a Log frame,
+    """The sink of the child's logger: each record goes out as a Log frame,
     held until the link opens."""
 
     def __init__(self) -> None:
@@ -244,12 +242,11 @@ class _ChildControls:
         )
 
 
-def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
+def child_lg(carried: Carried) -> Logger:
     """In the child: the runtime's logger as carried over, made on first call."""
     if _Child.lg is None:
         _Child.sink = _Sink()
-        config = {**log_config, "queue": _Child.sink}
-        _Child.lg = Logger.from_queue_config(config, name=lg_name)
+        _Child.lg = carried.rebuilt(_Child.sink)
     return _Child.lg
 
 
@@ -263,8 +260,8 @@ def _arrived(object_id: int, linked: Linked) -> _ChanProxy[Any]:
 def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
     """In the child: its endpoint and its task's stop, opened on first call."""
     if _Child.endpoint is None:
-        end, log_config, lg_name = linked
-        lg = child_lg(log_config, lg_name)
+        end, carried = linked
+        lg = child_lg(carried)
         stop = StopSignal()
         controls = _ChildControls(stop)
         io = IO(lg)

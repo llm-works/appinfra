@@ -596,8 +596,8 @@ class TestStop:
                 assert parent.closed.wait(DUE)
             process_module._child(
                 (1, None, None, called.set, ()),
-                (({}, "lg"), None),
-                (far, {}, "lg"),
+                (MagicMock(), None),
+                (far, MagicMock()),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
@@ -686,7 +686,7 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            crossing_module.open_child((far, {}, "lg"))
+            crossing_module.open_child((far, MagicMock()))
             try:
                 crossing_module.ask("spawn", None, answers.put)
                 assert asked.wait(DUE)

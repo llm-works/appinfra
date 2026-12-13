@@ -257,7 +257,7 @@ class TestTakeOver:
         self, log_config, unique_logger_name
     ):
         """Such a view has no holder, yet it is the factory's: looked up, never taken over."""
-        parent = Logger(unique_logger_name)  # as Logger.with_queue() builds one
+        parent = Logger(unique_logger_name)  # as a process task's child builds one
         view = LoggerFactory.derive(parent, "view")
 
         assert LoggerFactory.derive(parent, "view") is view

@@ -14,8 +14,6 @@ For API stability guarantees and deprecation policy, see
 - `Task.wait_accepted(timeout, stop=)` and `await task.accepted` wait until a task is placed where
   it runs: at once for a task of the runtime, once a worker has it for a `Scheduler`'s, and once
   the main runtime has placed it for one a process task's child asked for.
-- `LogQueueListener.close(wait)`: handles every record queued before it, then closes the queue,
-  holding the caller `wait` seconds at most; later calls wait for the same close.
 - `pgserver.bind` sets the host address the port of the local dev server (`make pg.server.up`,
   `appinfra pg up`) listens on. `pgserver.pass`, set through `INFRA_PGSERVER_PASS`, makes the
   server require that password on its port; it takes effect on the next start, existing volumes
@@ -81,11 +79,8 @@ For API stability guarantees and deprecation policy, see
 - The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise
   `RuntimeError` in a coroutine, before they start or stop anything; they block, so run them
   with `asyncio.to_thread()` there.
-- The log listener's thread is named `appinfra-lg-listen` (was unnamed), the config watcher's
-  stop thread `appinfra-cfg-stop` (was `config-watcher-stop`), after the `appinfra-<pkg>-<role>`
-  convention appinfra's threads follow.
-- `LogQueueListener` starts once: `start()` after `stop()` raises `RuntimeError`, and `stop()`
-  before `start()` does nothing. `stop()` closes the queue once its records are handled.
+- The config watcher's stop thread is named `appinfra-cfg-stop` (was `config-watcher-stop`),
+  after the `appinfra-<pkg>-<role>` convention appinfra's threads follow.
 - The FastAPI server's subprocess starts through `forkserver` by default, as every process task
   does, instead of multiprocessing's default (`fork` on Linux before Python 3.14). The runtime
   sets the fork server's process-wide preload.
@@ -137,6 +132,9 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** the MkDocs build: the `docs.serve`, `docs.build`, `docs.check` and `docs.deploy`
   Make targets, their `APPINFRA_DOCS_CONFIG_FILE` and `APPINFRA_DOCS_OUTPUT_DIR` settings (set in
   a makefile, either now stops make as unknown) and the `docs` extra.
+- **Breaking:** queue-mode logging: `LogQueueListener`, `MPQueueHandler`, `Logger.with_queue()`,
+  `queue_config()` and `from_queue_config()`. A runtime process task's child logs through the
+  parent's handlers; a process started otherwise uses independent mode (`LoggingBuilder.to_dict()`).
 - **Breaking:** without pydantic, `appinfra.config` no longer exports placeholder
   `InfraConfig`, `LoggingConfig`, `DatabaseConfig` and a no-op `validate_config`; check
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
@@ -149,9 +147,9 @@ For API stability guarantees and deprecation policy, see
   reached it just after the job ended.
 - A `Pool` or `Group` in front of a spawner that spawns on another thread cancels the task that
   spawner launched as it raises `RuntimeError`. The task ran on, unbounded, its handle lost.
-- A process task, a Scheduler worker or another child given a derived logger's
-  `Logger.queue_config()` logs at the level that logger lets through. It had every level enabled,
-  trace included, and sent those records to handlers in the parent that set no level of their own.
+- A process task's child or a Scheduler worker carrying a derived logger logs at the level that
+  logger lets through. It had every level enabled, trace included, and sent those records to
+  handlers in the parent that set no level of their own.
 - Requests to a FastAPI app `ServerBuilder` builds no longer fail with `TypeError` under
   opentelemetry-api 1.46: FastAPI's OTel log records, which fail there, are off by default
   (`ApiConfig.telemetry`).

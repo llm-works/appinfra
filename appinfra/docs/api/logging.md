@@ -11,7 +11,6 @@ keywords:
   - colors
   - multiprocess
   - subprocess
-  - queue handler
 aliases:
   - log-api
   - logging-api
@@ -358,90 +357,38 @@ See [Hot-Reload Logging Guide](../guides/hot-reload-logging.md) for full documen
 
 ## Multiprocess Logging
 
-Python's `multiprocessing` creates separate processes that cannot share logging handlers. appinfra
-provides two paradigms for multiprocess logging.
+Python's `multiprocessing` creates separate processes that cannot share logging handlers. A child
+process logs through the parent's handlers only as a runtime process task; any other process logs
+through handlers of its own.
 
-### Queue Mode (Centralized)
+### Process Tasks (Centralized)
 
-Best when: Parent process orchestrates subprocesses and needs centralized log aggregation.
-
-```python
-from multiprocessing import Process, Queue
-from appinfra.log import Logger, LoggingBuilder, LogQueueListener
-
-# Parent process: create logger and queue
-queue = Queue()
-logger = LoggingBuilder("app").with_level("info").with_console().build()
-
-# Start listener (receives records from subprocesses)
-listener = LogQueueListener(queue, logger)
-listener.start()
-
-# Create config for workers (captures queue, level, and LogLevelManager rules)
-worker_config = logger.queue_config(queue)
-
-
-def worker(config, worker_id):
-    # Subprocess: create logger from config
-    lg = Logger.from_queue_config(config, name=f"worker-{worker_id}")
-    lg.info("Worker started")
-    try:
-        raise ValueError("Something failed")
-    except Exception as e:
-        lg.warning("Operation failed", extra={"exception": e})
-
-
-# Spawn subprocesses
-processes = [Process(target=worker, args=(worker_config, i)) for i in range(4)]
-for p in processes:
-    p.start()
-for p in processes:
-    p.join()
-
-# Handle the workers' last records, then close the queue
-listener.close()
-```
-
-**Key points:**
-- `logger.queue_config(queue)` captures everything workers need: queue, the lowest level the
-  logger lets through (its ancestors included), its name, and `LogLevelManager` pattern rules
-- `Logger.from_queue_config(config, name)` restores the configuration; under the carried logger's
-  own name it keeps the carried level, and under another name it applies the pattern rules
-- Call `from_queue_config()` once per process, then use `derive_lg()` for additional loggers
-- `MPQueueHandler` automatically formats exceptions before pickling (traceback preserved)
-- `LogQueueListener` runs in a background daemon thread
-- Records are dispatched to the parent logger's handlers
-- `listener.close(wait=5.0)` handles every record queued before it, then closes the queue; it
-  waits at most `wait` seconds while the rest finishes in the background, and returns whether it
-  is done. A later `close()` waits for the same close; `start()`, `stop()` and `close()` may be
-  called from several threads at once
-
-**With pattern-based level rules:**
+A child of a [runtime](runtime.md) process task logs through the runtime's logger, at the level it
+lets through, with its `LogLevelManager` rules and extra fields. A record reaches the parent over
+the task's link, ahead of the task's outcome, and the parent's handlers emit it, in order, on one
+thread the runtime shares among its children. A child that is killed loses the records it had not
+sent; those still unhandled when the runtime stops are dropped once its stop budget is spent. See
+[Processes](runtime.md#processes).
 
 ```python
-from appinfra.log import LogLevelManager
-
-# Parent: set up pattern rules
-level_manager = LogLevelManager.get_instance()
-level_manager.add_rule("/worker/*", "warning", source="config", priority=1)
-level_manager.add_rule("/worker/verbose/*", "debug", source="config", priority=2)
-
-# Create config (includes the rules)
-worker_config = logger.queue_config(queue)
+from appinfra.log import LoggingBuilder
+from appinfra.runtime import Runtime, Target, this_task
 
 
-def worker(config):
-    # Gets WARNING level from /worker/* pattern
-    lg = Logger.from_queue_config(config, name="/worker/task")
-    lg.debug("Won't be logged")
-    lg.warning("Will be logged")
+def worker(worker_id):
+    this_task().lg.info("worker started", extra={"worker": worker_id})
 
 
-def verbose_worker(config):
-    # Gets DEBUG level from /worker/verbose/* pattern (higher priority)
-    lg = Logger.from_queue_config(config, name="/worker/verbose/task")
-    lg.debug("Will be logged")
+if __name__ == "__main__":
+    lg = LoggingBuilder("app").with_level("info").with_console_handler().build()
+    with Runtime(lg) as rt:
+        tasks = [rt.spawn(worker, i, target=Target.ISOLATED) for i in range(4)]
+        for t in tasks:
+            t.wait()
 ```
+
+`spawn(..., derive_lg="worker")` gives the child a logger derived from the runtime's. A
+`Scheduler`'s workers log the same way.
 
 ### Independent Mode (Self-Sufficient)
 
@@ -481,10 +428,6 @@ p.start()
 
 **Process Integrity Requirements:**
 
-- **Queue mode requires parent alive**: If the parent process crashes, queued log records are lost
-  and subprocesses may block on a full queue. Design for graceful shutdown.
-- **Queue size limits**: Default `multiprocessing.Queue` is unbounded but system memory is not.
-  Consider queue size for high-throughput logging.
 - **File handler contention**: In independent mode, multiple processes writing to the same file
   can cause interleaved/corrupted output. Use separate files or a centralized logging service.
 
@@ -497,11 +440,10 @@ p.start()
 
 | Scenario | Recommended Mode |
 |----------|-----------------|
-| Short-lived workers | Queue mode |
-| Long-running daemons | Independent mode |
-| Need centralized log aggregation | Queue mode |
+| Workers the code starts | Process tasks |
+| Need centralized log aggregation | Process tasks |
+| Processes started by something else (a library, a pool) | Independent mode |
 | Subprocesses may outlive parent | Independent mode |
-| High-throughput logging | Independent mode (avoid queue bottleneck) |
 
 ## See Also
 

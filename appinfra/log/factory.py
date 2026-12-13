@@ -579,7 +579,7 @@ def _is_factory_logger(lg: logging.Logger) -> bool:
 
     A created logger has a config holder; a view (:meth:`LoggerFactory.derive`,
     :meth:`LoggerFactory.create_child`) has a root, and no holder when its root was
-    built without the factory (``Logger(...)``, ``Logger.with_queue()``).
+    built without the factory (``Logger(...)``, a process task child's logger).
     """
     return isinstance(lg, Logger) and (
         lg._holder is not None or lg._root_logger is not None
