@@ -14,7 +14,36 @@ from appinfra.runtime import Scheduler, Scope, Task
 
 
 class Job(Task):
+    label: str = ""
+
+
+class Slotted(Task):
+    """A field with no default: unset until its spawner sets it."""
+
     __slots__ = ("label",)
+
+
+class Overrides(Task):
+    """Redefines a member the scope stops its tasks with."""
+
+    def cancel(self) -> Task:
+        return self
+
+
+class Allocates(Task):
+    """Makes its objects itself."""
+
+    def __new__(cls) -> Allocates:
+        return super().__new__(cls)
+
+
+class Extends(Task):
+    """Adds a field and a method of its own."""
+
+    label: str = ""
+
+    def described(self) -> str:
+        return f"{self.label} ({self.name})"
 
 
 class Initialized(Task):
@@ -37,8 +66,20 @@ class Abstract(Task, metaclass=ABCMeta):
         (Scheduler, "has an __init__ of its own"),
         (Initialized, "has an __init__ of its own"),
         (Abstract, "is abstract"),
+        (Slotted, "has __slots__"),
+        (Overrides, "redefines Task.cancel"),
+        (Allocates, "redefines Task.__new__"),
     ],
-    ids=["not a Task", "a Task, not a class", "Scheduler", "own __init__", "abstract"],
+    ids=[
+        "not a Task",
+        "a Task, not a class",
+        "Scheduler",
+        "own __init__",
+        "abstract",
+        "slots",
+        "a Task member",
+        "__new__",
+    ],
 )
 def test_a_task_type_its_tasks_cannot_be_made_of_is_refused(
     task_type: object, message: str
@@ -47,6 +88,6 @@ def test_a_task_type_its_tasks_cannot_be_made_of_is_refused(
         Scope(MagicMock(), task_type=task_type)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("task_type", [Task, Job])
+@pytest.mark.parametrize("task_type", [Task, Job, Extends])
 def test_task_and_a_subclass_are_taken(task_type: type[Task]) -> None:
     Scope(MagicMock(), task_type=task_type)

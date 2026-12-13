@@ -45,7 +45,8 @@ class Scope(Generic[T]):
     a stop of that task cancels every task of the scope, and close() still
     waits. A nested scope's tasks stop with the outer one too. Without any of
     these, only close() stops them. Each of its tasks is of its task_type, a
-    Task subclass with fields of its own, set by whoever spawned it.
+    Task subclass whose fields are class attributes, at their defaults until
+    whoever spawned the task sets them.
 
     Example:
         with Scope(this_task()) as scope:
@@ -71,8 +72,10 @@ class Scope(Generic[T]):
             owner: The task whose stop stops the tasks, as this_task(), if not
                 the one given as *spawner*.
             task_type: The class of its tasks, as spawn() and tasks give them:
-                Task, or a subclass whose __init__ is Task's. That __init__
-                is not called: the fields the class adds are not set.
+                Task, or a subclass that redefines no Task member and whose
+                fields are class attributes with defaults, not __slots__. No
+                __init__ is called: each field is its default until set.
+                A handle in a process task's child is the child's: a Task.
 
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
@@ -189,7 +192,7 @@ class Scope(Generic[T]):
         it as one of the scope's task_type, in every scope this one is nested
         in too. With *running* it runs already: one that comes too late is
         cancelled, not refused."""
-        return self._keep(self._typed(spawn), name, running=running)
+        return self._hold_as_is(self._typed(spawn), name, running=running)
 
     def _typed(
         self, spawn: Callable[[str | None], Task]
@@ -207,20 +210,21 @@ class Scope(Generic[T]):
 
         return typed
 
-    def _keep(
+    def _hold_as_is(
         self,
         spawn: Callable[[str | None], Task],
         name: str | None,
         *,
         running: bool,
     ) -> Task:
-        """_hold(), for a task of the scope's or of one nested in it."""
+        """_hold(), the task held as *spawn* gives it, untyped here: a nested
+        scope's object is the one its outer scopes hold."""
         with self._spawn_lock:
             if not running:
                 self._check_open()
             name = name or self._name
             if isinstance(self._on, Scope):
-                task = self._on._keep(spawn, name, running=running)
+                task = self._on._hold_as_is(spawn, name, running=running)
             else:
                 task = spawn(name)
             with self._lock:
@@ -408,12 +412,33 @@ class Scope(Generic[T]):
 
 
 def _checked(task_type: type[T]) -> type[T]:
-    """*task_type*, if a scope can make its tasks of it: a Task subclass whose
-    __init__ is Task's, which is never called, and not abstract."""
+    """*task_type*, if a scope can make its tasks of it: a Task subclass that
+    redefines no Task member, __init__ included, which is never called; not
+    abstract, and with no __slots__ of its own, which would leave its fields
+    unset."""
     if not (isinstance(task_type, type) and issubclass(task_type, Task)):
         raise TypeError(f"task_type must be a Task subclass, got {task_type!r}")
+    name = task_type.__name__
     if task_type.__init__ is not Task.__init__:
-        raise TypeError(f"task_type {task_type.__name__} has an __init__ of its own")
+        raise TypeError(f"task_type {name} has an __init__ of its own")
     if inspect.isabstract(task_type):
-        raise TypeError(f"task_type {task_type.__name__} is abstract")
+        raise TypeError(f"task_type {name} is abstract")
+    for cls in task_type.__mro__[: task_type.__mro__.index(Task)]:
+        if cls.__dict__.get("__slots__"):
+            raise TypeError(
+                f"task_type {name} has __slots__: its fields are class "
+                "attributes with defaults"
+            )
+        redefined = sorted(_TASK_MEMBERS.intersection(cls.__dict__))
+        if redefined:
+            raise TypeError(f"task_type {name} redefines Task.{redefined[0]}")
     return task_type
+
+
+# What a task_type may not define: Task's own members, which the scope stops,
+# waits for and tracks its tasks with, and __new__, which no task of it runs
+_TASK_MEMBERS = (
+    set(vars(Task))
+    - set(vars(type("_Plain", (), {})))
+    - {"__slots__", "__annotations__"}
+) | {"__new__"}
