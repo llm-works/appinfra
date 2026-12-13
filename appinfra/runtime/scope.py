@@ -13,7 +13,7 @@ from types import TracebackType
 from typing import Any
 
 from .chan import Chan
-from .chan.waiter import check_off_io
+from .chan.waiter import check_off_io, on_io
 from .core.gate import ungated
 from .core.loop import was_killed
 from .core.task import (
@@ -206,6 +206,7 @@ class Scope:
     def _is_owner_stopped(self) -> bool:
         return self._owner is not None and self._owner.stop.is_set()
 
+    @on_io
     def _owner_stopped(self) -> None:
         """rt-io: the owner was stopped, or has ended: cancel every task."""
         # Not the spawn lock: the spawn that holds it may wait for rt-io. A task it

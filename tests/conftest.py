@@ -94,6 +94,29 @@ def fake_clock(request: pytest.FixtureRequest) -> Generator[object, None, None]:
 
 
 # =============================================================================
+# Functions marked on_io run on the runtime's I/O thread
+# =============================================================================
+
+# Read as appinfra.runtime is imported: no module imported above does that. Only
+# calls in this process are checked: a process task's child records its own,
+# and no test reads them
+os.environ["_APPINFRA_RT_CHECK_ON_IO"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def _runs_on_io() -> Generator[None, None, None]:
+    """Fail a test in which a function marked on_io ran off the runtime's I/O thread."""
+    from appinfra.runtime.chan import waiter
+
+    assert waiter.CHECKS_ON_IO, "set after appinfra.runtime was imported"
+    waiter.OFF_IO.clear()
+    yield
+    off = list(waiter.OFF_IO)
+    waiter.OFF_IO.clear()
+    assert not off, f"ran off the runtime's I/O thread: {off}"
+
+
+# =============================================================================
 # Pytest Configuration
 # =============================================================================
 

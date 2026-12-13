@@ -22,6 +22,7 @@ from appinfra.runtime.scheduler.job import (
     _JobTask,
 )
 from appinfra.runtime.scheduler.policy import Lane
+from tests.helpers.rt_io import run_as_rt_io
 
 
 def job_on(arg: Any) -> _Job:
@@ -41,14 +42,14 @@ def job_on(arg: Any) -> _Job:
 
 def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _Job]:
     """A handle with the id 42 of job 7, its events and its end hook; what it
-    posts runs at once."""
+    posts runs at once, as rt-io would run it."""
     events, on_end = MagicMock(), MagicMock()
     job = job_on("ab")
     stop = StopSignal()
     if stop_set:
         stop.set()
     task = _JobTask(MagicMock(), events, job, on_end, 42, stop)
-    task.bind(MagicMock(), lambda fn: fn())
+    task.bind(MagicMock(), run_as_rt_io)
     return task, events, on_end, job
 
 

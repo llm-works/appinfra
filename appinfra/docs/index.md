@@ -41,6 +41,7 @@ appinfra docs find <text>        # Search documentation for text
 - [FastAPI Server](api/fastapi.md) - HTTP server with subprocess isolation
 - [Logging System](api/logging.md) - Logger and handlers
 - [Database Layer](api/database.md) - PostgreSQL interface
+- [Runtime](api/runtime.md) - Tasks, channels and worker processes
 - [Time & Scheduling](api/time.md) - Ticker, scheduler, utilities
 - [Utilities](api/utilities.md) - DotDict, Config, rate limiting
 - [Exceptions](api/errors.md) - Exception hierarchy

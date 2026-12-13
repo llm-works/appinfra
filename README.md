@@ -1,21 +1,27 @@
 # appinfra
 
-![Python](https://img.shields.io/badge/python-3.11+-blue.svg)
-![Coverage](https://img.shields.io/badge/coverage-95%25-brightgreen.svg)
-![Type Hints](https://img.shields.io/badge/type%20hints-100%25-brightgreen.svg)
+[![Python](https://img.shields.io/pypi/pyversions/appinfra)](https://pypi.org/project/appinfra/)
+![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos-blue.svg)
+![Coverage](https://img.shields.io/badge/coverage-%E2%89%A595%25-brightgreen.svg)
+[![mypy: strict](https://img.shields.io/badge/mypy-strict-brightgreen.svg)](https://mypy-lang.org/)
 [![Typed](https://img.shields.io/badge/typed-PEP%20561-brightgreen.svg)](https://peps.python.org/pep-0561/)
 [![Linting: Ruff](https://img.shields.io/badge/linting-ruff-brightgreen)](https://github.com/astral-sh/ruff)
 [![CI](https://github.com/llm-works/appinfra/actions/workflows/test-docker.yml/badge.svg)](https://github.com/llm-works/appinfra/actions/workflows/test-docker.yml)
 [![PyPI](https://img.shields.io/pypi/v/appinfra)](https://pypi.org/project/appinfra/)
 ![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
 
-Production-grade Python infrastructure framework for building reliable CLI tools and services.
+Production-grade infrastructure layer for Python applications. The details every CLI tool and
+service needs, and that otherwise get rebuilt project after project, solved once: configuration,
+logging, lifecycle and CLI, database access, an HTTP server, tasks and channels across threads
+and processes, and the build and test tooling around them.
 
 ## Scope
 
-**Best for:** Production CLI tools, background services, systems-level Python applications.
+**Best for:** Production CLI tools, long-running services and systems-level Python applications
+that would otherwise assemble their infrastructure piece by piece.
 
-**Not for:** Web APIs (use FastAPI), async-heavy applications, ORMs.
+**Not for:** ORMs, or a web framework of its own: its HTTP server is FastAPI, run by
+`appinfra.app.fastapi`.
 
 See [docs/README.md](appinfra/docs/README.md) for full scope and philosophy.
 
@@ -25,7 +31,12 @@ See [docs/README.md](appinfra/docs/README.md) for full scope and philosophy.
 - **Database** - PostgreSQL interface with connection pooling and query monitoring
 - **App Framework** - Fluent builder API for CLI tools with lifecycle management
 - **Configuration** - YAML config with environment variable overrides and path resolution
+- **Runtime** - Tasks on the event loop, threads and processes, with channels between them
+- **HTTP Server** - FastAPI in a subprocess, with IPC over channels and automatic restart
+- **CLI & UI** - Testable console output, prompts and progress display
 - **Time Utilities** - Scheduling, periodic execution, and duration formatting
+- **Development Tooling** - Makefile framework (`make check`: lint, types, tests by suite,
+  coverage), a pytest plugin for test suites, PostgreSQL test containers
 
 ## Requirements
 
@@ -469,13 +480,117 @@ for request, reply in server.requests:
         pass  # the route stopped waiting for it
 ```
 
+### Runtime
+
+**Tasks and channels** - `spawn()` runs a function as a task: an async function on the
+runtime's event loop, any other on a thread, and one spawned with `target=Target.ISOLATED` in a
+process of its own. Tasks of each kind exchange values over a `Chan`, and a process task logs
+through the parent's logger:
+
+```python
+import time
+
+from appinfra.log import LoggingBuilder
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ChanRecv,
+    Runtime,
+    Target,
+    select,
+    this_task,
+)
+
+
+async def feed(jobs: Chan[int]) -> None:  # async: a coroutine on the runtime's loop
+    for n in range(4):
+        await jobs.asend(n)
+    jobs.close()
+
+
+def crunch(jobs: Chan[int], out: Chan[int]) -> None:  # ISOLATED: in a child process
+    this_task().lg.info("crunching")  # emitted by the parent's handlers
+    for n in jobs:  # the parent's Chans, as proxies
+        out.send(n * n)
+    out.close()
+
+
+def fetch(names: list[str], out: Chan[str]) -> None:  # plain: a thread of its own
+    for name in names:
+        time.sleep(0.1)  # a blocking library call
+        out.send(name)
+    out.close()
+
+
+if __name__ == "__main__":
+    lg = LoggingBuilder("app").with_level("info").with_console_handler().build()
+    with Runtime(lg) as rt:
+        jobs, squares, pages = Chan[int](4), Chan[int](4), Chan[str](4)
+        rt.spawn(feed, jobs)
+        rt.spawn(crunch, jobs, squares, target=Target.ISOLATED)
+        rt.spawn(fetch, ["a", "b"], pages)
+        cases = [ChanRecv(squares), ChanRecv(pages)]
+        while cases:  # whichever is ready first
+            try:
+                i, value = select(*cases, timeout=10.0)
+            except ChanClosedError as e:
+                del cases[e.index]  # that one is done
+                continue
+            lg.info("received", extra={"value": value})
+    # Leaving the block stops every task and waits for it
+```
+
+See [Runtime](appinfra/docs/api/runtime.md).
+
+### Development Tooling
+
+**A project's development environment, from the same package** - A Makefile framework, the
+`appinfra` CLI and two pytest plugins give a project the routines otherwise rewritten in each
+repository. A project includes the framework from its own Makefile:
+
+```makefile
+APPINFRA_SCRIPTS := $(shell appinfra scripts-path)
+APPINFRA_DEV_PKG_NAME ?= myproject
+include $(APPINFRA_SCRIPTS)/make/Makefile.all
+```
+
+- **One gate** - `make check` runs formatting, lint, mypy, docstring coverage, code-quality
+  limits and every test suite, in parallel, and ends with one summary; warnings are reported,
+  not lost in the output. SPDX headers, the examples and test structure health join it when
+  opted into with `APPINFRA_DEV_CQ_SPDX`, `APPINFRA_DEV_CHECK_EXAMPLES` and
+  `APPINFRA_DEV_TEST_HEALTH`
+- **Tests by suite** - `make test.unit`, `test.integration`, `test.e2e`, `test.security`,
+  `test.perf`, and coverage reports. A test's directory gives its suite, and collection stops
+  on a test with none ([Test Suites](appinfra/docs/guides/test-suites.md))
+- **Test structure health** - with `APPINFRA_DEV_TEST_HEALTH=warn` (or `strict`), each unit
+  test is watched during `make check`: one seen touching files, processes, sockets, threads or
+  a database is reported as misfiled, and one that leaves process-wide state changed (signal
+  handlers, timers, environment variables, the working directory) as a leak. Classes and files
+  whose tests belong in another suite's directory are reported too, and the summary gives the
+  share of tests that keep to the rules
+- **Test helpers** - `appinfra.testing`: a fake clock for time-dependent code, a marker for
+  expected skips; `appinfra.db.pg.testing`: fixtures for tests against a PostgreSQL schema of
+  their own
+- **Code quality** - function sizes, duplicated and dead code, docstring coverage (`make cq`)
+- **PostgreSQL** - `make pg.server.up` starts a local server in a container, Docker or Podman,
+  and `make pg.server.up.repl` a primary and a standby, with `pgserver.replica.enabled`;
+  `make pg` connects, `make pg.info` reports
+- **Project health** - `make doctor` checks the setup, `make config` shows every setting with
+  its source, `make deps` compares installed dependencies with their newest releases
+- **New projects** - `appinfra scaffold myapp --with-db --with-server --makefile-style framework`
+  creates a project with its config, an app wired for the database and the HTTP server, tests,
+  and a Makefile that includes the framework; uncommenting its `Makefile.pg` include adds the
+  PostgreSQL targets. Framework Integration, below, covers the rest of the setup
+
+See [Framework Integration](appinfra/docs/guides/framework-integration.md).
+
 ## Completeness
 
-Built for production with comprehensive validation:
+Built for production:
 
-- **4,000+ tests** across unit, integration, e2e, security, and performance categories
-- **95% code coverage** on 11,000+ statements
-- **100% type hints** verified by mypy strict mode
+- **Tested in depth** - unit, integration, e2e, security and performance suites, with more lines
+  of tests than of code
+- **Typed throughout** - type hints verified by mypy strict mode
 - **Security tests** for YAML injection, path traversal, ReDoS, and secret exposure
 
 ## Contributing

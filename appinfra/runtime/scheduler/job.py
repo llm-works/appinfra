@@ -18,6 +18,7 @@ from typing import Any, NamedTuple, Protocol
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled
+from ..chan.waiter import on_io
 from ..core.ends import _noop
 from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
@@ -224,6 +225,7 @@ class _JobTask(_Task):
         finally:  # ended even if reporting the end raises
             self._done.set()
 
+    @on_io
     def _never_ran(self) -> None:
         """rt-io: the job was never submitted; end the handle as stopped."""
         self.settle(None, StoppedError(STOPPED))

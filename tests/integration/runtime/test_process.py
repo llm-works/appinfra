@@ -45,7 +45,7 @@ from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.ids import BLOCK_SIZE
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
-from tests.helpers.rt_io import running_io
+from tests.helpers.rt_io import as_rt_io, running_io
 from tests.helpers.runtime import local_config
 
 # Seconds a frame or a call expected now may take: the failure path
@@ -324,7 +324,8 @@ class TestOutcome:
 def reported(task: Any, report: tuple[Any, ...]) -> None:
     """*task*'s child exited with *report*, given to *task* as the child's
     Report frame gives it, and its outcome recorded from it."""
-    task.control(Report(pickle.dumps(report)))
+    with as_rt_io():
+        task.control(Report(pickle.dumps(report)))
     task._record(0)
 
 
@@ -332,19 +333,19 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
     """A process task not launched, reporting its end to *on_end*: its
     outcome is recorded directly."""
     return process_module._ProcessTask(
-        MagicMock(),
-        MagicMock(),  # its rt-io: no link is made
-        MagicMock(),  # its relay: no record comes
-        MagicMock(),  # its asks' answer: no ask comes
-        MagicMock(),  # its child's spawner: no child starts
-        ProcessConfig(),
-        on_end,
-        1,
-        None,
-        double,
-        (),
-        StopSignal(),
-        None,
+        lg=MagicMock(),
+        io=MagicMock(),  # no link is made
+        relay=MagicMock(),  # no record comes
+        answer=MagicMock(),  # no ask comes
+        spawner=MagicMock(),  # no child starts
+        config=ProcessConfig(),
+        on_end=on_end,
+        task_id=1,
+        name=None,
+        fn=double,
+        args=(),
+        stop=StopSignal(),
+        derive_lg=None,
     )
 
 

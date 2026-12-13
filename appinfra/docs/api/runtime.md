@@ -747,8 +747,9 @@ for another that needs one. Once every slot is held by such a task, none frees.
 - **`Scheduler`**: a task that waits for a task it spawned there
   [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Three waits,
   of which the first two keep the slot, need more slots than there are tasks in them at once:
-  - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send. A task spawned
-    by a spawned task counts as elsewhere once the one between has ended
+  - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send, while no task
+    it spawned there is running: with one running, that wait gives the slot back too. A task
+    spawned by a spawned task counts as elsewhere once the one between has ended
   - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
     that polls, by a Chan's `recv()` with a `timeout` of 10 ms or less too
   - a wait for a spawned task that itself waits for one that may not take a slot given back, for

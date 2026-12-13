@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime.chan.chan import _pickled
-from appinfra.runtime.scheduler.board import _Queue
+from appinfra.runtime.scheduler.board import _LOGGED_IDS, _first_task_ids, _Queue
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from appinfra.runtime.scheduler.fleet import _Worker
 from appinfra.runtime.scheduler.job import TOLD_CANCEL, TOLD_KILL, _Job
@@ -33,6 +33,49 @@ def job(jid: int, *, nested: bool = False) -> _Job:
     )
     made.handle = MagicMock()
     return made
+
+
+class TestTaskIds:
+    def test_a_log_names_the_count_and_the_first_ids_in_the_jobs_order(self) -> None:
+        """Every job counted; at most _LOGGED_IDS ids, in the order given, not
+        sorted, and one without a Task yet skipped."""
+        jobs = [job(jid) for jid in range(_LOGGED_IDS + 5)]
+        for each, task_id in zip(jobs, range(1000, 0, -1)):
+            each.task_id = task_id
+        jobs[0].task_id = None
+        expected = [each.task_id for each in jobs[1 : _LOGGED_IDS + 1]]
+        assert _first_task_ids(iter(jobs)) == (len(jobs), expected)
+
+    def test_a_worker_that_ends_logs_its_jobs_count_and_first_ids(self) -> None:
+        """Its unfinished jobs, how many and the first ids, in submit order."""
+        jids = range(1, _LOGGED_IDS + 6)
+        dispatcher, worker = placed(*jids, slots=len(jids))
+        for jid in jids:
+            dispatcher._board.jobs[jid].task_id = 1000 + jid
+        dispatcher._board.worker_ended(worker, RuntimeError("gone"), None)
+        (record,) = [
+            c
+            for c in dispatcher._lg.trace.call_args_list
+            if c.args[0] == "worker ended"
+        ]
+        extra = record.kwargs["extra"]
+        assert extra["jobs"] == len(jids)
+        assert extra["task_ids"] == [1000 + jid for jid in jids[:_LOGGED_IDS]]
+
+    def test_a_dedicated_worker_that_ends_before_ready_logs_its_job(self) -> None:
+        """Its job, not sent yet, is the one its end fails: counted and named."""
+        dispatcher, worker = placed()
+        isolated = dispatcher._board.jobs[1] = job(1)
+        isolated.task_id = 1001
+        worker.dedicated_job = isolated
+        dispatcher._board.worker_ended(worker, RuntimeError("gone"), None)
+        (record,) = [
+            c
+            for c in dispatcher._lg.trace.call_args_list
+            if c.args[0] == "worker ended"
+        ]
+        extra = record.kwargs["extra"]
+        assert (extra["jobs"], extra["task_ids"]) == (1, [1001])
 
 
 class TestQueue:

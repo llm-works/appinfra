@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import functools
+import os
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable
-from typing import Any, Protocol
+from collections.abc import Callable, Iterator
+from typing import Any, Protocol, TypeVar, cast
 
 from ..waits import Watcher, _current_watcher, _wait_of
 
@@ -210,6 +212,17 @@ def serves_io() -> None:
     _thread.serves_io = True
 
 
+@contextlib.contextmanager
+def serving_io() -> Iterator[None]:
+    """Mark the calling thread as a runtime's I/O thread for the block, as it was after."""
+    was = getattr(_thread, "serves_io", False)
+    _thread.serves_io = True
+    try:
+        yield
+    finally:
+        _thread.serves_io = was
+
+
 def check_off_io(what: str) -> None:
     """Refuse *what*, which waits, on a runtime's I/O thread."""
     if getattr(_thread, "serves_io", False):
@@ -219,6 +232,30 @@ def check_off_io(what: str) -> None:
             "code that runs there: a log handler, a type's pickle methods "
             "(__reduce__, __getstate__, __setstate__), or the import of its module"
         )
+
+
+# Set to 1 by the tests, before the runtime is imported: each function marked
+# on_io records a call off a runtime's I/O thread in OFF_IO. Unset, on_io
+# returns the function as it is. OFF_IO is this process's: a child inherits the
+# variable and records its own calls, which nothing reads
+CHECKS_ON_IO = os.environ.get("_APPINFRA_RT_CHECK_ON_IO") == "1"
+OFF_IO: list[str] = []  # "<function> on <thread>", in the order they ran
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def on_io(fn: _F) -> _F:
+    """Mark *fn* as running only on a runtime's I/O thread; see CHECKS_ON_IO."""
+    if not CHECKS_ON_IO:
+        return fn
+
+    @functools.wraps(fn)
+    def checked(*args: Any, **kwargs: Any) -> Any:
+        if not getattr(_thread, "serves_io", False):
+            OFF_IO.append(f"{fn.__qualname__} on {threading.current_thread().name}")
+        return fn(*args, **kwargs)
+
+    return cast(_F, checked)
 
 
 # Seconds a wait lasts before the caller's watcher is told of it. A call on a
