@@ -62,6 +62,21 @@ class TestTaskIds:
         assert extra["jobs"] == len(jids)
         assert extra["task_ids"] == [1000 + jid for jid in jids[:_LOGGED_IDS]]
 
+    def test_a_dedicated_worker_that_ends_before_ready_logs_its_job(self) -> None:
+        """Its job, not sent yet, is the one its end fails: counted and named."""
+        dispatcher, worker = placed()
+        isolated = dispatcher._board.jobs[1] = job(1)
+        isolated.task_id = 1001
+        worker.dedicated_job = isolated
+        dispatcher._board.worker_ended(worker, RuntimeError("gone"), None)
+        (record,) = [
+            c
+            for c in dispatcher._lg.trace.call_args_list
+            if c.args[0] == "worker ended"
+        ]
+        extra = record.kwargs["extra"]
+        assert (extra["jobs"], extra["task_ids"]) == (1, [1001])
+
 
 class TestQueue:
     def test_the_first_of_each_kind_may_go_next_the_older_before(self) -> None:

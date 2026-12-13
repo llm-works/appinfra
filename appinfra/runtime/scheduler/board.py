@@ -232,16 +232,16 @@ class Board:
         self, w: _Worker, error: BaseException, cause: BaseException | None
     ) -> None:
         """Fail with *error* the unfinished jobs of *w*, which ended with *cause*."""
+        # A dedicated worker's job, not sent yet if it died before ready
+        dedicated = w.dedicated_job
+        ended = w.jobs if dedicated is None else w.jobs | {dedicated.id}
         count, task_ids = _first_task_ids(
-            self.jobs[j] for j in sorted(w.jobs) if j in self.jobs
+            self.jobs[j] for j in sorted(ended) if j in self.jobs
         )
         self._lg.trace(
             "worker ended",
             extra={"worker": w.id, "jobs": count, "task_ids": task_ids, "error": cause},
         )
-        # A dedicated worker's job, not sent yet if it died before ready
-        dedicated = w.dedicated_job
-        ended = w.jobs if dedicated is None else w.jobs | {dedicated.id}
         for jid in list(ended):
             job = self.jobs.get(jid)
             if job is not None:
