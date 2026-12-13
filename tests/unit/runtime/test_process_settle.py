@@ -9,7 +9,7 @@ called as rt-io, or the thread that stops the task, calls it."""
 
 from __future__ import annotations
 
-import itertools
+import functools
 import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,7 +21,8 @@ import pytest
 from appinfra.runtime import ProcessConfig, ProcessExitError, StopSignal
 from appinfra.runtime.chan.link import Report
 from appinfra.runtime.core import process as process_module
-from tests.helpers.rt_io import as_rt_io
+from tests.helpers.orders import orders
+from tests.helpers.rt_io import as_rt_io, run_as_rt_io
 
 EXITCODE = 3
 RESULT = 7
@@ -45,26 +46,15 @@ def possible(order: str) -> bool:
     return not ("D" in order and "X" in order)
 
 
-def orders() -> list[str]:
-    """Each possible order, with and without a Report and a stop."""
-    found: set[str] = set()
-    for path in (SETTLES, IO_ENDS, IO_ENDS_LINK_ENDS):
-        for extra in ("", "R"):
-            for stop in STOPS:
-                events = path + extra + stop
-                found |= {
-                    "".join(o)
-                    for o in itertools.permutations(events)
-                    if possible("".join(o))
-                }
-    return sorted(found)
+# Each possible order, with and without a Report and a stop
+ORDERS = orders(((SETTLES, IO_ENDS, IO_ENDS_LINK_ENDS), ("", "R"), STOPS), possible)
 
 
 def cases() -> list[Any]:
     """Each order; one where rt-io ends, with the child exited or still alive."""
     return [
         pytest.param(order, alive, id=f"{order}-{'alive' if alive else 'exited'}")
-        for order in orders()
+        for order in ORDERS
         for alive in ((False, True) if "D" in order else (False,))
     ]
 
@@ -114,17 +104,28 @@ class Run:
         self.crossing = MagicMock()
         self.crossing.after_drained.side_effect = self.drained.append
         self.task = process_module._ProcessTask(
-            MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(),
-            ProcessConfig(), self.ends.append, 1, None, len, (), StopSignal(), None,
-        )  # fmt: skip
+            lg=MagicMock(),
+            io=MagicMock(),
+            relay=MagicMock(),
+            answer=MagicMock(),
+            spawner=MagicMock(),
+            config=ProcessConfig(),
+            on_end=self.ends.append,
+            task_id=1,
+            name=None,
+            fn=len,
+            args=(),
+            stop=StopSignal(),
+            derive_lg=None,
+        )
         self.task._crossing = self.crossing  # as _start_child() makes them
         self.task._publish(self.child)
         self.events: dict[str, Callable[[], None]] = {
             "R": self._report,
-            "L": self._on_io(self.task.link_ended),
+            "L": functools.partial(run_as_rt_io, self.task.link_ended),
             "X": self._exited,
             "A": self._drain,
-            "D": self._on_io(self.task._io_ended),
+            "D": functools.partial(run_as_rt_io, self.task._io_ended),
             "C": self.task.cancel,
             "K": self.task.hard_stop,
         }
@@ -145,16 +146,7 @@ class Run:
 
     def _drain(self) -> None:
         (fn,) = self.drained
-        with as_rt_io():
-            fn()
-
-    @staticmethod
-    def _on_io(fn: Callable[[], None]) -> Callable[[], None]:
-        def called() -> None:
-            with as_rt_io():
-                fn()
-
-        return called
+        run_as_rt_io(fn)
 
 
 @pytest.mark.parametrize(("order", "alive_at_io_end"), cases())
@@ -181,7 +173,7 @@ def test_the_task_ends_once_as_the_order_gives(
 def test_every_kind_of_order_is_played() -> None:
     """Both ends of the task, a Report and a stop on either side of each event,
     and none that rt-io cannot deliver."""
-    played = set(orders())
+    played = set(ORDERS)
     assert {"LXA", "XLA", "RLXA", "D", "DL", "LD", "RDL", "DRL"} <= played
     assert {"CLXA", "LCXA", "LXCA", "LXAC", "KD", "DK"} <= played
     assert not {"LRXA", "XAL", "XD", "DX"} & played

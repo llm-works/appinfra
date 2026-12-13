@@ -318,9 +318,10 @@ class Dispatcher:
 
     def _drain_failed(self, error: Exception) -> None:
         """Log *error*: what the scheduler failed with, if nothing before it."""
+        count, task_ids = self._board.first_task_ids()
         self._lg.warning(
             "scheduler drain failed",
-            extra={"exception": error, **self._board.logged_jobs()},
+            extra={"exception": error, "jobs": count, "task_ids": task_ids},
         )
         self._failure = self._failure or error
 

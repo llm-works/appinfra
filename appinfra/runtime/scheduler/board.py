@@ -8,7 +8,6 @@ slot, the worker it is placed on, under an id of the scheduler's own."""
 from __future__ import annotations
 
 import contextlib
-import itertools
 from collections import deque
 from collections.abc import Iterable
 from typing import Any
@@ -72,9 +71,9 @@ class Board:
         queued = {lane: len(queue) for lane, queue in self.queued.items()}
         return Load(Fleet.now(), queued, workers, self._fleet.late_in_a_row)
 
-    def logged_jobs(self) -> dict[str, Any]:
-        """Its jobs as a log record names them: how many, and the first ids."""
-        return {"jobs": len(self.jobs), "task_ids": _logged_ids(self.jobs.values())}
+    def first_task_ids(self) -> tuple[int, list[int]]:
+        """How many jobs it has, and the task ids of the first, as _first_task_ids()."""
+        return _first_task_ids(self.jobs.values())
 
     def submit(self, job: _Job) -> None:
         """Queue *job*, or start an ISOLATED one's own worker."""
@@ -233,13 +232,12 @@ class Board:
         self, w: _Worker, error: BaseException, cause: BaseException | None
     ) -> None:
         """Fail with *error* the unfinished jobs of *w*, which ended with *cause*."""
+        count, task_ids = _first_task_ids(
+            self.jobs[j] for j in sorted(w.jobs) if j in self.jobs
+        )
         self._lg.trace(
             "worker ended",
-            extra={
-                "worker": w.id,
-                "task_ids": _logged_ids(self.jobs[j] for j in w.jobs if j in self.jobs),
-                "error": cause,
-            },
+            extra={"worker": w.id, "jobs": count, "task_ids": task_ids, "error": cause},
         )
         # A dedicated worker's job, not sent yet if it died before ready
         dedicated = w.dedicated_job
@@ -311,12 +309,16 @@ def _sent(job: _Job) -> Job:
     )
 
 
-# The most task ids a log record names; a count says how many there are
+# The most task ids a log record names, next to the count of its jobs
 _LOGGED_IDS = 20
 
 
-def _logged_ids(jobs: Iterable[_Job]) -> list[int]:
-    """The ids of the Tasks of the first _LOGGED_IDS of *jobs*, in their order,
-    as the logs name them."""
-    ids = (j.task_id for j in jobs if j.task_id is not None)
-    return list(itertools.islice(ids, _LOGGED_IDS))
+def _first_task_ids(jobs: Iterable[_Job]) -> tuple[int, list[int]]:
+    """How many *jobs* there are, and the ids of the Tasks of the first
+    _LOGGED_IDS of them that have one, in the order given."""
+    count, ids = 0, list[int]()
+    for job in jobs:
+        count += 1
+        if job.task_id is not None and len(ids) < _LOGGED_IDS:
+            ids.append(job.task_id)
+    return count, ids

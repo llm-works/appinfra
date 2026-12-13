@@ -10,7 +10,6 @@ rt-io, or the caller's thread, calls it."""
 
 from __future__ import annotations
 
-import itertools
 import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +22,7 @@ from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.link import Cancel, Result, Return, Taken
 from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter
 from appinfra.runtime.errors import StoppedError
+from tests.helpers.orders import orders
 from tests.helpers.rt_io import NO_CONTROLS, as_rt_io
 
 VALUE = 42
@@ -30,7 +30,7 @@ VALUE = 42
 # V: a Result with a value arrives; N: a cancelled Result arrives; C: this
 # side's close(); E: the link ends; S: the caller is stopped; G: the caller
 # leaves (an interrupt); T: the caller takes its outcome
-ANSWERS, ENDS = "VN", "CE"
+ANSWERS = "VN"
 
 
 def possible(order: str) -> bool:
@@ -73,19 +73,10 @@ def cancel_posted_at(order: str) -> int | None:
     return leave
 
 
-def orders() -> list[str]:
-    """Each possible order of the events."""
-    found: set[str] = set()
-    for answer in ("", "V", "N"):
-        for ends in ("", "C", "E", "CE"):
-            for caller in ("T", "G", "ST", "SG"):
-                events = answer + ends + caller
-                found |= {
-                    "".join(o)
-                    for o in itertools.permutations(events)
-                    if possible("".join(o))
-                }
-    return sorted(found)
+# Each possible order of the events
+ORDERS = orders(
+    (("", "V", "N"), ("", "C", "E", "CE"), ("T", "G", "ST", "SG")), possible
+)
 
 
 @dataclass(frozen=True)
@@ -203,7 +194,7 @@ class Run:
             self.outcome = type(e)
 
 
-@pytest.mark.parametrize("order", orders())
+@pytest.mark.parametrize("order", ORDERS)
 def test_the_call_ends_as_the_order_gives(order: str) -> None:
     want, run = expected(order), Run()
     for event in order:
@@ -220,7 +211,7 @@ def test_the_call_ends_as_the_order_gives(order: str) -> None:
 def test_every_kind_of_order_is_played() -> None:
     """Each answer and end on either side of the caller's stop and leave, and
     none that cannot come."""
-    played = set(orders())
+    played = set(ORDERS)
     assert {"VT", "SNT", "CT", "ET", "VCT", "CVT", "VET"} <= played
     assert {"GV", "VG", "SGN", "GN", "CG", "GC", "G"} <= played
     assert not {"EV", "NT", "TV", "VTS", "VNT", "T"} & played

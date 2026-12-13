@@ -28,6 +28,13 @@ class TestOnIo:
             assert doubled(2) == 4
         assert waiter.OFF_IO == []
 
+    def test_a_nested_block_leaves_the_outer_one_on_rt_io(self) -> None:
+        with as_rt_io():
+            with as_rt_io():
+                pass
+            assert doubled(4) == 8
+        assert waiter.OFF_IO == []
+
     def test_a_call_off_rt_io_is_made_and_recorded(self) -> None:
         assert doubled(3) == 6
         recorded = list(waiter.OFF_IO)

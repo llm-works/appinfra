@@ -333,19 +333,19 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
     """A process task not launched, reporting its end to *on_end*: its
     outcome is recorded directly."""
     return process_module._ProcessTask(
-        MagicMock(),
-        MagicMock(),  # its rt-io: no link is made
-        MagicMock(),  # its relay: no record comes
-        MagicMock(),  # its asks' answer: no ask comes
-        MagicMock(),  # its child's spawner: no child starts
-        ProcessConfig(),
-        on_end,
-        1,
-        None,
-        double,
-        (),
-        StopSignal(),
-        None,
+        lg=MagicMock(),
+        io=MagicMock(),  # no link is made
+        relay=MagicMock(),  # no record comes
+        answer=MagicMock(),  # no ask comes
+        spawner=MagicMock(),  # no child starts
+        config=ProcessConfig(),
+        on_end=on_end,
+        task_id=1,
+        name=None,
+        fn=double,
+        args=(),
+        stop=StopSignal(),
+        derive_lg=None,
     )
 
 

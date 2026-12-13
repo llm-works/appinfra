@@ -9,8 +9,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
-from appinfra.runtime.chan import waiter
 from appinfra.runtime.chan.link import Control
+from appinfra.runtime.chan.waiter import serving_io
 from appinfra.runtime.io import IO
 
 
@@ -31,11 +31,8 @@ NO_CONTROLS = NoControls()
 def as_rt_io() -> Iterator[None]:
     """Run the block as rt-io would: functions marked on_io pass, and waits
     are refused."""
-    waiter._thread.serves_io = True
-    try:
+    with serving_io():
         yield
-    finally:
-        waiter._thread.serves_io = False
 
 
 def run_as_rt_io(fn: Callable[[], None]) -> None:
