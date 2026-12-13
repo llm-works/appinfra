@@ -573,7 +573,8 @@ include $(APPINFRA_SCRIPTS)/make/Makefile.all
   their own
 - **Code quality** - function sizes, duplicated and dead code, docstring coverage (`make cq`)
 - **PostgreSQL** - `make pg.server.up` starts a local server in a container, Docker or Podman,
-  with a standby when replication is configured; `make pg` connects, `make pg.info` reports
+  and `make pg.server.up.repl` a primary and a standby, with `pgserver.replica.enabled`;
+  `make pg` connects, `make pg.info` reports
 - **Project health** - `make doctor` checks the setup, `make config` shows every setting with
   its source, `make deps` compares installed dependencies with their newest releases
 - **New projects** - `appinfra scaffold myapp --with-db --with-server --makefile-style framework`
