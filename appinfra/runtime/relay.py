@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 from ..log import Logger
-from ..log.mp.queue_listener import handle_record
+from ..log.mp.carry import handle_record
 
 THREAD_NAME = "appinfra-rt-log"
 

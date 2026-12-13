@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Every thread appinfra starts is named appinfra-<pkg>-<role>, so a thread
-dump shows which package each one belongs to: rt (runtime), lg (log), cfg
-(config), cas, scripts. A task's thread is appinfra-rt-<id>, its spawn()
+dump shows which package each one belongs to: rt (runtime), cfg (config),
+cas, scripts. A task's thread is appinfra-rt-<id>, its spawn()
 name after it."""
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import pytest
 
 from appinfra.cas import conformance
 from appinfra.config.watcher import ConfigWatcher
-from appinfra.log.mp.queue_listener import LogQueueListener
 from appinfra.runtime import Runtime, Target
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -55,17 +54,6 @@ class TestRuntime:
         """The child process carries the task's label, as its thread would."""
         t = rt.spawn(process_name, name="db", target=Target.ISOLATED)
         assert t.wait(timeout=DUE) == f"appinfra-rt-{t.id}-db"
-
-
-class TestLog:
-    def test_the_queue_listener(self) -> None:
-        listener = LogQueueListener(mp.get_context("spawn").Queue(), quiet_lg())
-        listener.start()
-        try:
-            assert listener._thread is not None  # Private: the listener's thread
-            assert listener._thread.name == "appinfra-lg-listen"
-        finally:
-            listener.stop()
 
 
 class TestConfig:

@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from ...log import Logger
+from ...log.mp.carry import carried, rebuilt
 from ..io import IO
 from ..relay import Relay
 from ..stop import StopSignal
@@ -46,8 +47,8 @@ class Crossing:
         """Open the run's link on *io*, its control frames going to *controls*."""
         self._io = io
         self._relay = relay
-        # The logger as the child rebuilds it; its queue is the child's own
-        self._carried: Carried = (lg.queue_config(None), lg.name)
+        # The logger as the child rebuilds it, its records going to a sink there
+        self._carried: Carried = (carried(lg), lg.name)
         self.endpoint, far = _opened(lg, io, controls)
         self._far: LinkEnd | None = far  # the child's end, until it has it
         # What the child gets: its end of the link, and the logger
@@ -153,7 +154,7 @@ class _Child:
 
 
 class _Sink:
-    """The queue of the child's logger: each record goes out as a Log frame,
+    """The sink of the child's logger: each record goes out as a Log frame,
     held until the link opens."""
 
     def __init__(self) -> None:
@@ -248,8 +249,7 @@ def child_lg(log_config: dict[str, Any], lg_name: str) -> Logger:
     """In the child: the runtime's logger as carried over, made on first call."""
     if _Child.lg is None:
         _Child.sink = _Sink()
-        config = {**log_config, "queue": _Child.sink}
-        _Child.lg = Logger.from_queue_config(config, name=lg_name)
+        _Child.lg = rebuilt(log_config, lg_name, _Child.sink)
     return _Child.lg
 
 

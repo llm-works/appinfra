@@ -9,7 +9,9 @@ from multiprocessing import Queue
 
 import pytest
 
-from appinfra.log.mp import MPQueueHandler
+from appinfra.log import LogConfig, LoggerFactory
+from appinfra.log.mp.carry import carried, rebuilt
+from appinfra.log.mp.queue_handler import MPQueueHandler
 
 
 @pytest.fixture(autouse=True)
@@ -79,20 +81,6 @@ class TestMPQueueHandlerEmit:
         assert result.args is None
 
 
-class TestLoggerWithQueue:
-    """Test Logger.with_queue() class method."""
-
-    def test_with_queue_logs_to_queue(self, queue):
-        """Test logger created with_queue sends records to queue."""
-        from appinfra.log import Logger
-
-        lg = Logger.with_queue(queue, name="test.queue")
-        lg.info("test message")
-
-        record = queue.get(timeout=1)
-        assert record.msg == "test message"
-
-
 class TestMPQueueHandlerIntegration:
     """Integration tests for MPQueueHandler."""
 
@@ -139,15 +127,12 @@ class TestMPQueueHandlerIntegration:
         assert "missing key" in record.exc_text
 
 
-class TestLoggerQueueConfig:
-    """Test Logger.queue_config() and Logger.from_queue_config() methods."""
+class TestRebuilt:
+    """A carried logger rebuilt on a multiprocessing queue as its sink."""
 
-    def test_from_queue_config_logs_to_queue(self, queue):
-        """Test logger from from_queue_config sends records to queue."""
-        from appinfra.log import Logger
-
-        config = {"queue": queue, "level": logging.INFO}
-        lg = Logger.from_queue_config(config, name="worker")
+    def test_its_records_reach_the_queue(self, queue):
+        parent = LoggerFactory.create_root(LogConfig.from_params(level="info"))
+        lg = rebuilt(carried(parent), "worker", queue)
         lg.info("test message from worker")
 
         record = queue.get(timeout=1)
