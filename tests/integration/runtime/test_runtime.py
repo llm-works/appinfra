@@ -29,6 +29,7 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.task import _STARTING, _Task
@@ -165,7 +166,7 @@ class _HeldReport:
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Release it once *rt*'s shutdown waits for it, or has closed *rt*."""
-        wait_for, close = rt._reported.wait_for, rt._close  # Private
+        wait_for, close = rt._delivery._reported.wait_for, rt._close  # Private
 
         def waiting(*args: object) -> bool:
             self.release.set()
@@ -175,7 +176,7 @@ class _HeldReport:
             close(deadline)
             self.release.set()  # the failure path: too late for its end
 
-        monkeypatch.setattr(rt._reported, "wait_for", waiting)
+        monkeypatch.setattr(rt._delivery._reported, "wait_for", waiting)
         monkeypatch.setattr(rt, "_close", closing)
 
 
@@ -1325,9 +1326,11 @@ class TestSpawnHooks:
         done = Chan[TaskDone](1)
         first, second = rt.spawn(abs, 1, done=done), rt.spawn(abs, 2, done=done)
         assert _wait_until(lambda: not first.alive() and not second.alive())
-        assert _wait_until(lambda: len(rt._sending) == 1)  # Private: ends waiting
+        assert _wait_until(
+            lambda: len(rt._delivery._sending) == 1
+        )  # Private: ends waiting
         done.close()
-        assert _wait_until(lambda: not rt._sending)
+        assert _wait_until(lambda: not rt._delivery._sending)
         assert done.recv(timeout=5.0).task_id in (first.id, second.id)  # buffered
         with pytest.raises(ChanClosedError):
             done.recv(timeout=5.0)
@@ -1360,7 +1363,7 @@ class TestSpawnHooks:
         its stop is under way when the lost task's call ends: its loss was
         scheduled before that, and this end's send never is."""
         ends: list[TaskDone] = []
-        monkeypatch.setattr(Runtime, "_send_later", lambda *a: ends.append(a[-1]))
+        monkeypatch.setattr(Delivery, "_later", lambda *a: ends.append(a[-1]))
         rt, finish = (
             Runtime(MagicMock(), local_config(kill_timeout=0)),
             threading.Event(),
@@ -1398,7 +1401,9 @@ class TestSpawnHooks:
         stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
         stopper.start()
         try:
-            assert _wait_until(lambda: rt._sending)  # Private: it waits for room
+            assert _wait_until(
+                lambda: rt._delivery._sending
+            )  # Private: it waits for room
             assert done.recv(timeout=5.0).task_id == 0
             assert done.recv(timeout=5.0).task_id == t.id
         finally:
@@ -1431,7 +1436,7 @@ class TestSpawnHooks:
         rt.start()
         for _ in range(3):
             assert rt.spawn(int, done=done).join(5.0)
-        assert _wait_until(lambda: len(rt._sending) == 2)  # Private: for room
+        assert _wait_until(lambda: len(rt._delivery._sending) == 2)  # Private: for room
         rt.shutdown(0)
         assert lg.warning.mock_calls == [
             call("task ends not delivered", extra={"count": 2})
@@ -1459,7 +1464,9 @@ class TestSpawnHooks:
         stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
         stopper.start()
         try:
-            assert _wait_until(lambda: rt._sending)  # Private: it waits for room
+            assert _wait_until(
+                lambda: rt._delivery._sending
+            )  # Private: it waits for room
             assert done.recv(timeout=5.0).task_id == 0
             assert done.recv(timeout=5.0).task_id == t.id
         finally:
@@ -1481,15 +1488,17 @@ class TestSpawnHooks:
         t = rt.spawn(fn, done=done)
         assert fn.entered.wait(5.0)
         t.kill()
-        assert _wait_until(lambda: len(rt._sending) == 1)  # Private: for room
+        assert _wait_until(lambda: len(rt._delivery._sending) == 1)  # Private: for room
         stopper = threading.Thread(target=rt.shutdown, args=(30.0,))
         stopper.start()
         try:
             assert _wait_until(lambda: rt._closing)  # Private: it waits
             fn.release.set()
-            assert _wait_until(lambda: len(rt._sending) == 2)
+            assert _wait_until(lambda: len(rt._delivery._sending) == 2)
             assert done.recv(timeout=5.0).task_id == 0
-            assert _wait_until(lambda: len(rt._sending) == 1)  # the first is sent
+            assert _wait_until(
+                lambda: len(rt._delivery._sending) == 1
+            )  # the first is sent
             assert isinstance(done.recv(timeout=5.0).error, TaskLostError)
             assert done.recv(timeout=5.0).overdue is not None
         finally:

@@ -379,7 +379,7 @@ class TestAnInterruptAsOneIsLost:
         """Whose pending ends are still sent, too."""
         with pytest.MonkeyPatch.context() as patch:
             drain = MagicMock()
-            patch.setattr(rt, "_drain_sends", drain)  # Private: the wait for them
+            patch.setattr(rt._delivery, "drain", drain)  # Private: the wait for them
             with pytest.raises(KeyboardInterrupt):
                 rt.shutdown(0)
         assert all(task.lost and not task.alive() for task in tasks)

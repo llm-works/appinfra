@@ -16,8 +16,7 @@ from typing import Any
 
 from ...log import Logger, LoggerFactory
 from .. import fork
-from ..chan import Chan, ClosedError
-from ..chan.proxy import _ChanProxy
+from ..chan import Chan
 from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
 from ..config import Config
 from ..errors import NotRunningError, StoppedError, TaskLostError
@@ -33,17 +32,14 @@ from .args import (
     _task_name,
     _task_target,
 )
-from .ends import _asend, _done, _late, _noop, _outcome, _snapshot
+from .delivery import Delivery
+from .ends import _done, _late, _noop, _outcome
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
-
-# Seconds shutdown() waits at least for the ends still being sent, once its
-# budget is spent: one that crosses to another process arrives well within it
-SEND_FLOOR = 0.1
 
 
 def _check_may_wait(call: str) -> None:
@@ -97,14 +93,8 @@ class _Runtime:
         # The root's block; a child's runtime is given its own
         self._ids = TaskIds(0)
         self._started_runtime = self._closing = False
-        # What shutdown() waits for: the thread of each end report under way
-        # that sends a TaskDone, and how many of those the loop has yet to send
-        self._reporting: list[int] = []
-        self._unsent = 0
-        self._reported = threading.Condition(self._lock)  # one of them is done
-        # TaskDones awaiting room on a full done channel; loop thread only.
-        # Held here: the loop keeps only a weak reference to a task
-        self._sending: set[asyncio.Task[None]] = set()
+        # The TaskDones sent on done channels; shutdown() waits for those under way
+        self._delivery = Delivery(lg, self._host, self._lock)
         # One bound method every task reports its end to, not one per task
         self._end_hook = self._on_end
 
@@ -456,7 +446,7 @@ class _Runtime:
         then: its done channel alone hears how the call ended after all."""
         with self._lock:
             self._tasks.pop(t.id, None)
-            self._begin_report(t)
+            self._delivery.begin(t)
             lost, t.returned = t.lost, True
             on_returned, t.on_returned = t.on_returned or [], None
             if not lost and on_returned:
@@ -471,21 +461,7 @@ class _Runtime:
                 self._call_end_hook(t, fn)
             self._send_late(t)
         finally:
-            self._finish_report(t)
-
-    def _begin_report(self, t: _Task) -> None:
-        """This thread reports an end of *t*, which shutdown() waits for if it
-        sends a TaskDone; under the lock, as *t* leaves the runtime."""
-        if t.done_chan is not None:
-            self._reporting.append(threading.get_ident())
-
-    def _finish_report(self, t: _Task) -> None:
-        """This thread has reported the end of *t*: its TaskDone, if it sends
-        one, is sent or left to the loop."""
-        if t.done_chan is not None:
-            with self._reported:
-                self._reporting.remove(threading.get_ident())
-                self._reported.notify_all()
+            self._delivery.finish(t)
 
     def _send_late(self, t: _Task) -> None:
         """Send how the call of *t*, lost, ended after all: at the second call,
@@ -494,7 +470,7 @@ class _Runtime:
             due, t.late_due = t.late_due, True
         if not due:
             return
-        self._send_done(t, _late(t))
+        self._delivery.send(t, _late(t))
         t.result = t.exception = t.exception_tb = None  # the task keeps neither
 
     def _report_end(self, t: _Task) -> None:
@@ -513,7 +489,7 @@ class _Runtime:
         if detached and t.done_chan is None:
             self._log_failure(t)
         elif detached:
-            self._send_done(t, _done(t))
+            self._delivery.send(t, _done(t))
         if interrupt is not None:
             raise interrupt
 
@@ -546,78 +522,6 @@ class _Runtime:
             "task end hook failed",
             extra={"task_id": t.id, "task_name": t.name, "exception": error},
         )
-
-    def _send_done(self, t: _Task, end: TaskDone) -> None:
-        """Send *end* on *t*'s done channel, if it has one, without waiting: a
-        full one gets it from the loop, as it does any end after that one."""
-        chan = t.done_chan
-        if chan is None:
-            return
-        if isinstance(chan, _ChanProxy):
-            self._send_on_loop(chan, _snapshot(end))
-            return
-        if not t.done_on_loop:
-            try:
-                chan.send(end, timeout=0)
-                return
-            except ClosedError:
-                return  # nobody receives any more
-            except TimeoutError:
-                t.done_on_loop = True
-        self._send_on_loop(chan, end)
-
-    def _send_on_loop(self, chan: Chan[TaskDone], end: TaskDone) -> None:
-        """Send *end* from the loop, once *chan* has room; dropped, and logged,
-        if the loop is stopping."""
-        # Through the host's gate: once it is stopping, the send would start
-        # after the loop took the tasks to cancel, and outlive the loop
-        send = functools.partial(self._send_later, chan, end)
-        with self._lock:
-            self._unsent += 1
-        try:
-            self._host._schedule(send)
-        except RuntimeError as e:
-            self._no_longer_unsent()
-            self._lg.warning(
-                "task end not delivered",
-                extra={"task_id": end.task_id, "task_name": end.name, "exception": e},
-            )
-
-    def _send_later(self, chan: Chan[Any], value: Any) -> None:
-        """On the loop: await room for *value* in an asyncio task of its own."""
-        sending = asyncio.get_running_loop().create_task(_asend(chan, value))
-        self._sending.add(sending)
-        sending.add_done_callback(self._sent)
-
-    def _sent(self, sending: asyncio.Task[None]) -> None:
-        """On the loop: *sending* has ended."""
-        self._sending.discard(sending)
-        self._no_longer_unsent()
-
-    def _no_longer_unsent(self) -> None:
-        """The loop has sent one of the ends left to it, or will not."""
-        with self._reported:
-            self._unsent -= 1
-            self._reported.notify_all()
-
-    def _drain_sends(self, deadline: float) -> None:
-        """Wait until *deadline*, and SEND_FLOOR seconds at least, until no end
-        is being reported or left to the loop, whose stop cancels those left to
-        it, logged here."""
-        me = threading.get_ident()
-
-        def drained() -> bool:
-            # This thread's own report, if an end function called shutdown(),
-            # cannot finish meanwhile
-            return not self._unsent and all(ident == me for ident in self._reporting)
-
-        with self._reported:
-            self._reported.wait_for(
-                drained, max(SEND_FLOOR, deadline - time.monotonic())
-            )
-            left = self._unsent
-        if left:
-            self._lg.warning("task ends not delivered", extra={"count": left})
 
     def _log_failure(self, t: _Task) -> None:
         """Log the failure of a task nobody waits for."""
@@ -750,14 +654,14 @@ class _Runtime:
             if self._tasks.pop(t.id, None) is not t:
                 return
             t.lost, t.lost_at = True, time.monotonic()
-            self._begin_report(t)
+            self._delivery.begin(t)
         try:
             # Before the end is reported: a wait it wakes finds this settled,
             # and neither a late end nor a late placement changes it
             t.never_accepted(TaskLostError(t.id))
             self._report_loss(t)
         finally:
-            self._finish_report(t)
+            self._delivery.finish(t)
 
     def _report_loss(self, t: _Task) -> None:
         """*t* is lost: log it, and report its end."""
@@ -795,7 +699,7 @@ class _Runtime:
             interrupt = self._cancel_all(running)
             losing = self._flush(running, deadline)
             interrupt = interrupt or losing
-            self._drain_sends(deadline)
+            self._delivery.drain(deadline)
         finally:
             # A second shutdown() returns at once: the runtime is closed
             # whatever the stops and the flush raised
