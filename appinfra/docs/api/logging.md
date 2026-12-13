@@ -363,10 +363,12 @@ through handlers of its own.
 
 ### Process Tasks (Centralized)
 
-A child of a [runtime](runtime.md) process task logs through the runtime's logger: each record goes
-to the parent over the task's link, and the parent's handlers emit it, on one thread the runtime
-shares among its children. The child logs at the level the runtime's logger lets through, with its
-`LogLevelManager` rules and extra fields, and every record it logged before its task ended arrives.
+A child of a [runtime](runtime.md) process task logs through the runtime's logger, at the level it
+lets through, with its `LogLevelManager` rules and extra fields. A record reaches the parent over
+the task's link, ahead of the task's outcome, and the parent's handlers emit it, in order, on one
+thread the runtime shares among its children. A child that is killed loses the records it had not
+sent; those still unhandled when the runtime stops are dropped once its stop budget is spent. See
+[Processes](runtime.md#processes).
 
 ```python
 from appinfra.log import LoggingBuilder

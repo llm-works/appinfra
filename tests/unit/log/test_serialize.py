@@ -10,13 +10,15 @@ Covers:
 - ``coerce_leaf`` coerces ``sqlalchemy.engine.url.URL`` via ``str()``.
 - ``coerce_tree`` recurses through dict/list/tuple containers.
 - ``sanitize_extra`` emits the coerced form.
-- ``MPQueueHandler`` preserves coerced values across its pickle sanitizer.
+- ``SinkHandler`` preserves coerced values across its pickle sanitizer.
 """
+
+from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.log.builder.json import JSONFormatter
-from appinfra.log.mp.queue_handler import MPQueueHandler
+from appinfra.log.mp.handler import SinkHandler
 from appinfra.log.serialize import (
     coerce_leaf,
     coerce_tree,
@@ -193,16 +195,14 @@ class TestJSONFormatterSanitize:
 
 
 # =============================================================================
-# MPQueueHandler integration
+# SinkHandler integration
 # =============================================================================
 
 
-class TestQueueHandlerSanitize:
+class TestSinkHandlerSanitize:
     @pytest.mark.skipif(not _HAVE_SA, reason="sqlalchemy not installed")
     def test_url_preserved_as_string(self):
-        import multiprocessing
-
-        handler = MPQueueHandler(multiprocessing.Queue())
+        handler = SinkHandler(MagicMock())
         out = handler._sanitize_for_pickle({"url": _make_url()}, set())
         assert isinstance(out["url"], str)
         assert "secret" not in out["url"]

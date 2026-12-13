@@ -960,7 +960,7 @@ class TestMissingCoverage:
             exc_info=None,
         )
 
-        # Pre-formatted exception string (from MPQueueHandler cross-process)
+        # Pre-formatted exception string (from SinkHandler cross-process)
         setattr(
             record,
             "__infra__extra",

@@ -18,9 +18,9 @@ from multiprocessing.process import BaseProcess
 from typing import Any, Final, Protocol, cast
 
 from ...log import Logger, LoggerFactory
+from ...log.mp.carry import Carried
 from ..chan.codec import MAX_PAYLOAD
 from ..chan.crossing import (
-    Carried,
     Crossing,
     Linked,
     at_child_stop,
@@ -429,8 +429,7 @@ def _child(
     outcome on the run's link (*linked*)."""
     _, stop = open_child(linked)
     read_sent()
-    carried, _ = lg_carry
-    lg = child_lg(*carried)
+    lg = child_lg(lg_carry[0])
     task_id, name, scope_name, fn, args = call
     spawner.open(lg, child_io(), stop, scope_name)
     end = functools.partial(_end, lg, spawner)
@@ -455,7 +454,7 @@ def _on_loop(
 
 def _task_lg(carried: Carried, derive_lg: str | None) -> Logger:
     """In the child: its task's logger, derived with *derive_lg* if given."""
-    lg = child_lg(*carried)
+    lg = child_lg(carried)
     return lg if derive_lg is None else LoggerFactory.derive(lg, derive_lg)
 
 

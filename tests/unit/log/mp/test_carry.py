@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import logging
+import pickle
 from collections.abc import Iterator
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,8 +20,8 @@ from appinfra.log import (
     LogLevelManager,
     ReservedKeyError,
 )
-from appinfra.log.mp.carry import carried, handle_record, rebuilt
-from appinfra.log.mp.queue_handler import MPQueueHandler
+from appinfra.log.mp.carry import Carried, handle_record
+from appinfra.log.mp.handler import SinkHandler
 
 
 class Records:
@@ -52,10 +54,10 @@ def rule(pattern: str, level: str, priority: int = 1) -> None:
     )
 
 
-def in_child(config: dict[str, object], name: str) -> Logger:
-    """*config* rebuilt as a fresh child would: no rules of its own."""
+def in_child(carried: Carried) -> Logger:
+    """*carried* rebuilt as a fresh child would: no rules of its own."""
     LogLevelManager.get_instance().clear_rules()
-    return rebuilt(config, name, Records())
+    return carried.rebuilt(Records())
 
 
 class TestCarried:
@@ -63,11 +65,10 @@ class TestCarried:
         rule("/worker/*", "warning")
         lg = parent("debug")
         lg.set_extra({"service": "api"})
-        config = carried(lg)
-        assert config["level"] == logging.DEBUG
-        assert config["name"] == lg.name
-        assert config["extra"] == {"service": "api"}
-        (carried_rule,) = config["level_rules"]["rules"]
+        carried = Carried.of(lg)
+        assert (carried.level, carried.name) == (logging.DEBUG, lg.name)
+        assert carried.extra == {"service": "api"}
+        (carried_rule,) = carried.level_rules["rules"]
         assert (carried_rule["pattern"], carried_rule["level"]) == (
             "/worker/*",
             "warning",
@@ -75,7 +76,7 @@ class TestCarried:
 
     def test_it_carries_the_default_level_of_the_rules(self) -> None:
         LogLevelManager.get_instance().set_default_level("error")
-        assert carried(parent("debug"))["level_rules"]["default_level"] == "error"
+        assert Carried.of(parent("debug")).level_rules["default_level"] == "error"
 
     @pytest.mark.parametrize(
         ("case", "level"),
@@ -98,60 +99,59 @@ class TestCarried:
         if case != "derived":
             lg.disabled = case == "under_a_disabled_logger"
             lg = LoggerFactory.derive(lg, "b")
-        assert carried(lg)["level"] == level
+        assert Carried.of(lg).level == level
 
     def test_it_carries_a_global_logging_disable(self) -> None:
         """logging.disable() turns isEnabledFor() off; the child gets the same."""
         lg = parent("warning", "globally-disabled")
         logging.disable(logging.CRITICAL)
         try:
-            assert carried(lg)["level"] == logging.CRITICAL + 1
+            assert Carried.of(lg).level == logging.CRITICAL + 1
         finally:
             logging.disable(logging.NOTSET)
 
 
 class TestRebuilt:
+    def test_it_is_rebuilt_from_a_pickled_copy(self) -> None:
+        """As the child gets it: pickled with the process's arguments."""
+        lg = parent("error")
+        copy = pickle.loads(pickle.dumps(Carried.of(lg)))
+        child = in_child(copy)
+        assert (child.name, child.level) == (lg.name, logging.ERROR)
+
     def test_its_records_go_to_the_sink(self) -> None:
         sink = Records()
-        lg = rebuilt(carried(parent("info")), "worker", sink)
+        lg = Carried.of(parent("info")).rebuilt(sink)
         lg.info("hello")
-        assert lg.name == "worker" and not lg.propagate
+        assert not lg.propagate
         (handler,) = lg.handlers
-        assert isinstance(handler, MPQueueHandler) and handler.queue is sink
+        assert isinstance(handler, SinkHandler) and handler.sink is sink
         assert [r.getMessage() for r in sink.records] == ["hello"]
-
-    def test_it_logs_at_the_carried_level(self) -> None:
-        assert in_child(carried(parent("error")), "worker").level == logging.ERROR
-
-    def test_a_rule_matching_its_name_sets_its_level(self) -> None:
-        rule("/worker/*", "warning")
-        rule("/worker/verbose/*", "debug", priority=2)
-        config = carried(parent("info"))
-        assert in_child(config, "/worker/task1").level == logging.WARNING
-        assert in_child(config, "/worker/verbose/task2").level == logging.DEBUG
-
-    def test_with_no_rule_matching_it_keeps_the_carried_level(self) -> None:
-        rule("/other/*", "warning")
-        assert in_child(carried(parent("debug")), "/worker/a").level == logging.DEBUG
 
     def test_it_keeps_the_carried_level_under_its_own_rule(self) -> None:
         """A rule on the carried logger's own name is already in the carried
         level; the child does not apply it again above the parent's ancestors."""
         rule("/own-rule", "debug")
-        lg = parent("warning", "own-rule")
-        child = rebuilt(carried(lg), lg.name, Records())
+        child = in_child(Carried.of(parent("warning", "own-rule")))
         assert not child.isEnabledFor(logging.DEBUG)
         assert child.isEnabledFor(logging.WARNING)
+
+    def test_it_restores_the_rules(self) -> None:
+        """For the loggers derived from it in the child."""
+        rule("/worker/*", "warning")
+        in_child(Carried.of(parent("info")))
+        manager = LogLevelManager.get_instance()
+        assert manager.get_effective_level("/worker/a") == "warning"
 
     def test_it_applies_the_extra(self) -> None:
         lg = parent("info")
         lg.set_extra({"service": "api"})
-        assert in_child(carried(lg), "worker")._extra == {"service": "api"}
+        assert in_child(Carried.of(lg))._extra == {"service": "api"}
 
     def test_it_refuses_a_reserved_key(self) -> None:
-        config = {**carried(parent("info")), "extra": {"name": "x"}}
+        carried = replace(Carried.of(parent("info")), extra={"name": "x"})
         with pytest.raises(ReservedKeyError):
-            in_child(config, "worker")
+            in_child(carried)
 
 
 def record(level: int = logging.INFO) -> logging.LogRecord:

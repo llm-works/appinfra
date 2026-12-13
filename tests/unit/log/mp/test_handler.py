@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Tests for MPQueueHandler - multiprocessing-safe queue handler."""
+"""Tests for SinkHandler: records prepared for pickling, put on a sink."""
 
 import logging
+import pickle
 import sys
-from multiprocessing import Queue
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.log.mp.queue_handler import MPQueueHandler
+from appinfra.log.mp.handler import SinkHandler
 
 
 @pytest.fixture(autouse=True)
@@ -24,15 +24,15 @@ def reset_level_manager():
 
 
 @pytest.fixture
-def queue():
-    """Create a multiprocessing queue for testing."""
-    return Queue()
+def sink():
+    """A sink taking anything."""
+    return MagicMock()
 
 
 @pytest.fixture
-def handler(queue):
-    """Create an MPQueueHandler for testing."""
-    return MPQueueHandler(queue)
+def handler(sink):
+    """A SinkHandler on *sink*."""
+    return SinkHandler(sink)
 
 
 @pytest.fixture
@@ -49,33 +49,32 @@ def log_record():
     )
 
 
-class TestMPQueueHandlerInit:
-    """Test MPQueueHandler initialization."""
+class TestSinkHandlerInit:
+    """Test SinkHandler initialization."""
 
-    def test_basic_initialization(self, queue):
-        """Test handler initializes with queue."""
-        handler = MPQueueHandler(queue)
-        assert handler.queue is queue
+    def test_basic_initialization(self, sink):
+        """Test handler initializes with its sink."""
+        handler = SinkHandler(sink)
+        assert handler.sink is sink
 
     def test_inherits_from_handler(self, handler):
         """Test handler inherits from logging.Handler."""
         assert isinstance(handler, logging.Handler)
 
 
-class TestMPQueueHandlerEmit:
-    """Test MPQueueHandler.emit() method."""
+class TestSinkHandlerEmit:
+    """Test SinkHandler.emit() method."""
 
     def test_emit_handles_exception_gracefully(self, handler, log_record):
-        """Test emit handles queue errors without raising."""
-        handler.queue = MagicMock()
-        handler.queue.put_nowait.side_effect = Exception("Queue full")
+        """Test emit handles sink errors without raising."""
+        handler.sink.put_nowait.side_effect = Exception("sink failed")
 
         # Should not raise
         handler.emit(log_record)
 
 
-class TestMPQueueHandlerPrepare:
-    """Test MPQueueHandler._prepare() method."""
+class TestSinkHandlerPrepare:
+    """Test SinkHandler._prepare() method."""
 
     def test_prepare_clears_exc_info(self, handler, log_record):
         """Test prepare clears exc_info after formatting."""
@@ -233,7 +232,7 @@ class TestMPQueueHandlerPrepare:
         pickle.loads(pickled)
 
 
-class TestMPQueueHandlerFormatException:
+class TestSinkHandlerFormatException:
     """Test exception formatting methods."""
 
     def test_format_exc_info_with_traceback(self, handler):
@@ -275,10 +274,74 @@ class TestMPQueueHandlerFormatException:
         assert "Traceback" not in result
 
 
-class TestMPQueueHandlerClose:
-    """Test MPQueueHandler.close() method."""
+class TestSinkHandlerClose:
+    """Test SinkHandler.close() method."""
 
     def test_close_calls_parent_close(self, handler):
         """Test close calls parent class close."""
         handler.close()
         # Should not raise
+
+
+class Pickled:
+    """A sink that pickles each record as the runtime's does, and keeps the
+    copy unpickled from it."""
+
+    def __init__(self) -> None:
+        self.records: list[logging.LogRecord] = []
+
+    def put_nowait(self, record: logging.LogRecord) -> None:
+        payload = pickle.dumps(record, pickle.HIGHEST_PROTOCOL)
+        self.records.append(pickle.loads(payload))
+
+
+def through(*levels_and_msgs: tuple[int, str]) -> list[logging.LogRecord]:
+    """The records a logger with a SinkHandler sends, as they arrive."""
+    sink = Pickled()
+    lg = logging.Logger("test.sink", logging.DEBUG)  # not in the global registry
+    lg.addHandler(SinkHandler(sink))
+    for level, msg in levels_and_msgs:
+        lg.log(level, msg)
+    return sink.records
+
+
+class TestSinkHandlerPickled:
+    """Records as they cross: pickled after _prepare()."""
+
+    def test_emit_sends_the_record(self, log_record):
+        sink = Pickled()
+        SinkHandler(sink).emit(log_record)
+        (result,) = sink.records
+        assert (result.name, result.levelno, result.msg) == (
+            "test.logger",
+            logging.INFO,
+            "Test message",
+        )
+
+    def test_emit_formats_message_args(self):
+        sink = Pickled()
+        record = logging.LogRecord(
+            "test", logging.INFO, "/test.py", 1, "Value: %s", ("hello",), None
+        )
+        SinkHandler(sink).emit(record)
+        (result,) = sink.records
+        assert (result.msg, result.args) == ("Value: hello", None)
+
+    def test_records_arrive_in_order(self):
+        records = through((logging.INFO, "first"), (logging.WARNING, "second"))
+        assert [(r.msg, r.levelno) for r in records] == [
+            ("first", logging.INFO),
+            ("second", logging.WARNING),
+        ]
+
+    def test_an_exception_arrives_formatted(self):
+        sink = Pickled()
+        lg = logging.Logger("test.sink.exc")
+        lg.addHandler(SinkHandler(sink))
+        try:
+            raise KeyError("missing key")
+        except KeyError:
+            lg.error("error occurred", exc_info=True)
+        (record,) = sink.records
+        assert record.exc_info is None
+        assert "KeyError" in record.exc_text and "missing key" in record.exc_text

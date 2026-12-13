@@ -25,9 +25,9 @@ def record_traceback(record: logging.LogRecord) -> str | None:
     """Return a record's exception traceback as text, wherever logging put it.
 
     Checked in order: ``exc_info`` (the full tuple), ``exc_text`` (exc_info
-    already formatted, as ``MPQueueHandler`` does before pickling),
+    already formatted, as ``SinkHandler`` does before pickling),
     ``extra["exception"]`` (from its ``__traceback__``), and
-    ``extra["exception_formatted"]`` (``MPQueueHandler``'s rendering of it).
+    ``extra["exception_formatted"]`` (``SinkHandler``'s rendering of it).
     """
     if record.exc_info and record.exc_info[0] is not None:
         return _format_exception(record.exc_info)

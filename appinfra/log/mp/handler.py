@@ -19,7 +19,7 @@ class Sink(Protocol):
         """Take *record*, prepared for pickling."""
 
 
-class MPQueueHandler(logging.Handler):
+class SinkHandler(logging.Handler):
     """
     Puts each record on its sink, prepared for pickling.
 
@@ -29,21 +29,16 @@ class MPQueueHandler(logging.Handler):
     - Format arguments that may not be picklable
     """
 
-    def __init__(self, queue: Sink) -> None:
-        """The handler putting records on *queue*."""
+    def __init__(self, sink: Sink) -> None:
+        """The handler putting records on *sink*."""
         super().__init__()
-        self.queue = queue
+        self.sink = sink
 
     def emit(self, record: logging.LogRecord) -> None:
-        """
-        Emit a record by preparing it and putting it on the queue.
-
-        Args:
-            record: Log record to emit
-        """
+        """Put *record* on the sink, prepared for pickling."""
         try:
             prepared = self._prepare(record)
-            self.queue.put_nowait(prepared)
+            self.sink.put_nowait(prepared)
         except Exception:
             self.handleError(record)
 
