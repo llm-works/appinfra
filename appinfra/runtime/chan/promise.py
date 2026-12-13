@@ -42,7 +42,7 @@ class _OutcomeChan(_KeepingChan[_Outcome]):
         outcome = _not_sent(error)
         cast(BaseException, outcome[1]).__cause__ = error  # in this process: kept
         with self._lock:
-            self._put(outcome)
+            self._state.put(outcome)
 
 
 class Promise(Generic[T]):

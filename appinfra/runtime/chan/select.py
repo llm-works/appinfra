@@ -136,7 +136,7 @@ class _Entry(Waiter):
         self.chan = _chan(case.chan)
         # Made under the channel's lock: start() holds it
         sending = not isinstance(case, Recv)
-        self.queue: Waiters = self.chan._queue(sending)
+        self.queue: Waiters = self.chan._state.queue(sending)
 
     def claim(self) -> bool:
         """Win the select for this case, unless it was won or ended already."""
@@ -220,10 +220,10 @@ class _Select:
         if self.claim(Outcome.GONE):
             return
         fired = self.fired
-        if isinstance(fired, _Entry) and fired.queue is fired.chan._receivers:
+        if isinstance(fired, _Entry) and fired.queue is fired.chan._state.receivers:
             with fired.chan._lock:  # the claim and the hand-over hold it
                 if fired.outcome is Outcome.DONE:
-                    fired.chan._return(fired.value, fired.seq)
+                    fired.chan._state.give_back(fired.value, fired.seq)
 
     def unqueue(self) -> None:
         """Take every entry still queued out of its channel."""
@@ -242,9 +242,10 @@ class _Select:
         chan = entry.chan
         with chan._lock:  # claimed and settled under it: settled now
             outcome = entry.outcome
-            received = outcome is Outcome.DONE and entry.queue is chan._receivers
+            state = chan._state
+            received = outcome is Outcome.DONE and entry.queue is state.receivers
             if received:
-                chan._kept_locked()  # the value handed to this case is kept
+                state.kept()  # the value handed to this case is kept
         if outcome is Outcome.CLOSED:
             error = ClosedError("channel closed")
             error.index = entry.index
@@ -258,9 +259,9 @@ def _try(case: Recv | Send, index: int) -> tuple[bool, Any]:
     """Complete *case*, case *index* of a select, if it can be at once."""
     try:
         if isinstance(case, Recv):
-            ready, value, _ = _chan(case.chan)._take()
+            ready, value, _ = _chan(case.chan)._state.take()
             return ready, _received(case, value) if ready else None
-        return case.chan._put(case.value), None
+        return case.chan._state.put(case.value), None
     except ClosedError as e:
         e.index = index
         raise

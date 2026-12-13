@@ -236,7 +236,7 @@ def closer(
         else:
             assert book.senders_done.wait(DUE)
             for ch in chans:
-                assert not ch._senders, "a send's wait was left behind"  # Private
+                assert not ch._state.senders, "a send's wait was left behind"  # Private
         for ch in chans:
             ch.close()
 
@@ -577,7 +577,8 @@ class TestSelect:
 
 
 def _parked(ch: Chan[Any], senders: int = 0, receivers: int = 0) -> bool:
-    return len(ch._senders) == senders and len(ch._receivers) == receivers  # Private
+    state = ch._state  # Private
+    return len(state.senders) == senders and len(state.receivers) == receivers
 
 
 class TestArrivalOrder:

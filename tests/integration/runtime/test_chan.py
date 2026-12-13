@@ -51,7 +51,8 @@ def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
 
 def _waiting(ch: Chan[Any], senders: int = 0, receivers: int = 0) -> bool:
     """True once *senders* sends and *receivers* receives wait on *ch*."""
-    return len(ch._senders) == senders and len(ch._receivers) == receivers  # Private
+    state = ch._state  # Private
+    return len(state.senders) == senders and len(state.receivers) == receivers
 
 
 class Call:

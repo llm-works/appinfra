@@ -37,7 +37,7 @@ class TestChan:
         with pytest.raises(TimeoutError):
             ch.send(2, timeout=0)
         assert ch.recv() == 1
-        assert not ch._senders  # Private: the refused send left nothing behind
+        assert not ch._state.senders  # Private: the refused send left nothing behind
 
     def test_without_a_buffer_a_send_needs_a_receiver(self):
         with pytest.raises(TimeoutError):
@@ -50,7 +50,9 @@ class TestChan:
         assert ch.recv(timeout=0) == 1
         with pytest.raises(TimeoutError):
             ch.recv(timeout=0)
-        assert not ch._receivers  # Private: the refused receive left nothing behind
+        assert (
+            not ch._state.receivers
+        )  # Private: the refused receive left nothing behind
 
     def test_a_closed_channel_is_drained_then_raises(self):
         """Values buffered before close() are still received; then recv() raises."""
@@ -106,7 +108,7 @@ class TestUnbounded:
         for i in range(10_000):
             ch.send(i, timeout=0)
         assert [ch.recv(timeout=0) for _ in range(10_000)] == list(range(10_000))
-        assert not ch._senders  # Private: no send queued to wait
+        assert not ch._state.senders  # Private: no send queued to wait
 
     def test_a_closed_channel_is_drained_then_raises(self):
         ch = Chan[int](None)
@@ -165,7 +167,7 @@ class TestSelect:
         b.send(1)
         with pytest.raises(TimeoutError):
             select(Recv(a), Send(b, 2), timeout=0)
-        assert not (a._receivers or b._senders)  # Private: no entry left
+        assert not (a._state.receivers or b._state.senders)  # Private: no entry left
 
     def test_a_closed_channel_raises_with_the_case_index(self):
         open_, closed = Chan[int](1), Chan[int](1)

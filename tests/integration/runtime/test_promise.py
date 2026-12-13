@@ -42,12 +42,12 @@ DUE = 30.0
 
 def waiting(promise: Promise[Any]) -> int:
     """Private: how many waits are parked on *promise*, here and from afar."""
-    return len(promise._chan._receivers)
+    return len(promise._chan._state.receivers)
 
 
 def in_flight(promise: Promise[Any]) -> int:
     """Private: how many values handed to a wait are not yet confirmed kept."""
-    return promise._chan._inflight
+    return promise._chan._state.inflight
 
 
 def waiter(promise: Promise[int], got: Chan[object]) -> threading.Thread:
@@ -300,7 +300,7 @@ class TestSelect:
         for thread in threads:
             joined(thread)
         assert in_flight(promise) == 0
-        assert len(other._receivers) == 0
+        assert len(other._state.receivers) == 0
 
     @pytest.mark.parametrize("error", SELECTS_OWN, ids=lambda e: type(e).__name__)
     def test_a_fail_completes_a_select_waiting_on_it(self, error: Exception) -> None:

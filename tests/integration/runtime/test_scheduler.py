@@ -1409,7 +1409,7 @@ class TestCancel:
             gate.close()  # the function returns in its worker
             # Private: its end was handed to the serving task, which the held
             # loop keeps from handling it
-            until(lambda: not sched._events._receivers)
+            until(lambda: not sched._events._state.receivers)
             task.cancel()  # its event comes after the end
         finally:
             release.set()
@@ -1972,12 +1972,14 @@ class TestStop:
         job = sched.spawn(pid, target=target)
         events = sched._events  # Private: its receiver is the serving task
         until(
-            lambda: bool(sched._dispatcher._fleet.workers) and bool(events._receivers)
+            lambda: (
+                bool(sched._dispatcher._fleet.workers) and bool(events._state.receivers)
+            )
         )
         release = hold_loop(rt)
         try:
             gate.send(None)
-            until(lambda: not events._receivers)  # the worker's event has come
+            until(lambda: not events._state.receivers)  # the worker's event has come
             sched.cancel()
         finally:
             release.set()
