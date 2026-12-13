@@ -11,20 +11,18 @@ import asyncio
 import functools
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from ...log import Logger, LoggerFactory
 from .. import fork
 from ..chan import Chan
-from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
+from ..chan.waiter import StopLike, check_off_io
 from ..config import Config
-from ..errors import NotRunningError, StoppedError, TaskLostError
+from ..errors import NotRunningError, TaskLostError
 from ..io import IO
 from ..relay import ThreadRelay
 from ..stop import StopSignal
-from ..until import _until
-from ..waits import _waiting
 from .args import (
     _check_has_result,
     _lg_suffix,
@@ -33,12 +31,12 @@ from .args import (
     _task_target,
 )
 from .delivery import Delivery
-from .ends import _done, _late, _noop, _outcome
+from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import IO_STOP_FLOOR, _unjoined
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
+from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
 
 
@@ -50,21 +48,6 @@ def _check_may_wait(call: str) -> None:
             f"Runtime.{call}() would block the event loop; await a{call}()"
         )
     check_off_io(f"Runtime.{call}()")
-
-
-class _Wake:
-    """The wake of a wait for a task's end: called after the task is marked
-    ended, where an end hook is called before."""
-
-    __slots__ = ("_fn",)
-
-    def __init__(self, fn: Callable[[], None]) -> None:
-        """The wake calling *fn*."""
-        self._fn = fn
-
-    def __call__(self) -> None:
-        """Wake the wait."""
-        self._fn()
 
 
 class _Runtime:
@@ -95,8 +78,10 @@ class _Runtime:
         self._started_runtime = self._closing = False
         # The TaskDones sent on done channels; shutdown() waits for those under way
         self._delivery = Delivery(lg, self._host, self._lock)
+        # The tasks' ends: their waits, what is called at them, their report
+        self._ending = Ending(lg, self._lock, self._delivery, self._left)
         # One bound method every task reports its end to, not one per task
-        self._end_hook = self._on_end
+        self._end_hook = self._ending.on_end
 
     @property
     def config(self) -> Config:
@@ -294,242 +279,46 @@ class _Runtime:
     # -- a task's waits: Task.wait(), await task, Task.detach() --------------
 
     def _wait(self, t: _Task, timeout: float | None) -> Any:
-        """Task.wait(): block until *t* has ended, then its outcome."""
-        if not self._block(t, self._check_wait(t, outcome=True), timeout, None):
-            raise TimeoutError(f"task {t.id} is still running")
-        return _outcome(t)
+        """Task.wait()."""
+        return self._ending.wait(t, timeout)
 
     def _join(self, t: _Task, timeout: float | None, stop: StopLike | None) -> bool:
-        """Task.join(): block until *t* has ended; False if it runs past *timeout*."""
-        return self._block(t, self._check_wait(t, outcome=False), timeout, stop)
+        """Task.join()."""
+        return self._ending.join(t, timeout, stop)
 
-    def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
-        """Whether *t* has ended, for a wait about to begin; RuntimeError for a
-        wait in *t*'s own context, or for the *outcome* of a detached task."""
-        if _in_task(t):
-            raise RuntimeError(f"task {t.id} cannot wait for itself")
-        with self._lock:
-            if outcome and t.detached:
-                raise RuntimeError(f"task {t.id} is detached")
-            # Its outcome is settled once the end is recorded, though its
-            # thread may not have run its last line yet: no wait for it then
-            return t.ended
+    def _await(self, t: _Task) -> Coroutine[Any, Any, Any]:
+        """``await task``."""
+        return self._ending.await_(t)
 
-    def _block(
-        self, t: _Task, ended: bool, timeout: float | None, stop: StopLike | None
-    ) -> bool:
-        """Block up to *timeout* seconds until *t* has ended, unless it has
-        *ended* already; False if it is still running then, StoppedError if
-        *stop* is set first."""
-        if ended:
-            return True
-        if timeout == 0:
-            return False  # Nothing to wait for: allowed on the loop as well
-        # On any loop, as Chan and Pool.spawn() refuse: the runtime's own or a
-        # caller's. An ended task can still be collected
-        if asyncio._get_running_loop() is not None:
-            raise RuntimeError(
-                f"waiting for task {t.id} would block the event loop; "
-                "await task, or await task.ajoin()"
-            )
-        check_off_io(f"waiting for task {t.id}")
-        # Not the join of its thread, loop task or child, which a task lost
-        # meanwhile would outlast
-        waiter, left = ThreadWaiter(), list[Outcome]()
-        forget = self._wake_when_ended(t, waiter.wake)
-        try:
-            with _waiting():  # told of at once: park() tells of one that lasts
-                park(waiter, left.append, timeout, stop)
-        finally:
-            forget()
-        # Set once, never cleared: read without the lock, after the wait
-        if t.ended:
-            return True
-        if Outcome.STOPPED in left:
-            raise StoppedError("stopped while waiting")
-        return False
-
-    async def _await(self, t: _Task) -> Any:
-        """``await task``: as _wait(), on the caller's loop."""
-        self._check_wait(t, outcome=True)
-        await self._until_ended(t, None)
-        return _outcome(t)
-
-    async def _ajoin(self, t: _Task, timeout: float | None) -> bool:
-        """``await task.ajoin()``: as _join(), on the caller's loop."""
-        self._check_wait(t, outcome=False)
-        return await self._until_ended(t, timeout)
-
-    async def _until_ended(self, t: _Task, timeout: float | None) -> bool:
-        """Await until *t* has ended; False if *timeout* seconds pass first."""
-        # t.ended is read without the lock: set once, under it, and never
-        # cleared. One that ends right after the first read is caught by
-        # _wake_when_ended(), which wakes at once
-        return await _until(
-            functools.partial(self._wake_when_ended, t), lambda: t.ended, timeout
-        )
+    def _ajoin(self, t: _Task, timeout: float | None) -> Coroutine[Any, Any, bool]:
+        """``await task.ajoin()``."""
+        return self._ending.ajoin(t, timeout)
 
     def _wake_when_ended(
         self, t: _Task, wake: Callable[[], None]
     ) -> Callable[[], None]:
         """Call *wake* once *t* is marked ended; returns what unregisters it."""
-        return self._at_end(t, _Wake(wake))
+        return self._ending.wake_when_ended(t, wake)
 
     def _when_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
-        """Task._when_ended(): call *fn* as *t* ends, before it is marked ended."""
-        return self._at_end(t, fn)
+        """Task._when_ended()."""
+        return self._ending.when_ended(t, fn)
 
     def _when_returned(self, t: _Task, fn: Callable[[], None]) -> None:
-        """Task._when_returned(): call *fn* once *t*'s call itself has ended."""
-        with self._lock:
-            if not t.returned:
-                if t.on_returned is None:
-                    t.on_returned = []
-                t.on_returned.append(fn)
-                return
-            if not t.lost and not t.ended:  # as _on_end() queues them
-                t.wakes = [*(t.wakes or ()), fn]
-                return
-        fn()
+        """Task._when_returned()."""
+        self._ending.when_returned(t, fn)
 
     def _tell_end(self, t: _Task, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
-        """Task._on_end(): call *fn* with *t*'s end once it is marked ended."""
-
-        def tell() -> None:
-            # What a hook raises is kept from the wakes and the TaskDone that
-            # follow it. An interrupt on the main thread, where _on_end() on an
-            # ended task or what lost the task tells it, is the user's Ctrl-C:
-            # raised, not logged
-            try:
-                fn(_done(t))
-            except Exception as e:
-                self._log_end_hook(t, e)
-            except BaseException as e:
-                if threading.current_thread() is threading.main_thread():
-                    raise
-                self._log_end_hook(t, e)
-
-        return self._at_end(t, _Wake(tell))
-
-    def _at_end(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
-        """Register *fn* for *t*'s end, calling it now if *t* has ended; returns
-        what unregisters it."""
-        with self._lock:
-            if not t.ended:
-                if t.wakes is None:
-                    t.wakes = []
-                t.wakes.append(fn)
-                return functools.partial(self._forget_wake, t, fn)
-        fn()
-        return _noop
-
-    def _forget_wake(self, t: _Task, fn: Callable[[], None]) -> None:
-        """Unregister *fn* from *t*'s end, if it is still registered."""
-        with self._lock:
-            if t.wakes is not None and fn in t.wakes:
-                t.wakes.remove(fn)
+        """Task._on_end()."""
+        return self._ending.tell_end(t, fn)
 
     def _detach(self, t: _Task) -> None:
-        """Task.detach(): nobody waits for *t*; its failure is logged."""
-        with self._lock:
-            if t.detached:
-                return
-            t.detached = True
-            ended = t.ended
-        if ended:
-            self._log_failure(t)
+        """Task.detach()."""
+        self._ending.detach(t)
 
-    # -- a task's end -------------------------------------------------------
-
-    def _on_end(self, t: _Task) -> None:
-        """Once *t*'s call has ended: report its end. One lost before ended
-        then: its done channel alone hears how the call ended after all."""
-        with self._lock:
-            self._tasks.pop(t.id, None)
-            self._delivery.begin(t)
-            lost, t.returned = t.lost, True
-            on_returned, t.on_returned = t.on_returned or [], None
-            if not lost and on_returned:
-                # As end hooks, after those registered: what a freed slot lets
-                # run finds what they recorded. Before the end is seen
-                t.wakes = [*(t.wakes or ()), *on_returned]
-        try:
-            if not lost:
-                self._report_end(t)
-                return
-            for fn in on_returned:
-                self._call_end_hook(t, fn)
-            self._send_late(t)
-        finally:
-            self._delivery.finish(t)
-
-    def _send_late(self, t: _Task) -> None:
-        """Send how the call of *t*, lost, ended after all: at the second call,
-        of one as its loss has been reported and one as its call has ended."""
-        with self._lock:
-            due, t.late_due = t.late_due, True
-        if not due:
-            return
-        self._delivery.send(t, _late(t))
-        t.result = t.exception = t.exception_tb = None  # the task keeps neither
-
-    def _report_end(self, t: _Task) -> None:
-        """*t* has ended, or is lost: run its end hooks, mark it ended, wake its
-        waits and, if it is detached, send its TaskDone or log its failure. An
-        interrupt a wake raised, on the main thread, is raised after all that."""
-        wakes, detached = self._end_after_hooks(t)
-        interrupt: BaseException | None = None
-        for wake in wakes:
-            try:
-                wake()
-            except Exception as e:
-                self._log_end_hook(t, e)
-            except BaseException as e:
-                interrupt = interrupt or e
-        if detached and t.done_chan is None:
-            self._log_failure(t)
-        elif detached:
-            self._delivery.send(t, _done(t))
-        if interrupt is not None:
-            raise interrupt
-
-    def _end_after_hooks(self, t: _Task) -> tuple[list[_Wake], bool]:
-        """Call *t*'s hooks, then mark it ended; returns the wakes of its waits
-        and whether it is detached."""
-        wakes: list[_Wake] = []
-        while True:
-            with self._lock:
-                entries, t.wakes = t.wakes, None
-                if not entries:
-                    t.ended = True
-                    return wakes, t.detached
-            for entry in entries:
-                if isinstance(entry, _Wake):
-                    wakes.append(entry)
-                else:
-                    self._call_end_hook(t, entry)
-
-    def _call_end_hook(self, t: _Task, fn: Callable[[], None]) -> None:
-        """Call *fn*, registered for *t*'s end; an exception is logged."""
-        try:
-            fn()
-        except Exception as e:
-            self._log_end_hook(t, e)
-
-    def _log_end_hook(self, t: _Task, error: BaseException) -> None:
-        """Log *error*, raised by a function registered for *t*'s end."""
-        self._lg.warning(
-            "task end hook failed",
-            extra={"task_id": t.id, "task_name": t.name, "exception": error},
-        )
-
-    def _log_failure(self, t: _Task) -> None:
-        """Log the failure of a task nobody waits for."""
-        if t.exception is not None:
-            self._lg.warning(
-                "task failed",
-                extra={"task_id": t.id, "task_name": t.name, "exception": t.exception},
-            )
+    def _left(self, t: _Task) -> None:
+        """*t*'s call has ended: it is no task of the runtime's; under the lock."""
+        self._tasks.pop(t.id, None)
 
     # -- flush --------------------------------------------------------------
 
@@ -589,7 +378,7 @@ class _Runtime:
     def _ends_within(self, t: _Task, timeout: float) -> bool:
         """Block up to *timeout* seconds until *t* has ended, or is lost; False
         if it has not."""
-        return self._block(t, t.ended, timeout, None)
+        return self._ending.block(t, t.ended, timeout, None)
 
     def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
         """Lose each of *tasks*, but end one whose call has not begun as
@@ -621,7 +410,7 @@ class _Runtime:
         def forget() -> None:
             timer.cancel()
 
-        self._at_end(t, forget)
+        self._ending.at_end(t, forget)
 
     def _cancel(self, t: _Task) -> None:
         """Task.cancel(): set *t*'s stop and cancel its call. One still
@@ -667,9 +456,9 @@ class _Runtime:
         """*t* is lost: log it, and report its end."""
         self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
         try:
-            self._report_end(t)
+            self._ending.report_end(t)
         finally:  # whatever it raises: an end function's Ctrl-C
-            self._send_late(t)  # if its call has ended meanwhile
+            self._ending.send_late(t)  # if its call has ended meanwhile
 
     # -- shutdown -----------------------------------------------------------
 
