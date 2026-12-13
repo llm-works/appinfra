@@ -44,8 +44,10 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.scheduler import dispatcher as dispatcher_module
+from appinfra.runtime.scheduler import fleet as fleet_module
 from appinfra.runtime.scheduler import scheduler as scheduler_module
-from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Worker
+from appinfra.runtime.scheduler.dispatcher import Dispatcher
+from appinfra.runtime.scheduler.fleet import _Worker
 from appinfra.runtime.scheduler.job import _Job
 from appinfra.runtime.scheduler.worker import work
 from tests.helpers.restore import RestoresWhereMade
@@ -434,7 +436,7 @@ def dedicated_alive(sched: Scheduler) -> list[Any]:
     a retiring one is gone from the load at once, but stays until it exits."""
     # Private: the load omits retiring workers. Copied in one call, as the
     # runtime loop may pop a worker while this thread reads them
-    workers = list(sched._dispatcher._workers.values())
+    workers = list(sched._dispatcher._fleet.workers.values())
     return [w for w in workers if w.dedicated_job is not None]
 
 
@@ -618,7 +620,7 @@ class TestProcessJobs:
         with pytest.raises(StoppedError):
             task.wait(DUE)
         until(
-            lambda: not sched._dispatcher._workers
+            lambda: not sched._dispatcher._fleet.workers
         )  # Private: its process task has ended
         assert len(report) == 0
 
@@ -633,7 +635,7 @@ class TestProcessJobs:
         with pytest.raises(StoppedError):
             task.wait(DUE)
         until(
-            lambda: not sched._dispatcher._workers
+            lambda: not sched._dispatcher._fleet.workers
         )  # Private: its process task has ended
         assert len(report) == 0
 
@@ -695,7 +697,7 @@ class TestScaling:
 def a_clock(monkeypatch: pytest.MonkeyPatch, now: float = 100.0) -> list[float]:
     """The dispatcher's clock for ready deadlines, set by the test: [now]."""
     clock = [now]
-    monkeypatch.setattr(dispatcher_module, "_now", lambda: clock[0])  # Private
+    monkeypatch.setattr(fleet_module, "_now", lambda: clock[0])  # Private
     return clock
 
 
@@ -714,7 +716,7 @@ class TestReadyDeadline:
         policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
         sched = HeldWorkers(rt, policy, gate)
         job = sched.spawn(pid)
-        workers = sched._dispatcher._workers  # Private: the live ones
+        workers = sched._dispatcher._fleet.workers  # Private: the live ones
         for wid in (1, 2, 3):
             until(lambda wid=wid: wid in workers)  # type: ignore[misc]
             clock[0] += 5.0
@@ -736,7 +738,7 @@ class TestReadyDeadline:
         gate: Chan[None] = Chan(None)
         sched = HeldWorkers(rt, policy, gate)
         task = sched.spawn(pid, target=Target.ISOLATED)
-        workers = sched._dispatcher._workers  # Private: the live ones
+        workers = sched._dispatcher._fleet.workers  # Private: the live ones
         until(lambda: 1 in workers)
         task.cancel()
         until(lambda: 1 not in workers or workers[1].retiring)
@@ -763,10 +765,10 @@ class TestReadyDeadline:
         dispatcher = sched._dispatcher  # Private: what its task runs
         job = sched.spawn(pid)
         for wid in (2, 3, 4):
-            until(lambda wid=wid: wid in dispatcher._workers)  # type: ignore[misc]
+            until(lambda wid=wid: wid in dispatcher._fleet.workers)  # type: ignore[misc]
             clock[0] += 5.0
             sched.spawn(pid)  # an event: the serving task takes a turn
-        until(lambda: 5 in dispatcher._workers or dispatcher.down)
+        until(lambda: 5 in dispatcher._fleet.workers or dispatcher.down)
         assert not dispatcher.down
         gate.send(None)
         assert job.wait(DUE) > 0
@@ -788,7 +790,7 @@ class TestReadyDeadline:
         gate.send(None)  # worker 1 gets ready, and runs it
         report.recv(timeout=DUE)
         jobs = [sched.spawn(apid)]  # held for worker 2, which never gets ready
-        until(lambda: 2 in sched._dispatcher._workers)  # Private: the live ones
+        until(lambda: 2 in sched._dispatcher._fleet.workers)  # Private: the live ones
         clock[0] += 5.0
         jobs.append(sched.spawn(apid))  # an event: the serving task takes a turn
         assert all(job.wait(DUE) > 0 for job in jobs)
@@ -803,7 +805,7 @@ class TestReadyDeadline:
         policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
         sched = HeldWorkers(rt, policy, Chan(None))
         job = sched.spawn(pid, target=Target.ISOLATED)
-        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        until(lambda: 1 in sched._dispatcher._fleet.workers)  # Private: the live ones
         clock[0] += 5.0
         sched.spawn(pid)  # an event: the serving task takes a turn
         with pytest.raises(WorkerNotReadyError, match="worker 1 was not ready") as e:
@@ -818,7 +820,7 @@ class TestReadyDeadline:
         policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=5.0)
         sched = HeldWorkers(rt, policy, gate)
         job = sched.spawn(pid)
-        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        until(lambda: 1 in sched._dispatcher._fleet.workers)  # Private: the live ones
         clock[0] += 4.9
         gate.send(None)
         assert job.wait(DUE) > 0
@@ -834,7 +836,7 @@ class TestReadyDeadline:
         sched = HeldWorkers(rt, policy, gate)
         jobs = [sched.spawn(pid), sched.spawn(pid)]
         dispatcher = sched._dispatcher  # Private: what its task runs
-        until(lambda: len(dispatcher._workers) == 2)
+        until(lambda: len(dispatcher._fleet.workers) == 2)
         release = hold_loop(rt)
         gate.send(None)
         gate.send(None)
@@ -855,7 +857,7 @@ class TestReadyDeadline:
         policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
         sched = HeldWorkers(rt, policy, Chan(None))  # no worker gets ready
         job = sched.spawn(pid, target=Target.ISOLATED)
-        until(lambda: 1 in sched._dispatcher._workers)  # Private: the live ones
+        until(lambda: 1 in sched._dispatcher._fleet.workers)  # Private: the live ones
         clock[0] += 1.0  # no spawn after: only the serving task's wake finds it
         with pytest.raises(WorkerNotReadyError, match="worker 1 was not ready"):
             job.wait(DUE)
@@ -872,10 +874,10 @@ class TestReadyDeadline:
         sched = OwnGateWorkers(rt, policy, gates)
         dispatcher = sched._dispatcher  # Private: what its task runs
         jobs = [sched.spawn(pid)]
-        until(lambda: 1 in dispatcher._workers)
+        until(lambda: 1 in dispatcher._fleet.workers)
         clock[0] += 3.0  # worker 2 starts 3 s after worker 1
         jobs.append(sched.spawn(pid))
-        until(lambda: 2 in dispatcher._workers)
+        until(lambda: 2 in dispatcher._fleet.workers)
         ready = dispatcher._worker_ready
 
         def worker_ready(wid: int) -> None:
@@ -893,7 +895,7 @@ class TestReadyDeadline:
         clock[0] += 2.0  # past worker 1's deadline only
         release.set()
         assert all(job.wait(DUE) > 0 for job in jobs)
-        workers = dispatcher._workers
+        workers = dispatcher._fleet.workers
         until(lambda: 2 not in workers or workers[2].ready)
         assert 2 in workers  # not killed as late
 
@@ -948,7 +950,7 @@ class TestReadyDeadline:
         def fails(late: list[_Worker]) -> None:
             raise RuntimeError("drain failed")
 
-        monkeypatch.setattr(dispatcher, "_kill_overdue", fails)  # Private
+        monkeypatch.setattr(dispatcher._fleet, "kill_overdue", fails)  # Private
         sched.spawn(pid)
         hung.recv(timeout=DUE)  # worker 1 is in its start
         sched.cancel()
@@ -1238,9 +1240,15 @@ class CountsStarts(Dispatcher):
 
     started = 0
 
-    def _start_worker(self, dedicated_job: _Job | None = None) -> None:  # Private
-        self.started += 1
-        super()._start_worker(dedicated_job)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        start = self._fleet.start  # Private
+
+        def counted(dedicated_job: _Job | None = None) -> None:
+            self.started += 1
+            start(dedicated_job)
+
+        self._fleet.start = counted  # type: ignore[method-assign]
 
 
 class NoWorkerStarts(Scheduler):
@@ -1355,7 +1363,7 @@ class TestCancel:
         report: Chan[int] = Chan(None)
         task = sched.spawn(until_stopped, report)
         drain(report, 1)
-        (worker,) = sched._dispatcher._workers.values()  # Private
+        (worker,) = sched._dispatcher._fleet.workers.values()  # Private
         retire.set()
         until(lambda: worker.retiring)
         task.cancel()
@@ -1463,7 +1471,7 @@ class TestStop:
         found: list[Any] = []
 
         def started() -> bool:
-            found[:] = list(sched._dispatcher._workers.values())[:1]  # Private
+            found[:] = list(sched._dispatcher._fleet.workers.values())[:1]  # Private
             return bool(found)
 
         until(started)
@@ -1673,7 +1681,7 @@ class TestStop:
             report: Chan[int] = Chan(None)
             task = sched.spawn(spins, report)
             drain(report, 1)
-            (worker,) = sched._dispatcher._workers.values()
+            (worker,) = sched._dispatcher._fleet.workers.values()
             quick.shutdown()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
@@ -1783,7 +1791,7 @@ class TestStop:
         report: Chan[int] = Chan(None)
         task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
-        (worker,) = sched._dispatcher._workers.values()  # Private
+        (worker,) = sched._dispatcher._fleet.workers.values()  # Private
         with pytest.raises(ValueError, match="drain failed"):
             sched.cancel().wait(DUE)
         assert not worker.task.alive()
@@ -1963,7 +1971,9 @@ class TestStop:
         monkeypatch.setattr(dispatcher, "_send", lambda job, _: sent.append(job.id))
         job = sched.spawn(pid, target=target)
         events = sched._events  # Private: its receiver is the serving task
-        until(lambda: bool(sched._dispatcher._workers) and bool(events._receivers))
+        until(
+            lambda: bool(sched._dispatcher._fleet.workers) and bool(events._receivers)
+        )
         release = hold_loop(rt)
         try:
             gate.send(None)

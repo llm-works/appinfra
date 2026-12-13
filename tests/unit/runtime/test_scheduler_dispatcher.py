@@ -11,7 +11,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime.chan.chan import _pickled
-from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Queue, _Worker
+from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Queue
+from appinfra.runtime.scheduler.fleet import _Worker
 from appinfra.runtime.scheduler.job import TOLD_CANCEL, TOLD_KILL, _Job
 from appinfra.runtime.scheduler.policy import Lane, Policy
 from appinfra.runtime.scheduler.worker import DONE, FORGET, LOST, WAITS
@@ -72,10 +73,10 @@ def placed(
         spawner=MagicMock(),
         worker=MagicMock(),
     )
-    wid = next(dispatcher._worker_ids)
+    wid = next(dispatcher._fleet._ids)
     worker = _Worker(wid, MagicMock(), MagicMock(), MagicMock(), policy.slots(), None)
     worker.ready = True
-    dispatcher._workers[wid] = worker
+    dispatcher._fleet.workers[wid] = worker
     for jid in jids:
         each = dispatcher._jobs[jid] = job(jid, nested=nested)
         each.worker = worker.id
