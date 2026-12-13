@@ -1148,21 +1148,23 @@ job.wait(5.0)  # a Task as any: wait(), cancel(), kill(), join(), lost
 
 The object `spawn()` returns is the one `tasks` holds, and so does every scope it is nested in.
 Through a `Pool`, `Scope(Pool(outer, 8))`, the two scopes each hold the task as an object of
-their own `task_type`, equal to the other's, with fields of its own. The scope types the tasks it
-holds, in its own process: what its tasks spawn through `this_task()` is of the class too, a task
-a process task's child asks the main runtime for included. The handle the child gets back is made
-by the child's runtime, and is a plain `Task`. A nested scope's tasks are of that scope's own
-`task_type`. The scope does not have to be closed: one left open holds its tasks as they run, and
-they stop with its owner or the runtime.
+their own `task_type`, equal to the other's, with fields of its own; an inner scope whose
+`task_type` is `Task` holds, and its `spawn()` returns, the outer scope's object. The scope types
+the tasks it holds, in its own process: what its tasks spawn through `this_task()` is of the class
+too, a task a process task's child asks the main runtime for included. The handle the child gets
+back is made by the child's runtime, and is a plain `Task`. A nested scope's tasks are of that
+scope's own `task_type`. The scope does not have to be closed: one left open holds its tasks as
+they run, and they stop with its owner or the runtime.
 
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its
 fields: each field reads as its default until the spawner sets it, once `spawn()` has returned.
-What the task itself needs is passed to its function. The class adds state, and methods of its
-own; it does not redefine what `Task` defines, which the scope stops and tracks its tasks with. A
-class that is not a `Task` subclass, defines an `__init__` or a `__new__` of its own, as
-`Scheduler` does, redefines another `Task` member, is abstract, or declares `__slots__`, whose
-fields would have no default, raises `TypeError`.
+A default is shared by every task of the class, so it is immutable: a list or a dict of a task's
+own is assigned once `spawn()` has returned. What the task itself needs is passed to its function.
+The class adds state, and methods of its own; it does not redefine what `Task` defines, which the
+scope stops and tracks its tasks with. A class that is not a `Task` subclass, defines an
+`__init__` or a `__new__` of its own, as `Scheduler` does, redefines another `Task` member, is
+abstract, or declares `__slots__`, whose fields would have no default, raises `TypeError`.
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and

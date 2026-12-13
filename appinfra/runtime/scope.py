@@ -435,10 +435,20 @@ def _checked(task_type: type[T]) -> type[T]:
     return task_type
 
 
+class _Plain:
+    """What every class statement gets, on the running Python."""
+
+
+# Per-class annotation data, under the names each Python keeps it
+_ANNOTATIONS = {
+    "__annotations__",
+    "__annotate__",
+    "__annotate_func__",
+    "__annotations_cache__",
+}
+
 # What a task_type may not define: Task's own members, which the scope stops,
 # waits for and tracks its tasks with, and __new__, which no task of it runs
-_TASK_MEMBERS = (
-    set(vars(Task))
-    - set(vars(type("_Plain", (), {})))
-    - {"__slots__", "__annotations__"}
-) | {"__new__"}
+_TASK_MEMBERS = (set(vars(Task)) - set(vars(_Plain)) - _ANNOTATIONS - {"__slots__"}) | {
+    "__new__"
+}
