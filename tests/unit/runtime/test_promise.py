@@ -91,6 +91,19 @@ class TestPromise:
         assert len(chan) == 1
         assert promise.wait(0) == 1
 
+    def test_its_state_is_never_closed(self) -> None:
+        """Private: a close of its state, not only of its Chan, leaves a
+        waiter waiting for the value."""
+        promise: Promise[int] = Promise()
+        chan = promise._chan
+        waiter = ThreadWaiter()
+        with chan._lock:
+            chan._state.queue(sending=False).append(waiter)
+            chan._state.close()
+        promise.settle(1)
+        assert waiter.outcome is Outcome.DONE
+        assert promise.wait(0) == 1
+
     def test_a_negative_timeout_is_refused(self) -> None:
         with pytest.raises(ValueError, match="timeout"):
             Promise[int]().wait(-1)

@@ -19,7 +19,7 @@ from .. import fork
 from ..chan import Chan
 from ..chan.waiter import StopLike, check_off_io
 from ..config import Config
-from ..errors import NotRunningError, TaskLostError
+from ..errors import NotRunningError
 from ..io import IO
 from ..relay import ThreadRelay
 from ..stop import StopSignal
@@ -79,7 +79,7 @@ class _Runtime:
         # The TaskDones sent on done channels; shutdown() waits for those under way
         self._delivery = Delivery(lg, self._host, self._lock)
         # The tasks' ends: their waits, what is called at them, their report
-        self._ending = Ending(lg, self._lock, self._delivery, self._left)
+        self._ending = Ending(lg, self._lock, self._delivery, self._drop)
         # One bound method every task reports its end to, not one per task
         self._end_hook = self._ending.on_end
 
@@ -316,9 +316,10 @@ class _Runtime:
         """Task.detach()."""
         self._ending.detach(t)
 
-    def _left(self, t: _Task) -> None:
-        """*t*'s call has ended: it is no task of the runtime's; under the lock."""
-        self._tasks.pop(t.id, None)
+    def _drop(self, t: _Task) -> bool:
+        """Take *t* out of the runtime's tasks, under the lock; False if it
+        was no longer there."""
+        return self._tasks.pop(t.id, None) is t
 
     # -- flush --------------------------------------------------------------
 
@@ -436,29 +437,8 @@ class _Runtime:
             self._unless_ended(t, self._config.kill_timeout, lose)
 
     def _lose(self, t: _Task) -> None:
-        """Declare *t*, still running after its hard stop, lost: it has ended
-        for the runtime, with a TaskLostError, and its call is left running.
-        Not one that ended meanwhile, or is lost already."""
-        with self._lock:
-            if self._tasks.pop(t.id, None) is not t:
-                return
-            t.lost, t.lost_at = True, time.monotonic()
-            self._delivery.begin(t)
-        try:
-            # Before the end is reported: a wait it wakes finds this settled,
-            # and neither a late end nor a late placement changes it
-            t.never_accepted(TaskLostError(t.id))
-            self._report_loss(t)
-        finally:
-            self._delivery.finish(t)
-
-    def _report_loss(self, t: _Task) -> None:
-        """*t* is lost: log it, and report its end."""
-        self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
-        try:
-            self._ending.report_end(t)
-        finally:  # whatever it raises: an end function's Ctrl-C
-            self._ending.send_late(t)  # if its call has ended meanwhile
+        """Declare *t*, still running after its hard stop, lost (Ending.lose())."""
+        self._ending.lose(t)
 
     # -- shutdown -----------------------------------------------------------
 

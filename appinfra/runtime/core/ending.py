@@ -9,12 +9,13 @@ from __future__ import annotations
 import asyncio
 import functools
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
 from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
-from ..errors import StoppedError
+from ..errors import StoppedError, TaskLostError
 from ..until import _until
 from ..waits import _waiting
 from .delivery import Delivery
@@ -39,21 +40,22 @@ class _Wake:
 
 class Ending:
     """How a runtime's tasks end: on_end() reports one whose call has ended,
-    report_end() one lost; the rest wait for an end or register for it."""
+    lose() one lost; the rest wait for an end or register for it."""
 
     def __init__(
         self,
         lg: Logger,
         lock: threading.Lock,
         delivery: Delivery,
-        left: Callable[[_Task], None],
+        drop: Callable[[_Task], bool],
     ) -> None:
         """*lock* is the runtime's, which guards each task's end state too;
-        *left* is called with it held as a task's call has ended."""
+        *drop* takes a task out of the runtime's table, with it held, and
+        returns whether it was still there."""
         self._lg = lg
         self._lock = lock
         self._delivery = delivery
-        self._left = left
+        self._drop = drop
 
     # -- a task's waits: Task.wait(), await task, Task.detach() --------------
 
@@ -207,7 +209,7 @@ class Ending:
         """Once *t*'s call has ended: report its end. One lost before ended
         then: its done channel alone hears how the call ended after all."""
         with self._lock:
-            self._left(t)
+            self._drop(t)
             self._delivery.begin(t)
             lost, t.returned = t.lost, True
             on_returned, t.on_returned = t.on_returned or [], None
@@ -217,15 +219,40 @@ class Ending:
                 t.wakes = [*(t.wakes or ()), *on_returned]
         try:
             if not lost:
-                self.report_end(t)
+                self._report_end(t)
                 return
             for fn in on_returned:
                 self._call_end_hook(t, fn)
-            self.send_late(t)
+            self._send_late(t)
         finally:
             self._delivery.finish(t)
 
-    def send_late(self, t: _Task) -> None:
+    def lose(self, t: _Task) -> None:
+        """Declare *t*, still running after its hard stop, lost: it has ended
+        for the runtime, with a TaskLostError, and its call is left running.
+        Not one that ended meanwhile, or is lost already."""
+        with self._lock:
+            if not self._drop(t):
+                return
+            t.lost, t.lost_at = True, time.monotonic()
+            self._delivery.begin(t)
+        try:
+            # Before the end is reported: a wait it wakes finds this settled,
+            # and neither a late end nor a late placement changes it
+            t.never_accepted(TaskLostError(t.id))
+            self._report_loss(t)
+        finally:
+            self._delivery.finish(t)
+
+    def _report_loss(self, t: _Task) -> None:
+        """*t* is lost: log it, and report its end."""
+        self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
+        try:
+            self._report_end(t)
+        finally:  # whatever it raises: an end function's Ctrl-C
+            self._send_late(t)  # if its call has ended meanwhile
+
+    def _send_late(self, t: _Task) -> None:
         """Send how the call of *t*, lost, ended after all: at the second call,
         of one as its loss has been reported and one as its call has ended."""
         with self._lock:
@@ -235,7 +262,7 @@ class Ending:
         self._delivery.send(t, _late(t))
         t.result = t.exception = t.exception_tb = None  # the task keeps neither
 
-    def report_end(self, t: _Task) -> None:
+    def _report_end(self, t: _Task) -> None:
         """*t* has ended, or is lost: run its end hooks, mark it ended, wake its
         waits and, if it is detached, send its TaskDone or log its failure. An
         interrupt a wake raised, on the main thread, is raised after all that."""

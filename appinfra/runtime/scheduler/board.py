@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler's jobs, as its dispatcher holds them: those waiting for a
-worker, by lane, and those a worker has. A job is a task's call as the
-scheduler carries it: its lane, its slot, the worker it is placed on, under
-an id of the scheduler's own."""
+"""A Scheduler's jobs: those waiting for a worker, by lane, and those a
+worker has. A job is a task's call as the scheduler carries it: its lane, its
+slot, the worker it is placed on, under an id of the scheduler's own."""
 
 from __future__ import annotations
 
@@ -161,8 +160,11 @@ class Board:
             extra={"task_id": job.task_id, "worker": w.id, "lane": job.lane.value},
         )
 
-    def worker_ready(self, w: _Worker, job: _Job) -> None:
-        """*w*, started for *job*, is ready: it gets the job, or is closed."""
+    def worker_ready(self, w: _Worker) -> None:
+        """*w* is ready: a dedicated one gets its job, or is closed."""
+        job = w.dedicated_job
+        if job is None:
+            return
         if job.id in self.jobs:
             self._send(job, w)
         if job.id not in self.jobs:

@@ -669,7 +669,7 @@ class _Task(ABC):
         self.stopped = False
         # The runtime's
         self.ended = False  # the task has ended: its call has, or it is lost
-        self.lost = self.late_due = False  # past its hard stop; see _send_late()
+        self.lost = self.late_due = False  # past its hard stop; see Ending._send_late()
         self.returned = False  # the call itself has ended, lost or not
         self.detached = False  # nobody waits: a failure is logged or sent
         # What is called as the task ends: its end hooks, before it is marked

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Scheduler's task runs: the one owner of its jobs and workers.
+"""What a Scheduler's task runs: the one owner of its Fleet (fleet.py), its
+workers, and its Board (board.py), its jobs.
 
 Everything reaches it as an event on one Chan, handled in the order sent: a
 job submitted or stopped by its Task, a worker ready, a job's end, a worker's
-own. Inside, a job is a task's call as the scheduler carries it: its lane,
-its slot, the worker it is placed on, under an id of the scheduler's own."""
+own. It routes each to its Fleet and Board."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def _unheard() -> None:
 
 
 class Dispatcher:
-    """A Scheduler's jobs and workers, changed by its task alone.
+    """A Scheduler's Fleet and Board, changed by its task alone.
 
     run() or run_on_thread() is that task's call, for a task on the loop or
     on a thread. ended() or ended_on_thread() is to be registered on that
@@ -417,8 +417,8 @@ class Dispatcher:
     def _worker_ready(self, wid: int) -> None:
         """Mark worker *wid* ready; a dedicated one gets its job, or is closed."""
         w = self._fleet.ready(wid)
-        if w is not None and w.dedicated_job is not None:
-            self._board.worker_ready(w, w.dedicated_job)
+        if w is not None:
+            self._board.worker_ready(w)
 
     def _job_done(self, jid: int, result: Any, error: BaseException | None) -> None:
         """End job *jid* with its outcome: once shut down, a stop is that."""
@@ -437,7 +437,7 @@ class Dispatcher:
             error = self._down_error
         self._board.worker_ended(w, error, end.error)
         if not self.down:  # else stopped before it was ready: not one that cannot start
-            self._fleet.count_unready(w, w.dedicated_job is not None, error)
+            self._fleet.count_unready(w, error)
 
     def _fail(self, error: BaseException, message: str) -> None:
         """Log *error* and shut down with it, unless shut down already."""

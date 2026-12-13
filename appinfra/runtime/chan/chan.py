@@ -59,7 +59,7 @@ class Chan(Generic[T]):
     __slots__ = ("_process", "_lock", "_state")
 
     # What makes its state: a subclass may keep its values another way
-    _holds: ClassVar[type[State[Any]]] = State
+    _state_type: ClassVar[type[State[Any]]] = State
 
     def __init__(self, capacity: int | None, *, process: bool = True) -> None:
         """A channel buffering up to *capacity* values; None for no bound."""
@@ -69,7 +69,7 @@ class Chan(Generic[T]):
         # Guards _state: home.py and select.py take it too, to park a call
         # from another process, or a select's case, there as one more Waiter
         self._lock = threading.Lock()
-        self._state: State[T] = self._holds(capacity)
+        self._state: State[T] = self._state_type(capacity)
 
     def send(
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
@@ -463,14 +463,11 @@ class _KeepingChan(Chan[T]):
 
     __slots__ = ()
 
-    _holds = KeepingState
+    _state_type = KeepingState
 
     def __init__(self) -> None:
         """A channel holding no value yet."""
         super().__init__(1)
-
-    def close(self) -> None:
-        """Ignored: it is never closed, so the value kept stays readable."""
 
 
 class Reply(Generic[T]):

@@ -87,7 +87,7 @@ class Home:
         self._parked: dict[int, _CallWaiter] = {}
         # The Chan of each receive whose value was posted to the other side:
         # in flight there until a Taken or a Return for the call comes back,
-        # or the link ends (Chan._inflight)
+        # or the link ends (State.inflight)
         self._handed: dict[int, Chan[Any]] = {}
         # The calls on objects that are proxies here, homed across another link
         self._relays = Relays(post)
@@ -266,7 +266,7 @@ class Home:
             if counted:
                 chan._state.kept()
         elif not counted:
-            chan._state.inflight += 1
+            chan._state.out()
 
     def _dropped(self, call_id: int) -> None:
         """The value of the receive *call_id* is out of flight: kept, or lost."""
@@ -293,7 +293,7 @@ class Home:
             self._parked.pop(waiter.call_id, None)
             closed = self._closed
         if waiter.receiving and waiter.outcome is Outcome.DONE:
-            # Handed a value, counted in flight (Chan._hand())
+            # Handed a value, counted in flight (State._hand())
             self._track(waiter.call_id, waiter.chan, counted=True)
         if not closed:
             self._post(_result(waiter))

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scheduler's worker processes, as its dispatcher holds them: started,
-ready or late, retired and ended. What their jobs are is the dispatcher's."""
+"""A Scheduler's worker processes: started, ready or late, retired and
+ended. What their jobs are is the Board's (board.py)."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class _RuntimeClosingError(Exception):
 
 
 class _Worker:
-    """A worker process as the dispatcher holds it."""
+    """A worker process as the Fleet holds it."""
 
     def __init__(
         self,
@@ -96,7 +96,7 @@ class _Worker:
     def send(self, lane: Lane, job: Job) -> None:
         """Hand *job* over without waiting: a sync one on the control Chan,
         an async one on the lane. Only the lane is bounded by the worker's
-        slots: the sync slots are the dispatcher's to check (_placed())."""
+        slots: the sync slots are the Board's to check (Board._placed())."""
         if lane is Lane.SYNC:
             self.control.send((JOB, job), timeout=0)
         else:
@@ -235,9 +235,10 @@ class Fleet:
         wid = self._by_task.pop(end.task_id, None)
         return self.workers.pop(wid, None) if wid is not None else None
 
-    def count_unready(self, w: _Worker, dedicated: bool, error: BaseException) -> None:
+    def count_unready(self, w: _Worker, error: BaseException) -> None:
         """Count *w*, ended before it was ready, toward _UNSTARTED_LIMIT; a late
         one only while no shared worker is ready, and toward Load.late."""
+        dedicated = w.dedicated_job is not None
         if w.late_error is not None and not dedicated:
             self.late_in_a_row += 1
         if w.late_error is not None and self.serving():

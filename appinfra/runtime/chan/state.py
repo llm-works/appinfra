@@ -187,6 +187,10 @@ class State(Generic[T]):
             self.receivers.append(receiver)
             self.kept()
 
+    def out(self) -> None:
+        """A value taken off the buffer is in flight until kept or given back."""
+        self.inflight += 1
+
     def kept(self) -> None:
         """A receiver kept the value handed to it while it waited."""
         self.inflight -= 1
@@ -241,6 +245,9 @@ class KeepingState(State[T]):
     def give_back(self, value: Any, seq: int) -> None:
         """A receiver left without the value handed to it, which is kept here."""
         self.inflight -= 1
+
+    def close(self) -> None:
+        """Ignored: it is never closed, so the value kept stays readable."""
 
     def buffered(self) -> int:
         """1 once a value is kept, else 0."""
