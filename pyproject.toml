@@ -5,13 +5,27 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "appinfra"
 dynamic = ["version"]
-description = "Infrastructure framework for Python applications"
+description = "Production-grade infrastructure layer for Python applications"
 readme = "README.md"
 authors = [
     {name = "LLM Works LLC", email = "info@llm-works.ai"}
 ]
 requires-python = ">=3.11"
 license = "Apache-2.0"
+keywords = [
+    "infrastructure",
+    "logging",
+    "configuration",
+    "cli",
+    "concurrency",
+    "channels",
+    "multiprocessing",
+    "asyncio",
+    "postgresql",
+    "fastapi",
+    "testing",
+    "developer-tools",
+]
 classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",

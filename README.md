@@ -1,8 +1,9 @@
 # appinfra
 
-![Python](https://img.shields.io/badge/python-3.11+-blue.svg)
+[![Python](https://img.shields.io/pypi/pyversions/appinfra)](https://pypi.org/project/appinfra/)
+![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos-blue.svg)
 ![Coverage](https://img.shields.io/badge/coverage-%E2%89%A595%25-brightgreen.svg)
-![Type Hints](https://img.shields.io/badge/type%20hints-100%25-brightgreen.svg)
+[![mypy: strict](https://img.shields.io/badge/mypy-strict-brightgreen.svg)](https://mypy-lang.org/)
 [![Typed](https://img.shields.io/badge/typed-PEP%20561-brightgreen.svg)](https://peps.python.org/pep-0561/)
 [![Linting: Ruff](https://img.shields.io/badge/linting-ruff-brightgreen)](https://github.com/astral-sh/ruff)
 [![CI](https://github.com/llm-works/appinfra/actions/workflows/test-docker.yml/badge.svg)](https://github.com/llm-works/appinfra/actions/workflows/test-docker.yml)
