@@ -1287,9 +1287,15 @@ class TestCancel:
         sent: list[int] = []
 
         class Recording(Dispatcher):
-            def _send(self, job: _Job, w: _Worker) -> None:  # Private
-                sent.append(job.id)
-                super()._send(job, w)
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                send = self._board._send  # Private
+
+                def recorded(job: _Job, w: _Worker) -> None:
+                    sent.append(job.id)
+                    send(job, w)
+
+                self._board._send = recorded  # type: ignore[method-assign]
 
         sched = dispatched_by(Recording)(rt, SchedulerPolicy(max_workers=1))
         sched.spawn(pid).wait(DUE)  # its worker is up and idle
@@ -1395,9 +1401,16 @@ class TestCancel:
         still_running: list[bool] = []
 
         class Recording(Dispatcher):
-            def _stop_job(self, jid: int, level: int) -> None:  # Private
-                still_running.append(jid in self._jobs)
-                super()._stop_job(jid, level)
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                board = self._board  # Private
+                stop = board.stop
+
+                def recorded(jid: int, level: int) -> None:
+                    still_running.append(jid in board.jobs)
+                    stop(jid, level)
+
+                board.stop = recorded  # type: ignore[method-assign]
 
         sched = dispatched_by(Recording)(rt, SchedulerPolicy(max_workers=1))
         report: Chan[int] = Chan(None)
@@ -1968,7 +1981,8 @@ class TestStop:
         sched = HeldWorkers(rt, policy, gate)
         sent: list[int] = []
         dispatcher = sched._dispatcher  # Private: what its task runs
-        monkeypatch.setattr(dispatcher, "_send", lambda job, _: sent.append(job.id))
+        board = dispatcher._board
+        monkeypatch.setattr(board, "_send", lambda job, _: sent.append(job.id))
         job = sched.spawn(pid, target=target)
         events = sched._events  # Private: its receiver is the serving task
         until(

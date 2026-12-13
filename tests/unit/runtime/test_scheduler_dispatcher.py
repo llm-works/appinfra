@@ -11,7 +11,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime.chan.chan import _pickled
-from appinfra.runtime.scheduler.dispatcher import Dispatcher, _Queue
+from appinfra.runtime.scheduler.board import _Queue
+from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from appinfra.runtime.scheduler.fleet import _Worker
 from appinfra.runtime.scheduler.job import TOLD_CANCEL, TOLD_KILL, _Job
 from appinfra.runtime.scheduler.policy import Lane, Policy
@@ -78,7 +79,7 @@ def placed(
     worker.ready = True
     dispatcher._fleet.workers[wid] = worker
     for jid in jids:
-        each = dispatcher._jobs[jid] = job(jid, nested=nested)
+        each = dispatcher._board.jobs[jid] = job(jid, nested=nested)
         each.worker = worker.id
         worker.take(each)
     return dispatcher, worker
@@ -86,7 +87,7 @@ def placed(
 
 def queued(dispatcher: Dispatcher) -> _Queue:
     """The sync jobs no worker has."""
-    return dispatcher._queued[Lane.SYNC]
+    return dispatcher._board.queued[Lane.SYNC]
 
 
 def free(worker: _Worker) -> int:
@@ -200,7 +201,7 @@ class TestAJobToldToStop:
         """Its worker may have ended it before the stop came, and keeps the
         stop for a job that never comes but for this."""
         dispatcher, worker = placed(7)
-        dispatcher._stop_job(7, level)
+        dispatcher._board.stop(7, level)
         dispatcher._on((DONE, 7, None, None))
         assert forgets(worker) == [7]
 
@@ -212,7 +213,7 @@ class TestAJobToldToStop:
     def test_on_a_dedicated_worker_it_is_not_forgotten(self) -> None:
         """That worker closes as its job ends, and what it kept goes with it."""
         dispatcher, worker = placed(7)
-        worker.dedicated_job = dispatcher._jobs[7]
-        dispatcher._stop_job(7, TOLD_CANCEL)
+        worker.dedicated_job = dispatcher._board.jobs[7]
+        dispatcher._board.stop(7, TOLD_CANCEL)
         dispatcher._on((DONE, 7, None, None))
         assert forgets(worker) == []
