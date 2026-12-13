@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime.chan.chan import _pickled
-from appinfra.runtime.scheduler.board import _Queue
+from appinfra.runtime.scheduler.board import _LOGGED_IDS, _logged_ids, _Queue
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from appinfra.runtime.scheduler.fleet import _Worker
 from appinfra.runtime.scheduler.job import TOLD_CANCEL, TOLD_KILL, _Job
@@ -33,6 +33,18 @@ def job(jid: int, *, nested: bool = False) -> _Job:
     )
     made.handle = MagicMock()
     return made
+
+
+class TestTaskIds:
+    def test_a_log_names_the_first_ids_in_the_jobs_order(self) -> None:
+        """At most _LOGGED_IDS, whatever the number of jobs: the jobs' order,
+        not sorted, and one without a Task yet skipped."""
+        jobs = [job(jid) for jid in range(_LOGGED_IDS + 5)]
+        for each, task_id in zip(jobs, range(1000, 0, -1)):
+            each.task_id = task_id
+        jobs[0].task_id = None
+        expected = [each.task_id for each in jobs[1 : _LOGGED_IDS + 1]]
+        assert _logged_ids(iter(jobs)) == expected
 
 
 class TestQueue:

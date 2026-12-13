@@ -320,7 +320,7 @@ class Dispatcher:
         """Log *error*: what the scheduler failed with, if nothing before it."""
         self._lg.warning(
             "scheduler drain failed",
-            extra={"exception": error, "task_ids": self._board.task_ids()},
+            extra={"exception": error, **self._board.logged_jobs()},
         )
         self._failure = self._failure or error
 

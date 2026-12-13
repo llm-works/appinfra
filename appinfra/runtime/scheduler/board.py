@@ -8,6 +8,7 @@ slot, the worker it is placed on, under an id of the scheduler's own."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 from collections import deque
 from collections.abc import Iterable
 from typing import Any
@@ -71,9 +72,9 @@ class Board:
         queued = {lane: len(queue) for lane, queue in self.queued.items()}
         return Load(Fleet.now(), queued, workers, self._fleet.late_in_a_row)
 
-    def task_ids(self) -> list[int]:
-        """The ids of the Tasks of its jobs, as the logs name them."""
-        return _task_ids(self.jobs.values())
+    def logged_jobs(self) -> dict[str, Any]:
+        """Its jobs as a log record names them: how many, and the first ids."""
+        return {"jobs": len(self.jobs), "task_ids": _logged_ids(self.jobs.values())}
 
     def submit(self, job: _Job) -> None:
         """Queue *job*, or start an ISOLATED one's own worker."""
@@ -236,7 +237,7 @@ class Board:
             "worker ended",
             extra={
                 "worker": w.id,
-                "task_ids": _task_ids(self.jobs[j] for j in w.jobs if j in self.jobs),
+                "task_ids": _logged_ids(self.jobs[j] for j in w.jobs if j in self.jobs),
                 "error": cause,
             },
         )
@@ -310,6 +311,12 @@ def _sent(job: _Job) -> Job:
     )
 
 
-def _task_ids(jobs: Iterable[_Job]) -> list[int]:
-    """The ids of the Tasks of *jobs*, as the logs name them."""
-    return sorted(j.task_id for j in jobs if j.task_id is not None)
+# The most task ids a log record names; a count says how many there are
+_LOGGED_IDS = 20
+
+
+def _logged_ids(jobs: Iterable[_Job]) -> list[int]:
+    """The ids of the Tasks of the first _LOGGED_IDS of *jobs*, in their order,
+    as the logs name them."""
+    ids = (j.task_id for j in jobs if j.task_id is not None)
+    return list(itertools.islice(ids, _LOGGED_IDS))
