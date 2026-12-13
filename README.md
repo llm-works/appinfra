@@ -554,17 +554,20 @@ APPINFRA_DEV_PKG_NAME ?= myproject
 include $(APPINFRA_SCRIPTS)/make/Makefile.all
 ```
 
-- **One gate** - `make check` runs formatting, lint, mypy, SPDX headers, docstring coverage,
-  code-quality limits, the examples and every test suite, in parallel, and ends with one
-  summary; warnings are reported, not lost in the output
+- **One gate** - `make check` runs formatting, lint, mypy, docstring coverage, code-quality
+  limits and every test suite, in parallel, and ends with one summary; warnings are reported,
+  not lost in the output. SPDX headers, the examples and test structure health join it when
+  opted into with `APPINFRA_DEV_CQ_SPDX`, `APPINFRA_DEV_CHECK_EXAMPLES` and
+  `APPINFRA_DEV_TEST_HEALTH`
 - **Tests by suite** - `make test.unit`, `test.integration`, `test.e2e`, `test.security`,
   `test.perf`, and coverage reports. A test's directory gives its suite, and collection stops
   on a test with none ([Test Suites](appinfra/docs/guides/test-suites.md))
-- **Test structure health** - during `make check`, each unit test is watched: one seen touching
-  files, processes, sockets, threads or a database is reported as misfiled, and one that leaves
-  process-wide state changed (signal handlers, timers, environment variables, the working
-  directory) as a leak. Classes and files whose tests belong in another suite's directory are
-  reported too, and the summary gives the share of tests that keep to the rules
+- **Test structure health** - with `APPINFRA_DEV_TEST_HEALTH=warn` (or `strict`), each unit
+  test is watched during `make check`: one seen touching files, processes, sockets, threads or
+  a database is reported as misfiled, and one that leaves process-wide state changed (signal
+  handlers, timers, environment variables, the working directory) as a leak. Classes and files
+  whose tests belong in another suite's directory are reported too, and the summary gives the
+  share of tests that keep to the rules
 - **Test helpers** - `appinfra.testing`: a fake clock for time-dependent code, a marker for
   expected skips; `appinfra.db.pg.testing`: fixtures for tests against a PostgreSQL schema of
   their own
@@ -573,8 +576,10 @@ include $(APPINFRA_SCRIPTS)/make/Makefile.all
   with a standby when replication is configured; `make pg` connects, `make pg.info` reports
 - **Project health** - `make doctor` checks the setup, `make config` shows every setting with
   its source, `make deps` compares installed dependencies with their newest releases
-- **New projects** - `appinfra scaffold myapp --with-db --with-server` creates one wired for
-  all of the above
+- **New projects** - `appinfra scaffold myapp --with-db --with-server --makefile-style framework`
+  creates a project with its config, an app wired for the database and the HTTP server, tests,
+  and a Makefile that includes the framework; uncommenting its `Makefile.pg` include adds the
+  PostgreSQL targets. Framework Integration, below, covers the rest of the setup
 
 See [Framework Integration](appinfra/docs/guides/framework-integration.md).
 
