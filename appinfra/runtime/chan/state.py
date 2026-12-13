@@ -188,7 +188,8 @@ class State(Generic[T]):
             self.kept()
 
     def out(self) -> None:
-        """A value taken off the buffer is in flight until kept or given back."""
+        """A value take() returned to a receive that did not wait is in flight
+        until kept or given back."""
         self.inflight += 1
 
     def kept(self) -> None:
