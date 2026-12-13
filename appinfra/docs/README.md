@@ -1,7 +1,7 @@
 # appinfra User Guide
 
-Production-grade Python infrastructure framework providing reusable building blocks for robust
-applications.
+Production-grade infrastructure layer for Python applications: the details every CLI tool and
+service needs, solved once.
 
 For feature highlights and code examples, see the
 [main README](https://github.com/llm-works/appinfra/blob/main/README.md).
@@ -20,10 +20,10 @@ framework.
 
 | | |
 |---|---|
-| **In Scope** | Logging infrastructure, PostgreSQL abstraction, CLI framework, lifecycle management, time utilities |
-| **Out of Scope** | Web frameworks, ORMs, async-native patterns, multi-database support |
-| **Best For** | Production CLI tools, background services, systems-level Python applications |
-| **Not For** | REST APIs (use FastAPI/Flask), async-heavy apps, general web development |
+| **In Scope** | Configuration, logging infrastructure, CLI framework, lifecycle management, PostgreSQL abstraction, HTTP server hosting (FastAPI), tasks and channels, time utilities, development tooling |
+| **Out of Scope** | A web framework of its own, ORMs, multi-database support |
+| **Best For** | Production CLI tools, long-running services, systems-level Python applications |
+| **Not For** | General web development: its HTTP server is FastAPI, run by `appinfra.app.fastapi` |
 
 ## Architecture
 
@@ -35,6 +35,7 @@ appinfra/
 ├── db/           # Database layer (PostgreSQL, SQLite, connection pooling)
 ├── log/          # Logging system (builders, handlers, formatters)
 ├── net/          # Network components (TCP/HTTP servers, routing)
+├── runtime/      # Tasks, channels, select, scopes and the process Scheduler
 ├── time/         # Time utilities (ticker, scheduler, delta formatting)
 ├── observability/# Lightweight hooks for metrics and tracing
 ├── ui/           # Interactive UI (prompts, progress bars)
