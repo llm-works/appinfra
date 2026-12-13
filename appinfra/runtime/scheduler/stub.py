@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..chan import Chan, ClosedError, Latest
+from ..chan.waiter import on_io
 from ..core.runtime import Runtime
 from ..core.task import Spawner, SpawnsFor, Target, Task, TaskDone, this_task
 from ..errors import StoppedError, TaskLostError
@@ -132,6 +133,7 @@ class Workers:
         which Runtime._places() checks before it spawns through one."""
         return self._spawn_for(self, fn, args, name, done, target, derive_lg)
 
+    @on_io
     def _spawn_for(
         self,
         spawner: Spawner,

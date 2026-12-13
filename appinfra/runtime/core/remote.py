@@ -26,7 +26,7 @@ from ..chan.chan import _UnsendableError
 from ..chan.codec import MAX_CALL
 from ..chan.crossing import ask, child_endpoint, child_link_ended
 from ..chan.link import Answer, describe
-from ..chan.waiter import Outcome, Waiter
+from ..chan.waiter import Outcome, Waiter, on_io
 from ..io import IO
 from ..stop import StopSignal
 from .args import _makes_coroutine
@@ -280,6 +280,7 @@ class _Handle(_Task):
         """True until the handle has ended."""
         return not self._done.is_set()
 
+    @on_io
     def _told(self, told: Told) -> None:
         """rt-io: the task's process lost it, its call still running, or its
         call ended; for one lost, the late end, which frees what it held.
@@ -297,12 +298,14 @@ class _Handle(_Task):
             self.exception, self.exception_tb = error, error.__traceback__
         self._complete()
 
+    @on_io
     def _let_go(self) -> None:
         """rt-io: end the handle as stopped, whatever the task does."""
         if not self._done.is_set():
             self.stopped = True
             self._complete()
 
+    @on_io
     def _complete(self) -> None:
         """rt-io: end the handle, once; ended even if reporting the end raises."""
         try:
@@ -376,6 +379,7 @@ class _RemoteTask(_Handle):
             return super().process_detail()
         return ProcessDetail(pid=None, exitcode=None, alive=self.is_running())
 
+    @on_io
     def _answered(self, answer: Answer | None) -> None:
         """rt-io: the main runtime took the request, refused it with why, or
         the link ended first."""
@@ -435,6 +439,7 @@ class Joined:
         except ClosedError:  # the link ended: the task stops with the child
             endpoint.unsent(handed)
 
+    @on_io
     def _answered(self, answer: Answer | None) -> None:
         """rt-io: refused, as by a runtime that stops: the task is to stop."""
         if answer is not None and answer.error is not None:
@@ -487,6 +492,7 @@ class SpawnFor(Protocol):
     ) -> Task: ...
 
 
+@on_io
 def serve(
     lg: Logger, io: IO, spawn: SpawnFor, process: AskingProcess, data: bytes
 ) -> None:
@@ -532,6 +538,7 @@ def _call_of(
     return fn, args
 
 
+@on_io
 def _stop(task: Task, level: int) -> None:
     """rt-io: stop *task* as its handle asked: a cancel, or a kill."""
     if level >= _KILL:

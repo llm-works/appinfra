@@ -28,7 +28,7 @@ from ...log import Logger
 from .. import fork
 from ..chan import Chan
 from ..chan.link import Answer, Ask, describe
-from ..chan.waiter import check_off_io
+from ..chan.waiter import check_off_io, on_io
 from ..config import DEFAULT_CONFIG, Config
 from ..errors import NotRunningError
 from ..io import IO
@@ -245,6 +245,7 @@ class Runtime(_Runtime):
             derive_lg,
         )
 
+    @on_io
     def _answer_ask(self, process: _ProcessTask, ask: Ask) -> Answer:
         """rt-io: the Answer to the *ask* of *process*'s child: the value, or
         why there is none."""
@@ -263,6 +264,7 @@ class Runtime(_Runtime):
         spawn = functools.partial(self._spawn_asked, process)
         serve(self._lg, self._io, spawn, process, data)
 
+    @on_io
     def _spawn_asked(
         self,
         process: _ProcessTask,

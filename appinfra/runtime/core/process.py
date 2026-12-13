@@ -32,6 +32,7 @@ from ..chan.crossing import (
 )
 from ..chan.errors import ClosedError
 from ..chan.link import Answer, Ask, Control, Log, Report
+from ..chan.waiter import on_io
 from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
 from ..io import IO
@@ -217,6 +218,7 @@ class _ProcessTask(_Task):
         """True from the launch until the task has ended."""
         return self._starter is not None and not self._done.is_set()
 
+    @on_io
     def control(self, frame: Control) -> None:
         """rt-io: handle the child's control frame: a Log, its Report or an Ask."""
         if isinstance(frame, Log):
@@ -228,6 +230,7 @@ class _ProcessTask(_Task):
             assert crossing is not None  # made before the child started
             crossing.endpoint.send_control(self._answer(self, frame))
 
+    @on_io
     def decoded(self, data: bytes) -> Any:
         """rt-io: what the child encoded as *data* for its link, its Chans as
         proxies, and those of this process as themselves."""
@@ -235,6 +238,7 @@ class _ProcessTask(_Task):
         assert crossing is not None  # the child sent *data*: it started
         return crossing.endpoint.decode(data)
 
+    @on_io
     def link_ended(self) -> None:
         """rt-io: the link to the child ended, every frame it sent handled."""
         self._link_ended = True
@@ -293,11 +297,13 @@ class _ProcessTask(_Task):
             name=_label(self.id, self.name),
         )
 
+    @on_io
     def _child_exited(self) -> None:
         """rt-io: the child's sentinel is readable: it has exited."""
         self._exited = True
         self._maybe_settle()
 
+    @on_io
     def _maybe_settle(self) -> None:
         """rt-io: once the child has exited and its link has ended, reap it and
         record its outcome."""

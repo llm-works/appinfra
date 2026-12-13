@@ -52,6 +52,7 @@ from .waiter import (
     apark,
     check_off_io,
     is_brief,
+    on_io,
     park,
 )
 
@@ -383,6 +384,7 @@ class Endpoint:
             self._draining = True
             self._io.call_soon(self._drain)
 
+    @on_io
     def _drain(self) -> None:
         """rt-io: send the frames queued so far, up to _END, which closes the link."""
         self._draining = False
@@ -400,6 +402,7 @@ class Endpoint:
                 self._io.call_soon(self._drain)
             raise
 
+    @on_io
     def _send(self, frame: Frame) -> None:
         """rt-io: put *frame* on the link; dropped if the link is gone."""
         if isinstance(frame, Result):
@@ -407,6 +410,7 @@ class Endpoint:
         with contextlib.suppress(ClosedError):
             self._conn.send(pickle.dumps(frame, pickle.HIGHEST_PROTOCOL))
 
+    @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
         """rt-io: route a frame to its caller, the controls, or the home."""
         self._conn = conn
@@ -418,6 +422,7 @@ class Endpoint:
         else:
             self.home.handle(frame)
 
+    @on_io
     def _on_close(self, conn: Conn) -> None:
         """rt-io: the link ended: close this side and tell its controls."""
         self._conn = conn
