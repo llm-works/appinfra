@@ -87,7 +87,7 @@ class Home:
         self._parked: dict[int, _CallWaiter] = {}
         # The Chan of each receive whose value was posted to the other side:
         # in flight there until a Taken or a Return for the call comes back,
-        # or the link ends (Chan._inflight)
+        # or the link ends (State.inflight)
         self._handed: dict[int, Chan[Any]] = {}
         # The calls on objects that are proxies here, homed across another link
         self._relays = Relays(post)
@@ -182,11 +182,12 @@ class Home:
     def _park(self, call: Call, chan: Chan[Any], args: tuple[Any, ...]) -> None:
         """Complete *call* on *chan* at once, or park it; ClosedError if closed."""
         sending = call.op == "send"
+        state = chan._state
         with chan._lock:
             if sending:
-                done, value, seq = chan._put(args[0]), None, 0
+                done, value, seq = state.put(args[0]), None, 0
             else:
-                done, value, seq = chan._take()
+                done, value, seq = state.take()
             if done:
                 if not sending:
                     self._track(call.call_id, chan, counted=False)
@@ -195,7 +196,7 @@ class Home:
             if call.timeout == 0:
                 self._post(_error(call, TimeoutError("channel not ready")))
                 return
-            queue = chan._queue(sending)
+            queue = state.queue(sending)
             waiter = _CallWaiter(self, call, chan, queue, args[0] if sending else None)
             with self._lock:
                 # A close since _call() found the Chan: parked, the call would
@@ -253,7 +254,7 @@ class Home:
             chan = self._handed.pop(frame.call_id, None)
         if chan is not None:  # None once the link ended: out of flight already
             with chan._lock:
-                chan._return(value, frame.seq)
+                chan._state.give_back(value, frame.seq)
 
     def _track(self, call_id: int, chan: Chan[Any], *, counted: bool) -> None:
         """Mark the value of the receive *call_id* in flight on *chan*."""
@@ -263,9 +264,9 @@ class Home:
                 self._handed[call_id] = chan
         if closed:
             if counted:
-                chan._kept_locked()
+                chan._state.kept()
         elif not counted:
-            chan._inflight += 1
+            chan._state.out()
 
     def _dropped(self, call_id: int) -> None:
         """The value of the receive *call_id* is out of flight: kept, or lost."""
@@ -292,7 +293,7 @@ class Home:
             self._parked.pop(waiter.call_id, None)
             closed = self._closed
         if waiter.receiving and waiter.outcome is Outcome.DONE:
-            # Handed a value, counted in flight (Chan._hand())
+            # Handed a value, counted in flight (State._hand())
             self._track(waiter.call_id, waiter.chan, counted=True)
         if not closed:
             self._post(_result(waiter))

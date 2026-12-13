@@ -42,7 +42,11 @@ from tests.helpers.runtime import Finalized, local_config
 DUE = 5.0
 
 # What reads the time as a task is lost, and as its call ends after all
-END_CLOCKS = ["appinfra.runtime.core.base", "appinfra.runtime.core.ends"]
+END_CLOCKS = [
+    "appinfra.runtime.core.base",
+    "appinfra.runtime.core.ending",
+    "appinfra.runtime.core.ends",
+]
 
 
 class Deaf:
@@ -379,7 +383,7 @@ class TestAnInterruptAsOneIsLost:
         """Whose pending ends are still sent, too."""
         with pytest.MonkeyPatch.context() as patch:
             drain = MagicMock()
-            patch.setattr(rt, "_drain_sends", drain)  # Private: the wait for them
+            patch.setattr(rt._delivery, "drain", drain)  # Private: the wait for them
             with pytest.raises(KeyboardInterrupt):
                 rt.shutdown(0)
         assert all(task.lost and not task.alive() for task in tasks)

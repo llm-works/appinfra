@@ -236,7 +236,7 @@ def closer(
         else:
             assert book.senders_done.wait(DUE)
             for ch in chans:
-                assert not ch._senders, "a send's wait was left behind"  # Private
+                assert not ch._state.senders, "a send's wait was left behind"  # Private
         for ch in chans:
             ch.close()
 
@@ -577,7 +577,8 @@ class TestSelect:
 
 
 def _parked(ch: Chan[Any], senders: int = 0, receivers: int = 0) -> bool:
-    return len(ch._senders) == senders and len(ch._receivers) == receivers  # Private
+    state = ch._state  # Private
+    return len(state.senders) == senders and len(state.receivers) == receivers
 
 
 class TestArrivalOrder:
@@ -650,7 +651,7 @@ class TestTaskEnds:
                 assert isinstance(end.error, ValueError)
             else:
                 assert end.error is None and end.result == i * 2
-        assert wait_until(lambda: not rt._sending)  # Private
+        assert wait_until(lambda: not rt._delivery._sending)  # Private
         assert _parked(done)
 
     def test_ends_nobody_receives_are_dropped_at_stop(self) -> None:
@@ -662,13 +663,15 @@ class TestTaskEnds:
         count = 50
         for i in range(count):
             rt.spawn((_ends_with, _aends_with)[i % 2], i, done=done)
-        assert wait_until(lambda: len(rt._sending) == count)  # Private
+        assert wait_until(lambda: len(rt._delivery._sending) == count)  # Private
         stopper = threading.Thread(target=rt.shutdown, args=(0,), daemon=True)
         stopper.start()
         stopper.join(DUE)
         assert not stopper.is_alive(), "stop() did not return"
         # Out of time, the stop does not wait for the loop, which drops them
-        assert wait_until(lambda: not rt._sending and _parked(done))  # Private
+        assert wait_until(
+            lambda: not rt._delivery._sending and _parked(done)
+        )  # Private
 
 
 # -- across processes --------------------------------------------------------
@@ -758,4 +761,4 @@ class TestAcrossProcesses:
         }
         ends = [done.recv(timeout=DUE) for _ in range(3)]
         assert {e.task_id: e.result for e in ends} == {t: i * 2 for t, i in ids.items()}
-        assert wait_until(lambda: not prt._sending)  # Private
+        assert wait_until(lambda: not prt._delivery._sending)  # Private

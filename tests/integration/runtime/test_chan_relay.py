@@ -137,7 +137,7 @@ class TestCalls:
             proxy.recv(timeout=DUE)
         chan.send(1)
         assert proxy.recv(timeout=DUE) == 1
-        assert wait_until(lambda: chan._inflight == 0)  # Private
+        assert wait_until(lambda: chan._state.inflight == 0)  # Private
 
     def test_a_chan_in_a_value_is_relayed_too(self, path: Path) -> None:
         outer: Chan[Chan[int]] = Chan(1)
@@ -174,14 +174,14 @@ class TestEnds:
         async def cancelled() -> None:
             receive = asyncio.ensure_future(proxy.arecv())
             assert await asyncio.to_thread(
-                wait_until, lambda: len(chan._receivers) == 1
+                wait_until, lambda: len(chan._state.receivers) == 1
             )
             receive.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await receive
 
         asyncio.run(cancelled())
-        assert wait_until(lambda: not chan._receivers)  # Private
+        assert wait_until(lambda: not chan._state.receivers)  # Private
         chan.send(7)
         assert chan.recv(0) == 7
 
@@ -202,9 +202,9 @@ class TestEnds:
         chan: Chan[int] = Chan(None)
         proxy = path.proxy(chan)
         path.user._start(proxy._object_id, "recv", (), None, ThreadWaiter())
-        assert wait_until(lambda: len(chan._receivers) == 1)  # Private
+        assert wait_until(lambda: len(chan._state.receivers) == 1)  # Private
         path.user.close()
-        assert wait_until(lambda: not chan._receivers)
+        assert wait_until(lambda: not chan._state.receivers)
         chan.send(7)
         assert chan.recv(0) == 7
 
@@ -234,7 +234,7 @@ class TestEnds:
 
         receiving = threading.Thread(target=receives)
         receiving.start()
-        assert wait_until(lambda: len(chan._receivers) == 1)  # Private
+        assert wait_until(lambda: len(chan._state.receivers) == 1)  # Private
         path.home.close()
         receiving.join(DUE)
         assert len(errors) == 1

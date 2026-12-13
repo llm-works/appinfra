@@ -165,7 +165,7 @@ def _parked(chan: Chan[Any], receivers: int) -> bool:
     parks here after its frame crosses, which signals nothing. The deadline
     is the failure path."""
     deadline = time.monotonic() + DUE
-    while len(chan._receivers) != receivers:  # Private
+    while len(chan._state.receivers) != receivers:  # Private
         if time.monotonic() > deadline:
             return False
         time.sleep(0.01)

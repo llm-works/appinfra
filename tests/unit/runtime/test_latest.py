@@ -143,13 +143,13 @@ class TestFollow:
         chan: Chan[int] = Chan(0)
         waiter = ThreadWaiter()
         with chan._lock:
-            chan._queue(sending=False).append(waiter)
+            chan._state.queue(sending=False).append(waiter)
         latest = Latest(0)
         latest.follow(chan)
         chan.send(7, timeout=0)  # to the receiver that came first
         chan.close()
         assert not latest.is_closed()
-        chan._end_wait(waiter, chan._receivers, Outcome.GONE)
+        chan._end_wait(waiter, chan._state.receivers, Outcome.GONE)
         assert (latest.get(), latest.is_closed()) == (7, True)
 
     def test_ended_it_takes_no_more(self) -> None:

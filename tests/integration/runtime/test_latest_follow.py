@@ -176,7 +176,7 @@ class TestAcrossALink:
             latest.wait(at_least(2), DUE)
         assert (latest.get(), latest.is_closed()) == (1, True)
         assert homed.chan.recv(0) == 2  # no longer followed
-        assert wait_until(lambda: homed.chan._inflight == 0)  # Private
+        assert wait_until(lambda: homed.chan._state.inflight == 0)  # Private
         logged = getattr(homed, side)._lg.error.call_args.kwargs["extra"]["exception"]
         assert isinstance(logged, error)
 
@@ -196,7 +196,7 @@ class TestAcrossALink:
         homed.chan.send(1)
         latest.wait(at_least(1), DUE)
         end()
-        assert wait_until(lambda: not homed.chan._receivers)  # Private
+        assert wait_until(lambda: not homed.chan._state.receivers)  # Private
         homed.chan.send(2)
         assert (latest.get(), homed.chan.recv(0)) == (1, 2)
 

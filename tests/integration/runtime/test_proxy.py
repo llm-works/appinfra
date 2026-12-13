@@ -75,7 +75,7 @@ def _parked(chan: Chan[Any], receivers: int) -> bool:
     parks there after its frame crosses the link, which signals nothing
     here. The deadline is the failure path."""
     deadline = time.monotonic() + DUE
-    while len(chan._receivers) != receivers:  # Private
+    while len(chan._state.receivers) != receivers:  # Private
         if time.monotonic() > deadline:
             return False
         time.sleep(0.01)
@@ -354,7 +354,7 @@ class TestStop:
         t.cancel()
         with pytest.raises(StoppedError):
             t.wait(timeout=DUE)
-        assert not h.chan._receivers  # Private: no wait left, at once
+        assert not h.chan._state.receivers  # Private: no wait left, at once
         h.chan.send(1, timeout=0)
         assert h.proxy.recv(timeout=DUE) == 1
 

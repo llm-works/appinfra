@@ -227,9 +227,9 @@ class TestASyncJobLost:
         report: Chan[int] = Chan(None)
         task = sched.spawn(deaf, report, gate)
         worker_pid = report.recv(timeout=DUE)
-        (worker,) = sched._dispatcher._workers.values()  # Private
+        (worker,) = sched._dispatcher._fleet.workers.values()  # Private
         assert task.kill().join(DUE)
-        until(lambda: worker.id not in sched._dispatcher._workers)  # Private
+        until(lambda: worker.id not in sched._dispatcher._fleet.workers)  # Private
         assert worker.retiring
         assert sched.spawn(pid).wait(DUE) != worker_pid
 
@@ -243,13 +243,15 @@ class TestASyncJobLost:
         task = sched.spawn(deaf, report, gate)
         worker_pid, same = report.recv(timeout=DUE), report.recv(timeout=DUE)
         assert worker_pid == same
-        (worker,) = sched._dispatcher._workers.values()  # Private
+        (worker,) = sched._dispatcher._fleet.workers.values()  # Private
         assert task.kill().join(DUE)
         until(lambda: worker.retiring)
-        assert worker.id in sched._dispatcher._workers  # Private: its other job runs on
+        assert (
+            worker.id in sched._dispatcher._fleet.workers
+        )  # Private: its other job runs on
         other_gate.close()
         assert other.wait(DUE) == worker_pid
-        until(lambda: worker.id not in sched._dispatcher._workers)  # Private
+        until(lambda: worker.id not in sched._dispatcher._fleet.workers)  # Private
 
 
 class TestALostJobWhoseFunctionReturnsAfterAll:
@@ -289,13 +291,15 @@ class TestAnAsyncJobLost:
         other = sched.spawn(aheld, report, gate)
         task = sched.spawn(swallows, report)
         worker_pid, _ = report.recv(timeout=DUE), report.recv(timeout=DUE)
-        (worker,) = sched._dispatcher._workers.values()  # Private
+        (worker,) = sched._dispatcher._fleet.workers.values()  # Private
         task.kill()
         until(lambda: worker.retiring and len(worker.lost) == 1)
-        assert worker.id in sched._dispatcher._workers  # Private: its other job runs on
+        assert (
+            worker.id in sched._dispatcher._fleet.workers
+        )  # Private: its other job runs on
         gate.close()
         assert other.wait(DUE) == worker_pid
-        until(lambda: worker.id not in sched._dispatcher._workers)  # Private
+        until(lambda: worker.id not in sched._dispatcher._fleet.workers)  # Private
         assert task.join(DUE)  # with its worker, if not lost before
 
     def test_one_alone_on_its_worker_ends_as_the_worker_is_killed(
@@ -343,9 +347,9 @@ class TestALossTheWorkerReports:
         report: Chan[int] = Chan(None)
         task = sched.spawn(deaf, report, gate)
         report.recv(timeout=DUE)
-        (worker,) = sched._dispatcher._workers.values()  # Private
+        (worker,) = sched._dispatcher._fleet.workers.values()  # Private
         (jid,) = worker.jobs
         sched._events.send((LOST, jid))  # Private
-        until(lambda: worker.id not in sched._dispatcher._workers)  # Private
+        until(lambda: worker.id not in sched._dispatcher._fleet.workers)  # Private
         assert worker.retiring and worker.lost == {jid}
         assert task.join(DUE)

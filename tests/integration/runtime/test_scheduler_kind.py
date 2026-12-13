@@ -321,7 +321,7 @@ class TestOnAThread:
             sched.spawn(held_deaf_to_its_stop, report, gate)
             deaf = sched.spawn(held_deaf_to_its_stop, report, never)
             drain(report, 2)
-            (worker,) = sched._dispatcher._workers.values()  # Private
+            (worker,) = sched._dispatcher._fleet.workers.values()  # Private
             sched.cancel()
             until(lambda: sched._dispatcher._failure is not None)  # Private
             assert worker.task.alive()  # the second job ignores its stop

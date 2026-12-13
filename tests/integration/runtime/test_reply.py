@@ -119,7 +119,7 @@ def _until_receiving(reply: ChanReply[Any], n: int) -> None:
     """Return once *n* waits are blocked on *reply*: nothing signals that, so
     poll, the deadline the failure path."""
     deadline = time.monotonic() + DUE
-    while len(reply._chan._receivers) < n:  # Private: the waits blocked
+    while len(reply._chan._state.receivers) < n:  # Private: the waits blocked
         assert time.monotonic() < deadline, "the waits never blocked"
         time.sleep(0.001)
 
@@ -318,7 +318,7 @@ class TestAnswer:
 
         async def caller() -> list[int]:
             waits = [asyncio.ensure_future(_awaited(reply)) for _ in range(2)]
-            while len(reply._chan._receivers) < 2:  # Private: both are waiting
+            while len(reply._chan._state.receivers) < 2:  # Private: both are waiting
                 await asyncio.sleep(0)
             reply.answer(7)
             return list(await asyncio.gather(*waits))
