@@ -114,7 +114,7 @@ class Scheduler(Task):
             self._dispatcher, serving, ended = self._here(on, kind, name)
         # The scheduler is that task: its cancel(), wait() and the rest are
         # this object's
-        self._rt, self._t = serving._rt, serving._t
+        self._become(serving)
         # Even if it ends before its first step, or never runs: a job it never
         # took is not left waiting
         self._on_end(ended)

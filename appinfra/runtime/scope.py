@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import threading
 from collections.abc import Callable, Coroutine
 from types import TracebackType
-from typing import Any
+from typing import Any, Generic, Self, cast
+
+from typing_extensions import TypeVar
 
 from .chan import Chan
 from .chan.waiter import check_off_io, on_io
@@ -28,8 +31,10 @@ from .core.task import (
 from .deadline import _deadline, _left
 from .errors import StoppedError
 
+T = TypeVar("T", bound=Task, default=Task)
 
-class Scope:
+
+class Scope(Generic[T]):
     """Tasks that do not outlive their owner: close(), or leaving its ``with``
     block, stops every task still running and waits for each to end.
 
@@ -39,7 +44,8 @@ class Scope:
     coming, such as a task per connection. On this_task(), or with an owner,
     a stop of that task cancels every task of the scope, and close() still
     waits. A nested scope's tasks stop with the outer one too. Without any of
-    these, only close() stops them.
+    these, only close() stops them. Each of its tasks is of its task_type, a
+    Task subclass with fields of its own, set by whoever spawned it.
 
     Example:
         with Scope(this_task()) as scope:
@@ -54,6 +60,7 @@ class Scope:
         name: str | None = None,
         timeout: float | None = None,
         owner: TaskContext | None = None,
+        task_type: type[T] = Task,  # type: ignore[assignment]  # T's default
     ) -> None:
         """A scope on *spawner*: a Runtime, this_task(), a Scheduler, a Pool,
         or a Scope to nest it in. *name* is the default name of its tasks.
@@ -63,10 +70,15 @@ class Scope:
         Args:
             owner: The task whose stop stops the tasks, as this_task(), if not
                 the one given as *spawner*.
+            task_type: The class of its tasks, as spawn() and tasks give them:
+                Task, or a subclass whose __init__ is Task's. That __init__
+                is not called: the fields the class adds are not set.
 
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
+            TypeError: For a *task_type* that is not such a class.
         """
+        self._task_type = _checked(task_type)
         # this_task(): what that task spawns through, its runtime or its scope;
         # as this_task() does, no Pool under that scope bounds it. Nor under a
         # scope nested on one made so
@@ -106,7 +118,8 @@ class Scope:
 
     @property
     def tasks(self) -> tuple[Task, ...]:
-        """The tasks still running, in spawn order."""
+        """The tasks still running, in spawn order: its own of its task_type,
+        and a nested scope's of that scope's."""
         with self._lock:
             # One marked ended is dropped by its wake just after: not running
             return tuple(task for task in self._live.values() if task.alive())
@@ -119,14 +132,16 @@ class Scope:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
-        """Spawn *fn*(*args*) in the scope, as the spawner's spawn() does.
+    ) -> T:
+        """Spawn *fn*(*args*) in the scope, as the spawner's spawn() does; the
+        task is of the scope's task_type.
 
         Raises:
             RuntimeError: Once the scope, or one it is nested in, is closing.
             StoppedError: Once the owner of either was stopped, or has ended.
         """
-        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+        task = self._spawn_for(self, fn, args, name, done, target, derive_lg)
+        return cast(T, task)
 
     def _spawn_for(
         self,
@@ -171,14 +186,41 @@ class Scope:
         running: bool = False,
     ) -> Task:
         """Have *spawn* spawn a task, its name *name* or the scope's, and hold
-        it, in every scope this one is nested in too. With *running* it runs
-        already: one that comes too late is cancelled, not refused."""
+        it as one of the scope's task_type, in every scope this one is nested
+        in too. With *running* it runs already: one that comes too late is
+        cancelled, not refused."""
+        return self._keep(self._typed(spawn), name, running=running)
+
+    def _typed(
+        self, spawn: Callable[[str | None], Task]
+    ) -> Callable[[str | None], Task]:
+        """*spawn*, its task made one of the scope's task_type."""
+        task_type = self._task_type
+        if task_type is Task:
+            return spawn
+
+        def typed(name: str | None) -> Task:
+            # Made before the spawn: a class that cannot be made spawns nothing
+            task = object.__new__(task_type)
+            task._become(spawn(name))
+            return task
+
+        return typed
+
+    def _keep(
+        self,
+        spawn: Callable[[str | None], Task],
+        name: str | None,
+        *,
+        running: bool,
+    ) -> Task:
+        """_hold(), for a task of the scope's or of one nested in it."""
         with self._spawn_lock:
             if not running:
                 self._check_open()
             name = name or self._name
             if isinstance(self._on, Scope):
-                task = self._on._hold(spawn, name, running=running)
+                task = self._on._keep(spawn, name, running=running)
             else:
                 task = spawn(name)
             with self._lock:
@@ -259,7 +301,7 @@ class Scope:
         """
         return await self._aclosed(timeout, kill_left=False)
 
-    def __enter__(self) -> Scope:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -271,7 +313,7 @@ class Scope:
         if not self.close(self._timeout):
             self._kill_the_rest()
 
-    async def __aenter__(self) -> Scope:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(
@@ -363,3 +405,15 @@ class Scope:
             if not self._live and self._unwatch is not None:
                 self._unwatch()
                 self._unwatch = None
+
+
+def _checked(task_type: type[T]) -> type[T]:
+    """*task_type*, if a scope can make its tasks of it: a Task subclass whose
+    __init__ is Task's, which is never called, and not abstract."""
+    if not (isinstance(task_type, type) and issubclass(task_type, Task)):
+        raise TypeError(f"task_type must be a Task subclass, got {task_type!r}")
+    if task_type.__init__ is not Task.__init__:
+        raise TypeError(f"task_type {task_type.__name__} has an __init__ of its own")
+    if inspect.isabstract(task_type):
+        raise TypeError(f"task_type {task_type.__name__} is abstract")
+    return task_type

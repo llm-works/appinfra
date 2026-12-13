@@ -26,8 +26,9 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   [Threads](#threads) for which thread may wait, what happens where one may not, and what else of
   the caller's code the runtime runs
 
-What the package exports is the whole API: `Runtime` is final, `Task` is subclassed only by
-`Scheduler`, and the handles `spawn()` returns cannot be constructed directly.
+What the package exports is the whole API: `Runtime` is final, a `Task` subclass other than
+`Scheduler` is a [`Scope`'s `task_type`](#tasks-of-a-class-of-their-own), and the handles
+`spawn()` returns cannot be constructed directly.
 
 ## Quick Start
 
@@ -1087,9 +1088,11 @@ launched, so a failure has cancelled what is pending before its slot launches th
 
 ## Scope
 
-`Scope(spawner, *, name=None, timeout=None, owner=None)` holds tasks that must not outlive their
-owner: `close()`, or leaving its `with` block, stops every task still running and waits for each
-to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or another `Scope`.
+`Scope(spawner, *, name=None, timeout=None, owner=None, task_type=Task)` holds tasks that must not
+outlive their owner: `close()`, or leaving its `with` block, stops every task still running and
+waits for each to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or
+another `Scope`. Its tasks can be of a class of their own (see
+[below](#tasks-of-a-class-of-their-own)).
 
 What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at
 any depth. A spawn on the runtime itself, `rt.spawn()`, or through a `Pool` or a `Scheduler` made
@@ -1121,6 +1124,37 @@ def serve(listener: Listener) -> None:
             conn = listener.accept()
             scope.spawn(handle, conn, name=conn.peer)
 ```
+
+### Tasks of a class of their own
+
+The tasks of a scope are one complex, and often share a trait. A layer whose units are tasks
+gives them a class: `task_type`, a `Task` subclass, makes each task of the scope an object of it.
+The layer hands out the task itself with its own state on it, in place of a handle type of its
+own:
+
+```python
+from appinfra.runtime import Scope, Task
+
+
+class Job(Task):
+    __slots__ = ("label",)
+
+
+jobs = Scope(rt, task_type=Job)  # on any spawner a scope takes
+job = jobs.spawn(render, path)  # a Job
+job.label = "frame"
+job.wait(5.0)  # a Task as any: wait(), cancel(), kill(), join(), lost
+```
+
+The object `spawn()` returns is the one `tasks` holds, and so does every scope it is nested in.
+A task the scope's tasks spawn through `this_task()` is of the class too; a nested scope's tasks
+are of that scope's own `task_type`. The scope does not have to be closed: one left open holds
+its tasks as they run, and they stop with its owner or the runtime.
+
+The class's `__init__` is not called. The fields it adds are not set until the caller sets them,
+once `spawn()` has returned; what the task itself needs is passed to its function. A class that
+is not a `Task` subclass, defines an `__init__` of its own, as `Scheduler` does, or is abstract
+raises `TypeError`.
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and

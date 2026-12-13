@@ -34,6 +34,7 @@ from appinfra.runtime import (
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
+from tests.integration.runtime.test_scheduler import identity, one_at_a_time
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -1002,6 +1003,55 @@ class TestTasks:
             spawner.join(DUE)
             assert not spawner.is_alive()
             assert not any(task.alive() for task in spawned)
+
+
+class Job(Task):
+    """A task with a field of its own."""
+
+    __slots__ = ("label",)
+
+
+class TestTaskType:
+    """A scope whose tasks are of a Task subclass: the object spawn() returns
+    is the one the scope holds."""
+
+    def test_spawn_gives_the_task_as_the_class_the_scope_holds(
+        self, rt: Runtime
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            (job,) = started(scope, 1)
+            job.label = "frame"
+            assert type(job) is Job
+            (held,) = scope.tasks
+            assert held is job and held.label == "frame"
+        assert job.wait(0) is True
+
+    def test_a_task_spawned_through_this_task_is_of_the_class(
+        self, rt: Runtime
+    ) -> None:
+        spawned = Chan[Task](None)
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            scope.spawn(chain, spawned, 1)
+            assert type(spawned.recv(DUE)) is Job
+
+    def test_an_outer_scope_holds_the_inner_ones_object(self, rt: Runtime) -> None:
+        with Scope(rt, timeout=DUE) as outer:
+            inner = Scope(outer, task_type=Job)
+            (job,) = started(inner, 1)
+            (held,) = outer.tasks
+            assert held is job
+
+    def test_a_pool_in_front_gives_the_class(self, rt: Runtime) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            job = Pool(scope, 1).spawn(identity, 7)
+            assert type(job) is Job
+            assert job.wait(DUE) == 7
+
+    def test_a_schedulers_task_is_of_the_class(self, rt: Runtime) -> None:
+        with Scope(one_at_a_time(rt), task_type=Job, timeout=DUE) as scope:
+            job = scope.spawn(identity, 7)
+            assert type(job) is Job
+            assert job.wait(DUE) == 7
 
 
 def test_a_task_stopped_by_close_returns_its_result(rt: Runtime) -> None:
