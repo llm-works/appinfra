@@ -11,6 +11,8 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `Task.state`, a `TaskState`: whether a task is pending, running or told to stop, or how it
+  ended (succeeded, failed, stopped, lost), read from its handle without waiting.
 - `Scope(..., task_type=)`: each task of the scope is an object of a `Task` subclass, so a layer
   built on tasks hands out the task itself with its own state on it.
 - `Task.wait_accepted(timeout, stop=)` and `await task.accepted` wait until a task is placed where

@@ -257,6 +257,7 @@ if __name__ == "__main__":
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; one whose function was not called yet ends as stopped. Returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
+| `t.state` | where the task is, as this handle reads it: a `TaskState` (see below) |
 | `t.detach()` | give up waiting: a failure is logged instead |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
@@ -283,6 +284,14 @@ How a wait ends:
 | was stopped before it returned | raises `StoppedError` |
 | is lost (`t.lost`) | raises `TaskLostError` |
 | is still running after `timeout` | raises `TimeoutError` (`asyncio.wait_for` bounds an `await`) |
+
+`t.state` says where the task is without waiting: `TaskState.PENDING` until it is placed (see
+below), `RUNNING`, `STOPPING` once its stop is set and until it has ended, then how it ended:
+`SUCCEEDED`, `FAILED`, `STOPPED` or `LOST`, the rows of the table above. A function that sees its
+stop and returns has succeeded. A kill reads as a cancel does, `STOPPING`, until the task ends or
+is lost. Each process reads its own handle: a stop set through another process's handle of the
+task, such as the main process cancelling a task a process task's child asked for, shows on this
+one only as the task's end.
 
 A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
@@ -1543,6 +1552,7 @@ turns on the scheduler's decisions alone.
 | `Task` | the handle `spawn()` returns |
 | `Target` | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
+| `TaskState` | where a task is, `Task.state`: `PENDING`, `RUNNING`, `STOPPING`, `SUCCEEDED`, `FAILED`, `STOPPED`, `LOST` |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |

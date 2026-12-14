@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Task.state through a runtime: as each kind of end leaves it, a task not
+placed yet, and a stop set through another process's handle."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+
+import pytest
+
+from appinfra.runtime import (
+    Chan,
+    Runtime,
+    Scheduler,
+    SchedulerPolicy,
+    Scope,
+    Target,
+    TaskKind,
+    TaskState,
+    this_task,
+)
+from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
+from tests.helpers.wait import wait_until
+
+# Seconds a wait may take at most: the failure path
+DUE = 10.0
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    # No test here waits for a kill's loss past its timer: that is the
+    # failure path; a thread task is lost at once
+    runtime = Runtime(quiet_lg(), local_config(kill_timeout=DUE))
+    runtime.start()
+    yield runtime
+    runtime.shutdown(timeout=DUE)
+
+
+# -- what the tasks call: module level, so a child imports them ----------------
+
+
+def held(gate: Chan[None]) -> int:
+    """Wait for the gate, whatever the stop says; then return."""
+    gate.recv(timeout=DUE)
+    return 7
+
+
+def fails() -> None:
+    raise ValueError("no")
+
+
+async def sleeps() -> None:
+    await asyncio.sleep(DUE)
+
+
+def reads_its_handle(gate: Chan[None], ask: Chan[None], said: Chan[str]) -> None:
+    """In a process task: spawn held() through the main runtime, say so, and
+    on each ask send the state its handle here reads."""
+    task = this_task().spawn(held, gate, target=Target.ISOLATED)
+    task.wait_accepted(DUE)
+    said.send(task.state.name, timeout=DUE)
+    ask.recv(timeout=DUE)
+    said.send(task.state.name, timeout=DUE)
+    task.wait(DUE)
+
+
+class TestState:
+    def test_a_task_told_to_stop_stops_when_it_returns(self, rt: Runtime) -> None:
+        """Running until told, stopping until its call has ended: one that
+        returns on its stop has succeeded."""
+        gate: Chan[None] = Chan(None)
+        task = rt.spawn(held, gate)
+        assert task.state is TaskState.RUNNING
+        task.cancel()
+        assert task.state is TaskState.STOPPING
+        gate.send(None)
+        assert task.wait(DUE) == 7
+        assert task.state is TaskState.SUCCEEDED
+
+    def test_one_that_raised_has_failed(self, rt: Runtime) -> None:
+        task = rt.spawn(fails)
+        assert task.join(DUE)
+        assert task.state is TaskState.FAILED
+
+    def test_one_its_stop_ended_is_stopped(self, rt: Runtime) -> None:
+        task = rt.spawn(sleeps)
+        assert task.cancel().join(DUE)
+        assert task.state is TaskState.STOPPED
+
+    def test_one_killed_and_still_running_is_lost(self, rt: Runtime) -> None:
+        gate: Chan[None] = Chan(None)
+        task = rt.spawn(held, gate)
+        try:
+            assert task.kill().join(DUE)
+            assert task.state is TaskState.LOST
+        finally:
+            gate.send(None)
+
+    def test_a_job_no_worker_has_is_pending(self, rt: Runtime) -> None:
+        gate: Chan[None] = Chan(None)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+        first = sched.spawn(held, gate)
+        first.wait_accepted(DUE)
+        second = sched.spawn(held, gate)
+        assert second.state is TaskState.PENDING
+        gate.send(None)
+        second.wait_accepted(DUE)
+        assert second.state is not TaskState.PENDING
+        gate.send(None)
+        assert first.wait(DUE) == second.wait(DUE) == 7
+
+
+def test_a_stop_set_through_another_process_shows_there_as_the_end(
+    rt: Runtime,
+) -> None:
+    """The child's handle is told the end, not the stop the main process set."""
+    gate: Chan[None] = Chan(None)
+    ask: Chan[None] = Chan(None)
+    said: Chan[str] = Chan(None)
+    with Scope(rt, timeout=DUE) as scope:
+        asker = scope.spawn(reads_its_handle, gate, ask, said, target=Target.ISOLATED)
+        assert said.recv(timeout=DUE) == "RUNNING"
+        assert wait_until(lambda: len(scope.tasks) == 2, DUE)
+        (task,) = [held for held in scope.tasks if held != asker]
+        task.cancel()
+        assert task.state is TaskState.STOPPING
+        ask.send(None)
+        assert said.recv(timeout=DUE) == "RUNNING"
+        gate.send(None)
+        assert asker.join(DUE)

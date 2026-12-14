@@ -614,6 +614,7 @@ class TestHandle:
             "kill",
             "alive",
             "lost",
+            "state",
             "detach",
             "kind",
             "process",

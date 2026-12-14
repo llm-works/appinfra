@@ -241,6 +241,19 @@ class TaskKind(enum.Enum):
     PROCESS = "process"
 
 
+class TaskState(enum.Enum):
+    """Where a task is, as the handle read in this process knows it: not
+    placed yet, running, told to stop, or how it ended."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    STOPPED = "stopped"
+    LOST = "lost"
+
+
 @dataclass(frozen=True, slots=True)
 class ProcessDetail:
     """A process task's child as last seen: its pid (None until it has
@@ -459,6 +472,27 @@ class Task:
         Runtime.flush() or shutdown(): it has ended for the runtime, with a
         TaskLostError, and its call is left running."""
         return self._t.lost
+
+    @property
+    def state(self) -> TaskState:
+        """Where the task is, from this handle: a stop set through another
+        process's handle of it shows here only as its end."""
+        t = self._t
+        # Lost before ended: a loss is marked first, then its end reported
+        if t.lost:
+            return TaskState.LOST
+        # The outcome is set before ended is
+        if t.ended:
+            if t.stopped:
+                return TaskState.STOPPED
+            if t.exception is not None:
+                return TaskState.FAILED
+            return TaskState.SUCCEEDED
+        if t.stop.is_set():
+            return TaskState.STOPPING
+        if t.acceptance is None:
+            return TaskState.PENDING
+        return TaskState.RUNNING
 
     @property
     def kind(self) -> TaskKind:

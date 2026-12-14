@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""runtime.Task.state: what the handle's record says of the task."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from appinfra.runtime import Task, TaskState
+
+
+def record(**fields: Any) -> SimpleNamespace:
+    """A task's record, placed and running unless *fields* say otherwise."""
+    stop = MagicMock()
+    stop.is_set.return_value = fields.pop("stop", False)
+    state = {
+        "lost": False,
+        "ended": False,
+        "stopped": False,
+        "exception": None,
+        "acceptance": True,
+    }
+    return SimpleNamespace(stop=stop, **(state | fields))
+
+
+@pytest.mark.parametrize(
+    "fields, state",
+    [
+        ({"acceptance": None}, TaskState.PENDING),
+        ({}, TaskState.RUNNING),
+        ({"stop": True}, TaskState.STOPPING),
+        ({"stop": True, "acceptance": None}, TaskState.STOPPING),
+        ({"ended": True, "stop": True}, TaskState.SUCCEEDED),
+        ({"ended": True, "stop": True, "exception": ValueError()}, TaskState.FAILED),
+        ({"ended": True, "stop": True, "stopped": True}, TaskState.STOPPED),
+        ({"ended": True, "stop": True, "lost": True}, TaskState.LOST),
+        ({"lost": True, "stop": True}, TaskState.LOST),
+    ],
+    ids=[
+        "not placed",
+        "placed",
+        "told to stop",
+        "told to stop before it was placed",
+        "returned",
+        "raised",
+        "stopped",
+        "lost",
+        "lost, its end hooks still running",
+    ],
+)
+def test_the_state_is_read_from_the_record(
+    fields: dict[str, Any], state: TaskState
+) -> None:
+    assert Task._of(MagicMock(), record(**fields)).state is state
