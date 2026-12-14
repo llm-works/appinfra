@@ -19,13 +19,13 @@ from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled, unpickled
+from ..chan.stop import StopSignal
+from ..chan.waits import watched_by
 from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from ..stop import StopSignal
-from ..waits import _watched_by
 from .slot import Slot
 
 
@@ -99,7 +99,7 @@ class _Running:
             if job.id in self._cancelled:
                 self._cancelled.discard(job.id)
                 return None
-            with _watched_by(Slot(functools.partial(self._waits, job.id))):
+            with watched_by(Slot(functools.partial(self._waits, job.id))):
                 task = on._spawn_known(job.asker, *call)
             self._tasks[job.id] = task
             return task
@@ -130,7 +130,7 @@ class _Running:
             ending = contextlib.suppress(RuntimeError)  # the worker is
             # As a task of the worker's, not the job's: this must not wait for
             # the send
-            with _watched_by(None), _asking_as(None), ending:
+            with watched_by(None), _asking_as(None), ending:
                 self._me.spawn(*report, target=Target.LOCAL)
 
     def finish(self, jid: int) -> None:

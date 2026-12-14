@@ -10,8 +10,8 @@ from collections.abc import Callable
 from typing import Any
 
 from . import fork
-from .chan.latest import Latest
-from .chan.waiter import Waiter
+from .latest import Latest
+from .waiter import Waiter
 
 # Taken to make a signal's Latest, by its first wait: one lock for all
 # signals, as a lock costs more than a signal and most are never waited on

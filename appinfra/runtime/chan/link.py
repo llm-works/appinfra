@@ -27,7 +27,7 @@ import socket
 from dataclasses import dataclass
 from typing import Any, Self
 
-from ..io import IO, Conn, OnClose, OnFrame
+from .io import IO, Conn, OnClose, OnFrame
 
 
 @dataclass(frozen=True, slots=True)

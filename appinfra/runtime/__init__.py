@@ -14,6 +14,7 @@ from .chan import Recv as ChanRecv
 from .chan import Reply as ChanReply
 from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
+from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
 from .core.runtime import Runtime, process_context
 from .core.task import (
@@ -46,7 +47,6 @@ from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerLoad
 from .scope import Scope
-from .stop import StopSignal
 
 __all__ = [
     "Chan",

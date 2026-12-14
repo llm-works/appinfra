@@ -27,7 +27,7 @@ import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
+from appinfra.runtime.chan.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
 from appinfra.testing import FakeClock
 from tests.helpers.wait import wait_until
 
@@ -422,7 +422,7 @@ class TestTimers:
         same round; the callback then waits while another thread cancels
         one. Due already, set one by one from off the thread, they could
         run a round apart, in the order set."""
-        fake_clock.patch("appinfra.runtime.io", __name__)
+        fake_clock.patch("appinfra.runtime.chan.io", __name__)
         ran: list[str] = []
         done, set_up, gate = threading.Event(), threading.Event(), threading.Event()
         timers: list[Timer] = []
@@ -448,7 +448,7 @@ class TestTimers:
     ) -> None:
         """Cancelled before it is due: True, and it never runs, the clock past
         it. Cancelled after it ran: False."""
-        fake_clock.patch("appinfra.runtime.io", __name__)
+        fake_clock.patch("appinfra.runtime.chan.io", __name__)
         later_ran, due_ran, probed = (
             threading.Event(),
             threading.Event(),
@@ -607,7 +607,7 @@ class TestTimers:
         """A timer runs once the clock reaches it, and not before: its
         callback records the time it ran, on either clock, however late the
         test thread is."""
-        fake_clock.patch("appinfra.runtime.io", __name__)
+        fake_clock.patch("appinfra.runtime.chan.io", __name__)
         set_up, later_ran = threading.Event(), threading.Event()
         ran_at: list[float] = []
         whens: list[float] = []

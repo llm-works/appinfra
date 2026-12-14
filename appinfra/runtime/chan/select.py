@@ -14,14 +14,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from ..errors import StoppedError
 from .chan import (
     Chan,
     _check_may_wait,
     _check_timeout,
-    _check_valid,
 )
-from .errors import ClosedError
+from .deadline import check_valid
+from .errors import ClosedError, StoppedError
 from .promise import Promise
 from .proxy import _ChanProxy
 from .waiter import (
@@ -117,7 +116,7 @@ async def aselect(
     stop: StopLike | None = None,
 ) -> tuple[int, Any]:
     """select(), awaiting on the loop, where any *timeout* is accepted."""
-    _check_valid(timeout)
+    check_valid(timeout)
     sel = _Select(LoopWaiter(asyncio.get_running_loop()), cases)
     done = sel.start(timeout)
     return done if done is not None else await sel.wait(timeout, stop)

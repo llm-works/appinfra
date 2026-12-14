@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Errors of the runtime."""
+"""Errors of the runtime.
 
+StoppedError is the channels' (chan/errors.py). Task.wait() and ``await task``
+raise it too, for a task its stop ended before it returned; a task that ends
+with it while its own stop is set is stopped, not failed."""
 
-class StoppedError(Exception):
-    """A wait ended because the stop it was given was set.
-
-    Raised by a channel wait given ``stop=``, and by Task.wait() or ``await
-    task`` for a task its stop ended before it returned. A task that ends with
-    it while its own stop is set is stopped, not failed."""
+from .chan.errors import StoppedError as StoppedError
 
 
 class NotRunningError(RuntimeError):

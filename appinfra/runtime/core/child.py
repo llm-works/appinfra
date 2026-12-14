@@ -12,13 +12,12 @@ from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 
 from ...log import Logger
-from .. import fork
-from ..chan import Chan
+from ..chan import Chan, fork
+from ..chan.io import IO
 from ..chan.proxy import homed_elsewhere
+from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
-from ..io import IO
-from ..stop import StopSignal
 from ..waits import _current_watcher
 from .args import (
     _check_has_result,

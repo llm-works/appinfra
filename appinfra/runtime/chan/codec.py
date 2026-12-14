@@ -17,10 +17,10 @@ import threading
 import weakref
 from typing import Any, Protocol
 
-from ..io import MAX_FRAME
 from .chan import _LOCAL_ONLY, Chan
 from .errors import ClosedError
 from .home import Home
+from .io import MAX_FRAME
 from .link import Codec
 from .proxy import Caller, _ChanProxy
 

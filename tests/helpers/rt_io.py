@@ -9,8 +9,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
+from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.waiter import serving_io
-from appinfra.runtime.io import IO
 
 
 class NoControls:

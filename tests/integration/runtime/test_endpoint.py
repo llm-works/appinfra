@@ -18,14 +18,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import Chan
-from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import codec as codec_module
+from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan import waiter as waiter_module
 from appinfra.runtime.chan.endpoint import Endpoint, _answered_soon
+from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.link import link
-from appinfra.runtime.io import IO
-from appinfra.runtime.waits import _watched_by
+from appinfra.runtime.chan.waits import watched_by
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -75,7 +75,7 @@ class TestCall:
         """However long its answer takes."""
         monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
         watching = MagicMock()
-        with _watched_by(watching):
+        with watched_by(watching):
             assert pair.caller.call(pair.object_id, "len", (), None) == 0
             with pytest.raises(TimeoutError):
                 pair.caller.call(pair.object_id, "recv", (), 0)

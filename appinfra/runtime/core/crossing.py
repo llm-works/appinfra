@@ -32,10 +32,10 @@ from ...log.mp.carry import Carried
 from ..chan.endpoint import Controls, Endpoint
 from ..chan.errors import ClosedError
 from ..chan.handing import handing
+from ..chan.io import IO
 from ..chan.link import LinkEnd, link
-from ..io import IO
+from ..chan.stop import StopSignal
 from ..relay import Relay
-from ..stop import StopSignal
 
 # Seconds a run's end waits for the child's records to be handled; past it,
 # their handling goes on, on the relay's thread

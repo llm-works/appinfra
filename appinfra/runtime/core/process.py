@@ -21,13 +21,13 @@ from ...log import Logger, LoggerFactory
 from ...log.mp.carry import Carried
 from ..chan.codec import MAX_PAYLOAD
 from ..chan.errors import ClosedError
+from ..chan.io import IO
+from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
-from ..io import IO
 from ..relay import Relay
 from ..scope import Scope
-from ..stop import StopSignal
 from .args import _makes_coroutine
 from .child import Asker, _asking_as
 from .crossing import (

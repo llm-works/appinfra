@@ -24,10 +24,10 @@ from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import _UnsendableError
 from ..chan.codec import MAX_CALL
+from ..chan.io import IO
 from ..chan.link import describe
+from ..chan.stop import StopSignal
 from ..chan.waiter import Outcome, Waiter, on_io
-from ..io import IO
-from ..stop import StopSignal
 from .args import _makes_coroutine
 from .crossing import Answer, ask, child_endpoint, child_link_ended
 from .delivery import Delivery

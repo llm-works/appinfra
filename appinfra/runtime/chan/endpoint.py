@@ -4,7 +4,7 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-The endpoint has no thread: rt-io (runtime/io.py) handles the other side's
+The endpoint has no thread: rt-io (io.py) handles the other side's
 frames in order, and sends this side's in the order posted."""
 
 from __future__ import annotations
@@ -20,11 +20,10 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from ...log import Logger
-from ..errors import StoppedError
-from ..io import IO, Conn
 from .codec import LinkCodec
-from .errors import ClosedError
+from .errors import ClosedError, StoppedError
 from .home import Home
+from .io import IO, Conn
 from .link import Call, Cancel, LinkEnd, Release, Result, Return, Taken, describe
 from .pending import Decoded, Pending
 from .waiter import (

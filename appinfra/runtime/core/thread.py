@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
-from ..stop import StopSignal
+from ..chan.stop import StopSignal
 from .task import TaskKind, _label, _Task
 
 

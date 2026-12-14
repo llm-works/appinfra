@@ -24,6 +24,7 @@ import pytest
 from appinfra.runtime import Chan, Runtime, Target
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan.home import Home
+from appinfra.runtime.chan.io import IO, Conn
 from appinfra.runtime.chan.link import (
     Call,
     Cancel,
@@ -35,7 +36,6 @@ from appinfra.runtime.chan.link import (
     Taken,
     link,
 )
-from appinfra.runtime.io import IO, Conn
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import running_io
 from tests.helpers.runtime import local_config

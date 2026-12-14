@@ -19,11 +19,11 @@ from collections.abc import Callable
 from typing import Any
 
 from ..chan import Chan, ClosedError, Latest
+from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..core.runtime import Runtime
 from ..core.task import Spawner, SpawnsFor, Target, Task, TaskDone, this_task
 from ..errors import StoppedError, TaskLostError
-from ..stop import StopSignal
 from .dispatcher import Dispatcher
 from .job import STOPPED, SUBMIT, Settles, _Job
 from .policy import Lane, Load, Policy

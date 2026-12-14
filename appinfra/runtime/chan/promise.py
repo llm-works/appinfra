@@ -23,7 +23,8 @@ import asyncio
 from collections.abc import Generator
 from typing import Any, Generic, TypeVar, cast
 
-from .chan import _UNSET, Chan, _check_valid, _KeepingChan, _UnsendableError
+from .chan import _UNSET, Chan, _KeepingChan, _UnsendableError
+from .deadline import check_valid
 from .link import describe
 from .waiter import StopLike
 
@@ -95,7 +96,7 @@ class Promise(Generic[T]):
             RuntimeError: If the wait would block an event loop: ``await
                 promise`` is for there.
         """
-        _check_valid(timeout)
+        check_valid(timeout)
         if self._outcome is _UNSET:
             self._outcome = self._received(timeout, stop)
         return self._unpack()

@@ -22,10 +22,10 @@ from typing import Any, ClassVar, Literal, Protocol, final, runtime_checkable
 
 from ...log import Logger
 from ..chan import Chan, Promise
-from ..chan.chan import _check_valid
+from ..chan.deadline import check_valid
+from ..chan.stop import StopSignal
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
-from ..stop import StopSignal
 from .gate import ungated
 
 
@@ -359,7 +359,7 @@ class Task:
             TaskLostError: If the task is lost: see lost.
             BaseException: Whatever the task's function raised.
         """
-        _check_valid(timeout)
+        check_valid(timeout)
         return self._rt._wait(self._t, timeout)
 
     def __await__(self) -> Generator[Any, None, Any]:
@@ -384,7 +384,7 @@ class Task:
             StoppedError: If *stop* is set while waiting; the task runs on.
                 A *timeout* of 0 waits for nothing, so never raises it.
         """
-        _check_valid(timeout)
+        check_valid(timeout)
         return self._rt._join(self._t, timeout, stop)
 
     async def ajoin(self, timeout: float | None = None) -> bool:
@@ -393,7 +393,7 @@ class Task:
         Raises:
             RuntimeError: If the task awaits its own end.
         """
-        _check_valid(timeout)
+        check_valid(timeout)
         return await self._rt._ajoin(self._t, timeout)
 
     def wait_accepted(
@@ -415,7 +415,7 @@ class Task:
                 task.accepted`` is for there.
             BaseException: What the task failed with, if it never was placed.
         """
-        _check_valid(timeout)
+        check_valid(timeout)
         if self._t.is_accepted():
             return
         # Before anything is registered: neither refusal leaves a callback

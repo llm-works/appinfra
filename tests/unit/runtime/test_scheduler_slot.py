@@ -6,8 +6,8 @@ again."""
 
 from __future__ import annotations
 
+from appinfra.runtime.chan.waits import wait_of
 from appinfra.runtime.scheduler.slot import Slot
-from appinfra.runtime.waits import _wait_of
 
 
 def told() -> tuple[Slot, list[bool]]:
@@ -19,7 +19,7 @@ def told() -> tuple[Slot, list[bool]]:
 class TestSlot:
     def test_a_wait_with_no_task_spawned_keeps_it(self) -> None:
         slot, says = told()
-        with _wait_of(slot):
+        with wait_of(slot):
             pass
         assert says == []
 
@@ -32,7 +32,7 @@ class TestSlot:
     def test_a_wait_gives_it_back_until_the_wait_ends(self) -> None:
         slot, says = told()
         slot.task_spawned()
-        with _wait_of(slot):
+        with wait_of(slot):
             assert says == [True]
         assert says == [True, False]
 
@@ -40,7 +40,7 @@ class TestSlot:
         slot, says = told()
         slot.task_spawned()
         slot.task_spawned()
-        with _wait_of(slot):
+        with wait_of(slot):
             slot.task_ended()
             assert says == [True]
             slot.task_ended()
@@ -50,7 +50,7 @@ class TestSlot:
     def test_a_task_spawned_during_the_wait_gives_it_back(self) -> None:
         """By another task of the job's worker."""
         slot, says = told()
-        with _wait_of(slot):
+        with wait_of(slot):
             assert says == []
             slot.task_spawned()
             assert says == [True]
@@ -58,8 +58,8 @@ class TestSlot:
     def test_waits_at_once_give_it_back_until_the_last_ends(self) -> None:
         slot, says = told()
         slot.task_spawned()
-        with _wait_of(slot):
-            with _wait_of(slot):
+        with wait_of(slot):
+            with wait_of(slot):
                 pass
             assert says == [True]
         assert says == [True, False]

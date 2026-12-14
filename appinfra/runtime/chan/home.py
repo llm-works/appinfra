@@ -19,9 +19,10 @@ from dataclasses import replace
 from typing import Any
 
 from ...log import Logger
-from ..io import IO, Timer
-from .chan import Chan, _check_valid
+from .chan import Chan
+from .deadline import check_valid
 from .errors import ClosedError
+from .io import IO, Timer
 from .link import Call, Cancel, Codec, Release, Result, Return, Taken, describe
 from .proxy import _ChanProxy
 from .relay import Relays
@@ -147,7 +148,7 @@ class Home:
     def _run(self, call: Call) -> None:
         """Run *call* on its Chan, answered at once or parked: here, or across
         the link the Chan is a proxy of."""
-        _check_valid(call.timeout)  # as the Chan's own calls, before anything
+        check_valid(call.timeout)  # as the Chan's own calls, before anything
         args = self._codec.decode(call.args)
         chan = self.exported(call.object_id)
         if chan is None:
