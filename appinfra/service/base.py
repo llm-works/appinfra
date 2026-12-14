@@ -15,7 +15,7 @@ from ..runtime import Promise, StopSignal
 class Service(ABC):
     """Base class for service definitions: what to run.
 
-    A Services runs setup(), run() and teardown() in turn, as one task. The
+    A Services runs setup(), run() and finalize() in turn, as one task. The
     service is ready once it calls ready(); one that does not announce it
     (announces_ready False) is ready as run() is called.
     """
@@ -53,7 +53,7 @@ class Service(ABC):
     def setup(self) -> None:
         """Initialize the service before run(); raise to abort the start."""
 
-    def teardown(self) -> None:
+    def finalize(self) -> None:
         """Clean up once run() has ended, however it ended."""
 
     def ready(self) -> None:
@@ -69,10 +69,10 @@ class Service(ABC):
 
 
 class AsyncService(Service):
-    """Service whose setup(), run() and teardown() are coroutines, run as a task
+    """Service whose setup(), run() and finalize() are coroutines, run as a task
     on an event loop.
 
-    Stopping it cancels setup() or run(), not teardown(). None of them may block
+    Stopping it cancels setup() or run(), not finalize(). None of them may block
     without awaiting.
     """
 
@@ -85,7 +85,7 @@ class AsyncService(Service):
     async def setup(self) -> None:  # type: ignore[override]
         """Initialize the service before run(); raise to abort the start."""
 
-    async def teardown(self) -> None:  # type: ignore[override]
+    async def finalize(self) -> None:  # type: ignore[override]
         """Clean up once run() has ended, however it ended."""
 
 

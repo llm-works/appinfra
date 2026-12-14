@@ -18,12 +18,12 @@ DUE = 30.0
 
 
 class Probe(Service):
-    """Reports "<step>" on *steps* for setup, ready, run and teardown.
+    """Reports "<step>" on *steps* for setup, ready, run and finalize.
 
     *value*: what run() returns, or raises if an exception. *park*: run() waits
     for its stop first. *announces*: it calls ready() itself, as run() begins.
     *never_ready*: it announces readiness, and never does. *setup_waits*: setup()
-    waits for its stop. *setup_error*, *teardown_error*: raised there. *dies_in*:
+    waits for its stop. *setup_error*, *finalize_error*: raised there. *dies_in*:
     "setup" or "run", which ends its worker's process; in run(), once a value
     comes on *go*.
     """
@@ -40,7 +40,7 @@ class Probe(Service):
         never_ready: bool = False,
         setup_waits: bool = False,
         setup_error: BaseException | None = None,
-        teardown_error: BaseException | None = None,
+        finalize_error: BaseException | None = None,
         dies_in: str | None = None,
         go: Chan[None] | None = None,
     ) -> None:
@@ -50,7 +50,7 @@ class Probe(Service):
         self.announces_ready = announces or never_ready  # type: ignore[misc]
         self._never_ready = never_ready
         self._setup_waits, self._setup_error = setup_waits, setup_error
-        self._teardown_error, self._dies_in, self._go = teardown_error, dies_in, go
+        self._finalize_error, self._dies_in, self._go = finalize_error, dies_in, go
 
     @property
     def name(self) -> str:
@@ -80,10 +80,10 @@ class Probe(Service):
             raise self._value
         return self._value
 
-    def teardown(self) -> None:
-        self._steps.send("teardown", timeout=DUE)
-        if self._teardown_error is not None:
-            raise self._teardown_error
+    def finalize(self) -> None:
+        self._steps.send("finalize", timeout=DUE)
+        if self._finalize_error is not None:
+            raise self._finalize_error
 
 
 class AsyncProbe(AsyncService):
@@ -104,8 +104,8 @@ class AsyncProbe(AsyncService):
         await self.stopping.stopped()
         return self._value
 
-    async def teardown(self) -> None:
-        await self._steps.asend("teardown")
+    async def finalize(self) -> None:
+        await self._steps.asend("finalize")
 
 
 class Ticks(ScheduledService):

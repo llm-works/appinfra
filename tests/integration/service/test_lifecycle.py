@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """A service's task on a Scheduler's process workers: setup(), run(),
-teardown(), and its readiness."""
+finalize(), and its readiness."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def recv_all(steps: Chan[str], count: int) -> list[str]:
     return [steps.recv(timeout=DUE) for _ in range(count)]
 
 
-def test_a_service_runs_until_stopped_then_tears_down(
+def test_a_service_runs_until_stopped_then_finalizes(
     scope: Scope[ServiceTask], lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
@@ -67,7 +67,7 @@ def test_a_service_runs_until_stopped_then_tears_down(
     assert task.name == "svc" and task.state is TaskState.RUNNING
     task.cancel()
     assert task.wait(DUE) == 7
-    assert steps.recv(timeout=DUE) == "teardown"
+    assert steps.recv(timeout=DUE) == "finalize"
 
 
 def test_one_that_announces_is_ready_once_it_says_so(
@@ -92,10 +92,10 @@ def test_one_stopped_during_setup_never_runs(
     assert task.state is TaskState.STOPPED
     with pytest.raises(NotReadyError):
         task.wait_ready(DUE)
-    assert steps.recv(timeout=DUE) == "teardown"  # setup() returned
+    assert steps.recv(timeout=DUE) == "finalize"  # setup() returned
 
 
-def test_a_failed_setup_fails_the_task_and_skips_the_teardown(
+def test_a_failed_setup_fails_the_task_and_skips_the_finalize(
     scope: Scope[ServiceTask], lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
@@ -120,14 +120,14 @@ def test_a_run_that_fails_before_it_is_ready_fails_its_readiness(
     with pytest.raises(NotReadyError) as raised:
         task.wait_ready(DUE)
     assert isinstance(raised.value.__cause__, ValueError)
-    assert recv_all(steps, 3) == ["setup", "run", "teardown"]
+    assert recv_all(steps, 3) == ["setup", "run", "finalize"]
 
 
-def test_a_failed_teardown_leaves_the_outcome(
+def test_a_failed_finalize_leaves_the_outcome(
     scope: Scope[ServiceTask], lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, Probe(lg, "svc", steps, value=3, teardown_error=OSError()))
+    task = started(scope, Probe(lg, "svc", steps, value=3, finalize_error=OSError()))
     assert task.wait(DUE) == 3
     assert task.state is TaskState.SUCCEEDED
 
@@ -142,7 +142,7 @@ def test_an_async_service_runs_on_the_loop(
     task.cancel()
     assert task.join(DUE)
     assert task.state is TaskState.STOPPED
-    assert steps.recv(timeout=DUE) == "teardown"
+    assert steps.recv(timeout=DUE) == "finalize"
 
 
 def test_a_scheduled_service_ticks_until_stopped(

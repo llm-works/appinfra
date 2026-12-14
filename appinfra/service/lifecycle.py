@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A service's lifecycle as its task's function: setup(), run(), teardown()."""
+"""A service's lifecycle as its task's function: setup(), run(), finalize()."""
 
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ def run_sync(service: Service, readiness: Promise[None]) -> Any:
             _started(service)
             return service.run()
         finally:
-            with _tearing_down(service):
-                service.teardown()
+            with _finalizing(service):
+                service.finalize()
     except BaseException as e:
         error = e
         raise
@@ -46,8 +46,8 @@ async def run_async(service: AsyncService, readiness: Promise[None]) -> Any:
             _started(service)
             return await service.run()
         finally:
-            with _tearing_down(service):
-                await service.teardown()
+            with _finalizing(service):
+                await service.finalize()
     except BaseException as e:
         error = e
         raise
@@ -85,13 +85,13 @@ def _started(service: Service) -> None:
 
 
 @contextlib.contextmanager
-def _tearing_down(service: Service) -> Iterator[None]:
-    """Around teardown(): its failure is logged, and the run's outcome stands."""
+def _finalizing(service: Service) -> Iterator[None]:
+    """Around finalize(): its failure is logged, and the run's outcome stands."""
     try:
         yield
     except Exception as e:
         extra = {"service": service.name, "exception": e}
-        service.lg.warning("teardown failed", extra=extra)
+        service.lg.warning("finalize failed", extra=extra)
 
 
 def _end_readiness(

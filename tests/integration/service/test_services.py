@@ -63,7 +63,7 @@ def test_a_stop_of_the_services_stops_each_service(
     services.cancel()
     assert services.wait(DUE) is None
     assert not task.alive()
-    assert [steps.recv(timeout=DUE) for _ in range(3)] == ["setup", "run", "teardown"]
+    assert [steps.recv(timeout=DUE) for _ in range(3)] == ["setup", "run", "finalize"]
     with pytest.raises(RuntimeError):
         services.spawn(Probe(lg, "late", steps))
 
