@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""The side of a run's link a task runs on, for its handle on the other side
+(handle.py): a task the main runtime spawns for a child (remote.py), or one a
+child spawns in a Scope of the main process (joined.py)."""
+
+from __future__ import annotations
+
+import functools
+import threading
+
+from ....log import Logger
+from ...chan.codec import MAX_PAYLOAD
+from ...chan.waiter import on_io
+from ..ends import bounded, trace_of
+from ..task import Task, TaskDone
+from .controls import LinkSide
+from .frames import TaskEnd, TaskFrame, TaskStop, unknown
+from .handle import CANCEL, KILL, Told, not_told
+
+
+class Runner:
+    """The side of a run's link a task runs on: it stops the task as its
+    handle on the other side asks (TaskStop), and tells that handle how the
+    task ended (TaskEnd): its loss first, then how its call ended, the
+    error's traceback sent apart. With *outcome* False, only whether its stop
+    ended it. *owned*, the task is cancelled once the link ends. A stop asked
+    before the task is followed is kept for it."""
+
+    __slots__ = (
+        "_lg",
+        "_key",
+        "_side",
+        "_outcome",
+        "_owned",
+        "_lock",
+        "_task",
+        "_level",
+    )
+
+    def __init__(
+        self, lg: Logger, key: int, side: LinkSide, *, outcome: bool, owned: bool
+    ) -> None:
+        self._lg, self._key, self._side = lg, key, side
+        self._outcome, self._owned = outcome, owned
+        self._lock = threading.Lock()  # guards _task and _level
+        self._task: Task | None = None  # once followed
+        self._level = 0  # the hardest stop asked before it was followed
+
+    def register(self) -> bool:
+        """Have the handle's frames reach this runner; False once the link
+        has ended."""
+        return self._side.receivers.add(self._key, self)
+
+    def unregister(self) -> None:
+        """Have no more frames reach it."""
+        self._side.receivers.remove(self._key)
+
+    @on_io
+    def control(self, frame: TaskFrame) -> None:
+        """rt-io: the handle asked a stop."""
+        if not isinstance(frame, TaskStop):
+            raise unknown(frame)
+        self.stop_at(frame.level)
+
+    def link_ended(self) -> None:
+        """The link ended: an owned task is cancelled, posted, so that what
+        the cancel raises stops no other's; any other runs on."""
+        if self._owned:
+            self._side.io.call_soon(functools.partial(self.stop_at, CANCEL))
+
+    @on_io
+    def stop_at(self, level: int) -> None:
+        """rt-io: stop the task at *level*, a cancel or a kill; once it is
+        followed, if it is not yet."""
+        with self._lock:
+            task = self._task
+            if task is None:
+                self._level = max(self._level, level)
+                return
+        stop(task, level)
+
+    def follow(self, task: Task) -> None:
+        """*task* runs: stop it as asked, a stop asked before included, and
+        tell its handle how it ends."""
+        with self._lock:
+            self._task, level = task, self._level
+        if level:
+            self._side.io.call_soon(functools.partial(stop, task, level))
+        # Before its end is told: the return of one lost is never missed
+        task._when_returned(functools.partial(self._returned, task))
+        task._on_end(functools.partial(self._ended, task))
+
+    def refused(self, error: BaseException) -> None:
+        """The task was never spawned, as *error* says: tell its handle."""
+        self._tell((None, error, False), None)
+
+    def _ended(self, task: Task, end: TaskDone) -> None:
+        """The task ended, or is lost, on any thread: no stop reaches it any
+        more, and its handle is told of a loss."""
+        self.unregister()
+        if task.lost:
+            self._tell(None, None)
+
+    def _returned(self, task: Task) -> None:
+        """The task's call ended, on any thread, lost before or not: tell its
+        handle how, the error as it is here, its traceback apart; without
+        *outcome*, only whether its stop ended it."""
+        t = task._t
+        if t.lost:  # set before this runs: the handle hears of the loss first
+            self._tell(None, None)
+        if not self._outcome:
+            self._tell((None, None, t.stopped), None)
+            return
+        error = t.exception
+        trace = None if error is None else trace_of(error)
+        self._tell((t.result, error, t.stopped), trace)
+
+    def _tell(self, told: Told, trace: str | None) -> None:
+        """Tell the handle *told*, with its error's *trace*; dropped once the
+        link has ended. One that does not encode is logged, and told as a
+        failure that says so."""
+        endpoint = self._side.endpoint
+        try:
+            data = endpoint.encode(told)
+        except Exception as e:
+            self._lg.warning(
+                "task end cannot be sent to the process that asked for it",
+                extra={"task_id": self._key, "exception": e},
+            )
+            data, trace = endpoint.encode(not_told(e)), None
+        if trace is not None:  # one frame: the room the end leaves, 4 bytes a character
+            trace = bounded(trace, (MAX_PAYLOAD - len(data)) // 4)
+        # Dropped once the link has ended: what it handed, its home drops too
+        self._side.send(TaskEnd(self._key, data, trace))
+
+
+@on_io
+def stop(task: Task, level: int) -> None:
+    """rt-io: stop *task* as its handle asked: a cancel, or a kill."""
+    if level >= KILL:
+        task.kill()
+    else:
+        task.cancel()

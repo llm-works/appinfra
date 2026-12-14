@@ -23,7 +23,8 @@ from ..sent import InScope
 from ..task import Task, TaskDone, TaskKind
 from .controls import Answer, Crossing, ask, child_side, tell
 from .frames import TaskEnd, TaskFrame, TaskStop, TaskUnspawned, unknown
-from .remote import _CANCEL, Handles, Runner, _Handle
+from .handle import CANCEL, Handle, Handles
+from .runner import Runner
 
 # The ask a joined task's request travels as: handled in order, before the
 # link ends
@@ -44,7 +45,7 @@ class Join:
     done: Chan[TaskDone] | None
 
 
-class JoinedTask(_Handle):
+class JoinedTask(Handle):
     """In the main process: the handle of a task a child spawned itself, in a
     Scope here (Joined). It ends as that task does, or with the child; its
     outcome is told only on a done it was given, never by the handle."""
@@ -145,7 +146,7 @@ class Joined:
                 "task stopped: its scope cannot hold it",
                 extra={"task_id": self._key, "error": answer.error},
             )
-            self._runner.stop_at(_CANCEL)
+            self._runner.stop_at(CANCEL)
 
     def follow(self, task: Task) -> None:
         """*task* was spawned: run it for its handle."""

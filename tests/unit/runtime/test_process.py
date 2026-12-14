@@ -187,6 +187,15 @@ class TestPayload:
         _, failure, _ = pickle.loads(payload)
         assert failure.__notes__[-1].endswith("more characters]")
 
+    def test_an_error_that_takes_no_note_still_sends_its_trace(self) -> None:
+        """Its __notes__ is no list, so the traceback is not added to it; the
+        outcome does not pickle: the RuntimeError in its place carries it."""
+        error = ValueError("boom")
+        error.__notes__ = ("set by hand",)  # type: ignore[assignment]
+        payload = _payload(MagicMock(), self.ended(FailsToPickle("x"), error))
+        _, failure, _ = pickle.loads(payload)
+        assert failure.__notes__[-1].startswith("Traceback in the process of task 7")
+
     def test_a_note_within_bounds_is_kept_whole(self) -> None:
         """A result past the limit, a small error: its note goes over as it
         is."""

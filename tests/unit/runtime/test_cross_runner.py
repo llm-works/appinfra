@@ -10,9 +10,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from unittest.mock import MagicMock
 
+import pytest
+
+from appinfra.runtime.core.cross import runner as runner_module
 from appinfra.runtime.core.cross.controls import LinkSide
-from appinfra.runtime.core.cross.frames import Receivers, TaskFrame, TaskStop
-from appinfra.runtime.core.cross.remote import _CANCEL, _KILL, Runner
+from appinfra.runtime.core.cross.frames import Receivers, TaskEnd, TaskFrame, TaskStop
+from appinfra.runtime.core.cross.handle import CANCEL, KILL
+from appinfra.runtime.core.cross.runner import Runner
 from tests.helpers.rt_io import as_rt_io
 
 
@@ -45,7 +49,7 @@ class TestAStopBeforeTheTaskIsFollowed:
         side, task = Side(), MagicMock()
         runner = runner_on(side)
         with as_rt_io():
-            runner.stop_at(_CANCEL)
+            runner.stop_at(CANCEL)
         runner.follow(task)
         task.cancel.assert_not_called()  # posted, not called by follow()
         side.run_posted()
@@ -55,7 +59,7 @@ class TestAStopBeforeTheTaskIsFollowed:
         side, task = Side(), MagicMock()
         runner = runner_on(side)
         with as_rt_io():
-            for level in (_CANCEL, _KILL, _CANCEL):
+            for level in (CANCEL, KILL, CANCEL):
                 runner.stop_at(level)
         runner.follow(task)
         side.run_posted()
@@ -67,7 +71,7 @@ class TestAStopBeforeTheTaskIsFollowed:
         runner = runner_on(side)
         assert runner.register()
         with as_rt_io():
-            side.receivers.control(TaskStop(7, _KILL))
+            side.receivers.control(TaskStop(7, KILL))
         runner.follow(task)
         side.run_posted()
         task.kill.assert_called_once_with()
@@ -79,7 +83,7 @@ class TestAStopOnceTheTaskIsFollowed:
         runner = runner_on(side)
         runner.follow(task)
         with as_rt_io():
-            runner.stop_at(_CANCEL)
+            runner.stop_at(CANCEL)
         task.cancel.assert_called_once_with()
         assert side.posted == []
 
@@ -110,3 +114,33 @@ class TestARunnerOnceTheLinkHasEnded:
         side.run_posted()
         task.cancel.assert_not_called()
         task.kill.assert_not_called()
+
+
+def failed_with_a_long_trace() -> MagicMock:
+    """A task, followed, whose call raised an error with a long traceback."""
+    try:
+        raise ValueError("m" * 2000)
+    except ValueError as e:
+        error = e
+    task = MagicMock()
+    task._t.lost, task._t.stopped = False, False
+    task._t.result, task._t.exception = None, error
+    return task
+
+
+class TestATaskEnd:
+    def test_its_trace_is_cut_to_the_room_its_end_leaves(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The trace travels next to the encoded end, in one frame: what does
+        not fit is cut, never the whole end dropped."""
+        monkeypatch.setattr(runner_module, "MAX_PAYLOAD", 4000)
+        side, task = Side(), failed_with_a_long_trace()
+        side.link.endpoint.encode.return_value = b"x" * 3000
+        runner_on(side).follow(task)
+        [returned] = task._when_returned.call_args.args
+        returned()
+        [end] = side.sent
+        assert isinstance(end, TaskEnd) and end.trace is not None
+        assert len(end.data) + len(end.trace.encode()) <= 4000
+        assert end.trace.endswith("more characters]")

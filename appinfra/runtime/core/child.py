@@ -255,7 +255,7 @@ class _InChildRuntime(_Runtime):
         if not isinstance(fn, Packed):
             call = (task_id, name, fn, args, stop, target, derive_lg)
             return super()._task_for(*call, spawner)
-        return self._handles.task(task_id, stop, name, fn, target, derive_lg)
+        return RemoteTask.of(self._handles, task_id, stop, name, fn, target, derive_lg)
 
     def _kill(self, t: _Task) -> None:
         """_Runtime._kill(); a remote task is killed, and lost, by the main

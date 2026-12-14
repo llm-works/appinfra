@@ -29,7 +29,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_args
 
 from ....log import Logger
 from ....log.mp.carry import Carried
@@ -44,6 +44,7 @@ from .frames import (
     Receivers,
     TaskAccepted,
     TaskEnd,
+    TaskFrame,
     TaskStop,
     TaskUnspawned,
     unknown,
@@ -97,6 +98,11 @@ ToChild = Stop | Answer | TaskStop | TaskEnd | TaskAccepted
 ToParent = Report | Log | Ask | TaskStop | TaskEnd | TaskUnspawned
 
 
+def _task_frames(frames: Any) -> tuple[type[TaskFrame], ...]:
+    """The Task frames of the union *frames*: what a side's Receivers takes."""
+    return tuple(f for f in get_args(frames) if issubclass(f, TaskFrame))
+
+
 @dataclass(frozen=True, slots=True)
 class Linked:
     """What the child gets of its run: its end of the link, and the logger
@@ -113,8 +119,8 @@ class Linked:
 @dataclass(frozen=True, slots=True)
 class LinkSide:
     """One side of a run's link, as the tasks on it use it: its rt-io, its
-    endpoint, what sends a task's end (ClosedError once the link has ended,
-    if it tells), and its receivers of the other side's Task frames."""
+    endpoint, what sends a task's end (dropped once the link has ended, never
+    raising), and its receivers of the other side's Task frames."""
 
     io: IO
     endpoint: Endpoint
@@ -137,7 +143,7 @@ class Crossing:
         self.linked = Linked(far, self._carried)
         # The handles here of the child's own tasks, and the tasks it asked
         # for, which its frames reach
-        self.receivers = Receivers((TaskStop, TaskEnd, TaskUnspawned))
+        self.receivers = Receivers(_task_frames(ToParent))
         # Sends drop frames once the link has ended, never raising
         self.side = LinkSide(io, self.endpoint, self.send, self.receivers)
 
@@ -284,7 +290,7 @@ class _ChildControls:
         self._ended = False
         # The child's tasks the parent holds handles of, and the handles of
         # those the parent runs for it, which the parent's frames reach
-        self.receivers = Receivers((TaskStop, TaskEnd, TaskAccepted))
+        self.receivers = Receivers(_task_frames(ToChild))
 
     def control(self, frame: object) -> None:
         """Stop the task on a Stop; hand an Answer to its Ask's function, a
@@ -421,7 +427,13 @@ def child_receivers() -> Receivers:
 
 def child_side() -> LinkSide:
     """In the child, its link open: its side of the link, which tells."""
-    return LinkSide(child_io(), child_endpoint(), tell, child_receivers())
+    return LinkSide(child_io(), child_endpoint(), _tell_end, child_receivers())
+
+
+def _tell_end(end: TaskEnd) -> None:
+    """In the child: tell the parent *end*; dropped once the link has ended."""
+    with contextlib.suppress(ClosedError):
+        tell(end)
 
 
 def child_endpoint() -> Endpoint:

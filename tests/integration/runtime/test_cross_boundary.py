@@ -29,7 +29,10 @@ CHAN_HOOKS = frozenset({"_offer", "_feed", "_undeliverable"})
 TASK_MODEL = frozenset({"args", "delivery", "ends", "sent", "task"})
 
 # controls.py's senders typed by direction: Crossing.send, _to_parent
-TYPED_SENDERS = frozenset({"send", "_to_parent"})
+TYPED_SENDERS = frozenset({"Crossing.send", "_to_parent"})
+
+# A raw send in Crossing.send, for the self-tests
+_IN_CROSSING = "class Crossing:\n    def send(self, f):\n        e.send_control(f)\n"
 CHAN_DIR = ROOT / "runtime" / "chan"
 
 
@@ -152,31 +155,39 @@ def test_cross_calls_no_hook_of_a_chan() -> None:
 
 
 def _raw_sends(source: str, typed: frozenset[str]) -> list[int]:
-    """Lines of *source* that call send_control outside the functions named
-    *typed*."""
-    tree = ast.parse(source)
-    inside = {
-        id(node)
-        for fn in ast.walk(tree)
-        if isinstance(fn, ast.FunctionDef) and fn.name in typed
-        for node in ast.walk(fn)
-    }
-    return [
-        node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute)
-        and node.attr == "send_control"
-        and id(node) not in inside
-    ]
+    """Lines of *source* that call send_control outside the functions whose
+    qualified names (Class.method) are *typed*."""
+    lines: list[int] = []
+    _walk_sends(ast.parse(source), "", typed, lines)
+    return sorted(lines)
+
+
+def _walk_sends(
+    node: ast.AST, scope: str, typed: frozenset[str], lines: list[int]
+) -> None:
+    """Add to *lines* each send_control under *node*, in *scope*, outside *typed*."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = f"{scope}.{child.name}" if scope else child.name
+            if name not in typed:
+                _walk_sends(child, name, typed, lines)
+        elif isinstance(child, ast.Attribute) and child.attr == "send_control":
+            lines.append(child.lineno)
+            _walk_sends(child, scope, typed, lines)
+        else:
+            _walk_sends(child, scope, typed, lines)
 
 
 @pytest.mark.parametrize(
     ("source", "typed", "lines"),
     [
-        ("def send(f):\n    e.send_control(f)\n", TYPED_SENDERS, []),
+        (_IN_CROSSING, TYPED_SENDERS, []),
+        ("def _to_parent(e, f):\n    e.send_control(f)\n", TYPED_SENDERS, []),
         ("def stop():\n    e.send_control(f)\n", TYPED_SENDERS, [2]),
         ("e.send_control(f)\n", TYPED_SENDERS, [1]),
-        ("def send(f):\n    e.send_control(f)\n", frozenset(), [2]),
+        (_IN_CROSSING, frozenset(), [3]),
+        (_IN_CROSSING.replace("Crossing", "Other"), TYPED_SENDERS, [3]),
+        ("def send(f):\n    e.send_control(f)\n", TYPED_SENDERS, [2]),
     ],
 )
 def test_a_raw_send_is_told_by_its_function(

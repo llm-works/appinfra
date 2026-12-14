@@ -22,7 +22,7 @@ from ..chan.link import describe
 from ..chan.stop import StopSignal
 from ..chan.waits import watched_by
 from ..core.child import Asker, _asking_as, _InChildRuntime
-from ..core.ends import UNNOTED, _late, add_trace, not_sent, trace_of
+from ..core.ends import _late, add_trace, log_unnoted, not_sent, trace_of
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
@@ -520,6 +520,8 @@ def _noted(error: BaseException | None) -> BaseException | None:
     """*error* with the worker's traceback added as a note."""
     if error is None or error.__traceback__ is None:
         return error
-    if add_trace(error, "the worker", trace_of(error)) is None:
-        this_task().lg.warning(UNNOTED, extra={"where": "the worker"})
+    _, refused = add_trace(error, "the worker", trace_of(error))
+    if refused is not None:  # the task, looked up only then
+        me = this_task()
+        log_unnoted(me.lg, refused, me.id, "the worker")
     return error

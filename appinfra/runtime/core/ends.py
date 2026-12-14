@@ -29,33 +29,50 @@ def trace_of(error: BaseException) -> str:
     return "".join(traceback.format_exception(error))
 
 
+def bounded(text: str, limit: int) -> str:
+    """*text*, cut to *limit* characters if longer, saying how many went."""
+    limit = max(limit, 0)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n[... {len(text) - limit} more characters]"
+
+
 def in_process_of(task_id: int) -> str:
     """Where task *task_id*'s error was raised, for note_trace()."""
     return f"the process of task {task_id}"
 
 
-def add_trace(error: BaseException, where: str, trace: str) -> str | None:
+def add_trace(
+    error: BaseException, where: str, trace: str
+) -> tuple[str, TypeError | None]:
     """Add *trace*, of *error* as raised in *where*, to *error* as a note: it
-    crosses to another process without its traceback. The note added; None if
-    *error* takes none, its __notes__ not a list."""
+    crosses to another process without its traceback. The note, and the
+    TypeError add_note() raised if *error* took none, its __notes__ no list."""
     note = f"Traceback in {where}:\n{trace}"
     try:
         error.add_note(note)
-    except TypeError:
-        return None
+    except TypeError as e:
+        return note, e
+    return note, None
+
+
+def note_trace(
+    lg: Logger, error: BaseException, task_id: int, where: str, trace: str
+) -> str:
+    """add_trace(), for task *task_id*, logged if *error* takes no note; the
+    note either way."""
+    note, refused = add_trace(error, where, trace)
+    if refused is not None:
+        log_unnoted(lg, refused, task_id, where)
     return note
 
 
-def note_trace(lg: Logger, error: BaseException, where: str, trace: str) -> str | None:
-    """add_trace(), logged if *error* takes no note."""
-    note = add_trace(error, where, trace)
-    if note is None:
-        lg.warning(UNNOTED, extra={"where": where})
-    return note
-
-
-# Logged when an error crossing to another process takes no traceback note
-UNNOTED = "task traceback cannot be attached to its error"
+def log_unnoted(lg: Logger, refused: TypeError, task_id: int, where: str) -> None:
+    """Log that task *task_id*'s error took no traceback note, as *refused*."""
+    lg.warning(
+        "task traceback cannot be attached to its error",
+        extra={"task_id": task_id, "where": where, "exception": refused},
+    )
 
 
 def not_sent(why: str) -> RuntimeError:

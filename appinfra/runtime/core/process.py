@@ -45,7 +45,7 @@ from .cross import (
     report_child,
     unknown,
 )
-from .ends import in_process_of, not_sent, note_trace, trace_of
+from .ends import bounded, in_process_of, not_sent, note_trace, trace_of
 from .sent import PLAIN, InScope
 from .task import (
     ProcessDetail,
@@ -226,8 +226,9 @@ class _ProcessTask(_Task):
     @on_io
     def control(self, frame: object) -> None:
         """rt-io: handle the child's control frame: a Log, its Report, an Ask,
-        or one about a task of its own, for that task's handle here; TypeError,
-        which rt-io logs, for any other."""
+        or a Task frame, for its task's handle here (a task of the child's own)
+        or runner (one it asked for); TypeError, which rt-io logs, for any
+        other."""
         if isinstance(frame, Log):
             self._relay.deliver(frame.payload)
         elif isinstance(frame, Report):
@@ -253,7 +254,8 @@ class _ProcessTask(_Task):
     @on_io
     def link_ended(self) -> None:
         """rt-io: the link to the child ended, every frame it sent handled: the
-        handles of its own tasks end with it."""
+        handles of its own tasks end with it, and an owned task it asked for
+        is cancelled."""
         self._link_ended = True
         if self._crossing is not None:
             self._crossing.receivers.link_ended()
@@ -503,28 +505,22 @@ def _payload(lg: Logger, task: _Task) -> bytes:
     error = task.exception
     note = None
     if error is not None:
-        note = note_trace(lg, error, in_process_of(task.id), trace_of(error))
+        where = in_process_of(task.id)
+        note = note_trace(lg, error, task.id, where, trace_of(error))
     try:
         payload = pickle.dumps((task.result, error, task.stopped))
         pickle.loads(payload)
     except Exception as e:
-        failure = not_sent(_bounded(describe(e), MAX_PAYLOAD // 8))  # half at most
+        failure = not_sent(bounded(describe(e), MAX_PAYLOAD // 8))  # half at most
     else:
         if len(payload) <= MAX_PAYLOAD:
             return payload
         failure = not_sent(f"{len(payload)} bytes exceed a frame of {MAX_PAYLOAD}")
     if note is not None:  # the room the error leaves, in characters of 4 bytes
         room = MAX_PAYLOAD - len(pickle.dumps((None, failure, False))) - _NOTE_COST
-        failure.add_note(_bounded(note, room // 4))
+        failure.add_note(bounded(note, room // 4))
     return pickle.dumps((None, failure, False))
 
 
 # Bytes a note adds to a pickled error beyond its text, with room to spare
 _NOTE_COST = 256
-
-
-def _bounded(text: str, limit: int) -> str:
-    """*text*, cut to *limit* characters if longer, saying how many went."""
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}\n[... {len(text) - limit} more characters]"
