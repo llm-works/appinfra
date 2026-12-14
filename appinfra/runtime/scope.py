@@ -9,7 +9,7 @@ import asyncio
 import functools
 import inspect
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from types import TracebackType
 from typing import Any, Generic, Self, cast
 
@@ -120,35 +120,46 @@ class Scope(Generic[T]):
         return self._on._base() if isinstance(self._on, Scope) else self._on
 
     def _default_name(self) -> str | None:
-        """The name of a task spawned in it without one, as _hold() gives it."""
-        on = self._on
-        if self._name is not None:
-            return self._name
-        if isinstance(on, _ChildRuntime | _InChildRuntime):  # as the Scope there
-            return on._main_scope().name
-        return on._default_name() if isinstance(on, Scope) else None
+        """The name of a task spawned in it without one, as _hold() gives it:
+        that of the first named scope the spawn reaches."""
+        for scope, _ in self._reached():
+            name = scope.name if isinstance(scope, InScope) else scope._name
+            if name is not None:
+                return name
+        return None
 
     def _made_class(self) -> type[Task]:
         """The class of the object a spawn through it makes, as _hold() does:
-        that of the first typed scope that types the spawn. The scope itself
-        types it, and one a Pool passes it to; one it is nested in does not."""
+        that of the first typed scope that types the spawn."""
+        for scope, types in self._reached():
+            if isinstance(scope, InScope):
+                return scope.task_type.get() if types else Task
+            if types and scope._task_type is not Task:
+                return scope._task_type
+        return Task
+
+    def _reached(self) -> Iterator[tuple[Scope[Any] | InScope, bool]]:
+        """Each scope a spawn through it reaches, this one first, and whether
+        it types the spawn: this one does, and one a Pool passes it to; one
+        it is nested in does not. In a child, last, the main process's Scope
+        there."""
         scope: Scope[Any] = self
         types = True
-        while not (types and scope._task_type is not Task):
+        while True:
+            yield scope, types
             on: Spawner = scope._on
             types = False
             while isinstance(on, Pool | TaskContext):
                 types = types or isinstance(on, Pool)
-                under = on._spawner
-                if under is None:  # a TaskContext made by hand
-                    return Task
-                on = under
-            if isinstance(on, _ChildRuntime | _InChildRuntime):  # as the Scope there
-                return on._main_scope().task_type.get() if types else Task
+                if on._spawner is None:  # a TaskContext made by hand
+                    return
+                on = on._spawner
+            if isinstance(on, _ChildRuntime | _InChildRuntime):
+                yield on._main_scope(), types
+                return
             if not isinstance(on, Scope):
-                return Task
+                return
             scope = on
-        return scope._task_type
 
     def _in_scope(self) -> InScope:
         """The scope as a task of it that runs in another process has it: the

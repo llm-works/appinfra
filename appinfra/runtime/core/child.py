@@ -109,8 +109,9 @@ class _InChildRuntime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
-        the main runtime spawns. TypeError if its call does not pickle, or
-        its Scope's task_type cannot be imported here; ValueError for SCHED
+        the main runtime spawns. TypeError if its call does not pickle, its
+        Scope's task_type cannot be imported here, or, through a Scope made
+        here, that one's task_type does not pickle; ValueError for SCHED
         with no Scheduler to place it."""
         target = _task_target(target, self._config.default_target)
         if target is Target.SCHED and not self._sched:

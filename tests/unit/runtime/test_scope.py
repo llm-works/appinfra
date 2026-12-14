@@ -159,6 +159,11 @@ class TestMadeClass:
         outer = Scope(MagicMock(), task_type=Job)
         assert Scope(Pool(outer, 2), task_type=Extends)._made_class() is Extends
 
+    def test_through_a_pool_an_unnamed_scope_names_as_the_outer_one(self) -> None:
+        outer = Scope(MagicMock(), name="outer")
+        assert Scope(Pool(outer, 2))._default_name() == "outer"
+        assert Scope(Pool(outer, 2), name="own")._default_name() == "own"
+
     def test_a_class_sent_to_another_process_is_at_module_level(self) -> None:
         class Local(Task):
             pass

@@ -1097,12 +1097,15 @@ def local_scope_classes() -> tuple[str, str]:
     return on_it, through
 
 
-def holds_one_through_a_local_scope(pooled: bool, ids: Chan[int]) -> bool:
+def holds_one_through_a_local_scope(
+    pooled: bool, ids: Chan[tuple[int, str | None]]
+) -> bool:
     """In a task of a scope: spawn one LOCAL through an untyped scope made
-    here, directly on this_task() or through a pool on it; send its id, then
-    wait for the stop."""
+    here, directly on this_task() or through a pool on it; send its id and
+    name, then wait for the stop."""
     on: Any = Pool(this_task(), 2) if pooled else this_task()
-    ids.send(Scope(on).spawn(stays, target=Target.LOCAL).id)
+    task = Scope(on).spawn(stays, target=Target.LOCAL)
+    ids.send((task.id, task.name))
     return this_task().stop.wait(DUE)
 
 
@@ -1321,15 +1324,17 @@ class TestTaskType:
         self, spawning_rt: Runtime, where: str, pooled: bool
     ) -> None:
         """The scope here holds what the child's scope spawns as an object of
-        the class that scope makes: as a scope made here would."""
-        ids = Chan[int](None)
+        the class that scope makes, named as it names it: as a scope made here
+        would."""
+        ids = Chan[tuple[int, str | None]](None)
         target = Target.SCHED if where == "worker" else Target.ISOLATED
-        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(spawning_rt, name="outer", task_type=Job, timeout=DUE) as scope:
             scope.spawn(holds_one_through_a_local_scope, pooled, ids, target=target)
-            task_id = ids.recv(DUE)
+            task_id, name = ids.recv(DUE)
             assert wait_until(lambda: task_id in {t.id for t in scope.tasks}, DUE)
             (held,) = [task for task in scope.tasks if task.id == task_id]
             assert type(held) is (Job if pooled else Task)
+            assert name == held.name == "outer"
 
     @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_a_scope_made_in_a_child_is_the_scope_of_its_other_processes(
