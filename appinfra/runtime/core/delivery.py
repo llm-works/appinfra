@@ -65,8 +65,8 @@ class Delivery:
         if isinstance(chan, _ChanProxy):
             self._on_loop(chan, _snapshot(end))
             return
-        if t.done_on_loop or not _sent_now(chan, end):
-            t.done_on_loop = True
+        if t.done_by == "loop" or not _sent_now(chan, end):
+            t.done_by = "loop"
             self._on_loop(chan, end)
 
     def send_on(self, chan: Chan[TaskDone], end: TaskDone) -> None:

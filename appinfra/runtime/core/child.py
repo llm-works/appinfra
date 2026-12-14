@@ -234,7 +234,8 @@ class _InChildRuntime(_Runtime):
             raise
         # After the spawn: read only for a detached task, which only the handle
         # returned here can make
-        task._t.done_elsewhere = sent_by_main is not None
+        if sent_by_main is not None:
+            task._t.done_by = "main"
         assert self._io is not None  # set as made
         joined.follow(self._io, task)
         return task

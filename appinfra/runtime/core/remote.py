@@ -395,7 +395,7 @@ class _RemoteTask(_Handle):
         """The main runtime sends the end on the request's done if *handed*,
         this handle if not."""
         if self._request.done is not None:
-            self.done_elsewhere = handed
+            self.done_by = "main" if handed else None
             self.done_chan = None if handed else self._request.done
 
     def stop_with_runtime(self) -> None:
