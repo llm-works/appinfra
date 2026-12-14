@@ -75,7 +75,7 @@ class JoinedTask(_Handle):
 
     def _send_stop(self, level: int) -> None:
         """Send the child a TaskStop; dropped once the link has ended."""
-        self._crossing.endpoint.send_control(TaskStop(self.id, level))
+        self._crossing.send(TaskStop(self.id, level))
 
     @on_io
     def control(self, frame: TaskFrame) -> None:

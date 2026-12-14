@@ -3,7 +3,8 @@
 
 """core/cross/ has one surface each way: the rest of appinfra imports only the
 public names of appinfra.runtime.core.cross, and cross/ imports from core/ only
-the task model it builds on, and from chan/ only public names."""
+the task model it builds on, and from chan/ only public names. Control frames
+go out only through its senders typed by direction."""
 
 from __future__ import annotations
 
@@ -26,6 +27,10 @@ CHAN_HOOKS = frozenset({"_offer", "_feed", "_undeliverable"})
 
 # The modules of core/ that cross/ builds on
 TASK_MODEL = frozenset({"args", "delivery", "ends", "sent", "task"})
+
+# controls.py's senders typed by direction: Crossing.send, _to_parent
+TYPED_SENDERS = frozenset({"send", "_to_parent"})
+CHAN_DIR = ROOT / "runtime" / "chan"
 
 
 def _imported(node: ast.AST, package: str) -> list[tuple[str, str | None]]:
@@ -144,6 +149,55 @@ def test_cross_calls_no_hook_of_a_chan() -> None:
         if isinstance(node, ast.Attribute) and node.attr in CHAN_HOOKS
     ]
     assert calls == []
+
+
+def _raw_sends(source: str, typed: frozenset[str]) -> list[int]:
+    """Lines of *source* that call send_control outside the functions named
+    *typed*."""
+    tree = ast.parse(source)
+    inside = {
+        id(node)
+        for fn in ast.walk(tree)
+        if isinstance(fn, ast.FunctionDef) and fn.name in typed
+        for node in ast.walk(fn)
+    }
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "send_control"
+        and id(node) not in inside
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "typed", "lines"),
+    [
+        ("def send(f):\n    e.send_control(f)\n", TYPED_SENDERS, []),
+        ("def stop():\n    e.send_control(f)\n", TYPED_SENDERS, [2]),
+        ("e.send_control(f)\n", TYPED_SENDERS, [1]),
+        ("def send(f):\n    e.send_control(f)\n", frozenset(), [2]),
+    ],
+)
+def test_a_raw_send_is_told_by_its_function(
+    source: str, typed: frozenset[str], lines: list[int]
+) -> None:
+    assert _raw_sends(source, typed) == lines
+
+
+def test_control_frames_are_sent_only_through_the_typed_senders() -> None:
+    """Crossing.send takes only frames to the child, _to_parent only frames to
+    the parent: a raw send_control would pass either way."""
+    raw = [
+        f"{path.relative_to(ROOT)}:{line}"
+        for path in sorted((ROOT / "runtime").rglob("*.py"))
+        if CHAN_DIR not in path.parents
+        for line in _raw_sends(
+            path.read_text(),
+            TYPED_SENDERS if path == CROSS / "controls.py" else frozenset(),
+        )
+    ]
+    assert raw == []
 
 
 def test_cross_imports_from_core_only_the_task_model() -> None:

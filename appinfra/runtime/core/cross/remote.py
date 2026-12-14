@@ -436,8 +436,8 @@ def serve(
     refusal is told too, and sent on the request's done through *delivery*:
     from here on, nothing raises."""
     request: Spawn = process.decoded(data)
-    side = process.crossing.side
-    runner = Runner(lg, request.key, side, outcome=True, owned=request.owned)
+    crossing = process.crossing
+    runner = Runner(lg, request.key, crossing.side, outcome=True, owned=request.owned)
     name, done = request.name, request.done
     options = (name, done, request.target, request.derive_lg, request.key)
     try:
@@ -451,8 +451,15 @@ def serve(
     if not runner.register():  # the child is gone already
         runner.link_ended()
     # Told first, at once unless the task waits for a worker of a Scheduler
-    task._t.when_accepted(runner.accepted)
+    task._t.when_accepted(functools.partial(_accepted, crossing, task.id))
     runner.follow(task)
+
+
+def _accepted(crossing: Crossing, task_id: int, error: BaseException | None) -> None:
+    """The task is placed, on any thread: tell its handle. One that ended
+    before (*error*) is told its end, and nothing here."""
+    if error is None:
+        crossing.send(TaskAccepted(task_id))
 
 
 class Runner:
@@ -526,13 +533,6 @@ class Runner:
         # Before its end is told: the return of one lost is never missed
         task._when_returned(functools.partial(self._returned, task))
         task._on_end(functools.partial(self._ended, task))
-
-    def accepted(self, error: BaseException | None) -> None:
-        """The task is placed, on any thread: tell its handle. One that ended
-        before (*error*) is told its end, and nothing here."""
-        if error is None:
-            with contextlib.suppress(ClosedError):
-                self._side.send(TaskAccepted(self._key))
 
     def refused(self, error: BaseException) -> None:
         """The task was never spawned, as *error* says: tell its handle."""

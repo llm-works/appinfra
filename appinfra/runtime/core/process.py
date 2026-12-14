@@ -233,7 +233,7 @@ class _ProcessTask(_Task):
         elif isinstance(frame, Report):
             self._reported = frame.payload
         elif isinstance(frame, Ask):
-            self.crossing.endpoint.send_control(self._answer(self, frame))
+            self.crossing.send(self._answer(self, frame))
         elif not self.crossing.receivers.control(frame):
             raise unknown(frame)
 
