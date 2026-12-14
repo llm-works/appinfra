@@ -310,7 +310,8 @@ t.wait_accepted(5.0)  # a worker has it, or TimeoutError
 ```
 
 `join()` and `ajoin()` wait for the end alone and say whether it came, which makes a deadline of
-them. They also wait for a detached task, which `wait()` and `await` refuse:
+them. They also wait for a detached task, or one whose outcome is not told in this process, which
+`wait()` and `await` refuse:
 
 ```python
 if not t.cancel().join(5.0):

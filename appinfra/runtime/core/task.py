@@ -351,8 +351,9 @@ class Task:
         its function returned. A *timeout* of 0 waits for nothing.
 
         Raises:
-            RuntimeError: If the task is detached, or the wait would block an
-                event loop (await the task there) or the task's own thread.
+            RuntimeError: If the task is detached or its outcome is not told in
+                this process, or the wait would block an event loop (await the
+                task there) or the task's own thread.
             TimeoutError: If the task is still running after *timeout*.
             StoppedError: If the task was stopped before it returned.
             TaskLostError: If the task is lost: see lost.
@@ -480,9 +481,9 @@ class Task:
         """Where the task is, from this handle: a stop set through another
         process's handle of it shows here only as its end."""
         t = self._t
-        # Ended first: lost and the outcome are set before it, and never
-        # cleared (Ending.lose(), Ending._end_after_hooks()), so once it reads
-        # True the reads after it are final
+        # Ended first: lost and the outcome are set before it (Ending.lose(),
+        # Ending._end_after_hooks()). Lost is final once ended; a lost task's
+        # outcome is not (Ending._send_late() clears it), so lost is read first
         if t.ended:
             if t.lost:
                 return TaskState.LOST
