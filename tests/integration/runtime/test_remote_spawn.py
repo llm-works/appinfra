@@ -517,6 +517,15 @@ def leaves_a_remote_task_with_a_done(gate: Chan[None], done: Chan[TaskDone]) -> 
     this_task().spawn(says_let_go, gate, target=Target.SCHED, done=done)
 
 
+def is_told_on_its_own_done(chans: Chan[Chan[TaskDone]]) -> tuple[object, str]:
+    """Sends a done Chan of this process on *chans*; the end told on it, as
+    its result and its error's class name."""
+    done: Chan[TaskDone] = Chan(None)
+    chans.send(done)
+    end = done.recv(DUE)
+    return end.result, type(end.error).__name__
+
+
 def is_refused_with_a_done(done: Chan[TaskDone]) -> None:
     """Spawns what the main process cannot decode, with *done*, and waits for
     the refusal."""
@@ -1027,6 +1036,25 @@ class TestADoneOfAnotherProcess:
         end = done.recv(DUE)
         assert (end.result, end.error) == ("let go", None)
 
+    @pytest.mark.parametrize("refused", [False, True])
+    def test_one_homed_in_a_sibling_process_is_told(
+        self, rt: Runtime, refused: bool
+    ) -> None:
+        """A done of another child: the main process sends through its proxy,
+        a task's end or a refusal's."""
+        chans: Chan[Chan[TaskDone]] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        holder = rt.spawn(is_told_on_its_own_done, chans, target=Target.ISOLATED)
+        done = chans.recv(DUE)
+        if refused:
+            rt.spawn(is_refused_with_a_done, done, target=Target.ISOLATED).wait(DUE)
+            assert holder.wait(DUE) == (None, "TypeError")
+            return
+        call = (leaves_a_remote_task_with_a_done, gate, done)
+        rt.spawn(*call, target=Target.ISOLATED).wait(DUE)
+        gate.send(None)
+        assert holder.wait(DUE) == ("let go", "NoneType")
+
     def test_it_is_told_the_refusal_of_a_spawn(self, rt: Runtime) -> None:
         """The main process refuses what it cannot decode: no task, but an end."""
         done: Chan[TaskDone] = Chan(None)
@@ -1064,12 +1092,16 @@ class TestADoneOfAnotherProcess:
         self, rt: Runtime
     ) -> None:
         """Its error, sent on done from the main process, gains nothing in the
-        child: no note of another process's traceback."""
+        child; the copy on done carries the traceback of the child."""
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt, timeout=DUE) as scope:
             call = (member_waits_for_a_local_failure_with_a_done, done)
             assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) == []
-            assert isinstance(done.recv(DUE).error, ValueError)
+            error = done.recv(DUE).error
+            assert isinstance(error, ValueError)
+            [note] = error.__notes__
+            assert note.startswith("Traceback in the process of task")
+            assert "raise ValueError(message)" in note
 
     @pytest.mark.parametrize("how", ["pickle", "unpickle"])
     def test_an_end_that_does_not_cross_is_told_as_such(

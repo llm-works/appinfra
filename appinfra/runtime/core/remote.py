@@ -119,8 +119,9 @@ class Spawn:
 class Join:
     """A child's request that the main runtime hold task *key*, one that runs
     in the child as *kind*, in the Scope of task *asker*. The task is stopped
-    as *stops* says, and its end told on *ends*; *view*, *done*: as a
-    Spawn's. With a *done*, the end is told with its outcome."""
+    as *stops* says. Its end is told on *ends*; with a *done*, by a JOIN_END
+    ask, with its outcome (a loss on *ends* too). An UNJOIN ask ends it
+    unspawned. *view*, *done*: as a Spawn's."""
 
     key: int
     name: str | None
@@ -258,8 +259,9 @@ class RemoteTasks:
 
 class _Handle(_Task):
     """The handle of a task in another process: its cancel and kill go out on
-    the *stops* of the *request* it was made for, and it ends as the task's
-    end comes in on the request's *ends*."""
+    the *stops* of the *request* it was made for, and it ends as it is told
+    (_told()): by the request's *ends*, or by the asks a joined task's child
+    sends."""
 
     __slots__ = ("_shared", "_stops", "_ends", "_done", "_sent", "kind")
 
@@ -468,10 +470,11 @@ def _noop_answer(answer: Answer | None) -> None:
     """An ask no answer changes anything for."""
 
 
-def _ask_end(lg: Logger, task_id: int, told: Told) -> None:
+def _ask_end(lg: Logger, task_id: int, told: Told, trace: str | None) -> None:
     """In the child: tell the main runtime how joined task *task_id* ended,
-    as an ask. An end that cannot be encoded is logged, and told as a
-    failure that says so; nothing once the link has ended."""
+    as an ask, with its error's *trace*. An end that cannot be encoded is
+    logged, and told as a failure that says so; nothing once the link has
+    ended."""
     endpoint = child_endpoint()
     try:
         data, handed = endpoint.encode_handed(told)
@@ -480,17 +483,19 @@ def _ask_end(lg: Logger, task_id: int, told: Told) -> None:
             "task end cannot be sent to the process that asked for it",
             extra={"task_id": task_id, "exception": e},
         )
-        data, handed = endpoint.encode_handed(_not_told(e))
+        data, handed, trace = *endpoint.encode_handed(_not_told(e)), None
     try:
-        ask(JOIN_END, (task_id, data), _noop_answer)
+        ask(JOIN_END, (task_id, data, trace), _noop_answer)
     except ClosedError:
         endpoint.unsent(handed)
 
 
-def joined_end(lg: Logger, process: AskingProcess, task_id: int, data: bytes) -> Told:
+def joined_end(
+    lg: Logger, process: AskingProcess, task_id: int, data: bytes, trace: str | None
+) -> Told:
     """In the main process: how joined task *task_id* ended, as its child told
-    it with *data*; one that does not decode here is logged, and told as a
-    failure that says so."""
+    it with *data*, its error noted with *trace*, as a remote task's is; one
+    that does not decode here is logged, and told as a failure that says so."""
     try:
         told: Told = process.decoded(data)
     except Exception as e:
@@ -499,6 +504,8 @@ def joined_end(lg: Logger, process: AskingProcess, task_id: int, data: bytes) ->
             extra={"task_id": task_id, "exception": e},
         )
         return _not_told(e)
+    if trace is not None and isinstance(told, tuple) and told[1] is not None:
+        _note_trace(lg, task_id, told[1], trace)
     return told
 
 
@@ -593,8 +600,10 @@ class Joined:
         t = task._t
         if self._sends_outcome:  # for the TaskDone the main runtime sends
             if t.lost:  # as _returned(): the loss first
-                _ask_end(self._lg, t.id, None)
-            _ask_end(self._lg, t.id, (t.result, t.exception, t.stopped))
+                _ask_end(self._lg, t.id, None, None)
+            error = t.exception
+            trace = None if error is None else _trace_of(error)
+            _ask_end(self._lg, t.id, (t.result, error, t.stopped), trace)
             return
         if t.lost:
             _tell(self._lg, self._ends, t.id, None)
@@ -743,12 +752,21 @@ def _returned(lg: Logger, task: Task, ends: Chan[Told]) -> None:
         _tell(lg, ends, t.id, None)
     error = t.exception
     if error is not None:
-        trace = "".join(traceback.format_exception(error))
-        try:
-            error.add_note(f"Traceback in the process of task {t.id}:\n{trace}")
-        except TypeError as e:  # its __notes__ is not a list: sent without
-            lg.warning(
-                "task traceback cannot be attached to its error",
-                extra={"task_id": t.id, "exception": e},
-            )
+        _note_trace(lg, t.id, error, _trace_of(error))
     _tell(lg, ends, t.id, (t.result, error, t.stopped))
+
+
+def _trace_of(error: BaseException) -> str:
+    """*error*'s traceback, formatted: what a pickled copy of it has not."""
+    return "".join(traceback.format_exception(error))
+
+
+def _note_trace(lg: Logger, task_id: int, error: BaseException, trace: str) -> None:
+    """Add *trace*, from the process task *task_id* ran in, to *error* as a note."""
+    try:
+        error.add_note(f"Traceback in the process of task {task_id}:\n{trace}")
+    except TypeError as e:  # its __notes__ is not a list: sent without
+        lg.warning(
+            "task traceback cannot be attached to its error",
+            extra={"task_id": task_id, "exception": e},
+        )

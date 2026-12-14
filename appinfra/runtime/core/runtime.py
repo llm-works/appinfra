@@ -375,11 +375,13 @@ class Runtime(_Runtime):
         if isinstance(t, _JoinedTask):
             t.unspawned()
 
-    def _ask_join_end(self, process: _ProcessTask, asked: tuple[int, bytes]) -> None:
+    def _ask_join_end(
+        self, process: _ProcessTask, asked: tuple[int, bytes, str | None]
+    ) -> None:
         """A child's Ask "join_end": how a task it asked to hold ended, one
         with a done there; nothing if it holds none of that id."""
-        task_id, data = asked
-        told = joined_end(self._lg, process, task_id, data)
+        told = joined_end(self._lg, process, *asked)
+        task_id = asked[0]
         with self._lock:
             t = self._tasks.get(task_id)
         if isinstance(t, _JoinedTask):
