@@ -170,6 +170,12 @@ def test_the_task_ends_once_as_the_order_gives(
     assert run.child.kill.call_count == int(want.killed)
 
 
+def test_a_control_frame_the_task_does_not_know_is_refused() -> None:
+    run = Run(alive_at_io_end=True)
+    with as_rt_io(), pytest.raises(TypeError, match="unknown control frame: tuple"):
+        run.task.control(("stray", 1))
+
+
 def test_every_kind_of_order_is_played() -> None:
     """Both ends of the task, a Report and a stop on either side of each event,
     and none that rt-io cannot deliver."""

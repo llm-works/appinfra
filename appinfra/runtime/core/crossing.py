@@ -79,6 +79,11 @@ class Answer:
     error: str | None = None
 
 
+def unknown(frame: object) -> TypeError:
+    """What a side raises, on rt-io, for a control frame it does not know."""
+    return TypeError(f"unknown control frame: {type(frame).__name__}")
+
+
 @dataclass(frozen=True, slots=True)
 class Linked:
     """What the child gets of its run: its end of the link, and the logger
@@ -251,6 +256,8 @@ class _ChildControls:
                 then = self._asks.pop(frame.seq, None)
             if then is not None:
                 then(frame)
+        else:
+            raise unknown(frame)
 
     def link_ended(self) -> None:
         """Answer the pending Asks with None, and stop the task."""

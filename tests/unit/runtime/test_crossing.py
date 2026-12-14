@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""_once(): a callable that runs its function for the first caller only."""
+"""The child's controls, and _once(): a callable that runs its function for
+the first caller only."""
 
 from __future__ import annotations
 
 import gc
 import weakref
 
-from appinfra.runtime.core.crossing import _once
+import pytest
+
+from appinfra.runtime import StopSignal
+from appinfra.runtime.core.crossing import _ChildControls, _once
 
 
 class Counts:
@@ -19,6 +23,14 @@ class Counts:
 
     def __call__(self) -> None:
         self.calls += 1
+
+
+class TestChildControls:
+    def test_a_control_frame_they_do_not_know_is_refused(self) -> None:
+        stop = StopSignal()
+        with pytest.raises(TypeError, match="unknown control frame: tuple"):
+            _ChildControls(stop).control(("stray", 1))
+        assert not stop.is_set()
 
 
 class TestOnce:

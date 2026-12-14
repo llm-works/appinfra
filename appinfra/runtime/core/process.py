@@ -43,6 +43,7 @@ from .crossing import (
     open_child,
     read_sent,
     report_child,
+    unknown,
 )
 from .sent import PLAIN, InScope
 from .task import (
@@ -232,6 +233,8 @@ class _ProcessTask(_Task):
             crossing = self._crossing
             assert crossing is not None  # made before the child started
             crossing.endpoint.send_control(self._answer(self, frame))
+        else:
+            raise unknown(frame)
 
     @on_io
     def decoded(self, data: bytes) -> Any:
