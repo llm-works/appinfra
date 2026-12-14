@@ -39,7 +39,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan.link import link
+from appinfra.runtime.chan.link import Control, link
 from appinfra.runtime.core import crossing as crossing_module
 from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.crossing import Report, Stop
@@ -589,7 +589,8 @@ class TestStop:
                 io, lambda c, p: frames.put(pickle.loads(p)), lambda c: None
             )
             if before == "stop":
-                parent.send(pickle.dumps(Stop()))  # as the task's cancel() does
+                # As the task's cancel() does
+                parent.send(pickle.dumps(Control(Stop())))
                 # Queued: rt-io writes it in its own time, which a busy machine
                 # delays. In the child's socket before the child starts
                 assert select.select([far._sock], [], [], DUE)[0]
@@ -603,7 +604,9 @@ class TestStop:
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
-                report = frames.get(timeout=DUE)
+                control = frames.get(timeout=DUE)
+                assert isinstance(control, Control)
+                report = control.frame
                 assert isinstance(report, Report)
                 _, error, stopped = pickle.loads(report.payload)
                 assert (stopped, error) == (True, None)

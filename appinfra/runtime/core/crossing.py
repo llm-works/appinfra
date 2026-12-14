@@ -3,7 +3,7 @@
 
 """A process task's run, between the runtime and its child: the run's link,
 the runtime's logger, and the control frames the two send each other over
-the link, beside the frames of the Chans handed across it.
+the link (send_control(), in the link's Control frame).
 
 Control frames:
     Stop     parent -> child the process task was stopped
@@ -248,7 +248,8 @@ class _ChildControls:
         self._ended = False
 
     def control(self, frame: object) -> None:
-        """Stop the task on a Stop; hand an Answer to its Ask's function."""
+        """Stop the task on a Stop; hand an Answer to its Ask's function;
+        TypeError, which rt-io logs, for any other frame."""
         if isinstance(frame, Stop):
             self._stop_task()
         elif isinstance(frame, Answer):

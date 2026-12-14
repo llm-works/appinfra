@@ -224,7 +224,8 @@ class _ProcessTask(_Task):
 
     @on_io
     def control(self, frame: object) -> None:
-        """rt-io: handle the child's control frame: a Log, its Report or an Ask."""
+        """rt-io: handle the child's control frame: a Log, its Report or an Ask;
+        TypeError, which rt-io logs, for any other."""
         if isinstance(frame, Log):
             self._relay.deliver(frame.payload)
         elif isinstance(frame, Report):

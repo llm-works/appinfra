@@ -14,10 +14,10 @@ Frames:
     Taken    proxy -> home   a value received was kept, or dropped
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it
+    Control  either way      a frame of whoever opened the link, to the other
+                             side's controls; the link does not look inside
 
-Anything else sent over a link is a control frame of whoever opened it: any
-picklable object, handed in order to the controls of the other side's
-Endpoint, which the link knows nothing of.
+A frame of any other type is refused by the side that reads it.
 """
 
 from __future__ import annotations
@@ -82,6 +82,18 @@ class Release:
 
     object_id: int
     count: int
+
+
+@dataclass(frozen=True, slots=True)
+class Control:
+    """A *frame* of whoever opened the link, for the other side's controls."""
+
+    frame: object
+
+
+# The frames a home handles, and every frame of a link
+Homed = Call | Cancel | Return | Taken | Release
+Frame = Homed | Result | Control
 
 
 class Codec:

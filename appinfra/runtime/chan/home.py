@@ -23,7 +23,17 @@ from .chan import Chan
 from .deadline import check_valid
 from .errors import ClosedError
 from .io import IO, Timer
-from .link import Call, Cancel, Codec, Release, Result, Return, Taken, describe
+from .link import (
+    Call,
+    Cancel,
+    Codec,
+    Homed,
+    Release,
+    Result,
+    Return,
+    Taken,
+    describe,
+)
 from .proxy import _ChanProxy
 from .relay import Relays
 from .waiter import Outcome, Waiter, Waiters
@@ -110,7 +120,7 @@ class Home:
             self._by_object[id(obj)] = object_id
             return object_id
 
-    def handle(self, frame: Call | Cancel | Return | Taken | Release) -> None:
+    def handle(self, frame: Homed) -> None:
         """Act on a frame from the other side, without waiting."""
         if isinstance(frame, Call):
             self._call(frame)

@@ -7,6 +7,7 @@ at the other, as a proxy makes them."""
 from __future__ import annotations
 
 import asyncio
+import pickle
 import queue
 import threading
 import time
@@ -24,7 +25,7 @@ from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan import waiter as waiter_module
 from appinfra.runtime.chan.endpoint import Endpoint, _answered_soon
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.link import link
+from appinfra.runtime.chan.link import Control, link
 from appinfra.runtime.chan.waits import watched_by
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
@@ -510,3 +511,28 @@ class TestControls:
             assert kept_near.frames.get(timeout=DUE) == "back"
             a.close()
             b.close()
+
+    def test_a_frame_of_no_link_type_is_refused_and_the_link_goes_on(self) -> None:
+        """Sent bare, not in a Control: it reaches no controls; the frame
+        behind it does."""
+        lg = MagicMock()
+        io = IO(lg)
+        io.start()
+        try:
+            near, far = link()
+            kept = _Kept()
+            endpoint = Endpoint(MagicMock(), io, near, kept)
+            raw = far.open(io, lambda conn, payload: None, lambda conn: None)
+            raw.send(pickle.dumps(("stray", 1)))
+            raw.send(pickle.dumps(Control("after")))
+            assert kept.frames.get(timeout=DUE) == "after"
+            assert kept.frames.empty()
+            raw.close()
+            endpoint.close()
+        finally:
+            io.stop()
+        (warned,) = [
+            c for c in lg.warning.mock_calls if c.args[0] == "rt-io callback failed"
+        ]
+        error = warned.kwargs["extra"]["exception"]
+        assert str(error) == "unknown link frame: tuple"
