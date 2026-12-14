@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Service base class, and the scheduled and async services."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import Any, ClassVar
+
+from ..log import Logger
+from ..runtime import Promise, StopSignal
+
+
+class Service(ABC):
+    """Base class for service definitions: what to run.
+
+    A Services runs setup(), run() and teardown() in turn, as one task. The
+    service is ready once it calls ready(); one that does not announce it
+    (announces_ready False) is ready as run() is called.
+    """
+
+    announces_ready: ClassVar[bool] = False
+    """True for a service that calls ready() itself, within the start timeout."""
+
+    _lg: Logger
+    """Logger instance, set by the subclass's __init__."""
+
+    stopping: StopSignal
+    """The stop of the service's task: set when the service is to stop. Set
+    on the object as its run begins."""
+
+    # The readiness of the current run: set on the object as its run begins
+    _readiness: Promise[None]
+
+    @property
+    def lg(self) -> Logger:
+        """Logger instance."""
+        return self._lg
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Unique service identifier."""
+        ...
+
+    @abstractmethod
+    def run(self) -> Any:
+        """Do the service's work, returning once ``self.stopping`` is set; what
+        it returns is the task's result."""
+        ...
+
+    def setup(self) -> None:
+        """Initialize the service before run(); raise to abort the start."""
+
+    def teardown(self) -> None:
+        """Clean up once run() has ended, however it ended."""
+
+    def ready(self) -> None:
+        """Announce the service ready; a later call does nothing.
+
+        Raises:
+            RuntimeError: Outside the service's run.
+        """
+        readiness = getattr(self, "_readiness", None)
+        if readiness is None:
+            raise RuntimeError(f"service '{self.name}' is not running here")
+        readiness.settle(None)
+
+
+class AsyncService(Service):
+    """Service whose setup(), run() and teardown() are coroutines, run as a task
+    on an event loop.
+
+    Stopping it cancels setup() or run(), not teardown(). None of them may block
+    without awaiting.
+    """
+
+    # Coroutines, unlike Service's: they run on an event loop
+    @abstractmethod
+    async def run(self) -> Any:
+        """Do the service's work until it returns or is cancelled."""
+        ...
+
+    async def setup(self) -> None:  # type: ignore[override]
+        """Initialize the service before run(); raise to abort the start."""
+
+    async def teardown(self) -> None:  # type: ignore[override]
+        """Clean up once run() has ended, however it ended."""
+
+
+class ScheduledService(Service):
+    """Service whose tick() is called every ``interval`` seconds until stopped.
+
+    An exception from tick() fails the service. A subclass implements tick()
+    and must not override run().
+    """
+
+    interval: float = 1.0
+    """Seconds from the end of one tick() to the start of the next."""
+
+    @abstractmethod
+    def tick(self) -> None:
+        """Execute one iteration of work; should complete quickly."""
+        ...
+
+    def run(self) -> None:
+        """Call tick(), then wait ``interval`` seconds, until stopped."""
+        while not self.stopping.is_set():
+            self.tick()
+            self.stopping.wait(self.interval)
