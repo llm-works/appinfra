@@ -14,10 +14,9 @@ import threading
 from collections.abc import Callable, Generator
 from typing import Any, ClassVar, Generic, NamedTuple, TypeVar, cast
 
-from .. import fork
-from ..deadline import _deadline, _left
-from ..errors import StoppedError
-from .errors import ClosedError
+from . import fork
+from .deadline import check_valid, deadline_in, time_left
+from .errors import ClosedError, StoppedError
 from .link import describe
 from .state import KeepingState, State
 from .waiter import (
@@ -85,7 +84,7 @@ class Chan(Generic[T]):
         """
         state = self._state
         if state.capacity is None:
-            _check_valid(timeout)  # Never waits: allowed on the loop as well
+            check_valid(timeout)  # Never waits: allowed on the loop as well
         else:
             _check_may_wait(timeout, "send")
         with self._lock:
@@ -126,7 +125,7 @@ class Chan(Generic[T]):
     ) -> None:
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
         send(), except RuntimeError."""
-        _check_valid(timeout)
+        check_valid(timeout)
         state = self._state
         with self._lock:
             if state.put(value):
@@ -142,7 +141,7 @@ class Chan(Generic[T]):
     ) -> T:
         """Receive the next value, awaiting up to *timeout* seconds for one.
         Raises as recv(), except RuntimeError."""
-        _check_valid(timeout)
+        check_valid(timeout)
         state = self._state
         with self._lock:
             ready, value, _ = state.take()
@@ -176,10 +175,10 @@ class Chan(Generic[T]):
         """
         _check_may_wait(timeout, "call")
         reply: Reply[R] = Reply()
-        deadline = _deadline(timeout)
+        deadline = deadline_in(timeout)
         request = make(reply)  # its time counts against the timeout too
-        self.send(request, _left(deadline), stop=stop)
-        return reply.wait(_left(deadline), stop=stop)
+        self.send(request, time_left(deadline), stop=stop)
+        return reply.wait(time_left(deadline), stop=stop)
 
     async def acall(
         self,
@@ -189,12 +188,12 @@ class Chan(Generic[T]):
         stop: StopLike | None = None,
     ) -> R:
         """call(), on any event loop, which runs meanwhile; raises as call()."""
-        _check_valid(timeout)
+        check_valid(timeout)
         reply: Reply[R] = Reply()
-        deadline = _deadline(timeout)
+        deadline = deadline_in(timeout)
         request = make(reply)
-        await self.asend(request, _left(deadline), stop=stop)
-        return await reply._awaited(_left(deadline), stop)
+        await self.asend(request, time_left(deadline), stop=stop)
+        return await reply._awaited(time_left(deadline), stop)
 
     def _offer(self, value: T) -> None:
         """Send *value* without waiting, from any thread or loop: TimeoutError if
@@ -337,7 +336,7 @@ class Pickled(NamedTuple):
     chans: tuple[Chan[Any], ...]
 
 
-def _pickled(value: Any) -> Pickled:
+def pickled(value: Any) -> Pickled:
     """*value* pickled, each channel in it kept apart; TypeError for a channel
     that stays in its process, and what pickling raises for the rest."""
     refs: list[Chan[Any]] = []
@@ -346,18 +345,18 @@ def _pickled(value: Any) -> Pickled:
     return Pickled(buffer.getvalue(), tuple(refs))
 
 
-def _unpickled(pickled: Pickled) -> Any:
-    """The value _pickled() pickled, its channels back in their places."""
-    return _Restorer(io.BytesIO(pickled.data), list(pickled.chans)).load()
+def unpickled(kept: Pickled) -> Any:
+    """The value pickled() pickled as *kept*, its channels back in their places."""
+    return _Restorer(io.BytesIO(kept.data), list(kept.chans)).load()
 
 
-def _copied(value: Any) -> Any:
+def copied(value: Any) -> Any:
     """A pickled-and-unpickled copy of *value*, its channels kept as themselves."""
-    return _unpickled(_pickled(value))
+    return unpickled(pickled(value))
 
 
 class _Copier(pickle.Pickler):
-    """Pickles a value for _copied(), each channel as its index in *refs*."""
+    """Pickles a value for copied(), each channel as its index in *refs*."""
 
     def __init__(self, file: io.BytesIO, refs: list[Chan[Any]]) -> None:
         """Pickle into *file*, the channels found appended to *refs*."""
@@ -387,12 +386,6 @@ class _Restorer(pickle.Unpickler):
         return self._refs[int(pid)]
 
 
-def _check_valid(timeout: float | None) -> None:
-    """Raise ValueError for a negative *timeout*."""
-    if timeout is not None and timeout < 0:
-        raise ValueError(f"timeout must be 0 or more, or None, not {timeout}")
-
-
 def _check_timeout(timeout: float | None) -> None:
     """Raise TimeoutError when *timeout* is 0: the caller would have to wait."""
     if timeout == 0:
@@ -402,7 +395,7 @@ def _check_timeout(timeout: float | None) -> None:
 def _check_may_wait(timeout: float | None, call: str) -> None:
     """Refuse a negative *timeout*, and a call that may block an event loop
     or the runtime's I/O thread."""
-    _check_valid(timeout)
+    check_valid(timeout)
     if timeout == 0:
         return
     check_off_io(f"{call}()")
@@ -518,7 +511,7 @@ class Reply(Generic[T]):
                 for there.
         """
         if self._outcome is _UNSET:
-            _check_valid(timeout)
+            check_valid(timeout)
             self._outcome = self._received(timeout, stop)
             self._chan.close()  # a later answer, from another copy, is dropped
         return self._unpack()

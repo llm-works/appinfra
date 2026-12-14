@@ -15,14 +15,13 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from ...log import Logger, LoggerFactory
-from .. import fork
-from ..chan import Chan
+from ..chan import Chan, fork
+from ..chan.io import IO
+from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike, check_off_io
 from ..config import Config
 from ..errors import NotRunningError
-from ..io import IO
 from ..relay import ThreadRelay
-from ..stop import StopSignal
 from .args import (
     _check_has_result,
     _lg_suffix,

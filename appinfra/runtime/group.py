@@ -11,9 +11,9 @@ import threading
 from collections.abc import Callable, Generator
 from typing import Any
 
+from .chan.deadline import deadline_in, time_left
 from .core.gate import gated_spawn
 from .core.task import Spawner, Target, Task
-from .deadline import _deadline, _left
 from .pool import Pool
 
 
@@ -95,7 +95,7 @@ class Group:
             BaseException: The first error of a task that failed; else a
                 stopped task's StoppedError, or a lost one's TaskLostError.
         """
-        deadline = _deadline(timeout)
+        deadline = deadline_in(timeout)
         joined = 0
         while True:
             tasks, failed = self._snapshot()
@@ -106,7 +106,7 @@ class Group:
                     failed.wait()
                 return self._results(tasks)
             for task in tasks[joined:]:
-                if not task.join(_left(deadline)):
+                if not task.join(time_left(deadline)):
                     raise TimeoutError("a task of the group is still running")
             joined = len(tasks)
 

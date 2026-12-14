@@ -17,7 +17,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any, Protocol, TypeVar, cast
 
-from ..waits import Watcher, _current_watcher, _wait_of
+from .waits import Watcher, current_watcher, wait_of
 
 
 class Outcome(enum.Enum):
@@ -287,7 +287,7 @@ def park(
         check_off_io("a wait")
         remove = _nothing if stop is None else stop._wakes(waiter)
         try:
-            watcher = None if answered else _current_watcher()
+            watcher = None if answered else current_watcher()
             if watcher is None:
                 woken = waiter.wait(timeout)
             else:
@@ -311,7 +311,7 @@ def _wait_watched(
         return waiter.wait(timeout)
     if waiter.wait(_BRIEF):
         return True
-    with _wait_of(watcher):
+    with wait_of(watcher):
         return waiter.wait(None if timeout is None else timeout - _BRIEF)
 
 
@@ -332,7 +332,7 @@ async def apark(
         try:
             if stop is not None and stop.is_set():
                 await asyncio.sleep(0)  # a cancel sent with the stop lands here
-            watcher = None if answered else _current_watcher()
+            watcher = None if answered else current_watcher()
             if watcher is None:
                 await waiter.future
             else:

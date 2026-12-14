@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Channels between tasks, like Go's chan, promises built on them, select over
-both, and the latest value of a state."""
+both, the latest value of a state, and the stop signal their waits take."""
 
-# Lock order, for chan/ and io.py. A thread takes a lock only while it holds
+# Lock order, for chan/. A thread takes a lock only while it holds
 # none that comes after it here, and no lock is held across a wait or a call
 # into the caller's code:
 #
@@ -26,19 +26,17 @@ both, and the latest value of a state."""
 # any of the others.
 #
 # Leaves, under which no other lock is taken but IO's through a post:
-# _Sink._lock, _ChildControls._lock, LinkCodec._lock, _ANSWERING and _once()'s.
-# core/task.py's _ACCEPTING, which rt-io takes as a task is accepted, is one
-# too: nothing is called while it is held. So is Slot._lock, of
-# scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under
-# it. It is reentrant, as a garbage collection may take it where it is held.
+# LinkCodec._lock and _ANSWERING. A lock of chan's user that rt-io takes, in
+# a control, a watcher or a post, must be a leaf too.
 # ThreadWaiter._lock is not a mutex: it parks its thread, and wake() releases it.
 
 from .chan import Chan, Reply
 from .correlator import Correlator
-from .errors import ClosedError, ResponseError
+from .errors import ClosedError, ResponseError, StoppedError
 from .latest import Latest
 from .promise import Promise
 from .select import Recv, Send, aselect, select
+from .stop import StopSignal
 
 __all__ = [
     "Chan",
@@ -50,6 +48,8 @@ __all__ = [
     "ResponseError",
     "Recv",
     "Send",
+    "StopSignal",
+    "StoppedError",
     "aselect",
     "select",
 ]

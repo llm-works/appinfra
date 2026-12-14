@@ -11,10 +11,9 @@ import threading
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
-from ..deadline import _deadline, _left
-from ..errors import StoppedError
-from .chan import Chan, _check_valid
-from .errors import ClosedError
+from .chan import Chan
+from .deadline import check_valid, deadline_in, time_left
+from .errors import ClosedError, StoppedError
 from .waiter import (
     LoopWaiter,
     Nudge,
@@ -117,13 +116,13 @@ class Latest(Generic[T]):
             RuntimeError: If the wait would block an event loop:
                 ``awaited()`` is for there.
         """
-        _check_valid(timeout)
-        deadline = _deadline(timeout)
+        check_valid(timeout)
+        deadline = deadline_in(timeout)
         while True:
             fits, value, seen = self._read(until)
             if fits:
                 return value
-            left = _left(deadline)
+            left = time_left(deadline)
             if left != 0 and asyncio._get_running_loop() is not None:
                 raise RuntimeError(
                     "wait() may block the event loop; await awaited(), or pass "
@@ -144,13 +143,13 @@ class Latest(Generic[T]):
         stop: StopLike | None = None,
     ) -> T:
         """wait(), for a coroutine, on any event loop."""
-        _check_valid(timeout)
-        deadline = _deadline(timeout)
+        check_valid(timeout)
+        deadline = deadline_in(timeout)
         while True:
             fits, value, seen = self._read(until)
             if fits:
                 return value
-            left = _left(deadline)
+            left = time_left(deadline)
             waiter = LoopWaiter(asyncio.get_running_loop())
             if self._enter(waiter, seen, left):
                 leave = functools.partial(self._leave, waiter)

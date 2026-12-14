@@ -12,8 +12,8 @@ from collections.abc import Callable
 
 class Slot:
     """A job's slot: free while the job is in a wait and a task it spawned
-    through the main runtime has not ended. The Watcher of the job's task, so
-    that of the tasks the job spawns in its worker too."""
+    through the main runtime has not ended. The TaskWatcher of the job's task,
+    so that of the tasks the job spawns in its worker too."""
 
     def __init__(self, tell: Callable[[bool], None]) -> None:
         """*tell* is called with True as the slot is given back, False as it is

@@ -4,6 +4,11 @@
 """Errors of channels."""
 
 
+class StoppedError(Exception):
+    """A wait ended because the stop it was given was set: raised by a
+    channel wait given ``stop=``, and by whoever else waits with a stop."""
+
+
 class ClosedError(Exception):
     """The channel is closed: a send on it, or a receive once it is drained.
     From select(), *index* is the position of the case whose channel it is."""

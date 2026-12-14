@@ -7,6 +7,8 @@ at the other, as a proxy makes them."""
 from __future__ import annotations
 
 import asyncio
+import pickle
+import queue
 import threading
 import time
 from collections.abc import Iterator
@@ -17,14 +19,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import Chan
-from appinfra.runtime import io as io_module
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan import codec as codec_module
+from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan import waiter as waiter_module
 from appinfra.runtime.chan.endpoint import Endpoint, _answered_soon
-from appinfra.runtime.chan.link import Log, link
-from appinfra.runtime.io import IO
-from appinfra.runtime.waits import _watched_by
+from appinfra.runtime.chan.io import IO
+from appinfra.runtime.chan.link import Control, link
+from appinfra.runtime.chan.waits import watched_by
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -74,7 +76,7 @@ class TestCall:
         """However long its answer takes."""
         monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
         watching = MagicMock()
-        with _watched_by(watching):
+        with watched_by(watching):
             assert pair.caller.call(pair.object_id, "len", (), None) == 0
             with pytest.raises(TimeoutError):
                 pair.caller.call(pair.object_id, "recv", (), 0)
@@ -381,13 +383,14 @@ class TestTooLong:
         assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
 
     def test_a_frame_too_long_holds_none_behind_it(self, pair: Pair) -> None:
-        """A Log too long for the link, then a send, posted while rt-io is
-        held, so one drain takes both: the Log is lost, the send still goes."""
+        """A control frame too long for the link, then a send, posted while
+        rt-io is held, so one drain takes both: the frame is lost, the send
+        still goes."""
         io = pair.caller._io  # Private: the rt-io both endpoints run on
         held, go = threading.Event(), threading.Event()
         io.call_soon(lambda: (held.set(), go.wait(DUE)))
         assert held.wait(DUE)
-        pair.caller.send_control(Log(bytes(4096)))
+        pair.caller.send_control(bytes(4096))
         pair.caller.post(pair.object_id, "send", ("behind",))
         go.set()
         assert pair.chan.recv(timeout=DUE) == "behind"
@@ -476,3 +479,62 @@ class TestClose:
         pair.caller.close()
         with pytest.raises(ClosedError):
             pair.caller.call(pair.object_id, "len", (), DUE)
+
+
+class _Kept:
+    """Controls that keep each control frame they get."""
+
+    def __init__(self) -> None:
+        self.frames: queue.SimpleQueue[object] = queue.SimpleQueue()
+
+    def control(self, frame: object) -> None:
+        self.frames.put(frame)
+
+    def link_ended(self) -> None:
+        """Nothing waits for the link."""
+
+
+class TestControls:
+    def test_a_control_frame_of_any_type_reaches_the_other_sides_controls(
+        self,
+    ) -> None:
+        """What one side sends with send_control(), of whatever type, reaches
+        the other side's controls as it was sent, in send order, both ways."""
+        with running_io() as io:
+            near, far = link()
+            kept_near, kept_far = _Kept(), _Kept()
+            a = Endpoint(MagicMock(), io, near, kept_near)
+            b = Endpoint(MagicMock(), io, far, kept_far)
+            a.send_control(("stop", 1))
+            a.send_control({"n": 2})
+            b.send_control("back")
+            got = [kept_far.frames.get(timeout=DUE) for _ in range(2)]
+            assert got == [("stop", 1), {"n": 2}]
+            assert kept_near.frames.get(timeout=DUE) == "back"
+            a.close()
+            b.close()
+
+    def test_a_frame_of_no_link_type_is_refused_and_the_link_goes_on(self) -> None:
+        """Sent bare, not in a Control: it reaches no controls; the frame
+        behind it does."""
+        lg = MagicMock()
+        io = IO(lg)
+        io.start()
+        try:
+            near, far = link()
+            kept = _Kept()
+            endpoint = Endpoint(MagicMock(), io, near, kept)
+            raw = far.open(io, lambda conn, payload: None, lambda conn: None)
+            raw.send(pickle.dumps(("stray", 1)))
+            raw.send(pickle.dumps(Control("after")))
+            assert kept.frames.get(timeout=DUE) == "after"
+            assert kept.frames.empty()
+            raw.close()
+            endpoint.close()
+        finally:
+            io.stop()
+        (warned,) = [
+            c for c in lg.warning.mock_calls if c.args[0] == "rt-io callback failed"
+        ]
+        error = warned.kwargs["extra"]["exception"]
+        assert str(error) == "unknown link frame: tuple"

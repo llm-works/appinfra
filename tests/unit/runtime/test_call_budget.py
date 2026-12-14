@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-import appinfra.runtime.deadline as deadline_module
+import appinfra.runtime.chan.deadline as deadline_module
 from appinfra.runtime import Chan, ChanReply
 
 TIMEOUT = 1.0

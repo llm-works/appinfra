@@ -18,14 +18,14 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
-from ..chan.chan import Pickled, _unpickled
+from ..chan.chan import Pickled, unpickled
+from ..chan.stop import StopSignal
+from ..chan.waits import watched_by
 from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from ..stop import StopSignal
-from ..waits import _watched_by
 from .slot import Slot
 
 
@@ -99,7 +99,7 @@ class _Running:
             if job.id in self._cancelled:
                 self._cancelled.discard(job.id)
                 return None
-            with _watched_by(Slot(functools.partial(self._waits, job.id))):
+            with watched_by(Slot(functools.partial(self._waits, job.id))):
                 task = on._spawn_known(job.asker, *call)
             self._tasks[job.id] = task
             return task
@@ -130,7 +130,7 @@ class _Running:
             ending = contextlib.suppress(RuntimeError)  # the worker is
             # As a task of the worker's, not the job's: this must not wait for
             # the send
-            with _watched_by(None), _asking_as(None), ending:
+            with watched_by(None), _asking_as(None), ending:
                 self._me.spawn(*report, target=Target.LOCAL)
 
     def finish(self, jid: int) -> None:
@@ -255,7 +255,7 @@ class _SyncJobs:
             self._done(jid, None, StoppedError("the task was stopped"))
             return
         try:  # A call that does not restore fails as the call would
-            fn, args = _unpickled(call)
+            fn, args = unpickled(call)
             result, error = fn(*args), None
         except BaseException as e:  # The job's outcome, not this thread's
             result, error = None, e
@@ -429,7 +429,7 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
     it was lost: its call runs on then, its outcome reported if it ends."""
     jid = job.id
     try:
-        fn, args = _unpickled(job.call)
+        fn, args = unpickled(job.call)
     # Whatever the caller's pickle code raises is the job's failure, as on the
     # sync lane: the worker serves on. No await here: no cancel lands in it
     except BaseException as e:

@@ -9,15 +9,14 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
-from appinfra.runtime.chan.link import Control
+from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.waiter import serving_io
-from appinfra.runtime.io import IO
 
 
 class NoControls:
     """An endpoint's controls that take nothing: no task runs over its link."""
 
-    def control(self, frame: Control) -> None:
+    def control(self, frame: object) -> None:
         """Nothing: no Stop or Report comes on such a link."""
 
     def link_ended(self) -> None:

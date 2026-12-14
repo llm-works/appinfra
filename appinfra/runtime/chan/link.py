@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A link: the duplex channel of frames between the two processes of a
-process task's run. A Chan handed across it stays in its process, its home;
-the other side holds a proxy, whose operations reach the home as calls.
+"""A link: the duplex channel of frames between two processes. A Chan handed
+across it stays in its process, its home; the other side holds a proxy, whose
+operations reach the home as calls.
 
 Frames:
     Call     proxy -> home   an operation on an object, with its timeout
@@ -14,11 +14,10 @@ Frames:
     Taken    proxy -> home   a value received was kept, or dropped
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it
-    Stop     parent -> child the process task was stopped
-    Report   child -> parent how the task ended, the child's last frame
-    Log      child -> parent a record the child logged
-    Ask      child -> parent a request to the parent's runtime
-    Answer   parent -> child the answer to the Ask of the same seq
+    Control  either way      a frame of whoever opened the link, to the other
+                             side's controls; the link does not look inside
+
+A frame of any other type is refused by the side that reads it.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ import socket
 from dataclasses import dataclass
 from typing import Any, Self
 
-from ..io import IO, Conn, OnClose, OnFrame
+from .io import IO, Conn, OnClose, OnFrame
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,58 +85,15 @@ class Release:
 
 
 @dataclass(frozen=True, slots=True)
-class Stop:
-    """Parent -> child: the task was stopped; the child cancels its own."""
+class Control:
+    """A *frame* of whoever opened the link, for the other side's controls."""
+
+    frame: object
 
 
-@dataclass(frozen=True, slots=True)
-class Report:
-    """Child -> parent: how the task ended, pickled; the child's last frame."""
-
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class Log:
-    """Child -> parent: a record the child logged, pickled."""
-
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class Ask:
-    """Child -> parent: a request *op* to the parent's runtime, numbered *seq*."""
-
-    seq: int
-    op: str
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class Answer:
-    """Parent -> child: the answer to the Ask *seq*: a pickled value, or *error*."""
-
-    seq: int
-    payload: bytes = b""
-    error: str | None = None
-
-
-# The frames of a process task's run, beside the objects' frames
-Control = Stop | Report | Log | Ask | Answer
-
-Frame = (
-    Call
-    | Result
-    | Cancel
-    | Return
-    | Taken
-    | Release
-    | Stop
-    | Report
-    | Log
-    | Ask
-    | Answer
-)
+# The frames a home handles, and every frame of a link
+Homed = Call | Cancel | Return | Taken | Release
+Frame = Homed | Result | Control
 
 
 class Codec:

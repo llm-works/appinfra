@@ -21,9 +21,9 @@ import pytest
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan.endpoint import Endpoint
+from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.link import Return, link
 from appinfra.runtime.chan.proxy import _ChanProxy
-from appinfra.runtime.io import IO
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait

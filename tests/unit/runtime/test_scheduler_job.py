@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from appinfra.runtime import Chan, ChanClosedError, StoppedError, StopSignal
-from appinfra.runtime.chan.chan import _pickled
+from appinfra.runtime.chan.chan import pickled
 from appinfra.runtime.scheduler.job import (
     STOP,
     SUBMIT,
@@ -29,7 +29,7 @@ def job_on(arg: Any) -> _Job:
     """Job 7, a call of len() on *arg*."""
     return _Job(
         7,
-        _pickled((len, (arg,))),
+        pickled((len, (arg,))),
         coroutine=False,
         lane=Lane.SYNC,
         isolated=False,

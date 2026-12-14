@@ -20,27 +20,31 @@ from typing import Any, Final, Protocol, cast
 from ...log import Logger, LoggerFactory
 from ...log.mp.carry import Carried
 from ..chan.codec import MAX_PAYLOAD
-from ..chan.crossing import (
+from ..chan.errors import ClosedError
+from ..chan.io import IO
+from ..chan.stop import StopSignal
+from ..chan.waiter import on_io
+from ..config import ProcessConfig
+from ..errors import ProcessExitError, StoppedError
+from ..relay import Relay
+from ..scope import Scope
+from .args import _makes_coroutine
+from .child import Asker, _asking_as
+from .crossing import (
+    Answer,
+    Ask,
     Crossing,
     Linked,
+    Log,
+    Report,
     at_child_stop,
     child_io,
     child_lg,
     open_child,
     read_sent,
     report_child,
+    unknown,
 )
-from ..chan.errors import ClosedError
-from ..chan.link import Answer, Ask, Control, Log, Report
-from ..chan.waiter import on_io
-from ..config import ProcessConfig
-from ..errors import ProcessExitError, StoppedError
-from ..io import IO
-from ..relay import Relay
-from ..scope import Scope
-from ..stop import StopSignal
-from .args import _makes_coroutine
-from .child import Asker, _asking_as
 from .sent import PLAIN, InScope
 from .task import (
     ProcessDetail,
@@ -219,8 +223,9 @@ class _ProcessTask(_Task):
         return self._starter is not None and not self._done.is_set()
 
     @on_io
-    def control(self, frame: Control) -> None:
-        """rt-io: handle the child's control frame: a Log, its Report or an Ask."""
+    def control(self, frame: object) -> None:
+        """rt-io: handle the child's control frame: a Log, its Report or an Ask;
+        TypeError, which rt-io logs, for any other."""
         if isinstance(frame, Log):
             self._relay.deliver(frame.payload)
         elif isinstance(frame, Report):
@@ -229,6 +234,8 @@ class _ProcessTask(_Task):
             crossing = self._crossing
             assert crossing is not None  # made before the child started
             crossing.endpoint.send_control(self._answer(self, frame))
+        else:
+            raise unknown(frame)
 
     @on_io
     def decoded(self, data: bytes) -> Any:

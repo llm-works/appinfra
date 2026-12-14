@@ -16,6 +16,7 @@ from typing import Any, Generic, Self, cast
 from typing_extensions import TypeVar
 
 from .chan import Chan
+from .chan.deadline import deadline_in, time_left
 from .chan.waiter import check_off_io, on_io
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
@@ -31,7 +32,6 @@ from .core.task import (
     _running,
     _spawned_as,
 )
-from .deadline import _deadline, _left
 from .errors import StoppedError
 from .pool import Pool
 
@@ -336,7 +336,7 @@ class Scope(Generic[T]):
                 scope's own tasks, which cannot wait for itself; on an event
                 loop's thread while a task runs, where aclose() is for.
         """
-        deadline = _deadline(timeout)
+        deadline = deadline_in(timeout)
         tasks = self._close()
         if tasks and timeout != 0 and asyncio._get_running_loop() is not None:
             raise RuntimeError(
@@ -345,7 +345,7 @@ class Scope(Generic[T]):
         if tasks and timeout != 0:
             check_off_io("Scope.close()")
         while tasks:
-            if not all(task.join(_left(deadline)) for task in tasks):
+            if not all(task.join(time_left(deadline)) for task in tasks):
                 return False
             # Those a worker had spawned by then, told of meanwhile: ahead of
             # the end of the task that spawned each
@@ -403,7 +403,7 @@ class Scope(Generic[T]):
 
     async def _aclosed(self, timeout: float | None, *, kill_left: bool) -> bool:
         """aclose(); with *kill_left*, kill what outlived *timeout*."""
-        deadline = _deadline(timeout)
+        deadline = deadline_in(timeout)
         tasks = self._close()
         if was_killed():  # before the close began: no wait at all
             self._kill_the_rest()
@@ -416,7 +416,7 @@ class Scope(Generic[T]):
         """True once each of *tasks* has ended, False at *deadline*."""
         ended = True
         while tasks and ended:
-            ended = all([await task.ajoin(_left(deadline)) for task in tasks])
+            ended = all([await task.ajoin(time_left(deadline)) for task in tasks])
             tasks = self.tasks  # as in close()
         if kill_left and not ended:
             self._kill_the_rest()

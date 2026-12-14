@@ -4,7 +4,7 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-The endpoint has no thread: rt-io (runtime/io.py) handles the other side's
+The endpoint has no thread: rt-io (io.py) handles the other side's
 frames in order, and sends this side's in the order posted."""
 
 from __future__ import annotations
@@ -20,25 +20,20 @@ from collections.abc import Callable
 from typing import Any, Protocol, cast
 
 from ...log import Logger
-from ..errors import StoppedError
-from ..io import IO, Conn
 from .codec import LinkCodec
-from .errors import ClosedError
+from .errors import ClosedError, StoppedError
 from .home import Home
+from .io import IO, Conn
 from .link import (
-    Answer,
-    Ask,
     Call,
     Cancel,
     Control,
     Frame,
+    Homed,
     LinkEnd,
-    Log,
     Release,
-    Report,
     Result,
     Return,
-    Stop,
     Taken,
     describe,
 )
@@ -61,10 +56,11 @@ _END = object()
 
 
 class Controls(Protocol):
-    """The receiver of a link's control frames; both calls run on rt-io."""
+    """The receiver of a link's control frames, which are its own to define
+    and to check; both calls run on rt-io."""
 
-    def control(self, frame: Control) -> None:
-        """A control frame from the other side."""
+    def control(self, frame: object) -> None:
+        """A frame the other side sent with send_control(), as it was sent."""
 
     def link_ended(self) -> None:
         """The link ended: the other side's frames handled, or this side closed."""
@@ -193,9 +189,10 @@ class Endpoint:
         call_id = next(self._ids)  # no pending call: _settle() drops it
         self._post(Call(call_id, object_id, op, data, None))
 
-    def send_control(self, frame: Control) -> None:
-        """Post *frame* to the other side, in order; never waits, takes no lock."""
-        self._post(frame)
+    def send_control(self, frame: object) -> None:
+        """Post *frame*, picklable, to the other side's controls, in order;
+        never waits, takes no lock."""
+        self._post(Control(frame))
 
     def release(self, object_id: int, count: int) -> None:
         """Post a Release of *count* handings over of *object_id*; takes no lock."""
@@ -412,15 +409,18 @@ class Endpoint:
 
     @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
-        """rt-io: route a frame to its caller, the controls, or the home."""
+        """rt-io: route a frame to its caller, the controls, or the home;
+        TypeError, which rt-io logs, for one of no link frame type."""
         self._conn = conn
         frame = pickle.loads(payload)
         if isinstance(frame, Result):
             self._settle(frame)
-        elif isinstance(frame, Stop | Report | Log | Ask | Answer):
-            self._controls.control(frame)
-        else:
+        elif isinstance(frame, Control):
+            self._controls.control(frame.frame)
+        elif isinstance(frame, Homed):
             self.home.handle(frame)
+        else:
+            raise TypeError(f"unknown link frame: {type(frame).__name__}")
 
     @on_io
     def _on_close(self, conn: Conn) -> None:

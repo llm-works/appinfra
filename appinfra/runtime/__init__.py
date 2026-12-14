@@ -8,12 +8,21 @@ What is exported here is the whole API: Runtime is final, a Task subclass
 other than Scheduler is a Scope's task_type, and layers above compose
 spawn(), Chan and Scope."""
 
+# Lock order: chan/'s, in chan/__init__.py. The runtime's locks that rt-io
+# takes are leaves under it, under which no other lock is taken but IO's
+# through a post: core/crossing.py's _Sink._lock, _ChildControls._lock and
+# _once()'s; core/task.py's _ACCEPTING, which rt-io takes as a task is
+# accepted, nothing called while it is held; and Slot._lock, of
+# scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under
+# it. It is reentrant, as a garbage collection may take it where it is held.
+
 from .chan import Chan, Correlator, Latest, Promise, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
 from .chan import Reply as ChanReply
 from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
+from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
 from .core.runtime import Runtime, process_context
 from .core.task import (
@@ -46,7 +55,6 @@ from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerLoad
 from .scope import Scope
-from .stop import StopSignal
 
 __all__ = [
     "Chan",

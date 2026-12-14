@@ -19,8 +19,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import ProcessConfig, ProcessExitError, StopSignal
-from appinfra.runtime.chan.link import Report
 from appinfra.runtime.core import process as process_module
+from appinfra.runtime.core.crossing import Report
 from tests.helpers.orders import orders
 from tests.helpers.rt_io import as_rt_io, run_as_rt_io
 
@@ -168,6 +168,12 @@ def test_the_task_ends_once_as_the_order_gives(
     assert run.child.close.call_count == int(want.closed)
     assert run.crossing.stop_child.call_count == int(want.stop_sent)
     assert run.child.kill.call_count == int(want.killed)
+
+
+def test_a_control_frame_the_task_does_not_know_is_refused() -> None:
+    run = Run(alive_at_io_end=True)
+    with as_rt_io(), pytest.raises(TypeError, match="unknown control frame: tuple"):
+        run.task.control(("stray", 1))
 
 
 def test_every_kind_of_order_is_played() -> None:

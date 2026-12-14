@@ -18,12 +18,12 @@ from typing import Any, Protocol
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled
+from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..core.ends import _noop
 from ..core.sent import InScope
 from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
-from ..stop import StopSignal
 from .policy import Lane
 
 # Events of a job's handle to the scheduler's serving task

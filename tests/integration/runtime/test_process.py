@@ -39,9 +39,10 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan import crossing as crossing_module
-from appinfra.runtime.chan.link import Report, Stop, link
+from appinfra.runtime.chan.link import Control, link
+from appinfra.runtime.core import crossing as crossing_module
 from appinfra.runtime.core import process as process_module
+from appinfra.runtime.core.crossing import Report, Stop
 from appinfra.runtime.core.ids import BLOCK_SIZE
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
@@ -588,7 +589,8 @@ class TestStop:
                 io, lambda c, p: frames.put(pickle.loads(p)), lambda c: None
             )
             if before == "stop":
-                parent.send(pickle.dumps(Stop()))  # as the task's cancel() does
+                # As the task's cancel() does
+                parent.send(pickle.dumps(Control(Stop())))
                 # Queued: rt-io writes it in its own time, which a busy machine
                 # delays. In the child's socket before the child starts
                 assert select.select([far._sock], [], [], DUE)[0]
@@ -598,11 +600,13 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                (far, MagicMock()),
+                crossing_module.Linked(far, MagicMock()),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
-                report = frames.get(timeout=DUE)
+                control = frames.get(timeout=DUE)
+                assert isinstance(control, Control)
+                report = control.frame
                 assert isinstance(report, Report)
                 _, error, stopped = pickle.loads(report.payload)
                 assert (stopped, error) == (True, None)
@@ -687,7 +691,7 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            crossing_module.open_child((far, MagicMock()))
+            crossing_module.open_child(crossing_module.Linked(far, MagicMock()))
             try:
                 crossing_module.ask("spawn", None, answers.put)
                 assert asked.wait(DUE)

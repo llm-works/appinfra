@@ -89,6 +89,8 @@ def test_the_chan_package_exports_its_api() -> None:
         "Recv",
         "Reply",
         "Send",
+        "StopSignal",
+        "StoppedError",
         "aselect",
         "select",
     }

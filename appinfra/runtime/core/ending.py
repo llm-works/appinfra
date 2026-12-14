@@ -15,9 +15,9 @@ from typing import Any
 
 from ...log import Logger
 from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
+from ..chan.waits import waiting
 from ..errors import StoppedError, TaskLostError
 from ..until import _until
-from ..waits import _waiting
 from .delivery import Delivery
 from .ends import _done, _late, _noop, _outcome
 from .task import TaskDone, _in_task, _Task
@@ -107,7 +107,7 @@ class Ending:
         waiter, left = ThreadWaiter(), list[Outcome]()
         forget = self.wake_when_ended(t, waiter.wake)
         try:
-            with _waiting():  # told of at once: park() tells of one that lasts
+            with waiting():  # told of at once: park() tells of one that lasts
                 park(waiter, left.append, timeout, stop)
         finally:
             forget()

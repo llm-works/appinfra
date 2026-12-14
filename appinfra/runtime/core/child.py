@@ -12,13 +12,12 @@ from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 
 from ...log import Logger
-from .. import fork
-from ..chan import Chan
-from ..chan.proxy import _ChanProxy
+from ..chan import Chan, fork
+from ..chan.io import IO
+from ..chan.proxy import homed_elsewhere
+from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
-from ..io import IO
-from ..stop import StopSignal
 from ..waits import _current_watcher
 from .args import (
     _check_has_result,
@@ -72,7 +71,9 @@ def _done_senders(done: _Done) -> tuple[_Done, _Done]:
     """spawn()'s *done*, as (sent_here, sent_by_main): the main process sends
     on a Chan of another process, which this process's end would keep the
     TaskDone from."""
-    return (None, done) if isinstance(done, _ChanProxy) else (done, None)
+    if done is not None and homed_elsewhere(done):
+        return None, done
+    return done, None
 
 
 def sched_refused() -> ValueError:

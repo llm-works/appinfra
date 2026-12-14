@@ -10,7 +10,8 @@ import asyncio
 from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, cast
 
-from .chan import Chan, _check_valid, _UnsendableError
+from .chan import Chan, _UnsendableError
+from .deadline import check_valid
 from .link import describe
 from .relay import Far
 from .waiter import StopLike, Waiter, check_off_io
@@ -81,14 +82,14 @@ class _ChanProxy(Chan[T]):
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> None:
         """As Chan.asend(); also raises as pickle.dumps() for *value*."""
-        _check_valid(timeout)
+        check_valid(timeout)
         await self._endpoint.acall(self._object_id, "send", (value,), timeout, stop)
 
     async def arecv(
         self, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> T:
         """As Chan.arecv()."""
-        _check_valid(timeout)
+        check_valid(timeout)
         value = await self._endpoint.acall(self._object_id, "recv", (), timeout, stop)
         return cast(T, value)
 
@@ -127,10 +128,15 @@ class _ChanProxy(Chan[T]):
         return f"<Chan proxy of object {self._object_id}>"
 
 
+def homed_elsewhere(chan: Chan[Any]) -> bool:
+    """True for a Chan homed in another process, held here as its proxy."""
+    return isinstance(chan, _ChanProxy)
+
+
 def _check_may_wait(timeout: float | None, call: str, instead: str) -> None:
     """Refuse a negative *timeout*, and any *call* on an event loop's thread
     or the runtime's I/O thread."""
-    _check_valid(timeout)
+    check_valid(timeout)
     check_off_io(f"a proxy's {call}()")
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(

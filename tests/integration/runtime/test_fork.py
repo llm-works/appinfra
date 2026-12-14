@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import ChanReply, Runtime, StopSignal, fork
+from appinfra.runtime import ChanReply, Runtime, StopSignal
+from appinfra.runtime.chan import fork
 from tests.helpers.runtime import local_config
 
 DUE = 10.0  # seconds: the failure path, not a wait

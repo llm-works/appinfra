@@ -18,11 +18,11 @@ from typing import Any
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
+from ..chan.stop import StopSignal
 from ..core.loop import was_killed
 from ..core.task import SpawnsFor, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError, TaskLostError
-from ..stop import StopSignal
 from .board import Board
 from .fleet import Fleet, _RuntimeClosingError, _WorkersNeverReadyError
 from .job import STOP, STOPPED, STOPS, SUBMIT, _Job

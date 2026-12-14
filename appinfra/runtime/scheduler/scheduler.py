@@ -16,7 +16,7 @@ from typing import Any
 
 from ...log import LoggerFactory
 from ..chan import Chan, ClosedError
-from ..chan.chan import Pickled, _pickled
+from ..chan.chan import Pickled, pickled
 from ..chan.codec import MAX_CALL
 from ..chan.link import describe
 from ..core.args import (
@@ -287,7 +287,7 @@ def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:
     """*fn* and *args*, pickled once for the worker; TypeError if they do not
     pickle, or exceed a frame."""
     try:
-        call = _pickled((fn, args))
+        call = pickled((fn, args))
     except Exception as e:  # A TimeoutError too: not a full lane
         raise _not_pickled(fn, e) from e
     if len(call.data) > MAX_CALL:

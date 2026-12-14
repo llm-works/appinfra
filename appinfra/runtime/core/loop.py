@@ -13,8 +13,8 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
+from ..chan.stop import StopSignal
 from ..errors import StoppedError
-from ..stop import StopSignal
 from .task import TaskKind, _label, _past_own_frames, _running, _Task
 from .uninterrupted import is_uninterrupted
 

@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable
 
-from .waits import _waiting
+from .chan.waits import waiting
 
 
 async def _until(
@@ -39,7 +39,7 @@ async def _until(
     try:
         # As things stand: what happens as the time runs out has its wake
         # still queued behind the timer
-        with _waiting():
+        with waiting():
             return await future or happened()
     finally:
         forget()

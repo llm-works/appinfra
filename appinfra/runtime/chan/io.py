@@ -23,9 +23,9 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from ..log import Logger
-from .chan.errors import ClosedError
-from .chan.waiter import serves_io
+from ...log import Logger
+from .errors import ClosedError
+from .waiter import serves_io
 
 THREAD_NAME = "appinfra-rt-io"
 
