@@ -12,7 +12,7 @@ spawn(), Chan and Scope."""
 # takes are leaves under it, under which no other lock is taken but IO's
 # through a post: core/cross/controls.py's _Sink._lock, _ChildControls._lock
 # and _once()'s; core/cross/frames.py's Receivers._lock, also taken under the
-# runtime's lock, and core/cross/remote.py's Runner._lock, nothing called
+# runtime's lock, and core/cross/runner.py's Runner._lock, nothing called
 # while either is held; core/task.py's _ACCEPTING, which rt-io takes as a
 # task is accepted, nothing called while it is held; and Slot._lock, of
 # scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under
