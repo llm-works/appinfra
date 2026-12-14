@@ -1164,8 +1164,9 @@ checks: a list or a dict of a task's own is assigned once `spawn()` has returned
 itself needs is passed to its function. The class adds state, and methods of its own; it does not
 redefine what `Task` defines, which the scope stops and tracks its tasks with. A class that is not
 a `Task` subclass, defines an `__init__` or a `__new__` of its own, as `Scheduler` does, redefines
-another `Task` member, is abstract, or declares `__slots__`, whose fields would have no default,
-raises `TypeError`.
+another `Task` member or an attribute hook (`__setattr__`, `__getattribute__`, `__delattr__`), a
+mixin's included, is abstract, or declares `__slots__`, whose fields would have no default, raises
+`TypeError`.
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and

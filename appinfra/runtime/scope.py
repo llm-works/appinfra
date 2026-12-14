@@ -414,8 +414,8 @@ class Scope(Generic[T]):
 def _checked(task_type: type[T]) -> type[T]:
     """*task_type*, if a scope can make its tasks of it: a Task subclass that
     redefines no Task member, __init__ included, which is never called; not
-    abstract, and with no __slots__ of its own, which would leave its fields
-    unset."""
+    abstract, and declaring no __slots__, which would leave its fields unset
+    or unsettable."""
     if not (isinstance(task_type, type) and issubclass(task_type, Task)):
         raise TypeError(f"task_type must be a Task subclass, got {task_type!r}")
     name = task_type.__name__
@@ -424,14 +424,20 @@ def _checked(task_type: type[T]) -> type[T]:
     if inspect.isabstract(task_type):
         raise TypeError(f"task_type {name} is abstract")
     for cls in task_type.__mro__[: task_type.__mro__.index(Task)]:
-        if cls.__dict__.get("__slots__"):
+        if "__slots__" in cls.__dict__:
             raise TypeError(
                 f"task_type {name} has __slots__: its fields are class "
                 "attributes with defaults"
             )
-        redefined = sorted(_TASK_MEMBERS.intersection(cls.__dict__))
-        if redefined:
-            raise TypeError(f"task_type {name} redefines Task.{redefined[0]}")
+    # What its objects end up with, from a mixin on either side of Task too
+    redefined = sorted(
+        member
+        for member in _TASK_MEMBERS
+        if inspect.getattr_static(task_type, member)
+        is not inspect.getattr_static(Task, member)
+    )
+    if redefined:
+        raise TypeError(f"task_type {name} redefines Task.{redefined[0]}")
     return task_type
 
 
@@ -448,7 +454,12 @@ _ANNOTATIONS = {
 }
 
 # What a task_type may not define: Task's own members, which the scope stops,
-# waits for and tracks its tasks with, and __new__, which no task of it runs
+# waits for and tracks its tasks with; __new__, which no task of it runs; and
+# the attribute hooks, which would run its code wherever the scope or the
+# runtime reads or sets a task's fields
 _TASK_MEMBERS = (set(vars(Task)) - set(vars(_Plain)) - _ANNOTATIONS - {"__slots__"}) | {
-    "__new__"
+    "__new__",
+    "__setattr__",
+    "__getattribute__",
+    "__delattr__",
 }

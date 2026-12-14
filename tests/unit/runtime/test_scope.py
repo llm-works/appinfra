@@ -23,6 +23,13 @@ class Slotted(Task):
     __slots__ = ("label",)
 
 
+class EmptySlots(Task):
+    """No instance dict at all: its fields can be read, never set."""
+
+    __slots__ = ()
+    label: str = ""
+
+
 class Overrides(Task):
     """Redefines a member the scope stops its tasks with."""
 
@@ -35,6 +42,37 @@ class Allocates(Task):
 
     def __new__(cls) -> Allocates:
         return super().__new__(cls)
+
+
+class Guarded:
+    """A mixin whose __setattr__ refuses private names."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        object.__setattr__(self, name, value)
+
+
+class GuardedFirst(Guarded, Task):
+    """The hook from a mixin before Task."""
+
+
+class GuardedLast(Task, Guarded):
+    """The hook from a mixin after Task, which object's would not beat."""
+
+
+class Sets(Task):
+    """Runs its own code on each attribute set."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+
+
+class Reads(Task):
+    """Runs its own code on each attribute read."""
+
+    def __getattribute__(self, name: str) -> object:
+        return object.__getattribute__(self, name)
 
 
 class Extends(Task):
@@ -67,8 +105,13 @@ class Abstract(Task, metaclass=ABCMeta):
         (Initialized, "has an __init__ of its own"),
         (Abstract, "is abstract"),
         (Slotted, "has __slots__"),
+        (EmptySlots, "has __slots__"),
         (Overrides, "redefines Task.cancel"),
         (Allocates, "redefines Task.__new__"),
+        (Sets, "redefines Task.__setattr__"),
+        (Reads, "redefines Task.__getattribute__"),
+        (GuardedFirst, "redefines Task.__setattr__"),
+        (GuardedLast, "redefines Task.__setattr__"),
     ],
     ids=[
         "not a Task",
@@ -77,8 +120,13 @@ class Abstract(Task, metaclass=ABCMeta):
         "own __init__",
         "abstract",
         "slots",
+        "empty slots",
         "a Task member",
         "__new__",
+        "__setattr__",
+        "__getattribute__",
+        "a hook from a mixin before Task",
+        "a hook from a mixin after Task",
     ],
 )
 def test_a_task_type_its_tasks_cannot_be_made_of_is_refused(
