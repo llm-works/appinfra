@@ -1159,12 +1159,13 @@ they run, and they stop with its owner or the runtime.
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its
 fields: each field reads as its default until the spawner sets it, once `spawn()` has returned.
-A default is shared by every task of the class, so it is immutable: a list or a dict of a task's
-own is assigned once `spawn()` has returned. What the task itself needs is passed to its function.
-The class adds state, and methods of its own; it does not redefine what `Task` defines, which the
-scope stops and tracks its tasks with. A class that is not a `Task` subclass, defines an
-`__init__` or a `__new__` of its own, as `Scheduler` does, redefines another `Task` member, is
-abstract, or declares `__slots__`, whose fields would have no default, raises `TypeError`.
+A default is shared by every task of the class, so it is meant to be immutable, which nothing
+checks: a list or a dict of a task's own is assigned once `spawn()` has returned. What the task
+itself needs is passed to its function. The class adds state, and methods of its own; it does not
+redefine what `Task` defines, which the scope stops and tracks its tasks with. A class that is not
+a `Task` subclass, defines an `__init__` or a `__new__` of its own, as `Scheduler` does, redefines
+another `Task` member, is abstract, or declares `__slots__`, whose fields would have no default,
+raises `TypeError`.
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and
