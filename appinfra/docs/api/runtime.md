@@ -1217,7 +1217,9 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
 - a close from one of the scope's own tasks cancels every task, then raises `RuntimeError`: a
   task cannot wait for itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
-  nothing of work that keeps coming
+  nothing of work that keeps coming. `task(task_id)` is the one of that id among them, `None` if
+  it is not, found without a scan: a task a process task's child spawned through the scope, say,
+  known to the main process by its id
 - `close(timeout=None)` cancels every task still running, then waits up to `timeout` for each:
   `True` once all have ended, `False` with the rest left in `tasks`, for a `kill()` say. `await
   aclose()` and `async with` are the same in a coroutine. The wait joins, as `Task.join()` does:
@@ -1586,7 +1588,7 @@ turns on the scheduler's decisions alone.
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
-| `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `close`, `aclose`, context manager |
+| `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `task`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
