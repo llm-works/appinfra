@@ -38,7 +38,17 @@ from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
 from .process import _ProcessTask
-from .remote import JOIN, SPAWN, Join, RemoteTasks, _JoinedTask, serve
+from .remote import (
+    JOIN,
+    JOIN_END,
+    SPAWN,
+    UNJOIN,
+    Join,
+    RemoteTasks,
+    _JoinedTask,
+    joined_end,
+    serve,
+)
 from .sent import InScope
 from .shutdown import IO_STOP_FLOOR
 from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
@@ -96,6 +106,8 @@ class Runtime(_Runtime):
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
             SPAWN: self._ask_spawn,
             JOIN: self._ask_join,
+            UNJOIN: self._ask_unjoin,
+            JOIN_END: self._ask_join_end,
         }
         self._remote: RemoteTasks | None = None  # set by start()
         # Numbers each child process, for the block of its tasks' ids (ids.py)
@@ -265,7 +277,7 @@ class Runtime(_Runtime):
         """A child's Ask "spawn": spawn the task it requests, as remote.serve()."""
         assert self._io is not None  # a child asks: started
         spawn = functools.partial(self._spawn_asked, process)
-        serve(self._lg, self._io, spawn, process, data)
+        serve(self._lg, self._io, self._delivery, spawn, process, data)
 
     @on_io
     def _spawn_asked(
@@ -354,6 +366,24 @@ class Runtime(_Runtime):
             return self._admit(make, request.key, request.done, scope)
 
         scope._hold(admit, request.name, running=True)
+
+    def _ask_unjoin(self, process: _ProcessTask, key: int) -> None:
+        """A child's Ask "unjoin": the task it asked to hold, task *key*, was
+        not spawned after all; nothing if it holds none of that id."""
+        with self._lock:
+            t = self._tasks.get(key)
+        if isinstance(t, _JoinedTask):
+            t.unspawned()
+
+    def _ask_join_end(self, process: _ProcessTask, asked: tuple[int, bytes]) -> None:
+        """A child's Ask "join_end": how a task it asked to hold ended, one
+        with a done there; nothing if it holds none of that id."""
+        task_id, data = asked
+        told = joined_end(self._lg, process, task_id, data)
+        with self._lock:
+            t = self._tasks.get(task_id)
+        if isinstance(t, _JoinedTask):
+            t._told(told)
 
     def _kill(self, t: _Task) -> None:
         """_Runtime._kill(); a task of a child's is killed, and lost, there."""

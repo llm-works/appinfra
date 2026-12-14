@@ -75,6 +75,19 @@ class Delivery:
                 t.done_on_loop = True
         self._on_loop(chan, end)
 
+    def send_on(self, chan: Chan[TaskDone], end: TaskDone) -> None:
+        """Send *end* on *chan* without waiting, as send() does, for an end no
+        task of this runtime reports: a spawn a child asked for and was refused."""
+        if isinstance(chan, _ChanProxy):
+            self._on_loop(chan, _snapshot(end))
+            return
+        try:
+            chan.send(end, timeout=0)
+        except ClosedError:
+            return  # nobody receives any more
+        except TimeoutError:
+            self._on_loop(chan, end)
+
     def drain(self, deadline: float) -> None:
         """Wait until *deadline*, and SEND_FLOOR seconds at least, until no end
         is being reported or left to the loop, whose stop cancels those left to

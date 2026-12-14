@@ -18,7 +18,7 @@ import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Final, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, cast
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
@@ -30,7 +30,8 @@ from ..chan.waiter import Outcome, Waiter, on_io
 from ..io import IO
 from ..stop import StopSignal
 from .args import _makes_coroutine
-from .ends import _noop
+from .delivery import Delivery
+from .ends import _noop, _snapshot
 from .sent import InScope
 from .task import (
     Post,
@@ -52,10 +53,15 @@ ACCEPTED: Final = "accepted"
 # What the main runtime tells a handle: ACCEPTED, an end, or None for a loss
 Told = Ended | Literal["accepted"] | None
 
-# The asks a child's requests travel as: to spawn a task, and to hold one it
-# spawns itself in a Scope of the main process (Joined)
+# The asks a child's requests travel as: to spawn a task, to hold one it
+# spawns itself in a Scope of the main process (Joined), to let that one go
+# once its spawn raised, and to tell how it ended. An ask is handled in
+# order, before the link ends: unlike a value on a Chan of the child, which
+# is lost if the child ends before the main process reads it
 SPAWN = "spawn"
 JOIN = "join"
+UNJOIN = "unjoin"
+JOIN_END = "join_end"
 
 # The stops a handle has sent, the last one never sent: it let its task go
 _CANCEL, _KILL, _LET_GO = 1, 2, 3
@@ -93,7 +99,8 @@ class Spawn:
     *view* is the Scope made in the child that spawns it, if any: the main
     runtime holds it as that Scope makes its tasks. *done* is spawn()'s, if
     it is a Chan of another process than the child: the main runtime sends
-    the TaskDone, which the child's end then cannot keep from it."""
+    the TaskDone, a refusal's too, which the child's end then cannot keep
+    from it."""
 
     key: int
     call: bytes
@@ -371,13 +378,23 @@ class _RemoteTask(_Handle):
         request.ends._feed(_Fed(io.call_soon, self._told, _noop, request.ends))
         endpoint = child_endpoint()
         data, handed = endpoint.encode_handed(request)
+        # Before the ask: its end, on rt-io, may come before this returns
+        self._hand_done(request.done is not None)
         try:
             ask(SPAWN, data, self._answered)
         except ClosedError:  # the link ended: what was handed for it may be
             # held again since its home dropped what it held
+            self._hand_done(False)
             endpoint.unsent(handed)
             call.unsent()
             io.call_soon(self._let_go)
+
+    def _hand_done(self, handed: bool) -> None:
+        """The main runtime sends the end on the request's done if *handed*,
+        this handle if not."""
+        if self._request.done is not None:
+            self.done_elsewhere = handed
+            self.done_chan = None if handed else self._request.done
 
     def stop_with_runtime(self) -> None:
         """The child's runtime stops: cancel a task something here owns, and
@@ -404,18 +421,20 @@ class _RemoteTask(_Handle):
         if answer is None:
             self._let_go()
         elif answer.error is not None and not self._done.is_set():
+            self._hand_done(False)  # not served there: no end is sent there
             self.exception = RuntimeError(answer.error)
             self._complete()
 
 
 class _JoinedTask(_Handle):
     """In the main process: the handle of a task a child spawned itself, in a
-    Scope here (Joined). It ends as that task does, without its outcome, or
-    with the child."""
+    Scope here (Joined). It ends as that task does, or with the child; its
+    outcome is told only on a done it was given, never by the handle."""
 
     __slots__ = ("_unfeed",)
 
-    # Its outcome stays in the child: told (None, None, stopped)
+    # Whatever it holds: told (None, None, stopped), or with a done the
+    # outcome, kept only to be sent on that done
     tells_outcome = False
 
     def __init__(self, shared: RemoteTasks, stop: StopSignal, request: Join) -> None:
@@ -437,12 +456,67 @@ class _JoinedTask(_Handle):
         self._unfeed()
         super()._complete()
 
+    @on_io
+    def unspawned(self) -> None:
+        """rt-io: its spawn in the child raised: there is no task, so the
+        handle ends, as one told so, sending nothing on its done."""
+        self.done_chan = None
+        self._told((None, None, False))
+
+
+def _noop_answer(answer: Answer | None) -> None:
+    """An ask no answer changes anything for."""
+
+
+def _ask_end(lg: Logger, task_id: int, told: Told) -> None:
+    """In the child: tell the main runtime how joined task *task_id* ended,
+    as an ask. An end that cannot be encoded is logged, and told as a
+    failure that says so; nothing once the link has ended."""
+    endpoint = child_endpoint()
+    try:
+        data, handed = endpoint.encode_handed(told)
+    except Exception as e:
+        lg.warning(
+            "task end cannot be sent to the process that asked for it",
+            extra={"task_id": task_id, "exception": e},
+        )
+        data, handed = endpoint.encode_handed(_not_told(e))
+    try:
+        ask(JOIN_END, (task_id, data), _noop_answer)
+    except ClosedError:
+        endpoint.unsent(handed)
+
+
+def joined_end(lg: Logger, process: AskingProcess, task_id: int, data: bytes) -> Told:
+    """In the main process: how joined task *task_id* ended, as its child told
+    it with *data*; one that does not decode here is logged, and told as a
+    failure that says so."""
+    try:
+        told: Told = process.decoded(data)
+    except Exception as e:
+        lg.warning(
+            "task end cannot be decoded",
+            extra={"task_id": task_id, "exception": e},
+        )
+        return _not_told(e)
+    return told
+
 
 class Joined:
     """In the child: a task it spawns itself, in a Scope of the main process,
     whose handle there stops it and ends with it (_JoinedTask)."""
 
-    __slots__ = ("_lg", "_key", "_stops", "_ends", "_tells_outcome")
+    __slots__ = (
+        "_lg",
+        "_key",
+        "_stops",
+        "_ends",
+        "_sends_outcome",
+        "_done_chan",
+        "_guard",
+        "_refused",
+        "_end",
+    )
 
     def __init__(
         self,
@@ -460,7 +534,11 @@ class Joined:
         self._lg, self._key = lg, key
         self._stops: Chan[int] = Chan(None)
         self._ends = _Ends(None)
-        self._tells_outcome = done is not None  # for the TaskDone sent there
+        self._sends_outcome = done is not None  # for the TaskDone sent there
+        # Refused there, the end is sent on done from here: whichever of the
+        # refusal and the end comes second sends it, under the guard
+        self._done_chan, self._guard = done, threading.Lock()
+        self._refused, self._end = False, cast("TaskDone | None", None)
         request = Join(key, name, kind, asker, view, done, self._stops, self._ends)
         endpoint = child_endpoint()
         data, handed = endpoint.encode_handed(request)
@@ -478,6 +556,10 @@ class Joined:
                 extra={"task_id": self._key, "error": answer.error},
             )
             self._stops._offer(_CANCEL)
+            with self._guard:
+                self._refused, end = True, self._end
+            if end is not None:
+                self._send_end(end)
 
     def follow(self, io: IO, task: Task) -> None:
         """*task* was spawned: stop it as its handle asks, and tell its end."""
@@ -485,20 +567,45 @@ class Joined:
         unfeed = self._stops._feed(_Fed(io.call_soon, stop, _noop, self._stops))
         task._when_returned(functools.partial(self._returned, task))
         task._on_end(functools.partial(_ended, self._lg, task, self._ends, unfeed))
+        if self._done_chan is not None:
+            task._on_end(self._ended_here)
+
+    def _ended_here(self, end: TaskDone) -> None:
+        """The task ended, on any thread: its end goes on done from here only
+        if the main runtime refused to hold it."""
+        with self._guard:
+            refused = self._refused
+            if not refused:
+                self._end = end
+        if refused:
+            self._send_end(end)
+
+    def _send_end(self, end: TaskDone) -> None:
+        """Send *end* on done, never waiting; dropped once the link has ended."""
+        assert self._done_chan is not None  # only a Joined with a done sends
+        with contextlib.suppress(ClosedError):
+            self._done_chan._offer(_snapshot(end))
 
     def _returned(self, task: Task) -> None:
-        """The task's call ended, on any thread, lost before or not."""
-        if self._tells_outcome:
-            _returned(self._lg, task, self._ends)
-            return
+        """The task's call ended, on any thread, lost before or not: its
+        outcome is told as it is, the error unannotated, as this process's
+        own; without a done, only whether it was stopped."""
         t = task._t
-        if t.lost:  # as _returned(): the loss first
+        if self._sends_outcome:  # for the TaskDone the main runtime sends
+            if t.lost:  # as _returned(): the loss first
+                _ask_end(self._lg, t.id, None)
+            _ask_end(self._lg, t.id, (t.result, t.exception, t.stopped))
+            return
+        if t.lost:
             _tell(self._lg, self._ends, t.id, None)
         _tell(self._lg, self._ends, t.id, (None, None, t.stopped))
 
     def unspawned(self) -> None:
-        """The task was not spawned after all: end its handle."""
-        self._ends._offer((None, None, False))
+        """The task was not spawned after all: end its handle, which sends no
+        end on a done. Asked, not told on the request's ends: an ask reaches
+        the main runtime even if this process ends at once."""
+        with contextlib.suppress(ClosedError):  # the link ended: it ends too
+            ask(UNJOIN, self._key, _noop_answer)
 
 
 class AskingProcess(Protocol):
@@ -528,11 +635,17 @@ class SpawnFor(Protocol):
 
 @on_io
 def serve(
-    lg: Logger, io: IO, spawn: SpawnFor, process: AskingProcess, data: bytes
+    lg: Logger,
+    io: IO,
+    delivery: Delivery,
+    spawn: SpawnFor,
+    process: AskingProcess,
+    data: bytes,
 ) -> None:
     """rt-io, in the main process: spawn what *process*'s child requested with
     *data* through *spawn*; follow the request's stops, and tell how the task
-    ended."""
+    ended. A refusal is told too, and sent on the request's done through
+    *delivery*: from here on, nothing raises."""
     request: Spawn = process.decoded(data)
     name, done = request.name, request.done
     options = (name, done, request.target, request.derive_lg, request.key)
@@ -541,6 +654,8 @@ def serve(
         task = spawn(request.asker, request.view, fn, args, *options)
     except Exception as e:
         _tell(lg, request.ends, request.key, (None, e, False))
+        if done is not None:  # the child's handle handed it over
+            delivery.send_on(done, TaskDone(request.key, name, None, e))
         return
     stop = functools.partial(_stop, task)
     gone = functools.partial(_stop, task, _CANCEL) if request.owned else _noop
