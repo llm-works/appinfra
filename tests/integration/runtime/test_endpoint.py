@@ -495,8 +495,10 @@ class _Kept:
 
 
 class TestControls:
-    def test_a_frame_the_link_does_not_know_goes_to_the_controls(self) -> None:
-        """What one side sends as a control frame, of whatever type, reaches
+    def test_a_control_frame_of_any_type_reaches_the_other_sides_controls(
+        self,
+    ) -> None:
+        """What one side sends with send_control(), of whatever type, reaches
         the other side's controls as it was sent, in send order, both ways."""
         with running_io() as io:
             near, far = link()

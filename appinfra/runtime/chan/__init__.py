@@ -26,12 +26,8 @@ both, the latest value of a state, and the stop signal their waits take."""
 # any of the others.
 #
 # Leaves, under which no other lock is taken but IO's through a post:
-# LinkCodec._lock and _ANSWERING. Those of the runtime are leaves too:
-# core/crossing.py's _Sink._lock, _ChildControls._lock and _once()'s;
-# core/task.py's _ACCEPTING, which rt-io takes as a task is accepted, nothing
-# called while it is held; and Slot._lock, of scheduler/slot.py, which rt-io
-# takes as a task ends: a frame is posted under it. It is reentrant, as a
-# garbage collection may take it where it is held.
+# LinkCodec._lock and _ANSWERING. A lock of chan's user that rt-io takes, in
+# a control, a watcher or a post, must be a leaf too.
 # ThreadWaiter._lock is not a mutex: it parks its thread, and wake() releases it.
 
 from .chan import Chan, Reply
