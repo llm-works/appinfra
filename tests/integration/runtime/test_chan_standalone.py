@@ -9,6 +9,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 import appinfra.runtime.chan as chan_package
 
 CHAN = Path(chan_package.__file__).parent
@@ -30,9 +32,26 @@ def _leaves(node: ast.AST) -> bool:
     )
     return any(
         name.split(".")[0] == "appinfra"
-        and not name.startswith(("appinfra.log", "appinfra.runtime.chan"))
+        and not any(
+            name == allowed or name.startswith(allowed + ".")
+            for allowed in ("appinfra.log", "appinfra.runtime.chan")
+        )
         for name in names
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "leaves"),
+    [
+        ("import appinfra.runtime.chan_extra", True),
+        ("from appinfra.log_extra import x", True),
+        ("import appinfra.runtime.chan.codec", False),
+        ("from appinfra.log import Logger", False),
+    ],
+)
+def test_an_allowed_package_is_matched_whole(source: str, leaves: bool) -> None:
+    (node,) = ast.parse(source).body
+    assert _leaves(node) is leaves
 
 
 def test_no_module_of_chan_imports_from_outside_it() -> None:
