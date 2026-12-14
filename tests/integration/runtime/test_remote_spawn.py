@@ -886,7 +886,8 @@ class TestOnceItsProcessEnds:
         scope.spawn(member_spawns_a_remote_task, up, ids, target=Target.ISOLATED)
         up.recv(DUE)
         remote_id = ids.recv(DUE)
-        remote = next(task for task in scope.tasks if task.id == remote_id)
+        remote = scope.task(remote_id)
+        assert remote is not None
         assert scope.close(DUE)
         assert remote.wait(0) is True
 
@@ -927,5 +928,7 @@ class TestALostRemoteTask:
         )
         up.recv(DUE)
         remote_id = ids.recv(DUE)
-        next(task for task in scope.tasks if task.id == remote_id).kill()
+        remote = scope.task(remote_id)
+        assert remote is not None
+        remote.kill()
         assert asker.wait(DUE) is True

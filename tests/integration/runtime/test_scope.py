@@ -967,6 +967,24 @@ class TestTasks:
         assert scope.tasks == (running,)
         assert scope.close(DUE)
 
+    def test_a_task_is_found_by_its_id(self, rt: Runtime) -> None:
+        """Its own, and a nested scope's; None for an id it does not hold."""
+        scope = Scope(rt)
+        (own,) = started(scope, 1)
+        (nested,) = started(Scope(scope), 1)
+        assert scope.task(own.id) is own
+        assert scope.task(nested.id) is nested
+        assert scope.task(-1) is None
+        assert scope.close(DUE)
+
+    def test_an_ended_task_is_found_no_more(self, rt: Runtime) -> None:
+        """As tasks lists it no more."""
+        scope = Scope(rt)
+        ended = scope.spawn(fails)
+        assert ended.join(DUE)
+        assert scope.task(ended.id) is None
+        assert scope.close(DUE)
+
     def test_done_is_passed_to_the_spawner(self, rt: Runtime) -> None:
         """The task's end goes to *done*; close() waits for it all the same."""
         scope = Scope(rt)
@@ -1331,8 +1349,9 @@ class TestTaskType:
         with Scope(spawning_rt, name="outer", task_type=Job, timeout=DUE) as scope:
             scope.spawn(holds_one_through_a_local_scope, pooled, ids, target=target)
             task_id, name = ids.recv(DUE)
-            assert wait_until(lambda: task_id in {t.id for t in scope.tasks}, DUE)
-            (held,) = [task for task in scope.tasks if task.id == task_id]
+            assert wait_until(lambda: scope.task(task_id) is not None, DUE)
+            held = scope.task(task_id)
+            assert held is not None
             assert type(held) is (Job if pooled else Task)
             assert name == held.name == "outer"
 

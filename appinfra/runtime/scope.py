@@ -179,6 +179,12 @@ class Scope(Generic[T]):
             # One marked ended is dropped by its wake just after: not running
             return tuple(task for task in self._live.values() if task.alive())
 
+    def task(self, task_id: int) -> Task | None:
+        """The task of *task_id* among tasks, None if it is not; in O(1)."""
+        with self._lock:
+            task = self._live.get(task_id)
+        return task if task is not None and task.alive() else None
+
     def spawn(
         self,
         fn: Callable[..., Any],
