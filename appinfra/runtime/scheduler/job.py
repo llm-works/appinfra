@@ -20,7 +20,7 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled
 from ..chan.waiter import on_io
 from ..core.ends import _noop
-from ..core.task import TaskKind, _Task
+from ..core.task import Task, TaskKind, _Task
 from ..errors import StoppedError
 from ..stop import StopSignal
 from .policy import Lane
@@ -70,6 +70,7 @@ class Scoped(NamedTuple):
     """The Scope a job's Task is in, as the job's worker needs it."""
 
     name: str | None  # of a task spawned in it without one
+    task_type: type[Task]  # of the objects it makes of its tasks
 
 
 class _Job:

@@ -298,7 +298,7 @@ def _sent(job: _Job) -> Job:
     asker = None
     if job.scope is not None:
         assert job.task_id is not None  # set as its handle is made
-        asker = Asker(job.task_id, job.scope.name)
+        asker = Asker(job.task_id, job.scope.name, job.scope.task_type)
     return Job(
         id=job.id,
         call=job.call,

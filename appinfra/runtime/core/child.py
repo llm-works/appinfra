@@ -32,11 +32,20 @@ from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 
 
+class InScope(NamedTuple):
+    """The Scope a process task is in, as its child needs it: none is one of
+    no name, and of Task."""
+
+    name: str | None  # of a task spawned without one
+    task_type: type[Task]  # the class the Scope makes its tasks objects of
+
+
 class Asker(NamedTuple):
     """A task in a Scope of the main process, as what it spawns here asks."""
 
     task_id: int  # the main runtime's: not its own here if a Scheduler's job
     name: str | None  # the Scope's, for a task spawned without one
+    task_type: type[Task]  # the class the Scope makes its tasks objects of
 
 
 # In a task in a Scope of the main process: that task
@@ -56,6 +65,16 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         _asker.reset(token)
 
 
+def _made_as(task_type: type[Task], task: Task) -> Task:
+    """*task*'s handle as an object of *task_type*, as a Scope of the main
+    process makes it."""
+    if task_type is Task:
+        return task
+    made = object.__new__(task_type)
+    made._become(task)
+    return made
+
+
 def sched_refused() -> ValueError:
     """The refusal of a SCHED task with no Scheduler to place it."""
     return ValueError("a SCHED task needs the runtime's spawner: it has none")
@@ -72,14 +91,13 @@ class _InChildRuntime(_Runtime):
         io: IO,
         ids: TaskIds,
         stop: StopSignal,
-        scope_name: str | None,
+        scope: InScope,
         sched: bool,
     ) -> None:
-        """*scope_name* is the name of a task spawned without one, if the
-        process task is in a Scope; *sched* whether a SCHED task has a
-        Scheduler to place it."""
+        """*scope*: the Scope the process task is in, as InScope gives it;
+        *sched* whether a SCHED task has a Scheduler to place it."""
         super().__init__(lg, config)
-        self._scope_name = scope_name
+        self._scope = scope
         self._sched = sched
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
@@ -110,13 +128,14 @@ class _InChildRuntime(_Runtime):
         name = _task_name(name)
         # In a Scope of the main process: what it spawns is to be too
         asker = _asker.get()
-        # The Scope's name, as the main process gives it
-        name = name or (self._scope_name if asker is None else asker.name)
+        # The Scope's name and class, as the main process gives them
+        scope = self._scope if asker is None else InScope(asker.name, asker.task_type)
+        name = name or scope.name
         if target is Target.LOCAL:
             here = (spawner, fn, args, name, done, target, derive_lg)
-            if asker is None:
+            if asker is None:  # in no Scope of the main process
                 return super()._spawn_for(*here, task_id)
-            return self._spawn_joined(asker, *here)
+            return _made_as(scope.task_type, self._spawn_joined(asker, *here))
         _check_has_result(fn)
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
@@ -124,7 +143,7 @@ class _InChildRuntime(_Runtime):
         # Spawned through a Scope of this process, the task is owned
         asker_id = None if asker is None else asker.task_id
         call = packed(fn, args, owned=spawner is not self, asker=asker_id)
-        return self._spawn_packed(spawner, call, *options)
+        return _made_as(scope.task_type, self._spawn_packed(spawner, call, *options))
 
     def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
         """The handle of the task the main runtime spawns to make *call*."""
@@ -169,7 +188,7 @@ class _InChildRuntime(_Runtime):
         joined = Joined(self._lg, task_id, name, kind, asker.task_id)
         options = (name, done, target, derive_lg, task_id)
         try:
-            own = Asker(task_id, asker.name)
+            own = Asker(task_id, asker.name, asker.task_type)
             task = self._spawn_known(own, spawner, fn, args, *options)
         except BaseException:
             joined.unspawned()
@@ -226,7 +245,7 @@ class _ChildRuntime:
         self._sched = sched
         self._lock = threading.Lock()  # guards everything below
         # Set by open()
-        self._parts: tuple[Logger, IO, StopSignal, str | None] | None = None
+        self._parts: tuple[Logger, IO, StopSignal, InScope] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
 
@@ -234,12 +253,10 @@ class _ChildRuntime:
         """Pickled as what it was made with alone."""
         return (_ChildRuntime, (self._config, self._block, self._sched))
 
-    def open(
-        self, lg: Logger, io: IO, stop: StopSignal, scope_name: str | None
-    ) -> None:
+    def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
         """In the child, before its call: set its logger, rt-io and stop, and
-        the name of a task spawned without one."""
-        self._parts = (lg, io, stop, scope_name)
+        the Scope the process task is in."""
+        self._parts = (lg, io, stop, scope)
         fork.began(self)  # before the first spawn makes a runtime: rt-io runs
 
     def spawn(
@@ -293,10 +310,10 @@ class _ChildRuntime:
                 raise NotRunningError("runtime is not running")
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
-                lg, io, stop, scope_name = self._parts
+                lg, io, stop, scope = self._parts
                 ids = TaskIds(self._block)
                 self._runtime = _InChildRuntime(
-                    lg, self._config, io, ids, stop, scope_name, self._sched
+                    lg, self._config, io, ids, stop, scope, self._sched
                 )
             return self._runtime
 

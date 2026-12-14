@@ -1162,12 +1162,16 @@ job.wait(5.0)  # a Task as any: wait(), cancel(), kill(), join(), lost
 The object `spawn()` returns is the one `tasks` holds, and so does every scope it is nested in.
 Through a `Pool`, `Scope(Pool(outer, 8))`, the two scopes each hold the task as an object of
 their own `task_type`, equal to the other's, with fields of its own; an inner scope whose
-`task_type` is `Task` holds, and its `spawn()` returns, the outer scope's object. The scope types
-the tasks it holds, in its own process: what its tasks spawn through `this_task()` is of the class
-too, a task a process task's child asks the main runtime for included. The handle the child gets
-back is made by the child's runtime, and is a plain `Task`. A nested scope's tasks are of that
-scope's own `task_type`. The scope does not have to be closed: one left open holds its tasks as
-they run, and they stop with its owner or the runtime.
+`task_type` is `Task` holds, and its `spawn()` returns, the outer scope's object. What its tasks
+spawn through `this_task()` is of the class too, a task a process task's child asks the main
+runtime for included: in a worker or a process task's child, the handle `spawn()` returns there
+is of the class, as is the object the scope holds. Each process makes an object of its own, its
+fields at their defaults until a spawner in that process sets them. A child imports the class, so
+for a task of the scope that runs in another process (`SCHED`, `ISOLATED`, or any task of a
+`Scheduler`'s) the class is defined at module level: `spawn()` raises `TypeError` for one that is
+not, such as a class defined in a function, which a scope of `LOCAL` tasks takes. A nested scope's
+tasks are of that scope's own `task_type`. The scope does not have to be closed: one left open
+holds its tasks as they run, and they stop with its owner or the runtime.
 
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its

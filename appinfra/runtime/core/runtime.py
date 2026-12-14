@@ -190,6 +190,8 @@ class Runtime(_Runtime):
         placer = self._placer(target)
         call = (spawner, fn, args, name, done, target, derive_lg, task_id)
         if placer is None:
+            if target is Target.ISOLATED and isinstance(spawner, Scope):
+                spawner._sent_class()  # its child makes handles of it: refused here
             return super()._spawn_for(*call)
         return placer._spawn_for(*call)
 

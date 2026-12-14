@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import pickle
 import threading
 from collections.abc import Callable, Coroutine
 from types import TracebackType
@@ -30,6 +31,7 @@ from .core.task import (
 )
 from .deadline import _deadline, _left
 from .errors import StoppedError
+from .pool import Pool
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -75,13 +77,14 @@ class Scope(Generic[T]):
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
                 __init__ is called: each field is its default until set.
-                A handle in a process task's child is the child's: a Task.
+                For tasks run in another process, defined at module level.
 
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
             TypeError: For a *task_type* that is not such a class.
         """
         self._task_type = _checked(task_type)
+        self._portable: type[Task] | None = None  # _sent_class()'s, once checked
         # this_task(): what that task spawns through, its runtime or its scope;
         # as this_task() does, no Pool under that scope bounds it. Nor under a
         # scope nested on one made so
@@ -119,6 +122,34 @@ class Scope(Generic[T]):
             return self._name
         return self._on._default_name()
 
+    def _made_class(self) -> type[Task]:
+        """The class of the object a spawn through it makes, as _hold() does:
+        for a scope of Task on a Pool, that of the scope under the pool."""
+        if self._task_type is not Task or isinstance(self._on, Scope):
+            return self._task_type
+        on: Spawner = self._on
+        while isinstance(on, Pool | TaskContext):
+            under = on._spawner
+            if under is None:  # a TaskContext made by hand
+                return Task
+            on = under
+        return on._made_class() if isinstance(on, Scope) else Task
+
+    def _sent_class(self) -> type[Task]:
+        """_made_class(), for a task of the scope that runs in another process,
+        which makes its own handles of it. TypeError if it cannot get there."""
+        made = self._made_class()
+        if made is not Task and made is not self._portable:
+            try:
+                pickle.dumps(made)
+            except (pickle.PicklingError, AttributeError, TypeError) as e:
+                raise TypeError(
+                    f"task_type {made.__qualname__} cannot be sent to another "
+                    "process: define it at module level"
+                ) from e
+            self._portable = made
+        return made
+
     @property
     def tasks(self) -> tuple[Task, ...]:
         """The tasks still running, in spawn order: its own of its task_type,
@@ -142,6 +173,8 @@ class Scope(Generic[T]):
         Raises:
             RuntimeError: Once the scope, or one it is nested in, is closing.
             StoppedError: Once the owner of either was stopped, or has ended.
+            TypeError: As the spawner's; and for a task to run in another
+                process, if the task_type is not defined at module level.
         """
         task = self._spawn_for(self, fn, args, name, done, target, derive_lg)
         return cast(T, task)
