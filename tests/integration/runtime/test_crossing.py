@@ -12,8 +12,8 @@ import threading
 
 import pytest
 
-from appinfra.runtime.core import crossing as crossing_module
-from appinfra.runtime.core.crossing import Crossing
+from appinfra.runtime.core.cross import Crossing
+from appinfra.runtime.core.cross import controls as controls_module
 from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import NO_CONTROLS, running_io
@@ -45,7 +45,7 @@ def test_records_handled_after_the_wait_are_not_dropped(
     """The relay is still on the first record when close() runs, and the
     run's end does not wait at all: close() returns, and the rest are
     handled after it."""
-    monkeypatch.setattr(crossing_module, "_DRAIN_WAIT", 0)
+    monkeypatch.setattr(controls_module, "_DRAIN_WAIT", 0)
     lg = quiet_lg()
     slow = SlowFirst()
     lg.addHandler(slow)

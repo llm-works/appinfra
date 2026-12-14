@@ -165,7 +165,8 @@ class TestPayload:
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
         assert isinstance(failure, RuntimeError)
-        assert "exceeds" in str(failure)
+        assert "could not be sent" in str(failure)
+        assert "exceed a frame" in str(failure)
         assert failure.__notes__[-1].endswith("more characters]")
 
     def test_a_result_failing_to_pickle_with_long_text_is_cut(self) -> None:
@@ -174,7 +175,7 @@ class TestPayload:
         payload = _payload(MagicMock(), self.ended(FailsToPickle("x" * 10_000), None))
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
-        assert "unpicklable" in str(failure)
+        assert str(failure).startswith("how the task ended could not be sent")
         assert str(failure).endswith("more characters]")
 
     def test_the_note_gets_the_room_the_error_leaves(self) -> None:
@@ -192,5 +193,5 @@ class TestPayload:
         error = ValueError("small")
         payload = _payload(MagicMock(), self.ended(bytes(10_000), error))
         _, failure, _ = pickle.loads(payload)
-        assert "exceeds" in str(failure)
+        assert "exceed a frame" in str(failure)
         assert failure.__notes__ == error.__notes__

@@ -20,7 +20,8 @@ import pytest
 
 from appinfra.runtime import ProcessConfig, ProcessExitError, StopSignal
 from appinfra.runtime.core import process as process_module
-from appinfra.runtime.core.crossing import Report
+from appinfra.runtime.core.cross import Report
+from appinfra.runtime.core.cross.controls import Receivers, TaskEnd, TaskUnspawned
 from tests.helpers.orders import orders
 from tests.helpers.rt_io import as_rt_io, run_as_rt_io
 
@@ -103,6 +104,7 @@ class Run:
         self.child.join.side_effect = self._joined
         self.crossing = MagicMock()
         self.crossing.after_drained.side_effect = self.drained.append
+        self.crossing.receivers = Receivers((TaskEnd, TaskUnspawned))  # as made
         self.task = process_module._ProcessTask(
             lg=MagicMock(),
             io=MagicMock(),

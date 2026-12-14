@@ -10,7 +10,7 @@ spawn(), Chan and Scope."""
 
 # Lock order: chan/'s, in chan/__init__.py. The runtime's locks that rt-io
 # takes are leaves under it, under which no other lock is taken but IO's
-# through a post: core/crossing.py's _Sink._lock, _ChildControls._lock and
+# through a post: core/cross/controls.py's _Sink._lock, _ChildControls._lock and
 # _once()'s; core/task.py's _ACCEPTING, which rt-io takes as a task is
 # accepted, nothing called while it is held; and Slot._lock, of
 # scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under

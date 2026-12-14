@@ -9,16 +9,58 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import time
+import traceback
 from typing import Any
 
+from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import copied
+from ..chan.link import describe
 from ..errors import StoppedError, TaskLostError
 from .task import TaskDone, _Task
 
 
 def _noop() -> None:
     """What unregisters a function a task's end has called already."""
+
+
+def trace_of(error: BaseException) -> str:
+    """*error*'s traceback, formatted: what a pickled copy of it has not."""
+    return "".join(traceback.format_exception(error))
+
+
+def in_process_of(task_id: int) -> str:
+    """Where task *task_id*'s error was raised, for note_trace()."""
+    return f"the process of task {task_id}"
+
+
+def add_trace(error: BaseException, where: str, trace: str) -> str | None:
+    """Add *trace*, of *error* as raised in *where*, to *error* as a note: it
+    crosses to another process without its traceback. The note added; None if
+    *error* takes none, its __notes__ not a list."""
+    note = f"Traceback in {where}:\n{trace}"
+    try:
+        error.add_note(note)
+    except TypeError:
+        return None
+    return note
+
+
+def note_trace(lg: Logger, error: BaseException, where: str, trace: str) -> str | None:
+    """add_trace(), logged if *error* takes no note."""
+    note = add_trace(error, where, trace)
+    if note is None:
+        lg.warning(UNNOTED, extra={"where": where})
+    return note
+
+
+# Logged when an error crossing to another process takes no traceback note
+UNNOTED = "task traceback cannot be attached to its error"
+
+
+def not_sent(why: str) -> RuntimeError:
+    """The error a task's end is told as when its own could not be sent: *why*."""
+    return RuntimeError(f"how the task ended could not be sent: {why}")
 
 
 def _outcome(t: _Task) -> Any:
@@ -63,8 +105,7 @@ def _snapshot(end: TaskDone) -> TaskDone:
     try:
         copy: TaskDone = copied(end)
     except Exception as e:
-        error = RuntimeError(f"task {end.task_id} ended unpicklable: {e!r}")
-        return dataclasses.replace(end, result=None, error=error)
+        return dataclasses.replace(end, result=None, error=not_sent(describe(e)))
     return copy
 
 

@@ -39,7 +39,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.core.crossing import _Child, child_endpoint
+from appinfra.runtime.core.cross.controls import _Child, child_endpoint
 from appinfra.runtime.core.process import _ProcessTask
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -50,6 +50,17 @@ DUE = 30.0
 
 # One worker, so that its pid is known; slots for the tasks a test runs at once
 ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
+
+
+class Kept(logging.Handler):
+    """Keeps the records it handles."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
 
 
 @pytest.fixture
@@ -586,6 +597,30 @@ def member_spawns_what_the_main_cannot_hold(done: Chan[TaskDone]) -> None:
     and wait for it: refused there, it is stopped."""
     scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
     scope.spawn(told_to_stop, Chan[None](None), done=done).join(DUE)
+
+
+def member_dies_with_what_the_main_cannot_hold(
+    ids: Chan[int], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that the main process refuses to hold and its stop does not end,
+    send its id, then exit, nothing unwound, while it runs. The send, a call
+    to the main process, comes back after the join it asked first."""
+    up: Chan[None] = Chan(None)
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    task = scope.spawn(deaf_until_let_go, up, Chan[None](None), done=done)
+    up.recv(DUE)
+    ids.send(task.id)
+    os._exit(1)
+
+
+def member_spawns_what_the_main_cannot_hold_with_no_done() -> bool:
+    """A process task of a Scope in the main process: spawn a task here with no
+    done, through a Scope whose task_type the main process cannot import; what
+    it returned once refused there and stopped."""
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    result: bool = scope.spawn(told_to_stop, Chan[None](None)).wait(DUE)
+    return result
 
 
 def member_loses_what_the_main_cannot_hold(
@@ -1155,6 +1190,40 @@ class TestADoneOfAnotherProcess:
             scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
             end = done.recv(DUE)
             assert (end.result, end.error) == (True, None)
+
+    def test_the_end_of_a_task_the_main_process_cannot_hold_is_told_once_that_died(
+        self,
+    ) -> None:
+        """Refused, it is held here still, in no Scope: it died with its
+        process, stopped, as its handle here ends. Shut down, the runtime has
+        sent every end."""
+        ids: Chan[int] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with (
+            Runtime(quiet_lg(), local_config()) as rt,
+            Scope(rt, timeout=DUE) as scope,
+        ):
+            call = (member_dies_with_what_the_main_cannot_hold, ids, done)
+            assert scope.spawn(*call, target=Target.ISOLATED).join(DUE)
+        assert len(done) == 1
+        end = done.recv(0)
+        assert end.task_id == ids.recv(0)
+        assert isinstance(end.error, StoppedError)
+
+    def test_a_task_the_main_process_cannot_hold_with_no_done_just_stops(
+        self,
+    ) -> None:
+        """Without a done, the refusal only stops it: the child's rt-io logs no
+        failure. Its records are all handled once the runtime has shut down."""
+        lg = quiet_lg()
+        records = Kept()
+        lg.addHandler(records)
+        with Runtime(lg, local_config()) as rt, Scope(rt, timeout=DUE) as scope:
+            call = (member_spawns_what_the_main_cannot_hold_with_no_done,)
+            assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) is True
+        messages = [r.getMessage() for r in records.records]
+        assert "task stopped: its scope cannot hold it" in messages
+        assert "rt-io callback failed" not in messages
 
     def test_a_task_the_main_process_cannot_hold_tells_its_late_end(
         self, rt: Runtime

@@ -27,8 +27,8 @@ from .args import (
     _task_target,
 )
 from .base import _Runtime
+from .cross import Joined, Packed, RemoteTask, RemoteTasks, packed
 from .ids import TaskIds
-from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
 from .sent import InScope
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
 
@@ -169,7 +169,7 @@ class _InChildRuntime(_Runtime):
         the Scope *view* is, if not None."""
         _check_has_result(fn)
         # The handle holds done until the request is sent: one never sent
-        # sends its end here (_RemoteTask._hand_done())
+        # sends its end here (RemoteTask._hand_done())
         _, sent_by_main = _done_senders(done)
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
@@ -264,7 +264,7 @@ class _InChildRuntime(_Runtime):
         slot: none was sent."""
         if self._end_pending([t]):
             return
-        if isinstance(t, _RemoteTask):  # how it runs there is not known here
+        if isinstance(t, RemoteTask):  # how it runs there is not known here
             t.hard_stop()
         else:
             super()._kill(t)

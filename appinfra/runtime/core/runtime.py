@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import functools
 import itertools
 import multiprocessing as mp
@@ -36,19 +37,8 @@ from ..scope import Scope
 from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
-from .crossing import Answer, Ask
+from .cross import JOIN, SPAWN, Answer, Ask, Join, JoinedTask, RemoteTasks, serve
 from .process import _ProcessTask
-from .remote import (
-    JOIN,
-    JOIN_END,
-    SPAWN,
-    UNJOIN,
-    Join,
-    RemoteTasks,
-    _JoinedTask,
-    joined_end,
-    serve,
-)
 from .sent import InScope
 from .shutdown import IO_STOP_FLOOR
 from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
@@ -106,8 +96,6 @@ class Runtime(_Runtime):
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
             SPAWN: self._ask_spawn,
             JOIN: self._ask_join,
-            UNJOIN: self._ask_unjoin,
-            JOIN_END: self._ask_join_end,
         }
         self._remote: RemoteTasks | None = None  # set by start()
         # Numbers each child process, for the block of its tasks' ids (ids.py)
@@ -352,44 +340,42 @@ class Runtime(_Runtime):
 
     def _ask_join(self, process: _ProcessTask, data: bytes) -> None:
         """A child's Ask "join": hold the task it spawns itself, as Joined, in
-        the Scope of the task that spawns it."""
+        the Scope of the task that spawns it. Refused there, one with a done
+        is held outside any Scope still: its handle alone sends on that done."""
         request: Join = process.decoded(data)
-        shared, scope = self._remote, self._scope_of(request.asker, None)
-        assert shared is not None and scope is not None  # started; an asker given
-        if request.view is not None:
-            scope = _mirror(scope, request.view)
+        shared = self._remote
+        assert shared is not None  # a child asks: started
+        crossing = process.crossing
 
         def make(_: Any, task_id: int, stop: StopSignal) -> _Task:
-            return _JoinedTask(shared, stop, request)
+            return JoinedTask(shared, crossing, stop, request)
 
-        def admit(_: str | None) -> Task:
-            return self._admit(make, request.key, request.done, scope)
+        try:
+            scope = self._scope_of(request.asker, None)
+            assert scope is not None  # an asker given
+            if request.view is not None:
+                scope = _mirror(scope, request.view)
 
-        scope._hold(admit, request.name, running=True)
+            def admit(_: str | None) -> Task:
+                return self._admit(make, request.key, request.done, scope)
 
-    def _ask_unjoin(self, process: _ProcessTask, key: int) -> None:
-        """A child's Ask "unjoin": the task it asked to hold, task *key*, was
-        not spawned after all; nothing if it holds none of that id."""
-        assert self._remote is not None  # a child asks: started
-        t = self._remote.joined.get(key)
-        if t is not None:
-            t.unspawned()
+            scope._hold(admit, request.name, running=True)
+        except Exception:
+            if request.done is not None:
+                self._hold_refused(make, request)
+            raise
 
-    def _ask_join_end(
-        self, process: _ProcessTask, asked: tuple[int, bytes, str | None]
+    def _hold_refused(
+        self, make: Callable[[Any, int, StopSignal], _Task], request: Join
     ) -> None:
-        """A child's Ask "join_end": how a task it asked to hold ended, one
-        with a done there; nothing if it holds none of that id. A lost one is
-        held still: its late end follows its loss."""
-        assert self._remote is not None  # a child asks: started
-        told = joined_end(self._lg, process, *asked)
-        t = self._remote.joined.get(asked[0])
-        if t is not None:
-            t._told(told)
+        """The handle of a joined task its Scope refused, which tells its done:
+        in no Scope; none once the runtime stops, as no handle is made then."""
+        with contextlib.suppress(NotRunningError):
+            self._admit(make, request.key, request.done, self)
 
     def _kill(self, t: _Task) -> None:
         """_Runtime._kill(); a task of a child's is killed, and lost, there."""
-        if isinstance(t, _JoinedTask):
+        if isinstance(t, JoinedTask):
             t.hard_stop()
         else:
             super()._kill(t)
