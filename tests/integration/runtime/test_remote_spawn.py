@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import logging
 import multiprocessing as mp
 import os
 import sys
@@ -30,7 +31,9 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     Scope,
+    StoppedError,
     Target,
+    Task,
     TaskDone,
     TaskKind,
     TaskLostError,
@@ -504,6 +507,147 @@ def dies_with_a_peer(up: Chan[None], gate: Chan[None], said: Chan[int]) -> None:
     os._exit(1)
 
 
+def says_let_go(gate: Chan[None]) -> str:
+    """Waits for *gate*, then returns "let go"."""
+    gate.recv(DUE)
+    return "let go"
+
+
+def leaves_a_remote_task_with_a_done(gate: Chan[None], done: Chan[TaskDone]) -> None:
+    this_task().spawn(says_let_go, gate, target=Target.SCHED, done=done)
+
+
+def is_told_on_its_own_done(chans: Chan[Chan[TaskDone]]) -> tuple[object, str]:
+    """Sends a done Chan of this process on *chans*; the end told on it, as
+    its result and its error's class name."""
+    done: Chan[TaskDone] = Chan(None)
+    chans.send(done)
+    end = done.recv(DUE)
+    return end.result, type(end.error).__name__
+
+
+def is_refused_with_a_done(done: Chan[TaskDone]) -> None:
+    """Spawns what the main process cannot decode, with *done*, and waits for
+    the refusal."""
+    call = (print, NotUnpickledError("a", "b"))
+    this_task().spawn(*call, target=Target.SCHED, done=done).join(DUE)
+
+
+def reports_then_says_let_go(up: Chan[None], gate: Chan[None]) -> str:
+    up.send(None)
+    return says_let_go(gate)
+
+
+def dies_with_a_remote_task_with_a_done(
+    up: Chan[None], gate: Chan[None], done: Chan[TaskDone]
+) -> None:
+    """Exits, nothing unwound, once its remote task with *done* runs."""
+    call = (reports_then_says_let_go, up, gate)
+    this_task().spawn(*call, target=Target.SCHED, done=done)
+    up.recv(DUE)
+    os._exit(1)
+
+
+def member_spawns_a_local_task_with_a_done(
+    gate: Chan[None], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done*, held in that Scope too, and wait for it."""
+    this_task().spawn(says_let_go, gate, done=done).wait(DUE)
+
+
+def member_spawns_what_fails_after_its_join(done: Chan[TaskDone]) -> str:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* whose logger name a library's logger holds, so the spawn raises
+    once the main process was asked to hold it; what it raised."""
+    parent = this_task().lg.name
+    library_lg = logging.getLogger(parent.rstrip("/") + "/taken")  # as derive()
+    try:
+        this_task().spawn(its_id, derive_lg="taken", done=done)
+    except Exception as e:
+        return type(e).__name__
+    finally:
+        library_lg.manager.loggerDict.pop(library_lg.name, None)
+    return "spawned"
+
+
+def task_type_of_a_module_made_here() -> type[Task]:
+    """A Task subclass the main process cannot import: its module is made here."""
+    module = types.ModuleType("tasks_made_in_the_child")
+    exec("from appinfra.runtime import Task\nclass Made(Task): pass", module.__dict__)
+    sys.modules[module.__name__] = module
+    made: type[Task] = module.Made
+    return made
+
+
+def member_spawns_what_the_main_cannot_hold(done: Chan[TaskDone]) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done*, through a Scope whose task_type the main process cannot import,
+    and wait for it: refused there, it is stopped."""
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    scope.spawn(told_to_stop, Chan[None](None), done=done).join(DUE)
+
+
+def member_loses_what_the_main_cannot_hold(
+    gate: Chan[None], said: Chan[bool], bye: Chan[None], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that the main process refuses to hold and its stop does not end,
+    kill it, say whether it is lost, and stay until *bye*."""
+    up: Chan[None] = Chan(None)
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    task = scope.spawn(deaf_until_let_go, up, gate, done=done)
+    up.recv(DUE)
+    said.send(task.kill().join(DUE) and task.lost)
+    bye.recv(DUE)
+
+
+def member_holds_a_deaf_local_task(
+    up: Chan[None],
+    gate: Chan[None],
+    ids: Chan[int],
+    bye: Chan[None],
+    done: Chan[TaskDone],
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that its stop does not end, send its id, and stay until *bye*."""
+    ids.send(this_task().spawn(deaf_until_let_go, up, gate, done=done).id)
+    bye.recv(DUE)
+
+
+def member_waits_for_a_local_failure_with_a_done(done: Chan[TaskDone]) -> list[str]:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that fails, and return the notes on the error its wait raises."""
+    try:
+        this_task().spawn(fails, "boom", done=done).wait(DUE)
+    except ValueError as e:
+        return list(getattr(e, "__notes__", []))
+    return ["no error"]
+
+
+def returns_what_does_not_cross(how: str) -> object:
+    """A result that does not pickle here, or does but not unpickle there."""
+    return (lambda: None) if how == "pickle" else NotUnpickledError("a", "b")
+
+
+def member_spawns_what_returns_what_does_not_cross(
+    done: Chan[TaskDone], how: str
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* whose result does not cross to it, *how*, and wait for its end."""
+    this_task().spawn(returns_what_does_not_cross, how, done=done).join(DUE)
+
+
+def member_dies_with_a_local_task_with_a_done(
+    up: Chan[None], ids: Chan[int], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: exit, nothing unwound,
+    once a task spawned here with *done* runs; its id is sent on *ids*."""
+    ids.send(this_task().spawn(told_to_stop, up, done=done).id)
+    up.recv(DUE)
+    os._exit(1)
+
+
 def member_spawns_a_remote_task(up: Chan[None], ids: Chan[int]) -> None:
     """A process task of a Scope in the main process: spawn a remote task
     with a plain spawn, send its id, and wait for this task's stop."""
@@ -890,6 +1034,186 @@ class TestOnceItsProcessEnds:
         assert remote is not None
         assert scope.close(DUE)
         assert remote.wait(0) is True
+
+
+class TestADoneOfAnotherProcess:
+    """A done Chan of the main process, given to a spawn in a child: the main
+    process sends the TaskDone, whatever becomes of the child."""
+
+    def test_it_is_told_how_the_task_ended_once_its_process_returned(
+        self, rt: Runtime
+    ) -> None:
+        gate: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        call = (leaves_a_remote_task_with_a_done, gate, done)
+        rt.spawn(*call, target=Target.ISOLATED).wait(DUE)
+        gate.send(None)
+        end = done.recv(DUE)
+        assert (end.result, end.error) == ("let go", None)
+
+    def test_it_is_told_how_the_task_ended_once_its_process_died(
+        self, rt: Runtime
+    ) -> None:
+        up: Chan[None] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        call = (dies_with_a_remote_task_with_a_done, up, gate, done)
+        assert rt.spawn(*call, target=Target.ISOLATED).join(DUE)
+        gate.send(None)
+        end = done.recv(DUE)
+        assert (end.result, end.error) == ("let go", None)
+
+    @pytest.mark.parametrize("refused", [False, True])
+    def test_one_homed_in_a_sibling_process_is_told(
+        self, rt: Runtime, refused: bool
+    ) -> None:
+        """A done of another child: the main process sends through its proxy,
+        a task's end or a refusal's."""
+        chans: Chan[Chan[TaskDone]] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        holder = rt.spawn(is_told_on_its_own_done, chans, target=Target.ISOLATED)
+        done = chans.recv(DUE)
+        if refused:
+            rt.spawn(is_refused_with_a_done, done, target=Target.ISOLATED).wait(DUE)
+            assert holder.wait(DUE) == (None, "TypeError")
+            return
+        call = (leaves_a_remote_task_with_a_done, gate, done)
+        rt.spawn(*call, target=Target.ISOLATED).wait(DUE)
+        gate.send(None)
+        assert holder.wait(DUE) == ("let go", "NoneType")
+
+    def test_it_is_told_the_refusal_of_a_spawn(self, rt: Runtime) -> None:
+        """The main process refuses what it cannot decode: no task, but an end."""
+        done: Chan[TaskDone] = Chan(None)
+        rt.spawn(is_refused_with_a_done, done, target=Target.ISOLATED).wait(DUE)
+        assert isinstance(done.recv(DUE).error, TypeError)
+
+    def test_the_end_of_a_task_run_in_the_child_comes_with_its_result(
+        self, rt: Runtime
+    ) -> None:
+        """Sent by the main process, the end of a task run in the child comes
+        with what it returned, not only whether it was stopped."""
+        gate: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_spawns_a_local_task_with_a_done, gate, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            gate.send(None)
+            end = done.recv(DUE)
+            assert (end.result, end.error) == ("let go", None)
+            member.wait(DUE)
+
+    def test_a_spawn_that_raises_in_the_child_sends_no_end(self) -> None:
+        """No task: spawn() raised. Shut down, the runtime has sent every end."""
+        done: Chan[TaskDone] = Chan(None)
+        with (
+            Runtime(quiet_lg(), local_config()) as rt,
+            Scope(rt, timeout=DUE) as scope,
+        ):
+            call = (member_spawns_what_fails_after_its_join, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            assert member.wait(DUE) == "LoggerExistsError"
+        assert len(done) == 0
+
+    def test_the_error_of_a_task_run_in_the_child_is_its_own_there(
+        self, rt: Runtime
+    ) -> None:
+        """Its error, sent on done from the main process, gains nothing in the
+        child; the copy on done carries the traceback of the child."""
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_waits_for_a_local_failure_with_a_done, done)
+            assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) == []
+            error = done.recv(DUE).error
+            assert isinstance(error, ValueError)
+            [note] = error.__notes__
+            assert note.startswith("Traceback in the process of task")
+            assert "raise ValueError(message)" in note
+
+    @pytest.mark.parametrize("how", ["pickle", "unpickle"])
+    def test_an_end_that_does_not_cross_is_told_as_such(
+        self, rt: Runtime, how: str
+    ) -> None:
+        """A task run in the child whose result does not *how*: its end is a
+        RuntimeError that says so, in place of the result."""
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_spawns_what_returns_what_does_not_cross, done, how)
+            scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
+            end = done.recv(DUE)
+            assert end.result is None
+            assert isinstance(end.error, RuntimeError)
+
+    def test_the_end_of_a_task_the_main_process_cannot_hold_is_told(
+        self, rt: Runtime
+    ) -> None:
+        """Refused there, it is told to stop here, and this process sends its
+        end: what it returned, True for told to stop."""
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_spawns_what_the_main_cannot_hold, done)
+            scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
+            end = done.recv(DUE)
+            assert (end.result, end.error) == (True, None)
+
+    def test_a_task_the_main_process_cannot_hold_tells_its_late_end(
+        self, rt: Runtime
+    ) -> None:
+        """Refused there and lost here: its loss, then how its call ended."""
+        gate: Chan[None] = Chan(None)
+        said: Chan[bool] = Chan(None)
+        bye: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_loses_what_the_main_cannot_hold, gate, said, bye, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            assert said.recv(DUE) is True
+            assert isinstance(done.recv(DUE).error, TaskLostError)
+            gate.send(None)
+            late = done.recv(DUE)
+            bye.send(None)
+            member.wait(DUE)
+        assert late.result == "returned late"
+        assert late.overdue is not None
+
+    def test_a_task_run_in_the_child_lost_here_tells_its_late_end(
+        self, rt: Runtime
+    ) -> None:
+        """Killed from the main process and lost: its loss, then how its call
+        ended."""
+        up: Chan[None] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        ids: Chan[int] = Chan(None)
+        bye: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_holds_a_deaf_local_task, up, gate, ids, bye, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            up.recv(DUE)
+            task = scope.task(ids.recv(DUE))
+            assert task is not None
+            task.kill()
+            assert isinstance(done.recv(DUE).error, TaskLostError)
+            gate.send(None)
+            late = done.recv(DUE)
+            bye.send(None)
+            member.wait(DUE)
+        assert late.result == "returned late"
+        assert late.overdue is not None
+
+    def test_the_end_of_a_task_run_in_the_child_is_told_once_that_died(
+        self, rt: Runtime
+    ) -> None:
+        """It died with its process: stopped, as its handle here ends."""
+        up: Chan[None] = Chan(None)
+        ids: Chan[int] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_dies_with_a_local_task_with_a_done, up, ids, done)
+            assert scope.spawn(*call, target=Target.ISOLATED).join(DUE)
+            end = done.recv(DUE)
+            assert end.task_id == ids.recv(DUE)
+            assert isinstance(end.error, StoppedError)
 
 
 class TestALostRemoteTask:

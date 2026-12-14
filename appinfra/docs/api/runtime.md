@@ -579,6 +579,13 @@ child's proxy of it, gets the end as it was when the task ended; an end that doe
 pickle round trip arrives with a `RuntimeError` naming why, in place of its result and error. A
 child's own runtime can report its tasks' ends this way on a Chan of the parent.
 
+In a process task's child or a worker, the main process sends the end of a task spawned with a
+`done` Chan homed in another process, so the end is told even if the spawning process dies: a task
+spawned with the `SCHED` or `ISOLATED` target, and a `LOCAL` one spawned by a task in a `Scope` of
+the main process. One of these that ran in the spawning process and died with it ends stopped. A
+`LOCAL` task spawned by a task in no such `Scope` sends its own end, which is lost with its
+process.
+
 ### Stopping
 
 `Runtime.shutdown(timeout=None)` tells every task to stop, waits up to `timeout` for them (the

@@ -65,15 +65,18 @@ class Delivery:
         if isinstance(chan, _ChanProxy):
             self._on_loop(chan, _snapshot(end))
             return
-        if not t.done_on_loop:
-            try:
-                chan.send(end, timeout=0)
-                return
-            except ClosedError:
-                return  # nobody receives any more
-            except TimeoutError:
-                t.done_on_loop = True
-        self._on_loop(chan, end)
+        if t.done_by == "loop" or not _sent_now(chan, end):
+            t.done_by = "loop"
+            self._on_loop(chan, end)
+
+    def send_on(self, chan: Chan[TaskDone], end: TaskDone) -> None:
+        """Send *end* on *chan* without waiting, as send() does, for an end no
+        task of this runtime reports: a spawn a child asked for and was refused."""
+        if isinstance(chan, _ChanProxy):
+            self._on_loop(chan, _snapshot(end))
+            return
+        if not _sent_now(chan, end):
+            self._on_loop(chan, end)
 
     def drain(self, deadline: float) -> None:
         """Wait until *deadline*, and SEND_FLOOR seconds at least, until no end
@@ -127,3 +130,15 @@ class Delivery:
         with self._reported:
             self._unsent -= 1
             self._reported.notify_all()
+
+
+def _sent_now(chan: Chan[TaskDone], end: TaskDone) -> bool:
+    """Send *end* on *chan* if it has room; dropped if it is closed, as nobody
+    receives any more. False only if it is full: the loop is to send it."""
+    try:
+        chan.send(end, timeout=0)
+    except ClosedError:
+        return True
+    except TimeoutError:
+        return False
+    return True
