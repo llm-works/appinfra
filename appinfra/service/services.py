@@ -117,7 +117,7 @@ class _Book:
         """Take in *task*, spawned at *at*; a duplicate name stops it."""
         if task.id in self._ended:
             self._ended.discard(task.id)
-            task._readiness.fail(NotReadyError(_name(task)))
+            task._readiness_of().fail(NotReadyError(_name(task)))
             return
         self._by_id[task.id] = task
         name = _name(task)
@@ -138,7 +138,7 @@ class _Book:
             return
         if self._by_name.get(_name(task)) is task:
             del self._by_name[_name(task)]
-        task._readiness.fail(NotReadyError(_name(task)))  # its worker died, say
+        task._readiness_of().fail(NotReadyError(_name(task)))  # its worker died, say
 
     def expire(self, now: float) -> None:
         """Stop each service not ready by its deadline, past at *now*."""
@@ -156,9 +156,10 @@ class _Book:
     def _stop(self, task: ServiceTask, why: Exception, message: str) -> None:
         """Fail *task*'s readiness with *why* and cancel it, unless it was
         ready, or failed, first."""
-        task._readiness.fail(why)
+        readiness = task._readiness_of()
+        readiness.fail(why)
         try:
-            task._readiness.wait(0)
+            readiness.wait(0)
         except BaseException as e:
             if e is why:
                 self._lg.warning(message, extra={"service": _name(task)})

@@ -14,11 +14,13 @@ class ServiceTask(Task):
     """The task a service runs as: its stop, state, result and error are the
     task's; it adds whether the service is ready.
 
-    Its name is the service's.
+    Its name is the service's. A task a service's run spawns through
+    this_task() is one too, of no service: waiting for it to be ready raises
+    TypeError.
     """
 
-    # Set on the handle as it is spawned
-    _readiness: Promise[None]
+    # Set on a service's handle as it is spawned; None on any other
+    _readiness: Promise[None] | None = None
 
     def wait_ready(
         self, timeout: float | None = None, *, stop: StopSignal | None = None
@@ -31,12 +33,19 @@ class ServiceTask(Task):
             DuplicateServiceError: If its name was taken.
             TimeoutError: If it is not ready after *timeout*.
             StoppedError: If *stop* is set meanwhile.
+            TypeError: If it is not a service's task.
         """
-        self._readiness.wait(timeout, stop=stop)
+        self._readiness_of().wait(timeout, stop=stop)
 
     async def ready(self) -> None:
         """wait_ready() in a coroutine, without a timeout."""
-        await self._readiness
+        await self._readiness_of()
+
+    def _readiness_of(self) -> Promise[None]:
+        """Its readiness; TypeError for a task that is not a service's."""
+        if self._readiness is None:
+            raise TypeError(f"task {self.id} is not a service: it has no readiness")
+        return self._readiness
 
 
 def spawn(

@@ -39,6 +39,7 @@ def task(task_id: int, name: str = "svc") -> MagicMock:
     handle = MagicMock(id=task_id)
     handle.name = name
     handle._readiness = Readiness()
+    handle._readiness_of.return_value = handle._readiness
     return handle
 
 
