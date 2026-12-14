@@ -1349,8 +1349,9 @@ class TestTaskType:
         with Scope(spawning_rt, name="outer", task_type=Job, timeout=DUE) as scope:
             scope.spawn(holds_one_through_a_local_scope, pooled, ids, target=target)
             task_id, name = ids.recv(DUE)
-            assert wait_until(lambda: task_id in {t.id for t in scope.tasks}, DUE)
-            (held,) = [task for task in scope.tasks if task.id == task_id]
+            assert wait_until(lambda: scope.task(task_id) is not None, DUE)
+            held = scope.task(task_id)
+            assert held is not None
             assert type(held) is (Job if pooled else Task)
             assert name == held.name == "outer"
 
