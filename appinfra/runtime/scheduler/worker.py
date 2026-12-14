@@ -520,8 +520,8 @@ def _noted(error: BaseException | None) -> BaseException | None:
     """*error* with the worker's traceback added as a note."""
     if error is None or error.__traceback__ is None:
         return error
-    _, refused = add_trace(error, "the worker", trace_of(error))
+    note, refused = add_trace(error, "the worker", trace_of(error))
     if refused is not None:  # the task, looked up only then
         me = this_task()
-        log_unnoted(me.lg, refused, me.id, "the worker")
+        log_unnoted(me.lg, refused, me.id, "the worker", note)
     return error

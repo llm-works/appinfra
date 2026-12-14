@@ -130,9 +130,10 @@ class Joined:
         side = child_side()
         # Done of another process: the main runtime's handle sends its outcome
         self._runner = Runner(lg, key, side, outcome=done is not None, owned=False)
-        self._runner.register()  # once the link has ended, nothing comes
         request = Join(key, name, kind, asker, view, done)
+        # Before the runner is registered: one past a frame raises, keeping none
         data, handed = side.endpoint.encode_handed(request)
+        self._runner.register()  # once the link has ended, nothing comes
         try:
             ask(JOIN, data, self._answered)
         except ClosedError:  # the link ended: the task stops with the child

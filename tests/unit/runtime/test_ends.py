@@ -24,6 +24,7 @@ def test_a_trace_its_error_takes_no_note_of_is_logged_with_why() -> None:
     extra = lg.warning.call_args.kwargs["extra"]
     assert extra["task_id"] == 7
     assert isinstance(extra["exception"], TypeError)
+    assert extra["traceback"] == note  # its one copy
 
 
 @pytest.mark.parametrize("result", ["late", lambda: None])  # the second unpicklable

@@ -39,7 +39,11 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.core.cross.controls import _Child, child_endpoint
+from appinfra.runtime.core.cross.controls import (
+    _Child,
+    child_endpoint,
+    child_receivers,
+)
 from appinfra.runtime.core.process import _ProcessTask
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -389,6 +393,24 @@ def holds_after_a_refused_spawn() -> int:
     with contextlib.suppress(TypeError):
         this_task().spawn(sends, Chan(None), "x", name=3, target=Target.SCHED)  # type: ignore[arg-type]
     return held_here() - before
+
+
+def holds_after_a_request_past_a_frame() -> tuple[str, int, int]:
+    """A spawn, with a Chan in its arguments, whose call fits a frame and whose
+    request, with its long name, does not: the error spawn() raised, and what
+    the link and its receivers hold more after it. The frame is cut to 2000
+    bytes here, in place of a call of a GiB."""
+    before = (held_here(), len(child_receivers()._by_key))
+    with patch("appinfra.runtime.chan.codec.MAX_PAYLOAD", 2000):
+        try:
+            this_task().spawn(
+                sends, Chan(None), "x", name="n" * 5000, target=Target.SCHED
+            )
+            raised = "nothing"
+        except ValueError as e:
+            raised = type(e).__name__
+    after = (held_here(), len(child_receivers()._by_key))
+    return raised, after[0] - before[0], after[1] - before[1]
 
 
 def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
@@ -968,6 +990,11 @@ class TestWhatDoesNotCross:
     def test_a_refused_spawn_keeps_no_chan_of_its_arguments(self, rt: Runtime) -> None:
         t = rt.spawn(holds_after_a_refused_spawn, target=Target.ISOLATED)
         assert t.wait(DUE) == 0
+
+    def test_a_request_past_a_frame_raises_and_keeps_nothing(self, rt: Runtime) -> None:
+        """No Chan of its arguments, and no receiver of its frames."""
+        t = rt.spawn(holds_after_a_request_past_a_frame, target=Target.ISOLATED)
+        assert t.wait(DUE) == ("ValueError", 0, 0)
 
     def test_a_spawn_never_sent_keeps_no_chan_of_its_arguments(
         self, rt: Runtime

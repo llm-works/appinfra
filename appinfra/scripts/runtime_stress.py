@@ -53,6 +53,7 @@ from appinfra.log import LogConfig, Logger, LoggerFactory  # noqa: E402
 from appinfra.runtime import (  # noqa: E402
     Chan,
     Pool,
+    ProcessExitError,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -743,10 +744,12 @@ def _spawns_across(
     seed: int, done: Chan[TaskDone], ids: Chan[_Spawned], dies_after: int
 ) -> None:
     """In the child: spawn tasks with *done*, sending each one's id and seed
-    on *ids*, then wait for them; exit at once after the *dies_after*th."""
+    on *ids*, then wait for them; with *dies_after*, exit at once after the
+    *dies_after*th, or the last if fewer."""
     rng, me = random.Random(seed), this_task()
-    subs = []
-    for i in range(rng.randint(1, 6)):
+    subs, count = [], rng.randint(1, 6)
+    dies_after = min(dies_after, count)
+    for i in range(count):
         sub_seed = rng.getrandbits(32)
         fn = rng.choice((_crossed, _acrossed))
         at = rng.choices(list(_CROSS_TARGETS), list(_CROSS_TARGETS.values()))[0]
@@ -804,6 +807,17 @@ def _wrong_ends(told: dict[int, list[TaskDone]], spawned: dict[int, int]) -> str
     return ""
 
 
+def _not_died(child: Task) -> str:
+    """What is wrong if *child*, ended, did not exit as told; "" if it did."""
+    try:
+        child.wait(0)
+    except ProcessExitError:
+        return ""
+    except Exception as e:
+        return f"{_UNEXPECTED} the child did not die: {e!r}"
+    return f"{_UNEXPECTED} the child did not die: it returned"
+
+
 def _wrong_outcomes(told: dict[int, list[TaskDone]], spawned: dict[int, int]) -> str:
     """What is wrong in how the tasks the child *spawned* ended, left alone."""
     for task_id, seed in spawned.items():
@@ -851,7 +865,10 @@ class Cross(_Stress):
             spawned = dict(_drained(ids))
             told = _told_by(done, spawned)
             wrong = _wrong_ends(told, spawned)
+            if not wrong and how == "child died":
+                wrong = _not_died(child)
             if not wrong and how == "left alone":
+                child.wait(0)  # a child that failed fails the round
                 wrong = _wrong_outcomes(told, spawned)
             return wrong or how
         finally:

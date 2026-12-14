@@ -182,13 +182,20 @@ class RemoteTask(Handle):
         assert call is not None, "a task is launched once"
         # Sent or not, the handle keeps none of the call, as _take_call()
         self._request, self._call = dataclasses.replace(request, call=b""), None
-        # Before the ask: what the main runtime tells of the task reaches it
-        if self.stop.is_set() or not child_receivers().add(self.id, self):
+        endpoint = child_endpoint()
+        if self.stop.is_set():
             call.unsent()
             io.call_soon(self._let_go)
             return
-        endpoint = child_endpoint()
+        # Before anything is kept for it: one past a frame raises, and spawn()
+        # releases the call
         data, handed = endpoint.encode_handed(request)
+        # Before the ask: what the main runtime tells of the task reaches it
+        if not child_receivers().add(self.id, self):
+            endpoint.unsent(handed)
+            call.unsent()
+            io.call_soon(self._let_go)
+            return
         # Before the ask: its end, on rt-io, may come before this returns
         self._hand_done(request.done is not None)
         try:

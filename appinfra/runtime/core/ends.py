@@ -63,15 +63,23 @@ def note_trace(
     note either way."""
     note, refused = add_trace(error, where, trace)
     if refused is not None:
-        log_unnoted(lg, refused, task_id, where)
+        log_unnoted(lg, refused, task_id, where, note)
     return note
 
 
-def log_unnoted(lg: Logger, refused: TypeError, task_id: int, where: str) -> None:
-    """Log that task *task_id*'s error took no traceback note, as *refused*."""
+def log_unnoted(
+    lg: Logger, refused: TypeError, task_id: int, where: str, note: str
+) -> None:
+    """Log that task *task_id*'s error took no traceback note, as *refused*,
+    with the *note* it did not take."""
     lg.warning(
         "task traceback cannot be attached to its error",
-        extra={"task_id": task_id, "where": where, "exception": refused},
+        extra={
+            "task_id": task_id,
+            "where": where,
+            "exception": refused,
+            "traceback": note,
+        },
     )
 
 
