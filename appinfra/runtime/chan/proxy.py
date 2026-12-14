@@ -127,6 +127,11 @@ class _ChanProxy(Chan[T]):
         return f"<Chan proxy of object {self._object_id}>"
 
 
+def homed_elsewhere(chan: Chan[Any]) -> bool:
+    """True for a Chan homed in another process, held here as its proxy."""
+    return isinstance(chan, _ChanProxy)
+
+
 def _check_may_wait(timeout: float | None, call: str, instead: str) -> None:
     """Refuse a negative *timeout*, and any *call* on an event loop's thread
     or the runtime's I/O thread."""

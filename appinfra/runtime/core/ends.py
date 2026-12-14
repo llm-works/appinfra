@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from ..chan import Chan, ClosedError
-from ..chan.chan import _copied
+from ..chan.chan import copied
 from ..errors import StoppedError, TaskLostError
 from .task import TaskDone, _Task
 
@@ -61,7 +61,7 @@ def _snapshot(end: TaskDone) -> TaskDone:
     """A pickled and unpickled copy of *end*; if it cannot be copied, a TaskDone
     whose error is a RuntimeError naming why."""
     try:
-        copy: TaskDone = _copied(end)
+        copy: TaskDone = copied(end)
     except Exception as e:
         error = RuntimeError(f"task {end.task_id} ended unpicklable: {e!r}")
         return dataclasses.replace(end, result=None, error=error)

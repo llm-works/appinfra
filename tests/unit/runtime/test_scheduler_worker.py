@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from appinfra.runtime import StoppedError, StopSignal, TaskDone, TaskLostError
-from appinfra.runtime.chan.chan import _pickled
+from appinfra.runtime.chan.chan import pickled
 from appinfra.runtime.core.args import _async_callable
 from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
@@ -59,7 +59,7 @@ class _Kept:
 def job_of(fn: Callable[..., Any], *args: Any, jid: int = 7) -> Job:
     """Job *jid*, a call of *fn* with *args*."""
     _CALLS.append((fn, args))
-    call = _pickled(_Kept(len(_CALLS) - 1))
+    call = pickled(_Kept(len(_CALLS) - 1))
     return Job(jid, call, _async_callable(fn), lg_suffix=None, name=None, asker=None)
 
 
@@ -582,7 +582,7 @@ class TestACallThatDoesNotRestore:
         if cancelled:
             running.cancel(7)
         events = MagicMock(asend=AsyncMock())
-        job = Job(7, _pickled(_NotRestored(kind)), False, None, None, None)
+        job = Job(7, pickled(_NotRestored(kind)), False, None, None, None)
         asyncio.run(worker._run_job(job, events, running))
         ((_, jid, result, error),) = [c.args[0] for c in events.asend.mock_calls]
         assert (jid, result) == (7, None)

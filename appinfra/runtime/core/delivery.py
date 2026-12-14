@@ -14,7 +14,7 @@ from typing import Any
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
-from ..chan.proxy import _ChanProxy
+from ..chan.proxy import homed_elsewhere
 from .ends import _asend, _snapshot
 from .loop import LoopHost
 from .task import TaskDone, _Task
@@ -62,7 +62,7 @@ class Delivery:
         chan = t.done_chan
         if chan is None:
             return
-        if isinstance(chan, _ChanProxy):
+        if homed_elsewhere(chan):
             self._on_loop(chan, _snapshot(end))
             return
         if t.done_by == "loop" or not _sent_now(chan, end):
@@ -72,7 +72,7 @@ class Delivery:
     def send_on(self, chan: Chan[TaskDone], end: TaskDone) -> None:
         """Send *end* on *chan* without waiting, as send() does, for an end no
         task of this runtime reports: a spawn a child asked for and was refused."""
-        if isinstance(chan, _ChanProxy):
+        if homed_elsewhere(chan):
             self._on_loop(chan, _snapshot(end))
             return
         if not _sent_now(chan, end):

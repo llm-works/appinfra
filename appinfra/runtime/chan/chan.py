@@ -337,7 +337,7 @@ class Pickled(NamedTuple):
     chans: tuple[Chan[Any], ...]
 
 
-def _pickled(value: Any) -> Pickled:
+def pickled(value: Any) -> Pickled:
     """*value* pickled, each channel in it kept apart; TypeError for a channel
     that stays in its process, and what pickling raises for the rest."""
     refs: list[Chan[Any]] = []
@@ -346,18 +346,18 @@ def _pickled(value: Any) -> Pickled:
     return Pickled(buffer.getvalue(), tuple(refs))
 
 
-def _unpickled(pickled: Pickled) -> Any:
-    """The value _pickled() pickled, its channels back in their places."""
-    return _Restorer(io.BytesIO(pickled.data), list(pickled.chans)).load()
+def unpickled(kept: Pickled) -> Any:
+    """The value pickled() pickled as *kept*, its channels back in their places."""
+    return _Restorer(io.BytesIO(kept.data), list(kept.chans)).load()
 
 
-def _copied(value: Any) -> Any:
+def copied(value: Any) -> Any:
     """A pickled-and-unpickled copy of *value*, its channels kept as themselves."""
-    return _unpickled(_pickled(value))
+    return unpickled(pickled(value))
 
 
 class _Copier(pickle.Pickler):
-    """Pickles a value for _copied(), each channel as its index in *refs*."""
+    """Pickles a value for copied(), each channel as its index in *refs*."""
 
     def __init__(self, file: io.BytesIO, refs: list[Chan[Any]]) -> None:
         """Pickle into *file*, the channels found appended to *refs*."""
