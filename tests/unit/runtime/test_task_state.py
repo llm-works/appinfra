@@ -78,6 +78,19 @@ class LostBetweenReads(SimpleNamespace):
         return value
 
 
+def test_an_unplaced_task_ending_between_reads_never_reads_running() -> None:
+    """Its end completes just after the stop is read: the stop set, then the
+    acceptance settled as an error, as _end() writes them."""
+    t = record(acceptance=None)
+
+    def ends_after_this_read() -> bool:
+        t.acceptance = ValueError("never placed")
+        return False
+
+    t.stop.is_set.side_effect = ends_after_this_read
+    assert Task._of(MagicMock(), t).state is TaskState.PENDING
+
+
 def test_a_loss_completing_between_reads_never_reads_succeeded() -> None:
     fields = record(stop=True).__dict__ | {"flipped": False}
     assert Task._of(MagicMock(), LostBetweenReads(**fields)).state is TaskState.LOST

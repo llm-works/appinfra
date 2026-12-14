@@ -50,6 +50,12 @@ def held(gate: Chan[None]) -> int:
     return 7
 
 
+def enters_held(entered: Chan[None], gate: Chan[None]) -> int:
+    """Say the call has begun, then held()."""
+    entered.send(None, timeout=DUE)
+    return held(gate)
+
+
 def fails() -> None:
     raise ValueError("no")
 
@@ -83,8 +89,10 @@ class TestState:
     def test_a_task_told_to_stop_stops_when_it_returns(self, rt: Runtime) -> None:
         """Running until told, stopping until its call has ended: one that
         returns on its stop has succeeded."""
+        entered: Chan[None] = Chan(None)
         gate: Chan[None] = Chan(None)
-        task = rt.spawn(held, gate)
+        task = rt.spawn(enters_held, entered, gate)
+        entered.recv(timeout=DUE)
         assert task.state is TaskState.RUNNING
         task.cancel()
         assert task.state is TaskState.STOPPING
@@ -103,8 +111,10 @@ class TestState:
         assert task.state is TaskState.STOPPED
 
     def test_one_killed_and_still_running_is_lost(self, rt: Runtime) -> None:
+        entered: Chan[None] = Chan(None)
         gate: Chan[None] = Chan(None)
-        task = rt.spawn(held, gate)
+        task = rt.spawn(enters_held, entered, gate)
+        entered.recv(timeout=DUE)
         try:
             assert task.kill().join(DUE)
             assert task.state is TaskState.LOST

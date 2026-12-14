@@ -496,9 +496,11 @@ class Task:
             return TaskState.SUCCEEDED
         if t.lost:  # its end hooks still run
             return TaskState.LOST
+        # Before the stop: _end() sets the stop, then settles the acceptance
+        accepted = t.acceptance
         if t.stop.is_set():
             return TaskState.STOPPING
-        if t.acceptance is None:
+        if accepted is None:
             return TaskState.PENDING
         return TaskState.RUNNING
 
