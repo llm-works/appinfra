@@ -27,11 +27,12 @@ from ..core.args import (
     _task_target,
 )
 from ..core.runtime import Runtime
+from ..core.sent import InScope
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
-from .job import STOPPED, Scoped, _Job, _JobTask
+from .job import STOPPED, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Load, Policy
 from .stub import Stub
 from .worker import LOST, work
@@ -193,11 +194,11 @@ class Scheduler(Task):
         """spawn(); *nested*, for one of its own jobs."""
         self._check_running()
         _check_has_result(fn)
+        scope = _scoped(spawner)  # may refuse: before the call is packed
         call = _packed(fn, args)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
         rt, jid = self._runtime, next(self._job_ids)
-        scope = Scoped(spawner._default_name()) if isinstance(spawner, Scope) else None
         job = _Job(
             jid,
             call,
@@ -274,6 +275,12 @@ def _its_call(
     raise ValueError(
         f"a Scheduler runs on the loop, a thread or a process, not as {kind!r}"
     )
+
+
+def _scoped(spawner: Spawner) -> InScope | None:
+    """The Scope a job spawned through *spawner* is in, as its worker needs
+    it; TypeError if its task_type cannot be sent there."""
+    return spawner._in_scope() if isinstance(spawner, Scope) else None
 
 
 def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:

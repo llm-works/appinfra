@@ -40,6 +40,8 @@ from ..relay import Relay
 from ..scope import Scope
 from ..stop import StopSignal
 from .args import _makes_coroutine
+from .child import Asker, _asking_as
+from .sent import PLAIN, InScope
 from .task import (
     ProcessDetail,
     Spawner,
@@ -55,11 +57,9 @@ from .thread import _ThreadTask
 class _ChildSpawner(Spawner, Protocol):
     """What a process task's child spawns on, pickled to it."""
 
-    def open(
-        self, lg: Logger, io: IO, stop: StopSignal, scope_name: str | None
-    ) -> None:
+    def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
         """In the child, before the call: its logger, rt-io and stop; and the
-        name of a task spawned without one, that of the Scope the task is in."""
+        Scope the process task is in."""
         ...
 
     def spawn_own(
@@ -289,8 +289,9 @@ class _ProcessTask(_Task):
             _preload(ctx)
         carried = (crossing.carried(), self._derive_lg)
         scope = self.spawner()
-        scope_name = scope._default_name() if isinstance(scope, Scope) else None
-        call = (self.id, self.name, scope_name, fn, args)
+        # Checked as the task was spawned, and made once
+        in_scope = scope._in_scope() if isinstance(scope, Scope) else None
+        call = (self.id, self.name, in_scope, fn, args)
         return ctx.Process(
             target=_child,
             args=(call, carried, crossing.linked, self._spawner),
@@ -426,7 +427,7 @@ def _preload(ctx: Any) -> None:
 
 
 def _child(
-    call: tuple[int, str | None, str | None, Callable[..., Any], tuple[Any, ...]],
+    call: tuple[int, str | None, InScope | None, Callable[..., Any], tuple[Any, ...]],
     lg_carry: tuple[Carried, str | None],
     linked: Linked,
     spawner: _ChildSpawner,
@@ -436,12 +437,15 @@ def _child(
     _, stop = open_child(linked)
     read_sent()
     lg = child_lg(lg_carry[0])
-    task_id, name, scope_name, fn, args = call
-    spawner.open(lg, child_io(), stop, scope_name)
+    task_id, name, in_scope, fn, args = call
+    spawner.open(lg, child_io(), stop, in_scope or InScope(None, PLAIN))
     end = functools.partial(_end, lg, spawner)
     if _makes_coroutine(fn):
         fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)
-    task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, stop)
+    # In a Scope of the main process: what the call spawns here is in it too
+    asker = None if in_scope is None else Asker(task_id, in_scope)
+    with _asking_as(asker):  # the task's context is copied as it is made
+        task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, stop)
     task.bind(spawner, child_io().call_soon)
     # No task runs here yet: one spawned once the stop is set starts stopped
     at_child_stop(spawner.cancel_tasks)

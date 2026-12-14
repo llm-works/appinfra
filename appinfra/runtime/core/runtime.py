@@ -39,6 +39,7 @@ from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
 from .process import _ProcessTask
 from .remote import JOIN, SPAWN, Join, RemoteTasks, _JoinedTask, serve
+from .sent import InScope
 from .shutdown import IO_STOP_FLOOR
 from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
 
@@ -190,6 +191,8 @@ class Runtime(_Runtime):
         placer = self._placer(target)
         call = (spawner, fn, args, name, done, target, derive_lg, task_id)
         if placer is None:
+            if target is Target.ISOLATED and isinstance(spawner, Scope):
+                spawner._in_scope()  # refused here, not as its child starts
             return super()._spawn_for(*call)
         return placer._spawn_for(*call)
 
@@ -269,6 +272,7 @@ class Runtime(_Runtime):
         self,
         process: _ProcessTask,
         asker: int | None,
+        view: InScope | None,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -278,9 +282,12 @@ class Runtime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """rt-io: spawn what *process*'s child asks for, in the Scope its task
-        *asker* is in, or *process*."""
+        *asker* is in, or *process*; through the one made there, *view*, if
+        not None."""
         on = self._places(process.spawner(), target)
         scope = self._scope_of(asker, process.spawner())
+        if view is not None:
+            scope = _mirror(on if scope is None else scope, view)
         nested = self._is_nested(process)
 
         def spawn(name: str | None) -> Task:
@@ -337,6 +344,8 @@ class Runtime(_Runtime):
         request: Join = process.decoded(data)
         shared, scope = self._remote, self._scope_of(request.asker, None)
         assert shared is not None and scope is not None  # started; an asker given
+        if request.view is not None:
+            scope = _mirror(scope, request.view)
 
         def make(_: Any, task_id: int, stop: StopSignal) -> _Task:
             return _JoinedTask(shared, stop, request)
@@ -404,6 +413,13 @@ def _check_may_roll_back() -> None:
             "Runtime.start() with a spawner would block the event loop; use async with"
         )
     check_off_io("Runtime.start() with a spawner")
+
+
+def _mirror(on: Spawner, view: InScope) -> Scope:
+    """A Scope made in a child, *view* of it, here: on *on*, the Scope its
+    task is in, as the child's is on that task. What a task spawned through
+    it is held in. TypeError if its class cannot be imported here."""
+    return Scope(on, name=view.name, task_type=view.task_type.get())
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:

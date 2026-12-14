@@ -9,7 +9,7 @@ import asyncio
 import functools
 import inspect
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from types import TracebackType
 from typing import Any, Generic, Self, cast
 
@@ -17,8 +17,10 @@ from typing_extensions import TypeVar
 
 from .chan import Chan
 from .chan.waiter import check_off_io, on_io
+from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
+from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     Spawner,
     SpawnsFor,
@@ -27,9 +29,11 @@ from .core.task import (
     TaskContext,
     TaskDone,
     _running,
+    _spawned_as,
 )
 from .deadline import _deadline, _left
 from .errors import StoppedError
+from .pool import Pool
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -75,13 +79,15 @@ class Scope(Generic[T]):
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
                 __init__ is called: each field is its default until set.
-                A handle in a process task's child is the child's: a Task.
+                For tasks run in another process, or a scope made in a
+                task of another process's, defined at module level.
 
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
             TypeError: For a *task_type* that is not such a class.
         """
         self._task_type = _checked(task_type)
+        self._sent: SentClass | None = None  # _in_scope()'s, once made
         # this_task(): what that task spawns through, its runtime or its scope;
         # as this_task() does, no Pool under that scope bounds it. Nor under a
         # scope nested on one made so
@@ -114,10 +120,56 @@ class Scope(Generic[T]):
         return self._on._base() if isinstance(self._on, Scope) else self._on
 
     def _default_name(self) -> str | None:
-        """The name of a task spawned in it without one, as _hold() gives it."""
-        if self._name is not None or not isinstance(self._on, Scope):
-            return self._name
-        return self._on._default_name()
+        """The name of a task spawned in it without one, as _hold() gives it:
+        that of the first named scope the spawn reaches."""
+        for scope, _ in self._reached():
+            name = scope.name if isinstance(scope, InScope) else scope._name
+            if name is not None:
+                return name
+        return None
+
+    def _made_class(self) -> type[Task]:
+        """The class of the object a spawn through it makes, as _hold() does:
+        that of the first typed scope that types the spawn."""
+        for scope, types in self._reached():
+            if isinstance(scope, InScope):
+                return scope.task_type.get() if types else Task
+            if types and scope._task_type is not Task:
+                return scope._task_type
+        return Task
+
+    def _reached(self) -> Iterator[tuple[Scope[Any] | InScope, bool]]:
+        """Each scope a spawn through it reaches, this one first, and whether
+        it types the spawn: this one does, and one a Pool passes it to; one
+        it is nested in does not. In a child, last, the main process's Scope
+        there."""
+        scope: Scope[Any] = self
+        types = True
+        while True:
+            yield scope, types
+            on: Spawner = scope._on
+            types = False
+            while isinstance(on, Pool | TaskContext):
+                types = types or isinstance(on, Pool)
+                if on._spawner is None:  # a TaskContext made by hand
+                    return
+                on = on._spawner
+            if isinstance(on, _ChildRuntime | _InChildRuntime):
+                yield on._main_scope(), types
+                return
+            if not isinstance(on, Scope):
+                return
+            scope = on
+
+    def _in_scope(self) -> InScope:
+        """The scope as a task of it that runs in another process has it: the
+        default name, and _made_class(), whose handles that process makes.
+        TypeError if that class does not pickle."""
+        made = self._made_class()
+        sent = PLAIN if made is Task else self._sent
+        if sent is None or sent.made is not made:
+            sent = self._sent = SentClass(made)
+        return InScope(self._default_name(), sent)
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -142,6 +194,10 @@ class Scope(Generic[T]):
         Raises:
             RuntimeError: Once the scope, or one it is nested in, is closing.
             StoppedError: Once the owner of either was stopped, or has ended.
+            TypeError: As the spawner's; and for a task to run in another
+                process, or any in a scope made in a task of another process's
+                scope, if the task_type is not defined at module level. One
+                that process cannot import fails the spawn there that needs it.
         """
         task = self._spawn_for(self, fn, args, name, done, target, derive_lg)
         return cast(T, task)
@@ -203,10 +259,7 @@ class Scope(Generic[T]):
             return spawn
 
         def typed(name: str | None) -> Task:
-            # Made before the spawn: a class that cannot be made spawns nothing
-            task = object.__new__(task_type)
-            task._become(spawn(name))
-            return task
+            return _spawned_as(task_type, lambda: spawn(name))
 
         return typed
 

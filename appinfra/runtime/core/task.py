@@ -561,6 +561,16 @@ class Task:
         return f"<Task {who} {'running' if self.alive() else 'ended'}>"
 
 
+def _spawned_as(task_type: type[Task], spawn: Callable[[], Task]) -> Task:
+    """The task *spawn* spawns, as an object of *task_type*."""
+    if task_type is Task:
+        return spawn()
+    # Made before the spawn: a class that cannot be made spawns nothing
+    task = object.__new__(task_type)
+    task._become(spawn())
+    return task
+
+
 @final
 class TaskProcess:
     """A process task's child, as Task.process gives it. Not to be subclassed."""

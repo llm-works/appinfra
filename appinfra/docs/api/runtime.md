@@ -1162,12 +1162,23 @@ job.wait(5.0)  # a Task as any: wait(), cancel(), kill(), join(), lost
 The object `spawn()` returns is the one `tasks` holds, and so does every scope it is nested in.
 Through a `Pool`, `Scope(Pool(outer, 8))`, the two scopes each hold the task as an object of
 their own `task_type`, equal to the other's, with fields of its own; an inner scope whose
-`task_type` is `Task` holds, and its `spawn()` returns, the outer scope's object. The scope types
-the tasks it holds, in its own process: what its tasks spawn through `this_task()` is of the class
-too, a task a process task's child asks the main runtime for included. The handle the child gets
-back is made by the child's runtime, and is a plain `Task`. A nested scope's tasks are of that
-scope's own `task_type`. The scope does not have to be closed: one left open holds its tasks as
-they run, and they stop with its owner or the runtime.
+`task_type` is `Task` holds, and its `spawn()` returns, the outer scope's object. What its tasks
+spawn through `this_task()` is of the class too, a task a process task's child asks the main
+runtime for included: in a worker or a process task's child, the handle `spawn()` returns there
+is of the class, as is the object the scope holds. Each process makes an object of its own, its
+fields at their defaults until a spawner in that process sets them. A child imports the class, so
+for a task of the scope that runs in another process (`SCHED`, `ISOLATED`, or any task of a
+`Scheduler`'s) the class is defined at module level: `spawn()` raises `TypeError` for one that is
+not, such as a class defined in a function, which a scope of `LOCAL` tasks takes. A class that
+pickles in the main process but that a child cannot import, such as one defined under
+`if __name__ == "__main__":`, is refused there instead: the `spawn()` in that child that needs it
+raises `TypeError`, and the child and its other tasks run on. A nested scope's tasks are of that
+scope's own `task_type`; one of `Task` hands out what a scope it reaches through a `Pool` makes,
+and plain `Task`s otherwise, in a child as in the main process. A scope made in a task of a scope
+that runs in another process, such as `Scope(this_task())`, is nested in that scope: the main
+process holds what it spawns as objects of its class too, so its class is defined at module
+level, whatever its tasks' target. The scope does not have to be closed: one left open holds its
+tasks as they run, and they stop with its owner or the runtime.
 
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its
@@ -1189,12 +1200,12 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   same way
 - `name` is the name of each task spawned without one, also by the scope's tasks
 - in whichever process a task of the scope runs, what it spawns is in the scope, with any target. A
-  task in a `Scheduler` worker that spawns `LOCAL` has the main process told of each such task,
-  which costs about 0.1 ms. The scope lists it, and its outcome stays in the worker: the `Task` in
-  `tasks` is not told it, so its `join()` waits and its `wait()` raises `RuntimeError`. Spawned once
-  the scope is closing, it is cancelled rather than refused, or killed once the close has killed
-  the scope's tasks, and the close waits for it too. What a
-  process task spawns `LOCAL` ends with the process task, and the scope does not list it
+  task in a `Scheduler` worker or a process task's child that spawns `LOCAL` has the main process
+  told of each such task, which costs about 0.1 ms. The scope lists it, and its outcome stays in
+  its process: the `Task` in `tasks` is not told it, so its `join()` waits and its `wait()` raises
+  `RuntimeError`. Spawned once the scope is closing, it is cancelled rather than refused, or killed
+  once the close has killed the scope's tasks, and the close waits for it too. A `Scheduler` made
+  in a scope is in it as one task: what its own process and workers spawn for themselves is not
 - a scope made in a process task's child, or in a worker, holds the tasks spawned through it there,
   those the main runtime spawns for it included
 - a `Pool` bounds a scope from in front of it, `Pool(scope, 8).spawn(handle, conn)`, or from below

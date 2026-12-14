@@ -15,7 +15,10 @@ For API stability guarantees and deprecation policy, see
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.
 - `Scope(..., task_type=)`: each task of the scope is an object of a `Task` subclass, so a layer
-  built on tasks hands out the task itself with its own state on it.
+  built on tasks hands out the task itself with its own state on it. Each process its tasks run in
+  makes its own objects of the class, fields at their defaults; for a task run in another process,
+  or a scope made in a task of a scope that runs in one, the class is defined at module level, or
+  a spawn raises `TypeError`.
 - `Task.wait_accepted(timeout, stop=)` and `await task.accepted` wait until a task is placed where
   it runs: at once for a task of the runtime, once a worker has it for a `Scheduler`'s, and once
   the main runtime has placed it for one a process task's child asked for.

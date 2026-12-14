@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Scheduler, Scope, Task
+from appinfra.runtime import Pool, Scheduler, Scope, Task
 
 
 class Job(Task):
@@ -139,3 +139,35 @@ def test_a_task_type_its_tasks_cannot_be_made_of_is_refused(
 @pytest.mark.parametrize("task_type", [Task, Job, Extends])
 def test_task_and_a_subclass_are_taken(task_type: type[Task]) -> None:
     Scope(MagicMock(), task_type=task_type)
+
+
+class TestMadeClass:
+    """The class of the objects a spawn through a scope makes, as a child gets it."""
+
+    def test_its_own_task_type(self) -> None:
+        assert Scope(MagicMock(), task_type=Job)._made_class() is Job
+
+    def test_an_untyped_scope_nested_in_a_typed_one_makes_tasks(self) -> None:
+        outer = Scope(MagicMock(), task_type=Job)
+        assert Scope(outer)._made_class() is Task
+
+    def test_through_a_pool_an_untyped_scope_makes_the_outer_ones(self) -> None:
+        outer = Scope(MagicMock(), task_type=Job)
+        assert Scope(Pool(Pool(outer, 2), 2))._made_class() is Job
+
+    def test_through_a_pool_a_typed_scope_makes_its_own(self) -> None:
+        outer = Scope(MagicMock(), task_type=Job)
+        assert Scope(Pool(outer, 2), task_type=Extends)._made_class() is Extends
+
+    def test_through_a_pool_an_unnamed_scope_names_as_the_outer_one(self) -> None:
+        outer = Scope(MagicMock(), name="outer")
+        assert Scope(Pool(outer, 2))._default_name() == "outer"
+        assert Scope(Pool(outer, 2), name="own")._default_name() == "own"
+
+    def test_a_class_sent_to_another_process_is_at_module_level(self) -> None:
+        class Local(Task):
+            pass
+
+        assert Scope(MagicMock(), task_type=Job)._in_scope().task_type.get() is Job
+        with pytest.raises(TypeError, match="define it at module level"):
+            Scope(MagicMock(), task_type=Local)._in_scope()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import sys
 import threading
 import weakref
 from collections.abc import Callable, Iterator
@@ -49,6 +50,18 @@ def rt() -> Iterator[Runtime]:
     runtime.start()
     yield runtime
     runtime.shutdown()
+
+
+def process_workers(rt: Runtime) -> Scheduler:
+    """A runtime's spawner: one process worker."""
+    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+
+
+@pytest.fixture
+def spawning_rt() -> Iterator[Runtime]:
+    """A runtime whose SCHED tasks run in a process worker of its own."""
+    with Runtime(quiet_lg(), local_config(), spawner=process_workers) as runtime:
+        yield runtime
 
 
 def parked(entered: threading.Event) -> bool:
@@ -1038,6 +1051,122 @@ def joins_the_main_scope(names: Chan[str]) -> bool:
     return this_task().stop.wait(DUE)
 
 
+async def ajoins_the_main_scope(names: Chan[str]) -> bool:
+    """joins_the_main_scope(), as an async call."""
+    task = this_task().spawn(stays, target=Target.LOCAL)
+    await names.asend(type(task).__name__)
+    return await this_task().stop.stopped(DUE)
+
+
+def spawns_each_target(seen: Chan[tuple[str, str | None]]) -> None:
+    """In another process: spawn one of each target, in target order; send the
+    class of each handle, and the label a Job reads there."""
+    for target in (Target.LOCAL, Target.SCHED, Target.ISOLATED):
+        task = this_task().spawn(identity, 1, target=target)
+        seen.send((type(task).__name__, getattr(task, "label", None)))
+        task.wait(DUE)
+
+
+def needs_a_local_class() -> type[Task]:
+    """A Task subclass that a child process cannot import."""
+
+    class Local(Task):
+        pass
+
+    return Local
+
+
+# Scopes through which a task of a Job scope is spawned, built on that scope
+SHAPES: dict[str, Callable[[Scope[Job]], Scope[Any]]] = {
+    "typed": lambda outer: outer,
+    "untyped, nested": lambda outer: Scope(outer),
+    "untyped, on a pool": lambda outer: Scope(Pool(outer, 2)),
+    "typed, on a pool": lambda outer: Scope(Pool(outer, 2), task_type=Other),
+    "untyped, on two pools": lambda outer: Scope(Pool(Pool(outer, 2), 2)),
+    "untyped, nested, on a pool": lambda outer: Scope(Scope(Pool(outer, 2))),
+}
+
+
+def local_scope_classes() -> tuple[str, str]:
+    """In a task of a scope: the class of what an untyped scope made here
+    spawns, directly on this_task(), and through a pool on it."""
+    with Scope(this_task(), timeout=DUE) as direct:
+        on_it = type(direct.spawn(identity, 1, target=Target.LOCAL)).__name__
+    with Scope(Pool(this_task(), 2), timeout=DUE) as pooled:
+        through = type(pooled.spawn(identity, 1, target=Target.LOCAL)).__name__
+    return on_it, through
+
+
+def holds_one_through_a_local_scope(
+    pooled: bool, ids: Chan[tuple[int, str | None]]
+) -> bool:
+    """In a task of a scope: spawn one LOCAL through an untyped scope made
+    here, directly on this_task() or through a pool on it; send its id and
+    name, then wait for the stop."""
+    on: Any = Pool(this_task(), 2) if pooled else this_task()
+    task = Scope(on).spawn(stays, target=Target.LOCAL)
+    ids.send((task.id, task.name))
+    return this_task().stop.wait(DUE)
+
+
+def made_in_a_grandchild(target: Target) -> str:
+    """In a task of a scope: through an untyped scope made here, run one in
+    another process; the class of what that one spawns there."""
+    with Scope(this_task(), timeout=DUE) as scope:
+        return str(scope.spawn(made_through_its_task, target=target).wait(DUE))
+
+
+def made_through_its_task() -> str:
+    return type(this_task().spawn(identity, 1, target=Target.LOCAL)).__name__
+
+
+def refuses_a_local_class() -> str:
+    """In a task of a scope: the error a spawn through a scope made here of a
+    class that does not pickle raises."""
+    scope = Scope(this_task(), task_type=needs_a_local_class())
+    try:
+        scope.spawn(identity, 1, target=Target.LOCAL)
+    except TypeError as e:
+        return str(e)
+    return "spawned"
+
+
+def made_through_this_task(pooled: bool) -> tuple[str, str]:
+    """In a task of a scope: the class a scope on this_task() makes, and the
+    one it says it makes."""
+    on: Any = Pool(this_task(), 2) if pooled else this_task()
+    with Scope(on, timeout=DUE) as scope:
+        task = scope.spawn(identity, 1)
+        return type(task).__name__, scope._made_class().__name__
+
+
+@pytest.fixture
+def ghost(monkeypatch: pytest.MonkeyPatch) -> type[Task]:
+    """A Task subclass at module level in this process alone, as one defined
+    under a __main__ guard is: it pickles here, a child cannot import it."""
+    made = type("Ghost", (Task,), {"__module__": __name__})
+    monkeypatch.setattr(sys.modules[__name__], "Ghost", made, raising=False)
+    return made
+
+
+async def waits_for(go: Chan[bool]) -> int:
+    """Wait until told to go, then return 42: on the worker's async lane, so
+    its sync slot stays free."""
+    await go.arecv(DUE)
+    return 42
+
+
+def tries_a_spawn(seen: Chan[str]) -> int:
+    """Spawn one LOCAL through this_task(); send the error it raised, if any."""
+    try:
+        this_task().spawn(identity, 1, target=Target.LOCAL)
+    except TypeError as e:
+        seen.send(str(e))
+    else:
+        seen.send("spawned")
+    return 7
+
+
 class TestTaskType:
     """A scope whose tasks are of a Task subclass: the object spawn() returns
     is the one the scope holds."""
@@ -1064,14 +1193,12 @@ class TestTaskType:
             assert type(child) is Job
             assert child.label == ""
 
-    def test_a_childs_handle_is_a_task_the_scope_holds_as_the_class(
-        self, rt: Runtime
-    ) -> None:
+    def test_a_childs_handle_is_of_the_class_the_scope_holds(self, rt: Runtime) -> None:
         """A process task's child asks the main runtime: the scope there holds
-        the task as its class, the child's own handle is a plain Task."""
+        the task as its class, and the child's own handle is of it too."""
         with Scope(rt, task_type=Job, timeout=DUE) as scope:
             asker = scope.spawn(asks_the_main_runtime, target=Target.ISOLATED)
-            assert asker.wait(DUE) == "Task"
+            assert asker.wait(DUE) == "Job"
             (asked,) = scope.tasks  # the asker has ended
             assert type(asked) is Job
             assert asked.label == ""
@@ -1080,16 +1207,164 @@ class TestTaskType:
         self, rt: Runtime
     ) -> None:
         """Run in the worker, and joined to the scope here: held as its class,
-        the worker's own handle a plain Task."""
+        and the worker's own handle is of it too."""
         names = Chan[str](None)
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
         with Scope(sched, task_type=Job, timeout=DUE) as scope:
             asker = scope.spawn(joins_the_main_scope, names)
-            assert names.recv(DUE) == "Task"
+            assert names.recv(DUE) == "Job"
             assert wait_until(lambda: len(scope.tasks) == 2, DUE)
             (joined,) = [task for task in scope.tasks if task != asker]
             assert type(joined) is Job
             assert joined.label == ""
+
+    @pytest.mark.parametrize("where", ["worker", "process task"])
+    def test_in_another_process_each_target_gives_the_class(
+        self, spawning_rt: Runtime, where: str
+    ) -> None:
+        """What a task of the scope spawns there is in the scope too, and of
+        the class, its fields at their defaults."""
+        seen = Chan[tuple[str, str | None]](None)
+        target = Target.SCHED if where == "worker" else Target.ISOLATED
+        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+            asker = scope.spawn(spawns_each_target, seen, target=target)
+            got = [seen.recv(DUE) for _ in range(3)]
+            assert asker.join(DUE)
+        assert got == [("Job", "")] * 3
+
+    @pytest.mark.parametrize("call", [joins_the_main_scope, ajoins_the_main_scope])
+    def test_a_task_a_process_task_spawns_locally_is_held_as_the_class(
+        self, rt: Runtime, call: Any
+    ) -> None:
+        """Run in the process task's child, and joined to the scope here."""
+        names = Chan[str](None)
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            asker = scope.spawn(call, names, target=Target.ISOLATED)
+            assert names.recv(DUE) == "Job"
+            assert wait_until(lambda: len(scope.tasks) == 2, DUE)
+            (joined,) = [task for task in scope.tasks if task != asker]
+            assert type(joined) is Job
+
+    def test_a_schedulers_own_tasks_are_not_in_its_scope(self, rt: Runtime) -> None:
+        """Its process and its workers spawn tasks of their own, LOCAL: of the
+        scheduler, the scope holds its task alone."""
+        policy = SchedulerPolicy(min_workers=1, max_workers=1)
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            sched = Scheduler(rt, policy, scope=scope, kind=TaskKind.PROCESS)
+            assert sched.spawn(identity, 7).wait(DUE) == 7
+            assert scope.tasks == (sched,)
+
+    @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
+    def test_a_local_class_is_refused_for_a_task_in_another_process(
+        self, spawning_rt: Runtime, target: Target
+    ) -> None:
+        local = needs_a_local_class()
+        with Scope(spawning_rt, task_type=local, timeout=DUE) as scope:
+            with pytest.raises(TypeError, match="define it at module level"):
+                scope.spawn(identity, 1, target=target)
+            assert not scope.tasks
+
+    def test_a_class_a_worker_cannot_import_fails_only_the_spawn_there(
+        self, rt: Runtime, ghost: type[Task]
+    ) -> None:
+        """The worker, and a job of it in no scope, run on."""
+        go, seen = Chan[bool](None), Chan[str](None)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        bystander = sched.spawn(waits_for, go)
+        with Scope(sched, task_type=ghost, timeout=DUE) as scope:
+            assert scope.spawn(tries_a_spawn, seen).wait(DUE) == 7
+            error = seen.recv(DUE)
+            assert "Ghost cannot be imported" in error and "__main__" in error
+        go.send(True)
+        assert bystander.wait(DUE) == 42
+
+    def test_a_class_a_process_task_cannot_import_fails_only_the_spawn_there(
+        self, rt: Runtime, ghost: type[Task]
+    ) -> None:
+        seen = Chan[str](None)
+        with Scope(rt, task_type=ghost, timeout=DUE) as scope:
+            task = scope.spawn(tries_a_spawn, seen, target=Target.ISOLATED)
+            assert task.wait(DUE) == 7
+            error = seen.recv(DUE)
+            assert "Ghost cannot be imported" in error and "__main__" in error
+
+    @pytest.mark.parametrize("shape", list(SHAPES))
+    def test_the_class_a_child_gets_is_the_one_a_spawn_makes(
+        self, rt: Runtime, shape: str
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+            scope = SHAPES[shape](outer)
+            task = scope.spawn(identity, 1)
+            assert type(task) is scope._made_class()
+            assert task.wait(DUE) == 1
+
+    @pytest.mark.parametrize("pooled", [False, True])
+    def test_the_class_a_child_gets_through_this_task(
+        self, rt: Runtime, pooled: bool
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+            made, said = outer.spawn(made_through_this_task, pooled).wait(DUE)
+            assert made == said
+
+    @pytest.mark.parametrize("where", ["here", "worker", "process task"])
+    def test_a_scope_made_in_a_task_gives_the_class_it_makes(
+        self, spawning_rt: Runtime, where: str
+    ) -> None:
+        """Nested directly, its own; through a pool, the outer scope's: in
+        every process, as in this one."""
+        targets = {"here": Target.LOCAL, "worker": Target.SCHED}
+        target = targets.get(where, Target.ISOLATED)
+        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+            task = scope.spawn(local_scope_classes, target=target)
+            assert task.wait(DUE) == ("Task", "Job")
+
+    @pytest.mark.parametrize("pooled", [False, True], ids=["nested", "on a pool"])
+    @pytest.mark.parametrize("where", ["worker", "process task"])
+    def test_a_scope_made_in_a_child_is_held_here_as_it_makes(
+        self, spawning_rt: Runtime, where: str, pooled: bool
+    ) -> None:
+        """The scope here holds what the child's scope spawns as an object of
+        the class that scope makes, named as it names it: as a scope made here
+        would."""
+        ids = Chan[tuple[int, str | None]](None)
+        target = Target.SCHED if where == "worker" else Target.ISOLATED
+        with Scope(spawning_rt, name="outer", task_type=Job, timeout=DUE) as scope:
+            scope.spawn(holds_one_through_a_local_scope, pooled, ids, target=target)
+            task_id, name = ids.recv(DUE)
+            assert wait_until(lambda: task_id in {t.id for t in scope.tasks}, DUE)
+            (held,) = [task for task in scope.tasks if task.id == task_id]
+            assert type(held) is (Job if pooled else Task)
+            assert name == held.name == "outer"
+
+    @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
+    def test_a_scope_made_in_a_child_is_the_scope_of_its_other_processes(
+        self, spawning_rt: Runtime, target: Target
+    ) -> None:
+        """A task run in another process through it spawns as in that scope."""
+        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+            task = scope.spawn(made_in_a_grandchild, target, target=Target.ISOLATED)
+            assert task.wait(DUE) == "Task"
+
+    def test_a_scope_made_in_a_child_takes_no_class_that_cannot_be_sent(
+        self, rt: Runtime
+    ) -> None:
+        """The main process holds its tasks too: their class goes there."""
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            task = scope.spawn(refuses_a_local_class, target=Target.ISOLATED)
+            assert "Local cannot be sent" in task.wait(DUE)
+
+    def test_a_local_class_is_taken_for_a_task_here(self, rt: Runtime) -> None:
+        local = needs_a_local_class()
+        with Scope(rt, task_type=local, timeout=DUE) as scope:
+            task = scope.spawn(identity, 1, target=Target.LOCAL)
+            assert type(task) is local
+            assert task.wait(DUE) == 1
+
+    def test_a_local_class_is_refused_by_a_scheduler(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        scope = Scope(sched, task_type=needs_a_local_class(), timeout=DUE)
+        with scope, pytest.raises(TypeError, match="define it at module level"):
+            scope.spawn(identity, 1)
 
     def test_an_outer_scope_holds_the_inner_ones_object(self, rt: Runtime) -> None:
         with Scope(rt, timeout=DUE) as outer:
