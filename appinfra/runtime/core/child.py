@@ -294,7 +294,8 @@ class _ChildRuntime:
         before the call spawns anything else."""
         runtime = self._running()
         options = (name, None, Target.LOCAL, derive_lg, task_id)
-        return runtime._spawn_for(runtime, fn, args, *options)
+        # The process task itself, which the main process holds: not joined
+        return runtime._spawn_known(_asker.get(), runtime, fn, args, *options)
 
     def cancel_tasks(self) -> None:
         """Cancel every task spawned in the child; the process task was stopped."""
