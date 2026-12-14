@@ -205,7 +205,7 @@ class Ending:
                 return
             t.detached = True
             ended = t.ended
-        if ended and t.done_chan is None:
+        if ended and t.done_chan is None and not t.done_elsewhere:
             self._log_failure(t)
 
     # -- a task's end -------------------------------------------------------
@@ -284,7 +284,7 @@ class Ending:
                 interrupt = interrupt or e
         if t.done_chan is not None:
             self._delivery.send(t, _done(t))
-        elif detached:
+        elif detached and not t.done_elsewhere:
             self._log_failure(t)
         if interrupt is not None:
             raise interrupt

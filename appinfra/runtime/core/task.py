@@ -673,6 +673,7 @@ class _Task(ABC):
         "on_accepted",
         "done_chan",
         "done_on_loop",
+        "done_elsewhere",
         "__weakref__",  # its context's _Running holds it weakly
     )
 
@@ -746,8 +747,8 @@ class _Task(ABC):
         self.acceptance, self.on_accepted = self.accepted_at_spawn or None, None
         # spawn()'s done Chan
         self.done_chan: Chan[TaskDone] | None = None
-        # The loop was left to send the end, which found the Chan full
-        self.done_on_loop = False
+        # The end is left to the loop (the Chan was full), or to the main process
+        self.done_on_loop = self.done_elsewhere = False
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""

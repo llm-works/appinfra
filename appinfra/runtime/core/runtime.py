@@ -351,7 +351,7 @@ class Runtime(_Runtime):
             return _JoinedTask(shared, stop, request)
 
         def admit(_: str | None) -> Task:
-            return self._admit(make, request.key, None, scope)
+            return self._admit(make, request.key, request.done, scope)
 
         scope._hold(admit, request.name, running=True)
 

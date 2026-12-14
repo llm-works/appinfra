@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 from ...log import Logger
 from .. import fork
 from ..chan import Chan
+from ..chan.proxy import _ChanProxy
 from ..config import Config
 from ..errors import NotRunningError
 from ..io import IO
@@ -62,6 +63,16 @@ def _view_of(spawner: Spawner) -> InScope | None:
     None for any other. TypeError for a task_type that does not pickle."""
     in_scope = getattr(spawner, "_in_scope", None)  # a Scope's
     return None if in_scope is None else in_scope()
+
+
+_Done = Chan[TaskDone] | None
+
+
+def _split(done: _Done) -> tuple[_Done, _Done]:
+    """spawn()'s *done*, as who sends the TaskDone on it: (this process, the
+    main one). The main one for a Chan of another process, which this
+    process's end would keep the TaskDone from."""
+    return (None, done) if isinstance(done, _ChanProxy) else (done, None)
 
 
 def sched_refused() -> ValueError:
@@ -156,13 +167,17 @@ class _InChildRuntime(_Runtime):
         """The handle of the task the main runtime spawns, asked for it, in
         the Scope *view* is, if not None."""
         _check_has_result(fn)
+        here, there = _split(done)
         # Checked before the call is packed, which hands its Chans over
-        options = (name, done, target, _lg_suffix(derive_lg), task_id)
+        options = (name, here, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
         # Spawned through a Scope of this process, the task is owned
         asker_id = None if asker is None else asker.task_id
-        call = packed(fn, args, owned=spawner is not self, asker=asker_id, view=view)
-        return self._spawn_packed(spawner, call, *options)
+        owned = spawner is not self
+        call = packed(fn, args, owned=owned, asker=asker_id, view=view, done=there)
+        task = self._spawn_packed(spawner, call, *options)
+        task._t.done_elsewhere = there is not None
+        return task
 
     def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
         """The handle of the task the main runtime spawns to make *call*."""
@@ -205,14 +220,16 @@ class _InChildRuntime(_Runtime):
             task_id = self._ids.take()
         kind = TaskKind.LOOP if _makes_coroutine(fn) else TaskKind.THREAD
         # Before it runs: what it has the main runtime spawn finds its Scope
-        joined = Joined(self._lg, task_id, name, kind, asker.task_id, view)
-        options = (name, done, target, derive_lg, task_id)
+        here, there = _split(done)
+        joined = Joined(self._lg, task_id, name, kind, asker.task_id, view, there)
+        options = (name, here, target, derive_lg, task_id)
         try:
             own = Asker(task_id, asker.scope if view is None else view)
             task = self._spawn_known(own, spawner, fn, args, *options)
         except BaseException:
             joined.unspawned()
             raise
+        task._t.done_elsewhere = there is not None
         assert self._io is not None  # set as made
         joined.follow(self._io, task)
         return task

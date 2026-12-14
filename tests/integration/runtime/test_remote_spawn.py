@@ -30,6 +30,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     Scope,
+    StoppedError,
     Target,
     TaskDone,
     TaskKind,
@@ -504,6 +505,49 @@ def dies_with_a_peer(up: Chan[None], gate: Chan[None], said: Chan[int]) -> None:
     os._exit(1)
 
 
+def says_let_go(gate: Chan[None]) -> str:
+    """Waits for *gate*, then returns "let go"."""
+    gate.recv(DUE)
+    return "let go"
+
+
+def leaves_a_remote_task_with_a_done(gate: Chan[None], done: Chan[TaskDone]) -> None:
+    this_task().spawn(says_let_go, gate, target=Target.SCHED, done=done)
+
+
+def reports_then_says_let_go(up: Chan[None], gate: Chan[None]) -> str:
+    up.send(None)
+    return says_let_go(gate)
+
+
+def dies_with_a_remote_task_with_a_done(
+    up: Chan[None], gate: Chan[None], done: Chan[TaskDone]
+) -> None:
+    """Exits, nothing unwound, once its remote task with *done* runs."""
+    call = (reports_then_says_let_go, up, gate)
+    this_task().spawn(*call, target=Target.SCHED, done=done)
+    up.recv(DUE)
+    os._exit(1)
+
+
+def member_spawns_a_local_task_with_a_done(
+    gate: Chan[None], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done*, held in that Scope too, and wait for it."""
+    this_task().spawn(says_let_go, gate, done=done).wait(DUE)
+
+
+def member_dies_with_a_local_task_with_a_done(
+    up: Chan[None], ids: Chan[int], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: exit, nothing unwound,
+    once a task spawned here with *done* runs; its id is sent on *ids*."""
+    ids.send(this_task().spawn(told_to_stop, up, done=done).id)
+    up.recv(DUE)
+    os._exit(1)
+
+
 def member_spawns_a_remote_task(up: Chan[None], ids: Chan[int]) -> None:
     """A process task of a Scope in the main process: spawn a remote task
     with a plain spawn, send its id, and wait for this task's stop."""
@@ -890,6 +934,61 @@ class TestOnceItsProcessEnds:
         assert remote is not None
         assert scope.close(DUE)
         assert remote.wait(0) is True
+
+
+class TestADoneOfAnotherProcess:
+    """A done Chan of the main process, given to a spawn in a child: the main
+    process sends the TaskDone, whatever becomes of the child."""
+
+    def test_it_is_told_how_the_task_ended_once_its_process_returned(
+        self, rt: Runtime
+    ) -> None:
+        gate: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        call = (leaves_a_remote_task_with_a_done, gate, done)
+        rt.spawn(*call, target=Target.ISOLATED).wait(DUE)
+        gate.send(None)
+        end = done.recv(DUE)
+        assert (end.result, end.error) == ("let go", None)
+
+    def test_it_is_told_how_the_task_ended_once_its_process_died(
+        self, rt: Runtime
+    ) -> None:
+        up: Chan[None] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        call = (dies_with_a_remote_task_with_a_done, up, gate, done)
+        assert rt.spawn(*call, target=Target.ISOLATED).join(DUE)
+        gate.send(None)
+        end = done.recv(DUE)
+        assert (end.result, end.error) == ("let go", None)
+
+    def test_the_end_of_a_task_run_in_the_child_comes_with_its_result(
+        self, rt: Runtime
+    ) -> None:
+        gate: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_spawns_a_local_task_with_a_done, gate, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            gate.send(None)
+            end = done.recv(DUE)
+            assert (end.result, end.error) == ("let go", None)
+            member.wait(DUE)
+
+    def test_the_end_of_a_task_run_in_the_child_is_told_once_that_died(
+        self, rt: Runtime
+    ) -> None:
+        """It died with its process: stopped, as its handle here ends."""
+        up: Chan[None] = Chan(None)
+        ids: Chan[int] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_dies_with_a_local_task_with_a_done, up, ids, done)
+            assert scope.spawn(*call, target=Target.ISOLATED).join(DUE)
+            end = done.recv(DUE)
+            assert end.task_id == ids.recv(DUE)
+            assert isinstance(end.error, StoppedError)
 
 
 class TestALostRemoteTask:

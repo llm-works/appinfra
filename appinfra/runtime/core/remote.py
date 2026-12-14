@@ -91,7 +91,9 @@ class Spawn:
     that is, and None before if it lost it. *asker* is the id of the task
     that asks, in a Scheduler's worker, if in a Scope of the main process.
     *view* is the Scope made in the child that spawns it, if any: the main
-    runtime holds it as that Scope makes its tasks."""
+    runtime holds it as that Scope makes its tasks. *done* is spawn()'s, if
+    it is a Chan of another process than the child: the main runtime sends
+    the TaskDone, which the child's end then cannot keep from it."""
 
     key: int
     call: bytes
@@ -101,6 +103,7 @@ class Spawn:
     owned: bool
     asker: int | None
     view: InScope | None
+    done: Chan[TaskDone] | None
     stops: Chan[int]
     ends: Chan[Told]
 
@@ -109,13 +112,15 @@ class Spawn:
 class Join:
     """A child's request that the main runtime hold task *key*, one that runs
     in the child as *kind*, in the Scope of task *asker*. The task is stopped
-    as *stops* says, and its end told on *ends*; *view*: as a Spawn's."""
+    as *stops* says, and its end told on *ends*; *view*, *done*: as a
+    Spawn's. With a *done*, the end is told with its outcome."""
 
     key: int
     name: str | None
     kind: TaskKind
     asker: int
     view: InScope | None
+    done: Chan[TaskDone] | None
     stops: Chan[int]
     ends: Chan[Told]
 
@@ -124,14 +129,15 @@ class Join:
 class Packed:
     """In the child: a remote task's call, pickled; *owned*, it stops with
     this process. What _InChildRuntime spawns in place of the function.
-    *asker*, *view*: as Spawn's. *handed* is what encoding it handed over:
-    unsent() releases it."""
+    *asker*, *view*, *done*: as Spawn's. *handed* is what encoding it handed
+    over: unsent() releases it."""
 
     call: bytes
     is_async: bool
     owned: bool
     asker: int | None
     view: InScope | None
+    done: Chan[TaskDone] | None
     handed: tuple[int, ...]
 
     def unsent(self) -> None:
@@ -145,9 +151,11 @@ def packed(
     owned: bool,
     asker: int | None,
     view: InScope | None,
+    done: Chan[TaskDone] | None,
 ) -> Packed:
     """In the child: *fn* and *args*, encoded for the link: a Chan in them
-    crosses to the main process. *owned*, *asker*, *view*: as Packed's.
+    crosses to the main process. *owned*, *asker*, *view*, *done*: as
+    Packed's.
 
     Raises:
         TypeError: If they do not pickle, or exceed a frame.
@@ -160,7 +168,7 @@ def packed(
     if len(data) > MAX_CALL:
         endpoint.unsent(handed)
         raise _not_pickled(fn, ValueError(f"{len(data)} bytes exceed a frame"))
-    return Packed(data, _makes_coroutine(fn), owned, asker, view, handed)
+    return Packed(data, _makes_coroutine(fn), owned, asker, view, done, handed)
 
 
 def _not_pickled(fn: Callable[..., Any], error: Exception) -> TypeError:
@@ -233,7 +241,7 @@ class RemoteTasks:
         """The handle of the task that makes *call*."""
         stops: Chan[int] = Chan(None)  # unbounded: a stop never waits
         options = (name, target, derive_lg, call.owned, call.asker, call.view)
-        request = Spawn(task_id, call.call, *options, stops, _Ends(None))
+        request = Spawn(task_id, call.call, *options, call.done, stops, _Ends(None))
         if target is Target.ISOLATED:
             kind = TaskKind.PROCESS
         else:
@@ -434,7 +442,7 @@ class Joined:
     """In the child: a task it spawns itself, in a Scope of the main process,
     whose handle there stops it and ends with it (_JoinedTask)."""
 
-    __slots__ = ("_lg", "_key", "_stops", "_ends")
+    __slots__ = ("_lg", "_key", "_stops", "_ends", "_tells_outcome")
 
     def __init__(
         self,
@@ -444,14 +452,16 @@ class Joined:
         kind: TaskKind,
         asker: int,
         view: InScope | None,
+        done: Chan[TaskDone] | None,
     ) -> None:
         """Have the main runtime hold task *key*, to be spawned by task *asker*
-        once this returns, in the Scope of that one; *view*: as Join's. Never
-        waits."""
+        once this returns, in the Scope of that one; *view*, *done*: as
+        Join's. Never waits."""
         self._lg, self._key = lg, key
         self._stops: Chan[int] = Chan(None)
         self._ends = _Ends(None)
-        request = Join(key, name, kind, asker, view, self._stops, self._ends)
+        self._tells_outcome = done is not None  # for the TaskDone sent there
+        request = Join(key, name, kind, asker, view, done, self._stops, self._ends)
         endpoint = child_endpoint()
         data, handed = endpoint.encode_handed(request)
         try:
@@ -478,6 +488,9 @@ class Joined:
 
     def _returned(self, task: Task) -> None:
         """The task's call ended, on any thread, lost before or not."""
+        if self._tells_outcome:
+            _returned(self._lg, task, self._ends)
+            return
         t = task._t
         if t.lost:  # as _returned(): the loss first
             _tell(self._lg, self._ends, t.id, None)
@@ -521,7 +534,8 @@ def serve(
     *data* through *spawn*; follow the request's stops, and tell how the task
     ended."""
     request: Spawn = process.decoded(data)
-    options = (request.name, None, request.target, request.derive_lg, request.key)
+    name, done = request.name, request.done
+    options = (name, done, request.target, request.derive_lg, request.key)
     try:
         fn, args = _call_of(lg, process, request)
         task = spawn(request.asker, request.view, fn, args, *options)
