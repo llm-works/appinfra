@@ -588,6 +588,33 @@ def member_spawns_what_the_main_cannot_hold(done: Chan[TaskDone]) -> None:
     scope.spawn(told_to_stop, Chan[None](None), done=done).join(DUE)
 
 
+def member_loses_what_the_main_cannot_hold(
+    gate: Chan[None], said: Chan[bool], bye: Chan[None], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that the main process refuses to hold and its stop does not end,
+    kill it, say whether it is lost, and stay until *bye*."""
+    up: Chan[None] = Chan(None)
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    task = scope.spawn(deaf_until_let_go, up, gate, done=done)
+    up.recv(DUE)
+    said.send(task.kill().join(DUE) and task.lost)
+    bye.recv(DUE)
+
+
+def member_holds_a_deaf_local_task(
+    up: Chan[None],
+    gate: Chan[None],
+    ids: Chan[int],
+    bye: Chan[None],
+    done: Chan[TaskDone],
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that its stop does not end, send its id, and stay until *bye*."""
+    ids.send(this_task().spawn(deaf_until_let_go, up, gate, done=done).id)
+    bye.recv(DUE)
+
+
 def member_waits_for_a_local_failure_with_a_done(done: Chan[TaskDone]) -> list[str]:
     """A process task of a Scope in the main process: spawn a task here with
     *done* that fails, and return the notes on the error its wait raises."""
@@ -1128,6 +1155,51 @@ class TestADoneOfAnotherProcess:
             scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
             end = done.recv(DUE)
             assert (end.result, end.error) == (True, None)
+
+    def test_a_task_the_main_process_cannot_hold_tells_its_late_end(
+        self, rt: Runtime
+    ) -> None:
+        """Refused there and lost here: its loss, then how its call ended."""
+        gate: Chan[None] = Chan(None)
+        said: Chan[bool] = Chan(None)
+        bye: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_loses_what_the_main_cannot_hold, gate, said, bye, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            assert said.recv(DUE) is True
+            assert isinstance(done.recv(DUE).error, TaskLostError)
+            gate.send(None)
+            late = done.recv(DUE)
+            bye.send(None)
+            member.wait(DUE)
+        assert late.result == "returned late"
+        assert late.overdue is not None
+
+    def test_a_task_run_in_the_child_lost_here_tells_its_late_end(
+        self, rt: Runtime
+    ) -> None:
+        """Killed from the main process and lost: its loss, then how its call
+        ended."""
+        up: Chan[None] = Chan(None)
+        gate: Chan[None] = Chan(None)
+        ids: Chan[int] = Chan(None)
+        bye: Chan[None] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with Scope(rt, timeout=DUE) as scope:
+            call = (member_holds_a_deaf_local_task, up, gate, ids, bye, done)
+            member = scope.spawn(*call, target=Target.ISOLATED)
+            up.recv(DUE)
+            task = scope.task(ids.recv(DUE))
+            assert task is not None
+            task.kill()
+            assert isinstance(done.recv(DUE).error, TaskLostError)
+            gate.send(None)
+            late = done.recv(DUE)
+            bye.send(None)
+            member.wait(DUE)
+        assert late.result == "returned late"
+        assert late.overdue is not None
 
     def test_the_end_of_a_task_run_in_the_child_is_told_once_that_died(
         self, rt: Runtime

@@ -370,21 +370,21 @@ class Runtime(_Runtime):
     def _ask_unjoin(self, process: _ProcessTask, key: int) -> None:
         """A child's Ask "unjoin": the task it asked to hold, task *key*, was
         not spawned after all; nothing if it holds none of that id."""
-        with self._lock:
-            t = self._tasks.get(key)
-        if isinstance(t, _JoinedTask):
+        assert self._remote is not None  # a child asks: started
+        t = self._remote.joined.get(key)
+        if t is not None:
             t.unspawned()
 
     def _ask_join_end(
         self, process: _ProcessTask, asked: tuple[int, bytes, str | None]
     ) -> None:
         """A child's Ask "join_end": how a task it asked to hold ended, one
-        with a done there; nothing if it holds none of that id."""
+        with a done there; nothing if it holds none of that id. A lost one is
+        held still: its late end follows its loss."""
+        assert self._remote is not None  # a child asks: started
         told = joined_end(self._lg, process, *asked)
-        task_id = asked[0]
-        with self._lock:
-            t = self._tasks.get(task_id)
-        if isinstance(t, _JoinedTask):
+        t = self._remote.joined.get(asked[0])
+        if t is not None:
             t._told(told)
 
     def _kill(self, t: _Task) -> None:

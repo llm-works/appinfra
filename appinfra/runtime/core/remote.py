@@ -18,7 +18,7 @@ import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
@@ -31,7 +31,7 @@ from ..io import IO
 from ..stop import StopSignal
 from .args import _makes_coroutine
 from .delivery import Delivery
-from .ends import _noop, _snapshot
+from .ends import _late, _noop, _snapshot
 from .sent import InScope
 from .task import (
     Post,
@@ -224,7 +224,7 @@ class _Fed(Waiter):
 class RemoteTasks:
     """What a runtime's remote tasks share."""
 
-    __slots__ = ("lg", "io", "on_end", "lose")
+    __slots__ = ("lg", "io", "on_end", "lose", "joined")
 
     def __init__(
         self,
@@ -236,6 +236,9 @@ class RemoteTasks:
         """*on_end* and *lose* are the runtime's: a task's end, and the loss
         of one."""
         self.lg, self.io, self.on_end, self.lose = lg, io, on_end, lose
+        # The joined tasks' handles, by id, until each ends: a lost one too,
+        # which its late end, asked for, still reaches. On rt-io
+        self.joined: dict[int, _JoinedTask] = {}
 
     def task(
         self,
@@ -447,6 +450,7 @@ class _JoinedTask(_Handle):
         """Follow the task's end. Under the runtime's lock, as _RemoteTask's."""
         self._take_call()
         io, ends = self._shared.io, self._ends
+        self._shared.joined[self.id] = self
         self._unfeed: Callable[[], None] = _noop
         try:
             fed = _Fed(io.call_soon, self._told, self._let_go, ends)
@@ -456,6 +460,7 @@ class _JoinedTask(_Handle):
 
     def _complete(self) -> None:
         self._unfeed()
+        self._shared.joined.pop(self.id, None)
         super()._complete()
 
     @on_io
@@ -522,7 +527,8 @@ class Joined:
         "_done_chan",
         "_guard",
         "_refused",
-        "_end",
+        "_ended",
+        "_kept",
     )
 
     def __init__(
@@ -542,10 +548,12 @@ class Joined:
         self._stops: Chan[int] = Chan(None)
         self._ends = _Ends(None)
         self._sends_outcome = done is not None  # for the TaskDone sent there
-        # Refused there, the end is sent on done from here: whichever of the
-        # refusal and the end comes second sends it, under the guard
+        # Refused there, the end, and a lost task's late end after it, are sent
+        # on done from here: by whichever of the refusal and the end comes
+        # second, under the guard, which keeps them in order
         self._done_chan, self._guard = done, threading.Lock()
-        self._refused, self._end = False, cast("TaskDone | None", None)
+        self._refused = self._ended = False
+        self._kept: list[TaskDone] = []
         request = Join(key, name, kind, asker, view, done, self._stops, self._ends)
         endpoint = child_endpoint()
         data, handed = endpoint.encode_handed(request)
@@ -564,9 +572,8 @@ class Joined:
             )
             self._stops._offer(_CANCEL)
             with self._guard:
-                self._refused, end = True, self._end
-            if end is not None:
-                self._send_end(end)
+                self._refused = True
+                self._send_kept()
 
     def follow(self, io: IO, task: Task) -> None:
         """*task* was spawned: stop it as its handle asks, and tell its end."""
@@ -578,20 +585,30 @@ class Joined:
             task._on_end(self._ended_here)
 
     def _ended_here(self, end: TaskDone) -> None:
-        """The task ended, on any thread: its end goes on done from here only
-        if the main runtime refused to hold it."""
+        """The task ended, or is lost, on any thread: its end goes on done from
+        here only if the main runtime refused to hold it."""
         with self._guard:
-            refused = self._refused
-            if not refused:
-                self._end = end
-        if refused:
-            self._send_end(end)
+            self._ended = True
+            self._kept.insert(0, end)  # ahead of a late end, if that came first
+            self._send_kept()
 
-    def _send_end(self, end: TaskDone) -> None:
-        """Send *end* on done, never waiting; dropped once the link has ended."""
+    def _returned_late(self, late: TaskDone) -> None:
+        """A lost task's call ended, on any thread: its late end goes on done
+        from here, after its end, only if the main runtime refused to hold it."""
+        with self._guard:
+            self._kept.append(late)
+            self._send_kept()
+
+    def _send_kept(self) -> None:
+        """Under the guard, once refused and ended: send the ends kept, in
+        order, never waiting; dropped once the link has ended."""
         assert self._done_chan is not None  # only a Joined with a done sends
-        with contextlib.suppress(ClosedError):
-            self._done_chan._offer(_snapshot(end))
+        if not (self._refused and self._ended):
+            return
+        for end in self._kept:
+            with contextlib.suppress(ClosedError):
+                self._done_chan._offer(_snapshot(end))
+        self._kept.clear()
 
     def _returned(self, task: Task) -> None:
         """The task's call ended, on any thread, lost before or not: its
@@ -599,8 +616,9 @@ class Joined:
         own; without a done, only whether it was stopped."""
         t = task._t
         if self._sends_outcome:  # for the TaskDone the main runtime sends
-            if t.lost:  # as _returned(): the loss first
-                _ask_end(self._lg, t.id, None, None)
+            if t.lost:  # before Ending._send_late() clears the outcome
+                self._returned_late(_late(t))
+                _ask_end(self._lg, t.id, None, None)  # as _returned(): the loss first
             error = t.exception
             trace = None if error is None else _trace_of(error)
             _ask_end(self._lg, t.id, (t.result, error, t.stopped), trace)
