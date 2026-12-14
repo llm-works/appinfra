@@ -8,7 +8,7 @@ from __future__ import annotations
 import gc
 import weakref
 
-from appinfra.runtime.chan.crossing import _once
+from appinfra.runtime.core.crossing import _once
 
 
 class Counts:

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A link: the duplex channel of frames between the two processes of a
-process task's run. A Chan handed across it stays in its process, its home;
-the other side holds a proxy, whose operations reach the home as calls.
+"""A link: the duplex channel of frames between two processes. A Chan handed
+across it stays in its process, its home; the other side holds a proxy, whose
+operations reach the home as calls.
 
 Frames:
     Call     proxy -> home   an operation on an object, with its timeout
@@ -14,11 +14,10 @@ Frames:
     Taken    proxy -> home   a value received was kept, or dropped
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it
-    Stop     parent -> child the process task was stopped
-    Report   child -> parent how the task ended, the child's last frame
-    Log      child -> parent a record the child logged
-    Ask      child -> parent a request to the parent's runtime
-    Answer   parent -> child the answer to the Ask of the same seq
+
+Anything else sent over a link is a control frame of whoever opened it: any
+picklable object, handed in order to the controls of the other side's
+Endpoint, which the link knows nothing of.
 """
 
 from __future__ import annotations
@@ -83,61 +82,6 @@ class Release:
 
     object_id: int
     count: int
-
-
-@dataclass(frozen=True, slots=True)
-class Stop:
-    """Parent -> child: the task was stopped; the child cancels its own."""
-
-
-@dataclass(frozen=True, slots=True)
-class Report:
-    """Child -> parent: how the task ended, pickled; the child's last frame."""
-
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class Log:
-    """Child -> parent: a record the child logged, pickled."""
-
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class Ask:
-    """Child -> parent: a request *op* to the parent's runtime, numbered *seq*."""
-
-    seq: int
-    op: str
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class Answer:
-    """Parent -> child: the answer to the Ask *seq*: a pickled value, or *error*."""
-
-    seq: int
-    payload: bytes = b""
-    error: str | None = None
-
-
-# The frames of a process task's run, beside the objects' frames
-Control = Stop | Report | Log | Ask | Answer
-
-Frame = (
-    Call
-    | Result
-    | Cancel
-    | Return
-    | Taken
-    | Release
-    | Stop
-    | Report
-    | Log
-    | Ask
-    | Answer
-)
 
 
 class Codec:

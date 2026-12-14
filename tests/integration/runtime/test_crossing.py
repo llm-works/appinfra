@@ -12,8 +12,8 @@ import threading
 
 import pytest
 
-from appinfra.runtime.chan import crossing as crossing_module
-from appinfra.runtime.chan.crossing import Crossing
+from appinfra.runtime.core import crossing as crossing_module
+from appinfra.runtime.core.crossing import Crossing
 from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import NO_CONTROLS, running_io

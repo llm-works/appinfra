@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What crosses to a process task's child as the runtime starts it: the run's
-link, the runtime's logger, and the Chans in its arguments.
+"""A process task's run, between the runtime and its child: the run's link,
+the runtime's logger, and the control frames the two send each other over
+the link, beside the frames of the Chans handed across it.
+
+Control frames:
+    Stop     parent -> child the process task was stopped
+    Report   child -> parent how the task ended, the child's last frame
+    Log      child -> parent a record the child logged
+    Ask      child -> parent a request to the parent's runtime
+    Answer   parent -> child the answer to the Ask of the same seq
 
 Crossing is the parent's side of one run; the module functions are the
-child's side. A Chan in the arguments is rebuilt in the child as a proxy."""
+child's side."""
 
 from __future__ import annotations
 
@@ -15,26 +23,73 @@ import logging
 import pickle
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ...log import Logger
 from ...log.mp.carry import Carried
+from ..chan.endpoint import Controls, Endpoint
+from ..chan.errors import ClosedError
+from ..chan.handing import handing
+from ..chan.link import LinkEnd, link
 from ..io import IO
 from ..relay import Relay
 from ..stop import StopSignal
-from .chan import Chan, _starting
-from .endpoint import Controls, Endpoint
-from .errors import ClosedError
-from .link import Answer, Ask, Control, LinkEnd, Log, Report, Stop, link
-from .proxy import _ChanProxy
 
 # Seconds a run's end waits for the child's records to be handled; past it,
 # their handling goes on, on the relay's thread
 _DRAIN_WAIT = 5.0
 
-# The child's end of the run's link, with the logger carried over to it
-Linked = tuple[LinkEnd, Carried]
+
+@dataclass(frozen=True, slots=True)
+class Stop:
+    """Parent -> child: the task was stopped; the child cancels its own."""
+
+
+@dataclass(frozen=True, slots=True)
+class Report:
+    """Child -> parent: how the task ended, pickled; the child's last frame."""
+
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Log:
+    """Child -> parent: a record the child logged, pickled."""
+
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Ask:
+    """Child -> parent: a request *op* to the parent's runtime, numbered *seq*."""
+
+    seq: int
+    op: str
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    """Parent -> child: the answer to the Ask *seq*: a pickled value, or *error*."""
+
+    seq: int
+    payload: bytes = b""
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Linked:
+    """What the child gets of its run: its end of the link, and the logger
+    carried over to it."""
+
+    end: LinkEnd
+    carried: Carried
+
+    def endpoint(self) -> Endpoint:
+        """In the child: its endpoint of the link, opened on the first call."""
+        return open_child(self)[0]
 
 
 class Crossing:
@@ -49,16 +104,11 @@ class Crossing:
         self.endpoint, far = _opened(lg, io, controls)
         self._far: LinkEnd | None = far  # the child's end, until it has it
         # What the child gets: its end of the link, and the logger
-        self.linked: Linked = (far, self._carried)
+        self.linked = Linked(far, self._carried)
 
-    @contextlib.contextmanager
-    def starting(self) -> Iterator[None]:
+    def starting(self) -> contextlib.AbstractContextManager[None]:
         """Context of the child's start: a Chan pickled in it crosses here."""
-        _starting.reference = self._reference
-        try:
-            yield
-        finally:
-            del _starting.reference
+        return handing(self.endpoint, self.linked)
 
     def carried(self) -> Carried:
         """The runtime's logger, as the child rebuilds it."""
@@ -105,11 +155,6 @@ class Crossing:
             once()
 
         self._relay.after_drained(drained)
-
-    def _reference(self, chan: Chan[Any]) -> tuple[Any, ...]:
-        """The reduction of *chan* for the child. A proxy, of another link,
-        crosses as a Chan homed here, its calls relayed (relay.py)."""
-        return (_arrived, (self.endpoint.home.register(chan), self.linked))
 
 
 def _once(fn: Callable[[], None]) -> Callable[[], None]:
@@ -197,7 +242,7 @@ class _ChildControls:
         self._seqs = itertools.count(1)
         self._ended = False
 
-    def control(self, frame: Control) -> None:
+    def control(self, frame: object) -> None:
         """Stop the task on a Stop; hand an Answer to its Ask's function."""
         if isinstance(frame, Stop):
             self._stop_task()
@@ -250,18 +295,11 @@ def child_lg(carried: Carried) -> Logger:
     return _Child.lg
 
 
-def _arrived(object_id: int, linked: Linked) -> _ChanProxy[Any]:
-    """In the child: the proxy of the Chan *object_id* homed at the parent."""
-    endpoint, _ = open_child(linked)
-    proxy: _ChanProxy[Any] = endpoint.proxy(object_id)
-    return proxy
-
-
 def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
     """In the child: its endpoint and its task's stop, opened on first call."""
     if _Child.endpoint is None:
-        end, carried = linked
-        lg = child_lg(carried)
+        end = linked.end
+        lg = child_lg(linked.carried)
         stop = StopSignal()
         controls = _ChildControls(stop)
         io = IO(lg)

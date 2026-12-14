@@ -39,9 +39,10 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan import crossing as crossing_module
-from appinfra.runtime.chan.link import Report, Stop, link
+from appinfra.runtime.chan.link import link
+from appinfra.runtime.core import crossing as crossing_module
 from appinfra.runtime.core import process as process_module
+from appinfra.runtime.core.crossing import Report, Stop
 from appinfra.runtime.core.ids import BLOCK_SIZE
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
@@ -598,7 +599,7 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                (far, MagicMock()),
+                crossing_module.Linked(far, MagicMock()),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
@@ -687,7 +688,7 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            crossing_module.open_child((far, MagicMock()))
+            crossing_module.open_child(crossing_module.Linked(far, MagicMock()))
             try:
                 crossing_module.ask("spawn", None, answers.put)
                 assert asked.wait(DUE)

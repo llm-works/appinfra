@@ -39,7 +39,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan.crossing import _Child, child_endpoint
+from appinfra.runtime.core.crossing import _Child, child_endpoint
 from appinfra.runtime.core.process import _ProcessTask
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config

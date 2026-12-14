@@ -17,7 +17,7 @@ import pickle
 import queue
 import threading
 from collections.abc import Callable
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from ...log import Logger
 from ..errors import StoppedError
@@ -25,23 +25,7 @@ from ..io import IO, Conn
 from .codec import LinkCodec
 from .errors import ClosedError
 from .home import Home
-from .link import (
-    Answer,
-    Ask,
-    Call,
-    Cancel,
-    Control,
-    Frame,
-    LinkEnd,
-    Log,
-    Release,
-    Report,
-    Result,
-    Return,
-    Stop,
-    Taken,
-    describe,
-)
+from .link import Call, Cancel, LinkEnd, Release, Result, Return, Taken, describe
 from .pending import Decoded, Pending
 from .waiter import (
     LoopWaiter,
@@ -61,10 +45,12 @@ _END = object()
 
 
 class Controls(Protocol):
-    """The receiver of a link's control frames; both calls run on rt-io."""
+    """The receiver of a link's control frames, which are its own to define
+    and to check; both calls run on rt-io."""
 
-    def control(self, frame: Control) -> None:
-        """A control frame from the other side."""
+    def control(self, frame: object) -> None:
+        """A control frame from the other side: what it sent that is no frame
+        of an object handed across."""
 
     def link_ended(self) -> None:
         """The link ended: the other side's frames handled, or this side closed."""
@@ -82,7 +68,7 @@ class Endpoint:
         # Every frame this side sends, the home's Results too, in the order
         # posted, then _END. Never blocks, and put() is safe from a finalizer
         # at any point (a proxy's Release)
-        self._outbox: queue.SimpleQueue[Frame | object] = queue.SimpleQueue()
+        self._outbox: queue.SimpleQueue[object] = queue.SimpleQueue()
         # A drain of the outbox is queued on rt-io; read and set without a
         # lock (_post() takes none): see _post()
         self._draining = False
@@ -193,8 +179,9 @@ class Endpoint:
         call_id = next(self._ids)  # no pending call: _settle() drops it
         self._post(Call(call_id, object_id, op, data, None))
 
-    def send_control(self, frame: Control) -> None:
-        """Post *frame* to the other side, in order; never waits, takes no lock."""
+    def send_control(self, frame: object) -> None:
+        """Post *frame*, picklable, to the other side's controls, in order;
+        never waits, takes no lock."""
         self._post(frame)
 
     def release(self, object_id: int, count: int) -> None:
@@ -375,7 +362,7 @@ class Endpoint:
             return
         self._post(Return(pending.object_id, data, answer.seq, pending.call_id))
 
-    def _post(self, frame: Frame) -> None:
+    def _post(self, frame: object) -> None:
         """Queue *frame* for rt-io; never waits, never raises, takes no lock."""
         if self._ended:
             return
@@ -394,7 +381,7 @@ class Endpoint:
                 if frame is _END:
                     self._conn.close()  # once the frames before it are written
                     return
-                self._send(cast(Frame, frame))
+                self._send(frame)
                 del frame  # not kept, with its payload, until the next one
         except Exception:
             if not self._outbox.empty() and not self._draining:
@@ -403,7 +390,7 @@ class Endpoint:
             raise
 
     @on_io
-    def _send(self, frame: Frame) -> None:
+    def _send(self, frame: object) -> None:
         """rt-io: put *frame* on the link; dropped if the link is gone."""
         if isinstance(frame, Result):
             frame = self.home.ready(frame)
@@ -417,10 +404,10 @@ class Endpoint:
         frame = pickle.loads(payload)
         if isinstance(frame, Result):
             self._settle(frame)
-        elif isinstance(frame, Stop | Report | Log | Ask | Answer):
-            self._controls.control(frame)
-        else:
+        elif isinstance(frame, Call | Cancel | Return | Taken | Release):
             self.home.handle(frame)
+        else:  # the frame of whoever opened the link
+            self._controls.control(frame)
 
     @on_io
     def _on_close(self, conn: Conn) -> None:

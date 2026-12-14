@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard, final
 from ...log import Logger
 from .. import fork
 from ..chan import Chan
-from ..chan.link import Answer, Ask, describe
+from ..chan.link import describe
 from ..chan.waiter import check_off_io, on_io
 from ..config import DEFAULT_CONFIG, Config
 from ..errors import NotRunningError
@@ -37,6 +37,7 @@ from ..stop import StopSignal
 from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
+from .crossing import Answer, Ask
 from .process import _ProcessTask
 from .remote import (
     JOIN,

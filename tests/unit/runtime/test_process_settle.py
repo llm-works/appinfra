@@ -19,8 +19,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import ProcessConfig, ProcessExitError, StopSignal
-from appinfra.runtime.chan.link import Report
 from appinfra.runtime.core import process as process_module
+from appinfra.runtime.core.crossing import Report
 from tests.helpers.orders import orders
 from tests.helpers.rt_io import as_rt_io, run_as_rt_io
 
