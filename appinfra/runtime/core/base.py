@@ -107,7 +107,7 @@ class _Runtime:
         """Call *fn*(*args*) as a task, where *target* says.
 
         Args:
-            done: A channel the task's TaskDone is sent on; detaches the task.
+            done: A channel the task's TaskDone is sent on, besides any wait.
             target: LOCAL calls *fn* on the loop if async, else on a thread.
                 SCHED leaves the place to the runtime's spawner, or in a
                 Scheduler's worker to that Scheduler. ISOLATED calls *fn* in a child
@@ -176,7 +176,6 @@ class _Runtime:
             if self._root.is_set():
                 stop.set()
             t.done_chan = done
-            t.detached = done is not None
             self._tasks[task_id] = t
             # Under the lock, so shutdown() never finds a task here neither
             # launched nor pending

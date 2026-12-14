@@ -57,6 +57,16 @@ async def sleeps() -> None:
     await asyncio.sleep(DUE)
 
 
+def fails_once_told(gate: Chan[None]) -> None:
+    gate.recv(timeout=DUE)
+    raise ValueError("no")
+
+
+def spawns_one_here(gate: Chan[None]) -> None:
+    """In a worker: spawn fails_once_told() here, in the main process's scope."""
+    this_task().spawn(fails_once_told, gate, target=Target.LOCAL)
+
+
 def reads_its_handle(gate: Chan[None], ask: Chan[None], said: Chan[str]) -> None:
     """In a process task: spawn held() through the main runtime, say so, and
     on each ask send the state its handle here reads."""
@@ -112,6 +122,19 @@ class TestState:
         assert second.state is not TaskState.PENDING
         gate.send(None)
         assert first.wait(DUE) == second.wait(DUE) == 7
+
+
+def test_a_handle_not_told_the_outcome_reads_ended(rt: Runtime) -> None:
+    """A worker's own task, held in a scope here: its outcome stays there."""
+    gate: Chan[None] = Chan(None)
+    sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+    with Scope(sched, timeout=DUE) as scope:
+        scope.spawn(spawns_one_here, gate).wait(DUE)
+        assert wait_until(lambda: len(scope.tasks) == 1, DUE)
+        (joined,) = scope.tasks
+        gate.send(None)
+        assert joined.join(DUE)
+        assert joined.state is TaskState.ENDED
 
 
 def test_a_stop_set_through_another_process_shows_there_as_the_end(

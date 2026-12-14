@@ -243,7 +243,8 @@ class TaskKind(enum.Enum):
 
 class TaskState(enum.Enum):
     """Where a task is, as the handle read in this process knows it: not
-    placed yet, running, told to stop, or how it ended."""
+    placed yet, running, told to stop, or how it ended; ENDED for one whose
+    outcome this handle is not told."""
 
     PENDING = "pending"
     RUNNING = "running"
@@ -252,6 +253,7 @@ class TaskState(enum.Enum):
     FAILED = "failed"
     STOPPED = "stopped"
     LOST = "lost"
+    ENDED = "ended"
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +487,8 @@ class Task:
         if t.ended:
             if t.stopped:
                 return TaskState.STOPPED
+            if not t.tells_outcome:
+                return TaskState.ENDED
             if t.exception is not None:
                 return TaskState.FAILED
             return TaskState.SUCCEEDED
@@ -507,7 +511,8 @@ class Task:
         return TaskProcess._of(self._t)
 
     def detach(self) -> None:
-        """Give up waiting for the task: its failure is logged instead."""
+        """Give up waiting for the task: its failure is logged instead, unless
+        it is sent on the task's done channel."""
         self._rt._detach(self._t)
 
     def _on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
@@ -667,6 +672,10 @@ class _Task(ABC):
     # Whether its runner starts the call through _start_call(), so that a
     # kill before then calls it off (call_off())
     claims_start: ClassVar[bool] = False
+
+    # Whether its end comes with what the call returned or raised; a kind
+    # told only that it ended, and whether it was stopped, says not
+    tells_outcome: ClassVar[bool] = True
 
     # Whether it is placed where it runs: None while it is not, then True,
     # or the error it ended with before. Under _ACCEPTING

@@ -258,7 +258,7 @@ if __name__ == "__main__":
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.state` | where the task is, as this handle reads it: a `TaskState` (see below) |
-| `t.detach()` | give up waiting: a failure is logged instead |
+| `t.detach()` | give up waiting: a failure is logged instead, unless it is sent on a `done=` channel |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -291,7 +291,8 @@ below), `RUNNING`, `STOPPING` once its stop is set and until it has ended, then 
 stop and returns has succeeded. A kill reads as a cancel does, `STOPPING`, until the task ends or
 is lost. Each process reads its own handle: a stop set through another process's handle of the
 task, such as the main process cancelling a task a process task's child asked for, shows on this
-one only as the task's end.
+one only as the task's end. A handle that is not told the outcome, a `Scheduler` worker's own task
+in a scope of the main process (see [Scope](#scope)), reads `ENDED`, or `STOPPED`.
 
 A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
@@ -307,8 +308,7 @@ t.wait_accepted(5.0)  # a worker has it, or TimeoutError
 ```
 
 `join()` and `ajoin()` wait for the end alone and say whether it came, which makes a deadline of
-them. They also wait for a detached task, one spawned with `done=` included, which `wait()` and
-`await` refuse:
+them. They also wait for a detached task, which `wait()` and `await` refuse:
 
 ```python
 if not t.cancel().join(5.0):
@@ -539,8 +539,9 @@ if not task.join(5.0):
 **`name=`** names the task: its thread, asyncio task or child process (`appinfra-rt-7-db`),
 the `task_name` field of its log records, and its `TaskDone`.
 
-**`done=`** takes a `Chan`, local or process. The task is detached, and its end is sent there as
-a `TaskDone`, so one receiver learns of the ends of many tasks:
+**`done=`** takes a `Chan`, local or process. The task's end is sent there as a `TaskDone`, so one
+receiver learns of the ends of many tasks; the task is waited for as any, and a failure sent there
+is not logged, also once the task is detached:
 
 ```python
 done = Chan[TaskDone](len(urls))
@@ -1552,7 +1553,7 @@ turns on the scheduler's decisions alone.
 | `Task` | the handle `spawn()` returns |
 | `Target` | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
-| `TaskState` | where a task is, `Task.state`: `PENDING`, `RUNNING`, `STOPPING`, `SUCCEEDED`, `FAILED`, `STOPPED`, `LOST` |
+| `TaskState` | where a task is, `Task.state`: `PENDING`, `RUNNING`, `STOPPING`, `SUCCEEDED`, `FAILED`, `STOPPED`, `LOST`, and `ENDED` where the outcome is not told |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |

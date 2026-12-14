@@ -24,6 +24,7 @@ def record(**fields: Any) -> SimpleNamespace:
         "stopped": False,
         "exception": None,
         "acceptance": True,
+        "tells_outcome": True,
     }
     return SimpleNamespace(stop=stop, **(state | fields))
 
@@ -40,6 +41,11 @@ def record(**fields: Any) -> SimpleNamespace:
         ({"ended": True, "stop": True, "stopped": True}, TaskState.STOPPED),
         ({"ended": True, "stop": True, "lost": True}, TaskState.LOST),
         ({"lost": True, "stop": True}, TaskState.LOST),
+        ({"ended": True, "stop": True, "tells_outcome": False}, TaskState.ENDED),
+        (
+            {"ended": True, "stop": True, "tells_outcome": False, "stopped": True},
+            TaskState.STOPPED,
+        ),
     ],
     ids=[
         "not placed",
@@ -51,6 +57,8 @@ def record(**fields: Any) -> SimpleNamespace:
         "stopped",
         "lost",
         "lost, its end hooks still running",
+        "ended, its outcome elsewhere",
+        "stopped, its outcome elsewhere",
     ],
 )
 def test_the_state_is_read_from_the_record(

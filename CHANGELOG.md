@@ -75,6 +75,8 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- A task spawned with `done=` is no longer detached: `wait()` and `await` return its outcome, which
+  is also sent on the channel. A failure sent there is not logged.
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
   OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
   FastAPI 0.142 or later.
