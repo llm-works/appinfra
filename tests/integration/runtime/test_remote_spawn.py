@@ -413,6 +413,38 @@ def holds_after_a_request_past_a_frame() -> tuple[str, int, int]:
     return raised, after[0] - before[0], after[1] - before[1]
 
 
+def holds_after_a_join_past_a_frame() -> tuple[str, int]:
+    """A process task of a Scope in the main process: a task spawned here,
+    held there, whose Join, with its long name, does not fit the frame, cut to
+    2000 bytes: the error spawn() raised, and how many more receivers the link
+    has after it."""
+    before = len(child_receivers()._by_key)
+    with patch("appinfra.runtime.chan.codec.MAX_PAYLOAD", 2000):
+        try:
+            this_task().spawn(int, name="n" * 5000)
+            raised = "nothing"
+        except ValueError as e:
+            raised = type(e).__name__
+    return raised, len(child_receivers()._by_key) - before
+
+
+def holds_after_a_pooled_request_past_a_frame() -> tuple[str, int]:
+    """holds_after_a_request_past_a_frame(), through a Pool: its gates launch
+    the task once spawn() has returned, so the error ends the task: the
+    error's type, and what the link holds more."""
+    before = held_here()
+    with patch("appinfra.runtime.chan.codec.MAX_PAYLOAD", 2000):
+        pooled = Pool(this_task(), 1).spawn(
+            sends, Chan(None), "x", name="n" * 5000, target=Target.SCHED
+        )
+        try:
+            pooled.wait(DUE)
+            raised = "nothing"
+        except ValueError as e:
+            raised = type(e).__name__
+    return raised, held_here() - before
+
+
 def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
     """What the link holds more after a spawn made once this task was told
     to stop, with a Chan in its arguments: its task is let go, never sent."""
@@ -995,6 +1027,16 @@ class TestWhatDoesNotCross:
         """No Chan of its arguments, and no receiver of its frames."""
         t = rt.spawn(holds_after_a_request_past_a_frame, target=Target.ISOLATED)
         assert t.wait(DUE) == ("ValueError", 0, 0)
+
+    def test_a_pooled_request_past_a_frame_keeps_no_chan(self, rt: Runtime) -> None:
+        """Its task ends with the error, its call released all the same."""
+        fn = holds_after_a_pooled_request_past_a_frame
+        assert rt.spawn(fn, target=Target.ISOLATED).wait(DUE) == ("ValueError", 0)
+
+    def test_a_join_past_a_frame_keeps_no_receiver(self, rt: Runtime) -> None:
+        with Scope(rt, timeout=DUE) as scope:
+            t = scope.spawn(holds_after_a_join_past_a_frame, target=Target.ISOLATED)
+            assert t.wait(DUE) == ("ValueError", 0)
 
     def test_a_spawn_never_sent_keeps_no_chan_of_its_arguments(
         self, rt: Runtime

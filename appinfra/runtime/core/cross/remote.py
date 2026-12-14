@@ -85,10 +85,18 @@ class Packed:
     view: InScope | None
     done: Chan[TaskDone] | None
     handed: tuple[int, ...]
+    # Set once unsent() has released *handed*: the launch and the spawn that
+    # fails with it may both call it
+    _released: list[bool] = dataclasses.field(
+        default_factory=lambda: [False], repr=False, compare=False
+    )
 
     def unsent(self) -> None:
-        """The call never reaches the main process: release its Chans here."""
-        child_endpoint().unsent(self.handed)
+        """The call never reaches the main process: release its Chans here,
+        once however often called."""
+        if not self._released[0]:
+            self._released[0] = True
+            child_endpoint().unsent(self.handed)
 
 
 def packed(
@@ -178,23 +186,23 @@ class RemoteTask(Handle):
         """Send the request, unless the stop is set. Under the runtime's lock,
         or outside it as discard(): nothing here ends the task."""
         self._take_call()
-        io, request, call = self._shared.io, self._request, self._call
+        request, call = self._request, self._call
         assert call is not None, "a task is launched once"
         # Sent or not, the handle keeps none of the call, as _take_call()
         self._request, self._call = dataclasses.replace(request, call=b""), None
-        endpoint = child_endpoint()
         if self.stop.is_set():
-            call.unsent()
-            io.call_soon(self._let_go)
+            self._unsent(call, ())
             return
-        # Before anything is kept for it: one past a frame raises, and spawn()
-        # releases the call
-        data, handed = endpoint.encode_handed(request)
+        # Before anything is kept for it: one past a frame raises, the call
+        # released here, as a gate's launch raises to no spawn()
+        try:
+            data, handed = child_endpoint().encode_handed(request)
+        except BaseException:
+            call.unsent()
+            raise
         # Before the ask: what the main runtime tells of the task reaches it
         if not child_receivers().add(self.id, self):
-            endpoint.unsent(handed)
-            call.unsent()
-            io.call_soon(self._let_go)
+            self._unsent(call, handed)
             return
         # Before the ask: its end, on rt-io, may come before this returns
         self._hand_done(request.done is not None)
@@ -203,9 +211,14 @@ class RemoteTask(Handle):
         except ClosedError:  # the link ended: what was handed for it may be
             # held again since its home dropped what it held
             self._hand_done(False)
-            endpoint.unsent(handed)
-            call.unsent()
-            io.call_soon(self._let_go)
+            self._unsent(call, handed)
+
+    def _unsent(self, call: Packed, handed: tuple[int, ...]) -> None:
+        """The request is never sent: release what it and *call* handed over,
+        and let the handle go."""
+        child_endpoint().unsent(handed)
+        call.unsent()
+        self._shared.io.call_soon(self._let_go)
 
     @on_io
     def control(self, frame: TaskFrame) -> None:
