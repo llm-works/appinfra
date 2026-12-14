@@ -27,8 +27,8 @@ from .args import (
     _task_target,
 )
 from .base import _Runtime
+from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
-from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
 from .sent import InScope
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
 
@@ -107,7 +107,7 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
-        self._remote = RemoteTasks(lg, io, self._end_hook, self._lose)
+        self._handles = Handles(lg, io, self._end_hook, self._lose)
 
     def _spawn_for(
         self,
@@ -169,7 +169,7 @@ class _InChildRuntime(_Runtime):
         the Scope *view* is, if not None."""
         _check_has_result(fn)
         # The handle holds done until the request is sent: one never sent
-        # sends its end here (_RemoteTask._hand_done())
+        # sends its end here (RemoteTask._hand_done())
         _, sent_by_main = _done_senders(done)
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
@@ -237,8 +237,7 @@ class _InChildRuntime(_Runtime):
         # returned here can make
         if sent_by_main is not None:
             task._t.done_by = "main"
-        assert self._io is not None  # set as made
-        joined.follow(self._io, task)
+        joined.follow(task)
         return task
 
     def _task_for(
@@ -256,7 +255,7 @@ class _InChildRuntime(_Runtime):
         if not isinstance(fn, Packed):
             call = (task_id, name, fn, args, stop, target, derive_lg)
             return super()._task_for(*call, spawner)
-        return self._remote.task(task_id, stop, name, fn, target, derive_lg)
+        return RemoteTask.of(self._handles, task_id, stop, name, fn, target, derive_lg)
 
     def _kill(self, t: _Task) -> None:
         """_Runtime._kill(); a remote task is killed, and lost, by the main
@@ -264,7 +263,7 @@ class _InChildRuntime(_Runtime):
         slot: none was sent."""
         if self._end_pending([t]):
             return
-        if isinstance(t, _RemoteTask):  # how it runs there is not known here
+        if isinstance(t, RemoteTask):  # how it runs there is not known here
             t.hard_stop()
         else:
             super()._kill(t)

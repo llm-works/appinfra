@@ -39,7 +39,11 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.core.crossing import _Child, child_endpoint
+from appinfra.runtime.core.cross.controls import (
+    _Child,
+    child_endpoint,
+    child_receivers,
+)
 from appinfra.runtime.core.process import _ProcessTask
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -50,6 +54,17 @@ DUE = 30.0
 
 # One worker, so that its pid is known; slots for the tasks a test runs at once
 ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
+
+
+class Kept(logging.Handler):
+    """Keeps the records it handles."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
 
 
 @pytest.fixture
@@ -380,6 +395,56 @@ def holds_after_a_refused_spawn() -> int:
     return held_here() - before
 
 
+def holds_after_a_request_past_a_frame() -> tuple[str, int, int]:
+    """A spawn, with a Chan in its arguments, whose call fits a frame and whose
+    request, with its long name, does not: the error spawn() raised, and what
+    the link and its receivers hold more after it. The frame is cut to 2000
+    bytes here, in place of a call of a GiB."""
+    before = (held_here(), len(child_receivers()._by_key))
+    with patch("appinfra.runtime.chan.codec.MAX_PAYLOAD", 2000):
+        try:
+            this_task().spawn(
+                sends, Chan(None), "x", name="n" * 5000, target=Target.SCHED
+            )
+            raised = "nothing"
+        except ValueError as e:
+            raised = type(e).__name__
+    after = (held_here(), len(child_receivers()._by_key))
+    return raised, after[0] - before[0], after[1] - before[1]
+
+
+def holds_after_a_join_past_a_frame() -> tuple[str, int]:
+    """A process task of a Scope in the main process: a task spawned here,
+    held there, whose Join, with its long name, does not fit the frame, cut to
+    2000 bytes: the error spawn() raised, and how many more receivers the link
+    has after it."""
+    before = len(child_receivers()._by_key)
+    with patch("appinfra.runtime.chan.codec.MAX_PAYLOAD", 2000):
+        try:
+            this_task().spawn(int, name="n" * 5000)
+            raised = "nothing"
+        except ValueError as e:
+            raised = type(e).__name__
+    return raised, len(child_receivers()._by_key) - before
+
+
+def holds_after_a_pooled_request_past_a_frame() -> tuple[str, int]:
+    """holds_after_a_request_past_a_frame(), through a Pool: its gates launch
+    the task once spawn() has returned, so the error ends the task: the
+    error's type, and what the link holds more."""
+    before = held_here()
+    with patch("appinfra.runtime.chan.codec.MAX_PAYLOAD", 2000):
+        pooled = Pool(this_task(), 1).spawn(
+            sends, Chan(None), "x", name="n" * 5000, target=Target.SCHED
+        )
+        try:
+            pooled.wait(DUE)
+            raised = "nothing"
+        except ValueError as e:
+            raised = type(e).__name__
+    return raised, held_here() - before
+
+
 def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
     """What the link holds more after a spawn made once this task was told
     to stop, with a Chan in its arguments: its task is let go, never sent."""
@@ -586,6 +651,30 @@ def member_spawns_what_the_main_cannot_hold(done: Chan[TaskDone]) -> None:
     and wait for it: refused there, it is stopped."""
     scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
     scope.spawn(told_to_stop, Chan[None](None), done=done).join(DUE)
+
+
+def member_dies_with_what_the_main_cannot_hold(
+    ids: Chan[int], done: Chan[TaskDone]
+) -> None:
+    """A process task of a Scope in the main process: spawn a task here with
+    *done* that the main process refuses to hold and its stop does not end,
+    send its id, then exit, nothing unwound, while it runs. The send, a call
+    to the main process, comes back after the join it asked first."""
+    up: Chan[None] = Chan(None)
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    task = scope.spawn(deaf_until_let_go, up, Chan[None](None), done=done)
+    up.recv(DUE)
+    ids.send(task.id)
+    os._exit(1)
+
+
+def member_spawns_what_the_main_cannot_hold_with_no_done() -> bool:
+    """A process task of a Scope in the main process: spawn a task here with no
+    done, through a Scope whose task_type the main process cannot import; what
+    it returned once refused there and stopped."""
+    scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
+    result: bool = scope.spawn(told_to_stop, Chan[None](None)).wait(DUE)
+    return result
 
 
 def member_loses_what_the_main_cannot_hold(
@@ -934,6 +1023,21 @@ class TestWhatDoesNotCross:
         t = rt.spawn(holds_after_a_refused_spawn, target=Target.ISOLATED)
         assert t.wait(DUE) == 0
 
+    def test_a_request_past_a_frame_raises_and_keeps_nothing(self, rt: Runtime) -> None:
+        """No Chan of its arguments, and no receiver of its frames."""
+        t = rt.spawn(holds_after_a_request_past_a_frame, target=Target.ISOLATED)
+        assert t.wait(DUE) == ("ValueError", 0, 0)
+
+    def test_a_pooled_request_past_a_frame_keeps_no_chan(self, rt: Runtime) -> None:
+        """Its task ends with the error, its call released all the same."""
+        fn = holds_after_a_pooled_request_past_a_frame
+        assert rt.spawn(fn, target=Target.ISOLATED).wait(DUE) == ("ValueError", 0)
+
+    def test_a_join_past_a_frame_keeps_no_receiver(self, rt: Runtime) -> None:
+        with Scope(rt, timeout=DUE) as scope:
+            t = scope.spawn(holds_after_a_join_past_a_frame, target=Target.ISOLATED)
+            assert t.wait(DUE) == ("ValueError", 0)
+
     def test_a_spawn_never_sent_keeps_no_chan_of_its_arguments(
         self, rt: Runtime
     ) -> None:
@@ -1155,6 +1259,40 @@ class TestADoneOfAnotherProcess:
             scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
             end = done.recv(DUE)
             assert (end.result, end.error) == (True, None)
+
+    def test_the_end_of_a_task_the_main_process_cannot_hold_is_told_once_that_died(
+        self,
+    ) -> None:
+        """Refused, it is held here still, in no Scope: it died with its
+        process, stopped, as its handle here ends. Shut down, the runtime has
+        sent every end."""
+        ids: Chan[int] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
+        with (
+            Runtime(quiet_lg(), local_config()) as rt,
+            Scope(rt, timeout=DUE) as scope,
+        ):
+            call = (member_dies_with_what_the_main_cannot_hold, ids, done)
+            assert scope.spawn(*call, target=Target.ISOLATED).join(DUE)
+        assert len(done) == 1
+        end = done.recv(0)
+        assert end.task_id == ids.recv(0)
+        assert isinstance(end.error, StoppedError)
+
+    def test_a_task_the_main_process_cannot_hold_with_no_done_just_stops(
+        self,
+    ) -> None:
+        """Without a done, the refusal only stops it: the child's rt-io logs no
+        failure. Its records are all handled once the runtime has shut down."""
+        lg = quiet_lg()
+        records = Kept()
+        lg.addHandler(records)
+        with Runtime(lg, local_config()) as rt, Scope(rt, timeout=DUE) as scope:
+            call = (member_spawns_what_the_main_cannot_hold_with_no_done,)
+            assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) is True
+        messages = [r.getMessage() for r in records.records]
+        assert "task stopped: its scope cannot hold it" in messages
+        assert "rt-io callback failed" not in messages
 
     def test_a_task_the_main_process_cannot_hold_tells_its_late_end(
         self, rt: Runtime

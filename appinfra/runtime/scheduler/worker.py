@@ -13,16 +13,16 @@ import asyncio
 import contextlib
 import functools
 import threading
-import traceback
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled, unpickled
+from ..chan.link import describe
 from ..chan.stop import StopSignal
 from ..chan.waits import watched_by
 from ..core.child import Asker, _asking_as, _InChildRuntime
-from ..core.ends import _late
+from ..core.ends import _late, add_trace, log_unnoted, not_sent, trace_of
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
@@ -503,7 +503,7 @@ def _report(
     try:
         events.send((DONE, jid, result, _noted(error)))
     except Exception as e:  # The result or the error does not pickle
-        events.send((DONE, jid, None, _unpicklable(e)))
+        events.send((DONE, jid, None, not_sent(describe(e))))
 
 
 async def _areport(
@@ -513,22 +513,15 @@ async def _areport(
     try:
         await events.asend((DONE, jid, result, _noted(error)))
     except Exception as e:
-        await events.asend((DONE, jid, None, _unpicklable(e)))
+        await events.asend((DONE, jid, None, not_sent(describe(e))))
 
 
 def _noted(error: BaseException | None) -> BaseException | None:
     """*error* with the worker's traceback added as a note."""
-    if error is not None and error.__traceback__ is not None:
-        tb = "".join(traceback.format_exception(error))
-        try:
-            error.add_note(f"in the worker:\n{tb}")
-        except TypeError as e:  # its __notes__ is not a list: sent without
-            this_task().lg.warning(
-                "task traceback cannot be attached to its error",
-                extra={"exception": e},
-            )
+    if error is None or error.__traceback__ is None:
+        return error
+    note, refused = add_trace(error, "the worker", trace_of(error))
+    if refused is not None:  # the task, looked up only then
+        me = this_task()
+        log_unnoted(me.lg, refused, me.id, "the worker", note)
     return error
-
-
-def _unpicklable(e: Exception) -> RuntimeError:
-    return RuntimeError(f"the task ended unpicklable: {e!r}")

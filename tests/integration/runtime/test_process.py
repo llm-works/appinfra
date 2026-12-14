@@ -40,9 +40,9 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.chan.link import Control, link
-from appinfra.runtime.core import crossing as crossing_module
 from appinfra.runtime.core import process as process_module
-from appinfra.runtime.core.crossing import Report, Stop
+from appinfra.runtime.core.cross import controls as controls_module
+from appinfra.runtime.core.cross.controls import Report, Stop
 from appinfra.runtime.core.ids import BLOCK_SIZE
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
@@ -214,7 +214,7 @@ class TestOutcome:
 
     def test_an_unpicklable_result_is_named(self, rt: Runtime) -> None:
         t = rt.spawn(returns_unpicklable, target=Target.ISOLATED)
-        with pytest.raises(RuntimeError, match="unpicklable"):
+        with pytest.raises(RuntimeError, match="how the task ended could not be sent"):
             t.wait(timeout=30.0)
 
     def test_an_outcome_the_parent_cannot_unpickle_is_named(self, rt: Runtime) -> None:
@@ -274,7 +274,7 @@ class TestOutcome:
         """The run's endpoint cannot open: the task fails with its error, and
         both ends of its link are closed, not left to the collector."""
         made: list[Any] = []
-        real_link = crossing_module.link
+        real_link = controls_module.link
 
         def recorded() -> Any:
             ends = real_link()
@@ -284,8 +284,8 @@ class TestOutcome:
         def refused(*_: Any) -> Any:
             raise OSError("no more descriptors")
 
-        monkeypatch.setattr(crossing_module, "link", recorded)
-        monkeypatch.setattr(crossing_module, "Endpoint", refused)
+        monkeypatch.setattr(controls_module, "link", recorded)
+        monkeypatch.setattr(controls_module, "Endpoint", refused)
         with pytest.raises(OSError, match="no more descriptors"):
             rt.spawn(double, 1, target=Target.ISOLATED).wait(timeout=30.0)
         assert len(made) == 2
@@ -600,7 +600,7 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                crossing_module.Linked(far, MagicMock()),
+                controls_module.Linked(far, MagicMock()),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
@@ -620,9 +620,9 @@ def run_child_here(monkeypatch: pytest.MonkeyPatch) -> None:
     no child's logger, and the child state it sets restored after."""
     monkeypatch.setattr(process_module, "_task_lg", lambda *_: MagicMock())
     monkeypatch.setattr(process_module, "child_lg", lambda *_: MagicMock())
-    monkeypatch.setattr(crossing_module, "child_lg", lambda *_: MagicMock())
+    monkeypatch.setattr(controls_module, "child_lg", lambda *_: MagicMock())
     for attr in ("lg", "sink", "io", "endpoint", "stop", "controls"):
-        monkeypatch.setattr(crossing_module._Child, attr, None)
+        monkeypatch.setattr(controls_module._Child, attr, None)
 
 
 def thread_names() -> list[str]:
@@ -639,7 +639,7 @@ def logs_then_thread_names() -> list[str]:
 def asks_for_nothing_known() -> str | None:
     """Ask the parent's runtime an op it does not serve; the answer's error."""
     answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
-    crossing_module.ask("no-such-op", None, answers.put)
+    controls_module.ask("no-such-op", None, answers.put)
     answer = answers.get(timeout=DUE)
     return None if answer is None else answer.error
 
@@ -691,14 +691,14 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            crossing_module.open_child(crossing_module.Linked(far, MagicMock()))
+            controls_module.open_child(controls_module.Linked(far, MagicMock()))
             try:
-                crossing_module.ask("spawn", None, answers.put)
+                controls_module.ask("spawn", None, answers.put)
                 assert asked.wait(DUE)
                 parent.close()
                 assert answers.get(timeout=DUE) is None
             finally:
-                child_io = crossing_module._Child.io
+                child_io = controls_module._Child.io
                 assert child_io is not None  # open_child() started it
                 child_io.stop()
 

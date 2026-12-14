@@ -584,7 +584,8 @@ In a process task's child or a worker, the main process sends the end of a task 
 spawned with the `SCHED` or `ISOLATED` target, and a `LOCAL` one spawned by a task in a `Scope` of
 the main process. One of these that ran in the spawning process and died with it ends stopped. A
 `LOCAL` task spawned by a task in no such `Scope` sends its own end, which is lost with its
-process.
+process. Nor is the end told of a `LOCAL` task that its `Scope` refuses to hold because the main
+runtime is shutting down.
 
 ### Stopping
 

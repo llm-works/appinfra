@@ -9,16 +9,83 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import time
+import traceback
 from typing import Any
 
+from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import copied
+from ..chan.link import describe
 from ..errors import StoppedError, TaskLostError
 from .task import TaskDone, _Task
 
 
 def _noop() -> None:
     """What unregisters a function a task's end has called already."""
+
+
+def trace_of(error: BaseException) -> str:
+    """*error*'s traceback, formatted: what a pickled copy of it has not."""
+    return "".join(traceback.format_exception(error))
+
+
+def bounded(text: str, limit: int) -> str:
+    """*text*, cut to *limit* characters if longer, saying how many went."""
+    limit = max(limit, 0)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n[... {len(text) - limit} more characters]"
+
+
+def in_process_of(task_id: int) -> str:
+    """Where task *task_id*'s error was raised, for note_trace()."""
+    return f"the process of task {task_id}"
+
+
+def add_trace(
+    error: BaseException, where: str, trace: str
+) -> tuple[str, TypeError | None]:
+    """Add *trace*, of *error* as raised in *where*, to *error* as a note: it
+    crosses to another process without its traceback. The note, and the
+    TypeError add_note() raised if *error* took none, its __notes__ no list."""
+    note = f"Traceback in {where}:\n{trace}"
+    try:
+        error.add_note(note)
+    except TypeError as e:
+        return note, e
+    return note, None
+
+
+def note_trace(
+    lg: Logger, error: BaseException, task_id: int, where: str, trace: str
+) -> str:
+    """add_trace(), for task *task_id*, logged if *error* takes no note; the
+    note either way."""
+    note, refused = add_trace(error, where, trace)
+    if refused is not None:
+        log_unnoted(lg, refused, task_id, where, note)
+    return note
+
+
+def log_unnoted(
+    lg: Logger, refused: TypeError, task_id: int, where: str, note: str
+) -> None:
+    """Log that task *task_id*'s error took no traceback note, as *refused*,
+    with the *note* it did not take."""
+    lg.warning(
+        "task traceback cannot be attached to its error",
+        extra={
+            "task_id": task_id,
+            "where": where,
+            "exception": refused,
+            "traceback": note,
+        },
+    )
+
+
+def not_sent(why: str) -> RuntimeError:
+    """The error a task's end is told as when its own could not be sent: *why*."""
+    return RuntimeError(f"how the task ended could not be sent: {why}")
 
 
 def _outcome(t: _Task) -> Any:
@@ -63,8 +130,7 @@ def _snapshot(end: TaskDone) -> TaskDone:
     try:
         copy: TaskDone = copied(end)
     except Exception as e:
-        error = RuntimeError(f"task {end.task_id} ended unpicklable: {e!r}")
-        return dataclasses.replace(end, result=None, error=error)
+        return dataclasses.replace(end, result=None, error=not_sent(describe(e)))
     return copy
 
 

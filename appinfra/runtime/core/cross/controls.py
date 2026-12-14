@@ -12,6 +12,10 @@ Control frames:
     Ask      child -> parent a request to the parent's runtime
     Answer   parent -> child the answer to the Ask of the same seq
 
+and the Task frames (frames.py), each about one task the run's two sides
+share: one the child spawns itself, held by the parent (joined.py), or one
+the child asks the parent to spawn (remote.py).
+
 Crossing is the parent's side of one run; the module functions are the
 child's side."""
 
@@ -25,17 +29,26 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_args
 
-from ...log import Logger
-from ...log.mp.carry import Carried
-from ..chan.endpoint import Controls, Endpoint
-from ..chan.errors import ClosedError
-from ..chan.handing import handing
-from ..chan.io import IO
-from ..chan.link import LinkEnd, link
-from ..chan.stop import StopSignal
-from ..relay import Relay
+from ....log import Logger
+from ....log.mp.carry import Carried
+from ...chan.endpoint import Controls, Endpoint
+from ...chan.errors import ClosedError
+from ...chan.handing import handing
+from ...chan.io import IO
+from ...chan.link import LinkEnd, link
+from ...chan.stop import StopSignal
+from ...relay import Relay
+from .frames import (
+    Receivers,
+    TaskAccepted,
+    TaskEnd,
+    TaskFrame,
+    TaskStop,
+    TaskUnspawned,
+    unknown,
+)
 
 # Seconds a run's end waits for the child's records to be handled; past it,
 # their handling goes on, on the relay's thread
@@ -79,9 +92,15 @@ class Answer:
     error: str | None = None
 
 
-def unknown(frame: object) -> TypeError:
-    """What a side raises, on rt-io, for a control frame it does not know."""
-    return TypeError(f"unknown control frame: {type(frame).__name__}")
+# The frames each way: the parent sends only ToChild (Crossing.send), the
+# child only ToParent (_to_parent)
+ToChild = Stop | Answer | TaskStop | TaskEnd | TaskAccepted
+ToParent = Report | Log | Ask | TaskStop | TaskEnd | TaskUnspawned
+
+
+def _task_frames(frames: Any) -> tuple[type[TaskFrame], ...]:
+    """The Task frames of the union *frames*: what a side's Receivers takes."""
+    return tuple(f for f in get_args(frames) if issubclass(f, TaskFrame))
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +116,18 @@ class Linked:
         return open_child(self)[0]
 
 
+@dataclass(frozen=True, slots=True)
+class LinkSide:
+    """One side of a run's link, as the tasks on it use it: its rt-io, its
+    endpoint, what sends a task's end (dropped once the link has ended, never
+    raising), and its receivers of the other side's Task frames."""
+
+    io: IO
+    endpoint: Endpoint
+    send: Callable[[TaskEnd], None]
+    receivers: Receivers
+
+
 class Crossing:
     """The parent's side of one run: its link, and the endpoint of it here."""
 
@@ -110,6 +141,16 @@ class Crossing:
         self._far: LinkEnd | None = far  # the child's end, until it has it
         # What the child gets: its end of the link, and the logger
         self.linked = Linked(far, self._carried)
+        # The handles here of the child's own tasks, and the tasks it asked
+        # for, which its frames reach
+        self.receivers = Receivers(_task_frames(ToParent))
+        # Sends drop frames once the link has ended, never raising
+        self.side = LinkSide(io, self.endpoint, self.send, self.receivers)
+
+    def send(self, frame: ToChild) -> None:
+        """Send the child *frame*, never waiting; dropped once the link has
+        ended."""
+        self.endpoint.send_control(frame)
 
     def starting(self) -> contextlib.AbstractContextManager[None]:
         """Context of the child's start: a Chan pickled in it crosses here."""
@@ -127,7 +168,7 @@ class Crossing:
 
     def stop_child(self) -> None:
         """Tell the child that the task was stopped; never waits."""
-        self.endpoint.send_control(Stop())
+        self.send(Stop())
 
     def finish(self) -> None:
         """Wait until the child's end closes, every frame it sent handled."""
@@ -218,14 +259,14 @@ class _Sink:
                 assert self._held is not None  # None only with an endpoint
                 self._held.append(payload)
             else:
-                self._endpoint.send_control(Log(payload))
+                _to_parent(self._endpoint, Log(payload))
 
     def opened(self, endpoint: Endpoint) -> None:
         """The link opened: send what was held, then each record as it comes."""
         with self._lock:
             held, self._held = self._held or [], None
             for payload in held:
-                endpoint.send_control(Log(payload))
+                _to_parent(endpoint, Log(payload))
             self._endpoint = endpoint
 
 
@@ -235,7 +276,8 @@ Then = Callable[[Answer | None], None]
 
 class _ChildControls:
     """The child's controls: a Stop, or the link ending, stops its task; an
-    Answer goes to the function of the Ask of its seq."""
+    Answer goes to the function of the Ask of its seq; a Task frame to the
+    receiver of the task it names (receivers)."""
 
     def __init__(self, stop: StopSignal) -> None:
         self._stop = stop
@@ -246,10 +288,14 @@ class _ChildControls:
         self._asks: dict[int, Then] = {}
         self._seqs = itertools.count(1)
         self._ended = False
+        # The child's tasks the parent holds handles of, and the handles of
+        # those the parent runs for it, which the parent's frames reach
+        self.receivers = Receivers(_task_frames(ToChild))
 
     def control(self, frame: object) -> None:
-        """Stop the task on a Stop; hand an Answer to its Ask's function;
-        TypeError, which rt-io logs, for any other frame."""
+        """Stop the task on a Stop; hand an Answer to its Ask's function, a
+        Task frame to its task's receiver; TypeError, which rt-io logs, for
+        any other frame."""
         if isinstance(frame, Stop):
             self._stop_task()
         elif isinstance(frame, Answer):
@@ -257,16 +303,18 @@ class _ChildControls:
                 then = self._asks.pop(frame.seq, None)
             if then is not None:
                 then(frame)
-        else:
+        elif not self.receivers.control(frame):
             raise unknown(frame)
 
     def link_ended(self) -> None:
-        """Answer the pending Asks with None, and stop the task."""
+        """Answer the pending Asks with None, tell the receivers, and stop the
+        task."""
         with self._lock:
             self._ended = True
             asks, self._asks = self._asks, {}
         for then in asks.values():
             then(None)
+        self.receivers.link_ended()
         self._stop_task()
 
     @property
@@ -290,9 +338,19 @@ class _ChildControls:
                 raise ClosedError("link to the parent ended")
             seq = next(self._seqs)
             self._asks[seq] = then
-        endpoint.send_control(
-            Ask(seq, op, pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
-        )
+        _to_parent(endpoint, Ask(seq, op, pickle.dumps(value, pickle.HIGHEST_PROTOCOL)))
+
+    def tell(self, endpoint: Endpoint, frame: ToParent) -> None:
+        """Send *frame*, which asks no answer; ClosedError if the link has ended."""
+        with self._lock:
+            if self._ended:
+                raise ClosedError("link to the parent ended")
+        _to_parent(endpoint, frame)
+
+
+def _to_parent(endpoint: Endpoint, frame: ToParent) -> None:
+    """In the child: send the parent *frame*, never waiting."""
+    endpoint.send_control(frame)
 
 
 def child_lg(carried: Carried) -> Logger:
@@ -348,6 +406,36 @@ def ask(op: str, value: Any, then: Then) -> None:
     controls.ask(endpoint, op, value, then)
 
 
+def tell(frame: ToParent) -> None:
+    """In the child, its link open: send the parent's runtime *frame*, which
+    asks no answer.
+
+    Raises:
+        ClosedError: If the link has ended.
+    """
+    endpoint, controls = _Child.endpoint, _Child.controls
+    assert endpoint is not None and controls is not None  # open_child() made them
+    controls.tell(endpoint, frame)
+
+
+def child_receivers() -> Receivers:
+    """In the child, its link open: its receivers of the parent's task frames."""
+    controls = _Child.controls
+    assert controls is not None  # open_child() made it
+    return controls.receivers
+
+
+def child_side() -> LinkSide:
+    """In the child, its link open: its side of the link, which tells."""
+    return LinkSide(child_io(), child_endpoint(), _tell_end, child_receivers())
+
+
+def _tell_end(end: TaskEnd) -> None:
+    """In the child: tell the parent *end*; dropped once the link has ended."""
+    with contextlib.suppress(ClosedError):
+        tell(end)
+
+
 def child_endpoint() -> Endpoint:
     """In the child, its link open: its end of the link to the parent."""
     endpoint = _Child.endpoint
@@ -382,6 +470,6 @@ def report_child(payload: bytes) -> None:
     """In the child: send the pickled report, close the link, and stop rt-io."""
     endpoint, io = _Child.endpoint, _Child.io
     assert endpoint is not None and io is not None  # open_child() made them
-    endpoint.send_control(Report(payload))
+    _to_parent(endpoint, Report(payload))
     endpoint.close()
     io.stop()

@@ -165,7 +165,8 @@ class TestPayload:
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
         assert isinstance(failure, RuntimeError)
-        assert "exceeds" in str(failure)
+        assert "could not be sent" in str(failure)
+        assert "exceed a frame" in str(failure)
         assert failure.__notes__[-1].endswith("more characters]")
 
     def test_a_result_failing_to_pickle_with_long_text_is_cut(self) -> None:
@@ -174,7 +175,7 @@ class TestPayload:
         payload = _payload(MagicMock(), self.ended(FailsToPickle("x" * 10_000), None))
         assert len(payload) <= 4096
         _, failure, _ = pickle.loads(payload)
-        assert "unpicklable" in str(failure)
+        assert str(failure).startswith("how the task ended could not be sent")
         assert str(failure).endswith("more characters]")
 
     def test_the_note_gets_the_room_the_error_leaves(self) -> None:
@@ -186,11 +187,20 @@ class TestPayload:
         _, failure, _ = pickle.loads(payload)
         assert failure.__notes__[-1].endswith("more characters]")
 
+    def test_an_error_that_takes_no_note_still_sends_its_trace(self) -> None:
+        """Its __notes__ is no list, so the traceback is not added to it; the
+        outcome does not pickle: the RuntimeError in its place carries it."""
+        error = ValueError("boom")
+        error.__notes__ = ("set by hand",)  # type: ignore[assignment]
+        payload = _payload(MagicMock(), self.ended(FailsToPickle("x"), error))
+        _, failure, _ = pickle.loads(payload)
+        assert failure.__notes__[-1].startswith("Traceback in the process of task 7")
+
     def test_a_note_within_bounds_is_kept_whole(self) -> None:
         """A result past the limit, a small error: its note goes over as it
         is."""
         error = ValueError("small")
         payload = _payload(MagicMock(), self.ended(bytes(10_000), error))
         _, failure, _ = pickle.loads(payload)
-        assert "exceeds" in str(failure)
+        assert "exceed a frame" in str(failure)
         assert failure.__notes__ == error.__notes__

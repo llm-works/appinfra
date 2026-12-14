@@ -11,7 +11,6 @@ import multiprocessing as mp
 import pickle
 import sys
 import threading
-import traceback
 from collections.abc import Callable
 from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
@@ -22,6 +21,7 @@ from ...log.mp.carry import Carried
 from ..chan.codec import MAX_PAYLOAD
 from ..chan.errors import ClosedError
 from ..chan.io import IO
+from ..chan.link import describe
 from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..config import ProcessConfig
@@ -30,7 +30,7 @@ from ..relay import Relay
 from ..scope import Scope
 from .args import _makes_coroutine
 from .child import Asker, _asking_as
-from .crossing import (
+from .cross import (
     Answer,
     Ask,
     Crossing,
@@ -45,6 +45,7 @@ from .crossing import (
     report_child,
     unknown,
 )
+from .ends import bounded, in_process_of, not_sent, note_trace, trace_of
 from .sent import PLAIN, InScope
 from .task import (
     ProcessDetail,
@@ -224,31 +225,40 @@ class _ProcessTask(_Task):
 
     @on_io
     def control(self, frame: object) -> None:
-        """rt-io: handle the child's control frame: a Log, its Report or an Ask;
-        TypeError, which rt-io logs, for any other."""
+        """rt-io: handle the child's control frame: a Log, its Report, an Ask,
+        or a Task frame, for its task's handle here (a task of the child's own)
+        or runner (one it asked for); TypeError, which rt-io logs, for any
+        other."""
         if isinstance(frame, Log):
             self._relay.deliver(frame.payload)
         elif isinstance(frame, Report):
             self._reported = frame.payload
         elif isinstance(frame, Ask):
-            crossing = self._crossing
-            assert crossing is not None  # made before the child started
-            crossing.endpoint.send_control(self._answer(self, frame))
-        else:
+            self.crossing.send(self._answer(self, frame))
+        elif not self.crossing.receivers.control(frame):
             raise unknown(frame)
+
+    @property
+    def crossing(self) -> Crossing:
+        """The run's crossing: made before the child started."""
+        crossing = self._crossing
+        assert crossing is not None  # the child sent or asked: it started
+        return crossing
 
     @on_io
     def decoded(self, data: bytes) -> Any:
         """rt-io: what the child encoded as *data* for its link, its Chans as
         proxies, and those of this process as themselves."""
-        crossing = self._crossing
-        assert crossing is not None  # the child sent *data*: it started
-        return crossing.endpoint.decode(data)
+        return self.crossing.endpoint.decode(data)
 
     @on_io
     def link_ended(self) -> None:
-        """rt-io: the link to the child ended, every frame it sent handled."""
+        """rt-io: the link to the child ended, every frame it sent handled: the
+        handles of its own tasks end with it, and an owned task it asked for
+        is cancelled."""
         self._link_ended = True
+        if self._crossing is not None:
+            self._crossing.receivers.link_ended()
         self._maybe_settle()
 
     def _start(self) -> None:
@@ -487,43 +497,30 @@ def _end(lg: Logger, spawner: _ChildSpawner, task: _Task) -> None:
 
 def _payload(lg: Logger, task: _Task) -> bytes:
     """*task*'s outcome, pickled; a RuntimeError naming why in its place if it
-    does not pickle or exceeds a frame."""
+    does not pickle or exceeds a frame.
+
+    Plain pickle, not the link's codec: the Report is the child's last frame,
+    so a Chan homed here would be gone as it arrives. One in the outcome is
+    refused, as anything else that does not pickle."""
     error = task.exception
     note = None
     if error is not None:
-        trace = "".join(traceback.format_exception(error))
-        note = f"Traceback in the process of task {task.id}:\n{trace}"
-        try:
-            error.add_note(note)
-        except TypeError as e:  # its __notes__ is not a list: sent without
-            lg.warning(
-                "task traceback cannot be attached to its error",
-                extra={"task_id": task.id, "exception": e},
-            )
+        where = in_process_of(task.id)
+        note = note_trace(lg, error, task.id, where, trace_of(error))
     try:
         payload = pickle.dumps((task.result, error, task.stopped))
         pickle.loads(payload)
     except Exception as e:
-        why = _bounded(repr(e), MAX_PAYLOAD // 8)  # half a payload at most
-        failure = RuntimeError(f"task {task.id} ended unpicklable: {why}")
+        failure = not_sent(bounded(describe(e), MAX_PAYLOAD // 8))  # half at most
     else:
         if len(payload) <= MAX_PAYLOAD:
             return payload
-        failure = RuntimeError(
-            f"task {task.id}'s outcome of {len(payload)} bytes exceeds {MAX_PAYLOAD}"
-        )
+        failure = not_sent(f"{len(payload)} bytes exceed a frame of {MAX_PAYLOAD}")
     if note is not None:  # the room the error leaves, in characters of 4 bytes
         room = MAX_PAYLOAD - len(pickle.dumps((None, failure, False))) - _NOTE_COST
-        failure.add_note(_bounded(note, room // 4))
+        failure.add_note(bounded(note, room // 4))
     return pickle.dumps((None, failure, False))
 
 
 # Bytes a note adds to a pickled error beyond its text, with room to spare
 _NOTE_COST = 256
-
-
-def _bounded(text: str, limit: int) -> str:
-    """*text*, cut to *limit* characters if longer, saying how many went."""
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}\n[... {len(text) - limit} more characters]"

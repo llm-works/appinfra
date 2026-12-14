@@ -23,6 +23,7 @@ See runtime_stress_all.sh for every supported Python version.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import faulthandler
 import multiprocessing
@@ -52,6 +53,7 @@ from appinfra.log import LogConfig, Logger, LoggerFactory  # noqa: E402
 from appinfra.runtime import (  # noqa: E402
     Chan,
     Pool,
+    ProcessExitError,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -59,7 +61,9 @@ from appinfra.runtime import (  # noqa: E402
     StoppedError,
     Target,
     Task,
+    TaskDone,
     TaskKind,
+    TaskLostError,
     this_task,
 )
 
@@ -688,7 +692,209 @@ class Shutdown(_Stress):
         return "shut down twice" if twice else "shut down"
 
 
-_COMMANDS: tuple[type[_Stress], ...] = (ThreadStop, Nested, Pooled, Chans, Shutdown)
+# -- cross: a process task's tasks, their ends told on a done of this process -
+
+# Where the child runs a task it spawns, and how often: LOCAL, held by a Scope
+# here; SCHED and ISOLATED, asked of this process
+_CROSS_TARGETS = {Target.LOCAL: 3, Target.SCHED: 3, Target.ISOLATED: 1}
+
+# Chunks of spinning a task of the child runs at most, watching its stop
+_CHUNKS = 100
+
+# Seconds the ends of a round's tasks have to come once its Scope closed, and
+# then for one told twice to show
+_DUE_TOLD = 5.0
+_TWICE = 0.05
+
+# A task the child spawned: its id and its seed
+_Spawned = tuple[int, int]
+
+
+def _ends_as(seed: int) -> int:
+    """How a task of the child that is not stopped ends: ValueError(*seed*)
+    raised, or *seed* returned."""
+    if seed % 3 == 0:
+        raise ValueError(seed)
+    return seed
+
+
+def _crossed(seed: int) -> int | None:
+    """A task of the child: spin, watching its stop, then end as _ends_as();
+    None once stopped."""
+    stop = this_task().stop
+    for _ in range(seed % _CHUNKS):
+        if stop.is_set():
+            return None
+        _spin(2000)
+    return _ends_as(seed)
+
+
+async def _acrossed(seed: int) -> int | None:
+    """_crossed(), a coroutine."""
+    stop = this_task().stop
+    for _ in range(seed % _CHUNKS):
+        if stop.is_set():
+            return None
+        _spin(2000)
+        await asyncio.sleep(0)
+    return _ends_as(seed)
+
+
+def _spawns_across(
+    seed: int, done: Chan[TaskDone], ids: Chan[_Spawned], dies_after: int
+) -> None:
+    """In the child: spawn tasks with *done*, sending each one's id and seed
+    on *ids*, then wait for them; with *dies_after*, exit at once after the
+    *dies_after*th, or the last if fewer."""
+    rng, me = random.Random(seed), this_task()
+    subs, count = [], rng.randint(1, 6)
+    dies_after = min(dies_after, count)
+    for i in range(count):
+        sub_seed = rng.getrandbits(32)
+        fn = rng.choice((_crossed, _acrossed))
+        at = rng.choices(list(_CROSS_TARGETS), list(_CROSS_TARGETS.values()))[0]
+        sub = me.spawn(fn, sub_seed, target=at, done=done)
+        # Waits: the spawn was asked of this process before the id comes
+        ids.send((sub.id, sub_seed), stop=me.stop)
+        subs.append(sub)
+        if i + 1 == dies_after:
+            os._exit(1)
+    for sub in subs:
+        sub.join(stop=me.stop)
+
+
+def _drained(chan: Chan[Any], wait: float = 0.0) -> list[Any]:
+    """What *chan* holds now, and what comes within *wait* seconds of the last."""
+    values = []
+    with contextlib.suppress(TimeoutError):
+        while True:
+            values.append(chan.recv(wait))
+    return values
+
+
+def _told_by(
+    done: Chan[TaskDone], spawned: dict[int, int]
+) -> dict[int, list[TaskDone]]:
+    """The ends told on *done*, by task: those of every task in *spawned*
+    waited for, up to _DUE_TOLD seconds, then any other, or a second one."""
+    told: dict[int, list[TaskDone]] = {}
+    deadline = time.monotonic() + _DUE_TOLD
+    while any(task_id not in told for task_id in spawned):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        with contextlib.suppress(TimeoutError):
+            end = done.recv(left)
+            told.setdefault(end.task_id, []).append(end)
+    for end in _drained(done, _TWICE):
+        told.setdefault(end.task_id, []).append(end)
+    return told
+
+
+def _wrong_ends(told: dict[int, list[TaskDone]], spawned: dict[int, int]) -> str:
+    """What is wrong in the ends *told*, of tasks the child said it *spawned*
+    and of any it spawned as it died; "" if nothing."""
+    if missing := [task_id for task_id in spawned if task_id not in told]:
+        return f"{_UNEXPECTED} {len(missing)} ends never told"
+    for ends in told.values():
+        ordinary = [end for end in ends if end.overdue is None]
+        if len(ordinary) != 1 or ends[0] is not ordinary[0]:
+            return f"{_UNEXPECTED} an end told {len(ordinary)} times, or late first"
+        if len(ends) > 2 or (
+            len(ends) == 2 and not isinstance(ends[0].error, TaskLostError)
+        ):
+            return f"{_UNEXPECTED} a late end with no loss before it"
+    return ""
+
+
+def _not_died(child: Task) -> str:
+    """What is wrong if *child*, ended, did not exit as told; "" if it did."""
+    try:
+        child.wait(0)
+    except ProcessExitError:
+        return ""
+    except Exception as e:
+        return f"{_UNEXPECTED} the child did not die: {e!r}"
+    return f"{_UNEXPECTED} the child did not die: it returned"
+
+
+def _wrong_outcomes(told: dict[int, list[TaskDone]], spawned: dict[int, int]) -> str:
+    """What is wrong in how the tasks the child *spawned* ended, left alone."""
+    for task_id, seed in spawned.items():
+        end = told[task_id][0]
+        if seed % 3 == 0:
+            right = isinstance(end.error, ValueError) and end.error.args == (seed,)
+        else:
+            right = end.error is None and end.result == seed
+        if not right:
+            return f"{_UNEXPECTED} a task told the wrong end: {end!r}"
+    return ""
+
+
+class Cross(_Stress):
+    """A process task's child spawns tasks held here, or asks this process to
+    spawn them, each with a done of this process: some left alone, some
+    disturbed. Each task's end is told on it once, a late end only after a
+    loss; left alone, as the task ended."""
+
+    name = "cross"
+    help_text = "a process task's tasks, their ends told on a done of this process"
+    rounds = 100
+
+    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """One process task and the tasks it spawns, in a Scope closed after."""
+        how = rng.choice(
+            ("left alone", "cancelled", "killed", "child died", "scope closed")
+        )
+        dies_after = rng.randint(1, 6) if how == "child died" else 0
+        done, ids = Chan[TaskDone](None), Chan[_Spawned](None)
+        policy = SchedulerPolicy(max_workers=1, sync_slots=2, async_slots=2)
+        rt = Runtime(lg, spawner=lambda rt: Scheduler(rt, policy))
+        rt.start()
+        try:
+            scope = Scope(rt)
+            args = (rng.getrandbits(32), done, ids, dies_after)
+            child = scope.spawn(_spawns_across, *args, target=Target.ISOLATED)
+            self._disturb(rng, how, scope, child)
+            # It waits for its tasks: the close stops none left alone
+            if not _all_end([child], _DUE_PROCESSES):
+                return _STUCK
+            if not scope.close(_DUE_PROCESSES):
+                _show_stacks()
+                return _STUCK
+            spawned = dict(_drained(ids))
+            told = _told_by(done, spawned)
+            wrong = _wrong_ends(told, spawned)
+            if not wrong and how == "child died":
+                wrong = _not_died(child)
+            if not wrong and how == "left alone":
+                child.wait(0)  # a child that failed fails the round
+                wrong = _wrong_outcomes(told, spawned)
+            return wrong or how
+        finally:
+            rt.shutdown(_DUE_PROCESSES)
+
+    def _disturb(self, rng: random.Random, how: str, scope: Scope, child: Task) -> None:
+        """Disturb the round as *how* says, a moment after its start."""
+        if how in ("left alone", "child died"):
+            return
+        time.sleep(rng.random() * 0.05)
+        if how == "cancelled":
+            child.cancel()
+        elif how == "killed":
+            child.kill()
+        else:
+            scope.close(0)
+
+
+_COMMANDS: tuple[type[_Stress], ...] = (
+    ThreadStop,
+    Nested,
+    Pooled,
+    Chans,
+    Shutdown,
+    Cross,
+)
 
 
 class All(_Stress):
@@ -711,8 +917,8 @@ class Deadlocks(All):
     """Run the commands whose tasks wait for each other."""
 
     name = "deadlocks"
-    help_text = "nested, pool, chan and shutdown: tasks that wait for each other"
-    commands = (Nested, Pooled, Chans, Shutdown)
+    help_text = "nested, pool, chan, shutdown and cross: tasks that wait for each other"
+    commands = (Nested, Pooled, Chans, Shutdown, Cross)
 
 
 # The commands that run others
