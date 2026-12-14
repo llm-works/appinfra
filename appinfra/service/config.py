@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..runtime import Target
+
 
 @dataclass(frozen=True)
 class Config:
@@ -15,6 +17,14 @@ class Config:
     start_timeout: float = 30.0
     """Seconds a service has from its spawn to be ready; past them it is stopped."""
 
+    stop_timeout: float = 30.0
+    """Seconds a stop of the Services waits for its services; then they are killed."""
+
+    target: Target = Target.SCHED
+    """Where a service's task runs: by default in a worker of the runtime's spawner."""
+
     def __post_init__(self) -> None:
-        if not self.start_timeout > 0:
-            raise ValueError(f"start_timeout must be > 0, got {self.start_timeout!r}")
+        for field in ("start_timeout", "stop_timeout"):
+            value = getattr(self, field)
+            if not value > 0:
+                raise ValueError(f"{field} must be > 0, got {value!r}")

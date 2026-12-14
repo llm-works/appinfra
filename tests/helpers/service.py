@@ -6,6 +6,7 @@ Scheduler's workers, and reporting their steps on a process Chan."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from appinfra.log import Logger
@@ -21,8 +22,10 @@ class Probe(Service):
 
     *value*: what run() returns, or raises if an exception. *park*: run() waits
     for its stop first. *announces*: it calls ready() itself, as run() begins.
-    *setup_waits*: setup() waits for its stop. *setup_error*, *teardown_error*:
-    raised there.
+    *never_ready*: it announces readiness, and never does. *setup_waits*: setup()
+    waits for its stop. *setup_error*, *teardown_error*: raised there. *dies_in*:
+    "setup" or "run", which ends its worker's process; in run(), once a value
+    comes on *go*.
     """
 
     def __init__(
@@ -34,15 +37,20 @@ class Probe(Service):
         value: Any = None,
         park: bool = False,
         announces: bool = False,
+        never_ready: bool = False,
         setup_waits: bool = False,
         setup_error: BaseException | None = None,
         teardown_error: BaseException | None = None,
+        dies_in: str | None = None,
+        go: Chan[None] | None = None,
     ) -> None:
         self._lg, self._name, self._steps = lg, name, steps
         self._value, self._park = value, park
-        self.announces_ready = announces  # type: ignore[misc]  # per object here
+        # Per object here, not per class
+        self.announces_ready = announces or never_ready  # type: ignore[misc]
+        self._never_ready = never_ready
         self._setup_waits, self._setup_error = setup_waits, setup_error
-        self._teardown_error = teardown_error
+        self._teardown_error, self._dies_in, self._go = teardown_error, dies_in, go
 
     @property
     def name(self) -> str:
@@ -50,6 +58,8 @@ class Probe(Service):
 
     def setup(self) -> None:
         self._steps.send("setup", timeout=DUE)
+        if self._dies_in == "setup":
+            os._exit(1)
         if self._setup_waits:
             self.stopping.wait(DUE)
         if self._setup_error is not None:
@@ -57,8 +67,13 @@ class Probe(Service):
 
     def run(self) -> Any:
         self._steps.send("run", timeout=DUE)
-        if self.announces_ready and not isinstance(self._value, BaseException):
+        announces = self.announces_ready and not self._never_ready
+        if announces and not isinstance(self._value, BaseException):
             self.ready()
+        if self._dies_in == "run":
+            assert self._go is not None, "it dies once told"
+            self._go.recv(timeout=DUE)
+            os._exit(1)
         if self._park:
             self.stopping.wait(DUE)
         if isinstance(self._value, BaseException):

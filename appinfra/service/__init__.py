@@ -12,6 +12,8 @@ from .errors import (
     SetupError,
     StartTimeoutError,
 )
+from .services import Services
+from .task import ServiceTask
 
 __all__ = [
     "AsyncService",
@@ -21,6 +23,8 @@ __all__ = [
     "NotReadyError",
     "ScheduledService",
     "Service",
+    "ServiceTask",
+    "Services",
     "SetupError",
     "StartTimeoutError",
 ]
