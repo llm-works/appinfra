@@ -20,6 +20,7 @@ from appinfra.runtime import (
     Pool,
     Runtime,
     Scheduler,
+    SchedulerPolicy,
     Scope,
     Spawner,
     StoppedError,
@@ -28,6 +29,7 @@ from appinfra.runtime import (
     Task,
     TaskContext,
     TaskDone,
+    TaskKind,
     this_task,
     uninterrupted,
 )
@@ -1002,6 +1004,133 @@ class TestTasks:
             spawner.join(DUE)
             assert not spawner.is_alive()
             assert not any(task.alive() for task in spawned)
+
+
+class Job(Task):
+    """A task with a field of its own."""
+
+    label: str = ""
+
+
+class Other(Task):
+    """A second class, for a scope beside a Job one."""
+
+
+def identity(value: Any) -> Any:
+    return value
+
+
+def stays() -> bool:
+    """Wait for the task's stop; True if it came."""
+    return this_task().stop.wait(DUE)
+
+
+def asks_the_main_runtime() -> str:
+    """In a process task: spawn one more through the main runtime; the class of
+    the handle the child gets."""
+    return type(this_task().spawn(stays, target=Target.ISOLATED)).__name__
+
+
+def joins_the_main_scope(names: Chan[str]) -> bool:
+    """In a worker process: spawn one LOCAL, which the main process's scope
+    holds too; send the class of the worker's handle, then wait for the stop."""
+    names.send(type(this_task().spawn(stays, target=Target.LOCAL)).__name__)
+    return this_task().stop.wait(DUE)
+
+
+class TestTaskType:
+    """A scope whose tasks are of a Task subclass: the object spawn() returns
+    is the one the scope holds."""
+
+    def test_spawn_gives_the_task_as_the_class_the_scope_holds(
+        self, rt: Runtime
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            (job,) = started(scope, 1)
+            job.label = "frame"
+            assert type(job) is Job
+            (held,) = scope.tasks
+            assert held is job and held.label == "frame"
+        assert job.wait(0) is True
+
+    def test_a_task_spawned_through_this_task_has_the_class_defaults(
+        self, rt: Runtime
+    ) -> None:
+        """No caller sets its fields: they read as the class gives them."""
+        spawned = Chan[Task](None)
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            scope.spawn(chain, spawned, 1)
+            child = spawned.recv(DUE)
+            assert type(child) is Job
+            assert child.label == ""
+
+    def test_a_childs_handle_is_a_task_the_scope_holds_as_the_class(
+        self, rt: Runtime
+    ) -> None:
+        """A process task's child asks the main runtime: the scope there holds
+        the task as its class, the child's own handle is a plain Task."""
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            asker = scope.spawn(asks_the_main_runtime, target=Target.ISOLATED)
+            assert asker.wait(DUE) == "Task"
+            (asked,) = scope.tasks  # the asker has ended
+            assert type(asked) is Job
+            assert asked.label == ""
+
+    def test_a_task_a_worker_spawns_locally_is_held_as_the_class(
+        self, rt: Runtime
+    ) -> None:
+        """Run in the worker, and joined to the scope here: held as its class,
+        the worker's own handle a plain Task."""
+        names = Chan[str](None)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+        with Scope(sched, task_type=Job, timeout=DUE) as scope:
+            asker = scope.spawn(joins_the_main_scope, names)
+            assert names.recv(DUE) == "Task"
+            assert wait_until(lambda: len(scope.tasks) == 2, DUE)
+            (joined,) = [task for task in scope.tasks if task != asker]
+            assert type(joined) is Job
+            assert joined.label == ""
+
+    def test_an_outer_scope_holds_the_inner_ones_object(self, rt: Runtime) -> None:
+        with Scope(rt, timeout=DUE) as outer:
+            inner = Scope(outer, task_type=Job)
+            (job,) = started(inner, 1)
+            (held,) = outer.tasks
+            assert held is job
+
+    def test_through_a_pool_each_scope_holds_an_object_of_its_own(
+        self, rt: Runtime
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+            inner = Scope(Pool(outer, 4), task_type=Other)
+            (other,) = started(inner, 1)
+            (held,) = inner.tasks
+            (outers,) = outer.tasks
+            assert type(other) is Other and held is other
+            assert type(outers) is Job and outers == other and outers is not other
+
+    def test_through_a_pool_an_untyped_scope_holds_the_outer_ones_object(
+        self, rt: Runtime
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+            inner = Scope(Pool(outer, 4))
+            (job,) = started(inner, 1)
+            (held,) = inner.tasks
+            (outers,) = outer.tasks
+            assert type(job) is Job and held is job and outers is job
+
+    def test_a_pool_in_front_gives_the_class(self, rt: Runtime) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+            job = Pool(scope, 1).spawn(identity, 7)
+            assert type(job) is Job
+            assert job.wait(DUE) == 7
+
+    def test_a_schedulers_task_is_of_the_class(self, rt: Runtime) -> None:
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        with Scope(sched, task_type=Job, timeout=DUE) as scope:
+            job = scope.spawn(identity, 7)
+            assert type(job) is Job
+            assert job.wait(DUE) == 7
 
 
 def test_a_task_stopped_by_close_returns_its_result(rt: Runtime) -> None:

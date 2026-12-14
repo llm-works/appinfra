@@ -289,8 +289,8 @@ class Task:
 
     Waited for with ``wait()`` in blocking code and ``await task`` in a
     coroutine, as often as wanted; it keeps the outcome as long as it is held.
-    Two handles of one task are equal. Subclassed only by what is a task and
-    more: a Scheduler.
+    Two handles of one task are equal. Subclassed by what is a task and more:
+    a Scheduler, or the task_type of a Scope, whose tasks are of it.
     """
 
     __slots__ = ("_rt", "_t")
@@ -308,6 +308,10 @@ class Task:
         task._rt = rt
         task._t = t
         return task
+
+    def _become(self, task: Task) -> None:
+        """Be *task*: a handle of it, whatever else this object holds."""
+        self._rt, self._t = task._rt, task._t
 
     def __eq__(self, other: object) -> bool:
         """True for a handle of the same task."""
