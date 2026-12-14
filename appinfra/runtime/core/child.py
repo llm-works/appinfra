@@ -27,7 +27,7 @@ from .args import (
     _task_target,
 )
 from .base import _Runtime
-from .cross import Joined, Packed, RemoteTask, RemoteTasks, packed
+from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
 from .sent import InScope
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
@@ -107,7 +107,7 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
-        self._remote = RemoteTasks(lg, io, self._end_hook, self._lose)
+        self._handles = Handles(lg, io, self._end_hook, self._lose)
 
     def _spawn_for(
         self,
@@ -237,8 +237,7 @@ class _InChildRuntime(_Runtime):
         # returned here can make
         if sent_by_main is not None:
             task._t.done_by = "main"
-        assert self._io is not None  # set as made
-        joined.follow(self._io, task)
+        joined.follow(task)
         return task
 
     def _task_for(
@@ -256,7 +255,7 @@ class _InChildRuntime(_Runtime):
         if not isinstance(fn, Packed):
             call = (task_id, name, fn, args, stop, target, derive_lg)
             return super()._task_for(*call, spawner)
-        return self._remote.task(task_id, stop, name, fn, target, derive_lg)
+        return self._handles.task(task_id, stop, name, fn, target, derive_lg)
 
     def _kill(self, t: _Task) -> None:
         """_Runtime._kill(); a remote task is killed, and lost, by the main

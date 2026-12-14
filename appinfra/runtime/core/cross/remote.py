@@ -23,6 +23,7 @@ from typing import Any, Final, Literal, Protocol
 from ....log import Logger
 from ...chan import Chan, ClosedError
 from ...chan.codec import MAX_CALL
+from ...chan.endpoint import Endpoint
 from ...chan.io import IO
 from ...chan.link import describe
 from ...chan.stop import StopSignal
@@ -35,17 +36,14 @@ from ..task import ProcessDetail, Target, Task, TaskDone, TaskKind, _Task
 from .controls import (
     Answer,
     Crossing,
-    TaskAccepted,
-    TaskEnd,
-    TaskFrame,
-    TaskStop,
+    LinkSide,
     ask,
     child_endpoint,
     child_link_ended,
     child_receivers,
     tell,
-    unknown,
 )
+from .frames import TaskAccepted, TaskEnd, TaskFrame, TaskStop, unknown
 
 # How a task's call ended, to its handle: result, error and whether its stop
 # ended it. None in its place: the main runtime lost the task
@@ -93,19 +91,6 @@ class Spawn:
     asker: int | None
     view: InScope | None
     done: Chan[TaskDone] | None
-
-
-class Request(Protocol):
-    """What a handle needs of the request it was made for: a Spawn, or a
-    joined task's Join."""
-
-    @property
-    def key(self) -> int:
-        """The task's id."""
-
-    @property
-    def name(self) -> str | None:
-        """The task's name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,8 +147,9 @@ def _not_pickled(fn: Callable[..., Any], error: Exception) -> TypeError:
     )
 
 
-class RemoteTasks:
-    """What a runtime's remote tasks share."""
+class Handles:
+    """What a runtime's handles of tasks in another process share: its
+    logger, rt-io, and what ends a task and loses one."""
 
     __slots__ = ("lg", "io", "on_end", "lose")
 
@@ -205,16 +191,15 @@ class _Handle(_Task):
 
     def __init__(
         self,
-        shared: RemoteTasks,
+        shared: Handles,
         stop: StopSignal,
-        request: Request,
+        key: int,
+        name: str | None,
         kind: TaskKind,
     ) -> None:
-        """The handle of *request*'s task, which runs as *kind*; see _Task for
-        *stop*."""
-        super().__init__(
-            shared.lg, shared.on_end, request.key, request.name, _noop, (), stop
-        )
+        """The handle of task *key*, named *name*, which runs as *kind*; see
+        _Task for *stop*."""
+        super().__init__(shared.lg, shared.on_end, key, name, _noop, (), stop)
         self._shared = shared
         self.kind = kind
         self._done = threading.Event()  # set once the handle has ended
@@ -267,6 +252,22 @@ class _Handle(_Task):
             self.exception, self.exception_tb = error, error.__traceback__
         self._complete()
 
+    def _decoded(self, frame: TaskEnd, endpoint: Endpoint) -> Told:
+        """What *frame* tells, its error noted with the traceback sent apart;
+        one that does not decode here is logged, and told as a failure that
+        says so: how the task ended is not known here."""
+        try:
+            told: Told = endpoint.decode(frame.data)
+        except Exception as e:
+            self._shared.lg.warning(
+                "task end cannot be decoded",
+                extra={"task_id": self.id, "exception": e},
+            )
+            return _not_told(e)
+        if frame.trace is not None and isinstance(told, tuple) and told[1] is not None:
+            note_trace(self._shared.lg, told[1], in_process_of(self.id), frame.trace)
+        return told
+
     @on_io
     def _let_go(self) -> None:
         """rt-io: end the handle as stopped, whatever the task does."""
@@ -295,7 +296,7 @@ class RemoteTask(_Handle):
 
     def __init__(
         self,
-        shared: RemoteTasks,
+        shared: Handles,
         stop: StopSignal,
         request: Spawn,
         kind: TaskKind,
@@ -303,7 +304,7 @@ class RemoteTask(_Handle):
     ) -> None:
         """The handle of *request*, not yet sent, whose task makes *call*; the
         rest as _Handle's."""
-        super().__init__(shared, stop, request, kind)
+        super().__init__(shared, stop, request.key, request.name, kind)
         self._request = request
         self._call: Packed | None = call  # until launch() takes it
 
@@ -341,16 +342,11 @@ class RemoteTask(_Handle):
     @on_io
     def control(self, frame: TaskFrame) -> None:
         """rt-io: the main runtime placed the task, or told how it ended or
-        that it lost it. An end that does not decode here is told as a failure:
-        how the task ended is not known here."""
+        that it lost it."""
         if isinstance(frame, TaskAccepted):
             self._told(ACCEPTED)
         elif isinstance(frame, TaskEnd):
-            try:
-                told: Told = child_endpoint().decode(frame.data)
-            except Exception as e:
-                told = _not_told(e)
-            self._told(told)
+            self._told(self._decoded(frame, child_endpoint()))
         else:
             raise unknown(frame)
 
@@ -430,59 +426,156 @@ class SpawnFor(Protocol):
 @on_io
 def serve(
     lg: Logger,
-    io: IO,
     delivery: Delivery,
     spawn: SpawnFor,
     process: AskingProcess,
     data: bytes,
 ) -> None:
     """rt-io, in the main process: spawn what *process*'s child requested with
-    *data* through *spawn*; stop it as the child's handle asks, and tell how
-    it ended. A refusal is told too, and sent on the request's done through
-    *delivery*: from here on, nothing raises."""
+    *data* through *spawn*, and run it for the child's handle (Runner). A
+    refusal is told too, and sent on the request's done through *delivery*:
+    from here on, nothing raises."""
     request: Spawn = process.decoded(data)
-    crossing = process.crossing
+    side = process.crossing.side
+    runner = Runner(lg, request.key, side, outcome=True, owned=request.owned)
     name, done = request.name, request.done
     options = (name, done, request.target, request.derive_lg, request.key)
     try:
         fn, args = _call_of(lg, process, request)
         task = spawn(request.asker, request.view, fn, args, *options)
     except Exception as e:
-        _tell(lg, crossing, request.key, (None, e, False))
+        runner.refused(e)
         if done is not None:  # the child's handle handed it over
             delivery.send_on(done, TaskDone(request.key, name, None, e))
         return
-    served = _Served(io, task, request.owned)
-    if not crossing.receivers.add(task.id, served):  # the child is gone already
-        served.link_ended()
+    if not runner.register():  # the child is gone already
+        runner.link_ended()
     # Told first, at once unless the task waits for a worker of a Scheduler
-    task._t.when_accepted(functools.partial(_accepted, crossing, task.id))
-    # Before its end is told: the return of one lost is never missed
-    task._when_returned(functools.partial(_returned, lg, task, crossing))
-    task._on_end(functools.partial(_ended, lg, task, crossing))
+    task._t.when_accepted(runner.accepted)
+    runner.follow(task)
 
 
-class _Served:
-    """In the main process: what the asking child's frames about a task it
-    asked for reach. *owned*, the task is cancelled once the child is gone."""
+class Runner:
+    """The side of a run's link a task runs on: it stops the task as its
+    handle on the other side asks (TaskStop), and tells that handle how the
+    task ended (TaskEnd): its loss first, then how its call ended, the
+    error's traceback sent apart. With *outcome* False, only whether its stop
+    ended it. *owned*, the task is cancelled once the link ends. A stop asked
+    before the task is followed is kept for it."""
 
-    __slots__ = ("_io", "_task", "_owned")
+    __slots__ = (
+        "_lg",
+        "_key",
+        "_side",
+        "_outcome",
+        "_owned",
+        "_lock",
+        "_task",
+        "_level",
+    )
 
-    def __init__(self, io: IO, task: Task, owned: bool) -> None:
-        self._io, self._task, self._owned = io, task, owned
+    def __init__(
+        self, lg: Logger, key: int, side: LinkSide, *, outcome: bool, owned: bool
+    ) -> None:
+        self._lg, self._key, self._side = lg, key, side
+        self._outcome, self._owned = outcome, owned
+        self._lock = threading.Lock()  # guards _task and _level
+        self._task: Task | None = None  # once followed
+        self._level = 0  # the hardest stop asked before it was followed
+
+    def register(self) -> bool:
+        """Have the handle's frames reach this runner; False once the link
+        has ended."""
+        return self._side.receivers.add(self._key, self)
+
+    def unregister(self) -> None:
+        """Have no more frames reach it."""
+        self._side.receivers.remove(self._key)
 
     @on_io
     def control(self, frame: TaskFrame) -> None:
-        """rt-io: the child's handle asked a stop."""
+        """rt-io: the handle asked a stop."""
         if not isinstance(frame, TaskStop):
             raise unknown(frame)
-        _stop(self._task, frame.level)
+        self.stop_at(frame.level)
 
     def link_ended(self) -> None:
-        """The child is gone: cancel the task if it owned it, posted, so that
-        what the cancel raises stops no other's."""
+        """The link ended: an owned task is cancelled, posted, so that what
+        the cancel raises stops no other's; any other runs on."""
         if self._owned:
-            self._io.call_soon(functools.partial(_stop, self._task, _CANCEL))
+            self._side.io.call_soon(functools.partial(self.stop_at, _CANCEL))
+
+    @on_io
+    def stop_at(self, level: int) -> None:
+        """rt-io: stop the task at *level*, a cancel or a kill; once it is
+        followed, if it is not yet."""
+        with self._lock:
+            task = self._task
+            if task is None:
+                self._level = max(self._level, level)
+                return
+        _stop(task, level)
+
+    def follow(self, task: Task) -> None:
+        """*task* runs: stop it as asked, a stop asked before included, and
+        tell its handle how it ends."""
+        with self._lock:
+            self._task, level = task, self._level
+        if level:
+            self._side.io.call_soon(functools.partial(_stop, task, level))
+        # Before its end is told: the return of one lost is never missed
+        task._when_returned(functools.partial(self._returned, task))
+        task._on_end(functools.partial(self._ended, task))
+
+    def accepted(self, error: BaseException | None) -> None:
+        """The task is placed, on any thread: tell its handle. One that ended
+        before (*error*) is told its end, and nothing here."""
+        if error is None:
+            with contextlib.suppress(ClosedError):
+                self._side.send(TaskAccepted(self._key))
+
+    def refused(self, error: BaseException) -> None:
+        """The task was never spawned, as *error* says: tell its handle."""
+        self._tell((None, error, False), None)
+
+    def _ended(self, task: Task, end: TaskDone) -> None:
+        """The task ended, or is lost, on any thread: no stop reaches it any
+        more, and its handle is told of a loss."""
+        self.unregister()
+        if task.lost:
+            self._tell(None, None)
+
+    def _returned(self, task: Task) -> None:
+        """The task's call ended, on any thread, lost before or not: tell its
+        handle how, the error as it is here, its traceback apart; without
+        *outcome*, only whether its stop ended it."""
+        t = task._t
+        if t.lost:  # set before this runs: the handle hears of the loss first
+            self._tell(None, None)
+        if not self._outcome:
+            self._tell((None, None, t.stopped), None)
+            return
+        error = t.exception
+        trace = None if error is None else trace_of(error)
+        self._tell((t.result, error, t.stopped), trace)
+
+    def _tell(self, told: Told, trace: str | None) -> None:
+        """Tell the handle *told*, with its error's *trace*; dropped once the
+        link has ended. One that does not encode is logged, and told as a
+        failure that says so."""
+        endpoint = self._side.endpoint
+        try:
+            data, handed = endpoint.encode_handed(told)
+        except Exception as e:
+            self._lg.warning(
+                "task end cannot be sent to the process that asked for it",
+                extra={"task_id": self._key, "exception": e},
+            )
+            (data, handed), trace = endpoint.encode_handed(_not_told(e)), None
+        try:
+            self._side.send(TaskEnd(self._key, data, trace))
+        except ClosedError:
+            endpoint.unsent(handed)
 
 
 def _call_of(
@@ -509,47 +602,3 @@ def _stop(task: Task, level: int) -> None:
         task.kill()
     else:
         task.cancel()
-
-
-def _tell(lg: Logger, crossing: Crossing, task_id: int, told: Told) -> None:
-    """Send *told* to the handle of task *task_id*, never waiting; an end
-    that does not pickle is logged, and told as a failure that says so.
-    Dropped once the child is gone."""
-    endpoint = crossing.endpoint
-    try:
-        data, _ = endpoint.encode_handed(told)
-    except Exception as e:
-        lg.warning(
-            "task end cannot be sent to the process that asked for it",
-            extra={"task_id": task_id, "exception": e},
-        )
-        data, _ = endpoint.encode_handed(_not_told(e))
-    endpoint.send_control(TaskEnd(task_id, data, None))
-
-
-def _accepted(crossing: Crossing, task_id: int, error: BaseException | None) -> None:
-    """The task is placed, on any thread: tell its handle. One that ended
-    before (*error*) is told its end, and nothing here."""
-    if error is None:
-        crossing.endpoint.send_control(TaskAccepted(task_id))
-
-
-def _ended(lg: Logger, task: Task, crossing: Crossing, end: TaskDone) -> None:
-    """The task ended, or is lost, on any thread: no stop reaches it any more,
-    and its handle is told of a loss."""
-    crossing.receivers.remove(task.id)
-    if task.lost:
-        _tell(lg, crossing, task.id, None)
-
-
-def _returned(lg: Logger, task: Task, crossing: Crossing) -> None:
-    """The task's call ended, on any thread, lost before or not: tell its
-    handle how."""
-    t = task._t
-    if t.lost:  # set before this runs; its report, on another thread, may not
-        # have been sent yet: the handle hears of the loss first
-        _tell(lg, crossing, t.id, None)
-    error = t.exception
-    if error is not None:
-        note_trace(lg, error, in_process_of(t.id), trace_of(error))
-    _tell(lg, crossing, t.id, (t.result, error, t.stopped))

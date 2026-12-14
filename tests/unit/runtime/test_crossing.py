@@ -12,14 +12,13 @@ import weakref
 import pytest
 
 from appinfra.runtime import StopSignal
-from appinfra.runtime.core.cross.controls import (
+from appinfra.runtime.core.cross.controls import _ChildControls, _once
+from appinfra.runtime.core.cross.frames import (
     Receivers,
     TaskEnd,
     TaskFrame,
     TaskStop,
     TaskUnspawned,
-    _ChildControls,
-    _once,
 )
 
 

@@ -37,7 +37,7 @@ from ..scope import Scope
 from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
-from .cross import JOIN, SPAWN, Answer, Ask, Join, JoinedTask, RemoteTasks, serve
+from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
 from .process import _ProcessTask
 from .sent import InScope
 from .shutdown import IO_STOP_FLOOR
@@ -97,7 +97,7 @@ class Runtime(_Runtime):
             SPAWN: self._ask_spawn,
             JOIN: self._ask_join,
         }
-        self._remote: RemoteTasks | None = None  # set by start()
+        self._handles: Handles | None = None  # set by start()
         # Numbers each child process, for the block of its tasks' ids (ids.py)
         self._blocks = itertools.count(1)
 
@@ -128,7 +128,7 @@ class Runtime(_Runtime):
         io = IO(self._lg)
         io.start()
         self._io = io
-        self._remote = RemoteTasks(self._lg, io, self._end_hook, self._lose)
+        self._handles = Handles(self._lg, io, self._end_hook, self._lose)
         # Before spawns are taken: one with SCHED is refused until the spawner is set
         self._making = self._make_spawner is not None
         self._started_runtime = True
@@ -263,9 +263,8 @@ class Runtime(_Runtime):
 
     def _ask_spawn(self, process: _ProcessTask, data: bytes) -> None:
         """A child's Ask "spawn": spawn the task it requests, as remote.serve()."""
-        assert self._io is not None  # a child asks: started
         spawn = functools.partial(self._spawn_asked, process)
-        serve(self._lg, self._io, self._delivery, spawn, process, data)
+        serve(self._lg, self._delivery, spawn, process, data)
 
     @on_io
     def _spawn_asked(
@@ -343,7 +342,7 @@ class Runtime(_Runtime):
         the Scope of the task that spawns it. Refused there, one with a done
         is held outside any Scope still: its handle alone sends on that done."""
         request: Join = process.decoded(data)
-        shared = self._remote
+        shared = self._handles
         assert shared is not None  # a child asks: started
         crossing = process.crossing
 
@@ -370,6 +369,8 @@ class Runtime(_Runtime):
     ) -> None:
         """The handle of a joined task its Scope refused, which tells its done:
         in no Scope; none once the runtime stops, as no handle is made then."""
+        # A runtime that stops makes no handle: that done is never told. The
+        # child does not send it instead: the main process is its one sender
         with contextlib.suppress(NotRunningError):
             self._admit(make, request.key, request.done, self)
 

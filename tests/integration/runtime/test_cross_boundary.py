@@ -82,7 +82,7 @@ def _imports(path: Path) -> list[tuple[int, str, str | None]]:
 @pytest.mark.parametrize(
     ("module", "name", "enters"),
     [
-        (CROSS_NAME, "RemoteTasks", False),
+        (CROSS_NAME, "Handles", False),
         (CROSS_NAME, "_Child", True),
         (CROSS_NAME, "controls", True),
         (f"{CROSS_NAME}.remote", "serve", True),

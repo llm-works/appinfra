@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The runtime's protocol between processes: a process task's run and its
-control frames (controls.py), the tasks a child asks the main runtime to
-spawn (remote.py), and those it spawns itself in a Scope of the main process
-(joined.py). Built on chan's link; the rest of the runtime imports only the
-names here."""
+control frames (controls.py), the frames about one task each (frames.py),
+the tasks a child asks the main runtime to spawn (remote.py), and those it
+spawns itself in a Scope of the main process (joined.py). Built on chan's
+link; the rest of the runtime imports only the names here."""
 
 from .controls import (
     Answer,
@@ -20,10 +20,10 @@ from .controls import (
     open_child,
     read_sent,
     report_child,
-    unknown,
 )
+from .frames import unknown
 from .joined import JOIN, Join, Joined, JoinedTask
-from .remote import SPAWN, Packed, RemoteTask, RemoteTasks, packed, serve
+from .remote import SPAWN, Handles, Packed, RemoteTask, packed, serve
 
 __all__ = [
     "JOIN",
@@ -38,7 +38,7 @@ __all__ = [
     "Log",
     "Packed",
     "RemoteTask",
-    "RemoteTasks",
+    "Handles",
     "Report",
     "at_child_stop",
     "child_io",

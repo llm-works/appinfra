@@ -21,7 +21,7 @@ import pytest
 from appinfra.runtime import ProcessConfig, ProcessExitError, StopSignal
 from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.cross import Report
-from appinfra.runtime.core.cross.controls import Receivers, TaskEnd, TaskUnspawned
+from appinfra.runtime.core.cross.frames import Receivers, TaskEnd, TaskUnspawned
 from tests.helpers.orders import orders
 from tests.helpers.rt_io import as_rt_io, run_as_rt_io
 
