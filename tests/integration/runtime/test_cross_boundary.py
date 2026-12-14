@@ -22,6 +22,9 @@ CROSS_NAME = "appinfra.runtime.core.cross"
 CORE_NAME = "appinfra.runtime.core"
 CHAN_NAME = "appinfra.runtime.chan"
 
+# The modules of cross/, by name as stored: an exists() check matches any case on macOS
+CROSS_MODULES = frozenset(p.stem for p in CROSS.glob("*.py"))
+
 # A Chan's hooks for its own package: a value offered or fed past a waiter
 CHAN_HOOKS = frozenset({"_offer", "_feed", "_undeliverable"})
 
@@ -59,9 +62,7 @@ def _enters(module: str, name: str | None) -> bool:
         return False
     if module != CROSS_NAME:
         return False
-    return name is not None and (
-        name.startswith("_") or (CROSS / f"{name}.py").exists()
-    )
+    return name is not None and (name.startswith("_") or name in CROSS_MODULES)
 
 
 def _reaches(module: str) -> bool:
@@ -91,6 +92,7 @@ def _imports(path: Path) -> list[tuple[int, str, str | None]]:
     ("module", "name", "enters"),
     [
         (CROSS_NAME, "Handles", False),
+        (CROSS_NAME, "Joined", False),  # a class, whatever the filesystem's case
         (CROSS_NAME, "_Child", True),
         (CROSS_NAME, "controls", True),
         (f"{CROSS_NAME}.remote", "serve", True),
