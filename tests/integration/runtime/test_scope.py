@@ -1228,7 +1228,8 @@ class TestTaskType:
         bystander = sched.spawn(waits_for, go)
         with Scope(sched, task_type=ghost, timeout=DUE) as scope:
             assert scope.spawn(tries_a_spawn, seen).wait(DUE) == 7
-            assert "Ghost cannot be imported" in seen.recv(DUE)
+            error = seen.recv(DUE)
+            assert "Ghost cannot be imported" in error and "__main__" in error
         go.send(True)
         assert bystander.wait(DUE) == 42
 
@@ -1239,7 +1240,8 @@ class TestTaskType:
         with Scope(rt, task_type=ghost, timeout=DUE) as scope:
             task = scope.spawn(tries_a_spawn, seen, target=Target.ISOLATED)
             assert task.wait(DUE) == 7
-            assert "Ghost cannot be imported" in seen.recv(DUE)
+            error = seen.recv(DUE)
+            assert "Ghost cannot be imported" in error and "__main__" in error
 
     @pytest.mark.parametrize("shape", list(SHAPES))
     def test_the_class_a_child_gets_is_the_one_a_spawn_makes(

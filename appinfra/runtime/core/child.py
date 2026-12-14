@@ -69,7 +69,8 @@ class SentClass:
             except Exception as e:
                 raise TypeError(
                     f"task_type {self._name} cannot be imported in this process: "
-                    "define it at module level"
+                    "define it in a module it can import, not under "
+                    'if __name__ == "__main__":'
                 ) from e
         return made
 
