@@ -783,7 +783,7 @@ class TestScope:
             names = task.wait(DUE)
         assert names == ["request", "own"]
 
-    def test_one_whose_outcome_stays_in_its_worker_is_detached(
+    def test_one_whose_outcome_stays_in_its_worker_refuses_a_wait(
         self, on: Spawner
     ) -> None:
         """Waited for, it would seem to have succeeded."""
@@ -793,7 +793,7 @@ class TestScope:
             (local,) = scope.tasks
             gate.send(None)
             assert local.join(DUE)
-            with pytest.raises(RuntimeError, match="detached"):
+            with pytest.raises(RuntimeError, match="outcome is not told"):
                 local.wait(DUE)
 
     def test_one_in_a_worker_that_dies_has_ended(self, on: Spawner) -> None:

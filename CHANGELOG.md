@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
+  ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
+  handle without waiting.
 - `Scope(..., task_type=)`: each task of the scope is an object of a `Task` subclass, so a layer
   built on tasks hands out the task itself with its own state on it.
 - `Task.wait_accepted(timeout, stop=)` and `await task.accepted` wait until a task is placed where
@@ -73,6 +76,8 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- A task spawned with `done=` is no longer detached: `wait()` and `await` return its outcome, which
+  is also sent on the channel. A failure sent there is not logged.
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
   OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
   FastAPI 0.142 or later.

@@ -614,6 +614,7 @@ class TestHandle:
             "kill",
             "alive",
             "lost",
+            "state",
             "detach",
             "kind",
             "process",
@@ -1286,11 +1287,34 @@ class TestSpawnHooks:
         assert (end.task_id, end.result) == (t.id, None)
         assert isinstance(end.error, StoppedError)
 
-    def test_a_task_with_done_is_forgotten_as_it_ends_not_waited_for(self, rt):
+    @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
+    def test_its_outcome_is_sent_and_waited_for_alike(self, on_loop):
+        """done= adds where the end goes: a wait still gets the outcome, and a
+        failure sent is not logged as well."""
+        lg, done = MagicMock(), Chan[TaskDone](1)
+        with Runtime(lg, local_config()) as rt:
+            t = rt.spawn(_async_boom if on_loop else _boom, done=done)
+            assert isinstance(done.recv(timeout=5.0).error, ValueError)
+            with pytest.raises(ValueError):
+                t.wait(5.0)
+            returns = rt.spawn(abs, -3, done=done)
+            assert returns.wait(5.0) == 3
+            assert done.recv(timeout=5.0).result == 3
+        lg.warning.assert_not_called()
+
+    def test_detaching_it_once_its_end_is_sent_logs_nothing(self):
+        lg, done = MagicMock(), Chan[TaskDone](1)
+        with Runtime(lg, local_config()) as rt:
+            t = rt.spawn(_boom, done=done)
+            done.recv(timeout=5.0)
+            t.detach()
+            with pytest.raises(RuntimeError, match="detached"):
+                t.wait()
+        lg.warning.assert_not_called()
+
+    def test_a_task_with_done_is_forgotten_as_it_ends(self, rt):
         fn, done = WaitsForStop(), Chan[TaskDone](1)
         t = rt.spawn(fn, done=done)
-        with pytest.raises(RuntimeError, match="detached"):
-            t.wait()
         assert fn.entered.wait(5.0)
         t.cancel()
         done.recv(timeout=5.0)

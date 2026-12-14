@@ -342,9 +342,7 @@ class Runtime(_Runtime):
             return _JoinedTask(shared, stop, request)
 
         def admit(_: str | None) -> Task:
-            task = self._admit(make, request.key, None, scope)
-            task.detach()  # its outcome is not told: a wait for it is refused
-            return task
+            return self._admit(make, request.key, None, scope)
 
         scope._hold(admit, request.name, running=True)
 

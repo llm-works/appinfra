@@ -257,7 +257,8 @@ if __name__ == "__main__":
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; one whose function was not called yet ends as stopped. Returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
-| `t.detach()` | give up waiting: a failure is logged instead |
+| `t.state` | where the task is, as this handle reads it: a `TaskState` (see below) |
+| `t.detach()` | give up waiting: a failure is logged instead, unless it has a `done=` channel: its end goes there, and nowhere once that channel is closed |
 | `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
@@ -284,6 +285,17 @@ How a wait ends:
 | is lost (`t.lost`) | raises `TaskLostError` |
 | is still running after `timeout` | raises `TimeoutError` (`asyncio.wait_for` bounds an `await`) |
 
+`t.state` says where the task is without waiting: `TaskState.PENDING` until it is placed (see
+below), `RUNNING`, `STOPPING` once its stop is set and until it has ended (told to stop, or
+ending: a task's stop is set as its function ends), then how it ended: `SUCCEEDED`, `FAILED`,
+`STOPPED` or `LOST`. `STOPPED` is a task its own stop ended; any other error is `FAILED`, the
+`StoppedError` a `Scheduler` fails a task no worker has with as it ends included. A function that
+sees its stop and returns has succeeded. A kill reads as a cancel does, `STOPPING`, until the task
+ends or is lost. Each process reads its own handle: a stop set through another process's handle
+of the task, such as the main process cancelling a task a process task's child asked for, shows
+on this one only as the task's end. A handle that is not told the outcome, a `Scheduler` worker's
+own task in a scope of the main process (see [Scope](#scope)), reads `ENDED`, or `STOPPED`.
+
 A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
 asked the main runtime for, once that runtime has placed it. One spawned through a `Pool` or a
@@ -298,8 +310,8 @@ t.wait_accepted(5.0)  # a worker has it, or TimeoutError
 ```
 
 `join()` and `ajoin()` wait for the end alone and say whether it came, which makes a deadline of
-them. They also wait for a detached task, one spawned with `done=` included, which `wait()` and
-`await` refuse:
+them. They also wait for a detached task, or one whose outcome is not told in this process, which
+`wait()` and `await` refuse:
 
 ```python
 if not t.cancel().join(5.0):
@@ -530,8 +542,9 @@ if not task.join(5.0):
 **`name=`** names the task: its thread, asyncio task or child process (`appinfra-rt-7-db`),
 the `task_name` field of its log records, and its `TaskDone`.
 
-**`done=`** takes a `Chan`, local or process. The task is detached, and its end is sent there as
-a `TaskDone`, so one receiver learns of the ends of many tasks:
+**`done=`** takes a `Chan`, local or process. The task's end is sent there as a `TaskDone`, so one
+receiver learns of the ends of many tasks; the task is waited for as any, and a failure sent there
+is not logged, also once the task is detached:
 
 ```python
 done = Chan[TaskDone](len(urls))
@@ -1178,7 +1191,7 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
 - in whichever process a task of the scope runs, what it spawns is in the scope, with any target. A
   task in a `Scheduler` worker that spawns `LOCAL` has the main process told of each such task,
   which costs about 0.1 ms. The scope lists it, and its outcome stays in the worker: the `Task` in
-  `tasks` is detached, so its `join()` waits and its `wait()` raises `RuntimeError`. Spawned once
+  `tasks` is not told it, so its `join()` waits and its `wait()` raises `RuntimeError`. Spawned once
   the scope is closing, it is cancelled rather than refused, or killed once the close has killed
   the scope's tasks, and the close waits for it too. What a
   process task spawns `LOCAL` ends with the process task, and the scope does not list it
@@ -1543,6 +1556,7 @@ turns on the scheduler's decisions alone.
 | `Task` | the handle `spawn()` returns |
 | `Target` | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
 | `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
+| `TaskState` | where a task is, `Task.state`: `PENDING`, `RUNNING`, `STOPPING`, `SUCCEEDED`, `FAILED`, `STOPPED`, `LOST`, and `ENDED` where the outcome is not told |
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |

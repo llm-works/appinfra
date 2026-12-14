@@ -397,6 +397,9 @@ class _JoinedTask(_Handle):
 
     __slots__ = ("_unfeed",)
 
+    # Its outcome stays in the child: told (None, None, stopped)
+    tells_outcome = False
+
     def __init__(self, shared: RemoteTasks, stop: StopSignal, request: Join) -> None:
         """The handle of the task *request* asks to hold."""
         super().__init__(shared, stop, request, request.kind)

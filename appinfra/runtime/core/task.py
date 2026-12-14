@@ -241,6 +241,21 @@ class TaskKind(enum.Enum):
     PROCESS = "process"
 
 
+class TaskState(enum.Enum):
+    """Where a task is, as the handle read in this process knows it: not
+    placed yet, running, stopping (its stop is set: told to stop, or ending),
+    or how it ended; ENDED for one whose outcome this handle is not told."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    STOPPED = "stopped"
+    LOST = "lost"
+    ENDED = "ended"
+
+
 @dataclass(frozen=True, slots=True)
 class ProcessDetail:
     """A process task's child as last seen: its pid (None until it has
@@ -336,8 +351,9 @@ class Task:
         its function returned. A *timeout* of 0 waits for nothing.
 
         Raises:
-            RuntimeError: If the task is detached, or the wait would block an
-                event loop (await the task there) or the task's own thread.
+            RuntimeError: If the task is detached or its outcome is not told in
+                this process, or the wait would block an event loop (await the
+                task there) or the task's own thread.
             TimeoutError: If the task is still running after *timeout*.
             StoppedError: If the task was stopped before it returned.
             TaskLostError: If the task is lost: see lost.
@@ -461,6 +477,34 @@ class Task:
         return self._t.lost
 
     @property
+    def state(self) -> TaskState:
+        """Where the task is, from this handle: a stop set through another
+        process's handle of it shows here only as its end."""
+        t = self._t
+        # Ended first: lost and the outcome are set before it (Ending.lose(),
+        # Ending._end_after_hooks()). Lost is final once ended; a lost task's
+        # outcome is not (Ending._send_late() clears it), so lost is read first
+        if t.ended:
+            if t.lost:
+                return TaskState.LOST
+            if t.stopped:
+                return TaskState.STOPPED
+            if not t.tells_outcome:
+                return TaskState.ENDED
+            if t.exception is not None:
+                return TaskState.FAILED
+            return TaskState.SUCCEEDED
+        if t.lost:  # its end hooks still run
+            return TaskState.LOST
+        # Before the stop: _end() sets the stop, then settles the acceptance
+        accepted = t.acceptance
+        if t.stop.is_set():
+            return TaskState.STOPPING
+        if accepted is None:
+            return TaskState.PENDING
+        return TaskState.RUNNING
+
+    @property
     def kind(self) -> TaskKind:
         """What the task runs as: on the loop, on a thread, or in a process."""
         return self._t.kind
@@ -473,7 +517,9 @@ class Task:
         return TaskProcess._of(self._t)
 
     def detach(self) -> None:
-        """Give up waiting for the task: its failure is logged instead."""
+        """Give up waiting for the task: its failure is logged instead, unless
+        it has a done channel: its end goes there, and nowhere once that
+        channel is closed."""
         self._rt._detach(self._t)
 
     def _on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:
@@ -633,6 +679,10 @@ class _Task(ABC):
     # Whether its runner starts the call through _start_call(), so that a
     # kill before then calls it off (call_off())
     claims_start: ClassVar[bool] = False
+
+    # Whether its end comes with what the call returned or raised; a kind
+    # told only that it ended, and whether it was stopped, says not
+    tells_outcome: ClassVar[bool] = True
 
     # Whether it is placed where it runs: None while it is not, then True,
     # or the error it ended with before. Under _ACCEPTING

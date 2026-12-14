@@ -71,9 +71,12 @@ class Ending:
 
     def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
         """Whether *t* has ended, for a wait about to begin; RuntimeError for a
-        wait in *t*'s own context, or for the *outcome* of a detached task."""
+        wait in *t*'s own context, or for the *outcome* of a detached task or
+        of one whose outcome this process is not told."""
         if _in_task(t):
             raise RuntimeError(f"task {t.id} cannot wait for itself")
+        if outcome and not t.tells_outcome:
+            raise RuntimeError(f"task {t.id}'s outcome is not told in this process")
         with self._lock:
             if outcome and t.detached:
                 raise RuntimeError(f"task {t.id} is detached")
@@ -194,13 +197,15 @@ class Ending:
                 t.wakes.remove(fn)
 
     def detach(self, t: _Task) -> None:
-        """Task.detach(): nobody waits for *t*; its failure is logged."""
+        """Task.detach(): nobody waits for *t*; its failure is logged, unless
+        it has a done channel: its end goes there, and nowhere once that
+        channel is closed."""
         with self._lock:
             if t.detached:
                 return
             t.detached = True
             ended = t.ended
-        if ended:
+        if ended and t.done_chan is None:
             self._log_failure(t)
 
     # -- a task's end -------------------------------------------------------
@@ -234,6 +239,7 @@ class Ending:
         with self._lock:
             if not self._drop(t):
                 return
+            # Before ended, and never cleared: Task.state reads it so, unlocked
             t.lost, t.lost_at = True, time.monotonic()
             self._delivery.begin(t)
         try:
@@ -264,8 +270,9 @@ class Ending:
 
     def _report_end(self, t: _Task) -> None:
         """*t* has ended, or is lost: run its end hooks, mark it ended, wake its
-        waits and, if it is detached, send its TaskDone or log its failure. An
-        interrupt a wake raised, on the main thread, is raised after all that."""
+        waits, and send its TaskDone on its done channel or, if it is detached,
+        log its failure. An interrupt a wake raised, on the main thread, is
+        raised after all that."""
         wakes, detached = self._end_after_hooks(t)
         interrupt: BaseException | None = None
         for wake in wakes:
@@ -275,10 +282,10 @@ class Ending:
                 self._log_end_hook(t, e)
             except BaseException as e:
                 interrupt = interrupt or e
-        if detached and t.done_chan is None:
-            self._log_failure(t)
-        elif detached:
+        if t.done_chan is not None:
             self._delivery.send(t, _done(t))
+        elif detached:
+            self._log_failure(t)
         if interrupt is not None:
             raise interrupt
 
@@ -290,6 +297,8 @@ class Ending:
             with self._lock:
                 entries, t.wakes = t.wakes, None
                 if not entries:
+                    # Last: lost and the outcome are set before, as Task.state
+                    # reads them, unlocked
                     t.ended = True
                     return wakes, t.detached
             for entry in entries:
