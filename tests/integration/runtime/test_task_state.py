@@ -17,6 +17,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     Scope,
+    StoppedError,
     Target,
     TaskKind,
     TaskState,
@@ -122,6 +123,24 @@ class TestState:
         assert second.state is not TaskState.PENDING
         gate.send(None)
         assert first.wait(DUE) == second.wait(DUE) == 7
+
+
+def test_a_job_its_scheduler_fails_as_it_ends_has_failed(rt: Runtime) -> None:
+    """Its own stop did not end it: a StoppedError, read as a failure."""
+    gate: Chan[None] = Chan(None)
+    sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+    first = sched.spawn(held, gate)
+    first.wait_accepted(DUE)
+    queued = sched.spawn(held, gate)
+    sched.cancel()
+    try:
+        assert queued.join(DUE)
+        with pytest.raises(StoppedError):
+            queued.wait(0)
+        assert queued.state is TaskState.FAILED
+    finally:
+        gate.send(None)
+    assert first.join(DUE)
 
 
 def test_a_handle_not_told_the_outcome_reads_ended(rt: Runtime) -> None:

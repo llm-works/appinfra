@@ -243,8 +243,8 @@ class TaskKind(enum.Enum):
 
 class TaskState(enum.Enum):
     """Where a task is, as the handle read in this process knows it: not
-    placed yet, running, told to stop, or how it ended; ENDED for one whose
-    outcome this handle is not told."""
+    placed yet, running, stopping (its stop is set: told to stop, or ending),
+    or how it ended; ENDED for one whose outcome this handle is not told."""
 
     PENDING = "pending"
     RUNNING = "running"
@@ -480,11 +480,12 @@ class Task:
         """Where the task is, from this handle: a stop set through another
         process's handle of it shows here only as its end."""
         t = self._t
-        # Lost before ended: a loss is marked first, then its end reported
-        if t.lost:
-            return TaskState.LOST
-        # The outcome is set before ended is
+        # Ended first: lost and the outcome are set before it, and never
+        # cleared (Ending.lose(), Ending._end_after_hooks()), so once it reads
+        # True the reads after it are final
         if t.ended:
+            if t.lost:
+                return TaskState.LOST
             if t.stopped:
                 return TaskState.STOPPED
             if not t.tells_outcome:
@@ -492,6 +493,8 @@ class Task:
             if t.exception is not None:
                 return TaskState.FAILED
             return TaskState.SUCCEEDED
+        if t.lost:  # its end hooks still run
+            return TaskState.LOST
         if t.stop.is_set():
             return TaskState.STOPPING
         if t.acceptance is None:
@@ -512,7 +515,8 @@ class Task:
 
     def detach(self) -> None:
         """Give up waiting for the task: its failure is logged instead, unless
-        it is sent on the task's done channel."""
+        it has a done channel: its end goes there, and nowhere once that
+        channel is closed."""
         self._rt._detach(self._t)
 
     def _on_end(self, fn: Callable[[TaskDone], None]) -> Callable[[], None]:

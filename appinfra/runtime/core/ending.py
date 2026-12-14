@@ -71,9 +71,12 @@ class Ending:
 
     def _check_wait(self, t: _Task, *, outcome: bool) -> bool:
         """Whether *t* has ended, for a wait about to begin; RuntimeError for a
-        wait in *t*'s own context, or for the *outcome* of a detached task."""
+        wait in *t*'s own context, or for the *outcome* of a detached task or
+        of one whose outcome this process is not told."""
         if _in_task(t):
             raise RuntimeError(f"task {t.id} cannot wait for itself")
+        if outcome and not t.tells_outcome:
+            raise RuntimeError(f"task {t.id}'s outcome is not told in this process")
         with self._lock:
             if outcome and t.detached:
                 raise RuntimeError(f"task {t.id} is detached")
@@ -195,7 +198,8 @@ class Ending:
 
     def detach(self, t: _Task) -> None:
         """Task.detach(): nobody waits for *t*; its failure is logged, unless
-        it is sent on its done channel."""
+        it has a done channel: its end goes there, and nowhere once that
+        channel is closed."""
         with self._lock:
             if t.detached:
                 return
@@ -235,6 +239,7 @@ class Ending:
         with self._lock:
             if not self._drop(t):
                 return
+            # Before ended, and never cleared: Task.state reads it so, unlocked
             t.lost, t.lost_at = True, time.monotonic()
             self._delivery.begin(t)
         try:
@@ -292,6 +297,8 @@ class Ending:
             with self._lock:
                 entries, t.wakes = t.wakes, None
                 if not entries:
+                    # Last: lost and the outcome are set before, as Task.state
+                    # reads them, unlocked
                     t.ended = True
                     return wakes, t.detached
             for entry in entries:

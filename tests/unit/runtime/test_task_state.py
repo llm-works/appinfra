@@ -65,3 +65,19 @@ def test_the_state_is_read_from_the_record(
     fields: dict[str, Any], state: TaskState
 ) -> None:
     assert Task._of(MagicMock(), record(**fields)).state is state
+
+
+class LostBetweenReads(SimpleNamespace):
+    """A record its loss completes on just after the first read of lost or
+    ended: that read sees the task running, every later one lost and ended."""
+
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        if name in ("lost", "ended") and not super().__getattribute__("flipped"):
+            self.flipped = self.lost = self.ended = True
+        return value
+
+
+def test_a_loss_completing_between_reads_never_reads_succeeded() -> None:
+    fields = record(stop=True).__dict__ | {"flipped": False}
+    assert Task._of(MagicMock(), LostBetweenReads(**fields)).state is TaskState.LOST
