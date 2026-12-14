@@ -26,8 +26,8 @@ from ..core.args import (
     _task_name,
     _task_target,
 )
-from ..core.child import InScope
 from ..core.runtime import Runtime
+from ..core.sent import InScope
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NotRunningError
 from ..scope import Scope

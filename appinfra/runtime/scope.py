@@ -17,9 +17,10 @@ from typing_extensions import TypeVar
 
 from .chan import Chan
 from .chan.waiter import check_off_io, on_io
-from .core.child import PLAIN, InScope, SentClass, _ChildRuntime, _InChildRuntime
+from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
+from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     Spawner,
     SpawnsFor,
@@ -78,7 +79,8 @@ class Scope(Generic[T]):
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
                 __init__ is called: each field is its default until set.
-                For tasks run in another process, defined at module level.
+                For tasks run in another process, or a scope made in a
+                task of another process's, defined at module level.
 
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
@@ -119,9 +121,12 @@ class Scope(Generic[T]):
 
     def _default_name(self) -> str | None:
         """The name of a task spawned in it without one, as _hold() gives it."""
-        if self._name is not None or not isinstance(self._on, Scope):
+        on = self._on
+        if self._name is not None:
             return self._name
-        return self._on._default_name()
+        if isinstance(on, _ChildRuntime | _InChildRuntime):  # as the Scope there
+            return on._main_scope().name
+        return on._default_name() if isinstance(on, Scope) else None
 
     def _made_class(self) -> type[Task]:
         """The class of the object a spawn through it makes, as _hold() does:
@@ -139,7 +144,7 @@ class Scope(Generic[T]):
                     return Task
                 on = under
             if isinstance(on, _ChildRuntime | _InChildRuntime):  # as the Scope there
-                return on._made_class() if types else Task
+                return on._main_scope().task_type.get() if types else Task
             if not isinstance(on, Scope):
                 return Task
             scope = on
@@ -179,7 +184,8 @@ class Scope(Generic[T]):
             RuntimeError: Once the scope, or one it is nested in, is closing.
             StoppedError: Once the owner of either was stopped, or has ended.
             TypeError: As the spawner's; and for a task to run in another
-                process, if the task_type is not defined at module level. One
+                process, or any in a scope made in a task of another process's
+                scope, if the task_type is not defined at module level. One
                 that process cannot import fails the spawn there that needs it.
         """
         task = self._spawn_for(self, fn, args, name, done, target, derive_lg)

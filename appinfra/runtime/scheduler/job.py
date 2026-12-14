@@ -19,8 +19,8 @@ from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled
 from ..chan.waiter import on_io
-from ..core.child import InScope
 from ..core.ends import _noop
+from ..core.sent import InScope
 from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
 from ..stop import StopSignal

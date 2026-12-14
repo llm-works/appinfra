@@ -40,7 +40,8 @@ from ..relay import Relay
 from ..scope import Scope
 from ..stop import StopSignal
 from .args import _makes_coroutine
-from .child import PLAIN, Asker, InScope, _asking_as
+from .child import Asker, _asking_as
+from .sent import PLAIN, InScope
 from .task import (
     ProcessDetail,
     Spawner,
