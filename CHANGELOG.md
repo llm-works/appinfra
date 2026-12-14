@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `appinfra.service`, rebuilt on `appinfra.runtime`: each service is a task (`ServiceTask`), run
+  in a `Scheduler` worker by default, ready once it says so; `Services`, itself a task, keeps
+  names unique and stops a service not ready within its start timeout.
 - `Chan.post(value)`: send on an unbounded channel without waiting, from any thread or event loop,
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises
@@ -135,9 +138,9 @@ For API stability guarantees and deprecation policy, see
   its members.
 
 ### Removed
-- **Breaking:** the `appinfra.service` package: services, runners, `Manager`, channels, transports
-  and their factories. In place of its channels, `appinfra.runtime` has `Chan`, and `Correlator`
-  for request and reply over a caller's transport.
+- **Breaking:** the former `appinfra.service` package: runners, `Manager`, channels, transports
+  and their factories; the package of that name is new (see Added). In place of its channels,
+  `appinfra.runtime` has `Chan`, and `Correlator` for request and reply over a caller's transport.
 - **Breaking:** `appinfra.subprocess`: `Lazy` is `appinfra.runtime.Lazy`; `SubprocessContext`,
   `App.subprocess_context()` and `ApiConfig.etc_dir`/`config_file` are gone. A runtime process
   task stops with its `cancel()`; its logging follows a reload when started after it.
