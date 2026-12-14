@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import sys
 import threading
 import weakref
 from collections.abc import Callable, Iterator
@@ -1075,6 +1076,52 @@ def needs_a_local_class() -> type[Task]:
     return Local
 
 
+# Scopes through which a task of a Job scope is spawned, built on that scope
+SHAPES: dict[str, Callable[[Scope[Job]], Scope[Any]]] = {
+    "typed": lambda outer: outer,
+    "untyped, nested": lambda outer: Scope(outer),
+    "untyped, on a pool": lambda outer: Scope(Pool(outer, 2)),
+    "typed, on a pool": lambda outer: Scope(Pool(outer, 2), task_type=Other),
+    "untyped, on two pools": lambda outer: Scope(Pool(Pool(outer, 2), 2)),
+}
+
+
+def made_through_this_task(pooled: bool) -> tuple[str, str]:
+    """In a task of a scope: the class a scope on this_task() makes, and the
+    one it says it makes."""
+    on: Any = Pool(this_task(), 2) if pooled else this_task()
+    with Scope(on, timeout=DUE) as scope:
+        task = scope.spawn(identity, 1)
+        return type(task).__name__, scope._made_class().__name__
+
+
+@pytest.fixture
+def ghost(monkeypatch: pytest.MonkeyPatch) -> type[Task]:
+    """A Task subclass at module level in this process alone, as one defined
+    under a __main__ guard is: it pickles here, a child cannot import it."""
+    made = type("Ghost", (Task,), {"__module__": __name__})
+    monkeypatch.setattr(sys.modules[__name__], "Ghost", made, raising=False)
+    return made
+
+
+async def waits_for(go: Chan[bool]) -> int:
+    """Wait until told to go, then return 42: on the worker's async lane, so
+    its sync slot stays free."""
+    await go.arecv(DUE)
+    return 42
+
+
+def tries_a_spawn(seen: Chan[str]) -> int:
+    """Spawn one LOCAL through this_task(); send the error it raised, if any."""
+    try:
+        this_task().spawn(identity, 1, target=Target.LOCAL)
+    except TypeError as e:
+        seen.send(str(e))
+    else:
+        seen.send("spawned")
+    return 7
+
+
 class TestTaskType:
     """A scope whose tasks are of a Task subclass: the object spawn() returns
     is the one the scope holds."""
@@ -1171,6 +1218,46 @@ class TestTaskType:
             with pytest.raises(TypeError, match="define it at module level"):
                 scope.spawn(identity, 1, target=target)
             assert not scope.tasks
+
+    def test_a_class_a_worker_cannot_import_fails_only_the_spawn_there(
+        self, rt: Runtime, ghost: type[Task]
+    ) -> None:
+        """The worker, and a job of it in no scope, run on."""
+        go, seen = Chan[bool](None), Chan[str](None)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        bystander = sched.spawn(waits_for, go)
+        with Scope(sched, task_type=ghost, timeout=DUE) as scope:
+            assert scope.spawn(tries_a_spawn, seen).wait(DUE) == 7
+            assert "Ghost cannot be imported" in seen.recv(DUE)
+        go.send(True)
+        assert bystander.wait(DUE) == 42
+
+    def test_a_class_a_process_task_cannot_import_fails_only_the_spawn_there(
+        self, rt: Runtime, ghost: type[Task]
+    ) -> None:
+        seen = Chan[str](None)
+        with Scope(rt, task_type=ghost, timeout=DUE) as scope:
+            task = scope.spawn(tries_a_spawn, seen, target=Target.ISOLATED)
+            assert task.wait(DUE) == 7
+            assert "Ghost cannot be imported" in seen.recv(DUE)
+
+    @pytest.mark.parametrize("shape", list(SHAPES))
+    def test_the_class_a_child_gets_is_the_one_a_spawn_makes(
+        self, rt: Runtime, shape: str
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+            scope = SHAPES[shape](outer)
+            task = scope.spawn(identity, 1)
+            assert type(task) is scope._made_class()
+            assert task.wait(DUE) == 1
+
+    @pytest.mark.parametrize("pooled", [False, True])
+    def test_the_class_a_child_gets_through_this_task(
+        self, rt: Runtime, pooled: bool
+    ) -> None:
+        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+            made, said = outer.spawn(made_through_this_task, pooled).wait(DUE)
+            assert made == said
 
     def test_a_local_class_is_taken_for_a_task_here(self, rt: Runtime) -> None:
         local = needs_a_local_class()

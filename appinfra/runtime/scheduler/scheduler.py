@@ -26,12 +26,13 @@ from ..core.args import (
     _task_name,
     _task_target,
 )
+from ..core.child import InScope
 from ..core.runtime import Runtime
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
 from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
-from .job import STOPPED, Scoped, _Job, _JobTask
+from .job import STOPPED, _Job, _JobTask
 from .policy import DEFAULT_POLICY, Load, Policy
 from .stub import Stub
 from .worker import LOST, work
@@ -276,12 +277,10 @@ def _its_call(
     )
 
 
-def _scoped(spawner: Spawner) -> Scoped | None:
+def _scoped(spawner: Spawner) -> InScope | None:
     """The Scope a job spawned through *spawner* is in, as its worker needs
     it; TypeError if its task_type cannot be sent there."""
-    if not isinstance(spawner, Scope):
-        return None
-    return Scoped(spawner._default_name(), spawner._sent_class())
+    return spawner._in_scope() if isinstance(spawner, Scope) else None
 
 
 def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:

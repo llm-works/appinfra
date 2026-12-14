@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import pickle
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
@@ -29,23 +30,73 @@ from .args import (
 from .base import _Runtime
 from .ids import TaskIds
 from .remote import Joined, Packed, RemoteTasks, _RemoteTask, packed
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
+from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
+
+
+class SentClass:
+    """A Scope's task_type on its way to another process, restored there on
+    first use: a class that process cannot import fails only the spawn that
+    needs it. TypeError, as made, for a class that does not pickle."""
+
+    __slots__ = ("_name", "_data", "_made")
+
+    def __init__(self, made: type[Task]) -> None:
+        self._name = f"{made.__module__}.{made.__qualname__}"
+        try:
+            self._data = pickle.dumps(made)  # by reference: module and name
+        except (pickle.PicklingError, AttributeError, TypeError) as e:
+            raise TypeError(
+                f"task_type {made.__qualname__} cannot be sent to another "
+                "process: define it at module level"
+            ) from e
+        self._made: type[Task] | None = made
+
+    def __reduce__(self) -> tuple[Callable[..., SentClass], tuple[str, bytes]]:
+        """Pickled as its name and bytes: restored where it is used."""
+        return (_sent, (self._name, self._data))
+
+    @property
+    def made(self) -> type[Task] | None:
+        """The class, if this process has it yet."""
+        return self._made
+
+    def get(self) -> type[Task]:
+        """The class; TypeError if this process cannot import it."""
+        made = self._made
+        if made is None:
+            try:
+                made = self._made = pickle.loads(self._data)
+            except Exception as e:
+                raise TypeError(
+                    f"task_type {self._name} cannot be imported in this process: "
+                    "define it at module level"
+                ) from e
+        return made
+
+
+def _sent(name: str, data: bytes) -> SentClass:
+    """A SentClass as it arrives: its class not restored yet."""
+    sent = object.__new__(SentClass)
+    sent._name, sent._data, sent._made = name, data, None
+    return sent
+
+
+PLAIN = SentClass(Task)  # that of a task in no Scope, or one of Task
 
 
 class InScope(NamedTuple):
-    """The Scope a process task is in, as its child needs it: none is one of
-    no name, and of Task."""
+    """A Scope of the main process, as another process needs it: a process
+    task's child, or a Scheduler's worker. InScope(None, PLAIN) is no Scope."""
 
     name: str | None  # of a task spawned without one
-    task_type: type[Task]  # the class the Scope makes its tasks objects of
+    task_type: SentClass  # the class the Scope makes its tasks objects of
 
 
 class Asker(NamedTuple):
     """A task in a Scope of the main process, as what it spawns here asks."""
 
     task_id: int  # the main runtime's: not its own here if a Scheduler's job
-    name: str | None  # the Scope's, for a task spawned without one
-    task_type: type[Task]  # the class the Scope makes its tasks objects of
+    scope: InScope  # the Scope it is in
 
 
 # In a task in a Scope of the main process: that task
@@ -63,16 +114,6 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         yield
     finally:
         _asker.reset(token)
-
-
-def _made_as(task_type: type[Task], task: Task) -> Task:
-    """*task*'s handle as an object of *task_type*, as a Scope of the main
-    process makes it."""
-    if task_type is Task:
-        return task
-    made = object.__new__(task_type)
-    made._become(task)
-    return made
 
 
 def sched_refused() -> ValueError:
@@ -120,8 +161,9 @@ class _InChildRuntime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
-        the main runtime spawns. TypeError if its call does not pickle;
-        ValueError for SCHED with no Scheduler to place it."""
+        the main runtime spawns. TypeError if its call does not pickle, or
+        its Scope's task_type cannot be imported here; ValueError for SCHED
+        with no Scheduler to place it."""
         target = _task_target(target, self._config.default_target)
         if target is Target.SCHED and not self._sched:
             raise sched_refused()
@@ -129,13 +171,17 @@ class _InChildRuntime(_Runtime):
         # In a Scope of the main process: what it spawns is to be too
         asker = _asker.get()
         # The Scope's name and class, as the main process gives them
-        scope = self._scope if asker is None else InScope(asker.name, asker.task_type)
+        scope = self._scope if asker is None else asker.scope
         name = name or scope.name
+        # Each class got before the spawn: one that cannot be had here spawns
+        # nothing. The handle is made as a Scope of the main process makes it
         if target is Target.LOCAL:
             here = (spawner, fn, args, name, done, target, derive_lg)
             if asker is None:  # in no Scope of the main process
                 return super()._spawn_for(*here, task_id)
-            return _made_as(scope.task_type, self._spawn_joined(asker, *here))
+            made = scope.task_type.get()
+            return _spawned_as(made, lambda: self._spawn_joined(asker, *here))
+        made = scope.task_type.get()
         _check_has_result(fn)
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
@@ -143,7 +189,7 @@ class _InChildRuntime(_Runtime):
         # Spawned through a Scope of this process, the task is owned
         asker_id = None if asker is None else asker.task_id
         call = packed(fn, args, owned=spawner is not self, asker=asker_id)
-        return _made_as(scope.task_type, self._spawn_packed(spawner, call, *options))
+        return _spawned_as(made, lambda: self._spawn_packed(spawner, call, *options))
 
     def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
         """The handle of the task the main runtime spawns to make *call*."""
@@ -188,7 +234,7 @@ class _InChildRuntime(_Runtime):
         joined = Joined(self._lg, task_id, name, kind, asker.task_id)
         options = (name, done, target, derive_lg, task_id)
         try:
-            own = Asker(task_id, asker.name, asker.task_type)
+            own = Asker(task_id, asker.scope)
             task = self._spawn_known(own, spawner, fn, args, *options)
         except BaseException:
             joined.unspawned()

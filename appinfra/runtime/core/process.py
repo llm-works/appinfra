@@ -40,7 +40,7 @@ from ..relay import Relay
 from ..scope import Scope
 from ..stop import StopSignal
 from .args import _makes_coroutine
-from .child import Asker, InScope, _asking_as
+from .child import PLAIN, Asker, InScope, _asking_as
 from .task import (
     ProcessDetail,
     Spawner,
@@ -288,9 +288,8 @@ class _ProcessTask(_Task):
             _preload(ctx)
         carried = (crossing.carried(), self._derive_lg)
         scope = self.spawner()
-        in_scope = None
-        if isinstance(scope, Scope):  # its class: checked as the task was spawned
-            in_scope = InScope(scope._default_name(), scope._sent_class())
+        # Checked as the task was spawned, and made once
+        in_scope = scope._in_scope() if isinstance(scope, Scope) else None
         call = (self.id, self.name, in_scope, fn, args)
         return ctx.Process(
             target=_child,
@@ -438,12 +437,12 @@ def _child(
     read_sent()
     lg = child_lg(lg_carry[0])
     task_id, name, in_scope, fn, args = call
-    spawner.open(lg, child_io(), stop, in_scope or InScope(None, Task))
+    spawner.open(lg, child_io(), stop, in_scope or InScope(None, PLAIN))
     end = functools.partial(_end, lg, spawner)
     if _makes_coroutine(fn):
         fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)
     # In a Scope of the main process: what the call spawns here is in it too
-    asker = None if in_scope is None else Asker(task_id, *in_scope)
+    asker = None if in_scope is None else Asker(task_id, in_scope)
     with _asking_as(asker):  # the task's context is copied as it is made
         task = _ThreadTask(_task_lg(*lg_carry), end, task_id, name, fn, args, stop)
     task.bind(spawner, child_io().call_soon)

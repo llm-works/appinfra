@@ -13,14 +13,15 @@ import contextlib
 import copy
 import threading
 from collections.abc import Callable
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Protocol
 
 from ...log import Logger
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled
 from ..chan.waiter import on_io
+from ..core.child import InScope
 from ..core.ends import _noop
-from ..core.task import Task, TaskKind, _Task
+from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
 from ..stop import StopSignal
 from .policy import Lane
@@ -66,13 +67,6 @@ class Settles(Protocol):
         ...
 
 
-class Scoped(NamedTuple):
-    """The Scope a job's Task is in, as the job's worker needs it."""
-
-    name: str | None  # of a task spawned in it without one
-    task_type: type[Task]  # of the objects it makes of its tasks
-
-
 class _Job:
     """A job, from spawn() to its outcome: its worker once placed."""
 
@@ -103,7 +97,7 @@ class _Job:
         lg_suffix: str | None,
         name: str | None,
         nested: bool,
-        scope: Scoped | None,
+        scope: InScope | None,
     ) -> None:
         self.id = jid  # the scheduler's own: its Task's is task_id
         self.call = call  # its function and arguments, pickled at spawn()

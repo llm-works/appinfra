@@ -1169,7 +1169,10 @@ is of the class, as is the object the scope holds. Each process makes an object 
 fields at their defaults until a spawner in that process sets them. A child imports the class, so
 for a task of the scope that runs in another process (`SCHED`, `ISOLATED`, or any task of a
 `Scheduler`'s) the class is defined at module level: `spawn()` raises `TypeError` for one that is
-not, such as a class defined in a function, which a scope of `LOCAL` tasks takes. A nested scope's
+not, such as a class defined in a function, which a scope of `LOCAL` tasks takes. A class that
+pickles in the main process but that a child cannot import, such as one defined under
+`if __name__ == "__main__":`, is refused there instead: the `spawn()` in that child that needs it
+raises `TypeError`, and the child and its other tasks run on. A nested scope's
 tasks are of that scope's own `task_type`. The scope does not have to be closed: one left open
 holds its tasks as they run, and they stop with its owner or the runtime.
 

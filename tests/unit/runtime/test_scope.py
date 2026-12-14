@@ -163,6 +163,6 @@ class TestMadeClass:
         class Local(Task):
             pass
 
-        assert Scope(MagicMock(), task_type=Job)._sent_class() is Job
+        assert Scope(MagicMock(), task_type=Job)._in_scope().task_type.get() is Job
         with pytest.raises(TypeError, match="define it at module level"):
-            Scope(MagicMock(), task_type=Local)._sent_class()
+            Scope(MagicMock(), task_type=Local)._in_scope()
