@@ -117,6 +117,14 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         _asker.reset(token)
 
 
+def _made_for(spawner: Spawner, scope: InScope) -> type[Task]:
+    """The class of a task spawned here through *spawner*, in the main
+    process's *scope*: through a Scope made here, the one it makes, which a
+    Scope nested in another directly does not take from it."""
+    made_class = getattr(spawner, "_made_class", None)  # a Scope's
+    return scope.task_type.get() if made_class is None else made_class()
+
+
 def sched_refused() -> ValueError:
     """The refusal of a SCHED task with no Scheduler to place it."""
     return ValueError("a SCHED task needs the runtime's spawner: it has none")
@@ -180,9 +188,9 @@ class _InChildRuntime(_Runtime):
             here = (spawner, fn, args, name, done, target, derive_lg)
             if asker is None:  # in no Scope of the main process
                 return super()._spawn_for(*here, task_id)
-            made = scope.task_type.get()
+            made = _made_for(spawner, scope)
             return _spawned_as(made, lambda: self._spawn_joined(asker, *here))
-        made = scope.task_type.get()
+        made = _made_for(spawner, scope)
         _check_has_result(fn)
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
@@ -191,6 +199,13 @@ class _InChildRuntime(_Runtime):
         asker_id = None if asker is None else asker.task_id
         call = packed(fn, args, owned=spawner is not self, asker=asker_id)
         return _spawned_as(made, lambda: self._spawn_packed(spawner, call, *options))
+
+    def _made_class(self) -> type[Task]:
+        """The class the main process's Scope makes of what a task here
+        spawns: that of the Scope the task is in. TypeError if this process
+        cannot import it."""
+        asker = _asker.get()
+        return (self._scope if asker is None else asker.scope).task_type.get()
 
     def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
         """The handle of the task the main runtime spawns to make *call*."""
@@ -328,6 +343,10 @@ class _ChildRuntime:
     def _spawn_for(self, spawner: Spawner, *call: Any) -> Task:
         """_Runtime._spawn_for() on the child's runtime."""
         return self._running()._spawn_for(spawner, *call)
+
+    def _made_class(self) -> type[Task]:
+        """_InChildRuntime._made_class() of the child's runtime."""
+        return self._running()._made_class()
 
     def spawn_own(
         self,

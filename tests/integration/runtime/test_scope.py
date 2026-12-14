@@ -1083,7 +1083,18 @@ SHAPES: dict[str, Callable[[Scope[Job]], Scope[Any]]] = {
     "untyped, on a pool": lambda outer: Scope(Pool(outer, 2)),
     "typed, on a pool": lambda outer: Scope(Pool(outer, 2), task_type=Other),
     "untyped, on two pools": lambda outer: Scope(Pool(Pool(outer, 2), 2)),
+    "untyped, nested, on a pool": lambda outer: Scope(Scope(Pool(outer, 2))),
 }
+
+
+def local_scope_classes() -> tuple[str, str]:
+    """In a task of a scope: the class of what an untyped scope made here
+    spawns, directly on this_task(), and through a pool on it."""
+    with Scope(this_task(), timeout=DUE) as direct:
+        on_it = type(direct.spawn(identity, 1, target=Target.LOCAL)).__name__
+    with Scope(Pool(this_task(), 2), timeout=DUE) as pooled:
+        through = type(pooled.spawn(identity, 1, target=Target.LOCAL)).__name__
+    return on_it, through
 
 
 def made_through_this_task(pooled: bool) -> tuple[str, str]:
@@ -1260,6 +1271,18 @@ class TestTaskType:
         with Scope(rt, task_type=Job, timeout=DUE) as outer:
             made, said = outer.spawn(made_through_this_task, pooled).wait(DUE)
             assert made == said
+
+    @pytest.mark.parametrize("where", ["here", "worker", "process task"])
+    def test_a_scope_made_in_a_task_gives_the_class_it_makes(
+        self, spawning_rt: Runtime, where: str
+    ) -> None:
+        """Nested directly, its own; through a pool, the outer scope's: in
+        every process, as in this one."""
+        targets = {"here": Target.LOCAL, "worker": Target.SCHED}
+        target = targets.get(where, Target.ISOLATED)
+        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+            task = scope.spawn(local_scope_classes, target=target)
+            assert task.wait(DUE) == ("Task", "Job")
 
     def test_a_local_class_is_taken_for_a_task_here(self, rt: Runtime) -> None:
         local = needs_a_local_class()

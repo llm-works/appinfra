@@ -17,7 +17,7 @@ from typing_extensions import TypeVar
 
 from .chan import Chan
 from .chan.waiter import check_off_io, on_io
-from .core.child import PLAIN, InScope, SentClass
+from .core.child import PLAIN, InScope, SentClass, _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
 from .core.task import (
@@ -125,16 +125,25 @@ class Scope(Generic[T]):
 
     def _made_class(self) -> type[Task]:
         """The class of the object a spawn through it makes, as _hold() does:
-        for a scope of Task on a Pool, that of the scope under the pool."""
-        if self._task_type is not Task or isinstance(self._on, Scope):
-            return self._task_type
-        on: Spawner = self._on
-        while isinstance(on, Pool | TaskContext):
-            under = on._spawner
-            if under is None:  # a TaskContext made by hand
+        that of the first typed scope that types the spawn. The scope itself
+        types it, and one a Pool passes it to; one it is nested in does not."""
+        scope: Scope[Any] = self
+        types = True
+        while not (types and scope._task_type is not Task):
+            on: Spawner = scope._on
+            types = False
+            while isinstance(on, Pool | TaskContext):
+                types = types or isinstance(on, Pool)
+                under = on._spawner
+                if under is None:  # a TaskContext made by hand
+                    return Task
+                on = under
+            if isinstance(on, _ChildRuntime | _InChildRuntime):  # as the Scope there
+                return on._made_class() if types else Task
+            if not isinstance(on, Scope):
                 return Task
-            on = under
-        return on._made_class() if isinstance(on, Scope) else Task
+            scope = on
+        return scope._task_type
 
     def _in_scope(self) -> InScope:
         """The scope as a task of it that runs in another process has it: the

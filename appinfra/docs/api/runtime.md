@@ -1172,9 +1172,10 @@ for a task of the scope that runs in another process (`SCHED`, `ISOLATED`, or an
 not, such as a class defined in a function, which a scope of `LOCAL` tasks takes. A class that
 pickles in the main process but that a child cannot import, such as one defined under
 `if __name__ == "__main__":`, is refused there instead: the `spawn()` in that child that needs it
-raises `TypeError`, and the child and its other tasks run on. A nested scope's
-tasks are of that scope's own `task_type`. The scope does not have to be closed: one left open
-holds its tasks as they run, and they stop with its owner or the runtime.
+raises `TypeError`, and the child and its other tasks run on. A nested scope's tasks are of that
+scope's own `task_type`; one of `Task` hands out what a scope it reaches through a `Pool` makes,
+and plain `Task`s otherwise, in a child as in the main process. The scope does not have to be
+closed: one left open holds its tasks as they run, and they stop with its owner or the runtime.
 
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its
