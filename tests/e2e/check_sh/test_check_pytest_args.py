@@ -3,15 +3,10 @@
 
 """APPINFRA_PYTEST_ARGS reaches the test runs of check.sh (make check)."""
 
-import os
 import subprocess
-import sys
 from pathlib import Path
 
-from tests.helpers.check_sh import FIXTURE_WORKERS
-
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
+from tests.helpers.check_sh import fixture_env, run_check
 
 _CONFTEST = '''"""Options for the tests."""
 
@@ -55,37 +50,13 @@ def test_value_whole(request: pytest.FixtureRequest) -> None:
 def _check(
     project: Path, settings: dict[str, str], test: str = _TEST
 ) -> subprocess.CompletedProcess[str]:
-    """Run check.sh over a package and one scratch test, with the given settings.
-
-    The environment drops the settings a surrounding make check exports.
-    """
+    """Run check.sh over a package and one scratch test, with the given settings."""
     (project / "pkg").mkdir()
     (project / "pkg" / "__init__.py").write_text('"""A package for the check."""\n')
     (project / "tests").mkdir()
     (project / "tests" / "conftest.py").write_text(_CONFTEST)
     (project / "tests" / "test_option.py").write_text(test)
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE", "PYTEST_"))
-    }
-    env |= FIXTURE_WORKERS | {
-        "PYTHON": sys.executable,
-        "PYTHONPATH": str(REPO),
-        "APPINFRA_DEV_PROJECT_ROOT": str(project),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-        "APPINFRA_PYTEST_COVERAGE_THRESHOLD": "0",
-        **settings,
-    }
-    return subprocess.run(
-        ["bash", str(CHECK_SH)],
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    return run_check(project, fixture_env(project, **settings))
 
 
 def test_args_reach_the_test_runs(tmp_path: Path) -> None:

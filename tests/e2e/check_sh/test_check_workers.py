@@ -8,14 +8,13 @@ stages run one after another, gives each run APPINFRA_PYTEST_WORKERS instead."""
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
-MAKE_DIR = REPO / "appinfra" / "scripts" / "make"
+from tests.helpers.check_sh import CHECK_SH, MAKE_DIR, fixture_env
+
+_FIXTURE_WORKERS = ("APPINFRA_PYTEST_CHECK_WORKERS", "APPINFRA_PYTEST_COVERAGE_WORKERS")
 
 # Each pytest controller writes its suite and worker count; xdist workers have workerinput
 _CONFTEST = '''"""Suites, and the worker count of each pytest run."""
@@ -44,10 +43,7 @@ def _workers(
     project: Path, coverage: str, settings: dict[str, str], check_ci: bool = False
 ) -> dict[str, int]:
     """Run check.sh, or make check.ci when *check_ci*, over a package and one unit test;
-    return each run's worker count by suite.
-
-    The environment drops the settings a surrounding make check exports.
-    """
+    return each run's worker count by suite."""
     (project / "pkg").mkdir()
     (project / "pkg" / "__init__.py").write_text('"""A package for the check."""\n')
     (project / "tests" / "unit").mkdir(parents=True)
@@ -56,22 +52,13 @@ def _workers(
         '"""A test."""\n\n\ndef test_plain():\n    """Passes."""\n'
     )
     log = project / "workers.log"
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE", "PYTEST_"))
-        and k not in ("OMP_NUM_THREADS", "OMP_THREAD_LIMIT")
-    }
-    env |= {
-        "PYTHON": sys.executable,
-        "PYTHONPATH": str(REPO),
-        "WORKERS_LOG": str(log),
-        "APPINFRA_DEV_PROJECT_ROOT": str(project),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-        "APPINFRA_PYTEST_COVERAGE_THRESHOLD": coverage,
-        **settings,
-    }
+    env = fixture_env(
+        project, WORKERS_LOG=str(log), APPINFRA_PYTEST_COVERAGE_THRESHOLD=coverage
+    )
+    # The counts under test: not the fixture's, nor a thread limit nproc would read
+    for name in (*_FIXTURE_WORKERS, "OMP_NUM_THREADS", "OMP_THREAD_LIMIT"):
+        env.pop(name, None)
+    env |= settings
     command = ["bash", str(CHECK_SH)]
     if check_ci:
         (project / "Makefile").write_text(

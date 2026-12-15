@@ -12,17 +12,14 @@ import select
 import signal
 import struct
 import subprocess
-import sys
 import termios
 import time
 from pathlib import Path
 
 import pytest
 
-from tests.helpers.check_sh import FIXTURE_WORKERS
+from tests.helpers.check_sh import CHECK_SH, fixture_env
 
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
 HEIGHT = 12
 NARROW = 50
 DEADLINE_S = 300
@@ -49,26 +46,6 @@ def _project(root: Path) -> None:
     )
 
 
-def _env(root: Path) -> dict[str, str]:
-    """The settings for the fixture project, without those a surrounding make check exports."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE"))
-    }
-    return {
-        **env,
-        **FIXTURE_WORKERS,
-        "PYTHON": sys.executable,
-        "PYTHONPATH": str(REPO),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        "APPINFRA_DEV_PROJECT_ROOT": str(root),
-        "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-        "APPINFRA_PYTEST_COVERAGE_THRESHOLD": "0",
-        "TERM": "xterm",
-    }
-
-
 def _run_in_terminal(script: Path, root: Path, cols: int) -> str:
     """check.sh's output in a pseudo-terminal HEIGHT lines tall. Its stdin is not the terminal,
     so the terminal is not its controlling one: the size has to come from stdout."""
@@ -77,7 +54,7 @@ def _run_in_terminal(script: Path, root: Path, cols: int) -> str:
     proc = subprocess.Popen(
         ["bash", str(script), "--sequential"],
         cwd=root,
-        env=_env(root),
+        env=fixture_env(root, TERM="xterm"),
         stdin=subprocess.DEVNULL,
         stdout=terminal,
         stderr=terminal,

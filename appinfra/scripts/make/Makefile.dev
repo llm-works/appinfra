@@ -32,7 +32,9 @@
 #                             subcheck, the same run as `make examples.check`
 #                             (default: false; opt-in because it executes the
 #                             scripts, and each needs its `# ci-*` header first)
-#   APPINFRA_DEV_CQ_EXCLUDE    - Patterns to exclude from cq checks (e.g., "examples/*")
+#   APPINFRA_DEV_CHECK_INLINE_FAILURES - Print each failed check's cause below the summary
+#                             in `make check.all` too, as `make check` does (default: false)
+#   APPINFRA_DEV_CQ_EXCLUDE   - Patterns to exclude from cq checks (e.g., "examples/*")
 #                             Note: patterns cannot contain spaces (Make limitation)
 #   APPINFRA_DEV_CQ_DEAD_KEEP_DECORATORS - Space-separated decorators that register what they
 #                             decorate, so dead private code counts their definitions as used
@@ -66,6 +68,7 @@ export APPINFRA_DEV_TEST_HEALTH
 export APPINFRA_DEV_TEST_HEALTH_THRESHOLD
 export APPINFRA_DEV_TEST_HEALTH_OUTLIERS
 export APPINFRA_DEV_CHECK_EXAMPLES
+export APPINFRA_DEV_CHECK_INLINE_FAILURES
 export APPINFRA_DEV_CQ_EXCLUDE
 export APPINFRA_DEV_CQ_DEAD_KEEP_DECORATORS
 export APPINFRA_DEV_DOCSTRING_THRESHOLD
