@@ -943,7 +943,11 @@ display_failures() {
         if [ -n "$logfile" ] && [ -f "$logfile" ]; then
             local kept
             kept=$(keep_log "$logfile" "$name") && echo -e "→ Full output: ${UI_YELLOW}${kept}${UI_RESET}"
-            [ "$FAIL_FAST" = true ] && format_log_output "$logfile" "$MAX_INLINE_LINES"
+            # Without a terminal (CI, a captured run) the kept log may be out of the reader's
+            # reach: print the cause here too
+            if [ "$FAIL_FAST" = true ] || [ ! -t 1 ]; then
+                format_log_output "$logfile" "$MAX_INLINE_LINES"
+            fi
         fi
         echo ""
     done < "${STATUS_DIR}/failures"
