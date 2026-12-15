@@ -89,7 +89,7 @@ class Book:
         try:
             if run.ready.wait(0) is not None:
                 return  # past its deadline
-        except Exception:  # a settle lost on its way: not ready
+        except Exception:  # a settle lost on its way: its deadline stops it
             return
         run.ready = READY  # its own is the handle's to keep, not the book's
         if not self._is_ready(run.name):
@@ -148,7 +148,7 @@ class Book:
         while self._due:
             due, task_id = self._due[0]
             run = self._runs.get(task_id)
-            if run is None or run.ready.is_settled():
+            if run is None or (run.ready.is_settled() and not _lost(run.ready)):
                 heapq.heappop(self._due)  # over, or ready in time
             elif due > now:
                 return due
@@ -283,12 +283,23 @@ class Book:
         if task is None:
             return
         ready.settle(TimedOut(self._start_timeout))
+        name = self._runs[task_id].name
         try:
             if not isinstance(ready.wait(0), TimedOut):
                 return  # it came just before
-        except Exception:  # a settle lost on its way: not ready
-            return
-        self._lg.warning(
-            "service not ready in time", extra={"service": self._runs[task_id].name}
-        )
+        except Exception as e:  # a settle lost on its way: never ready here
+            self._lg.warning(
+                "service readiness lost", extra={"service": name, "exception": e}
+            )
+        else:
+            self._lg.warning("service not ready in time", extra={"service": name})
         task.cancel()
+
+
+def _lost(ready: Readiness) -> bool:
+    """True if *ready*, settled, was failed: a settle lost on its way."""
+    try:
+        ready.wait(0)
+    except Exception:
+        return True
+    return False
