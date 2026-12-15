@@ -82,6 +82,17 @@ def test_a_stop_of_the_services_stops_each_service(
         services.spawn(Probe(lg, "late", steps))
 
 
+@pytest.mark.parametrize("depends_on", [None, "db", ("db", 1)])
+def test_a_spawn_failing_on_its_service_leaves_no_task_behind(
+    services: Services, lg: Logger, depends_on: object
+) -> None:
+    probe = Probe(lg, "svc", Chan(None))
+    probe.depends_on = depends_on  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        services.spawn(probe)
+    assert services._services.tasks == ()
+
+
 def test_a_second_service_of_a_name_is_refused_before_its_setup(
     services: Services, lg: Logger
 ) -> None:

@@ -12,7 +12,12 @@ import pytest
 
 import appinfra.service
 from appinfra.runtime import Chan, Promise, StopSignal, TaskDone
-from appinfra.service import Config, DependencyCycleError, DuplicateServiceError
+from appinfra.service import (
+    Config,
+    DependencyCycleError,
+    DependencyError,
+    DuplicateServiceError,
+)
 from appinfra.service.manager import (
     Book,
     Message,
@@ -144,7 +149,7 @@ def spawn(
     once let go, its run starts at *now*."""
     scope.spawned(task_id)
     run = Run()
-    book.spawned(Spawned(task_id, name, depends_on, run.go, run.ready))
+    book.spawned(Spawned(task_id, name, depends_on, run.go, run.ready), now)
     if run.let_go:
         book.started(Started(task_id), now)
     return run
@@ -197,7 +202,7 @@ class TestNames:
     ) -> None:
         # Cancelled while pending: its end may come before its spawn is told
         run = Run()
-        book.spawned(Spawned(1, "svc", (), run.go, run.ready))  # not in the scope
+        book.spawned(Spawned(1, "svc", (), run.go, run.ready), 0.0)  # not in the scope
         assert not run.go.is_settled()
         assert spawn(book, scope, 2).let_go  # the name was never held
 
@@ -265,7 +270,7 @@ class TestDeadline:
         # Let go, its task may wait for a worker: the deadline is not running
         scope.spawned(1)
         run = Run()
-        book.spawned(Spawned(1, "svc", (), run.go, run.ready))
+        book.spawned(Spawned(1, "svc", (), run.go, run.ready), 0.0)
         assert run.let_go
         assert book.expire(1000.0) is None
         book.started(Started(1), 1000.0)
@@ -355,6 +360,76 @@ class TestDependsOn:
         ready(book, 3, spawn(book, scope, 3, name="db"))  # its successor
         assert api.let_go
 
+    def test_a_dependency_ending_fails_those_waiting_on_it(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        api = spawn(book, scope, 1, name="api", depends_on=("db",))
+        spawn(book, scope, 2, name="db")
+        cause = RuntimeError("setup")
+        scope.end(2)
+        book.ended(TaskDone(2, "db", None, cause))
+        assert isinstance(api.refusal, DependencyError)
+        assert api.refusal.dependency == "db"
+        assert api.refusal.__cause__ is cause
+        assert api.go.is_settled() and not api.let_go
+
+    def test_the_failure_goes_up_each_level(self, book: Book, scope: FakeScope) -> None:
+        web = spawn(book, scope, 1, name="web", depends_on=("api",))
+        api = spawn(book, scope, 2, name="api", depends_on=("db",))
+        spawn(book, scope, 3, name="db")
+        book.ended(scope.end(3))
+        assert isinstance(api.refusal, DependencyError)
+        assert web.refusal is None  # api's end is yet to come
+        book.ended(scope.end(2))  # its gate stopped it
+        assert isinstance(web.refusal, DependencyError)
+        assert web.refusal.dependency == "api"
+
+    def test_one_ready_that_ends_fails_those_still_waiting_on_it(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        api = spawn(book, scope, 1, name="api", depends_on=("db", "cache"))
+        ready(book, 2, spawn(book, scope, 2, name="db"))
+        book.ended(scope.end(2))
+        assert isinstance(api.refusal, DependencyError)
+
+    def test_a_dependency_with_a_successor_fails_none(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        api = spawn(book, scope, 1, name="api", depends_on=("db",))
+        spawn(book, scope, 2, name="db")
+        done = scope.end(2)  # its end not taken yet
+        db = spawn(book, scope, 3, name="db")  # the name is free: a successor
+        book.ended(done)
+        assert api.refusal is None
+        ready(book, 3, db)
+        assert api.let_go
+
+    def test_one_held_past_the_start_timeout_is_logged_once(
+        self, scope: FakeScope
+    ) -> None:
+        lg = MagicMock()
+        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        api = spawn(book, scope, 1, now=100.0, name="api", depends_on=("db", "cache"))
+        ready(book, 2, spawn(book, scope, 2, now=100.0, name="cache"))
+        assert book.expire(105.0) == 110.0
+        lg.warning.assert_not_called()
+        assert book.expire(110.0) is None
+        lg.warning.assert_called_once_with(
+            "service waiting on its dependencies",
+            extra={"service": "api", "waiting_on": ["db"]},
+        )
+        book.expire(1000.0)
+        lg.warning.assert_called_once()
+        assert not api.go.is_settled()  # it waits on
+
+    def test_one_let_go_in_time_is_not_logged(self, scope: FakeScope) -> None:
+        lg = MagicMock()
+        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        spawn(book, scope, 1, name="api", depends_on=("db",))
+        ready(book, 2, spawn(book, scope, 2, name="db"))
+        book.expire(1000.0)
+        lg.warning.assert_not_called()
+
     def test_a_held_run_that_ended_is_dropped(
         self, book: Book, scope: FakeScope
     ) -> None:
@@ -370,15 +445,16 @@ class TestCycle:
         self, book: Book, scope: FakeScope
     ) -> None:
         a = spawn(book, scope, 1, name="a", depends_on=("b",))
-        spawn(book, scope, 2, name="b", depends_on=("c",))
+        b = spawn(book, scope, 2, name="b", depends_on=("c",))
         c = spawn(book, scope, 3, name="c", depends_on=("a",))
         assert isinstance(c.refusal, DependencyCycleError)
         assert c.refusal.cycle == ["c", "a", "b", "c"]
         assert c.go.is_settled() and not c.let_go
-        assert not a.go.is_settled()  # it waits on, for a c that may come
-        book.ended(scope.end(3))
-        ready(book, 4, spawn(book, scope, 4, name="c"))
-        assert not a.go.is_settled()  # b, let go, has yet to be ready
+        assert isinstance(b.refusal, DependencyError)  # it waited on c
+        assert b.refusal.__cause__ is c.refusal
+        assert a.refusal is None  # b's end is yet to come
+        book.ended(scope.end(2))
+        assert isinstance(a.refusal, DependencyError)
 
     def test_a_service_depending_on_itself_is_refused(
         self, book: Book, scope: FakeScope
@@ -526,6 +602,7 @@ def test_the_package_exports_its_api() -> None:
         "AsyncService",
         "Config",
         "DependencyCycleError",
+        "DependencyError",
         "DuplicateServiceError",
         "Error",
         "NotReadyError",

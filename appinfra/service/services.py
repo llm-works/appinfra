@@ -19,7 +19,7 @@ from ..runtime import (
 )
 from .base import Service
 from .config import Config
-from .manager import Message, Spawned, manage
+from .manager import Message, Readiness, Spawned, manage
 from .task import ServiceTask, spawn
 
 
@@ -70,18 +70,32 @@ class Services(Task):
 
         Raises:
             RuntimeError: Once the Services has stopped.
+            TypeError: If its depends_on is not a sequence of names.
         """
+        depends_on = _depends_on(service)  # before the spawn: may raise
         go: Promise[None] = Promise()
+        ready: Readiness = Promise()
         gate = After(self._services, go)
-        task = spawn(gate, service, self._target, self._inbox, self._ends)
-        depends_on = tuple(service.depends_on)
-        msg = Spawned(task.id, service.name, depends_on, go, task._readiness_of())
+        task = spawn(gate, service, ready, self._target, self._inbox, self._ends)
+        msg = Spawned(task.id, service.name, depends_on, go, ready)
         try:
             self._inbox.post(msg)
         except ChanClosedError:  # the manager is stopping the services
             task.cancel()
             raise RuntimeError("the Services has stopped") from None
         return task
+
+
+def _depends_on(service: Service) -> tuple[str, ...]:
+    """*service*'s depends_on, checked: TypeError unless a sequence of names."""
+    depends_on = service.depends_on
+    if isinstance(depends_on, str | bytes):
+        raise TypeError(f"depends_on must be a sequence of names, not {depends_on!r}")
+    names = tuple(depends_on)
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"depends_on must hold names (str), got {name!r}")
+    return names
 
 
 def _manage(

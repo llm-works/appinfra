@@ -24,11 +24,12 @@ from appinfra.runtime import (
 from appinfra.service import (
     Config,
     DependencyCycleError,
+    DependencyError,
     NotReadyError,
     Services,
 )
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, AsyncTier, Tier
+from tests.helpers.service import DUE, AsyncTier, Probe, Tier
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -78,11 +79,12 @@ def test_each_starts_once_those_it_depends_on_are_ready_and_stops_before_them(
     assert recv_all(steps, 3) == ["web finalize", "api finalize", "db finalize"]
 
 
+@pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
 @pytest.mark.parametrize("kind", [Tier, AsyncTier])
-def test_on_scheduler_workers_readiness_is_told_across_processes(
-    rt: Runtime, lg: Logger, kind: type[Tier] | type[AsyncTier]
+def test_in_other_processes_readiness_is_told_across(
+    rt: Runtime, lg: Logger, kind: type[Tier] | type[AsyncTier], target: Target
 ) -> None:
-    services = Services.start(rt, Config(stop_timeout=DUE))
+    services = Services.start(rt, Config(stop_timeout=DUE, target=target))
     steps: Chan[str] = Chan(None)
     api = services.spawn(kind(lg, "api", steps, depends_on=("db",)))
     services.spawn(kind(lg, "db", steps))
@@ -118,8 +120,23 @@ def test_the_service_closing_a_cycle_is_refused_before_its_setup(
     assert raised.value.cycle == ["b", "a", "b"]
     with pytest.raises(StoppedError):  # stopped before it started
         b.wait(DUE)
-    assert a.state is TaskState.PENDING  # it waits on, for a b that may come
+    with pytest.raises(DependencyError):  # it waited on b
+        a.wait_ready(DUE)
     assert len(steps) == 0
+
+
+def test_a_dependency_failing_its_setup_fails_its_dependent(
+    local: Services, lg: Logger
+) -> None:
+    steps: Chan[str] = Chan(None)
+    api = local.spawn(Tier(lg, "api", steps, depends_on=("db",)))
+    local.spawn(Probe(lg, "db", steps, setup_error=RuntimeError("no disk")))
+    with pytest.raises(DependencyError) as raised:
+        api.wait_ready(DUE)
+    assert raised.value.dependency == "db"
+    with pytest.raises(StoppedError):  # stopped before it started
+        api.wait(DUE)
+    assert recv_all(steps, 1) == ["setup"]  # db's; api ran nothing
 
 
 def test_one_waiting_at_the_stop_ends_without_its_setup(

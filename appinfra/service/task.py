@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from ..runtime import (
+    After,
     Chan,
     ChanRecv,
     Promise,
-    Spawner,
     StopSignal,
     Target,
     Task,
@@ -55,6 +55,8 @@ class ServiceTask(Task):
                 before it starts.
             DependencyCycleError: Its depends_on closed a cycle: its task is
                 stopped before it starts.
+            DependencyError: A service it depends on ended, or was refused,
+                while it waited: its task is stopped before it starts.
             TimeoutError: If it is not ready after *timeout*.
             StoppedError: If *stop* is set meanwhile.
             TypeError: If it is not a service's task.
@@ -110,19 +112,19 @@ class ServiceTask(Task):
 
 
 def spawn(
-    spawner: Spawner,
+    gate: After,
     service: Service,
+    ready: Readiness,
     target: Target,
     inbox: Chan[Message],
     done: Chan[TaskDone],
 ) -> ServiceTask:
-    """Spawn *service*'s task through *spawner*, in front of a Scope of
-    ServiceTask; its run tells the manager on *inbox*, its end is sent on
-    *done*."""
-    ready: Readiness = Promise()
+    """Spawn *service*'s task through *gate*, which holds it in front of a
+    Scope of ServiceTask, with *ready* its readiness; its run tells the
+    manager on *inbox*, its end is sent on *done*."""
     job = run_async if isinstance(service, AsyncService) else run_sync
     call = (job, service, [ready], inbox)
-    task = spawner.spawn(*call, name=service.name, target=target, done=done)
+    task = gate.spawn(*call, name=service.name, target=target, done=done)
     assert isinstance(task, ServiceTask), "spawned in a Scope of ServiceTask"
     task._ready = ready
     return task

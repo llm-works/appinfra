@@ -7,6 +7,7 @@ from .base import AsyncService, ScheduledService, Service
 from .config import Config
 from .errors import (
     DependencyCycleError,
+    DependencyError,
     DuplicateServiceError,
     Error,
     NotReadyError,
@@ -20,6 +21,7 @@ __all__ = [
     "AsyncService",
     "Config",
     "DependencyCycleError",
+    "DependencyError",
     "DuplicateServiceError",
     "Error",
     "NotReadyError",

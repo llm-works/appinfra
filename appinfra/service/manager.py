@@ -34,7 +34,7 @@ from ..runtime import (
     select,
 )
 from .config import Config
-from .errors import DependencyCycleError, DuplicateServiceError
+from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,8 @@ class TimedOut:
     timeout: float
 
 
-# A run's readiness: None once the service is ready, else TimedOut
+# A run's readiness: None once the service is ready; else TimedOut, or failed
+# with a refusal error
 Readiness = Promise[TimedOut | None]
 
 
@@ -103,10 +104,13 @@ class Book:
         # A heap of (deadline, task id, readiness): the task id is unique, so
         # a readiness is never compared
         self._due: list[tuple[float, int, Readiness]] = []
+        # A heap of (time, task id): when a run still held is logged
+        self._held: list[tuple[float, int]] = []
 
-    def spawned(self, msg: Spawned) -> None:
+    def spawned(self, msg: Spawned, now: float) -> None:
         """Take *msg*'s task under its name, held until what it depends on is
-        ready; or refuse it: the name is held, or it closes a cycle."""
+        ready, and logged if still held a start timeout from *now*; or refuse
+        it: the name is held, or it closes a cycle."""
         if self._scope.task(msg.task_id) is None:
             return  # it has ended: cancelled while pending, say
         if self._holder(msg.name) is not None:
@@ -116,12 +120,16 @@ class Book:
         if cycle is not None:
             error = DependencyCycleError(cycle)
             self._refuse(msg, error, "service dependency cycle")
+            self._fail_waiting(msg.name, error)
             return
         self._names[msg.name] = msg.task_id
-        self._runs[msg.task_id] = _Run(msg.name, msg.depends_on, msg.ready, msg.go)
+        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go)
+        self._runs[msg.task_id] = run
         for name in msg.depends_on:
             self._waiting.setdefault(name, set()).add(msg.task_id)
         self._release(msg.task_id)
+        if run.go is not None:
+            heapq.heappush(self._held, (now + self._start_timeout, msg.task_id))
 
     def started(self, msg: Started, now: float) -> None:
         """The run of *msg* has begun: its start deadline runs from *now*."""
@@ -145,18 +153,26 @@ class Book:
             self._release(task_id)
 
     def ended(self, done: TaskDone) -> None:
-        """The task of *done* has ended: its name is free."""
+        """The task of *done* has ended: its name is free, and the runs held
+        for it fail, unless a successor holds the name by now."""
         if done.overdue is not None:
             return  # a lost task's second end: the first one counted
         run = self._runs.pop(done.task_id, None)
         if run is None:
             return
-        if self._names.get(run.name) == done.task_id:
-            del self._names[run.name]
         if run.go is not None:
             self._unhold(done.task_id, run)
+        if self._names.get(run.name) == done.task_id:
+            del self._names[run.name]
+            self._fail_waiting(run.name, done.error)
 
     def expire(self, now: float) -> float | None:
+        """Stop each run not ready by its deadline, and log each held past its
+        start timeout; the next time due, if any."""
+        dues = (self._stop_late(now), self._log_held(now))
+        return min((due for due in dues if due is not None), default=None)
+
+    def _stop_late(self, now: float) -> float | None:
         """Stop each run not ready by its deadline; the next deadline, if any."""
         while self._due:
             due, task_id, ready = self._due[0]
@@ -211,6 +227,42 @@ class Book:
             return
         self._unhold(task_id, run)
         go.settle(None)
+
+    def _log_held(self, now: float) -> float | None:
+        """Log, once, each run still held past its time; the next time, if any."""
+        while self._held:
+            due, task_id = self._held[0]
+            run = self._runs.get(task_id)
+            if run is None or run.go is None:
+                heapq.heappop(self._held)  # ended, or let go
+            elif due > now:
+                return due
+            else:
+                heapq.heappop(self._held)
+                waiting_on = [n for n in run.depends_on if not self._is_ready(n)]
+                self._lg.warning(
+                    "service waiting on its dependencies",
+                    extra={"service": run.name, "waiting_on": waiting_on},
+                )
+        return None
+
+    def _fail_waiting(self, name: str, cause: BaseException | None) -> None:
+        """Stop each run held for *name* before it starts: that one ended, or
+        was refused, and *cause* tells how."""
+        for task_id in sorted(self._waiting.get(name, ())):
+            run = self._runs[task_id]
+            go = run.go
+            if go is None:  # let go meanwhile: never, while it waits
+                continue
+            error = DependencyError(run.name, name)
+            error.__cause__ = cause
+            self._lg.warning(
+                "service dependency ended",
+                extra={"service": run.name, "dependency": name, "exception": error},
+            )
+            self._unhold(task_id, run)
+            run.ready.fail(error)
+            go.fail(error)  # its gate stops the task
 
     def _unhold(self, task_id: int, run: _Run) -> None:
         """*task_id*'s run waits no more."""
@@ -336,7 +388,7 @@ def _take(
 def _take_message(book: Book, msg: Message, now: float) -> None:
     """Take a spawn, a start or a readiness into *book*."""
     if isinstance(msg, Spawned):
-        book.spawned(msg)
+        book.spawned(msg, now)
     elif isinstance(msg, Started):
         book.started(msg, now)
     else:
