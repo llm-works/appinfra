@@ -33,7 +33,7 @@ from appinfra.service import (
 )
 from appinfra.service.task import _READY
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn
+from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -157,6 +157,23 @@ def test_a_wait_on_a_service_queued_at_the_stop_ends(lg: Logger) -> None:
         assert services.cancel().join(DUE)
         with pytest.raises(NotReadyError):
             waiting.wait(DUE)
+
+
+def test_a_sync_service_past_the_workers_slots_starts_as_one_frees(
+    lg: Logger,
+) -> None:
+    # One worker, one sync slot: the second waits for it, not refused
+    with Runtime(lg, spawner=one_worker) as rt:
+        services = Services.start(rt, Config(stop_timeout=DUE))
+        steps: Chan[str] = Chan(None)
+        first = services.spawn(Tier(lg, "first", steps))
+        first.wait_ready(DUE)
+        queued = services.spawn(Tier(lg, "queued", steps))
+        assert recv_all(steps, 2) == ["first setup", "first run"]
+        first.cancel()
+        queued.wait_ready(DUE)
+        assert recv_all(steps, 3) == ["first finalize", "queued setup", "queued run"]
+        assert services.cancel().join(DUE)
 
 
 def test_a_service_ignoring_the_stop_is_killed_after_the_stop_timeout(
