@@ -253,7 +253,7 @@ if __name__ == "__main__":
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop, without `stop=`: a loop task's own stop cancels it at the `await`; with a *timeout* of 0 it answers at once |
 | `t.wait_accepted(timeout=None, stop=None)` | block until the task is placed where it runs; raises `TimeoutError` if it is not after *timeout*, and what the task ended with if it ended before. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.accepted` | the same in a coroutine, on any event loop |
-| `with t.ended() as end` | `end`, a `Promise` settled with the task's `TaskDone`, the one a `done=` channel gets, for a [select](#select) of the end with other waits; it is no longer settled past the block |
+| `with t.ended() as end` | `end`, a `Promise` settled with the task's `TaskDone`, the one a `done=` channel gets, for a [select](#select) of the end with other waits; one the task has not ended by the block's end fails with `ChanClosedError` |
 | `t.cancel()` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; returns the task |
 | `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; one whose function was not called yet ends as stopped. Returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()`, `flush()` or `shutdown()`: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
@@ -323,7 +323,8 @@ if not t.cancel().join(5.0):
 is the spawner's alone, fixed at the spawn. Its `Promise` is made in the caller's process, so
 `select()` takes it, and it is settled with the end as a `done=` channel gets it, the first one
 for a lost task: `select()` returns, and the `TaskDone` carries the error rather than raising it.
-Each block makes its own, and leaving it unregisters it:
+Each block makes its own, and leaving it unregisters it: one not settled by then fails with
+`ChanClosedError`, so a wait on it past the block raises rather than hangs:
 
 ```python
 with t.ended() as end:

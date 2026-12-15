@@ -65,6 +65,7 @@ class ServiceTask(Task):
                     f"service {name} not ready after {timeout}s"
                 ) from None
         self._raise_unless_ready(ready)
+        self._ready = _READY  # its own, settled, is let go
 
     async def await_ready(self) -> None:
         """wait_ready() in a coroutine, without a timeout."""
@@ -72,6 +73,7 @@ class ServiceTask(Task):
         with self.ended() as end:
             await aselect(ChanRecv(ready), ChanRecv(end))
         self._raise_unless_ready(ready)
+        self._ready = _READY  # its own, settled, is let go
 
     def _readiness_of(self) -> Readiness:
         """Its readiness; TypeError for a task that is not a service's."""
@@ -84,10 +86,9 @@ class ServiceTask(Task):
         not be: its start timeout, or how its task ended first."""
         if not ready.is_settled():
             self._raise_not_ready()
-        timeout = ready.wait(0)
-        if timeout is not None:
-            raise StartTimeoutError(self._service_name(), timeout)
-        self._ready = _READY  # its own, settled, is let go
+        timed_out = ready.wait(0)
+        if timed_out is not None:
+            raise StartTimeoutError(self._service_name(), timed_out.timeout)
 
     def _raise_not_ready(self) -> None:
         """Raise why the task, ended, never was ready: its refusal as it is,
@@ -110,15 +111,15 @@ def spawn(
     scope: Scope[ServiceTask],
     service: Service,
     target: Target,
-    requests: Chan[Join],
+    joins: Chan[Join],
     done: Chan[TaskDone],
 ) -> ServiceTask:
-    """Spawn *service*'s task in *scope*, joining the manager on *requests*,
+    """Spawn *service*'s task in *scope*, joining the manager on *joins*,
     its end sent on *done*."""
     ready: Readiness = Promise()
     job = run_async if isinstance(service, AsyncService) else run_sync
     task = scope.spawn(
-        job, service, [ready], requests, name=service.name, target=target, done=done
+        job, service, [ready], joins, name=service.name, target=target, done=done
     )
     task._ready = ready
     return task

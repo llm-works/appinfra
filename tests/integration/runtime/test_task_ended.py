@@ -161,9 +161,20 @@ class TestTheBlock:
         with task.ended() as end:
             pass
         assert not task._t.wakes  # nothing of the wait is left on the task
+        with pytest.raises(ChanClosedError):  # a wait past the block: not a hang
+            end.wait(0)
         gate.close()
-        task.join(DUE)
-        assert not end.is_settled()
+        assert task.join(DUE)
+        with pytest.raises(ChanClosedError):  # the end came too late for it
+            end.wait(0)
+
+    def test_an_end_within_it_is_kept_past_it(self, rt: Runtime) -> None:
+        gate: Chan[None] = Chan(0, process=False)
+        task = rt.spawn(gated, gate)
+        with task.ended() as end:
+            gate.close()
+            end.wait(DUE)
+        assert end.wait(0).result == 7
 
     def test_leaving_it_on_an_error_unregisters_the_end(self, rt: Runtime) -> None:
         gate: Chan[None] = Chan(0, process=False)
@@ -172,7 +183,7 @@ class TestTheBlock:
             end.wait(0)
         assert not task._t.wakes
         gate.close()
-        task.join(DUE)
+        assert task.join(DUE)
 
     def test_each_block_has_its_own_promise(self, rt: Runtime) -> None:
         gate: Chan[None] = Chan(0, process=False)

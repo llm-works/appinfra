@@ -22,11 +22,11 @@ from .manager import Join, Readiness
 Handoff = list[Readiness]
 
 
-def run_sync(service: Service, ready: Handoff, requests: Chan[Join]) -> Any:
+def run_sync(service: Service, ready: Handoff, joins: Chan[Join]) -> Any:
     """The lifecycle on a thread; returns what run() returned."""
     me = this_task()
     with _joining():
-        requests.call(_join(service, ready), stop=me.stop)
+        joins.call(_join(service, ready), stop=me.stop)
     _begin(service, ready)
     with _setting_up(service):
         service.setup()
@@ -38,10 +38,10 @@ def run_sync(service: Service, ready: Handoff, requests: Chan[Join]) -> Any:
             service.finalize()
 
 
-async def run_async(service: AsyncService, ready: Handoff, requests: Chan[Join]) -> Any:
+async def run_async(service: AsyncService, ready: Handoff, joins: Chan[Join]) -> Any:
     """The lifecycle on an event loop; returns what run() returned."""
     with _joining():
-        await requests.acall(_join(service, ready))
+        await joins.acall(_join(service, ready))
     _begin(service, ready)
     with _setting_up(service):
         await service.setup()

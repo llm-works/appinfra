@@ -14,7 +14,7 @@ import pytest
 import appinfra.service
 from appinfra.runtime import Chan, ChanReply, Promise, TaskDone
 from appinfra.service import DuplicateServiceError
-from appinfra.service.manager import Book, Join, Readiness, _take
+from appinfra.service.manager import Book, Join, Readiness, TimedOut, _take
 
 
 class FakeScope:
@@ -123,7 +123,7 @@ class TestDeadline:
         assert book.expire(109.9) == 110.0
         scope.tasks[1].cancel.assert_not_called()
         assert book.expire(110.0) is None
-        assert run.ready.wait(0) == 10.0  # the start timeout it missed
+        assert run.ready.wait(0) == TimedOut(10.0)  # the start timeout it missed
         scope.tasks[1].cancel.assert_called_once()
 
     def test_one_ready_in_time_runs_on(self, book: Book, scope: FakeScope) -> None:
@@ -149,7 +149,7 @@ class TestDeadline:
         run = join(book, scope, 1, now=100.0)
         book.expire(110.0)
         run.ready.settle(None)  # announced as its stop came
-        assert run.ready.wait(0) == 10.0
+        assert run.ready.wait(0) == TimedOut(10.0)
 
     def test_an_ended_run_is_not_stopped(self, book: Book, scope: FakeScope) -> None:
         run = join(book, scope, 1, now=100.0)
@@ -170,10 +170,10 @@ class TestLoop:
     ) -> None:
         # A task cancelled while its Join waits for the reply: the Join is
         # buffered, then the task ends and its TaskDone comes on the ends
-        requests: Chan[Join] = Chan(None)
+        joins: Chan[Join] = Chan(None)
         scope.spawned(1)
-        requests.send(Join(1, "svc", Promise(), ChanReply()))
-        _take(book, scope.end(1), requests, 0.0)  # the end, chosen first by select
+        joins.send(Join(1, "svc", Promise(), ChanReply()))
+        _take(book, scope.end(1), joins, 0.0)  # the end, chosen first by select
         assert join(book, scope, 2).reply.outcome is None  # the name is free
 
 

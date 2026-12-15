@@ -25,7 +25,7 @@ class Services(Task):
     """
 
     # Set on the handle as it is started
-    _requests: Chan[Join]
+    _joins: Chan[Join]
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]
     _target: Target
@@ -35,19 +35,19 @@ class Services(Task):
         """Start the manager task on *spawner*, a Runtime as a rule. The
         manager runs through it as the services do: a Pool gives it one of
         its slots while it runs, so a pool of N runs at most N-1 services."""
-        requests: Chan[Join] = Chan(None)
+        joins: Chan[Join] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
         services = Scope(spawner, task_type=ServiceTask, timeout=config.stop_timeout)
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
-            requests,
+            joins,
             ends,
             services,
             config.start_timeout,
             name="services",
             target=Target.LOCAL,
         )
-        manager._requests, manager._ends = requests, ends
+        manager._joins, manager._ends = joins, ends
         manager._services, manager._target = services, config.target
         return manager
 
@@ -57,15 +57,15 @@ class Services(Task):
         Raises:
             RuntimeError: Once the Services has stopped.
         """
-        return spawn(self._services, service, self._target, self._requests, self._ends)
+        return spawn(self._services, service, self._target, self._joins, self._ends)
 
 
 def _manage(
-    requests: Chan[Join],
+    joins: Chan[Join],
     ends: Chan[TaskDone],
     services: Scope[ServiceTask],
     start_timeout: float,
 ) -> None:
     """The manager task's function."""
     me = this_task()
-    manage(me.lg, requests, ends, services, start_timeout, me.stop)
+    manage(me.lg, joins, ends, services, start_timeout, me.stop)

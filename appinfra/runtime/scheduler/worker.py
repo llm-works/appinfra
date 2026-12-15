@@ -55,7 +55,7 @@ class Job:
         return call
 
 
-# A job's call, once taken
+# A job's call once taken, or kept by a settled job's handle
 _NO_CALL = Pickled(b"", ())
 
 

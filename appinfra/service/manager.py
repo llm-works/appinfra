@@ -32,9 +32,16 @@ from ..runtime import (
 )
 from .errors import DuplicateServiceError
 
-# A run's readiness: None once the service is ready, or the start timeout, in
-# seconds, it was not ready within
-Readiness = Promise[float | None]
+
+@dataclass(frozen=True)
+class TimedOut:
+    """A run not ready within its start timeout, *timeout* seconds."""
+
+    timeout: float
+
+
+# A run's readiness: None once the service is ready, else TimedOut
+Readiness = Promise[TimedOut | None]
 
 
 @dataclass(frozen=True)
@@ -96,8 +103,8 @@ class Book:
 
     def _expire(self, task_id: int, ready: Readiness) -> None:
         """Stop the run of *task_id*, unless its ready() settles *ready* first."""
-        ready.settle(self._start_timeout)
-        if ready.wait(0) is None:
+        ready.settle(TimedOut(self._start_timeout))
+        if not isinstance(ready.wait(0), TimedOut):
             return  # it came just before
         name = self._runs[task_id]
         self._lg.warning("service not ready in time", extra={"service": name})
@@ -108,28 +115,28 @@ class Book:
 
 def manage(
     lg: Logger,
-    requests: Chan[Join],
+    joins: Chan[Join],
     ends: Chan[TaskDone],
     scope: Scope[Any],
     start_timeout: float,
     stop: StopSignal,
 ) -> None:
-    """Serve *requests* and *ends* until *stop*, then stop the services: the
+    """Serve *joins* and *ends* until *stop*, then stop the services: the
     scope's close waits up to its timeout, then kills what is left."""
     book = Book(lg, scope, start_timeout)
     with scope:
         try:
-            _serve(book, requests, ends, stop)
+            _serve(book, joins, ends, stop)
         finally:
-            requests.close()
-            _drain(requests)
+            joins.close()
+            _drain(joins)
 
 
 def _serve(
-    book: Book, requests: Chan[Join], ends: Chan[TaskDone], stop: StopSignal
+    book: Book, joins: Chan[Join], ends: Chan[TaskDone], stop: StopSignal
 ) -> None:
     """Take joins and ends, and stop runs past their deadline, until *stop*."""
-    cases = (ChanRecv(requests), ChanRecv(ends))
+    cases = (ChanRecv(joins), ChanRecv(ends))
     while True:
         now = time.monotonic()
         due = book.expire(now)
@@ -140,17 +147,17 @@ def _serve(
             continue
         except StoppedError:
             return
-        _take(book, value, requests, time.monotonic())
+        _take(book, value, joins, time.monotonic())
 
 
-def _take(book: Book, value: Join | TaskDone, requests: Chan[Join], now: float) -> None:
+def _take(book: Book, value: Join | TaskDone, joins: Chan[Join], now: float) -> None:
     """Take *value*, a join or an end, into *book*. Before an end, the joins
     buffered by then: its task's is among them, as the task sent it before it
     ended."""
     if isinstance(value, TaskDone):
         while True:
             try:
-                book.join(requests.recv(timeout=0), now)
+                book.join(joins.recv(timeout=0), now)
             except TimeoutError:
                 break
         book.ended(value)
@@ -158,11 +165,11 @@ def _take(book: Book, value: Join | TaskDone, requests: Chan[Join], now: float) 
         book.join(value, now)
 
 
-def _drain(requests: Chan[Join]) -> None:
-    """Refuse the joins *requests*, closed, still holds: the Services is stopping."""
+def _drain(joins: Chan[Join]) -> None:
+    """Refuse the Joins *joins*, closed, still holds: the Services is stopping."""
     while True:
         try:
-            join = requests.recv(timeout=0)
+            join = joins.recv(timeout=0)
         except ChanClosedError:
             return
         join.reply.fail(StoppedError("services stopped"))
