@@ -116,7 +116,8 @@ class _Running:
     def _waits(self, jid: int, waits: bool) -> None:
         """Tell the scheduler that job *jid* waits for a task it spawned, or
         no longer does; from any thread, without waiting."""
-        self._events._offer((WAITS, jid, waits))
+        with contextlib.suppress(ClosedError):  # the scheduler has gone
+            self._events.post((WAITS, jid, waits))
 
     def follow(self, jid: int, task: Task) -> None:
         """Report how job *jid*'s *task* ended after all, should it be lost."""

@@ -52,13 +52,13 @@ class _Reports:
     def settle(self, result: Any, error: BaseException | None) -> None:
         """Send the outcome; one that does not cross goes as an error."""
         try:
-            self._back._offer((OUTCOME, self._jid, result, error))
+            self._back.post((OUTCOME, self._jid, result, error))
         except ClosedError:  # its caller has ended it already
             pass
         except Exception as e:
             why = RuntimeError(f"the task's outcome does not cross to its caller: {e}")
             with contextlib.suppress(Exception):
-                self._back._offer((OUTCOME, self._jid, None, why))
+                self._back.post((OUTCOME, self._jid, None, why))
 
     def begin(self) -> bool:
         """Settles.begin(): always; a stop comes here as an event."""
@@ -67,7 +67,7 @@ class _Reports:
     def accept(self) -> None:
         """Tell the caller's process that a worker has the job."""
         with contextlib.suppress(ClosedError):  # its caller has ended it already
-            self._back._offer((ACCEPTED, self._jid))
+            self._back.post((ACCEPTED, self._jid))
 
 
 def serve(
@@ -106,7 +106,7 @@ def serve(
 
 def _report(chan: Chan[Any], value: Any) -> None:
     with contextlib.suppress(Exception):  # its caller is gone, or going
-        chan._offer(value)
+        chan.post(value)
 
 
 class Workers:
@@ -250,8 +250,9 @@ class Stub:
             self._submit(remote, handles, event[1])
         elif event[0] == DOWN:  # spawn() refuses from here on
             self.down = True
-        else:
-            remote._offer(event)
+        else:  # its process gone, the event is dropped: ended() ends the pump
+            with contextlib.suppress(ClosedError):
+                remote.post(event)
 
     def _submit(
         self, remote: Chan[Any], handles: dict[int, Settles], job: _Job

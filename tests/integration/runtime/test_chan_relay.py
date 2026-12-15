@@ -44,8 +44,9 @@ class Path:
 
     def proxy(self, chan: Chan[Any]) -> _ChanProxy[Any]:
         """*chan*, homed at the home, as the user has it."""
-        between = self.far.proxy(self.home.home.register(chan))
-        return self.user.proxy(self.near.home.register(between))
+        bounded = chan._bounded()
+        between = self.far.proxy(self.home.home.register(chan), bounded)
+        return self.user.proxy(self.near.home.register(between), bounded)
 
 
 @pytest.fixture
@@ -164,6 +165,33 @@ class TestCalls:
             return not path.home.home._objects
 
         assert wait_until(released)
+
+
+class TestPost:
+    @pytest.mark.parametrize("capacity", [None, 0, 2])
+    def test_a_proxy_handed_on_is_bounded_as_its_chan(
+        self, path: Path, capacity: int | None
+    ) -> None:
+        """Through the codecs, as a value sent on: the process between holds
+        a proxy, which crosses to the user as a Chan homed there."""
+        chan: Chan[int] = Chan(capacity)
+        between = path.far.decode(path.home.encode(chan))
+        user = path.user.decode(path.near.encode(between))
+        assert user._bounded() is chan._bounded()  # Private
+
+    def test_a_post_reaches_the_home_through_the_process_between(
+        self, path: Path
+    ) -> None:
+        chan: Chan[int] = Chan(None)
+        proxy = path.user.decode(
+            path.near.encode(path.far.decode(path.home.encode(chan)))
+        )
+
+        async def posts() -> None:
+            proxy.post(1)
+
+        asyncio.run(posts())
+        assert chan.recv(timeout=DUE) == 1
 
 
 class TestEnds:

@@ -102,9 +102,10 @@ class Endpoint:
             self.home.close()
             raise
 
-    def proxy(self, object_id: int) -> Any:
-        """The proxy of *object_id*, homed on the other side: one per object."""
-        return self._codec._proxy(object_id)
+    def proxy(self, object_id: int, bounded: bool) -> Any:
+        """The proxy of *object_id*, homed on the other side: one per object,
+        a Chan with a capacity if *bounded*."""
+        return self._codec._proxy(object_id, bounded)
 
     def encode(self, value: Any) -> bytes:
         """*value* as bytes for the other side, its Chans as references; raises
@@ -179,15 +180,17 @@ class Endpoint:
         pending = self._start(object_id, "recv", (), None, follower)
         return functools.partial(self.abandon, pending)
 
-    def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
-        """call() without waiting for the Result; nothing once the link is closed."""
+    def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> bool:
+        """call() without waiting for the Result; False, and nothing posted,
+        once the link is closed."""
         data = self._codec.encode(args)
         # Without the lock: a garbage collection may call this as its thread
         # holds it. next() is atomic
         if self._closed:
-            return
+            return False
         call_id = next(self._ids)  # no pending call: _settle() drops it
         self._post(Call(call_id, object_id, op, data, None))
+        return True
 
     def send_control(self, frame: object) -> None:
         """Post *frame*, picklable, to the other side's controls, in order;
