@@ -38,8 +38,9 @@ class Group:
     def __init__(
         self, spawner: Spawner, limit: int | None = None, *, name: str | None = None
     ) -> None:
-        """A group on *spawner* (a Runtime, this_task(), a Scheduler or a Scope);
-        *limit* None is no limit, *name* the default name of its tasks."""
+        """A group on *spawner* (a Runtime, this_task(), a Scheduler, a Scope, a
+        Pool or an After); *limit* None is no limit, *name* the default name of
+        its tasks."""
         self._spawner = spawner if limit is None else Pool(spawner, limit)
         self._name = name
         self._lock = threading.Lock()  # guards the two below

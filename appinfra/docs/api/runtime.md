@@ -299,11 +299,11 @@ own task in a scope of the main process (see [Scope](#scope)), reads `ENDED`, or
 
 A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
-asked the main runtime for, once that runtime has placed it. One spawned through a `Pool` or a
-`Group` with a limit is placed once it has a slot, then as above. `wait_accepted()` and
-`await t.accepted` wait for that and for nothing after it; a task that ended before it was placed
-raises what it ended with, a `StoppedError` for one that was cancelled and a `TaskLostError` for
-one that was lost:
+asked the main runtime for, once that runtime has placed it. One spawned through a `Pool`, an
+`After` or a `Group` with a limit is placed once it passes the gate, then as above.
+`wait_accepted()` and `await t.accepted` wait for that and for nothing after it; a task that ended
+before it was placed raises what it ended with, a `StoppedError` for one that was cancelled and a
+`TaskLostError` for one that was lost:
 
 ```python
 t = sched.spawn(render, path)
@@ -1106,9 +1106,10 @@ c.send(answer_to(request))
 ## Group
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
-most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler` or a `Scope`; each
-task is the spawner's own, and stops as one. For a stop of the calling task to stop them, give the
-group a scope of that task: `with Scope(this_task()) as scope:`, then `Group(scope)`.
+most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Scope`, a
+`Pool` or an `After`; each task is the spawner's own, and stops as one. For a stop of the calling
+task to stop them, give the group a scope of that task: `with Scope(this_task()) as scope:`, then
+`Group(scope)`.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -1151,8 +1152,8 @@ launched, so a failure has cancelled what is pending before its slot launches th
 
 `Scope(spawner, *, name=None, timeout=None, owner=None, task_type=Task)` holds tasks that must not
 outlive their owner: `close()`, or leaving its `with` block, stops every task still running and
-waits for each to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or
-another `Scope`. Its tasks can be of a class of their own (see
+waits for each to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool`, an
+`After` or another `Scope`. Its tasks can be of a class of their own (see
 [below](#tasks-of-a-class-of-their-own)).
 
 What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at

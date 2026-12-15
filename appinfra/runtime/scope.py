@@ -141,9 +141,8 @@ class Scope(Generic[T]):
     def _reached(self) -> Iterator[tuple[Scope[Any] | InScope, bool]]:
         """Each scope a spawn through it reaches, this one first, and whether
         it types the spawn: this one does, and one a Pool or an After passes
-        it to; one
-        it is nested in does not. In a child, last, the main process's Scope
-        there."""
+        it to; one it is nested in does not. In a child, last, the main
+        process's Scope there."""
         scope: Scope[Any] = self
         types = True
         while True:
