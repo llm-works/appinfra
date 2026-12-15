@@ -8,6 +8,13 @@ This module provides central pytest configuration, custom markers,
 and shared fixtures for the infra test suite.
 """
 
+# What multiprocessing imports lazily as a process first starts, imported before
+# any test runs: coverage >= 7.13.3 can drop a module from sys.modules while
+# another thread imports it, failing that import with a KeyError
+# (https://github.com/coveragepy/coveragepy/issues/2247)
+import multiprocessing.forkserver  # noqa: F401
+import multiprocessing.popen_forkserver  # noqa: F401
+import multiprocessing.popen_spawn_posix  # noqa: F401
 import os
 import shutil
 import sys
