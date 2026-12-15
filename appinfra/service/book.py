@@ -41,13 +41,15 @@ class Book:
         # A heap of (deadline, task id, readiness): the task id is unique, so
         # a readiness is never compared
         self._due: list[tuple[float, int, Readiness]] = []
-        # A heap of (time, task id): when a run still held is logged
-        self._held: list[tuple[float, int]] = []
+        # A heap of (time, task id): when each held run is checked for services
+        # not spawned; an entry of one let go or ended is skipped there
+        self._missing_due: list[tuple[float, int]] = []
 
     def spawned(self, msg: Spawned, now: float) -> None:
         """Take *msg*'s task under its name, held until what it depends on is
-        ready, and logged if still held a start timeout from *now*; or refuse
-        it: the name is held, or it closes a cycle."""
+        ready, and logged if a start timeout from *now* it still waits on a
+        service not spawned; or refuse it: the name is held, or it closes a
+        cycle."""
         if self._scope.task(msg.task_id) is None:
             return  # it has ended: cancelled while pending, say
         if self._holder(msg.name) is not None:
@@ -55,9 +57,8 @@ class Book:
             return
         cycle = self._cycle(msg.name, msg.depends_on)
         if cycle is not None:
-            error = DependencyCycleError(cycle)
-            self._refuse(msg, error, "service dependency cycle")
-            self._fail_waiting(msg.name, error)
+            # Never taken: those waiting on its name wait on, as for one not spawned
+            self._refuse(msg, DependencyCycleError(cycle), "service dependency cycle")
             return
         self._names[msg.name] = msg.task_id
         run = _Run(msg.name, msg.depends_on, msg.ready, msg.go)
@@ -66,7 +67,8 @@ class Book:
             self._waiting.setdefault(name, set()).add(msg.task_id)
         self._release(msg.task_id)
         if run.go is not None:
-            heapq.heappush(self._held, (now + self._start_timeout, msg.task_id))
+            due = now + self._start_timeout
+            heapq.heappush(self._missing_due, (due, msg.task_id))
 
     def started(self, msg: Started, now: float) -> None:
         """The run of *msg* has begun: its start deadline runs from *now*."""
@@ -105,8 +107,8 @@ class Book:
 
     def expire(self, now: float) -> float | None:
         """Stop each run not ready by its deadline, and log each held past its
-        start timeout; the next time due, if any."""
-        dues = (self._stop_late(now), self._log_held(now))
+        start timeout on a service not spawned; the next time due, if any."""
+        dues = (self._stop_late(now), self._log_missing(now))
         return min((due for due in dues if due is not None), default=None)
 
     def stop_order(self) -> graphlib.TopologicalSorter[int]:
@@ -165,27 +167,30 @@ class Book:
         self._unhold(task_id, run)
         go.settle(None)
 
-    def _log_held(self, now: float) -> float | None:
-        """Log, once, each run still held past its time; the next time, if any."""
-        while self._held:
-            due, task_id = self._held[0]
+    def _log_missing(self, now: float) -> float | None:
+        """Log, once, each run still held past its time on services no run
+        holds; the next time, if any."""
+        while self._missing_due:
+            due, task_id = self._missing_due[0]
             run = self._runs.get(task_id)
             if run is None or run.go is None:
-                heapq.heappop(self._held)  # ended, or let go
+                heapq.heappop(self._missing_due)  # ended, or let go
             elif due > now:
                 return due
             else:
-                heapq.heappop(self._held)
-                waiting_on = [n for n in run.depends_on if not self._is_ready(n)]
-                self._lg.warning(
-                    "service waiting on its dependencies",
-                    extra={"service": run.name, "waiting_on": waiting_on},
-                )
+                heapq.heappop(self._missing_due)
+                # One spawned has its own deadline, and its end fails this run
+                missing = [n for n in run.depends_on if n not in self._names]
+                if missing:
+                    self._lg.warning(
+                        "service waiting on services not spawned",
+                        extra={"service": run.name, "waiting_on": missing},
+                    )
         return None
 
     def _fail_waiting(self, name: str, cause: BaseException | None) -> None:
-        """Stop each run held for *name* before it starts: that one ended, or
-        was refused, and *cause* tells how."""
+        """Stop each run held for *name* before it starts: that one ended, and
+        *cause* tells how."""
         for task_id in sorted(self._waiting.get(name, ())):
             run = self._runs[task_id]
             go = run.go
@@ -221,8 +226,11 @@ class Book:
         return holder
 
     def _is_ready(self, name: str) -> bool:
-        """True if the service *name* runs, let go and ready."""
-        holder = self._holder(name)
+        """True if the run holding *name*, its end not yet taken, was let go
+        and is ready."""
+        # By what the manager has taken, as the messages come: its Ready came
+        # before its end, though its task may be gone by now
+        holder = self._names.get(name)
         if holder is None:
             return False
         run = self._runs[holder]

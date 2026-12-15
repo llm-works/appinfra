@@ -100,9 +100,9 @@ class DependencyCycleError(NotReadyError):
 
 
 class DependencyError(NotReadyError):
-    """A service its depends_on names ended, or was refused, while the service
-    waited on it: its readiness fails with this error, caused by how that one
-    ended, and its task is stopped before its setup()."""
+    """A service its depends_on names ended while the service waited on it:
+    its readiness fails with this error, caused by how that one ended, and its
+    task is stopped before its setup()."""
 
     def __init__(self, name: str, dependency: str) -> None:
         self.service_name = name

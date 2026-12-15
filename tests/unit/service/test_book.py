@@ -216,6 +216,19 @@ class TestDependsOn:
         assert db.ready.wait(0) is None
         assert api.let_go
 
+    def test_a_ready_taken_after_the_task_ended_lets_go_those_waiting(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Its end is known here before the manager takes its Ready, then its
+        # TaskDone: the Ready came first, so it was ready
+        api = spawn(book, scope, 1, name="api", depends_on=("db",))
+        db = spawn(book, scope, 2, name="db")
+        done = scope.end(2)
+        ready(book, 2, db)
+        assert api.let_go
+        book.ended(done)
+        assert api.refusal is None
+
     def test_a_dependency_that_ended_is_not_ready(
         self, book: Book, scope: FakeScope
     ) -> None:
@@ -270,7 +283,7 @@ class TestDependsOn:
         ready(book, 3, db)
         assert api.let_go
 
-    def test_one_held_past_the_start_timeout_is_logged_once(
+    def test_one_waiting_on_a_service_not_spawned_is_logged_once(
         self, scope: FakeScope
     ) -> None:
         lg = MagicMock()
@@ -281,12 +294,24 @@ class TestDependsOn:
         lg.warning.assert_not_called()
         assert book.expire(110.0) is None
         lg.warning.assert_called_once_with(
-            "service waiting on its dependencies",
+            "service waiting on services not spawned",
             extra={"service": "api", "waiting_on": ["db"]},
         )
         book.expire(1000.0)
         lg.warning.assert_called_once()
         assert not api.go.is_settled()  # it waits on
+
+    def test_one_waiting_on_a_service_still_starting_is_not_logged(
+        self, scope: FakeScope
+    ) -> None:
+        # Its dependency has its own deadline, and its end fails those waiting
+        lg = MagicMock()
+        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        api = spawn(book, scope, 1, name="api", depends_on=("db",))
+        spawn(book, scope, 2, now=5.0, name="db")  # let go; not ready yet
+        book.expire(10.0)
+        lg.warning.assert_not_called()
+        assert not api.go.is_settled()
 
     def test_one_let_go_in_time_is_not_logged(self, scope: FakeScope) -> None:
         lg = MagicMock()
@@ -316,11 +341,20 @@ class TestCycle:
         assert isinstance(c.refusal, DependencyCycleError)
         assert c.refusal.cycle == ["c", "a", "b", "c"]
         assert c.go.is_settled() and not c.let_go
-        assert isinstance(b.refusal, DependencyError)  # it waited on c
-        assert b.refusal.__cause__ is c.refusal
-        assert a.refusal is None  # b's end is yet to come
-        book.ended(scope.end(2))
-        assert isinstance(a.refusal, DependencyError)
+        # c was never taken: those waiting on it wait on, as for one not spawned
+        assert b.refusal is None and not b.go.is_settled()
+        assert a.refusal is None and not a.go.is_settled()
+
+    def test_those_waiting_on_a_refused_name_start_after_a_correct_one(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        a = spawn(book, scope, 1, name="a", depends_on=("b",))
+        c = spawn(book, scope, 2, name="c", depends_on=("b",))
+        refused = spawn(book, scope, 3, name="b", depends_on=("a",))
+        assert isinstance(refused.refusal, DependencyCycleError)
+        book.ended(scope.end(3))  # its gate stopped it
+        ready(book, 4, spawn(book, scope, 4, name="b"))
+        assert a.let_go and c.let_go
 
     def test_a_service_depending_on_itself_is_refused(
         self, book: Book, scope: FakeScope

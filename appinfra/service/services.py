@@ -28,8 +28,9 @@ class Services(Task):
     """A set of services, and the task that manages them: a service runs once
     its name is free and each service in its depends_on is ready, and one not
     ready within the start timeout is stopped. cancel() stops every service,
-    each before those it depends on, killing those still running after the
-    stop timeout; then wait() returns.
+    each before those it depends on, within the stop timeout: each is killed
+    once its share of it has passed (see Config.stop_timeout); then wait()
+    returns.
 
     Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())

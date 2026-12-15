@@ -66,6 +66,13 @@ from appinfra.runtime import (  # noqa: E402
     TaskLostError,
     this_task,
 )
+from appinfra.service import Config as ServicesConfig  # noqa: E402
+from appinfra.service import (  # noqa: E402
+    DependencyError,
+    Service,
+    Services,
+    ServiceTask,
+)
 
 # Seconds a stop has to come back, whatever it stops
 _DUE = 5.0
@@ -887,6 +894,75 @@ class Cross(_Stress):
             scope.close(0)
 
 
+# -- depends: a service ready and gone at once, told across processes ---------
+
+# Pairs of services a round spawns: each a dependent and its dependency
+_PAIRS = 4
+
+
+class _Brief(Service):
+    """A service ready as its run begins, which spins *steps* and returns."""
+
+    def __init__(self, name: str, depends_on: tuple[str, ...], steps: int) -> None:
+        """A service named *name*, started after those in *depends_on*."""
+        self._name, self._steps = name, steps
+        self.depends_on = depends_on
+
+    @property
+    def name(self) -> str:
+        """Its name, as given."""
+        return self._name
+
+    def run(self) -> None:
+        """Spin its steps, and return."""
+        _spin(self._steps)
+
+
+class Depends(_Stress):
+    """Services on process workers, each ready and ended as soon as it runs,
+    and one depending on each: a dependency's Ready reaches the manager before
+    its end does, so its dependent is let go, never failed."""
+
+    name = "depends"
+    help_text = "a dependency ready and ended at once, in another process"
+    rounds = 100
+
+    def round(self, lg: Logger, rng: random.Random, n: int) -> str:
+        """_PAIRS pairs, each dependent spawned first, on SCHED or ISOLATED."""
+        target = rng.choice((Target.SCHED, Target.ISOLATED))
+        policy = SchedulerPolicy(max_workers=2)
+        rt = Runtime(lg, spawner=lambda rt: Scheduler(rt, policy))
+        rt.start()
+        try:
+            config = ServicesConfig(stop_timeout=_DUE, target=target)
+            services = Services.start(rt, config)
+            dependents = []
+            for i in range(_PAIRS):
+                api = _Brief(f"api{i}", (f"db{i}",), _steps(rng))
+                dependents.append(services.spawn(api))
+                services.spawn(_Brief(f"db{i}", (), _steps(rng)))
+            wrong = _not_let_go(dependents)
+            services.cancel()
+            if not _all_end([services], _DUE_PROCESSES):
+                return _STUCK
+            return wrong or target.name.lower()
+        finally:
+            rt.shutdown(_DUE_PROCESSES)
+
+
+def _not_let_go(dependents: list[ServiceTask]) -> str:
+    """How a dependent was not ready, if one was not; "" if each was."""
+    for task in dependents:
+        try:
+            task.wait_ready(_DUE_PROCESSES)
+        except DependencyError:
+            return f"{_UNEXPECTED} failed: its dependency's end came before its Ready"
+        except TimeoutError:
+            _show_stacks()
+            return _STUCK
+    return ""
+
+
 _COMMANDS: tuple[type[_Stress], ...] = (
     ThreadStop,
     Nested,
@@ -894,6 +970,7 @@ _COMMANDS: tuple[type[_Stress], ...] = (
     Chans,
     Shutdown,
     Cross,
+    Depends,
 )
 
 

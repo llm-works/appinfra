@@ -19,6 +19,11 @@ class Service(ABC):
     A Services runs setup(), run() and finalize() in turn, as one task. The
     service is ready once it calls ready(); one that does not announce it
     (announces_ready False) is ready as run() is called.
+
+    A task its run spawns through this_task() is a sibling of the service,
+    stopped as the Services closes, after its services. Tasks spawned through
+    a Scope(this_task()) opened in run() stop with the service, before its
+    finalize().
     """
 
     announces_ready: ClassVar[bool] = False

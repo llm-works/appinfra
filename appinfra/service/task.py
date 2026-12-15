@@ -55,8 +55,8 @@ class ServiceTask(Task):
                 before it starts.
             DependencyCycleError: Its depends_on closed a cycle: its task is
                 stopped before it starts.
-            DependencyError: A service it depends on ended, or was refused,
-                while it waited: its task is stopped before it starts.
+            DependencyError: A service it depends on ended while it waited:
+                its task is stopped before it starts.
             TimeoutError: If it is not ready after *timeout*.
             StoppedError: If *stop* is set meanwhile.
             TypeError: If it is not a service's task.
