@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `After(spawner, promise)`: a gate in front of a spawner, as a `Pool` is; each task spawned
+  through it is pending, holding no thread, slot or worker, until the promise is settled, and
+  ends stopped without its call if the promise fails.
 - `Task.ended()`: a context manager giving a `Promise` of the task's `TaskDone`, so any holder of
   the handle can `select()` its end with other waits, not only the spawner through `done=`.
 - `APPINFRA_DEV_CHECK_INLINE_FAILURES`: `make check.all` prints each failed check's cause below

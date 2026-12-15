@@ -33,7 +33,7 @@ from .core.task import (
     _spawned_as,
 )
 from .errors import StoppedError
-from .pool import Pool
+from .gated import Gated
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -68,9 +68,9 @@ class Scope(Generic[T]):
         task_type: type[T] = Task,  # type: ignore[assignment]  # T's default
     ) -> None:
         """A scope on *spawner*: a Runtime, this_task(), a Scheduler, a Pool,
-        or a Scope to nest it in. *name* is the default name of its tasks.
-        Leaving the ``with`` block waits up to *timeout* seconds, for ever if
-        None, then kills what is left.
+        an After, or a Scope to nest it in. *name* is the default name of its
+        tasks. Leaving the ``with`` block waits up to *timeout* seconds, for
+        ever if None, then kills what is left.
 
         Args:
             owner: The task whose stop stops the tasks, as this_task(), if not
@@ -140,17 +140,17 @@ class Scope(Generic[T]):
 
     def _reached(self) -> Iterator[tuple[Scope[Any] | InScope, bool]]:
         """Each scope a spawn through it reaches, this one first, and whether
-        it types the spawn: this one does, and one a Pool passes it to; one
-        it is nested in does not. In a child, last, the main process's Scope
-        there."""
+        it types the spawn: this one does, and one a Pool or an After passes
+        it to; one it is nested in does not. In a child, last, the main
+        process's Scope there."""
         scope: Scope[Any] = self
         types = True
         while True:
             yield scope, types
             on: Spawner = scope._on
             types = False
-            while isinstance(on, Pool | TaskContext):
-                types = types or isinstance(on, Pool)
+            while isinstance(on, Gated | TaskContext):
+                types = types or isinstance(on, Gated)
                 if on._spawner is None:  # a TaskContext made by hand
                     return
                 on = on._spawner

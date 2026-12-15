@@ -39,7 +39,7 @@ class Target(enum.StrEnum):
 
 class Spawner(Protocol):
     """What can spawn tasks, and nothing else: a Runtime, this_task(), a
-    Scheduler, a Scope or a Pool."""
+    Scheduler, a Scope, a Pool or an After."""
 
     def spawn(
         self,
@@ -57,7 +57,7 @@ class Spawner(Protocol):
 @runtime_checkable
 class SpawnsFor(Spawner, Protocol):
     """A Spawner a task's own spawn() goes through, which takes the task's
-    id: the runtimes, a Scope, a Scheduler or a Pool."""
+    id: the runtimes, a Scope, a Scheduler, a Pool or an After."""
 
     def _spawn_for(
         self,
@@ -404,8 +404,9 @@ class Task:
 
         A task of the runtime is placed as it is spawned. A Scheduler's is
         once a worker has it, and one a process task's child asked the main
-        runtime for, once that has placed it; one spawned through a Pool,
-        not before it has a slot. A *timeout* of 0 waits for nothing.
+        runtime for, once that has placed it; one spawned through a Pool or
+        an After, not before it passes the gate. A *timeout* of 0 waits for
+        nothing.
 
         Raises:
             TimeoutError: If the task is not placed after *timeout*.

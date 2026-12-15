@@ -299,11 +299,11 @@ own task in a scope of the main process (see [Scope](#scope)), reads `ENDED`, or
 
 A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
-asked the main runtime for, once that runtime has placed it. One spawned through a `Pool` or a
-`Group` with a limit is placed once it has a slot, then as above. `wait_accepted()` and
-`await t.accepted` wait for that and for nothing after it; a task that ended before it was placed
-raises what it ended with, a `StoppedError` for one that was cancelled and a `TaskLostError` for
-one that was lost:
+asked the main runtime for, once that runtime has placed it. One spawned through a `Pool`, an
+`After` or a `Group` with a limit is placed once it passes the gate, then as above.
+`wait_accepted()` and `await t.accepted` wait for that and for nothing after it; a task that ended
+before it was placed raises what it ended with, a `StoppedError` for one that was cancelled and a
+`TaskLostError` for one that was lost:
 
 ```python
 t = sched.spawn(render, path)
@@ -1106,9 +1106,10 @@ c.send(answer_to(request))
 ## Group
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
-most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler` or a `Scope`; each
-task is the spawner's own, and stops as one. For a stop of the calling task to stop them, give the
-group a scope of that task: `with Scope(this_task()) as scope:`, then `Group(scope)`.
+most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Scope`, a
+`Pool` or an `After`; each task is the spawner's own, and stops as one. For a stop of the calling
+task to stop them, give the group a scope of that task: `with Scope(this_task()) as scope:`, then
+`Group(scope)`.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -1151,8 +1152,8 @@ launched, so a failure has cancelled what is pending before its slot launches th
 
 `Scope(spawner, *, name=None, timeout=None, owner=None, task_type=Task)` holds tasks that must not
 outlive their owner: `close()`, or leaving its `with` block, stops every task still running and
-waits for each to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or
-another `Scope`. Its tasks can be of a class of their own (see
+waits for each to end. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool`, an
+`After` or another `Scope`. Its tasks can be of a class of their own (see
 [below](#tasks-of-a-class-of-their-own)).
 
 What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at
@@ -1290,12 +1291,13 @@ for tasks that live as long as their owner, each on its own.
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`,
-a `Scheduler` or a `Scope`, each a `Spawner`. At most `limit` of the tasks spawned through it run
-at once. It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`,
-`done`, `target` and `derive_lg` go to the spawner as given. A `Spawner` of the caller's own has
-one of these spawn the task within its `spawn()` call, on the calling thread: for one that spawns
-on another thread, `spawn()` raises `RuntimeError` once the spawner has returned, and cancels the
-task it launched there, which no slot bounds; the same for a `Group`.
+a `Scheduler`, a `Scope`, another `Pool` or an `After`, each a `Spawner`. At most `limit` of the
+tasks spawned through it run at once. It runs nothing itself: each task is the spawner's own,
+returned unchanged, and `name`, `done`, `target` and `derive_lg` go to the spawner as given. A
+`Spawner` of the caller's own has one of these spawn the task within its `spawn()` call, on the
+calling thread: for one that spawns on another thread, `spawn()` raises `RuntimeError` once the
+spawner has returned, and cancels the task it launched there, which no slot bounds; the same for
+a `Group` and an `After`.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -1338,6 +1340,38 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 The pool is a gate the runtime passes the task through as it registers it: a slot free launches
 the task then, else the pool keeps it in a queue, and a slot coming back launches the first
 there.
+
+## After
+
+`After(spawner, promise)` is a gate in front of a spawner, as a `Pool` is: each task spawned
+through it is pending until `promise` is settled. Pending, it is made and registered with the
+runtime, and holds nothing it would run on: no thread, no slot of a `Pool` behind it, no worker of
+a `Scheduler`. Once the promise has a value the task is launched; if it fails, the task ends
+stopped without its call, as a pending task that is cancelled does. The promise's error is not
+passed to the task: `promise.wait(0)` raises it.
+
+```python
+from appinfra.runtime import After, Promise
+
+go: Promise[None] = Promise()
+task = After(rt, go).spawn(serve, port)  # pending
+go.settle(None)  # launched
+```
+
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` has the spawner spawn
+  the task, as its own `spawn()` does, and never waits. The task is the spawner's, returned
+  unchanged: of a `Scope`'s `task_type` behind it, and held by that scope while pending
+- one `After` gates every task spawned through it on the same promise; a promise settled already
+  launches the task at once
+- a pending task that is cancelled or killed ends at once, without its call, and lets go of the
+  promise
+- the promise is one made in the calling process: one from another process raises `TypeError`.
+  In a process task's child, or a `Scheduler`'s job, a promise made there gates a task spawned
+  there, of any target
+- the gate is passed before a `Pool`'s behind it: a pending task takes no slot until it is
+  launched
+- a `Scope` on an `After`, `Scope(After(spawner, promise))`, holds what its tasks spawn through
+  `this_task()`, as one on a `Pool` does; that passes no gate
 
 ## Scheduler
 
@@ -1642,6 +1676,7 @@ turns on the scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `task`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
+| `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Gates: what a task spawned through a Pool or a Group passes before it is
-launched. The runtime registers the task first, so spawn() never waits."""
+"""Gates: what a task spawned through a Pool, an After or a Group passes
+before it is launched. The runtime registers the task first, so spawn()
+never waits."""
 
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ class _Gates:
         self.taken = False
 
 
-# In a spawn through a Pool or a Group: the gates its task is to pass
+# In a spawn through a Pool, an After or a Group: the gates its task is to pass
 _gates: contextvars.ContextVar[_Gates | None] = contextvars.ContextVar(
     "appinfra_runtime_gates", default=None
 )
@@ -66,7 +67,7 @@ def gated_spawn(gate: Gate, spawn: Callable[[], Task]) -> Task:
         task.cancel()
         raise RuntimeError(
             "the spawner launched the task outside its spawn() call: "
-            "a Pool or a Group cannot bound it, and it is cancelled"
+            "no gate can hold it, and it is cancelled"
         )
     return task
 

@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import pickle
+from collections.abc import Callable
+from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.runtime import Promise
 from appinfra.runtime.chan import promise as promise_module
+from appinfra.runtime.chan.proxy import _ChanProxy
 from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter
 
 
@@ -120,3 +123,52 @@ class TestPromise:
         """As the Chan it holds: a copy made any other way could not reach it."""
         with pytest.raises(TypeError, match="only over a link"):
             pickle.dumps(Promise())
+
+
+class TestWhenSettled:
+    """Private: the reaction to the settle that an After waits with."""
+
+    def test_the_settle_posts_the_reaction_once(self) -> None:
+        promise: Promise[int] = Promise()
+        posted: list[Callable[[], None]] = []
+        reacted: list[bool] = []
+        leave = promise._when_settled(posted.append, lambda: reacted.append(True))
+        assert leave is not None and not posted
+        promise.settle(1)
+        promise.settle(2)
+        (post,) = posted
+        post()
+        assert reacted == [True]
+        state = promise._chan._state
+        assert not state.receivers and state.inflight == 0  # kept, as a receive
+
+    def test_a_failure_posts_it_too(self) -> None:
+        promise: Promise[int] = Promise()
+        posted: list[Callable[[], None]] = []
+        promise._when_settled(posted.append, lambda: None)
+        promise.fail(ValueError("no"))
+        assert len(posted) == 1
+
+    def test_settled_already_it_queues_nothing(self) -> None:
+        promise: Promise[int] = Promise()
+        promise.settle(1)
+        posted: list[Callable[[], None]] = []
+        assert promise._when_settled(posted.append, lambda: None) is None
+        assert not promise._chan._state.receivers and not posted
+
+    def test_a_promise_of_another_process_is_refused(self) -> None:
+        promise: Promise[int] = Promise()
+        promise._chan = _ChanProxy(MagicMock(), 1, bounded=False)
+        assert not promise._homed_here()
+        with pytest.raises(TypeError, match="made in this process"):
+            promise._when_settled(MagicMock(), lambda: None)
+
+    def test_left_before_the_settle_it_never_posts(self) -> None:
+        promise: Promise[int] = Promise()
+        posted: list[Callable[[], None]] = []
+        leave = promise._when_settled(posted.append, lambda: None)
+        assert leave is not None
+        leave()
+        assert not promise._chan._state.receivers
+        promise.settle(1)
+        assert not posted

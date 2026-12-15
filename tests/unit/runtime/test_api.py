@@ -30,6 +30,7 @@ def test_what_the_api_makes_cannot_be_constructed(cls: type, maker: str) -> None
 
 def test_the_runtime_exports_its_api() -> None:
     assert set(appinfra.runtime.__all__) == {
+        "After",
         "Chan",
         "ChanClosedError",
         "ChanRecv",

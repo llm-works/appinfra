@@ -18,6 +18,7 @@ spawn(), Chan and Scope."""
 # scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under
 # it. It is reentrant, as a garbage collection may take it where it is held.
 
+from .after import After
 from .chan import Chan, Correlator, Latest, Promise, aselect, select
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
@@ -59,6 +60,7 @@ from .scheduler import Scheduler, WorkerLoad
 from .scope import Scope
 
 __all__ = [
+    "After",
     "Chan",
     "ChanClosedError",
     "ChanRecv",
