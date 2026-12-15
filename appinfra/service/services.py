@@ -8,7 +8,7 @@ from __future__ import annotations
 from ..runtime import Chan, Scope, Spawner, Target, Task, TaskDone, this_task
 from .base import Service
 from .config import Config
-from .manager import Request, manage
+from .manager import Join, manage
 from .task import ServiceTask, spawn
 
 
@@ -25,7 +25,7 @@ class Services(Task):
     """
 
     # Set on the handle as it is started
-    _requests: Chan[Request]
+    _requests: Chan[Join]
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]
     _target: Target
@@ -35,7 +35,7 @@ class Services(Task):
         """Start the manager task on *spawner*, a Runtime as a rule. The
         manager runs through it as the services do: a Pool gives it one of
         its slots while it runs, so a pool of N runs at most N-1 services."""
-        requests: Chan[Request] = Chan(None)
+        requests: Chan[Join] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
         services = Scope(spawner, task_type=ServiceTask, timeout=config.stop_timeout)
         manager = Scope(spawner, task_type=cls).spawn(
@@ -61,7 +61,7 @@ class Services(Task):
 
 
 def _manage(
-    requests: Chan[Request],
+    requests: Chan[Join],
     ends: Chan[TaskDone],
     services: Scope[ServiceTask],
     start_timeout: float,

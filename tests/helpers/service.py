@@ -6,8 +6,11 @@ Scheduler's workers, and reporting their steps on a process Chan."""
 
 from __future__ import annotations
 
+import gc
+import inspect
 import os
 import threading
+import weakref
 from typing import Any
 
 from appinfra.log import Logger
@@ -143,6 +146,33 @@ class Stubborn(Service):
     def run(self) -> None:
         self._steps.send("run", timeout=DUE)
         threading.Event().wait()
+
+
+class LetsGo(Service):
+    """Reports on *steps* whether its process still holds its readiness: in
+    setup(), before it is ready, and in run(), once it is: "held" or "released"."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str]) -> None:
+        self._lg, self._name, self._steps = lg, name, steps
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def setup(self) -> None:
+        handoff = inspect.getclosurevars(self._announce).nonlocals["ready"]
+        # Its channel, in a worker the proxy whose end releases the export
+        self._readiness = weakref.ref(handoff[0]._chan)
+        self._report()
+
+    def run(self) -> None:
+        self._report()
+        self.stopping.wait(DUE)
+
+    def _report(self) -> None:
+        gc.collect()
+        held = self._readiness() is not None
+        self._steps.send("held" if held else "released", timeout=DUE)
 
 
 class SlowFinalize(AsyncService):

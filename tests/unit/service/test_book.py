@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Services' manager keeps: names, readiness and start deadlines, on a
-fake clock; and the package's public API."""
+"""What a Services' manager keeps: names and start deadlines, on a fake
+clock; and the package's public API."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import appinfra.service
-from appinfra.runtime import Chan, ChanReply, TaskDone
-from appinfra.service import DuplicateServiceError, StartTimeoutError
-from appinfra.service.manager import Book, Join, Ready, Request, WaitReady, _take
+from appinfra.runtime import Chan, ChanReply, Promise, TaskDone
+from appinfra.service import DuplicateServiceError
+from appinfra.service.manager import Book, Join, Readiness, _take
 
 
 class FakeScope:
@@ -49,6 +49,13 @@ class Reply:
         self.answer(error)
 
 
+class Run:
+    """A run that joined: its reply and its readiness."""
+
+    def __init__(self, reply: Reply, ready: Readiness) -> None:
+        self.reply, self.ready = reply, ready
+
+
 @pytest.fixture
 def scope() -> FakeScope:
     return FakeScope()
@@ -59,27 +66,23 @@ def book(scope: FakeScope) -> Book:
     return Book(MagicMock(), scope, start_timeout=10.0)  # type: ignore[arg-type]
 
 
-def join(book: Book, scope: FakeScope, task_id: int, now: float = 0.0) -> Reply:
-    """Spawn the task *task_id* in *scope*, and have it join under "svc"."""
+def join(
+    book: Book, scope: FakeScope, task_id: int, now: float = 0.0, name: str = "svc"
+) -> Run:
+    """Spawn the task *task_id* in *scope*, and have it join under *name*."""
     scope.spawned(task_id)
-    reply = Reply()
-    book.join(Join(task_id, "svc", reply), now)  # type: ignore[arg-type]
-    return reply
-
-
-def wait(book: Book, task_id: int) -> Reply:
-    reply = Reply()
-    book.wait_ready(WaitReady(task_id, reply))  # type: ignore[arg-type]
-    return reply
+    run = Run(Reply(), Promise())
+    book.join(Join(task_id, name, run.ready, run.reply), now)  # type: ignore[arg-type]
+    return run
 
 
 class TestNames:
     def test_a_second_run_of_a_name_is_refused(
         self, book: Book, scope: FakeScope
     ) -> None:
-        assert join(book, scope, 1).outcome is None
+        assert join(book, scope, 1).reply.outcome is None
         refused = join(book, scope, 2)
-        assert isinstance(refused.outcome, DuplicateServiceError)
+        assert isinstance(refused.reply.outcome, DuplicateServiceError)
         scope.tasks[1].cancel.assert_not_called()
 
     def test_a_name_is_free_once_its_task_ended(
@@ -87,9 +90,10 @@ class TestNames:
     ) -> None:
         join(book, scope, 1)
         del scope.tasks[1]  # ended; its TaskDone not yet taken
-        assert join(book, scope, 2).outcome is None
+        assert join(book, scope, 2).reply.outcome is None
         book.ended(TaskDone(1, "svc", None, None))  # late: the name stays 2's
-        assert isinstance(join(book, scope, 3).outcome, DuplicateServiceError)
+        refused = join(book, scope, 3).reply.outcome
+        assert isinstance(refused, DuplicateServiceError)
 
     def test_a_refused_run_ending_frees_not_the_name(
         self, book: Book, scope: FakeScope
@@ -97,115 +101,66 @@ class TestNames:
         join(book, scope, 1)
         join(book, scope, 2)
         book.ended(scope.end(2))
-        assert isinstance(join(book, scope, 3).outcome, DuplicateServiceError)
-
-
-class TestReadiness:
-    def test_a_wait_is_answered_once_ready(self, book: Book, scope: FakeScope) -> None:
-        join(book, scope, 1)
-        waiting = wait(book, 1)
-        assert not waiting.answered
-        book.ready(Ready(1))
-        assert waiting.outcome is True
-        assert wait(book, 1).outcome is True
-
-    def test_a_wait_before_the_join_is_kept_for_the_run(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        scope.spawned(1)
-        early = wait(book, 1)
-        book.join(Join(1, "svc", Reply()), 0.0)  # type: ignore[arg-type]
-        assert not early.answered
-        book.ready(Ready(1))
-        assert early.outcome is True
-
-    def test_a_wait_on_a_run_that_ends_is_answered_false(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        join(book, scope, 1)
-        waiting = wait(book, 1)
-        book.ended(scope.end(1))
-        assert waiting.outcome is False
-        assert wait(book, 1).outcome is False  # asked after its end
-
-    def test_a_wait_on_a_refused_run_is_answered_as_it_ends(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        join(book, scope, 1)
-        join(book, scope, 2)
-        waiting = wait(book, 2)
-        assert not waiting.answered
-        book.ended(scope.end(2))
-        assert waiting.outcome is False
+        refused = join(book, scope, 3).reply.outcome
+        assert isinstance(refused, DuplicateServiceError)
 
     def test_a_lost_task_s_second_end_is_ignored(
         self, book: Book, scope: FakeScope
     ) -> None:
         join(book, scope, 1)
-        book.ended(scope.end(1))
-        assert join(book, scope, 2).outcome is None
+        del scope.tasks[1]
         book.ended(TaskDone(1, "svc", None, None, overdue=1.0))
-        assert isinstance(join(book, scope, 3).outcome, DuplicateServiceError)
-
-    def test_its_close_answers_every_open_wait(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        join(book, scope, 1)
-        scope.spawned(2)
-        waits = wait(book, 1), wait(book, 2)
-        book.close()
-        assert [w.outcome for w in waits] == [False, False]
+        scope.spawned(1)  # as if alive: the name is still held
+        refused = join(book, scope, 2).reply.outcome
+        assert isinstance(refused, DuplicateServiceError)
 
 
 class TestDeadline:
     def test_one_not_ready_by_its_deadline_is_stopped(
         self, book: Book, scope: FakeScope
     ) -> None:
-        join(book, scope, 1, now=100.0)
-        waiting = wait(book, 1)
+        run = join(book, scope, 1, now=100.0)
         assert book.expire(109.9) == 110.0
         scope.tasks[1].cancel.assert_not_called()
         assert book.expire(110.0) is None
-        assert isinstance(waiting.outcome, StartTimeoutError)
+        assert run.ready.wait(0) == 10.0  # the start timeout it missed
         scope.tasks[1].cancel.assert_called_once()
 
     def test_one_ready_in_time_runs_on(self, book: Book, scope: FakeScope) -> None:
-        join(book, scope, 1, now=100.0)
-        book.ready(Ready(1))
+        run = join(book, scope, 1, now=100.0)
+        run.ready.settle(None)
         assert book.expire(110.0) is None
+        assert run.ready.wait(0) is None
         scope.tasks[1].cancel.assert_not_called()
 
-    def test_a_wait_after_the_deadline_is_told_of_it(
+    def test_a_ready_as_the_deadline_passes_wins(
         self, book: Book, scope: FakeScope
     ) -> None:
-        join(book, scope, 1, now=100.0)
-        book.expire(110.0)
-        assert isinstance(wait(book, 1).outcome, StartTimeoutError)
-
-    def test_each_wait_after_the_deadline_gets_its_own_error(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        # One raised by many callers would gather all their frames
-        join(book, scope, 1, now=100.0)
-        early = wait(book, 1)
-        book.expire(110.0)
-        errors = [early.outcome, wait(book, 1).outcome, wait(book, 1).outcome]
-        assert all(isinstance(e, StartTimeoutError) for e in errors)
-        assert len({id(e) for e in errors}) == 3
+        # Settled by its worker between the manager's look and its own settle
+        run = join(book, scope, 1, now=100.0)
+        run.ready.settle(None)
+        book._expire(1, run.ready)
+        assert run.ready.wait(0) is None
+        scope.tasks[1].cancel.assert_not_called()
 
     def test_a_ready_after_the_deadline_is_ignored(
         self, book: Book, scope: FakeScope
     ) -> None:
-        join(book, scope, 1, now=100.0)
+        run = join(book, scope, 1, now=100.0)
         book.expire(110.0)
-        book.ready(Ready(1))  # announced as its stop came
-        assert isinstance(wait(book, 1).outcome, StartTimeoutError)
+        run.ready.settle(None)  # announced as its stop came
+        assert run.ready.wait(0) == 10.0
+
+    def test_an_ended_run_is_not_stopped(self, book: Book, scope: FakeScope) -> None:
+        run = join(book, scope, 1, now=100.0)
+        book.ended(scope.end(1))
+        assert book.expire(110.0) is None
+        assert not run.ready.is_settled()
 
     def test_deadlines_come_in_order(self, book: Book, scope: FakeScope) -> None:
         join(book, scope, 1, now=100.0)
         book.ended(scope.end(1))
-        scope.spawned(2)
-        book.join(Join(2, "other", Reply()), 105.0)  # type: ignore[arg-type]
+        join(book, scope, 2, now=105.0, name="other")
         assert book.expire(100.0) == 115.0  # the ended run's is dropped
 
 
@@ -215,18 +170,11 @@ class TestLoop:
     ) -> None:
         # A task cancelled while its Join waits for the reply: the Join is
         # buffered, then the task ends and its TaskDone comes on the ends
-        requests: Chan[Request] = Chan(None)
+        requests: Chan[Join] = Chan(None)
         scope.spawned(1)
-        requests.send(Join(1, "svc", ChanReply()))
-        waiting = wait(book, 1)  # parked: asked before the join
+        requests.send(Join(1, "svc", Promise(), ChanReply()))
         _take(book, scope.end(1), requests, 0.0)  # the end, chosen first by select
-        while True:  # then what the loop finds still buffered
-            try:
-                _take(book, requests.recv(timeout=0), requests, 0.0)
-            except TimeoutError:
-                break
-        assert waiting.outcome is False
-        assert wait(book, 1).outcome is False
+        assert join(book, scope, 2).reply.outcome is None  # the name is free
 
 
 def test_the_package_exports_its_api() -> None:
