@@ -20,8 +20,8 @@ from tests.helpers.lg import quiet_lg
 SERVICES = 200
 # What a service may add over a plain asyncio task: its runtime task, the
 # gate it was held at, its readiness, lifecycle and the manager's entry.
-# About 2.7 KiB on Linux, at this count
-CEILING = 3 * 1024
+# About 2.7 KiB on Linux with CPython 3.12, 3.0 KiB with 3.14, at this count
+CEILING = 3328
 
 
 @pytest.fixture
