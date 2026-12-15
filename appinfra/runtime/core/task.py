@@ -96,7 +96,8 @@ class TaskContext:
     stop: StopSignal
     # What it spawns through, its runtime or its Scope, and the runtime's rt-io:
     # not fields, set once by _Task.bind() before the launch, in a process
-    # task's child too; None in a context made by hand
+    # task's child too; None in a context made by hand. id too is set late,
+    # for a Scheduler's job only, by _Task.known_as(), also before the launch
     _spawner: Spawner | None = field(
         default=None, init=False, repr=False, compare=False
     )

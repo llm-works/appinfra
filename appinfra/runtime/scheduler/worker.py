@@ -110,7 +110,7 @@ class _Running:
                 # Its this_task() names its Task: a worker-side id would name
                 # none. The runtime here holds it by an id of its own, as the
                 # Task's may be that of a handle held here: a sub-job's
-                task = on._spawn_known(job.asker, *call, known_as=job.task_id)
+                task = on._spawn_known(job.asker, *call, context_id=job.task_id)
             self._tasks[job.id] = task
             return task
 

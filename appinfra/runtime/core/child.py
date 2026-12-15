@@ -197,13 +197,12 @@ class _InChildRuntime(_Runtime):
         return task
 
     def _spawn_known(
-        self, asker: Asker | None, *call: Any, known_as: int | None = None
+        self, asker: Asker | None, *call: Any, context_id: int | None = None
     ) -> Task:
-        """_Runtime._spawn_for(), for a task that runs here and asks the main
-        runtime as *asker*; its this_task() gives *known_as* for its id if
-        not None."""
+        """_Runtime._spawn_as(), for a task that runs here and asks the main
+        runtime as *asker*."""
         with _asking_as(asker):
-            return super()._spawn_as(known_as, *call)
+            return super()._spawn_as(*call, context_id=context_id)
 
     def _spawn_joined(
         self,
