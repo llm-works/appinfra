@@ -13,7 +13,6 @@ from collections.abc import Iterable
 from typing import Any
 
 from ...log import Logger
-from ..core.child import Asker
 from ..errors import StoppedError
 from .fleet import Fleet, _Worker
 from .job import TOLD_KILL, _Job
@@ -295,17 +294,15 @@ class Board:
 
 def _sent(job: _Job) -> Job:
     """*job* as its worker gets it."""
-    asker = None
-    if job.scope is not None:
-        assert job.task_id is not None  # set as its handle is made
-        asker = Asker(job.task_id, job.scope)
+    assert job.task_id is not None  # set as its handle is made
     return Job(
         id=job.id,
         call=job.call,
         coroutine=job.coroutine,
         lg_suffix=job.lg_suffix,
         name=job.name,
-        asker=asker,
+        task_id=job.task_id,
+        scope=job.scope,
     )
 
 
