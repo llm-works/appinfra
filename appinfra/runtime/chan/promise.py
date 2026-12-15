@@ -20,14 +20,15 @@ Example:
 from __future__ import annotations
 
 import asyncio
-import contextlib
-from collections.abc import Generator
+import functools
+from collections.abc import Callable, Generator
 from typing import Any, Generic, TypeVar, cast
 
 from .chan import _UNSET, Chan, _KeepingChan, _UnsendableError
 from .deadline import check_valid
 from .link import describe
-from .waiter import StopLike, Waiter
+from .proxy import homed_elsewhere
+from .waiter import Outcome, StopLike, Waiter
 
 T = TypeVar("T")
 
@@ -45,6 +46,34 @@ class _OutcomeChan(_KeepingChan[_Outcome]):
         cast(BaseException, outcome[1]).__cause__ = error  # in this process: kept
         with self._lock:
             self._state.put(outcome)
+
+
+class _Settled(Waiter):
+    """Waits for a Promise's outcome, then posts a reaction; never if it
+    leaves first."""
+
+    __slots__ = ("_chan", "_post", "_react")
+
+    def __init__(
+        self,
+        chan: Chan[_Outcome],
+        post: Callable[[Callable[[], None]], None],
+        react: Callable[[], None],
+    ) -> None:
+        super().__init__()
+        self._chan = chan
+        self._post = post
+        self._react = react
+
+    def wake(self) -> None:
+        """Post the reaction once handed the outcome; nothing once it left."""
+        if self.outcome is Outcome.DONE:
+            self._post(self._run)
+
+    def _run(self) -> None:
+        """Keep the outcome handed to it, as a receive does, then react."""
+        self._chan._kept()
+        self._react()
 
 
 class Promise(Generic[T]):
@@ -124,24 +153,30 @@ class Promise(Generic[T]):
                 "wait() may block the event loop; await the promise, or pass timeout=0"
             ) from None
 
-    def _wakes(self, waiter: Waiter) -> bool:
-        """Have the settle wake *waiter*, a Promise of this process; False,
-        queuing nothing, if it is settled already. The woken side reads the
-        outcome with wait(0)."""
+    def _homed_here(self) -> bool:
+        """True for a promise made in this process, not a copy of another's."""
+        return not homed_elsewhere(self._chan)
+
+    def _when_settled(
+        self, post: Callable[[Callable[[], None]], None], react: Callable[[], None]
+    ) -> Callable[[], None] | None:
+        """Have *post* call *react* once this promise, one of this process, is
+        settled; the reaction reads the outcome with wait(0). Returns what
+        undoes that, or None, queuing nothing, if it is settled already.
+
+        Raises:
+            TypeError: For a promise made in another process.
+        """
+        if not self._homed_here():
+            raise TypeError("the promise must be made in this process")
         chan = self._chan
+        waiter = _Settled(chan, post, react)
         with chan._lock:
             if chan._state.take()[0]:
-                return False
-            # A receiver of the outcome: one never closes, so what it is handed
-            # needs no keeping
-            chan._state.queue(sending=False).append(waiter)
-        return True
-
-    def _unwakes(self, waiter: Waiter) -> None:
-        """Take *waiter*, given to _wakes(), off the queue, if it is still there."""
-        chan = self._chan
-        with chan._lock, contextlib.suppress(ValueError):
-            chan._state.receivers.remove(waiter)
+                return None
+            queue = chan._state.queue(sending=False)
+            queue.append(waiter)
+        return functools.partial(chan._leave, waiter, queue, Outcome.GONE)
 
     def _give(self, outcome: _Outcome) -> None:
         """Send *outcome*, which the Chan keeps if it is the first."""

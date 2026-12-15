@@ -7,6 +7,7 @@ stopped without its call if it fails."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -62,6 +63,16 @@ def double(n: int) -> int:
 
 def reports(ran: Chan[str]) -> None:
     ran.send("ran", timeout=DUE)
+
+
+def parks() -> None:
+    """Waits for its stop."""
+    this_task().stop.wait(DUE)
+
+
+def spawns_a_child(ids: Chan[int]) -> None:
+    """Spawns a task through this_task() and reports its id."""
+    ids.send(this_task().spawn(parks).id, timeout=DUE)
 
 
 def refuses_a_promise_of_another_process(go: Promise[None]) -> str:
@@ -133,6 +144,48 @@ class TestGate:
         go.settle(None)
         assert gated.wait(DUE) == 2
 
+    def test_a_failed_promise_behind_a_pool_gives_its_slot_back(
+        self, rt: Runtime
+    ) -> None:
+        # The pool's gate first: the slot is taken before the promise's gate
+        go: Promise[None] = Promise()
+        pool = Pool(After(rt, go), limit=1)
+        first = pool.spawn(double, 1)
+        go.fail(ValueError("no"))
+        assert first.join(DUE) and first.state is TaskState.STOPPED
+        second = pool.spawn(double, 2)  # pending for good, had the slot leaked
+        assert second.join(DUE) and second.state is TaskState.STOPPED
+
+    def test_a_failed_promise_in_front_of_a_pool_takes_no_slot(
+        self, rt: Runtime
+    ) -> None:
+        go: Promise[None] = Promise()
+        pool = Pool(rt, limit=1)
+        gated = After(pool, go).spawn(double, 1)
+        go.fail(ValueError("no"))
+        assert gated.join(DUE) and gated.state is TaskState.STOPPED
+        assert pool.spawn(double, 2).wait(DUE) == 4
+
+    def test_a_failed_promise_lets_a_scope_behind_it_close(self, rt: Runtime) -> None:
+        go: Promise[None] = Promise()
+        scope = Scope(rt)
+        task = After(scope, go).spawn(double, 1)
+        go.fail(ValueError("no"))
+        assert task.join(DUE) and task.state is TaskState.STOPPED
+        assert scope.task(task.id) is None
+        assert scope.close(DUE)
+
+    def test_a_scope_on_it_holds_what_its_tasks_spawn(self, rt: Runtime) -> None:
+        go: Promise[None] = Promise()
+        go.settle(None)
+        ids: Chan[int] = Chan(None)
+        scope = Scope(After(rt, go))
+        scope.spawn(spawns_a_child, ids)
+        child = scope.task(ids.recv(timeout=DUE))
+        assert child is not None  # in the scope, as through a Pool
+        assert scope.close(DUE)
+        assert not child.alive()
+
     def test_a_scope_behind_it_holds_the_task_as_its_class(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
         with Scope(rt, task_type=Typed) as scope:
@@ -143,6 +196,27 @@ class TestGate:
             assert task.wait(DUE) == 2
 
 
+class TestRaces:
+    def test_a_cancel_racing_the_settle_ends_each_task_once(self) -> None:
+        # Its own runtime: once shut down, every end it told is on the Chan
+        count = 200
+        done: Chan[TaskDone] = Chan(None)
+        with Runtime(quiet_lg(), local_config()) as runtime:
+            go: Promise[None] = Promise()
+            after = After(runtime, go)
+            tasks = [after.spawn(double, n, done=done) for n in range(count)]
+            canceller = threading.Thread(
+                target=lambda: [task.cancel() for task in tasks[::2]]
+            )
+            canceller.start()
+            go.settle(None)
+            canceller.join(DUE)
+            assert not canceller.is_alive()
+            ids = [done.recv(timeout=DUE).task_id for _ in range(count)]
+        assert sorted(ids) == sorted(task.id for task in tasks)
+        assert len(done) == 0  # no second end
+
+
 class TestAcrossProcesses:
     def test_a_promise_of_another_process_is_refused(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
@@ -150,6 +224,13 @@ class TestAcrossProcesses:
             refuses_a_promise_of_another_process, go, target=Target.ISOLATED
         )
         assert task.wait(DUE) == "refused"
+
+    def test_a_pending_isolated_task_is_launched_from_rt_io(self, rt: Runtime) -> None:
+        go: Promise[None] = Promise()
+        task = After(rt, go).spawn(double, 4, target=Target.ISOLATED)
+        assert task.state is TaskState.PENDING
+        go.settle(None)  # its launch starts the process from rt-io
+        assert task.wait(DUE) == 8
 
     def test_a_process_task_gates_a_task_on_its_own_promise(self, rt: Runtime) -> None:
         call = (gates_in_its_own_process, 5, Target.LOCAL)

@@ -7,20 +7,17 @@ slots for each running task spawned through it."""
 from __future__ import annotations
 
 import collections
-import contextlib
 import threading
 from collections.abc import Callable
-from typing import Any
 
-from .chan import Chan
-from .core.gate import gated_spawn, ungated
-from .core.task import Spawner, SpawnsFor, Target, Task, TaskContext, TaskDone
+from .core.task import Spawner, Task
+from .gated import Gated
 
 # The fewest pending entries at which the ended ones are dropped
 _COMPACT_MIN = 64
 
 
-class Pool:
+class Pool(Gated):
     """At most *limit* of the tasks spawned through it run at once. spawn()
     never waits: a task past the limit is pending, and launched in spawn
     order as a slot frees. The task is the spawner's, returned unchanged; it
@@ -36,7 +33,7 @@ class Pool:
 
     def __init__(self, spawner: Spawner, limit: int) -> None:
         """A pool of *limit* slots in front of *spawner*: a Runtime,
-        this_task(), a Scheduler or a Scope.
+        this_task(), a Scheduler, a Scope, another Pool or an After.
 
         Raises:
             TypeError: If *limit* is not an int; a bool is none.
@@ -46,7 +43,7 @@ class Pool:
             raise TypeError(f"limit must be an int, not {limit!r}")
         if limit < 1:
             raise ValueError(f"limit must be 1 or more, not {limit}")
-        self._spawner = spawner
+        super().__init__(spawner)
         self._lock = threading.Lock()  # guards everything below
         self._free = limit  # slots free: none while a task is pending
         # Pending tasks, in spawn order, each with what launches it
@@ -58,59 +55,7 @@ class Pool:
         self._returned = 0  # slots given back, not yet passed on
         self._passing = False  # a thread passes them on
 
-    def spawn(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        name: str | None = None,
-        done: Chan[TaskDone] | None = None,
-        target: Target | None = None,
-        derive_lg: str | None = None,
-    ) -> Task:
-        """Spawn *fn*(*args*) on the spawner, as its spawn() does; the task
-        runs once it has a slot.
-
-        Raises:
-            RuntimeError: As the spawner's spawn(); and for a spawner that
-                spawned the task on another thread, which no slot bounds.
-        """
-        return gated_spawn(
-            self._take_slot,
-            lambda: self._spawner.spawn(
-                fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-            ),
-        )
-
-    def _spawn_for(
-        self,
-        spawner: Spawner,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        name: str | None,
-        done: Chan[TaskDone] | None,
-        target: Target | None,
-        derive_lg: str | None,
-        task_id: int | None = None,
-    ) -> Task:
-        """spawn(), for a task whose this_task() spawns through *spawner*: a
-        Scope on the pool. The rest: as SpawnsFor._spawn_for()."""
-        on, from_task = self._spawner, False
-        if isinstance(on, TaskContext) and on._spawner is not None:
-            on, from_task = on._spawner, True
-        call = (fn, args, name, done, target, derive_lg, task_id)
-
-        def spawn() -> Task:
-            # Through this_task(), no gate of a Pool under the pool's scope
-            with ungated() if from_task else contextlib.nullcontext():
-                if isinstance(on, SpawnsFor):
-                    return on._spawn_for(spawner, *call)
-                return on.spawn(
-                    fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-                )
-
-        return gated_spawn(self._take_slot, spawn)  # this pool's gate
-
-    def _take_slot(self, task: Task, go: Callable[[], None]) -> None:
+    def _gate(self, task: Task, go: Callable[[], None]) -> None:
         """The pool's gate: *task* runs now if a slot is free, else once one is."""
         with self._lock:
             now = self._free > 0

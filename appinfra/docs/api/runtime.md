@@ -1290,12 +1290,13 @@ for tasks that live as long as their owner, each on its own.
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`,
-a `Scheduler` or a `Scope`, each a `Spawner`. At most `limit` of the tasks spawned through it run
-at once. It runs nothing itself: each task is the spawner's own, returned unchanged, and `name`,
-`done`, `target` and `derive_lg` go to the spawner as given. A `Spawner` of the caller's own has
-one of these spawn the task within its `spawn()` call, on the calling thread: for one that spawns
-on another thread, `spawn()` raises `RuntimeError` once the spawner has returned, and cancels the
-task it launched there, which no slot bounds; the same for a `Group`.
+a `Scheduler`, a `Scope`, another `Pool` or an `After`, each a `Spawner`. At most `limit` of the
+tasks spawned through it run at once. It runs nothing itself: each task is the spawner's own,
+returned unchanged, and `name`, `done`, `target` and `derive_lg` go to the spawner as given. A
+`Spawner` of the caller's own has one of these spawn the task within its `spawn()` call, on the
+calling thread: for one that spawns on another thread, `spawn()` raises `RuntimeError` once the
+spawner has returned, and cancels the task it launched there, which no slot bounds; the same for
+a `Group` and an `After`.
 
 ```python
 from appinfra.runtime import Pool, this_task
@@ -1345,13 +1346,14 @@ there.
 through it is pending until `promise` is settled. Pending, it is made and registered with the
 runtime, and holds nothing it would run on: no thread, no slot of a `Pool` behind it, no worker of
 a `Scheduler`. Once the promise has a value the task is launched; if it fails, the task ends
-stopped without its call, as a pending task that is cancelled does.
+stopped without its call, as a pending task that is cancelled does. The promise's error is not
+passed to the task: `promise.wait(0)` raises it.
 
 ```python
 from appinfra.runtime import After, Promise
 
 go: Promise[None] = Promise()
-task = After(rt, go).spawn(serve, port, target=Target.SCHED)  # pending
+task = After(rt, go).spawn(serve, port)  # pending
 go.settle(None)  # launched
 ```
 
@@ -1367,6 +1369,8 @@ go.settle(None)  # launched
   there, of any target
 - the gate is passed before a `Pool`'s behind it: a pending task takes no slot until it is
   launched
+- a `Scope` on an `After`, `Scope(After(spawner, promise))`, holds what its tasks spawn through
+  `this_task()`, as one on a `Pool` does; that passes no gate
 
 ## Scheduler
 

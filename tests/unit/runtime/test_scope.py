@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Pool, Scheduler, Scope, Task
+from appinfra.runtime import After, Pool, Promise, Scheduler, Scope, Task
 
 
 class Job(Task):
@@ -163,6 +163,12 @@ class TestMadeClass:
         outer = Scope(MagicMock(), name="outer")
         assert Scope(Pool(outer, 2))._default_name() == "outer"
         assert Scope(Pool(outer, 2), name="own")._default_name() == "own"
+
+    def test_through_an_after_an_untyped_scope_is_as_the_outer_one(self) -> None:
+        outer = Scope(MagicMock(), name="outer", task_type=Job)
+        inner = Scope(After(Pool(outer, 2), Promise()))
+        assert inner._made_class() is Job
+        assert inner._default_name() == "outer"
 
     def test_a_class_sent_to_another_process_is_at_module_level(self) -> None:
         class Local(Task):
