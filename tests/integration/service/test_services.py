@@ -32,7 +32,7 @@ from appinfra.service import (
     StartTimeoutError,
 )
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, Probe, Stubborn
+from tests.helpers.service import DUE, Probe, SlowFinalize, Stubborn
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -118,6 +118,22 @@ def test_of_two_spawned_at_once_under_one_name_one_runs(
     assert recv_all(steps, 1) == ["finalize"] and len(steps) == 0
 
 
+def test_a_stop_does_not_cut_a_local_async_finalize_short(
+    rt: Runtime, lg: Logger
+) -> None:
+    # On the runtime's loop, a stop cancels the coroutine where it awaits
+    services = Services.start(rt, Config(stop_timeout=DUE, target=Target.LOCAL))
+    steps: Chan[str] = Chan(None)
+    go: Chan[None] = Chan(None)
+    task = services.spawn(SlowFinalize(lg, "svc", steps, go))
+    assert steps.recv(timeout=DUE) == "finalize"  # run() has returned
+    task.cancel()
+    go.send(None, timeout=DUE)
+    assert steps.recv(timeout=DUE) == "finalized"
+    assert task.join(DUE)
+    assert services.cancel().join(DUE)
+
+
 def test_a_wait_on_a_service_queued_at_the_stop_ends(lg: Logger) -> None:
     with Runtime(lg, spawner=one_worker) as rt:
         services = Services.start(rt, Config(stop_timeout=DUE))
@@ -197,10 +213,10 @@ def test_a_service_is_awaited_ready_in_a_coroutine(
 ) -> None:
     steps: Chan[str] = Chan(None)
     task = services.spawn(Probe(lg, "svc", steps, park=True))
-    asyncio.run(task.ready())
+    asyncio.run(task.await_ready())
     failed = services.spawn(Probe(lg, "bad", steps, setup_error=OSError()))
     with pytest.raises(NotReadyError):
-        asyncio.run(failed.ready())
+        asyncio.run(failed.await_ready())
 
 
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(

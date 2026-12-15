@@ -12,9 +12,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import appinfra.service
-from appinfra.runtime import TaskDone
+from appinfra.runtime import Chan, ChanReply, TaskDone
 from appinfra.service import DuplicateServiceError, StartTimeoutError
-from appinfra.service.manager import Book, Join, Ready, WaitReady
+from appinfra.service.manager import Book, Join, Ready, Request, WaitReady, _take
 
 
 class FakeScope:
@@ -175,12 +175,47 @@ class TestDeadline:
         assert book.expire(110.0) is None
         scope.tasks[1].cancel.assert_not_called()
 
+    def test_a_wait_after_the_deadline_is_told_of_it(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        join(book, scope, 1, now=100.0)
+        book.expire(110.0)
+        assert isinstance(wait(book, 1).outcome, StartTimeoutError)
+
+    def test_a_ready_after_the_deadline_is_ignored(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        join(book, scope, 1, now=100.0)
+        book.expire(110.0)
+        book.ready(Ready(1))  # announced as its stop came
+        assert isinstance(wait(book, 1).outcome, StartTimeoutError)
+
     def test_deadlines_come_in_order(self, book: Book, scope: FakeScope) -> None:
         join(book, scope, 1, now=100.0)
         book.ended(scope.end(1))
         scope.spawned(2)
         book.join(Join(2, "other", Reply()), 105.0)  # type: ignore[arg-type]
         assert book.expire(100.0) == 115.0  # the ended run's is dropped
+
+
+class TestLoop:
+    def test_a_join_buffered_before_its_task_s_end_is_taken_first(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # A task cancelled while its Join waits for the reply: the Join is
+        # buffered, then the task ends and its TaskDone comes on the ends
+        requests: Chan[Request] = Chan(None)
+        scope.spawned(1)
+        requests.send(Join(1, "svc", ChanReply()))
+        waiting = wait(book, 1)  # parked: asked before the join
+        _take(book, scope.end(1), requests, 0.0)  # the end, chosen first by select
+        while True:  # then what the loop finds still buffered
+            try:
+                _take(book, requests.recv(timeout=0), requests, 0.0)
+            except TimeoutError:
+                break
+        assert waiting.outcome is False
+        assert wait(book, 1).outcome is False
 
 
 def test_the_package_exports_its_api() -> None:

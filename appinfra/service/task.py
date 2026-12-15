@@ -41,10 +41,12 @@ class ServiceTask(Task):
         """Wait up to *timeout* seconds for the service to be ready.
 
         Raises:
-            NotReadyError: If its task ended before it was ready, caused by
-                how it ended.
-            StartTimeoutError: If it was not ready within its start timeout.
-            DuplicateServiceError: If its name was taken.
+            NotReadyError: If it will not be ready: its task ended before it
+                was, caused by how it ended; or as one of these subclasses:
+            StartTimeoutError: It was not ready within its start timeout and
+                is being stopped for it; once its task has ended, NotReadyError
+                caused by that stop.
+            DuplicateServiceError: Its name was taken.
             TimeoutError: If it is not ready after *timeout*.
             StoppedError: If *stop* is set meanwhile.
             TypeError: If it is not a service's task.
@@ -62,7 +64,7 @@ class ServiceTask(Task):
             raise TimeoutError(f"service {self.name} not ready after {timeout}s")
         self._raise_not_ready()
 
-    async def ready(self) -> None:
+    async def await_ready(self) -> None:
         """wait_ready() in a coroutine, without a timeout."""
         requests = self._requests_of()
         try:

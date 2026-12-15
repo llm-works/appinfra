@@ -22,7 +22,8 @@ class Config:
     """Seconds a stop of the Services waits for its services; then they are killed."""
 
     target: Target = Target.SCHED
-    """Where a service's task runs: by default in a worker of the runtime's spawner."""
+    """Where a service's task runs: by default in a worker of the runtime's spawner,
+    which a runtime built without ``spawner=`` lacks; Target.LOCAL needs none."""
 
     def __post_init__(self) -> None:
         for field in ("start_timeout", "stop_timeout"):

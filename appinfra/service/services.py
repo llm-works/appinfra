@@ -18,7 +18,7 @@ class Services(Task):
     cancel() stops every service, killing those still running after the stop
     timeout; then wait() returns.
 
-    Example:
+    Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())
         services.spawn(Api(lg)).wait_ready(10.0)
         services.cancel().join()

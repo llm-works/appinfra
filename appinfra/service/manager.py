@@ -64,6 +64,7 @@ class _Run:
 
     name: str
     ready: bool = False
+    failed: StartTimeoutError | None = None  # past its deadline: it is being stopped
     waiters: list[ChanReply[bool]] = field(default_factory=list)
 
 
@@ -93,9 +94,10 @@ class Book:
         msg.reply.answer(None)
 
     def ready(self, msg: Ready) -> None:
-        """The run of *msg* is ready; a second Ready does nothing."""
+        """The run of *msg* is ready; a second Ready, or one past the deadline,
+        does nothing."""
         run = self._runs.get(msg.task_id)
-        if run is not None and not run.ready:
+        if run is not None and not run.ready and run.failed is None:
             run.ready = True
             _answer(run.waiters, True)
 
@@ -103,7 +105,9 @@ class Book:
         """Answer *msg* now if its run is ready or over; else once it is."""
         run = self._runs.get(msg.task_id)
         if run is not None:
-            if run.ready:
+            if run.failed is not None:
+                msg.reply.fail(run.failed)
+            elif run.ready:
                 msg.reply.answer(True)
             else:
                 run.waiters.append(msg.reply)
@@ -141,7 +145,7 @@ class Book:
     def _expire(self, task_id: int, run: _Run) -> None:
         """Stop *run*, of *task_id*: it was not ready in time."""
         self._lg.warning("service not ready in time", extra={"service": run.name})
-        why = StartTimeoutError(run.name, self._start_timeout)
+        why = run.failed = StartTimeoutError(run.name, self._start_timeout)
         for reply in run.waiters:
             reply.fail(why)
         run.waiters.clear()
@@ -201,12 +205,21 @@ def _serve(
             continue
         except StoppedError:
             return
-        _take(book, value, time.monotonic())
+        _take(book, value, requests, time.monotonic())
 
 
-def _take(book: Book, value: Request | TaskDone, now: float) -> None:
-    """Take *value*, a request or an end, into *book*."""
+def _take(
+    book: Book, value: Request | TaskDone, requests: Chan[Request], now: float
+) -> None:
+    """Take *value*, a request or an end, into *book*. Before an end, the
+    requests buffered by then: its task's Join is among them, as the task sent
+    it before it ended."""
     if isinstance(value, TaskDone):
+        while True:
+            try:
+                _take(book, requests.recv(timeout=0), requests, now)
+            except TimeoutError:
+                break
         book.ended(value)
     elif isinstance(value, Join):
         book.join(value, now)

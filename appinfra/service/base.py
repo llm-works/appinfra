@@ -52,10 +52,12 @@ class Service(ABC):
         ...
 
     def setup(self) -> None:
-        """Initialize the service before run(); raise to abort the start."""
+        """Initialize the service before run(); raise to abort the start. A
+        raise is not followed by finalize(): undo partial work here."""
 
     def finalize(self) -> None:
-        """Clean up once run() has ended, however it ended."""
+        """Clean up once setup() has returned: after run(), however it ended,
+        or in its place if the service was stopped before it began."""
 
     def ready(self) -> None:
         """Announce the service ready; a later call does nothing.
@@ -84,10 +86,12 @@ class AsyncService(Service):
         ...
 
     async def setup(self) -> None:  # type: ignore[override]
-        """Initialize the service before run(); raise to abort the start."""
+        """Initialize the service before run(); raise to abort the start. A
+        raise is not followed by finalize(): undo partial work here."""
 
     async def finalize(self) -> None:  # type: ignore[override]
-        """Clean up once run() has ended, however it ended."""
+        """Clean up once setup() has returned: after run(), however it ended,
+        or in its place if the service was stopped before it began."""
 
 
 class ScheduledService(Service):

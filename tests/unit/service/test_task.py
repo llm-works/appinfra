@@ -26,4 +26,4 @@ def test_waiting_for_one_not_a_service_is_refused() -> None:
 
 def test_awaiting_one_not_a_service_is_refused() -> None:
     with pytest.raises(TypeError, match="task 7 is not a service"):
-        asyncio.run(made_by_its_scope().ready())
+        asyncio.run(made_by_its_scope().await_ready())

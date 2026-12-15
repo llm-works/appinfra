@@ -45,8 +45,20 @@ async def run_async(service: AsyncService, requests: Chan[Request]) -> Any:
         _started(service)
         return await service.run()
     finally:
+        await _finalize_async(service)
+
+
+async def _finalize_async(service: AsyncService) -> None:
+    """finalize() run to its end; a stop meanwhile is raised once it has ended.
+    The runtime cancels a task once: the second await is not cut short."""
+    finalize = asyncio.ensure_future(service.finalize())
+    try:
         with _finalizing(service):
-            await service.finalize()
+            await asyncio.shield(finalize)
+    except asyncio.CancelledError:
+        with _finalizing(service):
+            await finalize
+        raise
 
 
 @contextlib.contextmanager

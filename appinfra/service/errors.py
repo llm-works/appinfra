@@ -70,27 +70,28 @@ class SetupError(Error):
         return wrapped
 
 
-class StartTimeoutError(Error, TimeoutError):
-    """A service was not ready within its start timeout; it is stopped."""
-
-    def __init__(self, name: str, timeout: float) -> None:
-        self.service_name = name
-        self.timeout = timeout
-        super().__init__(f"{name}: not ready within {timeout}s")
-
-
 class NotReadyError(Error):
-    """A service's task ended before the service was ready."""
+    """A service will not be ready: its task ended before it was. Its
+    subclasses say why, where the task's own error does not."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name
         super().__init__(f"{name}: ended before it was ready")
 
 
-class DuplicateServiceError(Error):
+class StartTimeoutError(NotReadyError, TimeoutError):
+    """A service was not ready within its start timeout; it is stopped."""
+
+    def __init__(self, name: str, timeout: float) -> None:
+        self.service_name = name
+        self.timeout = timeout
+        Error.__init__(self, f"{name}: not ready within {timeout}s")
+
+
+class DuplicateServiceError(NotReadyError):
     """A service was spawned under a name another service of the same Services
     holds: its task ends with this error before its setup()."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name
-        super().__init__(f"{name}: a service of that name is running")
+        Error.__init__(self, f"{name}: a service of that name is running")

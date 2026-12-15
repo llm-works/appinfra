@@ -82,5 +82,17 @@ def test_a_setup_error_is_not_wrapped_again() -> None:
     assert SetupError.of("svc", error) is error
 
 
+@pytest.mark.parametrize(
+    "error",
+    [DuplicateServiceError("svc"), StartTimeoutError("svc", 1.5)],
+    ids=lambda e: type(e).__name__,
+)
+def test_each_way_a_start_fails_is_not_ready(error: Exception) -> None:
+    """One except clause for "it will not be ready"; each keeps its message."""
+    message = str(error)
+    with pytest.raises(NotReadyError, match=message):
+        raise error
+
+
 def test_a_start_timeout_is_a_timeout() -> None:
     assert isinstance(StartTimeoutError("svc", 1.5), TimeoutError)

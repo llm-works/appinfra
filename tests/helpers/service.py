@@ -138,3 +138,23 @@ class Stubborn(Service):
     def run(self) -> None:
         self._steps.send("run", timeout=DUE)
         threading.Event().wait()
+
+
+class SlowFinalize(AsyncService):
+    """run() returns at once; finalize() reports "finalize", waits for a value
+    on *go*, then reports "finalized"."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str], go: Chan[None]):
+        self._lg, self._name, self._steps, self._go = lg, name, steps, go
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def run(self) -> None:
+        pass
+
+    async def finalize(self) -> None:
+        await self._steps.asend("finalize")
+        await self._go.arecv(timeout=DUE)
+        await self._steps.asend("finalized")
