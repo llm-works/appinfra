@@ -33,7 +33,7 @@ def _check(
         target.write_text(source)
     env = fixture_env(project)
     if inline is None:
-        del env["APPINFRA_DEV_CHECK_INLINE_FAILURES"]
+        env.pop("APPINFRA_DEV_CHECK_INLINE_FAILURES", None)
     else:
         env["APPINFRA_DEV_CHECK_INLINE_FAILURES"] = inline
     return run_check(project, env)

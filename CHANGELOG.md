@@ -166,7 +166,8 @@ For API stability guarantees and deprecation policy, see
   `InfraConfig`, `LoggingConfig`, `DatabaseConfig` and a no-op `validate_config`; check
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
 - **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
-  `ObservabilityError`: nothing in appinfra triggered its events.
+  `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
+  project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
 - A task killed before its function is called ends as stopped at once, never lost: a thread not
