@@ -21,11 +21,11 @@ from ..core.task import Task, this_task
 from .measure import (
     TaskCost,
     ThreadArrivals,
-    bytes_per_warmed,
     check_count,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
+    task_cost,
 )
 
 
@@ -113,14 +113,14 @@ def _spawn_parked(tasks: Runtime, count: int) -> tuple[list[Task], float]:
 
 
 def thread_cost(tasks: Runtime, count: int) -> TaskCost:
-    """Bytes per parked thread task on *tasks*, over *count* threads run once
-    as plain threads and once as runtime tasks."""
-    plain, parked = bytes_per_warmed(lambda: _start_plain(count), _end, count)
-    _end(parked)
-    start = functools.partial(_start_tasks, tasks, count)
-    net, parked = bytes_per_warmed(start, _end, count)
-    _end(parked)
-    return TaskCost(base=plain, runtime=net - plain)
+    """Bytes per parked thread task on *tasks*, over *count* threads run as
+    plain threads and as runtime tasks, in rounds."""
+    return task_cost(
+        functools.partial(_start_plain, count),
+        functools.partial(_start_tasks, tasks, count),
+        _end,
+        count,
+    )
 
 
 def thread_rates(tasks: Runtime, count: int) -> tuple[float, float]:

@@ -11,8 +11,9 @@ alone and by a runtime's stop(), idle CPU, and round trips over channels, measur
 with appinfra.runtime.bench; run with ``make test.perf.v`` to see the numbers.
 
 By default the benchmark runs 1,000 loop tasks, 100 thread tasks and 4 process
-tasks, as a regression check that fits ``make check``: the memory measurement
-varies by tens of bytes there, well within its ceiling.
+tasks, as a regression check that fits ``make check``. A memory figure is the
+least of a few rounds: within a few bytes, as an allocation made once (a table
+growing, by some 130 B per loop task) adds to one round only.
 ``APPINFRA_RUNTIME_BENCH=full`` runs 100,000, 1,000 and 20.
 """
 

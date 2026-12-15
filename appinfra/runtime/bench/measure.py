@@ -22,6 +22,10 @@ from ..errors import StoppedError
 
 T = TypeVar("T")
 
+# Rounds a task's cost is measured in: an allocation made once, as a table
+# growing, lands in one round's measurement and not in the others
+COST_ROUNDS = 3
+
 # Spawns *count* tasks of one kind on a runtime, each parked until it is stopped;
 # returns them, and how many per second were spawned and running
 SpawnParked = Callable[[Runtime, int], tuple[list[Task], float]]
@@ -162,18 +166,48 @@ def bytes_per(start: Callable[[], T], count: int) -> tuple[float, T]:
     return size / count, started
 
 
-def bytes_per_warmed(
-    start: Callable[[], T], end: Callable[[T], object], count: int
-) -> tuple[float, T]:
-    """bytes_per() of *start*, after one unmeasured warm-up run of *start* and
-    *end*, which keeps container growth out of the figure."""
+def least_cost(
+    plain: Callable[[], float], net: Callable[[], float], rounds: int
+) -> TaskCost:
+    """The cost of a task from *rounds* measurements of the bytes per plain
+    task and per runtime task, taken in turn: the least of each, as an
+    allocation made once only adds to the round it lands in."""
+    check_count(rounds)
+    plains, nets = [], []
+    for _ in range(rounds):
+        plains.append(plain())
+        nets.append(net())
+    base = min(plains)
+    return TaskCost(base=base, runtime=min(nets) - base)
+
+
+def task_cost(
+    plain: Callable[[], T], net: Callable[[], T], end: Callable[[T], object], count: int
+) -> TaskCost:
+    """least_cost() of COST_ROUNDS rounds of bytes per task, *plain* and *net*
+    each starting *count*, ended by *end*: in one tracing session, after one
+    unmeasured run of each, which keeps container growth out."""
     check_count(count)
     owned = not tracemalloc.is_tracing()
     if owned:
         tracemalloc.start()
     try:
-        end(start())
-        return bytes_per(start, count)
+        end(plain())
+        end(net())
+        return least_cost(
+            lambda: _bytes_ended(plain, end, count),
+            lambda: _bytes_ended(net, end, count),
+            COST_ROUNDS,
+        )
     finally:
         if owned:
             tracemalloc.stop()
+
+
+def _bytes_ended(
+    start: Callable[[], T], end: Callable[[T], object], count: int
+) -> float:
+    """bytes_per() of *start*; what it started is then ended by *end*."""
+    cost, started = bytes_per(start, count)
+    end(started)
+    return cost

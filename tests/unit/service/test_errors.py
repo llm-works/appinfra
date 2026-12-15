@@ -10,6 +10,7 @@ import threading
 import pytest
 
 from appinfra.service import (
+    DependencyCycleError,
     DuplicateServiceError,
     NotReadyError,
     SetupError,
@@ -21,6 +22,7 @@ ERRORS = [
     StartTimeoutError("svc", 1.5),
     NotReadyError("svc"),
     DuplicateServiceError("svc"),
+    DependencyCycleError(["a", "b", "a"]),
 ]
 
 
@@ -84,7 +86,11 @@ def test_a_setup_error_is_not_wrapped_again() -> None:
 
 @pytest.mark.parametrize(
     "error",
-    [DuplicateServiceError("svc"), StartTimeoutError("svc", 1.5)],
+    [
+        DuplicateServiceError("svc"),
+        StartTimeoutError("svc", 1.5),
+        DependencyCycleError(["a", "a"]),
+    ],
     ids=lambda e: type(e).__name__,
 )
 def test_each_way_a_start_fails_is_not_ready(error: Exception) -> None:

@@ -127,6 +127,16 @@ class TestGate:
         go.settle(None)
         assert len(ran) == 0
 
+    def test_a_kill_while_pending_ends_it_without_its_call(self, rt: Runtime) -> None:
+        go: Promise[None] = Promise()
+        ran: Chan[str] = Chan(None)
+        task = After(rt, go).spawn(reports, ran)
+        task.kill()
+        assert task.join(DUE) and task.state is TaskState.STOPPED
+        assert not go._chan._state.receivers  # its gate's waiter is gone
+        go.settle(None)
+        assert len(ran) == 0
+
     def test_each_task_waits_on_the_same_promise(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
         after = After(rt, go)

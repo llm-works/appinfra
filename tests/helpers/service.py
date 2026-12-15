@@ -193,3 +193,52 @@ class SlowFinalize(AsyncService):
         await self._steps.asend("finalize")
         await self._go.arecv(timeout=DUE)
         await self._steps.asend("finalized")
+
+
+class Tier(Service):
+    """Reports "<name> <step>" on *steps* for setup, run and finalize; run()
+    waits for its stop. Starts after the services named in *depends_on*."""
+
+    def __init__(
+        self, lg: Logger, name: str, steps: Chan[str], depends_on: tuple[str, ...] = ()
+    ) -> None:
+        self._lg, self._name, self._steps = lg, name, steps
+        self.depends_on = depends_on
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def setup(self) -> None:
+        self._steps.send(f"{self._name} setup", timeout=DUE)
+
+    def run(self) -> None:
+        self._steps.send(f"{self._name} run", timeout=DUE)
+        self.stopping.wait(DUE)
+
+    def finalize(self) -> None:
+        self._steps.send(f"{self._name} finalize", timeout=DUE)
+
+
+class AsyncTier(AsyncService):
+    """Tier as an AsyncService: its readiness is told from an event loop."""
+
+    def __init__(
+        self, lg: Logger, name: str, steps: Chan[str], depends_on: tuple[str, ...] = ()
+    ) -> None:
+        self._lg, self._name, self._steps = lg, name, steps
+        self.depends_on = depends_on
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def setup(self) -> None:
+        await self._steps.asend(f"{self._name} setup")
+
+    async def run(self) -> None:
+        await self._steps.asend(f"{self._name} run")
+        await self.stopping.stopped()
+
+    async def finalize(self) -> None:
+        await self._steps.asend(f"{self._name} finalize")

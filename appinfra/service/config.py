@@ -15,11 +15,15 @@ class Config:
     """How a Services runs its services."""
 
     start_timeout: float = 30.0
-    """Seconds a service has to be ready, from its run's start (not counting a wait
-    for a worker); past them it is stopped."""
+    """Seconds a service has to be ready, from its run's start once each service it
+    depends on is ready (not counting a wait for a worker); past them it is stopped.
+    One still waiting this long after its spawn on services not started (not spawned,
+    refused, or waiting for a worker) is logged."""
 
     stop_timeout: float = 30.0
-    """Seconds a stop of the Services waits for its services; then they are killed."""
+    """Seconds a stop of the Services takes at most. Its services stop in reverse
+    dependency order: each, once those depending on it have ended, gets an equal
+    share of the time left with each level it depends on, and is killed past it."""
 
     target: Target = Target.SCHED
     """Where a service's task runs: by default in a worker of the runtime's spawner,
