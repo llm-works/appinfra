@@ -199,7 +199,8 @@ shows whether `check.sh` itself changed an outcome.
 
 With fail-fast (`make check`), the summary of a failed run shows only the failed test ids and
 their first `E` lines; `make check.all` shows only which checks failed, unless
-`APPINFRA_DEV_CHECK_INLINE_FAILURES` is set, as in a CI job. The full output of each
+`APPINFRA_DEV_CHECK_INLINE_FAILURES` is set, for a run whose `.build/check/` its reader cannot
+reach. The full output of each
 failed check is kept in `.build/check/`, in a file named after the check (for example
 `.build/check/type-checking-examples.log`), and the summary prints that path. This is the only
 record of a failure that does not reproduce on rerun. Each run of `make check`, a concurrent one
