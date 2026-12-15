@@ -33,6 +33,7 @@ from appinfra.runtime import (
 )
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -145,8 +146,14 @@ class TestGate:
         del gate
         go.settle(None)
         assert ran.recv(timeout=DUE) == "ran"
-        gc.collect()
-        assert opened() is None
+
+        def gone() -> bool:
+            gc.collect()
+            return opened() is None
+
+        # rt-io may still be on the calls it ran to open the gate: no event
+        # tells when it has let go of them
+        assert wait_until(gone, DUE)
         task.cancel()
         task.join(DUE)
 
