@@ -49,7 +49,8 @@ class Services(Task):
         its slots while it runs, so a pool of N runs at most N-1 services."""
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
-        services = Scope(spawner, task_type=ServiceTask)
+        # No timeout of its own: the manager closes it within the stop timeout
+        services = Scope(spawner, task_type=ServiceTask, timeout=0)
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
             inbox,

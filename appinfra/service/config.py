@@ -19,7 +19,9 @@ class Config:
     depends on is ready (not counting a wait for a worker); past them it is stopped."""
 
     stop_timeout: float = 30.0
-    """Seconds a stop of the Services waits for its services; then they are killed."""
+    """Seconds a stop of the Services takes at most. Its services stop in reverse
+    dependency order: each, once those depending on it have ended, gets an equal
+    share of the time left with each level it depends on, and is killed past it."""
 
     target: Target = Target.SCHED
     """Where a service's task runs: by default in a worker of the runtime's spawner,

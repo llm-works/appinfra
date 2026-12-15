@@ -18,6 +18,7 @@ from __future__ import annotations
 import graphlib
 import heapq
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -181,6 +182,20 @@ class Book:
         order.prepare()  # no cycle: a spawn closing one is refused
         return order
 
+    def heights(self) -> dict[int, int]:
+        """Each run taken, by task id, and how many levels of runs it depends
+        on lie below it: 0 for one that depends on none."""
+        memo: dict[int, int] = {}
+
+        def height(task_id: int) -> int:
+            if task_id not in memo:
+                used = (self._names.get(n) for n in self._runs[task_id].depends_on)
+                below = (height(u) for u in used if u is not None)
+                memo[task_id] = 1 + max(below, default=-1)
+            return memo[task_id]
+
+        return {task_id: height(task_id) for task_id in self._runs}
+
     def _refuse(self, msg: Spawned, error: Exception, message: str) -> None:
         """Stop *msg*'s task before it starts: its readiness tells *error*."""
         self._lg.warning(message, extra={"service": msg.name, "exception": error})
@@ -238,7 +253,8 @@ class Book:
             dep, path = stack.pop()
             if dep == name:
                 return path
-            holder = self._holder(dep)
+            # As the stop orders them: a run ended, its end yet to come, too
+            holder = self._names.get(dep)
             if dep in seen or holder is None:
                 continue
             seen.add(dep)
@@ -271,9 +287,9 @@ def manage(
     stop: StopSignal,
 ) -> None:
     """Serve *inbox* and *ends* until *stop*, then stop the services in
-    reverse dependency order within the stop timeout, and kill what is left.
-    A task whose spawn is not taken by then, pending, is stopped as the
-    scope closes."""
+    reverse dependency order within the stop timeout, each killed past its
+    share of it. A task whose spawn is not taken by then, pending, is stopped
+    as the scope closes."""
     book = Book(lg, scope, config.start_timeout)
     try:
         _serve(book, inbox, ends, stop)
@@ -330,43 +346,68 @@ def _take_message(book: Book, msg: Message, now: float) -> None:
 def _stop_all(
     book: Book, ends: Chan[TaskDone], scope: Scope[Any], timeout: float
 ) -> None:
-    """Stop the services in order, then the scope, within *timeout* seconds;
-    then kill each task still running."""
+    """Stop the services in dependency order within *timeout* seconds, then
+    close the scope with what is left of them: its close stops the rest, a
+    spawn not taken or a task a run spawned, and kills what outlasts it,
+    whatever the ordered stop raised."""
     deadline = time.monotonic() + timeout
-    _stop_in_order(book, ends, scope, deadline)
-    if not scope.close(max(0.0, deadline - time.monotonic())):
-        for task in scope.tasks:
-            task.kill()
+    with scope:  # made with no timeout of its own: leaving kills what is left
+        try:
+            _stop_in_order(
+                book,
+                scope,
+                deadline,
+                lambda wait: ends.recv(timeout=wait),
+                time.monotonic,
+            )
+        finally:
+            scope.close(max(0.0, deadline - time.monotonic()))
 
 
 def _stop_in_order(
-    book: Book, ends: Chan[TaskDone], scope: Scope[Any], deadline: float
+    book: Book,
+    scope: Scope[Any],
+    deadline: float,
+    recv: Callable[[float], TaskDone],
+    clock: Callable[[], float],
 ) -> None:
-    """Cancel each run taken once every run depending on it has ended, until
-    all have or *deadline* passes. A pending one ends at once."""
+    """Cancel each run taken once every run depending on it has ended, and
+    kill it once it has had its share of the time left to *deadline*: an
+    equal one with each level of runs it depends on, all of it for one that
+    depends on none. A kill counts as its end. *recv* takes the next end
+    within a timeout; *clock* tells the time."""
     order = book.stop_order()
-    stopping: set[int] = set()  # cancelled, their end yet to come
+    heights = book.heights()
+    due: dict[int, float] = {}  # cancelled, by task id: when to kill it
     while order.is_active():
-        if _cancel_ready(order, scope, stopping):
-            continue  # one had ended: what it used may be next
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return
+        now = clock()
+        left = max(0.0, deadline - now)
+        shares = {task_id: left / (h + 1) for task_id, h in heights.items()}
+        if _cancel_ready(order, scope, due, shares, now) or _kill_due(
+            order, scope, due, now
+        ):
+            continue  # one is done: what it used may be next
+        if not due:
+            return  # nothing to wait for: cannot happen without a cycle
         try:
-            done = ends.recv(timeout=left)
+            done = recv(max(0.0, min(due.values()) - now))
         except TimeoutError:
-            return
+            continue
         book.ended(done)
-        if done.task_id in stopping:
-            stopping.discard(done.task_id)
+        if due.pop(done.task_id, None) is not None:
             order.done(done.task_id)
 
 
 def _cancel_ready(
-    order: graphlib.TopologicalSorter[int], scope: Scope[Any], stopping: set[int]
+    order: graphlib.TopologicalSorter[int],
+    scope: Scope[Any],
+    due: dict[int, float],
+    shares: dict[int, float],
+    now: float,
 ) -> bool:
-    """Cancel each run *order* has ready to stop, and add it to *stopping*;
-    True if one of them had ended already, and is done in *order*."""
+    """Cancel each run *order* has ready to stop, due to be killed once its
+    share of the time left has passed; True if one of them had ended already,
+    and is done in *order*."""
     freed = False
     for task_id in order.get_ready():
         task = scope.task(task_id)
@@ -374,6 +415,24 @@ def _cancel_ready(
             order.done(task_id)
             freed = True
         else:
-            stopping.add(task_id)
+            due[task_id] = now + shares[task_id]
             task.cancel()
     return freed
+
+
+def _kill_due(
+    order: graphlib.TopologicalSorter[int],
+    scope: Scope[Any],
+    due: dict[int, float],
+    now: float,
+) -> bool:
+    """Kill each run past its share, and have it done in *order*; True if
+    one was."""
+    over = [task_id for task_id, at in due.items() if at <= now]
+    for task_id in over:
+        del due[task_id]
+        task = scope.task(task_id)
+        if task is not None:
+            task.kill()
+        order.done(task_id)
+    return bool(over)

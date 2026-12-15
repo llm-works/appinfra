@@ -6,14 +6,13 @@ on a fake clock; its ordered stop; and the package's public API."""
 
 from __future__ import annotations
 
-import time
 from unittest.mock import MagicMock
 
 import pytest
 
 import appinfra.service
-from appinfra.runtime import Chan, Promise, TaskDone
-from appinfra.service import DependencyCycleError, DuplicateServiceError
+from appinfra.runtime import Chan, Promise, StopSignal, TaskDone
+from appinfra.service import Config, DependencyCycleError, DuplicateServiceError
 from appinfra.service.manager import (
     Book,
     Message,
@@ -24,6 +23,7 @@ from appinfra.service.manager import (
     TimedOut,
     _stop_in_order,
     _take,
+    manage,
 )
 
 
@@ -44,16 +44,52 @@ class FakeScope:
         del self.tasks[task_id]
         return TaskDone(task_id, "svc", None, None)
 
-    def ends_on_cancel(
-        self, task_id: int, ends: Chan[TaskDone], log: list[int]
-    ) -> None:
-        """Have the cancel of *task_id* end it: logged, its end sent on *ends*."""
+
+class Ends:
+    """The manager's ends on a fake clock: an end comes at the time it is
+    scheduled for, and a receive with none due by its timeout lets the
+    clock run to it and raises TimeoutError."""
+
+    def __init__(self, scope: FakeScope) -> None:
+        self.now = 0.0
+        self._scope = scope
+        self._due: list[tuple[float, int]] = []  # (time, task id), in time order
+        self.cancelled: list[tuple[float, int]] = []  # (time, task id)
+        self.killed: list[tuple[float, int]] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def recv(self, timeout: float) -> TaskDone:
+        if self._due and self._due[0][0] <= self.now + timeout:
+            at, task_id = self._due.pop(0)
+            self.now = max(self.now, at)
+            return self._scope.end(task_id)
+        self.now += timeout
+        raise TimeoutError
+
+    def stops_after(self, task_id: int, seconds: float | None) -> None:
+        """Have *task_id*'s cancel end it *seconds* later; None: never."""
 
         def cancel() -> None:
-            log.append(task_id)
-            ends.send(self.end(task_id))
+            self.cancelled.append((self.now, task_id))
+            if seconds is not None:
+                self._due.append((self.now + seconds, task_id))
+                self._due.sort()
 
-        self.tasks[task_id].cancel.side_effect = cancel
+        task = self._scope.tasks[task_id]
+        task.cancel.side_effect = cancel
+        task.kill.side_effect = lambda: self.killed.append((self.now, task_id))
+
+    def stop(self, book: Book, timeout: float) -> None:
+        """Run the ordered stop from now, within *timeout*."""
+        _stop_in_order(
+            book,
+            self._scope,  # type: ignore[arg-type]
+            self.now + timeout,
+            self.recv,
+            self.clock,
+        )
 
 
 class Run:
@@ -351,6 +387,20 @@ class TestCycle:
         assert isinstance(run.refusal, DependencyCycleError)
         assert run.refusal.cycle == ["a", "a"]
 
+    def test_a_cycle_through_a_run_whose_end_is_not_taken_is_refused(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # The stop orders by every run the book holds, ended or not
+        ready(book, 1, spawn(book, scope, 1, name="x"))
+        ready(book, 2, spawn(book, scope, 2, name="d", depends_on=("x",)))
+        ready(book, 3, spawn(book, scope, 3, name="a", depends_on=("d",)))
+        book.ended(scope.end(1))
+        scope.end(2)  # ended; its TaskDone not taken yet
+        x = spawn(book, scope, 4, name="x", depends_on=("a",))
+        assert isinstance(x.refusal, DependencyCycleError)
+        assert x.refusal.cycle == ["x", "a", "d", "x"]
+        book.stop_order()  # no CycleError
+
     def test_a_shared_dependency_is_no_cycle(
         self, book: Book, scope: FakeScope
     ) -> None:
@@ -360,41 +410,114 @@ class TestCycle:
         assert b.refusal is None and not b.go.is_settled()  # held, not refused
 
 
+def chain(book: Book, scope: FakeScope) -> None:
+    """db (1) <- api (2) <- web (3): web depends on api, api on db."""
+    spawn(book, scope, 1, name="db")
+    spawn(book, scope, 2, name="api", depends_on=("db",))
+    spawn(book, scope, 3, name="web", depends_on=("api",))
+
+
+class TestHeights:
+    def test_a_run_is_as_high_as_its_longest_path_down(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, name="db")
+        spawn(book, scope, 2, name="api", depends_on=("db",))
+        spawn(book, scope, 3, name="web", depends_on=("api", "db"))  # a diamond
+        spawn(book, scope, 4, name="alone")
+        assert book.heights() == {1: 0, 2: 1, 3: 2, 4: 0}
+
+    def test_a_dependency_not_spawned_adds_no_level(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, name="api", depends_on=("db",))
+        assert book.heights() == {1: 0}
+
+
 class TestStopOrder:
     def test_each_stops_once_those_depending_on_it_have_ended(
         self, book: Book, scope: FakeScope
     ) -> None:
-        ends: Chan[TaskDone] = Chan(None)
-        cancelled: list[int] = []
-        spawn(book, scope, 1, name="db")
-        spawn(book, scope, 2, name="api", depends_on=("db",))
-        spawn(book, scope, 3, name="web", depends_on=("api", "db"))
+        chain(book, scope)
+        ends = Ends(scope)
         for task_id in (1, 2, 3):
-            scope.ends_on_cancel(task_id, ends, cancelled)
-        _stop_in_order(book, ends, scope, time.monotonic() + 60.0)  # type: ignore[arg-type]
-        assert cancelled == [3, 2, 1]
+            ends.stops_after(task_id, 1.0)
+        ends.stop(book, 30.0)
+        assert ends.cancelled == [(0.0, 3), (1.0, 2), (2.0, 1)]
+        assert ends.killed == []
 
     def test_one_ended_already_frees_what_it_used(
         self, book: Book, scope: FakeScope
     ) -> None:
-        ends: Chan[TaskDone] = Chan(None)
-        cancelled: list[int] = []
         spawn(book, scope, 1, name="db")
         spawn(book, scope, 2, name="api", depends_on=("db",))
-        scope.ends_on_cancel(1, ends, cancelled)
-        ends.send(scope.end(2))  # ended before the stop; its end not taken
-        _stop_in_order(book, ends, scope, time.monotonic() + 60.0)  # type: ignore[arg-type]
-        assert cancelled == [1]
+        ends = Ends(scope)
+        ends.stops_after(1, 1.0)
+        scope.end(2)  # ended before the stop; its end not taken
+        ends.stop(book, 30.0)
+        assert ends.cancelled == [(0.0, 1)]
 
-    def test_past_the_deadline_it_waits_no_more(
+    def test_each_gets_an_equal_share_of_the_time_left(
         self, book: Book, scope: FakeScope
     ) -> None:
-        ends: Chan[TaskDone] = Chan(None)
-        spawn(book, scope, 1, name="db")
-        spawn(book, scope, 2, name="api", depends_on=("db",))
-        _stop_in_order(book, ends, scope, time.monotonic() - 1.0)  # type: ignore[arg-type]
-        scope.tasks[2].cancel.assert_called_once()  # its end never comes
-        scope.tasks[1].cancel.assert_not_called()  # the scope's close takes it
+        # None stops: each is killed at its share, and the last at the end
+        chain(book, scope)
+        ends = Ends(scope)
+        for task_id in (1, 2, 3):
+            ends.stops_after(task_id, None)
+        ends.stop(book, 30.0)
+        assert ends.killed == [(10.0, 3), (20.0, 2), (30.0, 1)]
+
+    def test_a_hung_dependent_leaves_its_dependencies_their_stop(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        chain(book, scope)
+        ends = Ends(scope)
+        ends.stops_after(3, None)
+        ends.stops_after(2, 1.0)
+        ends.stops_after(1, 1.0)
+        ends.stop(book, 30.0)
+        assert ends.killed == [(10.0, 3)]
+        assert ends.cancelled == [(0.0, 3), (10.0, 2), (11.0, 1)]
+
+    def test_time_a_level_leaves_goes_to_those_below(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        chain(book, scope)
+        ends = Ends(scope)
+        ends.stops_after(3, 0.1)
+        ends.stops_after(2, None)  # its share: half of the 2.9s left
+        ends.stops_after(1, None)
+        ends.stop(book, 3.0)
+        assert ends.killed == [(pytest.approx(1.55), 2), (pytest.approx(3.0), 1)]
+
+    def test_runs_with_no_dependencies_get_the_whole_timeout(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, name="a")
+        spawn(book, scope, 2, name="b")
+        ends = Ends(scope)
+        ends.stops_after(1, None)
+        ends.stops_after(2, 5.0)
+        ends.stop(book, 30.0)
+        assert ends.cancelled == [(0.0, 1), (0.0, 2)]
+        assert ends.killed == [(30.0, 1)]
+
+
+def test_the_scope_closes_whatever_the_ordered_stop_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(self: Book) -> None:
+        raise RuntimeError("stop order")
+
+    monkeypatch.setattr(Book, "stop_order", broken)
+    scope = MagicMock()
+    stop = StopSignal()
+    stop.set()  # the Services is stopping: the serve loop returns at once
+    with pytest.raises(RuntimeError, match="stop order"):
+        manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop)
+    scope.close.assert_called_once()
+    scope.__exit__.assert_called_once()  # its close kills what is left
 
 
 def test_the_package_exports_its_api() -> None:
