@@ -14,7 +14,8 @@ import contextlib
 import functools
 import threading
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from dataclasses import dataclass
+from typing import Any
 
 from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled, unpickled
@@ -30,11 +31,12 @@ from ..errors import StoppedError
 from .slot import Slot
 
 
-class Job(NamedTuple):
+@dataclass(slots=True)
+class Job:
     """A job as it is sent to its worker."""
 
     id: int
-    call: Pickled  # its function and arguments, restored as it starts
+    call: Pickled  # its function and arguments, taken as it starts
     coroutine: bool  # its function's call makes one, or an async generator
     lg_suffix: str | None  # its logger's, below its worker's
     name: str | None  # its Task's, which its call in the worker has too
@@ -45,6 +47,16 @@ class Job(NamedTuple):
     def asker(self) -> Asker | None:
         """Its Task, as what its call spawns asks the main runtime; None if in no Scope."""
         return None if self.scope is None else Asker(self.task_id, self.scope)
+
+    def take_call(self) -> Pickled:
+        """Its call, no longer held here: a Chan in its arguments is released
+        once the function lets go of it, not once the job ends."""
+        call, self.call = self.call, _NO_CALL
+        return call
+
+
+# A job's call once taken, or kept by a settled job's handle
+_NO_CALL = Pickled(b"", ())
 
 
 # What a worker sends the scheduling process
@@ -203,7 +215,7 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            task = self._running.spawn(job, self._call, (jid, job.call))
+            task = self._running.spawn(job, self._call, (job,))
         except Exception as e:
             self._drop(jid, e)
             return
@@ -257,16 +269,17 @@ class _SyncJobs:
         finally:  # Its own cancel too: the job is counted as ended
             self._reported()
 
-    def _call(self, jid: int, call: Pickled) -> None:
-        """Job *jid*'s task, on its thread: restore its call, make it and
-        report the outcome, unless it was dropped before."""
+    def _call(self, job: Job) -> None:
+        """*job*'s task, on its thread: restore its call, make it and report
+        the outcome, unless it was dropped before."""
+        jid = job.id
         if not self._claim(jid):
             return
         if this_task().stop.is_set():  # Stopped before its call began
             self._done(jid, None, StoppedError("the task was stopped"))
             return
         try:  # A call that does not restore fails as the call would
-            fn, args = unpickled(call)
+            fn, args = unpickled(job.take_call())
             result, error = fn(*args), None
         except BaseException as e:  # The job's outcome, not this thread's
             result, error = None, e
@@ -440,7 +453,7 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
     it was lost: its call runs on then, its outcome reported if it ends."""
     jid = job.id
     try:
-        fn, args = unpickled(job.call)
+        fn, args = unpickled(job.take_call())
     # Whatever the caller's pickle code raises is the job's failure, as on the
     # sync lane: the worker serves on. No await here: no cancel lands in it
     except BaseException as e:

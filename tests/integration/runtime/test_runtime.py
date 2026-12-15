@@ -610,6 +610,7 @@ class TestHandle:
             "ajoin",
             "wait_accepted",
             "accepted",
+            "ended",
             "cancel",
             "kill",
             "alive",

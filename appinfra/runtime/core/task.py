@@ -15,13 +15,13 @@ import functools
 import threading
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Coroutine, Generator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
 from typing import Any, ClassVar, Literal, Protocol, final, runtime_checkable
 
 from ...log import Logger
-from ..chan import Chan, Promise
+from ..chan import Chan, ClosedError, Promise
 from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
 from ..chan.waiter import Posted, StopLike
@@ -437,6 +437,26 @@ class Task:
     def accepted(self) -> _Accepted:
         """Awaited, ``await task.accepted``: wait_accepted(), on any event loop."""
         return _Accepted(self)
+
+    @contextlib.contextmanager
+    def ended(self) -> Iterator[Promise[TaskDone]]:
+        """A Promise of the task's end, settled with the TaskDone a done
+        channel gets, the first one for a lost task; for a select of the end
+        with other waits. One the task has not ended by the block's end fails
+        with ClosedError then.
+
+        Example:
+            with task.ended() as end:
+                index, got = select(ChanRecv(reply), ChanRecv(end))
+        """
+        end: Promise[TaskDone] = Promise()
+        forget = self._on_end(end.settle)
+        try:
+            yield end
+        finally:
+            forget()
+            # Kept if settled: a wait past the block raises, never hangs
+            end.fail(ClosedError("the task's end is not told past its block"))
 
     def _accepting(self) -> tuple[Promise[None], Callable[[], None]]:
         """What settles as the task is placed, and fails if it ends before;

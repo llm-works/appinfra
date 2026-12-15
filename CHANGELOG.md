@@ -11,6 +11,8 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `Task.ended()`: a context manager giving a `Promise` of the task's `TaskDone`, so any holder of
+  the handle can `select()` its end with other waits, not only the spawner through `done=`.
 - `APPINFRA_DEV_CHECK_INLINE_FAILURES`: `make check.all` prints each failed check's cause below
   the summary, as `make check` does, for runs whose `.build/check/` logs are out of reach.
 - `appinfra.service`, rebuilt on `appinfra.runtime`: each service is a task (`ServiceTask`), run

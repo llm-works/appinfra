@@ -8,21 +8,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+import functools
+from collections.abc import Callable, Iterator
 from typing import Any
 
-from ..runtime import Chan, ChanClosedError, StoppedError, this_task
+from ..runtime import Chan, ChanClosedError, ChanReply, StoppedError, this_task
 from .base import AsyncService, Service
 from .errors import SetupError
-from .manager import Join, Ready, Request
+from .manager import Join, Readiness
+
+# A run's readiness, handed to its task in a list the run empties as it
+# announces: the call's own arguments are held until the call returns
+Handoff = list[Readiness]
 
 
-def run_sync(service: Service, requests: Chan[Request]) -> Any:
+def run_sync(service: Service, ready: Handoff, joins: Chan[Join]) -> Any:
     """The lifecycle on a thread; returns what run() returned."""
     me = this_task()
     with _joining():
-        requests.call(lambda reply: Join(me.id, service.name, reply), stop=me.stop)
-    _begin(service, requests)
+        joins.call(_join(service, ready), stop=me.stop)
+    _begin(service, ready)
     with _setting_up(service):
         service.setup()
     try:
@@ -33,12 +38,11 @@ def run_sync(service: Service, requests: Chan[Request]) -> Any:
             service.finalize()
 
 
-async def run_async(service: AsyncService, requests: Chan[Request]) -> Any:
+async def run_async(service: AsyncService, ready: Handoff, joins: Chan[Join]) -> Any:
     """The lifecycle on an event loop; returns what run() returned."""
-    me = this_task()
     with _joining():
-        await requests.acall(lambda reply: Join(me.id, service.name, reply))
-    _begin(service, requests)
+        await joins.acall(_join(service, ready))
+    _begin(service, ready)
     with _setting_up(service):
         await service.setup()
     try:
@@ -70,16 +74,19 @@ def _joining() -> Iterator[None]:
         raise StoppedError("services stopped") from e
 
 
-def _begin(service: Service, requests: Chan[Request]) -> None:
+def _join(service: Service, ready: Handoff) -> Callable[[ChanReply[None]], Join]:
+    """What makes the calling task's Join of *service*, for its reply."""
+    return functools.partial(Join, this_task().id, service.name, ready[0])
+
+
+def _begin(service: Service, ready: Handoff) -> None:
     """A run of *service*, admitted, begins on the calling task."""
-    me = this_task()
-    service.stopping = me.stop
-    task_id = me.id
+    service.stopping = this_task().stop
 
     def announce() -> None:
-        # Closed: the manager is gone, the Services stopping
-        with contextlib.suppress(ChanClosedError):
-            requests.post(Ready(task_id))
+        # Let go once settled: in a worker, its export is released with it
+        with contextlib.suppress(IndexError):  # announced already
+            ready.pop().settle(None)
 
     service._announce = announce
 

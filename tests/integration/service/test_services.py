@@ -31,8 +31,9 @@ from appinfra.service import (
     Services,
     StartTimeoutError,
 )
+from appinfra.service.task import _READY
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, Probe, SlowFinalize, Stubborn
+from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -240,6 +241,26 @@ def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(
     with pytest.raises(NotReadyError) as raised:
         task.wait_ready(DUE)
     assert isinstance(raised.value.__cause__, StoppedError)
+
+
+def test_a_worker_lets_go_of_the_readiness_once_ready(
+    services: Services, lg: Logger
+) -> None:
+    # Held, a readiness keeps its export on the worker's link for the whole run
+    steps: Chan[str] = Chan(None)
+    task = services.spawn(LetsGo(lg, "svc", steps))
+    assert recv_all(steps, 2) == ["held", "released"]
+    task.wait_ready(DUE)
+    assert task._ready is _READY  # the handle let go of its own too
+
+
+def test_a_ready_service_that_ended_is_still_ready(
+    services: Services, lg: Logger
+) -> None:
+    steps: Chan[str] = Chan(None)
+    task = services.spawn(Probe(lg, "svc", steps, value=1))
+    assert task.wait(DUE) == 1
+    task.wait_ready(DUE)
 
 
 def test_a_run_returning_before_it_announced_was_never_ready(

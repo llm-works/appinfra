@@ -31,7 +31,7 @@ class Service(ABC):
     """The stop of the service's task: set when the service is to stop. Set
     on the object as its run begins."""
 
-    # Tells the manager the current run is ready: set on the object as its run begins
+    # Settles the current run's readiness: set on the object as its run begins
     _announce: Callable[[], None]
 
     @property

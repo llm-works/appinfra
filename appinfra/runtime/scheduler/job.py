@@ -25,6 +25,7 @@ from ..core.sent import InScope
 from ..core.task import TaskKind, _Task
 from ..errors import StoppedError
 from .policy import Lane
+from .worker import _NO_CALL
 
 # Events of a job's handle to the scheduler's serving task
 SUBMIT = "submit"  # (SUBMIT, job): queue it
@@ -39,9 +40,6 @@ STOPS = (asyncio.CancelledError, StoppedError)
 
 # What a job ends with, or spawn() raises, once the scheduler has stopped
 STOPPED = "the scheduler is stopped"
-
-# What a settled job keeps of its call
-_NO_CALL = Pickled(b"", ())
 
 # Guards a handle's settle(), which the serving task and a kill may race:
 # taken for a moment, never across a call
