@@ -21,11 +21,14 @@ from ..chan import Chan
 from ..core.runtime import Runtime
 from ..core.task import Target, Task, this_task
 from .measure import (
+    Latencies,
     cancel_all,
     check_count,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
+    start_latencies,
+    start_stamp,
 )
 from .thread import doubler, round_trips
 
@@ -112,6 +115,14 @@ def process_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on
     *tasks*, and tasks per second ended by a cancel() of each."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
+
+
+def process_latencies(tasks: Runtime, count: int) -> Latencies:
+    """Start latencies of *count* process tasks spawned one at a time on
+    *tasks*: to the first instruction of the call in the child."""
+    return start_latencies(
+        lambda: tasks.spawn(start_stamp, target=Target.ISOLATED), count
+    )
 
 
 def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:

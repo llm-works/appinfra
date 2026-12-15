@@ -6,15 +6,17 @@
 """
 Print what idle tasks cost on this machine and Python version, side by side: a task
 of each kind on appinfra.runtime (on the event loop, on a thread of its own, in a
-process of its own). For each, the net memory cost (and for loop tasks and threads,
-the part without appinfra and appinfra's), the rate they start and stop, alone and by
-one stop() of a runtime of their own, and the request/reply rate between two of them
-over Chans. See appinfra.runtime.bench.
+process of its own), and an async service of appinfra.service on the loop. For each,
+the net memory cost (and for loop tasks, threads and services, the part without
+appinfra and appinfra's), the rate they start and stop, alone and by one stop of a
+runtime, or a Services, of their own, and the request/reply rate between two of them
+over Chans. See appinfra.runtime.bench and appinfra.service.bench.
 """
 
 from __future__ import annotations
 
 import argparse
+import operator
 import platform
 import sys
 from collections.abc import Callable
@@ -42,52 +44,71 @@ from appinfra.runtime import (  # noqa: E402
     this_task,
 )
 from appinfra.runtime.bench import (  # noqa: E402
+    Latencies,
     loop_cost,
+    loop_latencies,
     loop_rates,
     loop_round_trip_rate,
     loop_runtime_rates,
     process_cost,
+    process_latencies,
     process_rates,
     process_round_trip_rate,
     process_runtime_rates,
     thread_cost,
+    thread_latencies,
     thread_rates,
     thread_round_trip_rate,
     thread_runtime_rates,
 )
+from appinfra.service.bench import (  # noqa: E402
+    Idle,
+    service_cost,
+    service_latencies,
+    service_rates,
+    service_round_trip_rate,
+    service_stop_all_rate,
+)
+from appinfra.time import delta_str  # noqa: E402
 
 
 @dataclass(frozen=True)
 class _Column:
-    """The numbers of one column: bytes per item, then rates per second. A
-    number a column has no measurement for is None, printed as a dash: a
-    process has no part without appinfra to tell apart."""
+    """The numbers of one column: bytes per item, rates per second, and the
+    start latencies. A number a column has no measurement for is None,
+    printed as a dash: a process has no part without appinfra to tell apart."""
 
     count: int
     net: float
     base: float | None
     appinfra: float | None
     start: float
+    latency: Latencies
     stop: float
-    rt_spawn: float | None
-    rt_stop: float | None
+    stop_all: float
     trips: float
 
 
+# Spawns each column's start latencies are taken over, whatever its item
+# count: one at a time, and enough to resolve a 99th percentile
+_SAMPLES = 1_000
+
 # What each row measures, printed under the table
 _NOTES = [
-    ("net cost", "a process: what its child alone holds (Linux), or its resident"),
-    ("", "set, shared pages too; the fork server is paid once, not per task"),
-    ("base", "a plain asyncio task, or a plain thread, parked the same way"),
-    ("", "a thread's stack, mapped by the OS, is not counted"),
-    ("start", "spawn() of a task, until each runs"),
-    ("stop", "cancel() of each task, then wait()"),
-    ("Runtime spawn", "spawn() into a runtime of its own, until each runs"),
-    ("Runtime stop", "one stop() of that runtime"),
-    ("request/reply", "round trips over Chans between two tasks"),
+    ("net cost", "per idle item; a process: its child's private memory (Linux)"),
+    ("base", "a plain asyncio task or thread, parked alike; no thread stack"),
+    ("start", "spawn() of all at once, until each runs (a service: is ready)"),
+    (
+        "start latency",
+        f"spawn() of {_SAMPLES:,}, one at a time, to the first instruction",
+    ),
+    ("", "(a service: its run())"),
+    ("stop, each", "cancel() of each, then wait()"),
+    ("stop, all", "one stop() of the runtime; for services, of the Services"),
+    ("request/reply", "round trips over Chans between two of them"),
 ]
 # The columns, in the order printed
-_HEADS = ["process task", "thread task", "loop task"]
+_HEADS = ["process task", "thread task", "loop task", "service"]
 
 
 def _positive(value: str) -> int:
@@ -113,6 +134,9 @@ class Bench(App):
             help="loop tasks to run, and round trips for every column",
         )
         self.parser.add_argument(
+            "-s", "--services", type=_positive, default=5_000, help="services to run"
+        )
+        self.parser.add_argument(
             "-t", "--threads", type=_positive, default=1_000, help="thread tasks to run"
         )
         self.parser.add_argument(
@@ -132,7 +156,7 @@ class Bench(App):
         --cores at once, and print their numbers."""
         a = self.args
         sizes = {"process": (a.processes, a.count), "thread": (a.threads, a.count)}
-        sizes |= {"loop": (a.count, a.count)}
+        sizes |= {"loop": (a.count, a.count), "service": (a.services, a.count)}
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
         self.lg.info(
             "measuring",
@@ -141,6 +165,7 @@ class Bench(App):
                 "cores": a.cores,
                 "processes": a.processes,
                 "threads": a.threads,
+                "services": a.services,
                 "count": a.count,
             },
         )
@@ -154,7 +179,7 @@ class Bench(App):
 
 
 # A measurement's fields of its column, by name
-JobResult = dict[str, float | None]
+JobResult = dict[str, float | Latencies | None]
 # A measurement: from a logger, the number of items and the number of round trips
 Job = Callable[[Logger, int, int], JobResult]
 
@@ -180,6 +205,36 @@ def _task_memory(
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
+def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
+    """Memory per idle async service: net, and its part without appinfra and
+    appinfra's."""
+    cost = _on_runtime(lg, lambda rt, n: service_cost(rt, lg, n), n)
+    return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
+
+
+def _service_rates(lg: Logger, n: int, trips: int) -> JobResult:
+    """Services spawned until ready, and stopped by a cancel() of each."""
+
+    def measure(rt: Runtime, n: int) -> tuple[float, float]:
+        return service_rates(rt, lg, n, Idle, target=Target.LOCAL)
+
+    return _pair("start", "stop", _on_runtime(lg, measure, n))
+
+
+def _service_stop_all(lg: Logger, n: int, trips: int) -> JobResult:
+    """Services stopped by one cancel() of their Services."""
+
+    def measure(rt: Runtime, n: int) -> float:
+        return service_stop_all_rate(rt, lg, n, Idle, target=Target.LOCAL)
+
+    return {"stop_all": _on_runtime(lg, measure, n)}
+
+
+def _latencies(lg: Logger, measure: Callable[[Runtime, int], Latencies]) -> JobResult:
+    """The start latencies *measure* takes over _SAMPLES spawns."""
+    return {"latency": _on_runtime(lg, measure, _SAMPLES)}
+
+
 def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
     """Memory per process task: what each more one costs, its child's private
     memory where the OS tells it apart (Linux), else its resident set."""
@@ -190,25 +245,29 @@ def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
 # The measurements by name, the longest first, so the short ones fill in
 # around them instead of the long ones starting last
 _JOBS: dict[str, Job] = {
-    "process runtime": lambda lg, n, _: _pair(
-        "rt_spawn", "rt_stop", process_runtime_rates(lg, n)
-    ),
+    # A runtime of their own: its stop is what stop, all measures
+    "process runtime": lambda lg, n, _: {"stop_all": process_runtime_rates(lg, n)[1]},
     "process rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
-    "loop runtime": lambda lg, n, _: _pair(
-        "rt_spawn", "rt_stop", loop_runtime_rates(lg, n)
+    "service latency": lambda lg, n, _: _latencies(
+        lg, lambda rt, n: service_latencies(rt, lg, n)
     ),
+    "loop runtime": lambda lg, n, _: {"stop_all": loop_runtime_rates(lg, n)[1]},
     "process memory": _process_memory,
-    "thread runtime": lambda lg, n, _: _pair(
-        "rt_spawn", "rt_stop", thread_runtime_rates(lg, n)
-    ),
+    "thread runtime": lambda lg, n, _: {"stop_all": thread_runtime_rates(lg, n)[1]},
     "thread rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, thread_rates, n)
     ),
     "loop rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, loop_rates, n)
     ),
+    "service memory": _service_memory,
+    "service stop": _service_stop_all,
+    "service rates": _service_rates,
+    "process latency": lambda lg, n, _: _latencies(lg, process_latencies),
+    "loop latency": lambda lg, n, _: _latencies(lg, loop_latencies),
+    "thread latency": lambda lg, n, _: _latencies(lg, thread_latencies),
     "loop memory": lambda lg, n, _: _task_memory(lg, loop_cost, n),
     "thread memory": lambda lg, n, _: _task_memory(lg, thread_cost, n),
     "process trips": lambda lg, _, t: {
@@ -218,9 +277,12 @@ _JOBS: dict[str, Job] = {
         "trips": _on_runtime(lg, thread_round_trip_rate, t)
     },
     "loop trips": lambda lg, _, t: {"trips": _on_runtime(lg, loop_round_trip_rate, t)},
+    "service trips": lambda lg, _, t: {
+        "trips": _on_runtime(lg, lambda rt, t: service_round_trip_rate(rt, lg, t), t)
+    },
 }
 # The kinds, by column, in the order printed
-_KINDS = ["process", "thread", "loop"]
+_KINDS = ["process", "thread", "loop", "service"]
 
 
 def _job(name: str, count: int, trips: int) -> JobResult:
@@ -297,7 +359,6 @@ def _column(
 ) -> _Column:
     """The column of *kind*, from its measurements' results."""
     fields: JobResult = {"base": None, "appinfra": None}
-    fields |= {"rt_spawn": None, "rt_stop": None}
     for name, result in results.items():
         if name.split()[0] == kind:
             fields |= result
@@ -306,13 +367,16 @@ def _column(
 
 def _cell(value: float | None, unit: str) -> str:
     """A value as printed, or a dash for none. Bytes in binary units; a part
-    measured as a difference can come out below zero, which size_str() refuses."""
+    measured as a difference can come out below zero, which size_str() refuses.
+    Seconds in the unit that fits each."""
     if value is None:
         return "—"
     if unit == "B":
         size = round(value)  # A mean per item: a fraction of a byte says nothing
         shown = size_str(abs(size), precise=True)
         return f"-{shown}" if size < 0 else shown
+    if unit == "s":
+        return delta_str(value)
     return f"{value:,.0f} {unit}"
 
 
@@ -323,13 +387,15 @@ def _rows(columns: list[_Column]) -> list[tuple[str, list[str]]]:
         ("  base", "base", "B"),
         ("  appinfra", "appinfra", "B"),
         ("start", "start", "/s"),
-        ("stop", "stop", "/s"),
-        ("Runtime spawn", "rt_spawn", "/s"),
-        ("Runtime stop", "rt_stop", "/s"),
+        ("start latency p50", "latency.p50", "s"),
+        ("  p99", "latency.p99", "s"),
+        ("  max", "latency.max", "s"),
+        ("stop, each", "stop", "/s"),
+        ("stop, all", "stop_all", "/s"),
         ("request/reply", "trips", "/s"),
     ]
     return [
-        (label, [_cell(getattr(c, f), unit) for c in columns])
+        (label, [_cell(operator.attrgetter(f)(c), unit) for c in columns])
         for label, f, unit in rows
     ]
 

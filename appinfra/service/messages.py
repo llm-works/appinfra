@@ -22,6 +22,11 @@ class TimedOut:
 # with a refusal error
 Readiness = Promise[TimedOut | None]
 
+# A readiness settled ready, shared: what saw a run ready keeps it in place of
+# the run's own
+READY: Readiness = Promise()
+READY.settle(None)
+
 
 @dataclass(frozen=True)
 class Spawned:

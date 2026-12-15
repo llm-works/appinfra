@@ -44,16 +44,26 @@ class After(Gated):
     def _gate(self, task: Task, go: Callable[[], None]) -> None:
         """The gate: let *task* go once the promise is settled, on rt-io; at
         once, on this thread, if it is settled already."""
-        react = functools.partial(self._open, task, go)
+        forget: list[Callable[[], None]] = []
+        react = functools.partial(self._open, task, go, forget)
         leave = self._promise._when_settled(task._t.post, react)
         if leave is None:  # settled already
             react()
             return
         # One ended while pending, cancelled say, lets go of the promise
-        task._once_ended(leave)
+        forget.append(task._once_ended(leave))
+        if self._promise.is_settled():  # _open() may have run before the append
+            forget[0]()
 
-    def _open(self, task: Task, go: Callable[[], None]) -> None:
-        """The promise is settled: launch *task* if it has a value, else stop it."""
+    def _open(
+        self, task: Task, go: Callable[[], None], forget: list[Callable[[], None]]
+    ) -> None:
+        """The promise is settled: launch *task* if it has a value, else stop
+        it. Either way the hook that would leave the promise at its end is
+        dropped first: it holds the gate and its wait for as long as the task
+        runs."""
+        for hook in forget:
+            hook()
         try:
             self._promise.wait(0)
         except BaseException:

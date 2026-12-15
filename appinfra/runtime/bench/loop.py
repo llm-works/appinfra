@@ -19,15 +19,18 @@ from dataclasses import dataclass
 from ...log import Logger
 from ..chan import Chan
 from ..core.runtime import Runtime
-from ..core.task import Task
+from ..core.task import Target, Task
 from .measure import (
     Arrivals,
+    Latencies,
     TaskCost,
+    astart_stamp,
     cancel_all,
     check_count,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
+    start_latencies,
     task_cost,
 )
 
@@ -144,6 +147,14 @@ def loop_rates(tasks: Runtime, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on the
     loop of *tasks*, and tasks per second ended by a cancel() of each."""
     return spawn_and_cancel_rates(tasks, count, _spawn_parked)
+
+
+def loop_latencies(tasks: Runtime, count: int) -> Latencies:
+    """Start latencies of *count* tasks spawned one at a time on the loop of
+    *tasks*."""
+    return start_latencies(
+        lambda: tasks.spawn(astart_stamp, target=Target.LOCAL), count
+    )
 
 
 def loop_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:

@@ -31,9 +31,9 @@ from appinfra.service import (
     Services,
     StartTimeoutError,
 )
-from appinfra.service.task import _READY
+from appinfra.service.messages import READY
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn
+from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -159,6 +159,23 @@ def test_a_wait_on_a_service_queued_at_the_stop_ends(lg: Logger) -> None:
             waiting.wait(DUE)
 
 
+def test_a_sync_service_past_the_workers_slots_starts_as_one_frees(
+    lg: Logger,
+) -> None:
+    # One worker, one sync slot: the second waits for it, not refused
+    with Runtime(lg, spawner=one_worker) as rt:
+        services = Services.start(rt, Config(stop_timeout=DUE))
+        steps: Chan[str] = Chan(None)
+        first = services.spawn(Tier(lg, "first", steps))
+        first.wait_ready(DUE)
+        queued = services.spawn(Tier(lg, "queued", steps))
+        assert recv_all(steps, 2) == ["first setup", "first run"]
+        first.cancel()
+        queued.wait_ready(DUE)
+        assert recv_all(steps, 3) == ["first finalize", "queued setup", "queued run"]
+        assert services.cancel().join(DUE)
+
+
 def test_a_service_ignoring_the_stop_is_killed_after_the_stop_timeout(
     lg: Logger,
 ) -> None:
@@ -263,7 +280,7 @@ def test_a_worker_lets_go_of_the_readiness_once_ready(
     task = services.spawn(LetsGo(lg, "svc", steps))
     assert recv_all(steps, 2) == ["held", "released"]
     task.wait_ready(DUE)
-    assert task._ready is _READY  # the handle let go of its own too
+    assert task._ready is READY  # the handle let go of its own too
 
 
 def test_a_ready_service_that_ended_is_still_ready(

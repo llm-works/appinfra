@@ -6,6 +6,7 @@ on a fake clock; and the package's public API."""
 
 from __future__ import annotations
 
+import gc
 from unittest.mock import MagicMock
 
 import appinfra.service
@@ -15,7 +16,7 @@ from appinfra.service import (
     DependencyError,
     DuplicateServiceError,
 )
-from appinfra.service.book import Book
+from appinfra.service.book import Book, _Run
 from appinfra.service.manager import _take
 from appinfra.service.messages import (
     Message,
@@ -90,6 +91,54 @@ class TestDeadline:
         assert book.expire(110.0) is None
         assert run.ready.wait(0) is None
         scope.tasks[1].cancel.assert_not_called()
+
+    def test_a_run_ready_is_held_by_the_book_no_more(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Its readiness is the handle's: the book, its deadline included,
+        # keeps only that it is ready
+        run = spawn(book, scope, 1, now=100.0)
+        ready(book, 1, run)
+        holders = gc.get_referrers(run.ready)
+        assert not [h for h in holders if isinstance(h, _Run | tuple)]
+        assert book.expire(110.0) is None
+        scope.tasks[1].cancel.assert_not_called()
+
+    def test_a_readiness_lost_on_its_way_is_not_ready(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Failed by the relay as a worker's settle could not reach it; its
+        # Ready comes on the inbox all the same
+        db = spawn(book, scope, 1, name="db")
+        api = spawn(book, scope, 2, name="api", depends_on=("db",))
+        db.ready.fail(RuntimeError("lost"))
+        book.ready(Ready(1))
+        assert not api.let_go
+
+    def test_a_readiness_lost_on_its_way_is_stopped_at_its_deadline(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Never confirmed ready: those depending on it would wait for good
+        run = spawn(book, scope, 1, now=100.0)
+        run.ready.fail(RuntimeError("lost"))
+        book.ready(Ready(1))
+        assert book.expire(109.9) == 110.0
+        scope.tasks[1].cancel.assert_not_called()
+        assert book.expire(110.0) is None
+        scope.tasks[1].cancel.assert_called_once()
+
+    def test_a_readiness_lost_as_the_deadline_passes_is_stopped(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Failed by the relay between the manager's look and its own settle
+        run = spawn(book, scope, 1, now=100.0)
+        lost = RuntimeError("lost")
+        run.ready.fail(lost)
+        book._expire(1, run.ready)
+        scope.tasks[1].cancel.assert_called_once()
+        book._lg.warning.assert_called_once_with(  # type: ignore[attr-defined]
+            "service readiness lost", extra={"service": "svc", "exception": lost}
+        )
 
     def test_a_ready_as_the_deadline_passes_wins(
         self, book: Book, scope: FakeScope
