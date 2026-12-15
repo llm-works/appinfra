@@ -115,6 +115,15 @@ class TestDeadline:
         book.ready(Ready(1))
         assert not api.let_go
 
+    def test_a_readiness_lost_as_the_deadline_passes_is_not_stopped(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Failed by the relay between the manager's look and its own settle
+        run = spawn(book, scope, 1, now=100.0)
+        run.ready.fail(RuntimeError("lost"))
+        book._expire(1, run.ready)
+        scope.tasks[1].cancel.assert_not_called()
+
     def test_a_ready_as_the_deadline_passes_wins(
         self, book: Book, scope: FakeScope
     ) -> None:

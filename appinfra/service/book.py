@@ -283,8 +283,11 @@ class Book:
         if task is None:
             return
         ready.settle(TimedOut(self._start_timeout))
-        if not isinstance(ready.wait(0), TimedOut):
-            return  # it came just before
+        try:
+            if not isinstance(ready.wait(0), TimedOut):
+                return  # it came just before
+        except Exception:  # a settle lost on its way: not ready
+            return
         self._lg.warning(
             "service not ready in time", extra={"service": self._runs[task_id].name}
         )
