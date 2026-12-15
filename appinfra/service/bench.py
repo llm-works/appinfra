@@ -20,10 +20,10 @@ from ..runtime.bench import (
     TaskCost,
     cancel_all,
     check_count,
-    now,
     start_latencies,
+    start_stamp,
+    task_cost,
 )
-from ..runtime.bench.measure import task_cost
 from .base import AsyncService, Service
 from .config import Config
 from .services import Services
@@ -85,12 +85,11 @@ def service_cost(rt: Runtime, lg: Logger, count: int) -> TaskCost:
 
 
 def service_rates(
-    rt: Runtime, lg: Logger, count: int, *, target: Target, sync: bool = False
+    rt: Runtime, lg: Logger, count: int, make: ServiceMaker, *, target: Target
 ) -> tuple[float, float]:
     """Services per second a Services on *rt* spawns and has ready, over
-    *count* idle ones on *target* (sync ones with *sync*), and services per
-    second a cancel() of each, then a wait for each, stops."""
-    make: ServiceMaker = IdleSync if sync else Idle
+    *count* idle ones *make* makes, on *target*, and services per second a
+    cancel() of each, then a wait for each, stops."""
     end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
     try:
         began = time.perf_counter()
@@ -103,26 +102,20 @@ def service_rates(
         end()
 
 
-def stop_all_rate(
-    rt: Runtime, lg: Logger, count: int, *, target: Target, sync: bool = False
+def service_stop_all_rate(
+    rt: Runtime, lg: Logger, count: int, make: ServiceMaker, *, target: Target
 ) -> float:
     """Services per second one cancel() of their Services stops, over *count*
-    idle ones on *target*: in reverse dependency order, which none of these
-    have."""
-    make: ServiceMaker = IdleSync if sync else Idle
-    end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
-    try:
-        _spawn_ready(services, lg, make, count)
-    except BaseException:
-        end()
-        raise
+    idle ones *make* makes, on *target*: in reverse dependency order, which
+    none of these have."""
+    end = _start_services(rt, lg, make, count, Config(target=target, stop_timeout=DUE))
     began = time.perf_counter()
     end()
     return count / (time.perf_counter() - began)
 
 
 class _Stamp(AsyncService):
-    """Returns now() from run(): when its run began."""
+    """Returns start_stamp() from run(): when its run began."""
 
     def __init__(self, lg: Logger, name: str) -> None:
         self._lg, self._name = lg, name
@@ -133,8 +126,8 @@ class _Stamp(AsyncService):
         return self._name
 
     async def run(self) -> float:
-        """now(), at once."""
-        return now()
+        """start_stamp(), at once."""
+        return start_stamp()
 
 
 def service_latencies(rt: Runtime, lg: Logger, count: int) -> Latencies:
@@ -265,12 +258,16 @@ def _start_plain(rt: Runtime, count: int) -> End:
         return [asyncio.create_task(park()) for _ in range(count)]
 
     plain = rt.spawn(spawn, target=Target.LOCAL).wait(DUE)
-    if not arrivals.all.wait(DUE):
-        raise TimeoutError(f"{count:,} asyncio tasks did not all start in {DUE} s")
 
     async def cancel() -> None:
         for task in plain:
             task.cancel()
         await asyncio.gather(*plain, return_exceptions=True)
 
-    return lambda: rt.spawn(cancel, target=Target.LOCAL).wait(DUE)
+    def end() -> None:
+        rt.spawn(cancel, target=Target.LOCAL).wait(DUE)
+
+    if not arrivals.all.wait(DUE):
+        end()
+        raise TimeoutError(f"{count:,} asyncio tasks did not all start in {DUE} s")
+    return end

@@ -24,7 +24,7 @@ from .measure import (
     Arrivals,
     Latencies,
     TaskCost,
-    anow,
+    astart_stamp,
     cancel_all,
     check_count,
     spawn_and_cancel_rates,
@@ -152,7 +152,9 @@ def loop_rates(tasks: Runtime, count: int) -> tuple[float, float]:
 def loop_latencies(tasks: Runtime, count: int) -> Latencies:
     """Start latencies of *count* tasks spawned one at a time on the loop of
     *tasks*."""
-    return start_latencies(lambda: tasks.spawn(anow, target=Target.LOCAL), count)
+    return start_latencies(
+        lambda: tasks.spawn(astart_stamp, target=Target.LOCAL), count
+    )
 
 
 def loop_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:

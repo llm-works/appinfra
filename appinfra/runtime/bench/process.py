@@ -24,11 +24,11 @@ from .measure import (
     Latencies,
     cancel_all,
     check_count,
-    now,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
     start_latencies,
+    start_stamp,
 )
 from .thread import doubler, round_trips
 
@@ -120,7 +120,9 @@ def process_rates(tasks: Runtime, count: int) -> tuple[float, float]:
 def process_latencies(tasks: Runtime, count: int) -> Latencies:
     """Start latencies of *count* process tasks spawned one at a time on
     *tasks*: to the first instruction of the call in the child."""
-    return start_latencies(lambda: tasks.spawn(now, target=Target.ISOLATED), count)
+    return start_latencies(
+        lambda: tasks.spawn(start_stamp, target=Target.ISOLATED), count
+    )
 
 
 def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:

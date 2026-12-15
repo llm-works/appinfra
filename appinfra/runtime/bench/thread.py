@@ -23,11 +23,11 @@ from .measure import (
     TaskCost,
     ThreadArrivals,
     check_count,
-    now,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
     start_latencies,
+    start_stamp,
     task_cost,
 )
 
@@ -135,7 +135,7 @@ def thread_rates(tasks: Runtime, count: int) -> tuple[float, float]:
 def thread_latencies(tasks: Runtime, count: int) -> Latencies:
     """Start latencies of *count* thread tasks spawned one at a time on
     *tasks*."""
-    return start_latencies(lambda: tasks.spawn(now, target=Target.LOCAL), count)
+    return start_latencies(lambda: tasks.spawn(start_stamp, target=Target.LOCAL), count)
 
 
 def thread_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:

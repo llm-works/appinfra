@@ -62,11 +62,12 @@ from appinfra.runtime.bench import (  # noqa: E402
     thread_runtime_rates,
 )
 from appinfra.service.bench import (  # noqa: E402
+    Idle,
     service_cost,
     service_latencies,
     service_rates,
     service_round_trip_rate,
-    stop_all_rate,
+    service_stop_all_rate,
 )
 from appinfra.time import delta_str  # noqa: E402
 
@@ -88,12 +89,20 @@ class _Column:
     trips: float
 
 
+# Spawns each column's start latencies are taken over, whatever its item
+# count: one at a time, and enough to resolve a 99th percentile
+_SAMPLES = 1_000
+
 # What each row measures, printed under the table
 _NOTES = [
     ("net cost", "per idle item; a process: its child's private memory (Linux)"),
     ("base", "a plain asyncio task or thread, parked alike; no thread stack"),
     ("start", "spawn() of all at once, until each runs (a service: is ready)"),
-    ("start latency", "spawn() of one at a time, to its first instruction"),
+    (
+        "start latency",
+        f"spawn() of {_SAMPLES:,}, one at a time, to the first instruction",
+    ),
+    ("", "(a service: its run())"),
     ("stop, each", "cancel() of each, then wait()"),
     ("stop, all", "one stop() of the runtime; for services, of the Services"),
     ("request/reply", "round trips over Chans between two of them"),
@@ -207,7 +216,7 @@ def _service_rates(lg: Logger, n: int, trips: int) -> JobResult:
     """Services spawned until ready, and stopped by a cancel() of each."""
 
     def measure(rt: Runtime, n: int) -> tuple[float, float]:
-        return service_rates(rt, lg, n, target=Target.LOCAL)
+        return service_rates(rt, lg, n, Idle, target=Target.LOCAL)
 
     return _pair("start", "stop", _on_runtime(lg, measure, n))
 
@@ -216,16 +225,14 @@ def _service_stop_all(lg: Logger, n: int, trips: int) -> JobResult:
     """Services stopped by one cancel() of their Services."""
 
     def measure(rt: Runtime, n: int) -> float:
-        return stop_all_rate(rt, lg, n, target=Target.LOCAL)
+        return service_stop_all_rate(rt, lg, n, Idle, target=Target.LOCAL)
 
     return {"stop_all": _on_runtime(lg, measure, n)}
 
 
-def _latencies(
-    lg: Logger, measure: Callable[[Runtime, int], Latencies], n: int
-) -> JobResult:
-    """The start latencies *measure* takes over *n* spawns."""
-    return {"latency": _on_runtime(lg, measure, n)}
+def _latencies(lg: Logger, measure: Callable[[Runtime, int], Latencies]) -> JobResult:
+    """The start latencies *measure* takes over _SAMPLES spawns."""
+    return {"latency": _on_runtime(lg, measure, _SAMPLES)}
 
 
 def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
@@ -244,7 +251,7 @@ _JOBS: dict[str, Job] = {
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
     "service latency": lambda lg, n, _: _latencies(
-        lg, lambda rt, n: service_latencies(rt, lg, n), n
+        lg, lambda rt, n: service_latencies(rt, lg, n)
     ),
     "loop runtime": lambda lg, n, _: {"stop_all": loop_runtime_rates(lg, n)[1]},
     "process memory": _process_memory,
@@ -258,9 +265,9 @@ _JOBS: dict[str, Job] = {
     "service memory": _service_memory,
     "service stop": _service_stop_all,
     "service rates": _service_rates,
-    "process latency": lambda lg, n, _: _latencies(lg, process_latencies, n),
-    "loop latency": lambda lg, n, _: _latencies(lg, loop_latencies, n),
-    "thread latency": lambda lg, n, _: _latencies(lg, thread_latencies, n),
+    "process latency": lambda lg, n, _: _latencies(lg, process_latencies),
+    "loop latency": lambda lg, n, _: _latencies(lg, loop_latencies),
+    "thread latency": lambda lg, n, _: _latencies(lg, thread_latencies),
     "loop memory": lambda lg, n, _: _task_memory(lg, loop_cost, n),
     "thread memory": lambda lg, n, _: _task_memory(lg, thread_cost, n),
     "process trips": lambda lg, _, t: {

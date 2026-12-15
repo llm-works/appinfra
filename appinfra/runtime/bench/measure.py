@@ -48,8 +48,8 @@ class TaskCost:
 
 @dataclass(frozen=True)
 class Latencies:
-    """Seconds from a spawn() to its task's first instruction: the median,
-    the 99th percentile and the longest of the spawns measured."""
+    """Seconds from a spawn() to the start_stamp() its task reports: the
+    median, the 99th percentile and the longest of the spawns measured."""
 
     p50: float
     p99: float
@@ -67,21 +67,21 @@ class Latencies:
         return cls(p50=at(0.5), p99=at(0.99), max=ordered[-1])
 
 
-def now() -> float:
+def start_stamp() -> float:
     """time.perf_counter(): a task's first instruction, as its result. On a
     clock every process of the machine shares."""
     return time.perf_counter()
 
 
-async def anow() -> float:
-    """now(), as a coroutine: for a task on the event loop."""
+async def astart_stamp() -> float:
+    """start_stamp(), as a coroutine: for a task on the event loop."""
     return time.perf_counter()
 
 
 def start_latencies(spawn: Callable[[], Task], count: int) -> Latencies:
     """The latencies of *count* spawns, one at a time, each once the one
-    before has ended: *spawn* spawns a task whose result is now() as it
-    began, such as now() or anow() itself."""
+    before has ended: *spawn* spawns a task whose result is start_stamp()
+    as it began, such as start_stamp() or astart_stamp() itself."""
     check_count(count)
     samples = []
     for _ in range(count):

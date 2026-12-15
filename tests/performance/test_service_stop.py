@@ -51,8 +51,10 @@ class Scope:
         return self.alive.get(task_id)
 
     def recv(self, timeout: float) -> TaskDone:
+        # Each cancel queues its end: on a frozen clock, a wait for one that
+        # is not there would never end
         if not self.ends:
-            raise TimeoutError
+            raise AssertionError("no end queued: a cancel was lost or never made")
         done = self.ends.popleft()
         del self.alive[done.task_id]
         return done

@@ -86,8 +86,11 @@ class Book:
             return  # ended, and its end taken
         # Settled by the run too, on its way here: the first one counts
         run.ready.settle(None)
-        if run.ready.wait(0) is not None:
-            return  # past its deadline
+        try:
+            if run.ready.wait(0) is not None:
+                return  # past its deadline
+        except Exception:  # a settle lost on its way: not ready
+            return
         run.ready = READY  # its own is the handle's to keep, not the book's
         if not self._is_ready(run.name):
             return

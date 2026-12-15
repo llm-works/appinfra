@@ -104,6 +104,17 @@ class TestDeadline:
         assert book.expire(110.0) is None
         scope.tasks[1].cancel.assert_not_called()
 
+    def test_a_readiness_lost_on_its_way_is_not_ready(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Failed by the relay as a worker's settle could not reach it; its
+        # Ready comes on the inbox all the same
+        db = spawn(book, scope, 1, name="db")
+        api = spawn(book, scope, 2, name="api", depends_on=("db",))
+        db.ready.fail(RuntimeError("lost"))
+        book.ready(Ready(1))
+        assert not api.let_go
+
     def test_a_ready_as_the_deadline_passes_wins(
         self, book: Book, scope: FakeScope
     ) -> None:
