@@ -14,10 +14,10 @@ from typing import Any
 from ..log import Logger
 from ..runtime import Promise, Scope, TaskDone
 from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
-from .messages import Readiness, Ready, Spawned, Started, TimedOut
+from .messages import READY, Readiness, Ready, Spawned, Started, TimedOut
 
 
-@dataclass
+@dataclass(slots=True)
 class _Run:
     """A service's task the manager took; *go* while it is held pending."""
 
@@ -39,9 +39,9 @@ class Book:
         self._names: dict[str, int] = {}  # the task id holding each name
         # The held runs, by task id, under each name they depend on
         self._waiting: dict[str, set[int]] = {}
-        # A heap of (deadline, task id, readiness): the task id is unique, so
-        # a readiness is never compared
-        self._due: list[tuple[float, int, Readiness]] = []
+        # A heap of (deadline, task id): when each run started is to be ready;
+        # an entry of one ready or ended is skipped there
+        self._due: list[tuple[float, int]] = []
         # A heap of (time, task id): when each held run is checked for services
         # not started; an entry of one let go or ended is skipped there
         self._missing_due: list[tuple[float, int]] = []
@@ -76,9 +76,7 @@ class Book:
         run = self._runs.get(msg.task_id)
         if run is not None:
             run.started = True
-            heapq.heappush(
-                self._due, (now + self._start_timeout, msg.task_id, run.ready)
-            )
+            heapq.heappush(self._due, (now + self._start_timeout, msg.task_id))
 
     def ready(self, msg: Ready) -> None:
         """The run of *msg* announced itself ready: let go the runs held for
@@ -88,6 +86,9 @@ class Book:
             return  # ended, and its end taken
         # Settled by the run too, on its way here: the first one counts
         run.ready.settle(None)
+        if run.ready.wait(0) is not None:
+            return  # past its deadline
+        run.ready = READY  # its own is the handle's to keep, not the book's
         if not self._is_ready(run.name):
             return
         for task_id in list(self._waiting.get(run.name, ())):
@@ -142,14 +143,15 @@ class Book:
     def _stop_late(self, now: float) -> float | None:
         """Stop each run not ready by its deadline; the next deadline, if any."""
         while self._due:
-            due, task_id, ready = self._due[0]
-            if task_id not in self._runs or ready.is_settled():
+            due, task_id = self._due[0]
+            run = self._runs.get(task_id)
+            if run is None or run.ready.is_settled():
                 heapq.heappop(self._due)  # over, or ready in time
             elif due > now:
                 return due
             else:
                 heapq.heappop(self._due)
-                self._expire(task_id, ready)
+                self._expire(task_id, run.ready)
         return None
 
     def _refuse(self, msg: Spawned, error: Exception, message: str) -> None:

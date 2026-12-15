@@ -9,7 +9,6 @@ from ..runtime import (
     After,
     Chan,
     ChanRecv,
-    Promise,
     StopSignal,
     Target,
     Task,
@@ -20,12 +19,7 @@ from ..runtime import (
 from .base import AsyncService, Service
 from .errors import NotReadyError, StartTimeoutError
 from .lifecycle import run_async, run_sync
-from .messages import Message, Readiness
-
-# What a handle keeps once it has seen its service ready, in place of the
-# readiness it was given: settled, and shared
-_READY: Readiness = Promise()
-_READY.settle(None)
+from .messages import READY, Message, Readiness
 
 
 class ServiceTask(Task):
@@ -71,7 +65,7 @@ class ServiceTask(Task):
                     f"service {name} not ready after {timeout}s"
                 ) from None
         self._raise_unless_ready(ready)
-        self._ready = _READY  # its own, settled, is let go
+        self._ready = READY  # its own, settled, is let go
 
     async def await_ready(self) -> None:
         """wait_ready() in a coroutine, without a timeout."""
@@ -79,7 +73,7 @@ class ServiceTask(Task):
         with self.ended() as end:
             await aselect(ChanRecv(ready), ChanRecv(end))
         self._raise_unless_ready(ready)
-        self._ready = _READY  # its own, settled, is let go
+        self._ready = READY  # its own, settled, is let go
 
     def _readiness_of(self) -> Readiness:
         """Its readiness; TypeError for a task that is not a service's."""

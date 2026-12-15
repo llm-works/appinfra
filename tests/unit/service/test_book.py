@@ -6,6 +6,7 @@ on a fake clock; and the package's public API."""
 
 from __future__ import annotations
 
+import gc
 from unittest.mock import MagicMock
 
 import appinfra.service
@@ -15,7 +16,7 @@ from appinfra.service import (
     DependencyError,
     DuplicateServiceError,
 )
-from appinfra.service.book import Book
+from appinfra.service.book import Book, _Run
 from appinfra.service.manager import _take
 from appinfra.service.messages import (
     Message,
@@ -89,6 +90,18 @@ class TestDeadline:
         run.ready.settle(None)
         assert book.expire(110.0) is None
         assert run.ready.wait(0) is None
+        scope.tasks[1].cancel.assert_not_called()
+
+    def test_a_run_ready_is_held_by_the_book_no_more(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Its readiness is the handle's: the book, its deadline included,
+        # keeps only that it is ready
+        run = spawn(book, scope, 1, now=100.0)
+        ready(book, 1, run)
+        holders = gc.get_referrers(run.ready)
+        assert not [h for h in holders if isinstance(h, _Run | tuple)]
+        assert book.expire(110.0) is None
         scope.tasks[1].cancel.assert_not_called()
 
     def test_a_ready_as_the_deadline_passes_wins(

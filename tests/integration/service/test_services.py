@@ -31,7 +31,7 @@ from appinfra.service import (
     Services,
     StartTimeoutError,
 )
-from appinfra.service.task import _READY
+from appinfra.service.messages import READY
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
 
@@ -280,7 +280,7 @@ def test_a_worker_lets_go_of_the_readiness_once_ready(
     task = services.spawn(LetsGo(lg, "svc", steps))
     assert recv_all(steps, 2) == ["held", "released"]
     task.wait_ready(DUE)
-    assert task._ready is _READY  # the handle let go of its own too
+    assert task._ready is READY  # the handle let go of its own too
 
 
 def test_a_ready_service_that_ended_is_still_ready(
