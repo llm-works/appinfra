@@ -144,6 +144,8 @@ For API stability guarantees and deprecation policy, see
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.
+- Dependency ceilings raised: the `fastapi` extra allows FastAPI below 0.169 (was 0.163) and
+  uvicorn below 0.58 (was 0.55); the `check` extra allows pylint below 4.3 (was 4.2).
 
 ### Removed
 - **Breaking:** the former `appinfra.service` package: runners, `Manager`, channels, transports
