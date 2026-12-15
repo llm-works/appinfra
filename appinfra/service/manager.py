@@ -102,15 +102,20 @@ class Book:
         return None
 
     def _expire(self, task_id: int, ready: Readiness) -> None:
-        """Stop the run of *task_id*, unless its ready() settles *ready* first."""
+        """Stop the run of *task_id*, unless its ready() settles *ready* first
+        or its task has ended: then its end tells why it was not ready."""
+        # A task is marked ended before its TaskDone is sent: one still queued
+        # on the ends, or on its way, finds it gone here
+        task = self._scope.task(task_id)
+        if task is None:
+            return
         ready.settle(TimedOut(self._start_timeout))
         if not isinstance(ready.wait(0), TimedOut):
             return  # it came just before
-        name = self._runs[task_id]
-        self._lg.warning("service not ready in time", extra={"service": name})
-        task = self._scope.task(task_id)
-        if task is not None:
-            task.cancel()
+        self._lg.warning(
+            "service not ready in time", extra={"service": self._runs[task_id]}
+        )
+        task.cancel()
 
 
 def manage(

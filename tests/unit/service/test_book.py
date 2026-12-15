@@ -157,6 +157,15 @@ class TestDeadline:
         assert book.expire(110.0) is None
         assert not run.ready.is_settled()
 
+    def test_a_run_ended_before_its_end_is_taken_is_not_timed_out(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        run = join(book, scope, 1, now=100.0)
+        scope.end(1)  # ended in time; its TaskDone not taken yet
+        assert book.expire(110.0) is None
+        assert not run.ready.is_settled()  # its end tells why it was not ready
+        book._lg.warning.assert_not_called()  # type: ignore[attr-defined]
+
     def test_deadlines_come_in_order(self, book: Book, scope: FakeScope) -> None:
         join(book, scope, 1, now=100.0)
         book.ended(scope.end(1))
