@@ -894,14 +894,15 @@ class Cross(_Stress):
             scope.close(0)
 
 
-# -- depends: a service ready and gone at once, told across processes ---------
+# -- depends: readiness told across processes, dependents let go on it --------
 
 # Pairs of services a round spawns: each a dependent and its dependency
 _PAIRS = 4
 
 
-class _Brief(Service):
-    """A service ready as its run begins, which spins *steps* and returns."""
+class _Lasting(Service):
+    """A service ready as its run begins, which spins *steps* at a time until
+    it is stopped."""
 
     def __init__(self, name: str, depends_on: tuple[str, ...], steps: int) -> None:
         """A service named *name*, started after those in *depends_on*."""
@@ -914,23 +915,24 @@ class _Brief(Service):
         return self._name
 
     def run(self) -> None:
-        """Spin its steps, and return."""
-        _spin(self._steps)
+        """Spin until stopped."""
+        _spin_until_stopped(self._steps)
 
 
 class Depends(_Stress):
-    """Services on process workers, each ready and ended as soon as it runs,
-    and one depending on each: a dependency's Ready reaches the manager before
-    its end does, so its dependent is let go, never failed."""
+    """Services on process workers, and one depending on each, spawned
+    before it: each dependency's Ready, posted from its worker, lets its
+    dependent go; none is failed or left waiting."""
 
     name = "depends"
-    help_text = "a dependency ready and ended at once, in another process"
+    help_text = "dependents let go as their dependencies' readiness is told across"
     rounds = 100
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
         """_PAIRS pairs, each dependent spawned first, on SCHED or ISOLATED."""
         target = rng.choice((Target.SCHED, Target.ISOLATED))
-        policy = SchedulerPolicy(max_workers=2)
+        # A sync slot for each service: each holds one as it runs
+        policy = SchedulerPolicy(max_workers=2, sync_slots=_PAIRS)
         rt = Runtime(lg, spawner=lambda rt: Scheduler(rt, policy))
         rt.start()
         try:
@@ -938,9 +940,9 @@ class Depends(_Stress):
             services = Services.start(rt, config)
             dependents = []
             for i in range(_PAIRS):
-                api = _Brief(f"api{i}", (f"db{i}",), _steps(rng))
+                api = _Lasting(f"api{i}", (f"db{i}",), _steps(rng))
                 dependents.append(services.spawn(api))
-                services.spawn(_Brief(f"db{i}", (), _steps(rng)))
+                services.spawn(_Lasting(f"db{i}", (), _steps(rng)))
             wrong = _not_let_go(dependents)
             services.cancel()
             if not _all_end([services], _DUE_PROCESSES):
@@ -955,8 +957,8 @@ def _not_let_go(dependents: list[ServiceTask]) -> str:
     for task in dependents:
         try:
             task.wait_ready(_DUE_PROCESSES)
-        except DependencyError:
-            return f"{_UNEXPECTED} failed: its dependency's end came before its Ready"
+        except DependencyError as e:
+            return f"{_UNEXPECTED} failed: {e}"
         except TimeoutError:
             _show_stacks()
             return _STUCK

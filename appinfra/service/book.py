@@ -66,7 +66,7 @@ class Book:
         self._runs[msg.task_id] = run
         for name in msg.depends_on:
             self._waiting.setdefault(name, set()).add(msg.task_id)
-        self._release(msg.task_id, live=True)
+        self._release(msg.task_id)
         if run.go is not None:
             due = now + self._start_timeout
             heapq.heappush(self._missing_due, (due, msg.task_id))
@@ -88,10 +88,10 @@ class Book:
             return  # ended, and its end taken
         # Settled by the run too, on its way here: the first one counts
         run.ready.settle(None)
-        if not self._is_ready(run.name, live=False):
+        if not self._is_ready(run.name):
             return
         for task_id in list(self._waiting.get(run.name, ())):
-            self._release(task_id, live=False)
+            self._release(task_id)
 
     def ended(self, done: TaskDone) -> None:
         """The task of *done* has ended: its name is free, and the runs held
@@ -159,12 +159,12 @@ class Book:
         msg.ready.fail(error)
         msg.go.fail(error)  # its gate stops the task
 
-    def _release(self, task_id: int, live: bool) -> None:
+    def _release(self, task_id: int) -> None:
         """Let *task_id*'s task go if it is held and each service it depends on
-        is ready, as _is_ready() tells with *live*."""
+        is ready."""
         run = self._runs[task_id]
         go = run.go
-        if go is None or not all(self._is_ready(n, live) for n in run.depends_on):
+        if go is None or not all(map(self._is_ready, run.depends_on)):
             return
         self._unhold(task_id, run)
         go.settle(None)
@@ -237,14 +237,13 @@ class Book:
             return None
         return holder
 
-    def _is_ready(self, name: str, live: bool) -> bool:
-        """True if the run holding *name*, its end not yet taken, was let go
-        and is ready; if *live*, only while its task is alive."""
-        # A Ready comes in order with its task's end: one taken after the task
-        # ended still counts (live False). A spawn comes from a caller that may
-        # have seen the end already: an ended task counts no more (live True)
-        holder = self._names.get(name)
-        if holder is None or (live and self._scope.task(holder) is None):
+    def _is_ready(self, name: str) -> bool:
+        """True if the run holding *name* was let go, is ready and its task is
+        alive."""
+        # Alive by the scope, which knows an end before its TaskDone is taken
+        # here: a run let go must find those it depends on running
+        holder = self._holder(name)
+        if holder is None:
             return False
         run = self._runs[holder]
         if run.go is not None or not run.ready.is_settled():

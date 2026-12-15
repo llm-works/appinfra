@@ -216,18 +216,30 @@ class TestDependsOn:
         assert db.ready.wait(0) is None
         assert api.let_go
 
-    def test_a_ready_taken_after_the_task_ended_lets_go_those_waiting(
+    def test_a_ready_taken_after_the_task_ended_fails_those_waiting(
         self, book: Book, scope: FakeScope
     ) -> None:
-        # Its end is known here before the manager takes its Ready, then its
-        # TaskDone: the Ready came first, so it was ready
+        # Its end is known here before the manager takes its Ready: let go,
+        # those waiting would find it gone
         api = spawn(book, scope, 1, name="api", depends_on=("db",))
         db = spawn(book, scope, 2, name="db")
         done = scope.end(2)
         ready(book, 2, db)
-        assert api.let_go
+        assert not api.go.is_settled()
         book.ended(done)
-        assert api.refusal is None
+        assert isinstance(api.refusal, DependencyError)
+
+    def test_a_waiter_on_two_is_not_let_go_by_one_while_the_other_ended(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        ready(book, 1, spawn(book, scope, 1, name="cache"))
+        done = scope.end(1)  # its TaskDone not taken yet
+        api = spawn(book, scope, 2, name="api", depends_on=("db", "cache"))
+        ready(book, 3, spawn(book, scope, 3, name="db"))
+        assert not api.go.is_settled()
+        book.ended(done)
+        assert isinstance(api.refusal, DependencyError)
+        assert api.refusal.dependency == "cache"
 
     def test_a_spawn_after_its_dependency_ended_waits_and_fails(
         self, book: Book, scope: FakeScope
