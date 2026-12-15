@@ -114,7 +114,7 @@ def service_stop_all_rate(
     return count / (time.perf_counter() - began)
 
 
-class _Stamp(AsyncService):
+class Stamp(AsyncService):
     """Returns start_stamp() from run(): when its run began."""
 
     def __init__(self, lg: Logger, name: str) -> None:
@@ -130,14 +130,33 @@ class _Stamp(AsyncService):
         return start_stamp()
 
 
-def service_latencies(rt: Runtime, lg: Logger, count: int) -> Latencies:
+class StampSync(Service):
+    """Returns start_stamp() from run(), on its thread."""
+
+    def __init__(self, lg: Logger, name: str) -> None:
+        self._lg, self._name = lg, name
+
+    @property
+    def name(self) -> str:
+        """The name it was given."""
+        return self._name
+
+    def run(self) -> float:
+        """start_stamp(), at once."""
+        return start_stamp()
+
+
+def service_latencies(
+    rt: Runtime, lg: Logger, count: int, make: ServiceMaker, *, target: Target
+) -> Latencies:
     """Latencies from a spawn() into a running Services on *rt* to its
-    service's run() of *count* async services, spawned one at a time."""
-    end, services = _manager(rt, Config(target=Target.LOCAL, stop_timeout=DUE))
+    service's run() of *count* services *make* makes (Stamp, StampSync), on
+    *target*, spawned one at a time."""
+    end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
     names = itertools.count()
     try:
         return start_latencies(
-            lambda: services.spawn(_Stamp(lg, f"stamp-{next(names)}")), count
+            lambda: services.spawn(make(lg, f"stamp-{next(names)}")), count
         )
     finally:
         end()
@@ -191,13 +210,15 @@ class _Caller(AsyncService):
         await asyncio.Event().wait()
 
 
-def service_round_trip_rate(rt: Runtime, lg: Logger, count: int) -> float:
-    """Round trips per second, *count* of them, from a service to another
-    on the loop of *rt* and back, over two channels."""
+def service_round_trip_rate(
+    rt: Runtime, lg: Logger, count: int, *, target: Target
+) -> float:
+    """Round trips per second, *count* of them, from an async service to
+    another and back, both on *target* of *rt*, over two channels."""
     check_count(count)
     inbox, outbox = Chan[int](1), Chan[int](1)
     caller = _Caller(lg, inbox, outbox, count)
-    end, services = _manager(rt, Config(target=Target.LOCAL, stop_timeout=DUE))
+    end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
     try:
         services.spawn(caller)
         services.spawn(_Doubler(lg, inbox, outbox))
