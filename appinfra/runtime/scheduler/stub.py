@@ -53,8 +53,8 @@ class _Reports:
         """Send the outcome; one that does not cross goes as an error."""
         try:
             self._back.post((OUTCOME, self._jid, result, error))
-        except ClosedError:  # its caller has ended it already
-            pass
+        # Whatever it raised, a ClosedError as it pickled too; on a link that
+        # has ended, its caller has ended it already, and the fallback fails too
         except Exception as e:
             why = RuntimeError(f"the task's outcome does not cross to its caller: {e}")
             with contextlib.suppress(Exception):
