@@ -11,6 +11,10 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `Chan.post(value)`: send on an unbounded channel without waiting, from any thread or event loop,
+  a channel of another process included. There the value is not answered: one the home has closed
+  for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises
+  `TypeError`.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.

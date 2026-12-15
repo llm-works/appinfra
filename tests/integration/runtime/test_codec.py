@@ -52,7 +52,7 @@ def linked(io: IO) -> Iterator[Linked]:
     a = Endpoint(MagicMock(), io, near, NO_CONTROLS)
     b = Endpoint(MagicMock(), io, far, NO_CONTROLS)
     requests: Chan[Any] = Chan(2)
-    proxy: _ChanProxy[Any] = _ChanProxy(b, a.home.register(requests))
+    proxy: _ChanProxy[Any] = _ChanProxy(b, a.home.register(requests), bounded=True)
     yield Linked(a, b, requests, proxy)
     b.close()
     a.close()
@@ -200,7 +200,7 @@ class TestRefused:
         """Its id released: the call carrying it fails, and the next one runs."""
         gone: Chan[Any] = Chan(1)
         object_id = linked.a.home.register(gone)
-        stale: _ChanProxy[Any] = _ChanProxy(linked.b, object_id)
+        stale: _ChanProxy[Any] = _ChanProxy(linked.b, object_id, bounded=True)
         linked.a.home.release(object_id, 1)
         with pytest.raises(ClosedError):
             linked.proxy.send({"g": stale}, timeout=DUE)

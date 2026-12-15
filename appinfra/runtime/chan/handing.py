@@ -39,10 +39,11 @@ def handing(endpoint: Endpoint, opener: Opener) -> Iterator[None]:
 def _reference(endpoint: Endpoint, opener: Opener, chan: Chan[Any]) -> tuple[Any, ...]:
     """The reduction of *chan* for the child. A proxy, of another link,
     crosses as a Chan homed here, its calls relayed (relay.py)."""
-    return (_arrived, (endpoint.home.register(chan), opener))
+    return (_arrived, (endpoint.home.register(chan), chan._bounded(), opener))
 
 
-def _arrived(object_id: int, opener: Opener) -> _ChanProxy[Any]:
-    """In the child: the proxy of the Chan *object_id* homed at the parent."""
-    proxy: _ChanProxy[Any] = opener.endpoint().proxy(object_id)
+def _arrived(object_id: int, bounded: bool, opener: Opener) -> _ChanProxy[Any]:
+    """In the child: the proxy of the Chan *object_id* homed at the parent,
+    a Chan with a capacity if *bounded*."""
+    proxy: _ChanProxy[Any] = opener.endpoint().proxy(object_id, bounded)
     return proxy

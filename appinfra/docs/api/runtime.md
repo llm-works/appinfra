@@ -791,13 +791,15 @@ while not sub.join(timeout=0.1):  # gives it back
 `Chan[T](capacity)` is a one-way FIFO channel between tasks of either kind. A send waits while
 `capacity` values are buffered; with capacity 0 a send waits for a receiver to take the value.
 With capacity `None` the buffer has no bound and a send never waits: for senders that must not,
-such as a callback or sync code on the event loop. Nothing then slows a fast sender down; its
+such as a callback or sync code on the event loop; on a channel of another process such a sender
+calls `post()` ([below](#channels-across-processes)). Nothing then slows a fast sender down; its
 values pile up until received. `len(ch)` tells the receiver how many wait, so it can decide what
 a depth means: log it, alert, or slow its senders.
 
 | Thread code | Coroutine | Meaning |
 |-------------|-----------|---------|
 | `ch.send(v, timeout=None, *, stop=None)` | `await ch.asend(v, timeout=None, *, stop=None)` | send, waiting for room |
+| `ch.post(v)` | `ch.post(v)` | send on an unbounded channel, waiting for nothing |
 | `ch.recv(timeout=None, *, stop=None)` | `await ch.arecv(timeout=None, *, stop=None)` | receive, waiting for a value |
 | `for v in ch:` | `async for v in ch:` | receive until closed and drained |
 | `ch.close()` | | end the channel |
@@ -815,6 +817,9 @@ a depth means: log it, alert, or slow its senders.
 - on an event loop's thread, `send()` and `recv()` take only `timeout=0`: coroutines await
   `asend()` and `arecv()`. A `send()` on an unbounded channel is allowed there with any timeout,
   as it never waits
+- `post(v)` is for an unbounded channel only, and raises `TypeError` on one with a capacity. On
+  a channel of this process it is `send(v)`. It matters for a channel of another process, below:
+  there `send()` waits for the home's answer, and `post()` does not
 
 ### Select
 
@@ -974,6 +979,26 @@ result = reply.recv(timeout=5.0)
   values it already sent stay
 - on an event loop's thread a proxy refuses `send()`, `recv()` and `len()`, `timeout=0`
   included: coroutines `await asend()` and `arecv()`. Its `close()` only posts, and is taken there
+- `post(v)` on a proxy of an unbounded channel sends without waiting, from any thread or event
+  loop: sync code on a loop, a callback. The value is handed to the link and not answered.
+  `timeout` bounds the wait for room; `post()` also skips the wait for the home's answer, and
+  with it any report that the value did not arrive:
+
+  | | waits for room | waits for the home's answer | sender told of a closed home or a value that does not unpickle |
+  |---|---|---|---|
+  | `send(v)` | yes | yes | yes |
+  | `send(v, timeout=0)` | no | yes | yes |
+  | `post(v)` | no: unbounded only | no | no: the value is dropped there |
+
+  A value that does not unpickle where it arrives, in the home or in a process relaying to it, is
+  logged there as an error; one sent after the home closed is dropped without a log. A value
+  that does not pickle raises at the call, and once the link to the home has ended `post()`
+  raises `ChanClosedError`; a post racing that end is dropped instead. For a sender that must
+  know its value arrived, `send()` or `asend()`
+- limits of `post()`: as any send on an unbounded channel it has no back-pressure, so values a
+  receiver does not keep up with pile up in the home's memory. A bounded channel of another
+  process has no send that never waits: `send(v, timeout=0)` still waits for the home's answer,
+  and is refused on an event loop's thread
 - `select` works on a channel in its home; on a proxy, in another process, it raises
   `TypeError`: a select must complete exactly one case, and a proxy's are decided in its home
 
@@ -1346,6 +1371,10 @@ spawns what is given no target on it, as `rt.spawner`.
   bounds how many wait. Each holds its function and arguments in memory until it ends. A caller
   that is to slow down to the workers' pace calls [`wait_accepted()`](#the-task-handle) on each
   task before it spawns the next
+- a known limit: the scheduler's tasks, their stops and outcomes, and its workers' reports reach
+  its own task on unbounded channels, sent without waiting ([`post()`](#channels-across-processes)).
+  Nothing slows their senders to its pace: a scheduler that falls behind, its process or its loop
+  busy, holds the backlog in memory, with no bound
 - in a worker, `this_task().spawn()` with `Target.SCHED` or `Target.ISOLATED` spawns on the
   same scheduler. A `SCHED` task takes a slot, or waits for one, as any. An `ISOLATED` task is
   given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,

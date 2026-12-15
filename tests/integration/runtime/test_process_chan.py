@@ -99,6 +99,12 @@ async def doubled(x: int) -> int:
     return 2 * x
 
 
+async def post_from_the_loop(out: Chan[int]) -> None:
+    """post(), sync, on the child's event loop: where send() is refused."""
+    out.post(1)
+    out.post(2)
+
+
 def report_ends(done: Chan[TaskDone], quit_: Chan[bool]) -> None:
     """Run a loop task and a thread task on a runtime of this child's own,
     each reporting its end on *done*; stay until told to go, so the runtime
@@ -359,6 +365,21 @@ def receive_error(inbox: Chan[Any]) -> str:
     except Exception as e:
         return type(e).__name__
     return ""
+
+
+class TestPost:
+    def test_a_child_posts_from_its_event_loop(self, rt: Runtime) -> None:
+        out: Chan[int] = Chan(None)
+        t = rt.spawn(post_from_the_loop, out, target=Target.ISOLATED)
+        assert [out.recv(timeout=DUE) for _ in range(2)] == [1, 2]
+        t.wait(timeout=DUE)
+
+    def test_a_child_cannot_post_on_a_bounded_chan(self, rt: Runtime) -> None:
+        out: Chan[int] = Chan(4)
+        t = rt.spawn(post_from_the_loop, out, target=Target.ISOLATED)
+        with pytest.raises(TypeError, match="unbounded"):
+            t.wait(timeout=DUE)
+        assert len(out) == 0
 
 
 class TestCopies:

@@ -63,7 +63,10 @@ def homed() -> Iterator[Homed]:
         home = Endpoint(MagicMock(), io, near, NO_CONTROLS)
         user = Endpoint(MagicMock(), io, far, NO_CONTROLS)
         chan: Chan[Any] = Chan(None)
-        yield Homed(home, user, chan, _ChanProxy(user, home.home.register(chan)))
+        proxy: _ChanProxy[Any] = _ChanProxy(
+            user, home.home.register(chan), bounded=False
+        )
+        yield Homed(home, user, chan, proxy)
         user.close()
         home.close()
 

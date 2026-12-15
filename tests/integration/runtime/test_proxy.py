@@ -52,7 +52,8 @@ def homed() -> Iterator[Callable[[int | None], Homed]]:
             home = Endpoint(MagicMock(), io, near, NO_CONTROLS)
             caller = Endpoint(MagicMock(), io, far, NO_CONTROLS)
             chan: Chan[Any] = Chan(capacity)
-            proxy: _ChanProxy[Any] = _ChanProxy(caller, home.home.register(chan))
+            object_id = home.home.register(chan)
+            proxy: _ChanProxy[Any] = _ChanProxy(caller, object_id, chan._bounded())
             made.append(Homed(home, caller, chan, proxy))
             return made[-1]
 
@@ -398,3 +399,91 @@ class TestRefused:
         with pytest.raises(ValueError):
             asyncio.run(h.proxy.arecv(timeout=-1))
         assert len(h.chan) == 0
+
+
+def _fails() -> None:
+    raise ImportError("no such class here")
+
+
+class _Undecodable:
+    """Pickles, and fails to unpickle."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_fails, ())
+
+
+class TestPost:
+    """post() on a proxy: posted to the home, never answered."""
+
+    def test_it_arrives_from_an_event_loops_thread(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        """Where send() is refused, timeout=0 too."""
+        h = homed(None)
+
+        async def posts() -> None:
+            h.proxy.post(1)
+            h.proxy.post(2)
+
+        asyncio.run(posts())
+        assert [h.chan.recv(timeout=DUE) for _ in range(2)] == [1, 2]
+
+    def test_a_bounded_chan_refuses_it(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        h = homed(1)
+        with pytest.raises(TypeError, match="unbounded"):
+            h.proxy.post(1)
+        assert len(h.proxy) == 0  # a call after: nothing was posted before it
+
+    def test_a_value_after_the_home_closed_is_dropped_untold(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        h = homed(None)
+        h.chan.close()
+        h.proxy.post(1)
+        assert len(h.proxy) == 0  # answered after the post: handled by then
+        assert not h.home._lg.error.called  # Private: a closed Chan is no error
+
+    def test_a_value_the_home_cannot_unpickle_is_dropped_and_logged(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        h = homed(None)
+        h.proxy.post(_Undecodable())
+        assert len(h.proxy) == 0
+        logged = h.home._lg.error  # Private
+        assert logged.called
+        assert "no such class" in str(logged.call_args.kwargs["extra"]["exception"])
+
+    def test_a_value_that_does_not_pickle_raises_at_the_call(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        h = homed(None)
+        with pytest.raises(TypeError, match="pickle"):
+            h.proxy.post(threading.Lock())
+        assert len(h.proxy) == 0
+
+    def test_an_ended_link_raises(self, homed: Callable[[int | None], Homed]) -> None:
+        h = homed(None)
+        h.caller.close()
+        with pytest.raises(ClosedError):
+            h.proxy.post(1)
+
+    def test_an_ended_link_keeps_no_chan_of_the_value(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        h = homed(None)
+        h.caller.close()
+        with pytest.raises(ClosedError):
+            h.proxy.post(Chan(None))
+        assert not h.caller.home._objects  # Private: nothing left registered
+
+
+def test_a_send_on_an_ended_link_keeps_no_chan_of_the_value(
+    homed: Callable[[int | None], Homed],
+) -> None:
+    h = homed(None)
+    h.caller.close()
+    with pytest.raises(ClosedError):
+        h.proxy.send(Chan(None), timeout=DUE)
+    assert not h.caller.home._objects  # Private: nothing left registered

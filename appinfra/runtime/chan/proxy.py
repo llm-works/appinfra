@@ -12,6 +12,7 @@ from typing import Any, Protocol, TypeVar, cast
 
 from .chan import Chan, _UnsendableError
 from .deadline import check_valid
+from .errors import ClosedError
 from .link import describe
 from .relay import Far
 from .waiter import StopLike, Waiter, check_off_io
@@ -42,8 +43,9 @@ class Caller(Far, Protocol):
     ) -> Any:
         """call(), awaited."""
 
-    def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> None:
-        """Run *op* on the object homed across the link, without waiting."""
+    def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> bool:
+        """Run *op* on the object homed across the link, without waiting;
+        False, and nothing posted, once the link is closed."""
 
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
         """Hand *follower* every value of the object; returns what ends that."""
@@ -57,13 +59,15 @@ class _ChanProxy(Chan[T]):
     ``send()``, ``recv()`` and ``len()`` are refused, timeout=0 too."""
 
     # __weakref__: the link codec keeps one proxy per object while it lives
-    __slots__ = ("_endpoint", "_object_id", "__weakref__")
+    __slots__ = ("_endpoint", "_object_id", "_bounded_at_home", "__weakref__")
 
-    def __init__(self, endpoint: Caller, object_id: int) -> None:
-        """The proxy of the object *object_id* homed across *endpoint*'s link."""
+    def __init__(self, endpoint: Caller, object_id: int, bounded: bool) -> None:
+        """The proxy of the object *object_id* homed across *endpoint*'s link,
+        a Chan with a capacity if *bounded*."""
         self._process = True
         self._endpoint = endpoint
         self._object_id = object_id
+        self._bounded_at_home = bounded
 
     def send(
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
@@ -93,10 +97,24 @@ class _ChanProxy(Chan[T]):
         value = await self._endpoint.acall(self._object_id, "recv", (), timeout, stop)
         return cast(T, value)
 
+    def _post(self, value: T) -> None:
+        """post(), its Chan unbounded: posted to the home, unanswered."""
+        if not self._endpoint.post(self._object_id, "send", (value,)):
+            raise ClosedError("link closed")
+
+    def _bounded(self) -> bool:
+        """True if the Chan at the home has a capacity."""
+        return self._bounded_at_home
+
     def _offer(self, value: T) -> None:
         """Post *value* to the home's send, waiting for nothing: sent there at
         once if it has room, else once it does. Dropped once the link is closed;
-        _UnsendableError if *value* does not pickle, whatever pickle raised."""
+        _UnsendableError if *value* does not pickle, whatever pickle raised.
+
+        Unlike post(), for a Promise or a Reply: settled once and never waited
+        on, an outcome whose home has gone has no one to take it, and they send
+        a stand-in for one that does not pickle, which the wrapping keeps apart
+        from the Chan's own errors."""
         try:
             self._endpoint.post(self._object_id, "send", (value,))
         except Exception as e:  # post() raises only as it pickles *value*

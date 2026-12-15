@@ -105,14 +105,15 @@ class LinkCodec(Codec):
         """
         return _Unpickler(io.BytesIO(data), self).load()
 
-    def _proxy(self, object_id: int) -> _ChanProxy[Any]:
-        """The proxy of *object_id*, one per object, one more handing over counted."""
+    def _proxy(self, object_id: int, bounded: bool) -> _ChanProxy[Any]:
+        """The proxy of *object_id*, one per object, one more handing over
+        counted; *bounded*, as its reference says."""
         with self._lock:
             proxy = self._proxies.get(object_id)
             if proxy is not None:
                 self._imported[proxy].count += 1
                 return proxy
-            proxy = _ChanProxy(self._side, object_id)
+            proxy = _ChanProxy(self._side, object_id, bounded)
             imported = _Imported()
             self._proxies[object_id] = proxy
             self._imported[proxy] = imported
@@ -137,17 +138,19 @@ class _Pickler(pickle.Pickler):
         self._codec = codec
         self.handed: list[int] = []
 
-    def persistent_id(self, obj: Any) -> tuple[str, int] | None:
-        """A Chan's reference; None for anything else, pickled as usual."""
+    def persistent_id(self, obj: Any) -> tuple[str, int, bool] | None:
+        """A Chan's reference: its kind, its id, and whether it is bounded;
+        None for anything else, pickled as usual."""
         if not isinstance(obj, Chan):
             return None
         if isinstance(obj, _ChanProxy) and obj._endpoint is self._codec._side:
-            return (_BACK, obj._object_id)
+            return (_BACK, obj._object_id, obj._bounded())
         if not obj._process:
             raise TypeError(_LOCAL_ONLY)
         object_id = self._codec._side.home.register(obj)
         self.handed.append(object_id)
-        return (_HOMED, object_id)
+        # A proxy of another link, relayed: bounded as the Chan it stands for
+        return (_HOMED, object_id, obj._bounded())
 
 
 class _Unpickler(pickle.Unpickler):
@@ -160,9 +163,9 @@ class _Unpickler(pickle.Unpickler):
 
     def persistent_load(self, pid: Any) -> Chan[Any]:
         """The Chan *pid* refers to."""
-        kind, object_id = pid
+        kind, object_id, bounded = pid
         if kind == _HOMED:
-            return self._codec._proxy(object_id)
+            return self._codec._proxy(object_id, bounded)
         if kind == _BACK:
             return self._codec._homed(object_id)
         raise pickle.UnpicklingError(f"unknown Chan reference {pid!r}")

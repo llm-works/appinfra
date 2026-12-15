@@ -100,7 +100,9 @@ class Scheduler(Task):
         self._policy = policy
         self._job_ids = itertools.count(1)
         # To its task: SUBMIT and STOP from a job's Task; READY, DONE and
-        # each worker's own TaskDone from the workers
+        # each worker's own TaskDone from the workers. Unbounded, and must stay
+        # so: posted to (Chan.post()) from rt-io and loops, which must not wait;
+        # nothing slows a sender down, so a backlog grows in memory
         self._events: Chan[Any] = Chan(None)
         self._serve(on, kind, name)
 

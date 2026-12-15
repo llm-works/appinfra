@@ -147,6 +147,31 @@ class TestUnbounded:
         assert [ch.recv(timeout=0), ch.recv(timeout=0)] == [1, 2]
 
 
+class TestPost:
+    """post(): on a Chan of this process, send() for an unbounded one."""
+
+    def test_its_values_arrive_in_the_order_posted(self):
+        ch = Chan[int](None)
+        ch.send(1)
+        ch.post(2)
+        ch.post(3)
+        assert [ch.recv(timeout=0) for _ in range(3)] == [1, 2, 3]
+
+    def test_a_closed_channel_raises(self):
+        ch = Chan[int](None)
+        ch.close()
+        with pytest.raises(ChanClosedError):
+            ch.post(1)
+
+    @pytest.mark.parametrize("capacity", [0, 1, 4])
+    def test_a_bounded_channel_refuses_it(self, capacity):
+        """Posting would not honour the capacity: nothing is sent."""
+        ch = Chan[int](capacity)
+        with pytest.raises(TypeError, match="unbounded"):
+            ch.post(1)
+        assert len(ch) == 0
+
+
 class TestSelect:
     """select() over cases ready at once, or with nothing to wait for."""
 

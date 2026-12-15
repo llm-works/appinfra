@@ -96,6 +96,30 @@ class Chan(Generic[T]):
             queue.append(waiter)
         self._block(waiter, queue, timeout, stop)
 
+    def post(self, value: T) -> None:
+        """Send *value* on an unbounded channel without waiting, from any thread
+        or event loop. On a channel of another process the send is not
+        answered: a value its home drops, closed or unable to unpickle it, is
+        not reported.
+
+        Raises:
+            TypeError: If the channel is bounded.
+            ClosedError: If the channel is closed; on a proxy, once its link
+                is seen to have ended.
+            Exception: On a proxy, as pickle.dumps() for *value*.
+        """
+        if self._bounded():
+            raise TypeError("post() is for an unbounded Chan; this one has a capacity")
+        self._post(value)
+
+    def _post(self, value: T) -> None:
+        """post(), its channel unbounded: here, send()."""
+        self.send(value)
+
+    def _bounded(self) -> bool:
+        """True if the channel has a capacity, 0 included."""
+        return self._state.capacity is not None
+
     def recv(self, timeout: float | None = None, *, stop: StopLike | None = None) -> T:
         """Receive the next value, waiting up to *timeout* seconds for one.
 
@@ -198,7 +222,8 @@ class Chan(Generic[T]):
     def _offer(self, value: T) -> None:
         """Send *value* without waiting, from any thread or loop: TimeoutError if
         there is no room, ClosedError if closed. A proxy posts it instead, and
-        raises _UnsendableError if it does not pickle."""
+        raises _UnsendableError if it does not pickle. For a bounded Chan of
+        this package's own (a Promise's, a Reply's), which post() refuses."""
         self.send(value, timeout=0)
 
     def _undeliverable(self, error: BaseException) -> None:
