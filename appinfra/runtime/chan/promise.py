@@ -20,13 +20,14 @@ Example:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Generator
 from typing import Any, Generic, TypeVar, cast
 
 from .chan import _UNSET, Chan, _KeepingChan, _UnsendableError
 from .deadline import check_valid
 from .link import describe
-from .waiter import StopLike
+from .waiter import StopLike, Waiter
 
 T = TypeVar("T")
 
@@ -122,6 +123,25 @@ class Promise(Generic[T]):
             raise RuntimeError(
                 "wait() may block the event loop; await the promise, or pass timeout=0"
             ) from None
+
+    def _wakes(self, waiter: Waiter) -> bool:
+        """Have the settle wake *waiter*, a Promise of this process; False,
+        queuing nothing, if it is settled already. The woken side reads the
+        outcome with wait(0)."""
+        chan = self._chan
+        with chan._lock:
+            if chan._state.take()[0]:
+                return False
+            # A receiver of the outcome: one never closes, so what it is handed
+            # needs no keeping
+            chan._state.queue(sending=False).append(waiter)
+        return True
+
+    def _unwakes(self, waiter: Waiter) -> None:
+        """Take *waiter*, given to _wakes(), off the queue, if it is still there."""
+        chan = self._chan
+        with chan._lock, contextlib.suppress(ValueError):
+            chan._state.receivers.remove(waiter)
 
     def _give(self, outcome: _Outcome) -> None:
         """Send *outcome*, which the Chan keeps if it is the first."""

@@ -1339,6 +1339,35 @@ The pool is a gate the runtime passes the task through as it registers it: a slo
 the task then, else the pool keeps it in a queue, and a slot coming back launches the first
 there.
 
+## After
+
+`After(spawner, promise)` is a gate in front of a spawner, as a `Pool` is: each task spawned
+through it is pending until `promise` is settled. Pending, it is made and registered with the
+runtime, and holds nothing it would run on: no thread, no slot of a `Pool` behind it, no worker of
+a `Scheduler`. Once the promise has a value the task is launched; if it fails, the task ends
+stopped without its call, as a pending task that is cancelled does.
+
+```python
+from appinfra.runtime import After, Promise
+
+go: Promise[None] = Promise()
+task = After(rt, go).spawn(serve, port, target=Target.SCHED)  # pending
+go.settle(None)  # launched
+```
+
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` has the spawner spawn
+  the task, as its own `spawn()` does, and never waits. The task is the spawner's, returned
+  unchanged: of a `Scope`'s `task_type` behind it, and held by that scope while pending
+- one `After` gates every task spawned through it on the same promise; a promise settled already
+  launches the task at once
+- a pending task that is cancelled or killed ends at once, without its call, and lets go of the
+  promise
+- the promise is one made in the calling process: one from another process raises `TypeError`.
+  In a process task's child, or a `Scheduler`'s job, a promise made there gates a task spawned
+  there, of any target
+- the gate is passed before a `Pool`'s behind it: a pending task takes no slot until it is
+  launched
+
 ## Scheduler
 
 `Scheduler(rt, policy=SchedulerPolicy())` runs the tasks spawned on it in worker processes, each
@@ -1642,6 +1671,7 @@ turns on the scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks that end with their owner, stopped and waited for at close, killed past the `with` block's `timeout`: `spawn`, `tasks`, `task`, `close`, `aclose`, context manager |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
+| `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
 
