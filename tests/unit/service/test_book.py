@@ -132,9 +132,13 @@ class TestDeadline:
     ) -> None:
         # Failed by the relay between the manager's look and its own settle
         run = spawn(book, scope, 1, now=100.0)
-        run.ready.fail(RuntimeError("lost"))
+        lost = RuntimeError("lost")
+        run.ready.fail(lost)
         book._expire(1, run.ready)
         scope.tasks[1].cancel.assert_called_once()
+        book._lg.warning.assert_called_once_with(  # type: ignore[attr-defined]
+            "service readiness lost", extra={"service": "svc", "exception": lost}
+        )
 
     def test_a_ready_as_the_deadline_passes_wins(
         self, book: Book, scope: FakeScope
