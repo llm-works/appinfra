@@ -23,12 +23,12 @@ from ..core.task import Task
 from .measure import (
     Arrivals,
     TaskCost,
-    bytes_per_warmed,
     cancel_all,
     check_count,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
+    task_cost,
 )
 
 
@@ -185,10 +185,10 @@ def loop_round_trip_rate(tasks: Runtime, count: int) -> float:
 
 def loop_cost(tasks: Runtime, count: int) -> TaskCost:
     """Bytes per parked task on the loop of *tasks*, over *count* coroutines
-    run once as plain asyncio tasks and once as runtime tasks."""
-    end = functools.partial(_end, tasks)
-    plain, parked = bytes_per_warmed(lambda: _start_plain(tasks, count), end, count)
-    end(parked)
-    net, parked = bytes_per_warmed(lambda: _start_tasks(tasks, count), end, count)
-    end(parked)
-    return TaskCost(base=plain, runtime=net - plain)
+    run as plain asyncio tasks and as runtime tasks, in rounds."""
+    return task_cost(
+        functools.partial(_start_plain, tasks, count),
+        functools.partial(_start_tasks, tasks, count),
+        functools.partial(_end, tasks),
+        count,
+    )

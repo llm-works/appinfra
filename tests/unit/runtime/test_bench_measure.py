@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""What a task's cost is made of over rounds of measurements: one-off
+allocations that land in one round, as a table growing, are left out."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+
+from appinfra.runtime.bench.measure import least_cost
+
+
+def series(values: Iterable[float]) -> Callable[[], float]:
+    """A measurement giving *values* in turn."""
+    return iter(values).__next__
+
+
+def test_a_one_off_allocation_in_the_net_round_is_left_out() -> None:
+    cost = least_cost(series([1085] * 5), series([1965, 2096, 1965, 1966, 1965]), 5)
+    assert (cost.base, cost.runtime) == (1085, 880)
+
+
+def test_a_one_off_allocation_in_the_plain_round_is_left_out() -> None:
+    # Charged to the plain tasks, it would take as much from the runtime's
+    cost = least_cost(series([1118, 1085, 1085]), series([1965] * 3), 3)
+    assert (cost.base, cost.runtime) == (1085, 880)
+
+
+def test_plain_and_net_are_measured_in_turn() -> None:
+    order: list[str] = []
+
+    def measure(side: str) -> Callable[[], float]:
+        return lambda: order.append(side) or 1.0
+
+    least_cost(measure("plain"), measure("net"), 2)
+    assert order == ["plain", "net", "plain", "net"]
