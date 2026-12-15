@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Services the service tests run: module level, so they pickle to a
+Scheduler's workers, and reporting their steps on a process Chan."""
+
+from __future__ import annotations
+
+import os
+import threading
+from typing import Any
+
+from appinfra.log import Logger
+from appinfra.runtime import Chan
+from appinfra.service import AsyncService, ScheduledService, Service
+
+# Seconds a wait may take at most, a worker's start included: the failure path
+DUE = 30.0
+
+
+class Probe(Service):
+    """Reports "<step>" on *steps* for setup, ready, run and finalize.
+
+    *value*: what run() returns, or raises if an exception. *park*: run() waits
+    for its stop first. *announces*: it calls ready() itself, as run() begins.
+    *never_ready*: it announces readiness, and never does. *setup_waits*: setup()
+    waits for its stop. *setup_error*, *finalize_error*: raised there. *dies_in*:
+    "setup" or "run", which ends its worker's process; in run(), once a value
+    comes on *go*. *hold*: finalize() then waits for a value on it, so the task
+    does not end before.
+    """
+
+    def __init__(
+        self,
+        lg: Logger,
+        name: str,
+        steps: Chan[str],
+        *,
+        value: Any = None,
+        park: bool = False,
+        announces: bool = False,
+        never_ready: bool = False,
+        setup_waits: bool = False,
+        setup_error: BaseException | None = None,
+        finalize_error: BaseException | None = None,
+        dies_in: str | None = None,
+        go: Chan[None] | None = None,
+        hold: Chan[None] | None = None,
+    ) -> None:
+        self._lg, self._name, self._steps = lg, name, steps
+        self._value, self._park = value, park
+        # Per object here, not per class
+        self.announces_ready = announces or never_ready  # type: ignore[misc]
+        self._never_ready = never_ready
+        self._setup_waits, self._setup_error = setup_waits, setup_error
+        self._finalize_error, self._dies_in, self._go = finalize_error, dies_in, go
+        self._hold = hold
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def setup(self) -> None:
+        self._steps.send("setup", timeout=DUE)
+        if self._dies_in == "setup":
+            os._exit(1)
+        if self._setup_waits:
+            self.stopping.wait(DUE)
+        if self._setup_error is not None:
+            raise self._setup_error
+
+    def run(self) -> Any:
+        self._steps.send("run", timeout=DUE)
+        announces = self.announces_ready and not self._never_ready
+        if announces and not isinstance(self._value, BaseException):
+            self.ready()
+        if self._dies_in == "run":
+            assert self._go is not None, "it dies once told"
+            self._go.recv(timeout=DUE)
+            os._exit(1)
+        if self._park:
+            self.stopping.wait(DUE)
+        if isinstance(self._value, BaseException):
+            raise self._value
+        return self._value
+
+    def finalize(self) -> None:
+        self._steps.send("finalize", timeout=DUE)
+        if self._hold is not None:
+            self._hold.recv(timeout=DUE)
+        if self._finalize_error is not None:
+            raise self._finalize_error
+
+
+class AsyncProbe(AsyncService):
+    """Reports its steps on *steps*; run() returns *value* once stopped."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str], value: Any) -> None:
+        self._lg, self._name, self._steps, self._value = lg, name, steps, value
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def setup(self) -> None:
+        await self._steps.asend("setup")
+
+    async def run(self) -> Any:
+        await self._steps.asend("run")
+        await self.stopping.stopped()
+        return self._value
+
+    async def finalize(self) -> None:
+        await self._steps.asend("finalize")
+
+
+class Ticks(ScheduledService):
+    """Reports "tick" on *steps* each tick, every *interval* seconds; a full
+    *steps* holds the next tick until it is read, or the service stopped."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str], interval: float):
+        self._lg, self._name, self._steps = lg, name, steps
+        self.interval = interval
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def tick(self) -> None:
+        self._steps.send("tick", timeout=DUE, stop=self.stopping)
+
+
+class Stubborn(Service):
+    """Reports "run" on *steps*, then ignores its stop: only a kill ends it."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str]) -> None:
+        self._lg, self._name, self._steps = lg, name, steps
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        self._steps.send("run", timeout=DUE)
+        threading.Event().wait()
+
+
+class SlowFinalize(AsyncService):
+    """run() returns at once; finalize() reports "finalize", waits for a value
+    on *go*, then reports "finalized"."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str], go: Chan[None]):
+        self._lg, self._name, self._steps, self._go = lg, name, steps, go
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def run(self) -> None:
+        pass
+
+    async def finalize(self) -> None:
+        await self._steps.asend("finalize")
+        await self._go.arecv(timeout=DUE)
+        await self._steps.asend("finalized")
