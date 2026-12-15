@@ -18,6 +18,9 @@ INHERITED = {"__iter__", "__next__", "__aiter__", "__anext__", "__reduce__"}
 # call() and acall() use only send() and asend(); tested through a proxy in
 # tests/integration/runtime/test_reply.py
 INHERITED |= {"call", "acall"}
+# post() uses only _bounded() and _post(), the proxy's own; tested through a
+# proxy in tests/integration/runtime/test_proxy.py
+INHERITED |= {"post"}
 
 
 def test_every_operation_of_a_chan_is_the_proxys_own() -> None:

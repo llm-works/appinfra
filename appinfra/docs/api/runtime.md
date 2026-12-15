@@ -990,10 +990,15 @@ result = reply.recv(timeout=5.0)
   | `send(v, timeout=0)` | no | yes | yes |
   | `post(v)` | no: unbounded only | no | no: the value is dropped there |
 
-  A value that does not unpickle in the home is logged there as an error; one sent after the
-  home closed is dropped without a log. A value that does not pickle raises at the call, and
-  once the link to the home has ended `post()` raises `ChanClosedError`. For a sender that must
+  A value that does not unpickle where it arrives, in the home or in a process relaying to it, is
+  logged there as an error; one sent after the home closed is dropped without a log. A value
+  that does not pickle raises at the call, and once the link to the home has ended `post()`
+  raises `ChanClosedError`; a post racing that end is dropped instead. For a sender that must
   know its value arrived, `send()` or `asend()`
+- limits of `post()`: as any send on an unbounded channel it has no back-pressure, so values a
+  receiver does not keep up with pile up in the home's memory. A bounded channel of another
+  process has no send that never waits: `send(v, timeout=0)` still waits for the home's answer,
+  and is refused on an event loop's thread
 - `select` works on a channel in its home; on a proxy, in another process, it raises
   `TypeError`: a select must complete exactly one case, and a proxy's are decided in its home
 
@@ -1366,6 +1371,10 @@ spawns what is given no target on it, as `rt.spawner`.
   bounds how many wait. Each holds its function and arguments in memory until it ends. A caller
   that is to slow down to the workers' pace calls [`wait_accepted()`](#the-task-handle) on each
   task before it spawns the next
+- a known limit: the scheduler's tasks, their stops and outcomes, and its workers' reports reach
+  its own task on unbounded channels, sent without waiting ([`post()`](#channels-across-processes)).
+  Nothing slows their senders to its pace: a scheduler that falls behind, its process or its loop
+  busy, holds the backlog in memory, with no bound
 - in a worker, `this_task().spawn()` with `Target.SCHED` or `Target.ISOLATED` spawns on the
   same scheduler. A `SCHED` task takes a slot, or waits for one, as any. An `ISOLATED` task is
   given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,

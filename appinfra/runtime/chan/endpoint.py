@@ -183,10 +183,11 @@ class Endpoint:
     def post(self, object_id: int, op: str, args: tuple[Any, ...]) -> bool:
         """call() without waiting for the Result; False, and nothing posted,
         once the link is closed."""
-        data = self._codec.encode(args)
+        data, handed = self._codec.encode_handed(args)
         # Without the lock: a garbage collection may call this as its thread
         # holds it. next() is atomic
         if self._closed:
+            self.unsent(handed)  # the Chans of *args* were registered for nothing
             return False
         call_id = next(self._ids)  # no pending call: _settle() drops it
         self._post(Call(call_id, object_id, op, data, None))
@@ -248,11 +249,15 @@ class Endpoint:
     ) -> None:
         """Post the Call of *pending*, whose waiter is woken once it is answered;
         ClosedError if closed."""
-        data = self._codec.encode(args)  # here: what cannot cross fails here
+        # Here: what cannot cross fails here
+        data, handed = self._codec.encode_handed(args)
         with self._lock:
-            if self._closed:
-                raise ClosedError("link closed")
-            self._number(pending)
+            closed = self._closed
+            if not closed:
+                self._number(pending)
+        if closed:  # released outside the lock: the home takes its own
+            self.unsent(handed)  # the Chans of *args* were registered for nothing
+            raise ClosedError("link closed")
         self._post(Call(pending.call_id, pending.object_id, pending.op, data, timeout))
 
     def _number(self, pending: Pending) -> None:

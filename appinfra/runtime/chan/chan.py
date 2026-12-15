@@ -97,22 +97,23 @@ class Chan(Generic[T]):
         self._block(waiter, queue, timeout, stop)
 
     def post(self, value: T) -> None:
-        """Send *value* on an unbounded channel, waiting for nothing: from any
-        thread or event loop. On a channel of this process it is send(). On a
-        proxy of one in another process it is not answered: send()'s
-        *timeout* bounds the wait for room, post() also skips the wait for the
-        home's answer, and with it any report that the value did not arrive.
-        A value sent after the home closed, or that does not unpickle there,
-        is dropped there, the latter logged.
+        """Send *value* on an unbounded channel without waiting, from any thread
+        or event loop. On a channel of another process the send is not
+        answered: a value its home drops, closed or unable to unpickle it, is
+        not reported.
 
         Raises:
             TypeError: If the channel is bounded.
             ClosedError: If the channel is closed; on a proxy, once its link
-                has ended.
+                is seen to have ended.
             Exception: On a proxy, as pickle.dumps() for *value*.
         """
         if self._bounded():
             raise TypeError("post() is for an unbounded Chan; this one has a capacity")
+        self._post(value)
+
+    def _post(self, value: T) -> None:
+        """post(), its channel unbounded: here, send()."""
         self.send(value)
 
     def _bounded(self) -> bool:

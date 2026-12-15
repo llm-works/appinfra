@@ -468,3 +468,22 @@ class TestPost:
         h.caller.close()
         with pytest.raises(ClosedError):
             h.proxy.post(1)
+
+    def test_an_ended_link_keeps_no_chan_of_the_value(
+        self, homed: Callable[[int | None], Homed]
+    ) -> None:
+        h = homed(None)
+        h.caller.close()
+        with pytest.raises(ClosedError):
+            h.proxy.post(Chan(None))
+        assert not h.caller.home._objects  # Private: nothing left registered
+
+
+def test_a_send_on_an_ended_link_keeps_no_chan_of_the_value(
+    homed: Callable[[int | None], Homed],
+) -> None:
+    h = homed(None)
+    h.caller.close()
+    with pytest.raises(ClosedError):
+        h.proxy.send(Chan(None), timeout=DUE)
+    assert not h.caller.home._objects  # Private: nothing left registered

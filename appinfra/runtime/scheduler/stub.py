@@ -88,6 +88,7 @@ def serve(
     # main runtime spawns it, bound to the Scheduler (Workers)
     rt = task._spawner
     assert isinstance(rt, SpawnsFor)
+    # Unbounded, as Scheduler._events: posted to, so it must stay so
     events: Chan[Any] = Chan(None)
     dispatcher = dispatches(
         task.lg,
@@ -185,7 +186,7 @@ class Stub:
         self._events = events
         # The scheduler's own events Chan, homed in its process, sent once
         self._up: Chan[Chan[Any]] = Chan(1)
-        loads: Chan[Load] = Chan(None)
+        loads: Chan[Load] = Chan(None)  # unbounded: posted to (_report())
         self._load: Latest[Load] = Latest(_no_load())
         self._unfollow = self._load.follow(loads)
         self._workers = Workers(rt, sched)
