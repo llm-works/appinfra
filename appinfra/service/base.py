@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 from ..log import Logger
-from ..runtime import Promise, StopSignal
+from ..runtime import StopSignal
 
 
 class Service(ABC):
@@ -30,8 +31,8 @@ class Service(ABC):
     """The stop of the service's task: set when the service is to stop. Set
     on the object as its run begins."""
 
-    # The readiness of the current run: set on the object as its run begins
-    _readiness: Promise[None]
+    # Tells the manager the current run is ready: set on the object as its run begins
+    _announce: Callable[[], None]
 
     @property
     def lg(self) -> Logger:
@@ -62,10 +63,10 @@ class Service(ABC):
         Raises:
             RuntimeError: Outside the service's run.
         """
-        readiness = getattr(self, "_readiness", None)
-        if readiness is None:
+        announce = getattr(self, "_announce", None)
+        if announce is None:
             raise RuntimeError(f"service '{self.name}' is not running here")
-        readiness.settle(None)
+        announce()
 
 
 class AsyncService(Service):

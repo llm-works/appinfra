@@ -16,14 +16,10 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
-    Scope,
-    Target,
-    TaskDone,
     TaskKind,
     TaskState,
 )
-from appinfra.service import NotReadyError, Service, SetupError
-from appinfra.service.task import ServiceTask, spawn
+from appinfra.service import Config, NotReadyError, Services, SetupError
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, AsyncProbe, Probe, Ticks
 
@@ -39,18 +35,12 @@ def workers(rt: Runtime) -> Scheduler:
 
 
 @pytest.fixture
-def scope(lg: Logger) -> Iterator[Scope[ServiceTask]]:
-    """A scope of service tasks on a runtime whose SCHED tasks run in workers."""
-    with (
-        Runtime(lg, spawner=workers) as rt,
-        Scope(rt, task_type=ServiceTask, timeout=DUE) as services,
-    ):
+def services(lg: Logger) -> Iterator[Services]:
+    """Services on a runtime whose SCHED tasks run in workers."""
+    with Runtime(lg, spawner=workers) as rt:
+        services = Services.start(rt, Config(stop_timeout=DUE))
         yield services
-
-
-def started(scope: Scope[ServiceTask], service: Service) -> ServiceTask:
-    """*service*'s task, spawned in *scope* on a worker."""
-    return spawn(scope, service, Target.SCHED, Chan[TaskDone](None))
+        assert services.cancel().join(DUE)
 
 
 def recv_all(steps: Chan[str], count: int) -> list[str]:
@@ -58,10 +48,10 @@ def recv_all(steps: Chan[str], count: int) -> list[str]:
 
 
 def test_a_service_runs_until_stopped_then_finalizes(
-    scope: Scope[ServiceTask], lg: Logger
+    services: Services, lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, Probe(lg, "svc", steps, value=7, park=True))
+    task = services.spawn(Probe(lg, "svc", steps, value=7, park=True))
     task.wait_ready(DUE)
     assert recv_all(steps, 2) == ["setup", "run"]
     assert task.name == "svc" and task.state is TaskState.RUNNING
@@ -71,21 +61,19 @@ def test_a_service_runs_until_stopped_then_finalizes(
 
 
 def test_one_that_announces_is_ready_once_it_says_so(
-    scope: Scope[ServiceTask], lg: Logger
+    services: Services, lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, Probe(lg, "svc", steps, announces=True, park=True))
+    task = services.spawn(Probe(lg, "svc", steps, announces=True, park=True))
     task.wait_ready(DUE)
     assert recv_all(steps, 2) == ["setup", "run"]
     task.cancel()
     assert task.join(DUE)
 
 
-def test_one_stopped_during_setup_never_runs(
-    scope: Scope[ServiceTask], lg: Logger
-) -> None:
+def test_one_stopped_during_setup_never_runs(services: Services, lg: Logger) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, Probe(lg, "svc", steps, setup_waits=True))
+    task = services.spawn(Probe(lg, "svc", steps, setup_waits=True))
     assert steps.recv(timeout=DUE) == "setup"
     task.cancel()
     assert task.join(DUE)
@@ -96,10 +84,10 @@ def test_one_stopped_during_setup_never_runs(
 
 
 def test_a_failed_setup_fails_the_task_and_skips_the_finalize(
-    scope: Scope[ServiceTask], lg: Logger
+    services: Services, lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, Probe(lg, "svc", steps, setup_error=OSError("no db")))
+    task = services.spawn(Probe(lg, "svc", steps, setup_error=OSError("no db")))
     with pytest.raises(SetupError, match="svc: setup failed: no db"):
         task.wait(DUE)
     with pytest.raises(NotReadyError) as raised:
@@ -110,11 +98,11 @@ def test_a_failed_setup_fails_the_task_and_skips_the_finalize(
 
 
 def test_a_run_that_fails_before_it_is_ready_fails_its_readiness(
-    scope: Scope[ServiceTask], lg: Logger
+    services: Services, lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(None)
     probe = Probe(lg, "svc", steps, announces=True, value=ValueError("bad"))
-    task = started(scope, probe)
+    task = services.spawn(probe)
     with pytest.raises(ValueError, match="bad"):
         task.wait(DUE)
     with pytest.raises(NotReadyError) as raised:
@@ -123,20 +111,17 @@ def test_a_run_that_fails_before_it_is_ready_fails_its_readiness(
     assert recv_all(steps, 3) == ["setup", "run", "finalize"]
 
 
-def test_a_failed_finalize_leaves_the_outcome(
-    scope: Scope[ServiceTask], lg: Logger
-) -> None:
+def test_a_failed_finalize_leaves_the_outcome(services: Services, lg: Logger) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, Probe(lg, "svc", steps, value=3, finalize_error=OSError()))
+    probe = Probe(lg, "svc", steps, value=3, finalize_error=OSError())
+    task = services.spawn(probe)
     assert task.wait(DUE) == 3
     assert task.state is TaskState.SUCCEEDED
 
 
-def test_an_async_service_runs_on_the_loop(
-    scope: Scope[ServiceTask], lg: Logger
-) -> None:
+def test_an_async_service_runs_on_the_loop(services: Services, lg: Logger) -> None:
     steps: Chan[str] = Chan(None)
-    task = started(scope, AsyncProbe(lg, "svc", steps, value=5))
+    task = services.spawn(AsyncProbe(lg, "svc", steps, value=5))
     task.wait_ready(DUE)
     assert recv_all(steps, 2) == ["setup", "run"]
     task.cancel()
@@ -146,10 +131,10 @@ def test_an_async_service_runs_on_the_loop(
 
 
 def test_a_scheduled_service_ticks_until_stopped(
-    scope: Scope[ServiceTask], lg: Logger
+    services: Services, lg: Logger
 ) -> None:
     steps: Chan[str] = Chan(1)
-    task = started(scope, Ticks(lg, "svc", steps, interval=0))
+    task = services.spawn(Ticks(lg, "svc", steps, interval=0))
     assert recv_all(steps, 2) == ["tick", "tick"]
     task.cancel()
     assert task.join(DUE)

@@ -15,7 +15,8 @@ class Config:
     """How a Services runs its services."""
 
     start_timeout: float = 30.0
-    """Seconds a service has from its spawn to be ready; past them it is stopped."""
+    """Seconds a service has to be ready, from its run's start (not counting a wait
+    for a worker); past them it is stopped."""
 
     stop_timeout: float = 30.0
     """Seconds a stop of the Services waits for its services; then they are killed."""

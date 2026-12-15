@@ -89,7 +89,7 @@ class NotReadyError(Error):
 
 class DuplicateServiceError(Error):
     """A service was spawned under a name another service of the same Services
-    holds; it is stopped."""
+    holds: its task ends with this error before its setup()."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name

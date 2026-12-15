@@ -6,6 +6,7 @@ manager owns, and its stop."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 
 import pytest
@@ -17,9 +18,12 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    StoppedError,
+    Target,
     TaskKind,
     TaskState,
 )
+from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import (
     Config,
     DuplicateServiceError,
@@ -28,12 +32,21 @@ from appinfra.service import (
     StartTimeoutError,
 )
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, Probe
+from tests.helpers.service import DUE, Probe, Stubborn
 
 
 def workers(rt: Runtime) -> Scheduler:
     """The runtime's spawner: process workers."""
     return Scheduler(rt, SchedulerPolicy(max_workers=2), kind=TaskKind.PROCESS)
+
+
+def one_worker(rt: Runtime) -> Scheduler:
+    """The runtime's spawner: one process worker, so a second service queues."""
+    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+
+
+def recv_all(steps: Chan[str], count: int) -> list[str]:
+    return [steps.recv(timeout=DUE) for _ in range(count)]
 
 
 @pytest.fixture
@@ -68,15 +81,69 @@ def test_a_stop_of_the_services_stops_each_service(
         services.spawn(Probe(lg, "late", steps))
 
 
-def test_a_second_service_of_a_name_is_stopped(services: Services, lg: Logger) -> None:
+def test_a_second_service_of_a_name_is_refused_before_its_setup(
+    services: Services, lg: Logger
+) -> None:
     steps: Chan[str] = Chan(None)
     first = services.spawn(Probe(lg, "svc", steps, park=True))
     first.wait_ready(DUE)
+    assert recv_all(steps, 2) == ["setup", "run"]
     second = services.spawn(Probe(lg, "svc", steps, park=True))
     with pytest.raises(DuplicateServiceError):
         second.wait_ready(DUE)
-    assert second.join(DUE)
+    with pytest.raises(DuplicateServiceError):
+        second.wait(DUE)
     assert first.alive()
+    assert len(steps) == 0  # the second ran nothing of its own
+
+
+@pytest.mark.parametrize("round", range(10))
+def test_of_two_spawned_at_once_under_one_name_one_runs(
+    rt: Runtime, lg: Logger, round: int
+) -> None:
+    # On threads, both join as fast as they can: the race is the subject
+    services = Services.start(rt, Config(stop_timeout=DUE, target=Target.LOCAL))
+    steps: Chan[str] = Chan(None)
+    tasks = [services.spawn(Probe(lg, "svc", steps, park=True)) for _ in range(2)]
+    outcomes = []
+    for task in tasks:
+        try:
+            task.wait_ready(DUE)
+            outcomes.append("ready")
+        except DuplicateServiceError:
+            outcomes.append("refused")
+    assert sorted(outcomes) == ["ready", "refused"]
+    assert recv_all(steps, 2) == ["setup", "run"]
+    assert services.cancel().join(DUE)
+    assert recv_all(steps, 1) == ["finalize"] and len(steps) == 0
+
+
+def test_a_wait_on_a_service_queued_at_the_stop_ends(lg: Logger) -> None:
+    with Runtime(lg, spawner=one_worker) as rt:
+        services = Services.start(rt, Config(stop_timeout=DUE))
+        steps: Chan[str] = Chan(None)
+        services.spawn(Probe(lg, "first", steps, park=True)).wait_ready(DUE)
+        queued = services.spawn(Probe(lg, "queued", steps, park=True))
+        waiting = rt.spawn(queued.wait_ready, DUE, target=Target.LOCAL)
+        assert services.cancel().join(DUE)
+        with pytest.raises(NotReadyError):
+            waiting.wait(DUE)
+
+
+def test_a_service_ignoring_the_stop_is_killed_after_the_stop_timeout(
+    lg: Logger,
+) -> None:
+    # The stop timeout is the subject: a short one, the path expected to pass
+    # it. A worker's thread cannot be ended: the kill makes the task lost, at
+    # once with no kill_timeout
+    with Runtime(lg, RuntimeConfig(kill_timeout=0), spawner=workers) as rt:
+        services = Services.start(rt, Config(stop_timeout=0.2))
+        steps: Chan[str] = Chan(None)
+        task = services.spawn(Stubborn(lg, "stubborn", steps))
+        task.wait_ready(DUE)
+        assert steps.recv(timeout=DUE) == "run"
+        assert services.cancel().join(DUE)
+        assert task.join(DUE) and task.lost
 
 
 def test_a_name_is_free_once_its_service_ended(services: Services, lg: Logger) -> None:
@@ -123,3 +190,38 @@ def test_a_worker_dying_mid_run_fails_the_service(
     with pytest.raises(ProcessExitError):
         task.wait(DUE)
     assert task.state is TaskState.FAILED
+
+
+def test_a_service_is_awaited_ready_in_a_coroutine(
+    services: Services, lg: Logger
+) -> None:
+    steps: Chan[str] = Chan(None)
+    task = services.spawn(Probe(lg, "svc", steps, park=True))
+    asyncio.run(task.ready())
+    failed = services.spawn(Probe(lg, "bad", steps, setup_error=OSError()))
+    with pytest.raises(NotReadyError):
+        asyncio.run(failed.ready())
+
+
+def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(
+    rt: Runtime, lg: Logger
+) -> None:
+    services = Services.start(rt, Config(stop_timeout=DUE))
+    steps: Chan[str] = Chan(None)
+    task = services.spawn(Probe(lg, "svc", steps, setup_waits=True))
+    assert steps.recv(timeout=DUE) == "setup"
+    assert services.cancel().join(DUE)
+    with pytest.raises(NotReadyError) as raised:
+        task.wait_ready(DUE)
+    assert isinstance(raised.value.__cause__, StoppedError)
+
+
+def test_a_run_returning_before_it_announced_was_never_ready(
+    services: Services, lg: Logger
+) -> None:
+    steps: Chan[str] = Chan(None)
+    task = services.spawn(Probe(lg, "svc", steps, never_ready=True, value=1))
+    assert task.wait(DUE) == 1
+    with pytest.raises(NotReadyError) as raised:
+        task.wait_ready(DUE)
+    assert raised.value.__cause__ is None

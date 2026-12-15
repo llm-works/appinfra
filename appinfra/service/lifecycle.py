@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A service's lifecycle as its task's function: setup(), run(), finalize()."""
+"""A service's lifecycle as its task's function: a join to its Services'
+manager, then setup(), run(), finalize()."""
 
 from __future__ import annotations
 
@@ -10,55 +11,65 @@ import contextlib
 from collections.abc import Iterator
 from typing import Any
 
-from ..runtime import Promise, StoppedError, this_task
+from ..runtime import Chan, ChanClosedError, StoppedError, this_task
 from .base import AsyncService, Service
-from .errors import NotReadyError, SetupError
+from .errors import SetupError
+from .manager import Join, Ready, Request
 
 
-def run_sync(service: Service, readiness: Promise[None]) -> Any:
+def run_sync(service: Service, requests: Chan[Request]) -> Any:
     """The lifecycle on a thread; returns what run() returned."""
-    _begin(service, readiness)
-    error: BaseException | None = None
+    me = this_task()
+    with _joining():
+        requests.call(lambda reply: Join(me.id, service.name, reply), stop=me.stop)
+    _begin(service, requests)
+    with _setting_up(service):
+        service.setup()
     try:
-        with _setting_up(service):
-            service.setup()
-        try:
-            _started(service)
-            return service.run()
-        finally:
-            with _finalizing(service):
-                service.finalize()
-    except BaseException as e:
-        error = e
-        raise
+        _started(service)
+        return service.run()
     finally:
-        _end_readiness(service, readiness, error)
+        with _finalizing(service):
+            service.finalize()
 
 
-async def run_async(service: AsyncService, readiness: Promise[None]) -> Any:
+async def run_async(service: AsyncService, requests: Chan[Request]) -> Any:
     """The lifecycle on an event loop; returns what run() returned."""
-    _begin(service, readiness)
-    error: BaseException | None = None
+    me = this_task()
+    with _joining():
+        await requests.acall(lambda reply: Join(me.id, service.name, reply))
+    _begin(service, requests)
+    with _setting_up(service):
+        await service.setup()
     try:
-        with _setting_up(service):
-            await service.setup()
-        try:
-            _started(service)
-            return await service.run()
-        finally:
-            with _finalizing(service):
-                await service.finalize()
-    except BaseException as e:
-        error = e
-        raise
+        _started(service)
+        return await service.run()
     finally:
-        _end_readiness(service, readiness, error)
+        with _finalizing(service):
+            await service.finalize()
 
 
-def _begin(service: Service, readiness: Promise[None]) -> None:
-    """A run of *service* begins on the calling task."""
-    service.stopping = this_task().stop
-    service._readiness = readiness
+@contextlib.contextmanager
+def _joining() -> Iterator[None]:
+    """Around the join: the manager gone, the Services is stopping."""
+    try:
+        yield
+    except ChanClosedError as e:
+        raise StoppedError("services stopped") from e
+
+
+def _begin(service: Service, requests: Chan[Request]) -> None:
+    """A run of *service*, admitted, begins on the calling task."""
+    me = this_task()
+    service.stopping = me.stop
+    task_id = me.id
+
+    def announce() -> None:
+        # Closed: the manager is gone, the Services stopping
+        with contextlib.suppress(ChanClosedError):
+            requests.post(Ready(task_id))
+
+    service._announce = announce
 
 
 @contextlib.contextmanager
@@ -92,12 +103,3 @@ def _finalizing(service: Service) -> Iterator[None]:
     except Exception as e:
         extra = {"service": service.name, "exception": e}
         service.lg.warning("finalize failed", extra=extra)
-
-
-def _end_readiness(
-    service: Service, readiness: Promise[None], error: BaseException | None
-) -> None:
-    """Fail *readiness*, caused by *error*, unless the service was ready."""
-    why = NotReadyError(service.name)
-    why.__cause__ = error
-    readiness.fail(why)  # ignored once settled

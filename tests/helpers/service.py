@@ -7,6 +7,7 @@ Scheduler's workers, and reporting their steps on a process Chan."""
 from __future__ import annotations
 
 import os
+import threading
 from typing import Any
 
 from appinfra.log import Logger
@@ -122,3 +123,18 @@ class Ticks(ScheduledService):
 
     def tick(self) -> None:
         self._steps.send("tick", timeout=DUE, stop=self.stopping)
+
+
+class Stubborn(Service):
+    """Reports "run" on *steps*, then ignores its stop: only a kill ends it."""
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[str]) -> None:
+        self._lg, self._name, self._steps = lg, name, steps
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        self._steps.send("run", timeout=DUE)
+        threading.Event().wait()

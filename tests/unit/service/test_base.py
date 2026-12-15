@@ -80,11 +80,11 @@ class Idle(Service):
 
 
 class TestReady:
-    def test_it_settles_the_readiness_of_the_run(self) -> None:
+    def test_it_announces_the_run_ready(self) -> None:
         svc = Idle()
-        svc._readiness = MagicMock()
+        svc._announce = MagicMock()  # type: ignore[method-assign]
         svc.ready()
-        svc._readiness.settle.assert_called_once_with(None)
+        svc._announce.assert_called_once_with()
 
     def test_outside_a_run_it_is_refused(self) -> None:
         with pytest.raises(RuntimeError, match="'idle' is not running here"):
