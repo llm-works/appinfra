@@ -175,11 +175,21 @@ def test_one_not_ready_within_the_start_timeout_is_stopped(
     # The deadline is the subject: a short one, the path expected to pass it
     services = Services.start(rt, Config(start_timeout=0.05, stop_timeout=DUE))
     steps: Chan[str] = Chan(None)
-    task = services.spawn(Probe(lg, "svc", steps, never_ready=True, park=True))
+    hold: Chan[None] = Chan(None)
+    probe = Probe(lg, "svc", steps, never_ready=True, park=True, hold=hold)
+    task = services.spawn(probe)
+    seen = [steps.recv(timeout=DUE)]
+    while seen[-1] != "finalize":  # stopped for its timeout; held from ending
+        seen.append(steps.recv(timeout=DUE))
     with pytest.raises(StartTimeoutError):
         task.wait_ready(DUE)
+    hold.send(None, timeout=DUE)
     assert task.join(DUE)
-    assert task.state is TaskState.SUCCEEDED  # its run returned on the stop
+    # Its run returns on the stop; a stop before it began ends the task stopped
+    ran = "run" in seen
+    assert task.state is (TaskState.SUCCEEDED if ran else TaskState.STOPPED)
+    with pytest.raises(NotReadyError):  # its timeout, or its end: as the manager knows
+        task.wait_ready(DUE)
     assert services.cancel().join(DUE)
 
 

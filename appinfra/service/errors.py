@@ -71,8 +71,8 @@ class SetupError(Error):
 
 
 class NotReadyError(Error):
-    """A service will not be ready: its task ended before it was. Its
-    subclasses say why, where the task's own error does not."""
+    """A service will not be ready: its task ended before it was, or is being
+    stopped. Its subclasses say why, where the task's own error does not."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name

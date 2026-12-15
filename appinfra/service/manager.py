@@ -64,7 +64,7 @@ class _Run:
 
     name: str
     ready: bool = False
-    failed: StartTimeoutError | None = None  # past its deadline: it is being stopped
+    failed: bool = False  # past its deadline: it is being stopped
     waiters: list[ChanReply[bool]] = field(default_factory=list)
 
 
@@ -94,10 +94,10 @@ class Book:
         msg.reply.answer(None)
 
     def ready(self, msg: Ready) -> None:
-        """The run of *msg* is ready; a second Ready, or one past the deadline,
-        does nothing."""
+        """The run of *msg* is ready; a second Ready, or one after the run was
+        expired, does nothing."""
         run = self._runs.get(msg.task_id)
-        if run is not None and not run.ready and run.failed is None:
+        if run is not None and not run.ready and not run.failed:
             run.ready = True
             _answer(run.waiters, True)
 
@@ -105,8 +105,8 @@ class Book:
         """Answer *msg* now if its run is ready or over; else once it is."""
         run = self._runs.get(msg.task_id)
         if run is not None:
-            if run.failed is not None:
-                msg.reply.fail(run.failed)
+            if run.failed:
+                msg.reply.fail(self._timed_out(run))
             elif run.ready:
                 msg.reply.answer(True)
             else:
@@ -145,13 +145,17 @@ class Book:
     def _expire(self, task_id: int, run: _Run) -> None:
         """Stop *run*, of *task_id*: it was not ready in time."""
         self._lg.warning("service not ready in time", extra={"service": run.name})
-        why = run.failed = StartTimeoutError(run.name, self._start_timeout)
+        run.failed = True
         for reply in run.waiters:
-            reply.fail(why)
+            reply.fail(self._timed_out(run))
         run.waiters.clear()
         task = self._scope.task(task_id)
         if task is not None:
             task.cancel()
+
+    def _timed_out(self, run: _Run) -> StartTimeoutError:
+        """A new error for each wait: one raised by many would gather their frames."""
+        return StartTimeoutError(run.name, self._start_timeout)
 
     def close(self) -> None:
         """The manager ends: every wait still open is answered as ended; each

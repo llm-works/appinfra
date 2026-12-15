@@ -26,7 +26,8 @@ class Probe(Service):
     *never_ready*: it announces readiness, and never does. *setup_waits*: setup()
     waits for its stop. *setup_error*, *finalize_error*: raised there. *dies_in*:
     "setup" or "run", which ends its worker's process; in run(), once a value
-    comes on *go*.
+    comes on *go*. *hold*: finalize() then waits for a value on it, so the task
+    does not end before.
     """
 
     def __init__(
@@ -44,6 +45,7 @@ class Probe(Service):
         finalize_error: BaseException | None = None,
         dies_in: str | None = None,
         go: Chan[None] | None = None,
+        hold: Chan[None] | None = None,
     ) -> None:
         self._lg, self._name, self._steps = lg, name, steps
         self._value, self._park = value, park
@@ -52,6 +54,7 @@ class Probe(Service):
         self._never_ready = never_ready
         self._setup_waits, self._setup_error = setup_waits, setup_error
         self._finalize_error, self._dies_in, self._go = finalize_error, dies_in, go
+        self._hold = hold
 
     @property
     def name(self) -> str:
@@ -83,6 +86,8 @@ class Probe(Service):
 
     def finalize(self) -> None:
         self._steps.send("finalize", timeout=DUE)
+        if self._hold is not None:
+            self._hold.recv(timeout=DUE)
         if self._finalize_error is not None:
             raise self._finalize_error
 

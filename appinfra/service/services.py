@@ -32,7 +32,9 @@ class Services(Task):
 
     @classmethod
     def start(cls, spawner: Spawner, config: Config) -> Services:
-        """Start the manager task on *spawner*, a Runtime as a rule."""
+        """Start the manager task on *spawner*, a Runtime as a rule. The
+        manager runs through it as the services do: a Pool gives it one of
+        its slots while it runs, so a pool of N runs at most N-1 services."""
         requests: Chan[Request] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
         services = Scope(spawner, task_type=ServiceTask, timeout=config.stop_timeout)

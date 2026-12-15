@@ -182,6 +182,17 @@ class TestDeadline:
         book.expire(110.0)
         assert isinstance(wait(book, 1).outcome, StartTimeoutError)
 
+    def test_each_wait_after_the_deadline_gets_its_own_error(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # One raised by many callers would gather all their frames
+        join(book, scope, 1, now=100.0)
+        early = wait(book, 1)
+        book.expire(110.0)
+        errors = [early.outcome, wait(book, 1).outcome, wait(book, 1).outcome]
+        assert all(isinstance(e, StartTimeoutError) for e in errors)
+        assert len({id(e) for e in errors}) == 3
+
     def test_a_ready_after_the_deadline_is_ignored(
         self, book: Book, scope: FakeScope
     ) -> None:
