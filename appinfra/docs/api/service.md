@@ -140,6 +140,26 @@ class Api(Service):
     depends_on = ("db", "cache")
 ```
 
+It is read from the service as it is spawned, so an instance can set its own, as it sets its
+name: a generic service takes both in its constructor.
+
+```python
+class Compute(Service):
+    def __init__(self, lg: Logger, name: str, depends_on: tuple[str, ...] = ()) -> None:
+        self._lg, self._name = lg, name
+        self.depends_on = depends_on
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        self.stopping.wait()
+
+
+services.spawn(Compute(lg, "embed", depends_on=("db", "cache")))
+```
+
 A service is held until each one it names is ready, pending and holding no worker meanwhile; then
 it starts. It may be spawned before them, or after: a name not yet spawned is waited for. If one
 of them ends while it waits, its readiness fails with `DependencyError`, caused by how that one
