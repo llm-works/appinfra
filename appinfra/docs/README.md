@@ -37,7 +37,6 @@ appinfra/
 ├── net/          # Network components (TCP/HTTP servers, routing)
 ├── runtime/      # Tasks, channels, select, scopes and the process Scheduler
 ├── time/         # Time utilities (ticker, scheduler, delta formatting)
-├── observability/# Lightweight hooks for metrics and tracing
 ├── ui/           # Interactive UI (prompts, progress bars)
 └── (core)        # DotDict, YAML utils, type helpers, caching
 ```

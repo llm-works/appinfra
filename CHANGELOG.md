@@ -163,6 +163,8 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** without pydantic, `appinfra.config` no longer exports placeholder
   `InfraConfig`, `LoggingConfig`, `DatabaseConfig` and a no-op `validate_config`; check
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
+- **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
+  `ObservabilityError`: nothing in appinfra triggered its events.
 
 ### Fixed
 - A task killed before its function is called ends as stopped at once, never lost: a thread not

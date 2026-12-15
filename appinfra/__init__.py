@@ -22,7 +22,6 @@ from .errors import (
     DependencyError,
     InfraError,
     LoggingError,
-    ObservabilityError,
     ServerError,
     ToolError,
     ValidationError,
@@ -79,7 +78,6 @@ __all__ = [
     "ValidationError",
     "ToolError",
     "ServerError",
-    "ObservabilityError",
     # Regex utilities (ReDoS protection)
     "safe_compile",
     "safe_match",

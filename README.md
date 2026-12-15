@@ -278,29 +278,6 @@ text = masker.mask("aws_secret=AKIA...")  # "aws_secret=[MASKED]"
 handler.addFilter(SecretMaskingFilter(masker))
 ```
 
-**Lightweight observability hooks** - Event-based callbacks without heavy frameworks. Register
-handlers for specific events or globally, with automatic timing in context:
-
-```python
-from appinfra.observability import ObservabilityHooks, HookEvent, HookContext
-
-hooks = ObservabilityHooks()
-
-
-@hooks.on(HookEvent.QUERY_START)
-def on_query(ctx: HookContext):
-    logger.debug(f"Query: {ctx.data.get('sql')}")
-
-
-@hooks.on(HookEvent.QUERY_END)
-def on_complete(ctx: HookContext):
-    logger.info(f"Completed in {ctx.duration:.3f}s")
-
-
-# Trigger events with arbitrary data
-hooks.trigger(HookEvent.QUERY_START, sql="SELECT * FROM users")
-```
-
 ### Time & Scheduling
 
 **Dual-mode ticker** - Run periodic tasks with scheduled intervals or continuous execution. Context
