@@ -23,6 +23,7 @@ class Gated(ABC):
     holds what its tasks spawn through this_task()."""
 
     def __init__(self, spawner: Spawner) -> None:
+        """A gate in front of *spawner*."""
         self._spawner = spawner
 
     @abstractmethod

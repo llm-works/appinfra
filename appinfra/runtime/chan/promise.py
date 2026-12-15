@@ -60,6 +60,7 @@ class _Settled(Waiter):
         post: Callable[[Callable[[], None]], None],
         react: Callable[[], None],
     ) -> None:
+        """A waiter on *chan*, reacting with *react* through *post*."""
         super().__init__()
         self._chan = chan
         self._post = post

@@ -42,7 +42,8 @@ class After(Gated):
         self._promise = promise
 
     def _gate(self, task: Task, go: Callable[[], None]) -> None:
-        """The gate: let *task* go once the promise is settled, on rt-io."""
+        """The gate: let *task* go once the promise is settled, on rt-io; at
+        once, on this thread, if it is settled already."""
         react = functools.partial(self._open, task, go)
         leave = self._promise._when_settled(task._t.post, react)
         if leave is None:  # settled already

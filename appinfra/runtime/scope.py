@@ -68,9 +68,9 @@ class Scope(Generic[T]):
         task_type: type[T] = Task,  # type: ignore[assignment]  # T's default
     ) -> None:
         """A scope on *spawner*: a Runtime, this_task(), a Scheduler, a Pool,
-        an After, or a Scope to nest it in. *name* is the default name of its tasks.
-        Leaving the ``with`` block waits up to *timeout* seconds, for ever if
-        None, then kills what is left.
+        an After, or a Scope to nest it in. *name* is the default name of its
+        tasks. Leaving the ``with`` block waits up to *timeout* seconds, for
+        ever if None, then kills what is left.
 
         Args:
             owner: The task whose stop stops the tasks, as this_task(), if not

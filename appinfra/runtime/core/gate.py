@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Gates: what a task spawned through a Pool, an After or a Group passes
-before it is launched. The runtime registers the task first, so spawn() never waits."""
+before it is launched. The runtime registers the task first, so spawn()
+never waits."""
 
 from __future__ import annotations
 
