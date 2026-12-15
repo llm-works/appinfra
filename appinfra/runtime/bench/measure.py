@@ -187,6 +187,7 @@ def task_cost(
     """least_cost() of COST_ROUNDS rounds of bytes per task, *plain* and *net*
     each starting *count*, ended by *end*: in one tracing session, after one
     unmeasured run of each, which keeps container growth out."""
+    check_count(count)
     owned = not tracemalloc.is_tracing()
     if owned:
         tracemalloc.start()
@@ -210,20 +211,3 @@ def _bytes_ended(
     cost, started = bytes_per(start, count)
     end(started)
     return cost
-
-
-def bytes_per_warmed(
-    start: Callable[[], T], end: Callable[[T], object], count: int
-) -> tuple[float, T]:
-    """bytes_per() of *start*, after one unmeasured warm-up run of *start* and
-    *end*, which keeps container growth out of the figure."""
-    check_count(count)
-    owned = not tracemalloc.is_tracing()
-    if owned:
-        tracemalloc.start()
-    try:
-        end(start())
-        return bytes_per(start, count)
-    finally:
-        if owned:
-            tracemalloc.stop()

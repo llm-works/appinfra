@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
-from appinfra.runtime.bench.measure import least_cost
+import pytest
+
+from appinfra.runtime.bench.measure import least_cost, task_cost
 
 
 def series(values: Iterable[float]) -> Callable[[], float]:
@@ -35,3 +37,10 @@ def test_plain_and_net_are_measured_in_turn() -> None:
 
     least_cost(measure("plain"), measure("net"), 2)
     assert order == ["plain", "net", "plain", "net"]
+
+
+def test_a_count_below_one_is_refused_before_anything_runs() -> None:
+    started: list[str] = []
+    with pytest.raises(ValueError, match="count must be at least 1"):
+        task_cost(lambda: started.append("plain"), lambda: None, lambda _: None, 0)
+    assert started == []

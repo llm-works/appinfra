@@ -18,7 +18,6 @@ from .measure import (
     TaskCost,
     ThreadArrivals,
     bytes_per,
-    bytes_per_warmed,
     cancel_all,
     check_count,
 )
@@ -42,7 +41,6 @@ __all__ = [
     "TaskCost",
     "ThreadArrivals",
     "bytes_per",
-    "bytes_per_warmed",
     "cancel_all",
     "check_count",
     "loop_cost",
