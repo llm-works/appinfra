@@ -7,7 +7,9 @@ stopped without its call if it fails."""
 
 from __future__ import annotations
 
+import gc
 import threading
+import weakref
 from collections.abc import Iterator
 
 import pytest
@@ -70,6 +72,12 @@ def parks() -> None:
     this_task().stop.wait(DUE)
 
 
+def reports_then_parks(ran: Chan[str]) -> None:
+    """Reports "ran", then waits for its stop."""
+    ran.send("ran", timeout=DUE)
+    this_task().stop.wait(DUE)
+
+
 def spawns_a_child(ids: Chan[int]) -> None:
     """Spawns a task through this_task() and reports its id."""
     ids.send(this_task().spawn(parks).id, timeout=DUE)
@@ -126,6 +134,21 @@ class TestGate:
         assert not go._chan._state.receivers  # its gate's waiter is gone
         go.settle(None)
         assert len(ran) == 0
+
+    def test_an_open_gate_is_let_go_while_its_task_runs(self, rt: Runtime) -> None:
+        # The promise is still held: the task must not hold the gate alive
+        go: Promise[None] = Promise()
+        ran: Chan[str] = Chan(None)
+        gate = After(rt, go)
+        task = gate.spawn(reports_then_parks, ran)
+        opened = weakref.ref(gate)
+        del gate
+        go.settle(None)
+        assert ran.recv(timeout=DUE) == "ran"
+        gc.collect()
+        assert opened() is None
+        task.cancel()
+        task.join(DUE)
 
     def test_a_kill_while_pending_ends_it_without_its_call(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()

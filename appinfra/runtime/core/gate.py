@@ -98,7 +98,9 @@ def take_gates() -> list[Gate]:
     if held is None or held.taken:
         return []
     held.taken = True
-    return held.gates
+    # The task's context, copied at its spawn, keeps *held*: not the gates
+    gates, held.gates = held.gates, []
+    return gates
 
 
 def run_gates(gates: list[Gate], task: Task, launch: Callable[[], object]) -> None:
