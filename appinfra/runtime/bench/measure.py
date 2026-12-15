@@ -7,10 +7,11 @@ bytes allocated per item, and the rates tasks spawn and end at."""
 from __future__ import annotations
 
 import gc
+import math
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -43,6 +44,51 @@ class TaskCost:
     def net(self) -> float:
         """What a parked task costs on the runtime, before what it holds."""
         return self.base + self.runtime
+
+
+@dataclass(frozen=True)
+class Latencies:
+    """Seconds from a spawn() to its task's first instruction: the median,
+    the 99th percentile and the longest of the spawns measured."""
+
+    p50: float
+    p99: float
+    max: float
+
+    @classmethod
+    def of(cls, samples: Sequence[float]) -> Latencies:
+        """The latencies of *samples*, one or more."""
+        ordered = sorted(samples)
+        check_count(len(ordered))
+
+        def at(share: float) -> float:
+            return ordered[max(0, math.ceil(share * len(ordered)) - 1)]
+
+        return cls(p50=at(0.5), p99=at(0.99), max=ordered[-1])
+
+
+def now() -> float:
+    """time.perf_counter(): a task's first instruction, as its result. On a
+    clock every process of the machine shares."""
+    return time.perf_counter()
+
+
+async def anow() -> float:
+    """now(), as a coroutine: for a task on the event loop."""
+    return time.perf_counter()
+
+
+def start_latencies(spawn: Callable[[], Task], count: int) -> Latencies:
+    """The latencies of *count* spawns, one at a time, each once the one
+    before has ended: *spawn* spawns a task whose result is now() as it
+    began, such as now() or anow() itself."""
+    check_count(count)
+    samples = []
+    for _ in range(count):
+        began = time.perf_counter()
+        task = spawn()
+        samples.append(task.wait(timeout=60.0) - began)
+    return Latencies.of(samples)
 
 
 def check_count(count: int) -> None:
@@ -82,7 +128,7 @@ class ThreadArrivals(Arrivals):
             super().arrive()
 
 
-def cancel_all(spawned: list[Task]) -> None:
+def cancel_all(spawned: Sequence[Task]) -> None:
     """Cancel every task of *spawned*, then wait until each has ended; the
     first error other than StoppedError is raised once all have."""
     for task in spawned:

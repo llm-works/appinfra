@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 
 import pytest
 
-from appinfra.runtime.bench.measure import least_cost, task_cost
+from appinfra.runtime.bench.measure import Latencies, least_cost, task_cost
 
 
 def series(values: Iterable[float]) -> Callable[[], float]:
@@ -44,3 +44,12 @@ def test_a_count_below_one_is_refused_before_anything_runs() -> None:
     with pytest.raises(ValueError, match="count must be at least 1"):
         task_cost(lambda: started.append("plain"), lambda: None, lambda _: None, 0)
     assert started == []
+
+
+def test_latencies_are_the_median_the_99th_percentile_and_the_longest() -> None:
+    latencies = Latencies.of([float(n) for n in reversed(range(1, 201))])
+    assert (latencies.p50, latencies.p99, latencies.max) == (100.0, 198.0, 200.0)
+
+
+def test_one_latency_is_each_of_them() -> None:
+    assert Latencies.of([7.0]) == Latencies(p50=7.0, p99=7.0, max=7.0)
