@@ -129,16 +129,15 @@ class Book:
     def heights(self) -> dict[int, int]:
         """Each run taken, by task id, and how many levels of runs it depends
         on lie below it: 0 for one that depends on none."""
-        memo: dict[int, int] = {}
-
-        def height(task_id: int) -> int:
-            if task_id not in memo:
-                used = (self._names.get(n) for n in self._runs[task_id].depends_on)
-                below = (height(u) for u in used if u is not None)
-                memo[task_id] = 1 + max(below, default=-1)
-            return memo[task_id]
-
-        return {task_id: height(task_id) for task_id in self._runs}
+        used: dict[int, set[int]] = {}
+        for task_id, run in self._runs.items():
+            names = (self._names.get(n) for n in run.depends_on)
+            used[task_id] = {u for u in names if u is not None}
+        # Those it depends on first, without recursion: a chain of any depth
+        heights: dict[int, int] = {}
+        for task_id in graphlib.TopologicalSorter(used).static_order():
+            heights[task_id] = 1 + max((heights[u] for u in used[task_id]), default=-1)
+        return heights
 
     def _stop_late(self, now: float) -> float | None:
         """Stop each run not ready by its deadline; the next deadline, if any."""

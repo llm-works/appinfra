@@ -947,6 +947,7 @@ class Depends(_Stress):
             services.cancel()
             if not _all_end([services], _DUE_PROCESSES):
                 return _STUCK
+            services.wait(0)  # a stop that raised fails the round
             return wrong or target.name.lower()
         finally:
             rt.shutdown(_DUE_PROCESSES)

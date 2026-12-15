@@ -9,7 +9,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import appinfra.service
-from appinfra.runtime import Chan, Promise, TaskDone
+from appinfra.runtime import Chan, TaskDone
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -144,14 +144,22 @@ class TestDeadline:
 
 
 class TestLoop:
-    def test_a_spawn_buffered_before_its_task_s_end_is_taken_first(
+    def test_a_successor_buffered_before_an_end_keeps_those_waiting(
         self, book: Book, scope: FakeScope
     ) -> None:
+        # Taken after the end, the successor would come too late: the end
+        # would fail api, its name held by none
         inbox: Chan[Message] = Chan(None)
-        scope.spawned(1)
-        inbox.send(Spawned(1, "svc", (), Promise(), Promise()))
-        _take(book, scope.end(1), inbox, 0.0)  # the end, chosen first by select
-        assert spawn(book, scope, 2).let_go  # the name is free
+        spawn(book, scope, 1, name="db")
+        api = spawn(book, scope, 2, name="api", depends_on=("db",))
+        done = scope.end(1)
+        scope.spawned(3)
+        successor = Run()
+        inbox.send(Spawned(3, "db", (), successor.go, successor.ready))
+        _take(book, done, inbox, 0.0)  # the end, chosen first by select
+        assert api.refusal is None
+        ready(book, 3, successor)
+        assert api.let_go
 
     def test_a_ready_buffered_before_an_end_releases_first(
         self, book: Book, scope: FakeScope
@@ -447,6 +455,17 @@ class TestHeights:
         spawn(book, scope, 3, name="web", depends_on=("api", "db"))  # a diamond
         spawn(book, scope, 4, name="alone")
         assert book.heights() == {1: 0, 2: 1, 3: 2, 4: 0}
+
+    def test_a_chain_deeper_than_the_recursion_limit_is_measured(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Spawned deepest first: the first run measured has the longest path
+        depth = 2_000
+        for level in reversed(range(depth)):
+            below = (f"s{level - 1}",) if level else ()
+            spawn(book, scope, level + 1, name=f"s{level}", depends_on=below)
+        heights = book.heights()
+        assert heights[1] == 0 and heights[depth] == depth - 1
 
     def test_a_dependency_not_spawned_adds_no_level(
         self, book: Book, scope: FakeScope

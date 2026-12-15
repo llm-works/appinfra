@@ -97,7 +97,7 @@ For API stability guarantees and deprecation policy, see
 ### Changed
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their
   contract: `execute()` is `run()`, `teardown()` is `finalize()`, readiness is announced with
-  `ready()`, and `depends_on` and `is_healthy()` are gone.
+  `ready()`, and `is_healthy()` is gone.
 - A task spawned with `done=` is no longer detached: `wait()` and `await` return its outcome, which
   is also sent on the channel. A failure sent there is not logged.
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
