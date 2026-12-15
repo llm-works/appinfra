@@ -15,7 +15,7 @@ import functools
 import threading
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Coroutine, Generator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
 from typing import Any, ClassVar, Literal, Protocol, final, runtime_checkable
@@ -437,6 +437,23 @@ class Task:
     def accepted(self) -> _Accepted:
         """Awaited, ``await task.accepted``: wait_accepted(), on any event loop."""
         return _Accepted(self)
+
+    @contextlib.contextmanager
+    def ended(self) -> Iterator[Promise[TaskDone]]:
+        """A Promise of the task's end, settled with the TaskDone a done
+        channel gets, the first one for a lost task; for a select of the end
+        with other waits. Past the block it is no longer settled.
+
+        Example:
+            with task.ended() as end:
+                index, got = select(ChanRecv(reply), ChanRecv(end))
+        """
+        end: Promise[TaskDone] = Promise()
+        forget = self._on_end(end.settle)
+        try:
+            yield end
+        finally:
+            forget()
 
     def _accepting(self) -> tuple[Promise[None], Callable[[], None]]:
         """What settles as the task is placed, and fails if it ends before;
