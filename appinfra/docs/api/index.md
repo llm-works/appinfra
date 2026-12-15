@@ -21,6 +21,7 @@ The Infra framework is organized into several major modules, each providing spec
 | [Time & Scheduling](time.md) | Periodic execution, scheduling, and time utilities |
 | [Version Tracking](version.md) | Git commit tracking for installed packages |
 | [Runtime](runtime.md) | Tasks on threads, an event loop and processes; channels and select |
+| [Services](service.md) | Long-running services: dependency order, readiness, a bounded stop |
 | [Utilities](utilities.md) | Core utilities (DotDict, rate limiting, EWMA, etc.) |
 | [Exceptions](errors.md) | Exception hierarchy for error handling |
 
@@ -54,7 +55,7 @@ appinfra/
 │   └── builder/     # Logging builders
 ├── net/              # TCP/HTTP server components
 ├── runtime/          # Tasks, channels and select
-├── service/          # Service execution and orchestration
+├── service/          # Long-running services on the runtime
 ├── time/             # Time and scheduling
 ├── ui/               # Terminal UI components
 └── version/          # Version and commit tracking
@@ -147,6 +148,7 @@ def get(self, path: str, default: Any = None) -> Any:
 - [FastAPI Integration](fastapi.md) - HTTP server with subprocess isolation
 - [CLI Framework](cli.md) - Output abstractions and CLI tools
 - [Runtime](runtime.md) - Tasks, channels and select
+- [Services](service.md) - Long-running services on the runtime
 
 ### Configuration & Data
 - [Configuration](config.md) - Config loading, hot-reload

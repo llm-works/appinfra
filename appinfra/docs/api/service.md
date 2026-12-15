@@ -1,0 +1,250 @@
+# Service Module
+
+Long-running work, each service a task of [`appinfra.runtime`](runtime.md): started in dependency
+order, watched until ready, and stopped in reverse order within a time bound.
+
+## Overview
+
+`appinfra.service` runs services under a manager:
+- **A service is a class**: a `Service` (on a thread), an `AsyncService` (on an event loop) or a
+  `ScheduledService` (a `tick()` every `interval` seconds), with a unique `name`, a `run()` and
+  optional `setup()` and `finalize()`
+- **One task per service**: `Services.spawn(service)` returns a `ServiceTask`, the runtime `Task`
+  the service runs as, with `wait_ready()` on top
+- **Readiness**: a service is ready as `run()` begins, or once it calls `ready()` itself; one not
+  ready within the start timeout is stopped
+- **Dependencies**: a service names the services it needs in `depends_on`; it starts once each
+  of them is ready and is stopped before them
+- **A bounded stop**: `Services.cancel()` stops every service, dependents first, and kills one
+  that has not ended once its share of the stop timeout has passed
+- **Where services run**: in a worker of a `Scheduler` by default, or in the caller's process
+  with `Target.LOCAL`
+
+## Quick Start
+
+```python
+import asyncio
+
+from appinfra.log import Logger
+from appinfra.runtime import Runtime, Target
+from appinfra.service import AsyncService, Config, Service, Services
+
+
+class Db(AsyncService):
+    announces_ready = True  # ready once connected, not as run() begins
+
+    def __init__(self, lg: Logger) -> None:
+        self._lg = lg
+
+    @property
+    def name(self) -> str:
+        return "db"
+
+    async def run(self) -> None:
+        await asyncio.sleep(0.1)  # connect
+        self.ready()
+        await asyncio.Event().wait()  # serve until cancelled
+
+
+class Api(Service):
+    depends_on = ("db",)
+
+    def __init__(self, lg: Logger) -> None:
+        self._lg = lg
+
+    @property
+    def name(self) -> str:
+        return "api"
+
+    def run(self) -> None:
+        self.stopping.wait()  # serve until stopped
+
+
+lg = Logger(name="app")
+with Runtime(lg) as rt:
+    services = Services.start(rt, Config(target=Target.LOCAL))
+    api = services.spawn(Api(lg))  # held until db is ready
+    services.spawn(Db(lg))
+    api.wait_ready(5.0)
+    services.cancel().join()  # api stops first, then db
+```
+
+## Services
+
+`Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
+and returns it: a `Services`, which is a `Task`. The manager runs in the caller's process; its
+services run where `config.target` says (see [Where services run](#where-services-run)). A `Pool`
+as the spawner gives the manager one of its slots while it runs, so a pool of N runs at most N-1
+services.
+
+`services.spawn(service)` returns the service's `ServiceTask` at once, before the service is
+ready, and before it starts. It raises `TypeError` if `depends_on` is not a sequence of names,
+and `RuntimeError` once the `Services` has stopped.
+
+`services.cancel()` stops every service (see [Stopping](#stopping)); `join()` or `wait()` then
+waits for the manager.
+
+## A service
+
+A subclass sets `name`, implements `run()`, and sets `self._lg` in its `__init__` (`lg` reads
+it). The manager runs, as one task:
+
+1. `setup()`: raise to abort the start. The service never runs, and its readiness fails with a
+   `SetupError` caused by what was raised. `finalize()` does not follow a failed `setup()`: undo
+   partial work in it
+2. `run()`: the service's work. What it returns is the task's result; what it raises, the task's
+   error
+3. `finalize()`: once `setup()` has returned, after `run()` however it ended, or in its place if
+   the service was stopped before it began. A raise from it is logged as a warning, and the run's
+   outcome stands
+
+The stop reaches each kind in its own way:
+
+| Class | Runs on | Stop |
+|-------|---------|------|
+| `Service` | a thread | `self.stopping`, the task's `StopSignal`, is set: `run()` returns once it sees it |
+| `AsyncService` | an event loop | `setup()` or `run()` is cancelled; `finalize()` is not. None of the three may block without awaiting |
+| `ScheduledService` | a thread | `run()` (not to be overridden) calls `tick()`, then waits `interval` seconds on `self.stopping`, until it is set. A raise from `tick()` fails the service |
+
+## Readiness
+
+A service is ready as `run()` begins, unless its class sets `announces_ready = True`: then it is
+ready once it calls `self.ready()`, within the start timeout. A later call does nothing; a call
+outside the service's run raises `RuntimeError`.
+
+`task.wait_ready(timeout=None, *, stop=None)` waits for it, and `await task.await_ready()` in a
+coroutine. Both return once the service is ready, and raise `NotReadyError` if it will not be:
+
+| Raised | When |
+|--------|------|
+| `NotReadyError` | its task ended before it was ready, caused by how it ended (a `SetupError`, the run's error, a stop) |
+| `StartTimeoutError` | it was not ready within the start timeout, and is stopped for it |
+| `DependencyError` | a service it depends on ended while it waited: it is stopped before its `setup()` |
+| `DependencyCycleError` | its `depends_on` closes a cycle: it is refused, and stopped before its `setup()` |
+| `DuplicateServiceError` | another running service of the same `Services` holds its name: it is stopped before its `setup()` |
+
+All but `NotReadyError` itself are its subclasses. `wait_ready()` also raises `TimeoutError`
+after `timeout`, the service still starting, and `StoppedError` if `stop` is set meanwhile.
+
+The start timeout counts from the start of the run, once each service it depends on is ready.
+A wait for a worker's slot is not counted (see [Where services run](#where-services-run)). A
+service still waiting that long after its spawn on services not started (not spawned, refused, or
+waiting for a slot) is logged as a warning, once, and waits on.
+
+## Dependencies
+
+`depends_on` names services of the same `Services`:
+
+```python
+class Api(Service):
+    depends_on = ("db", "cache")
+```
+
+A service is held until each one it names is ready, pending and holding no worker meanwhile; then
+it starts. It may be spawned before them, or after: a name not yet spawned is waited for. If one
+of them ends while it waits, its readiness fails with `DependencyError`, caused by how that one
+ended. The spawn whose `depends_on` closes a cycle is refused with `DependencyCycleError`; the
+services already on the cycle wait on for its name, as for a service not spawned, and start
+once a service of that name closes no cycle. A service that ends after it was ready does not
+stop those depending on it: they run on.
+
+Names are unique among the running services of a `Services`. A name is free again once its
+service's task has ended.
+
+## Stopping
+
+A service's own `task.cancel()` stops it alone, at once, whatever depends on it.
+
+`services.cancel()` stops them all, within `config.stop_timeout` seconds, in reverse dependency
+order: a service is told to stop once every service depending on it has ended, and is killed if it
+has not ended once its share of the time left has passed. The share is an equal split of the time
+left among the levels of services it depends on, itself included: 1/(h+1) of it, with h the
+longest chain of services below it. One that depends on none gets all that is left. A kill counts
+as its end, and the stop goes on; no service waits past its share.
+
+```
+stop_timeout 30 s; web depends on api, api on db
+
+web: told at once      share 30/3 = 10 s
+api: told as web ends  share 1/2 of what is left
+db:  told as api ends  share all that is left
+```
+
+A kill is `Task.kill()` (see the runtime's [Stopping](runtime.md#stopping)): a service on a
+thread that ignores its stop cannot be ended, and its task is lost, with a warning. Within the
+stop timeout, the manager also stops what is left: a spawn it had not taken yet, and tasks the
+services spawned through `this_task()`.
+
+## Tasks a service spawns
+
+A task that a service's `run()` spawns through `this_task()` is a sibling of the service, not a
+child: it runs on when the service stops, and is stopped as the `Services` closes, after its
+services. A task that must end with the service runs in a `Scope` opened in `run()`:
+
+```python
+from appinfra.runtime import Scope, this_task
+
+
+class Crawler(Service):
+    def run(self) -> None:
+        with Scope(this_task()) as fetchers:  # none outlives the service
+            for url in self._urls:
+                fetchers.spawn(fetch, url)
+            self.stopping.wait()
+        # leaving the block stopped them and waited for each, before finalize()
+```
+
+## Where services run
+
+`config.target` places every service of a `Services`:
+
+| `Target` | A service runs |
+|----------|----------------|
+| `SCHED` (default) | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
+| `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
+
+On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
+task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an
+`AsyncService` an async slot. With the default policy a worker has one sync slot and 100 async
+ones, and there is a worker per core but one. A service spawned while no worker has a free slot
+of its kind waits for one, pending, and starts as one frees: it is not refused. A service
+idling in `run()` frees its slot only as it ends, so on a 32-core machine the 32nd `Service`
+waits until one of the first 31 ends, and the 3,101st `AsyncService` likewise.
+
+Where many services run at once:
+- **`AsyncService`**: a hundred to a worker, not one
+- **More sync slots**: a `SchedulerPolicy(sync_slots=N)` for the runtime's `Scheduler`; the
+  services then share their worker's cores
+- **`Target.LOCAL`**: each `Service` on a thread of its own in the caller's process, with no
+  slot to wait for
+
+## Configuration
+
+`Config` is a frozen dataclass:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `start_timeout` | `30.0` | seconds a service has to be ready (see [Readiness](#readiness)) |
+| `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)) |
+| `target` | `Target.SCHED` | where the services run (see [Where services run](#where-services-run)) |
+
+Both timeouts must be above 0, or `Config()` raises `ValueError`.
+
+## Errors
+
+Every error of the package is an `appinfra.service.Error`, an `InfraError`. It crosses to another
+process with its attributes, and with its cause if that can be pickled. `SetupError` and the
+`NotReadyError` family carry `service_name`; `StartTimeoutError` also carries `timeout`,
+`DependencyError` `dependency`, and `DependencyCycleError` `cycle`, the names around it.
+
+## Cost
+
+An idle `AsyncService` on the event loop adds about 2.6 KiB over a plain asyncio task on CPython
+3.12 (about 3.0 KiB on 3.14); a performance test holds it under 3.25 KiB. `scripts/runtime_bench.py`
+prints, for this machine, the memory and the start, stop and request/reply rates of async services
+on the loop, sync services on threads and async services on `Scheduler` workers, beside the
+runtime's task kinds; `-s` sets the number of services.
+
+## See Also
+
+- [Runtime](runtime.md) - Tasks, scopes, the `Scheduler` and its policy, which services run on
