@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""What a Services' manager keeps of its runs: names, dependencies, holds and
+start deadlines, and the dependency graph its stop is ordered by."""
+
+from __future__ import annotations
+
+import graphlib
+import heapq
+from dataclasses import dataclass
+from typing import Any
+
+from ..log import Logger
+from ..runtime import Promise, Scope, TaskDone
+from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
+from .messages import Readiness, Ready, Spawned, Started, TimedOut
+
+
+@dataclass
+class _Run:
+    """A service's task the manager took; *go* while it is held pending."""
+
+    name: str
+    depends_on: tuple[str, ...]
+    ready: Readiness
+    go: Promise[None] | None
+
+
+class Book:
+    """The state of a Services' runs, read and written by its manager alone."""
+
+    def __init__(self, lg: Logger, scope: Scope[Any], start_timeout: float) -> None:
+        self._lg = lg
+        self._scope = scope
+        self._start_timeout = start_timeout
+        self._runs: dict[int, _Run] = {}  # each run taken, by task id
+        self._names: dict[str, int] = {}  # the task id holding each name
+        # The held runs, by task id, under each name they depend on
+        self._waiting: dict[str, set[int]] = {}
+        # A heap of (deadline, task id, readiness): the task id is unique, so
+        # a readiness is never compared
+        self._due: list[tuple[float, int, Readiness]] = []
+        # A heap of (time, task id): when a run still held is logged
+        self._held: list[tuple[float, int]] = []
+
+    def spawned(self, msg: Spawned, now: float) -> None:
+        """Take *msg*'s task under its name, held until what it depends on is
+        ready, and logged if still held a start timeout from *now*; or refuse
+        it: the name is held, or it closes a cycle."""
+        if self._scope.task(msg.task_id) is None:
+            return  # it has ended: cancelled while pending, say
+        if self._holder(msg.name) is not None:
+            self._refuse(msg, DuplicateServiceError(msg.name), "duplicate service name")
+            return
+        cycle = self._cycle(msg.name, msg.depends_on)
+        if cycle is not None:
+            error = DependencyCycleError(cycle)
+            self._refuse(msg, error, "service dependency cycle")
+            self._fail_waiting(msg.name, error)
+            return
+        self._names[msg.name] = msg.task_id
+        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go)
+        self._runs[msg.task_id] = run
+        for name in msg.depends_on:
+            self._waiting.setdefault(name, set()).add(msg.task_id)
+        self._release(msg.task_id)
+        if run.go is not None:
+            heapq.heappush(self._held, (now + self._start_timeout, msg.task_id))
+
+    def started(self, msg: Started, now: float) -> None:
+        """The run of *msg* has begun: its start deadline runs from *now*."""
+        run = self._runs.get(msg.task_id)
+        if run is not None:
+            heapq.heappush(
+                self._due, (now + self._start_timeout, msg.task_id, run.ready)
+            )
+
+    def ready(self, msg: Ready) -> None:
+        """The run of *msg* announced itself ready: let go the runs held for
+        it. One past its deadline stays not ready."""
+        run = self._runs.get(msg.task_id)
+        if run is None:
+            return  # ended, and its end taken
+        # Settled by the run too, on its way here: the first one counts
+        run.ready.settle(None)
+        if not self._is_ready(run.name):
+            return
+        for task_id in list(self._waiting.get(run.name, ())):
+            self._release(task_id)
+
+    def ended(self, done: TaskDone) -> None:
+        """The task of *done* has ended: its name is free, and the runs held
+        for it fail, unless a successor holds the name by now."""
+        if done.overdue is not None:
+            return  # a lost task's second end: the first one counted
+        run = self._runs.pop(done.task_id, None)
+        if run is None:
+            return
+        if run.go is not None:
+            self._unhold(done.task_id, run)
+        if self._names.get(run.name) == done.task_id:
+            del self._names[run.name]
+            self._fail_waiting(run.name, done.error)
+
+    def expire(self, now: float) -> float | None:
+        """Stop each run not ready by its deadline, and log each held past its
+        start timeout; the next time due, if any."""
+        dues = (self._stop_late(now), self._log_held(now))
+        return min((due for due in dues if due is not None), default=None)
+
+    def stop_order(self) -> graphlib.TopologicalSorter[int]:
+        """The runs taken, by task id, in the order to stop them: each once
+        every run depending on it has ended."""
+        users: dict[int, set[int]] = {task_id: set() for task_id in self._runs}
+        for task_id, run in self._runs.items():
+            for name in run.depends_on:
+                used = self._names.get(name)
+                if used is not None:
+                    users[used].add(task_id)
+        order = graphlib.TopologicalSorter(users)
+        order.prepare()  # no cycle: a spawn closing one is refused
+        return order
+
+    def heights(self) -> dict[int, int]:
+        """Each run taken, by task id, and how many levels of runs it depends
+        on lie below it: 0 for one that depends on none."""
+        memo: dict[int, int] = {}
+
+        def height(task_id: int) -> int:
+            if task_id not in memo:
+                used = (self._names.get(n) for n in self._runs[task_id].depends_on)
+                below = (height(u) for u in used if u is not None)
+                memo[task_id] = 1 + max(below, default=-1)
+            return memo[task_id]
+
+        return {task_id: height(task_id) for task_id in self._runs}
+
+    def _stop_late(self, now: float) -> float | None:
+        """Stop each run not ready by its deadline; the next deadline, if any."""
+        while self._due:
+            due, task_id, ready = self._due[0]
+            if task_id not in self._runs or ready.is_settled():
+                heapq.heappop(self._due)  # over, or ready in time
+            elif due > now:
+                return due
+            else:
+                heapq.heappop(self._due)
+                self._expire(task_id, ready)
+        return None
+
+    def _refuse(self, msg: Spawned, error: Exception, message: str) -> None:
+        """Stop *msg*'s task before it starts: its readiness tells *error*."""
+        self._lg.warning(message, extra={"service": msg.name, "exception": error})
+        msg.ready.fail(error)
+        msg.go.fail(error)  # its gate stops the task
+
+    def _release(self, task_id: int) -> None:
+        """Let *task_id*'s task go if it is held and each service it depends on
+        is ready."""
+        run = self._runs[task_id]
+        go = run.go
+        if go is None or not all(map(self._is_ready, run.depends_on)):
+            return
+        self._unhold(task_id, run)
+        go.settle(None)
+
+    def _log_held(self, now: float) -> float | None:
+        """Log, once, each run still held past its time; the next time, if any."""
+        while self._held:
+            due, task_id = self._held[0]
+            run = self._runs.get(task_id)
+            if run is None or run.go is None:
+                heapq.heappop(self._held)  # ended, or let go
+            elif due > now:
+                return due
+            else:
+                heapq.heappop(self._held)
+                waiting_on = [n for n in run.depends_on if not self._is_ready(n)]
+                self._lg.warning(
+                    "service waiting on its dependencies",
+                    extra={"service": run.name, "waiting_on": waiting_on},
+                )
+        return None
+
+    def _fail_waiting(self, name: str, cause: BaseException | None) -> None:
+        """Stop each run held for *name* before it starts: that one ended, or
+        was refused, and *cause* tells how."""
+        for task_id in sorted(self._waiting.get(name, ())):
+            run = self._runs[task_id]
+            go = run.go
+            if go is None:  # let go meanwhile: never, while it waits
+                continue
+            error = DependencyError(run.name, name)
+            error.__cause__ = cause
+            self._lg.warning(
+                "service dependency ended",
+                extra={"service": run.name, "dependency": name, "exception": error},
+            )
+            self._unhold(task_id, run)
+            run.ready.fail(error)
+            go.fail(error)  # its gate stops the task
+
+    def _unhold(self, task_id: int, run: _Run) -> None:
+        """*task_id*'s run waits no more."""
+        run.go = None
+        for name in run.depends_on:
+            waiting = self._waiting.get(name)
+            if waiting is not None:
+                waiting.discard(task_id)
+                if not waiting:
+                    del self._waiting[name]
+
+    def _holder(self, name: str) -> int | None:
+        """The task id of the run holding *name*, if its task is alive."""
+        # One ended whose end is yet to come here frees the name: a caller
+        # that saw it end may spawn its successor at once
+        holder = self._names.get(name)
+        if holder is None or self._scope.task(holder) is None:
+            return None
+        return holder
+
+    def _is_ready(self, name: str) -> bool:
+        """True if the service *name* runs, let go and ready."""
+        holder = self._holder(name)
+        if holder is None:
+            return False
+        run = self._runs[holder]
+        if run.go is not None or not run.ready.is_settled():
+            return False
+        try:
+            return run.ready.wait(0) is None
+        except Exception:  # a settle lost on its way: not ready
+            return False
+
+    def _cycle(self, name: str, depends_on: tuple[str, ...]) -> list[str] | None:
+        """The names on a dependency cycle *name* would close, from it back to
+        it; None if it closes none."""
+        stack = [(dep, [name, dep]) for dep in depends_on]
+        seen: set[str] = set()
+        while stack:
+            dep, path = stack.pop()
+            if dep == name:
+                return path
+            # As the stop orders them: a run ended, its end yet to come, too
+            holder = self._names.get(dep)
+            if dep in seen or holder is None:
+                continue
+            seen.add(dep)
+            stack.extend((nxt, [*path, nxt]) for nxt in self._runs[holder].depends_on)
+        return None
+
+    def _expire(self, task_id: int, ready: Readiness) -> None:
+        """Stop the run of *task_id*, unless its ready() settles *ready* first
+        or its task has ended: then its end tells why it was not ready."""
+        # A task is marked ended before its TaskDone is sent: one still queued
+        # on the ends, or on its way, finds it gone here
+        task = self._scope.task(task_id)
+        if task is None:
+            return
+        ready.settle(TimedOut(self._start_timeout))
+        if not isinstance(ready.wait(0), TimedOut):
+            return  # it came just before
+        self._lg.warning(
+            "service not ready in time", extra={"service": self._runs[task_id].name}
+        )
+        task.cancel()

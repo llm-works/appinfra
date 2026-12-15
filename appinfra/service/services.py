@@ -19,7 +19,8 @@ from ..runtime import (
 )
 from .base import Service
 from .config import Config
-from .manager import Message, Readiness, Spawned, manage
+from .manager import manage
+from .messages import Message, Readiness, Spawned
 from .task import ServiceTask, spawn
 
 

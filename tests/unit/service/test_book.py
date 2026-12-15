@@ -2,163 +2,29 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """What a Services' manager keeps: names, dependencies and start deadlines,
-on a fake clock; its ordered stop; and the package's public API."""
+on a fake clock; and the package's public API."""
 
 from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import pytest
-
 import appinfra.service
-from appinfra.runtime import Chan, Promise, StopSignal, TaskDone
+from appinfra.runtime import Chan, Promise, TaskDone
 from appinfra.service import (
-    Config,
     DependencyCycleError,
     DependencyError,
     DuplicateServiceError,
 )
-from appinfra.service.manager import (
-    Book,
+from appinfra.service.book import Book
+from appinfra.service.manager import _take
+from appinfra.service.messages import (
     Message,
-    Readiness,
     Ready,
     Spawned,
     Started,
     TimedOut,
-    _stop_in_order,
-    _take,
-    manage,
 )
-
-
-class FakeScope:
-    """A Scope as the manager reads it: task() gives the tasks still alive."""
-
-    def __init__(self) -> None:
-        self.tasks: dict[int, MagicMock] = {}
-
-    def task(self, task_id: int) -> MagicMock | None:
-        return self.tasks.get(task_id)
-
-    def spawned(self, task_id: int) -> MagicMock:
-        self.tasks[task_id] = MagicMock(id=task_id)
-        return self.tasks[task_id]
-
-    def end(self, task_id: int) -> TaskDone:
-        del self.tasks[task_id]
-        return TaskDone(task_id, "svc", None, None)
-
-
-class Ends:
-    """The manager's ends on a fake clock: an end comes at the time it is
-    scheduled for, and a receive with none due by its timeout lets the
-    clock run to it and raises TimeoutError."""
-
-    def __init__(self, scope: FakeScope) -> None:
-        self.now = 0.0
-        self._scope = scope
-        self._due: list[tuple[float, int]] = []  # (time, task id), in time order
-        self.cancelled: list[tuple[float, int]] = []  # (time, task id)
-        self.killed: list[tuple[float, int]] = []
-
-    def clock(self) -> float:
-        return self.now
-
-    def recv(self, timeout: float) -> TaskDone:
-        if self._due and self._due[0][0] <= self.now + timeout:
-            at, task_id = self._due.pop(0)
-            self.now = max(self.now, at)
-            return self._scope.end(task_id)
-        self.now += timeout
-        raise TimeoutError
-
-    def stops_after(self, task_id: int, seconds: float | None) -> None:
-        """Have *task_id*'s cancel end it *seconds* later; None: never."""
-
-        def cancel() -> None:
-            self.cancelled.append((self.now, task_id))
-            if seconds is not None:
-                self._due.append((self.now + seconds, task_id))
-                self._due.sort()
-
-        task = self._scope.tasks[task_id]
-        task.cancel.side_effect = cancel
-        task.kill.side_effect = lambda: self.killed.append((self.now, task_id))
-
-    def stop(self, book: Book, timeout: float) -> None:
-        """Run the ordered stop from now, within *timeout*."""
-        _stop_in_order(
-            book,
-            self._scope,  # type: ignore[arg-type]
-            self.now + timeout,
-            self.recv,
-            self.clock,
-        )
-
-
-class Run:
-    """A service's task as the manager is told of it: its go and readiness."""
-
-    def __init__(self) -> None:
-        self.go: Promise[None] = Promise()
-        self.ready: Readiness = Promise()
-
-    @property
-    def let_go(self) -> bool:
-        """True once the manager let the task start."""
-        if not self.go.is_settled():
-            return False
-        try:
-            self.go.wait(0)
-        except Exception:
-            return False
-        return True
-
-    @property
-    def refusal(self) -> BaseException | None:
-        """Why the manager refused the task, if it did."""
-        try:
-            self.ready.wait(0)
-        except TimeoutError:  # not settled
-            return None
-        except Exception as e:
-            return e
-        return None
-
-
-@pytest.fixture
-def scope() -> FakeScope:
-    return FakeScope()
-
-
-@pytest.fixture
-def book(scope: FakeScope) -> Book:
-    return Book(MagicMock(), scope, start_timeout=10.0)  # type: ignore[arg-type]
-
-
-def spawn(
-    book: Book,
-    scope: FakeScope,
-    task_id: int,
-    now: float = 0.0,
-    name: str = "svc",
-    depends_on: tuple[str, ...] = (),
-) -> Run:
-    """Spawn the task *task_id* in *scope* under *name*, and tell *book*;
-    once let go, its run starts at *now*."""
-    scope.spawned(task_id)
-    run = Run()
-    book.spawned(Spawned(task_id, name, depends_on, run.go, run.ready), now)
-    if run.let_go:
-        book.started(Started(task_id), now)
-    return run
-
-
-def ready(book: Book, task_id: int, run: Run) -> None:
-    """*run* of *task_id* announces itself ready, as its task does."""
-    run.ready.settle(None)
-    book.ready(Ready(task_id))
+from tests.helpers.book import FakeScope, Run, ready, spawn
 
 
 class TestNames:
@@ -486,13 +352,6 @@ class TestCycle:
         assert b.refusal is None and not b.go.is_settled()  # held, not refused
 
 
-def chain(book: Book, scope: FakeScope) -> None:
-    """db (1) <- api (2) <- web (3): web depends on api, api on db."""
-    spawn(book, scope, 1, name="db")
-    spawn(book, scope, 2, name="api", depends_on=("db",))
-    spawn(book, scope, 3, name="web", depends_on=("api",))
-
-
 class TestHeights:
     def test_a_run_is_as_high_as_its_longest_path_down(
         self, book: Book, scope: FakeScope
@@ -508,92 +367,6 @@ class TestHeights:
     ) -> None:
         spawn(book, scope, 1, name="api", depends_on=("db",))
         assert book.heights() == {1: 0}
-
-
-class TestStopOrder:
-    def test_each_stops_once_those_depending_on_it_have_ended(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        chain(book, scope)
-        ends = Ends(scope)
-        for task_id in (1, 2, 3):
-            ends.stops_after(task_id, 1.0)
-        ends.stop(book, 30.0)
-        assert ends.cancelled == [(0.0, 3), (1.0, 2), (2.0, 1)]
-        assert ends.killed == []
-
-    def test_one_ended_already_frees_what_it_used(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        spawn(book, scope, 1, name="db")
-        spawn(book, scope, 2, name="api", depends_on=("db",))
-        ends = Ends(scope)
-        ends.stops_after(1, 1.0)
-        scope.end(2)  # ended before the stop; its end not taken
-        ends.stop(book, 30.0)
-        assert ends.cancelled == [(0.0, 1)]
-
-    def test_each_gets_an_equal_share_of_the_time_left(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        # None stops: each is killed at its share, and the last at the end
-        chain(book, scope)
-        ends = Ends(scope)
-        for task_id in (1, 2, 3):
-            ends.stops_after(task_id, None)
-        ends.stop(book, 30.0)
-        assert ends.killed == [(10.0, 3), (20.0, 2), (30.0, 1)]
-
-    def test_a_hung_dependent_leaves_its_dependencies_their_stop(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        chain(book, scope)
-        ends = Ends(scope)
-        ends.stops_after(3, None)
-        ends.stops_after(2, 1.0)
-        ends.stops_after(1, 1.0)
-        ends.stop(book, 30.0)
-        assert ends.killed == [(10.0, 3)]
-        assert ends.cancelled == [(0.0, 3), (10.0, 2), (11.0, 1)]
-
-    def test_time_a_level_leaves_goes_to_those_below(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        chain(book, scope)
-        ends = Ends(scope)
-        ends.stops_after(3, 0.1)
-        ends.stops_after(2, None)  # its share: half of the 2.9s left
-        ends.stops_after(1, None)
-        ends.stop(book, 3.0)
-        assert ends.killed == [(pytest.approx(1.55), 2), (pytest.approx(3.0), 1)]
-
-    def test_runs_with_no_dependencies_get_the_whole_timeout(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        spawn(book, scope, 1, name="a")
-        spawn(book, scope, 2, name="b")
-        ends = Ends(scope)
-        ends.stops_after(1, None)
-        ends.stops_after(2, 5.0)
-        ends.stop(book, 30.0)
-        assert ends.cancelled == [(0.0, 1), (0.0, 2)]
-        assert ends.killed == [(30.0, 1)]
-
-
-def test_the_scope_closes_whatever_the_ordered_stop_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def broken(self: Book) -> None:
-        raise RuntimeError("stop order")
-
-    monkeypatch.setattr(Book, "stop_order", broken)
-    scope = MagicMock()
-    stop = StopSignal()
-    stop.set()  # the Services is stopping: the serve loop returns at once
-    with pytest.raises(RuntimeError, match="stop order"):
-        manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop)
-    scope.close.assert_called_once()
-    scope.__exit__.assert_called_once()  # its close kills what is left
 
 
 def test_the_package_exports_its_api() -> None:

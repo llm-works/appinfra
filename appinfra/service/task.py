@@ -20,7 +20,7 @@ from ..runtime import (
 from .base import AsyncService, Service
 from .errors import NotReadyError, StartTimeoutError
 from .lifecycle import run_async, run_sync
-from .manager import Message, Readiness
+from .messages import Message, Readiness
 
 # What a handle keeps once it has seen its service ready, in place of the
 # readiness it was given: settled, and shared

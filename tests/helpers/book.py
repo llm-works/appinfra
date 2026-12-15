@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Fakes for a Services' Book and its stop: a scope, and runs told to it."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from appinfra.runtime import Promise, TaskDone
+from appinfra.service.book import Book
+from appinfra.service.messages import Readiness, Ready, Spawned, Started
+
+
+class FakeScope:
+    """A Scope as the manager reads it: task() gives the tasks still alive."""
+
+    def __init__(self) -> None:
+        self.tasks: dict[int, MagicMock] = {}
+
+    def task(self, task_id: int) -> MagicMock | None:
+        return self.tasks.get(task_id)
+
+    def spawned(self, task_id: int) -> MagicMock:
+        self.tasks[task_id] = MagicMock(id=task_id)
+        return self.tasks[task_id]
+
+    def end(self, task_id: int) -> TaskDone:
+        del self.tasks[task_id]
+        return TaskDone(task_id, "svc", None, None)
+
+
+class Run:
+    """A service's task as the manager is told of it: its go and readiness."""
+
+    def __init__(self) -> None:
+        self.go: Promise[None] = Promise()
+        self.ready: Readiness = Promise()
+
+    @property
+    def let_go(self) -> bool:
+        """True once the manager let the task start."""
+        if not self.go.is_settled():
+            return False
+        try:
+            self.go.wait(0)
+        except Exception:
+            return False
+        return True
+
+    @property
+    def refusal(self) -> BaseException | None:
+        """Why the manager refused the task, if it did."""
+        try:
+            self.ready.wait(0)
+        except TimeoutError:  # not settled
+            return None
+        except Exception as e:
+            return e
+        return None
+
+
+def spawn(
+    book: Book,
+    scope: FakeScope,
+    task_id: int,
+    now: float = 0.0,
+    name: str = "svc",
+    depends_on: tuple[str, ...] = (),
+) -> Run:
+    """Spawn the task *task_id* in *scope* under *name*, and tell *book*;
+    once let go, its run starts at *now*."""
+    scope.spawned(task_id)
+    run = Run()
+    book.spawned(Spawned(task_id, name, depends_on, run.go, run.ready), now)
+    if run.let_go:
+        book.started(Started(task_id), now)
+    return run
+
+
+def ready(book: Book, task_id: int, run: Run) -> None:
+    """*run* of *task_id* announces itself ready, as its task does."""
+    run.ready.settle(None)
+    book.ready(Ready(task_id))

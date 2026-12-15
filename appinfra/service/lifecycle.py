@@ -14,7 +14,7 @@ from typing import Any
 from ..runtime import Chan, ChanClosedError, StoppedError, this_task
 from .base import AsyncService, Service
 from .errors import SetupError
-from .manager import Message, Readiness, Ready, Started
+from .messages import Message, Readiness, Ready, Started
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
