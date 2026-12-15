@@ -20,7 +20,6 @@ The Infra framework is organized into several major modules, each providing spec
 | [Network](net.md) | TCP/HTTP server with background ticker support |
 | [Time & Scheduling](time.md) | Periodic execution, scheduling, and time utilities |
 | [Version Tracking](version.md) | Git commit tracking for installed packages |
-| [Observability](observability.md) | Callback-based hooks for monitoring and instrumentation |
 | [Runtime](runtime.md) | Tasks on threads, an event loop and processes; channels and select |
 | [Utilities](utilities.md) | Core utilities (DotDict, rate limiting, EWMA, etc.) |
 | [Exceptions](errors.md) | Exception hierarchy for error handling |
@@ -54,7 +53,6 @@ appinfra/
 ├── log/              # Logging system
 │   └── builder/     # Logging builders
 ├── net/              # TCP/HTTP server components
-├── observability/    # Monitoring hooks
 ├── runtime/          # Tasks, channels and select
 ├── service/          # Service execution and orchestration
 ├── time/             # Time and scheduling
@@ -93,9 +91,8 @@ appinfra/
 - [`ConfigWatcher`](config.md#configwatcher) - Hot-reload file watching
 - [`DotDict`](utilities.md#dotdict) - Dot-notation dictionary
 
-**Security & Observability:**
+**Security:**
 - [`Envelope`](utilities.md#custom-tags) - A secret that masks itself until revealed
-- [`ObservabilityHooks`](observability.md#observabilityhooks) - Event callbacks
 
 ## Naming Conventions
 
@@ -156,9 +153,8 @@ def get(self, path: str, default: Any = None) -> Any:
 - [Database Layer](database.md) - PostgreSQL interface
 - [Content-Addressed Store](cas.md) - Blobs, trees, commits and refs
 
-### Logging & Observability
+### Logging
 - [Logging System](logging.md) - Advanced logging
-- [Observability](observability.md) - Monitoring hooks
 
 ### Network & UI
 - [Network](net.md) - TCP/HTTP servers

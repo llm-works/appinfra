@@ -144,6 +144,8 @@ For API stability guarantees and deprecation policy, see
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.
+- Dependency ceilings raised: the `fastapi` extra allows FastAPI below 0.169 (was 0.163) and
+  uvicorn below 0.58 (was 0.55); the `check` extra allows pylint below 4.3 (was 4.2).
 
 ### Removed
 - **Breaking:** the former `appinfra.service` package: runners, `Manager`, channels, transports
@@ -163,6 +165,9 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** without pydantic, `appinfra.config` no longer exports placeholder
   `InfraConfig`, `LoggingConfig`, `DatabaseConfig` and a no-op `validate_config`; check
   `PYDANTIC_AVAILABLE`. `appinfra.config.schemas` needs pydantic to import.
+- **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
+  `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
+  project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
 - A task killed before its function is called ends as stopped at once, never lost: a thread not

@@ -11,8 +11,7 @@ InfraError (base)
 ├── LoggingError
 ├── ValidationError
 ├── ToolError
-├── ServerError
-└── ObservabilityError
+└── ServerError
 ```
 
 ## Base Exception
@@ -38,7 +37,6 @@ class InfraError(Exception):
 | `ValidationError` | Input/config validation errors |
 | `ToolError` | Tool execution/lifecycle errors |
 | `ServerError` | HTTP server errors |
-| `ObservabilityError` | Metrics/tracing errors |
 
 ## Usage Examples
 

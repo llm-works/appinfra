@@ -19,7 +19,6 @@ from appinfra.errors import (
     DependencyError,
     InfraError,
     LoggingError,
-    ObservabilityError,
     ServerError,
     ToolError,
     ValidationError,
@@ -237,32 +236,6 @@ class TestServerError:
 
 
 # =============================================================================
-# Test ObservabilityError
-# =============================================================================
-
-
-class TestObservabilityError:
-    """Test ObservabilityError class."""
-
-    def test_observability_error_inherits_from_infra_error(self):
-        """Test ObservabilityError inherits from InfraError."""
-        error = ObservabilityError("Hook error")
-        assert isinstance(error, InfraError)
-        assert isinstance(error, ObservabilityError)
-
-    def test_observability_error_with_message(self):
-        """Test ObservabilityError with message."""
-        error = ObservabilityError("Hook registration failed")
-        assert str(error) == "Hook registration failed"
-
-    def test_observability_error_with_context(self):
-        """Test ObservabilityError with context."""
-        error = ObservabilityError("Callback error", hook="on_start", callback="my_fn")
-        assert "Callback error" in str(error)
-        assert "hook=on_start" in str(error)
-
-
-# =============================================================================
 # Test Exception Hierarchy
 # =============================================================================
 
@@ -284,7 +257,6 @@ class TestExceptionHierarchy:
             ValidationError,
             ToolError,
             ServerError,
-            ObservabilityError,
             DependencyError,
         ]
 

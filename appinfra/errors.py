@@ -163,20 +163,6 @@ class ServerError(InfraError):
     """
 
 
-class ObservabilityError(InfraError):
-    """
-    Observability-related errors.
-
-    Raised when there are issues with observability hooks, callbacks,
-    or monitoring.
-
-    Examples:
-        - Hook registration failed
-        - Callback execution error
-        - Invalid hook event type
-    """
-
-
 class TickerError(InfraError):
     """
     Ticker-related errors.

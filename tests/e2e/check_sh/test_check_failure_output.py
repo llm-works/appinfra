@@ -17,9 +17,11 @@ _FAILING = 'def test_fails():\n    raise AssertionError("boom in the test")\n'
 _BROKEN_IMPORT = 'raise RuntimeError("boom at import")\n'
 
 
-def _check(project: Path, test: str, inline: str) -> subprocess.CompletedProcess[str]:
+def _check(
+    project: Path, test: str, inline: str | None
+) -> subprocess.CompletedProcess[str]:
     """Run check.sh, in its display mode, over a package and one unit test file, with
-    APPINFRA_DEV_CHECK_INLINE_FAILURES set to *inline*."""
+    APPINFRA_DEV_CHECK_INLINE_FAILURES set to *inline*, or unset if None."""
     files = {
         "pkg/__init__.py": '"""A package for the check."""\n',
         "tests/conftest.py": _CONFTEST,
@@ -29,7 +31,11 @@ def _check(project: Path, test: str, inline: str) -> subprocess.CompletedProcess
         target = project / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(source)
-    env = fixture_env(project, APPINFRA_DEV_CHECK_INLINE_FAILURES=inline)
+    env = fixture_env(project)
+    if inline is None:
+        env.pop("APPINFRA_DEV_CHECK_INLINE_FAILURES", None)
+    else:
+        env["APPINFRA_DEV_CHECK_INLINE_FAILURES"] = inline
     return run_check(project, env)
 
 
@@ -51,8 +57,11 @@ def test_a_failed_check_prints_its_cause(
         assert line in output, output
 
 
-def test_unset_a_failed_check_names_only_its_log(tmp_path: Path) -> None:
-    result = _check(tmp_path, _FAILING, "false")
+@pytest.mark.parametrize("inline", [None, "false"], ids=["unset", "false"])
+def test_off_a_failed_check_names_only_its_log(
+    tmp_path: Path, inline: str | None
+) -> None:
+    result = _check(tmp_path, _FAILING, inline)
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
     assert "Full output: .build/check/unit-tests.log" in output, output
