@@ -120,8 +120,11 @@ def test_the_service_closing_a_cycle_is_refused_before_its_setup(
     assert raised.value.cycle == ["b", "a", "b"]
     with pytest.raises(StoppedError):  # stopped before it started
         b.wait(DUE)
-    assert a.state is TaskState.PENDING  # b was never taken: it waits on
     assert len(steps) == 0
+    # b was never taken: a waits on, and starts after a b that closes no cycle
+    local.spawn(Tier(lg, "b", steps))
+    a.wait_ready(DUE)
+    assert recv_all(steps, 3)[0] == "b setup"
 
 
 def test_a_dependency_failing_its_setup_fails_its_dependent(

@@ -17,7 +17,8 @@ class Config:
     start_timeout: float = 30.0
     """Seconds a service has to be ready, from its run's start once each service it
     depends on is ready (not counting a wait for a worker); past them it is stopped.
-    One still waiting this long after its spawn on services not spawned is logged."""
+    One still waiting this long after its spawn on services not started (not spawned,
+    refused, or waiting for a worker) is logged."""
 
     stop_timeout: float = 30.0
     """Seconds a stop of the Services takes at most. Its services stop in reverse

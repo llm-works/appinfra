@@ -229,6 +229,17 @@ class TestDependsOn:
         book.ended(done)
         assert api.refusal is None
 
+    def test_a_spawn_after_its_dependency_ended_waits_and_fails(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Its caller may have seen the end: its TaskDone is yet to be taken
+        ready(book, 1, spawn(book, scope, 1, name="db"))
+        done = scope.end(1)
+        api = spawn(book, scope, 2, name="api", depends_on=("db",))
+        assert not api.go.is_settled()
+        book.ended(done)
+        assert isinstance(api.refusal, DependencyError)
+
     def test_a_dependency_that_ended_is_not_ready(
         self, book: Book, scope: FakeScope
     ) -> None:
@@ -294,7 +305,7 @@ class TestDependsOn:
         lg.warning.assert_not_called()
         assert book.expire(110.0) is None
         lg.warning.assert_called_once_with(
-            "service waiting on services not spawned",
+            "service waiting on services not started",
             extra={"service": "api", "waiting_on": ["db"]},
         )
         book.expire(1000.0)
@@ -308,10 +319,39 @@ class TestDependsOn:
         lg = MagicMock()
         book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
         api = spawn(book, scope, 1, name="api", depends_on=("db",))
-        spawn(book, scope, 2, now=5.0, name="db")  # let go; not ready yet
+        spawn(book, scope, 2, now=5.0, name="db")  # started; not ready yet
         book.expire(10.0)
         lg.warning.assert_not_called()
         assert not api.go.is_settled()
+
+    def test_one_waiting_on_a_service_queued_for_a_worker_is_logged(
+        self, scope: FakeScope
+    ) -> None:
+        # Let go, its task waits for a worker: no deadline runs for it yet
+        lg = MagicMock()
+        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        spawn(book, scope, 1, name="api", depends_on=("db",))
+        scope.spawned(2)
+        db = Run()
+        book.spawned(Spawned(2, "db", (), db.go, db.ready), 0.0)
+        assert db.let_go
+        book.expire(10.0)
+        lg.warning.assert_called_once_with(
+            "service waiting on services not started",
+            extra={"service": "api", "waiting_on": ["db"]},
+        )
+
+    def test_one_waiting_on_a_service_held_itself_is_not_logged(
+        self, scope: FakeScope
+    ) -> None:
+        # The one held is logged for what it waits on, if anything
+        lg = MagicMock()
+        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        spawn(book, scope, 1, name="web", depends_on=("api",))
+        spawn(book, scope, 2, name="api", depends_on=("db",))
+        spawn(book, scope, 3, now=5.0, name="db")  # started; not ready yet
+        book.expire(10.0)
+        lg.warning.assert_not_called()
 
     def test_one_let_go_in_time_is_not_logged(self, scope: FakeScope) -> None:
         lg = MagicMock()
