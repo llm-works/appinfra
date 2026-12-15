@@ -196,11 +196,14 @@ class _InChildRuntime(_Runtime):
             task._when_ended(watcher.task_ended)
         return task
 
-    def _spawn_known(self, asker: Asker | None, *call: Any) -> Task:
+    def _spawn_known(
+        self, asker: Asker | None, *call: Any, known_as: int | None = None
+    ) -> Task:
         """_Runtime._spawn_for(), for a task that runs here and asks the main
-        runtime as *asker*."""
+        runtime as *asker*; its this_task() gives *known_as* for its id if
+        not None."""
         with _asking_as(asker):
-            return super()._spawn_for(*call)
+            return super()._spawn_as(known_as, *call)
 
     def _spawn_joined(
         self,

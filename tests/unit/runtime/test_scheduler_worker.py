@@ -60,7 +60,8 @@ def job_of(fn: Callable[..., Any], *args: Any, jid: int = 7) -> Job:
     """Job *jid*, a call of *fn* with *args*."""
     _CALLS.append((fn, args))
     call = pickled(_Kept(len(_CALLS) - 1))
-    return Job(jid, call, _async_callable(fn), lg_suffix=None, name=None, asker=None)
+    coroutine = _async_callable(fn)
+    return Job(jid, call, coroutine, lg_suffix=None, name=None, task_id=jid, scope=None)
 
 
 def end(error: BaseException | None = None) -> TaskDone:
@@ -582,7 +583,7 @@ class TestACallThatDoesNotRestore:
         if cancelled:
             running.cancel(7)
         events = MagicMock(asend=AsyncMock())
-        job = Job(7, pickled(_NotRestored(kind)), False, None, None, None)
+        job = Job(7, pickled(_NotRestored(kind)), False, None, None, 7, None)
         asyncio.run(worker._run_job(job, events, running))
         ((_, jid, result, error),) = [c.args[0] for c in events.asend.mock_calls]
         assert (jid, result) == (7, None)

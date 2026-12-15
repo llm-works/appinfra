@@ -23,6 +23,7 @@ from ..chan.stop import StopSignal
 from ..chan.waits import watched_by
 from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late, add_trace, log_unnoted, not_sent, trace_of
+from ..core.sent import InScope
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
@@ -37,7 +38,13 @@ class Job(NamedTuple):
     coroutine: bool  # its function's call makes one, or an async generator
     lg_suffix: str | None  # its logger's, below its worker's
     name: str | None  # its Task's, which its call in the worker has too
-    asker: Asker | None  # its Task, if in a Scope
+    task_id: int  # its Task's, which its call's this_task() has too
+    scope: InScope | None  # its Task's, if in one
+
+    @property
+    def asker(self) -> Asker | None:
+        """Its Task, as what its call spawns asks the main runtime; None if in no Scope."""
+        return None if self.scope is None else Asker(self.task_id, self.scope)
 
 
 # What a worker sends the scheduling process
@@ -100,7 +107,10 @@ class _Running:
                 self._cancelled.discard(job.id)
                 return None
             with watched_by(Slot(functools.partial(self._waits, job.id))):
-                task = on._spawn_known(job.asker, *call)
+                # Its this_task() names its Task: a worker-side id would name
+                # none. The runtime here holds it by an id of its own, as the
+                # Task's may be that of a handle held here: a sub-job's
+                task = on._spawn_known(job.asker, *call, known_as=job.task_id)
             self._tasks[job.id] = task
             return task
 

@@ -31,7 +31,7 @@ def job(jid: int, *, nested: bool = False) -> _Job:
         nested=nested,
         scope=None,
     )
-    made.handle = MagicMock()
+    made.handle, made.task_id = MagicMock(), jid  # as the handle sets them
     return made
 
 

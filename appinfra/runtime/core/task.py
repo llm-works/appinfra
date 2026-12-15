@@ -84,7 +84,7 @@ class TaskContext:
     """The task the code runs in, as this_task() returns it; a Spawner too.
 
     Attributes:
-        id: The id the runtime assigned it.
+        id: The id of its Task: in a Scheduler's job, that of the job's Task.
         name: spawn()'s name, None without one.
         lg: The runtime's logger, or one derived with spawn()'s derive_lg.
         stop: Set when the task is cancelled or the runtime shuts down.
@@ -818,6 +818,13 @@ class _Task(ABC):
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "_spawner", spawner)
         object.__setattr__(running.context, "_post", post)
+
+    def known_as(self, task_id: int) -> None:
+        """Make *task_id* the id this_task() gives in the task, not the one
+        its runtime holds it by; before the launch."""
+        running = self._context.run(_running)
+        assert running is not None, "set in __init__"
+        object.__setattr__(running.context, "id", task_id)
 
     def spawner(self) -> Spawner | None:
         """What this_task().spawn() spawns through in the task: what bind() set;

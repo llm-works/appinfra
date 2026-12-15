@@ -136,6 +136,23 @@ class _Runtime:
     ) -> Task:
         """spawn(), for a task whose this_task() spawns through *spawner*.
         *task_id* is its id if not None: one no other task has."""
+        call = (spawner, fn, args, name, done, target, derive_lg, task_id)
+        return self._spawn_as(None, *call)
+
+    def _spawn_as(
+        self,
+        known_as: int | None,
+        spawner: Spawner,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        name: str | None,
+        done: Chan[TaskDone] | None,
+        target: Target | None,
+        derive_lg: str | None,
+        task_id: int | None = None,
+    ) -> Task:
+        """_spawn_for(), for a task whose this_task() gives *known_as* for its
+        id if not None: its handle's, in another process."""
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
@@ -144,7 +161,10 @@ class _Runtime:
         def make(_: Callable[[_Task], None], task_id: int, stop: StopSignal) -> _Task:
             # e.g. derive_lg's name held by a library's logger: raises
             call = (task_id, name, fn, args, stop, target, derive_lg)
-            return self._task_for(*call, spawner)
+            t = self._task_for(*call, spawner)
+            if known_as is not None:
+                t.known_as(known_as)
+            return t
 
         return self._admit(make, task_id, done, spawner)
 
