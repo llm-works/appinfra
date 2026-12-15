@@ -88,6 +88,16 @@ class StartTimeoutError(NotReadyError, TimeoutError):
         Error.__init__(self, f"{name}: not ready within {timeout}s")
 
 
+class DependencyCycleError(NotReadyError):
+    """A service's depends_on closes a cycle among the services of its
+    Services: its task ends with this error before its setup()."""
+
+    def __init__(self, cycle: list[str]) -> None:
+        self.service_name = cycle[0]
+        self.cycle = cycle
+        Error.__init__(self, f"{cycle[0]}: dependency cycle: {' -> '.join(cycle)}")
+
+
 class DuplicateServiceError(NotReadyError):
     """A service was spawned under a name another service of the same Services
     holds: its task ends with this error before its setup()."""

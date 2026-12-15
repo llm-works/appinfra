@@ -24,6 +24,10 @@ class Service(ABC):
     announces_ready: ClassVar[bool] = False
     """True for a service that calls ready() itself, within the start timeout."""
 
+    depends_on: tuple[str, ...] = ()
+    """Names of the services of its Services it starts after, once each is
+    ready; it is stopped before them."""
+
     _lg: Logger
     """Logger instance, set by the subclass's __init__."""
 

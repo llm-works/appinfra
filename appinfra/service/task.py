@@ -9,7 +9,7 @@ from ..runtime import (
     Chan,
     ChanRecv,
     Promise,
-    Scope,
+    Spawner,
     StopSignal,
     Target,
     Task,
@@ -18,9 +18,9 @@ from ..runtime import (
     select,
 )
 from .base import AsyncService, Service
-from .errors import DuplicateServiceError, NotReadyError, StartTimeoutError
+from .errors import NotReadyError, StartTimeoutError
 from .lifecycle import run_async, run_sync
-from .manager import Join, Readiness
+from .manager import Message, Readiness
 
 # What a handle keeps once it has seen its service ready, in place of the
 # readiness it was given: settled, and shared
@@ -30,7 +30,8 @@ _READY.settle(None)
 
 class ServiceTask(Task):
     """The task a service runs as: its stop, state, result and error are the
-    task's; it adds whether the service is ready.
+    task's; it adds whether the service is ready. It is pending until each
+    service it depends on is ready, holding no worker meanwhile.
 
     Its name is the service's. A task a service's run spawns through
     this_task() is one too, of no service: waiting for it to be ready raises
@@ -50,7 +51,10 @@ class ServiceTask(Task):
                 was, caused by how it ended; or as one of these subclasses:
             StartTimeoutError: It was not ready within its start timeout, and
                 is stopped for it.
-            DuplicateServiceError: Its name was taken.
+            DuplicateServiceError: Its name was taken: its task is stopped
+                before it starts.
+            DependencyCycleError: Its depends_on closed a cycle: its task is
+                stopped before it starts.
             TimeoutError: If it is not ready after *timeout*.
             StoppedError: If *stop* is set meanwhile.
             TypeError: If it is not a service's task.
@@ -91,12 +95,10 @@ class ServiceTask(Task):
             raise StartTimeoutError(self._service_name(), timed_out.timeout)
 
     def _raise_not_ready(self) -> None:
-        """Raise why the task, ended, never was ready: its refusal as it is,
-        else a NotReadyError caused by its outcome."""
+        """Raise why the task, ended, never was ready: a NotReadyError caused
+        by its outcome."""
         try:
             self.wait(0)
-        except DuplicateServiceError:
-            raise
         except BaseException as e:
             raise NotReadyError(self._service_name()) from e
         raise NotReadyError(self._service_name())
@@ -108,18 +110,19 @@ class ServiceTask(Task):
 
 
 def spawn(
-    scope: Scope[ServiceTask],
+    spawner: Spawner,
     service: Service,
     target: Target,
-    joins: Chan[Join],
+    inbox: Chan[Message],
     done: Chan[TaskDone],
 ) -> ServiceTask:
-    """Spawn *service*'s task in *scope*, joining the manager on *joins*,
-    its end sent on *done*."""
+    """Spawn *service*'s task through *spawner*, in front of a Scope of
+    ServiceTask; its run tells the manager on *inbox*, its end is sent on
+    *done*."""
     ready: Readiness = Promise()
     job = run_async if isinstance(service, AsyncService) else run_sync
-    task = scope.spawn(
-        job, service, [ready], joins, name=service.name, target=target, done=done
-    )
+    call = (job, service, [ready], inbox)
+    task = spawner.spawn(*call, name=service.name, target=target, done=done)
+    assert isinstance(task, ServiceTask), "spawned in a Scope of ServiceTask"
     task._ready = ready
     return task

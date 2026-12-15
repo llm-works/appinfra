@@ -92,8 +92,9 @@ def test_a_second_service_of_a_name_is_refused_before_its_setup(
     second = services.spawn(Probe(lg, "svc", steps, park=True))
     with pytest.raises(DuplicateServiceError):
         second.wait_ready(DUE)
-    with pytest.raises(DuplicateServiceError):
+    with pytest.raises(StoppedError):  # stopped before it started
         second.wait(DUE)
+    assert second.state is TaskState.STOPPED
     assert first.alive()
     assert len(steps) == 0  # the second ran nothing of its own
 

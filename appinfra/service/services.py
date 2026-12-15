@@ -5,18 +5,30 @@
 
 from __future__ import annotations
 
-from ..runtime import Chan, Scope, Spawner, Target, Task, TaskDone, this_task
+from ..runtime import (
+    After,
+    Chan,
+    ChanClosedError,
+    Promise,
+    Scope,
+    Spawner,
+    Target,
+    Task,
+    TaskDone,
+    this_task,
+)
 from .base import Service
 from .config import Config
-from .manager import Join, manage
+from .manager import Message, Spawned, manage
 from .task import ServiceTask, spawn
 
 
 class Services(Task):
     """A set of services, and the task that manages them: a service runs once
-    its name is free, and one not ready within the start timeout is stopped.
-    cancel() stops every service, killing those still running after the stop
-    timeout; then wait() returns.
+    its name is free and each service in its depends_on is ready, and one not
+    ready within the start timeout is stopped. cancel() stops every service,
+    each before those it depends on, killing those still running after the
+    stop timeout; then wait() returns.
 
     Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())
@@ -25,7 +37,7 @@ class Services(Task):
     """
 
     # Set on the handle as it is started
-    _joins: Chan[Join]
+    _inbox: Chan[Message]
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]
     _target: Target
@@ -35,37 +47,48 @@ class Services(Task):
         """Start the manager task on *spawner*, a Runtime as a rule. The
         manager runs through it as the services do: a Pool gives it one of
         its slots while it runs, so a pool of N runs at most N-1 services."""
-        joins: Chan[Join] = Chan(None)
+        inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
-        services = Scope(spawner, task_type=ServiceTask, timeout=config.stop_timeout)
+        services = Scope(spawner, task_type=ServiceTask)
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
-            joins,
+            inbox,
             ends,
             services,
-            config.start_timeout,
+            config,
             name="services",
             target=Target.LOCAL,
         )
-        manager._joins, manager._ends = joins, ends
+        manager._inbox, manager._ends = inbox, ends
         manager._services, manager._target = services, config.target
         return manager
 
     def spawn(self, service: Service) -> ServiceTask:
-        """Spawn *service*'s task; it is returned at once, before it is ready.
+        """Spawn *service*'s task; it is returned at once, before it is ready,
+        and starts once each service it depends on is ready.
 
         Raises:
             RuntimeError: Once the Services has stopped.
         """
-        return spawn(self._services, service, self._target, self._joins, self._ends)
+        go: Promise[None] = Promise()
+        gate = After(self._services, go)
+        task = spawn(gate, service, self._target, self._inbox, self._ends)
+        depends_on = tuple(service.depends_on)
+        msg = Spawned(task.id, service.name, depends_on, go, task._readiness_of())
+        try:
+            self._inbox.post(msg)
+        except ChanClosedError:  # the manager is stopping the services
+            task.cancel()
+            raise RuntimeError("the Services has stopped") from None
+        return task
 
 
 def _manage(
-    joins: Chan[Join],
+    inbox: Chan[Message],
     ends: Chan[TaskDone],
     services: Scope[ServiceTask],
-    start_timeout: float,
+    config: Config,
 ) -> None:
     """The manager task's function."""
     me = this_task()
-    manage(me.lg, joins, ends, services, start_timeout, me.stop)
+    manage(me.lg, inbox, ends, services, config, me.stop)

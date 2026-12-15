@@ -19,9 +19,10 @@ For API stability guarantees and deprecation policy, see
 - `APPINFRA_DEV_CHECK_INLINE_FAILURES`: `make check.all` prints each failed check's cause below
   the summary, as `make check` does, for runs whose `.build/check/` logs are out of reach.
 - `appinfra.service`, rebuilt on `appinfra.runtime`: each service is a task (`ServiceTask`), run
-  in a `Scheduler` worker by default, ready as its `run()` begins, or once it calls `ready()` if
-  it announces readiness; `Services`, itself a task, keeps names unique and stops a service not
-  ready within its start timeout.
+  in a `Scheduler` worker by default, ready as its `run()` begins or once it calls `ready()`.
+  `Services`, itself a task, keeps names unique, starts a service once those in its `depends_on`
+  are ready (pending until then, on no worker) and stops it before them, and stops one not ready
+  within its start timeout.
 - `Chan.post(value)`: send on an unbounded channel without waiting, from any thread or event loop,
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises

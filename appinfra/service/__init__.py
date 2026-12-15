@@ -6,6 +6,7 @@
 from .base import AsyncService, ScheduledService, Service
 from .config import Config
 from .errors import (
+    DependencyCycleError,
     DuplicateServiceError,
     Error,
     NotReadyError,
@@ -18,6 +19,7 @@ from .task import ServiceTask
 __all__ = [
     "AsyncService",
     "Config",
+    "DependencyCycleError",
     "DuplicateServiceError",
     "Error",
     "NotReadyError",
