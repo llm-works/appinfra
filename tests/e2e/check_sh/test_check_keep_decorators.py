@@ -4,36 +4,13 @@
 """The settings check.sh (make check) and Makefile.dev's cq targets pass to cq: nothing in
 APPINFRA_DEV_CQ_DEAD_KEEP_DECORATORS or APPINFRA_DEV_CQ_EXCLUDE runs in a shell."""
 
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
-MAKE_DIR = REPO / "appinfra" / "scripts" / "make"
-
-
-def _env(settings: dict[str, str]) -> dict[str, str]:
-    """The test environment with the given settings, for a project of one package, pkg.
-
-    It drops the settings a surrounding make check exports, and puts this checkout first on the
-    path, so the CLI under test is the source tree's.
-    """
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE"))
-    }
-    return {
-        **env,
-        "PYTHON": sys.executable,
-        "PYTHONPATH": str(REPO),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        **settings,
-    }
+from tests.helpers.check_sh import MAKE_DIR, fixture_env, run_check
 
 
 def _check(project: Path, settings: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -45,21 +22,7 @@ def _check(project: Path, settings: dict[str, str]) -> subprocess.CompletedProce
     package = project / "pkg"
     package.mkdir(exist_ok=True)
     (package / "__init__.py").write_text('"""A package for the check."""\n')
-    env = _env(
-        {
-            "APPINFRA_DEV_PROJECT_ROOT": str(project),
-            "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-            **settings,
-        }
-    )
-    return subprocess.run(
-        ["bash", str(CHECK_SH), "--skip-tests"],
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    return run_check(project, fixture_env(project, **settings), "--skip-tests")
 
 
 # Each setting check.sh puts in a command, with a value that would break the command
@@ -151,7 +114,7 @@ def _make_cq_dead(
     return subprocess.run(
         ["make", "--no-print-directory", "cq.dead"],
         cwd=project,
-        env=_env(settings),
+        env=fixture_env(project, **settings),
         capture_output=True,
         text=True,
         timeout=120,

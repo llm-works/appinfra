@@ -483,7 +483,7 @@ Each setting has a type, and a value that does not fit it stops make:
 
 | Type | Values | Settings |
 |------|--------|----------|
-| on/off | `true`, `1`, `y`, `yes` or `false`, `0`, `n`, `no`, any case; exported as written, and `check.sh` and Python read it by the same rule | `APPINFRA_DRY_RUN`, `APPINFRA_DEV_CQ_STRICT`, `APPINFRA_DEV_CQ_SPDX`, `APPINFRA_DEV_CHECK_EXAMPLES`, `APPINFRA_YES`, `APPINFRA_NON_INTERACTIVE` |
+| on/off | `true`, `1`, `y`, `yes` or `false`, `0`, `n`, `no`, any case; exported as written, and `check.sh` and Python read it by the same rule | `APPINFRA_DRY_RUN`, `APPINFRA_DEV_CQ_STRICT`, `APPINFRA_DEV_CQ_SPDX`, `APPINFRA_DEV_CHECK_EXAMPLES`, `APPINFRA_DEV_CHECK_INLINE_FAILURES`, `APPINFRA_YES`, `APPINFRA_NON_INTERACTIVE` |
 | mode | `false`, `warn` or `strict`, any case | `APPINFRA_DEV_CQ_DUP`, `APPINFRA_DEV_CQ_DEAD`, `APPINFRA_DEV_TEST_HEALTH` |
 | percent | a number from 0 to 100, e.g. `80` or `95.5` | `APPINFRA_DEV_DOCSTRING_THRESHOLD`, `APPINFRA_PYTEST_COVERAGE_THRESHOLD`, `APPINFRA_DEV_TEST_HEALTH_THRESHOLD` |
 | integer | a whole number, 0 or more | `APPINFRA_PYTEST_HANG_DUMP_SECONDS`, `APPINFRA_DEV_TEST_HEALTH_OUTLIERS` |
@@ -524,6 +524,7 @@ Each setting has a type, and a value that does not fit it stops make:
 | `APPINFRA_DEV_TEST_HEALTH_OUTLIERS` | `3` | Tests of another suite any class may hold, whatever its size, before the Test structure health line reports it |
 | `APPINFRA_DEV_DOCSTRING_THRESHOLD` | `80` | Docstring coverage threshold for `make check` (0 to disable) |
 | `APPINFRA_DEV_CHECK_EXAMPLES` | `false` | Run `examples.check` as a test subcheck of `make check` |
+| `APPINFRA_DEV_CHECK_INLINE_FAILURES` | `false` | Print each failed check's failed tests and first `E` lines (or the end of its output) below the summary in `make check.all` too, as `make check` does; for runs whose `.build/check/` the reader cannot reach |
 | `APPINFRA_DEV_PROJECT_ROOT` | `$(CURDIR)` | Project root for check.sh |
 | `APPINFRA_DEV_INSTALL_EXTRAS` | (empty) | Optional extras for install (e.g., `ui,fastapi`) |
 | `APPINFRA_DEV_MYPY_FLAGS` | (empty) | Extra mypy flags (e.g., `--follow-imports=skip` for large deps) |

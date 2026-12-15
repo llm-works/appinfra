@@ -9,17 +9,13 @@ in its own log, from pytest_exit_warnings; any other check asks pytest for it th
 whose checks have no warnings never starts a pytest run just to read the configuration.
 """
 
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from tests.helpers.check_sh import FIXTURE_WORKERS
-
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
+from tests.helpers.check_sh import fixture_env, run_check
 
 _CONFTEST = '"""Suites."""\n\npytest_plugins = ["appinfra.pytest_suites"]\n'
 _PLAIN_TEST = '"""A test."""\n\n\ndef test_plain():\n    """Passes."""\n'
@@ -45,10 +41,7 @@ def _check(
     args: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run check.sh over a package and one unit test; return the run and the interpreter
-    command lines it ran, recorded by a wrapper given as PYTHON.
-
-    The environment drops the settings a surrounding make check exports.
-    """
+    command lines it ran, recorded by a wrapper given as PYTHON."""
     (project / "pkg").mkdir()
     (project / "pkg" / "__init__.py").write_text('"""A package for the check."""\n')
     (project / "tests" / "unit").mkdir(parents=True)
@@ -65,27 +58,7 @@ def _check(
         f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{calls}"\nexec "{sys.executable}" "$@"\n'
     )
     python.chmod(0o755)
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE", "PYTEST_"))
-    }
-    env |= FIXTURE_WORKERS | {
-        "PYTHON": str(python),
-        "PYTHONPATH": str(REPO),
-        "APPINFRA_DEV_PROJECT_ROOT": str(project),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-        "APPINFRA_PYTEST_COVERAGE_THRESHOLD": "0",
-    }
-    result = subprocess.run(
-        ["bash", str(CHECK_SH), *args],
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_check(project, fixture_env(project, PYTHON=str(python)), *args)
     return result, calls.read_text().splitlines() if calls.exists() else []
 
 

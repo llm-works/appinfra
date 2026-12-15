@@ -73,6 +73,7 @@ PKG_NAME="$(appinfra_setting APPINFRA_DEV_PKG_NAME appinfra package)" || exit 2
 CQ_STRICT="$(appinfra_bool APPINFRA_DEV_CQ_STRICT false)" || exit 2
 CHECK_EXAMPLES="$(appinfra_bool APPINFRA_DEV_CHECK_EXAMPLES false)" || exit 2
 CQ_SPDX="$(appinfra_bool APPINFRA_DEV_CQ_SPDX false)" || exit 2
+INLINE_FAILURES="$(appinfra_bool APPINFRA_DEV_CHECK_INLINE_FAILURES false)" || exit 2
 # Config file and key run_examples.py reads the pg endpoint from; Makefile.dev
 # derives them from Makefile.pg.
 EXAMPLES_PG_CONFIG="${_APPINFRA_DEV_EXAMPLES_PG_CONFIG:-}"
@@ -943,7 +944,9 @@ display_failures() {
         if [ -n "$logfile" ] && [ -f "$logfile" ]; then
             local kept
             kept=$(keep_log "$logfile" "$name") && echo -e "→ Full output: ${UI_YELLOW}${kept}${UI_RESET}"
-            [ "$FAIL_FAST" = true ] && format_log_output "$logfile" "$MAX_INLINE_LINES"
+            if [ "$FAIL_FAST" = true ] || [ "$INLINE_FAILURES" = true ]; then
+                format_log_output "$logfile" "$MAX_INLINE_LINES"
+            fi
         fi
         echo ""
     done < "${STATUS_DIR}/failures"

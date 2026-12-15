@@ -4,15 +4,10 @@
 """check.sh (make check) with bound suites and no run over the whole test tree: test files
 outside the bound directories are still collected, so the suite plugin stops on them."""
 
-import os
 import subprocess
-import sys
 from pathlib import Path
 
-from tests.helpers.check_sh import FIXTURE_WORKERS
-
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
+from tests.helpers.check_sh import fixture_env, run_check
 
 _CONFTEST = 'pytest_plugins = ["appinfra.pytest_suites"]\n'
 _PLAIN = "def test_plain():\n    pass\n"
@@ -21,10 +16,7 @@ _MARKED_UNIT = "import pytest\n\n\n@pytest.mark.unit\ndef test_marked():\n    pa
 
 def _check(project: Path, layout: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """Run check.sh over a package and the given test files, with coverage off and the unit
-    suite bound: no run collects the whole tree.
-
-    The environment drops the settings a surrounding make check exports.
-    """
+    suite bound: no run collects the whole tree."""
     files = {
         "pkg/__init__.py": '"""A package for the check."""\n',
         "tests/conftest.py": _CONFTEST,
@@ -34,28 +26,7 @@ def _check(project: Path, layout: dict[str, str]) -> subprocess.CompletedProcess
         target = project / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(source)
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE", "PYTEST_"))
-    }
-    env |= FIXTURE_WORKERS | {
-        "PYTHON": sys.executable,
-        "PYTHONPATH": str(REPO),
-        "APPINFRA_DEV_PROJECT_ROOT": str(project),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-        "APPINFRA_PYTEST_COVERAGE_THRESHOLD": "0",
-        "APPINFRA_PYTEST_BOUND_SUITES": "unit",
-    }
-    return subprocess.run(
-        ["bash", str(CHECK_SH)],
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    return run_check(project, fixture_env(project, APPINFRA_PYTEST_BOUND_SUITES="unit"))
 
 
 def test_a_bound_suite_test_outside_every_suite_directory_fails_the_check(

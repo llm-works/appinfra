@@ -3,16 +3,11 @@
 
 """check.sh (make check) runs the examples with the pg endpoint of the project's config."""
 
-import os
 import socket
 import subprocess
-import sys
 from pathlib import Path
 
-from tests.helpers.check_sh import FIXTURE_WORKERS
-
-REPO = Path(__file__).resolve().parents[3]
-CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
+from tests.helpers.check_sh import fixture_env, run_check
 
 _CONFTEST = '"""Suites."""\n\npytest_plugins = ["appinfra.pytest_suites"]\n'
 _TEST = '"""A test."""\n\n\ndef test_plain():\n    """Passes."""\n'
@@ -43,34 +38,14 @@ def _project(root: Path, port: int) -> Path:
 
 
 def _check(project: Path, config: Path) -> subprocess.CompletedProcess[str]:
-    """Run check.sh over the project, as make check runs it with examples enabled.
-
-    The environment drops the settings a surrounding make check exports.
-    """
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("INFRA_", "APPINFRA_", "_APPINFRA_", "MAKE", "PYTEST_"))
-    }
-    env |= FIXTURE_WORKERS | {
-        "PYTHON": sys.executable,
-        "PYTHONPATH": str(REPO),
-        "APPINFRA_DEV_PROJECT_ROOT": str(project),
-        "APPINFRA_DEV_PKG_NAME": "pkg",
-        "APPINFRA_DEV_CHECK_EXAMPLES": "true",
-        "APPINFRA_DEV_DOCSTRING_THRESHOLD": "0",
-        "APPINFRA_PYTEST_COVERAGE_THRESHOLD": "0",
-        "_APPINFRA_DEV_EXAMPLES_PG_CONFIG": str(config),
-        "_APPINFRA_DEV_EXAMPLES_PG_KEY": "pgserver",
-    }
-    return subprocess.run(
-        ["bash", str(CHECK_SH)],
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
+    """Run check.sh over the project, as make check runs it with examples enabled."""
+    env = fixture_env(
+        project,
+        APPINFRA_DEV_CHECK_EXAMPLES="true",
+        _APPINFRA_DEV_EXAMPLES_PG_CONFIG=str(config),
+        _APPINFRA_DEV_EXAMPLES_PG_KEY="pgserver",
     )
+    return run_check(project, env)
 
 
 def test_a_config_path_with_a_space_reaches_the_examples(tmp_path: Path) -> None:
