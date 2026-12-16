@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Services in processes of their own, restarted by their Services as their
-policies say, on a runtime without a spawner."""
+"""Services restarted by their Services as their policies say."""
 
 from __future__ import annotations
 
@@ -12,13 +11,26 @@ from collections.abc import Iterator
 import pytest
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, ProcessExitError, Runtime, Target
+from appinfra.runtime import (
+    Chan,
+    ProcessExitError,
+    Runtime,
+    Scheduler,
+    SchedulerPolicy,
+    Target,
+    TaskKind,
+)
 from appinfra.service import Config, NotReadyError, RestartPolicy, Services
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, Crashes, CrashesAlone, Probe
 
 NOW = RestartPolicy(delay=0.0)
 ISOLATED = Target.ISOLATED
+
+
+def workers(rt: Runtime) -> Scheduler:
+    """The runtime's spawner: process workers, for services sent to SCHED."""
+    return Scheduler(rt, SchedulerPolicy(max_workers=2), kind=TaskKind.PROCESS)
 
 
 @pytest.fixture
@@ -28,7 +40,7 @@ def lg() -> Logger:
 
 @pytest.fixture
 def services(lg: Logger) -> Iterator[Services]:
-    with Runtime(lg) as rt:
+    with Runtime(lg, spawner=workers) as rt:
         services = Services.start(rt, Config(target=Target.LOCAL, stop_timeout=DUE))
         yield services
         assert services.cancel().join(DUE)
@@ -110,12 +122,12 @@ LOCAL = Target.LOCAL
 ALWAYS = RestartPolicy(on="always", delay=0.0)
 
 
-@pytest.mark.parametrize("target", [LOCAL, ISOLATED])
+@pytest.mark.parametrize("target", [LOCAL, ISOLATED, Target.SCHED])
 def test_a_run_cancelled_on_its_own_is_not_restarted(
     services: Services, lg: Logger, steps: Chan[int], go: Chan[str], target: Target
 ) -> None:
     # It returns at its stop, as a polling service does: a stop all the same;
-    # in a process of its own, its telling so comes before its end too
+    # in a worker or a process of its own, its telling so comes before its end too
     first = services.spawn(Crashes(lg, "api", steps, go), target=target, restart=ALWAYS)
     go.send("ready")
     first.wait_ready(DUE)
@@ -180,3 +192,14 @@ def test_a_setup_failing_once_stopped_is_not_restarted(
     assert told.recv(timeout=DUE) == "setup"
     assert first.cancel().join(DUE)  # its setup() fails on the stop
     assert services.current("api", after=first, timeout=DUE) is None
+
+
+def test_a_lookup_given_up_on_leaves_the_services_answering(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    first = services.spawn(Crashes(lg, "api", steps, go), target=LOCAL, restart=ALWAYS)
+    go.send("ready")
+    first.wait_ready(DUE)
+    with pytest.raises(TimeoutError):  # no run after it yet: it is forgotten
+        services.current("api", after=first, timeout=0)
+    assert services.current("api", timeout=DUE) is first

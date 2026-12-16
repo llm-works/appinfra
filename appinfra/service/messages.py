@@ -91,6 +91,14 @@ class Remove:
     reply: ChanReply[Task | None]
 
 
+@dataclass(frozen=True)
+class Forget:
+    """Drops the lookup of *name* answered on *reply*: its caller gave up."""
+
+    name: str
+    reply: ChanReply[Task | None]
+
+
 # What the manager is told: by a spawn, by a service's run, by a lookup and
 # by a removal
-Message = Spawned | Started | Ready | Stopped | Current | Remove
+Message = Spawned | Started | Ready | Stopped | Current | Forget | Remove

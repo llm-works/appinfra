@@ -27,8 +27,8 @@ from appinfra.service import (
 )
 from appinfra.service.book import Book
 from appinfra.service.manager import _serve, manage
-from appinfra.service.messages import Current, Message, Remove
-from tests.helpers.book import FakeScope, ready, spawn, stub
+from appinfra.service.messages import Current, Forget, Message, Remove
+from tests.helpers.book import FakeScope, ready, respawn, spawn, stub
 
 ONCE = RestartPolicy(delay=1.0, max_restarts=1)
 NOW = RestartPolicy(delay=0.0)
@@ -189,6 +189,22 @@ class TestDependents:
         book.ended(fail(scope, 1, RuntimeError()))
         assert isinstance(api.refusal, DependencyError)
 
+    def test_one_held_through_a_backoff_is_not_logged_as_waiting(
+        self, scope: FakeScope
+    ) -> None:
+        lg = MagicMock()
+        book = Book(lg, scope, start_timeout=10.0, respawn=respawn(scope))  # type: ignore[arg-type]
+        later = RestartPolicy(delay=60.0, max_delay=60.0)
+        spawn(book, scope, 1, name="svc", restart=later)
+        spawn(book, scope, 2, name="api", depends_on=("svc",))
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(5.0)
+        book.expire(10.0)  # past api's deadline, svc's restart due at 65
+        assert all(
+            c.args[0] != "service waiting on services not started"
+            for c in lg.warning.call_args_list
+        )
+
 
 class TestLookup:
     def test_the_run_after_one_comes_once_it_is_restarted(
@@ -211,6 +227,17 @@ class TestLookup:
         waiting = lookup(book, after=1)
         book.ended(fail(scope, 1, RuntimeError()))
         assert waiting.wait(0) is None
+
+    def test_a_lookup_given_up_on_is_forgotten(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1)
+        reply: ChanReply[Any] = ChanReply()
+        book.current(Current("svc", 1, reply))
+        book.forget(Forget("svc", reply))  # its caller timed out
+        book.ended(fail(scope, 1, RuntimeError()))
+        with pytest.raises(TimeoutError):
+            reply.wait(0)  # dropped, not answered
 
     def test_the_stop_answers_those_waiting_on_a_restart(
         self, book: Book, scope: FakeScope
@@ -371,6 +398,25 @@ class TestCount:
         book.ended(fail(scope, 2, RuntimeError()))
         book.expire(2.0)
         assert len(scope.respawned) == 2
+
+    def test_a_name_spawned_again_before_its_old_end_counts_from_0(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        once = RestartPolicy(delay=0.0, max_restarts=1)
+        spawn(book, scope, 1, restart=once)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        ((old, _),) = scope.respawned
+        old_end = fail(scope, old, None)  # cancelled, its end yet to come here
+        thrice = RestartPolicy(delay=0.0, max_restarts=3)
+        spawn(book, scope, 2, restart=thrice)
+        book.ended(old_end)
+        task_id = 2
+        for n in range(1, 5):  # 3 restarted, the 4th given up on
+            book.ended(fail(scope, task_id, RuntimeError()))
+            book.expire(float(n))
+            task_id, _ = scope.respawned[-1]
+        assert len(scope.respawned) == 1 + 3
 
     def test_a_factory_making_no_service_is_refused(
         self, book: Book, scope: FakeScope

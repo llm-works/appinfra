@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from typing import TypeVar
@@ -17,6 +18,7 @@ from ..runtime import (
     Promise,
     Scope,
     Spawner,
+    StoppedError,
     StopSignal,
     Target,
     Task,
@@ -27,7 +29,7 @@ from .base import Service
 from .config import Config
 from .errors import NotReadyError
 from .manager import manage
-from .messages import Current, Launch, Message, Readiness, Remove, Spawned
+from .messages import Current, Forget, Launch, Message, Readiness, Remove, Spawned
 from .restart import RestartPolicy
 from .task import ServiceTask, spawn
 
@@ -96,7 +98,7 @@ class Services(Task):
 
     def remove(self, name: str, *, timeout: float | None = None) -> ServiceTask | None:
         """End service *name* for good; the run cancelled, to join, or None."""
-        return self._ask(lambda r: Remove(name, r), timeout, None)
+        return self._ask(name, lambda r: Remove(name, r), timeout, None)
 
     def current(
         self,
@@ -109,7 +111,7 @@ class Services(Task):
         """The run of *name*, or the one after *after*, once spawned; None if
         none will be."""
         after_id = None if after is None else after.id
-        return self._ask(lambda r: Current(name, after_id, r), timeout, stop)
+        return self._ask(name, lambda r: Current(name, after_id, r), timeout, stop)
 
     def wait_ready(
         self, name: str, timeout: float | None = None, *, stop: StopSignal | None = None
@@ -137,15 +139,28 @@ class Services(Task):
 
     def _ask(
         self,
+        name: str,
         make: Callable[[ChanReply[Task | None]], Message],
         timeout: float | None,
         stop: StopSignal | None,
     ) -> ServiceTask | None:
-        """The manager's answer to what *make* makes; None once it has stopped."""
+        """The manager's answer to what *make* makes about *name*; None once
+        it has stopped."""
+        replies: list[ChanReply[Task | None]] = []
+
+        def made(reply: ChanReply[Task | None]) -> Message:
+            replies.append(reply)
+            return make(reply)
+
         try:
-            task: Task | None = self._inbox.call(make, timeout, stop=stop)
+            task: Task | None = self._inbox.call(made, timeout, stop=stop)
         except ChanClosedError:
             return None
+        except (TimeoutError, StoppedError):
+            # Given up on: the manager drops what it holds for the answer
+            with contextlib.suppress(ChanClosedError):
+                self._inbox.post(Forget(name, replies[0]))
+            raise
         assert task is None or isinstance(task, ServiceTask), "of the services"
         return task
 

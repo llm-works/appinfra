@@ -64,26 +64,28 @@ def _steps(policy: RestartPolicy) -> int:
     return math.ceil(math.log(policy.max_delay / policy.delay, policy.backoff)) + 1
 
 
-def _kept(policy: RestartPolicy) -> int:
-    """Restart times a count keeps under *policy*: to its limit, else its steps."""
+def counter(policy: RestartPolicy) -> deque[float]:
+    """An empty count of restarts under *policy*: the times of as many as it needs."""
     limit = policy.max_restarts
-    return _steps(policy) if limit is None else limit
+    return deque(maxlen=_steps(policy) if limit is None else limit)
 
 
 class Restarts(Generic[P]):
-    """A Services' restarts by name, each with its payload: counted, wanted,
+    """A Services' restarts by name, each with its count and payload: wanted,
     and when each is due."""
 
     def __init__(self) -> None:
-        self._counted: dict[str, deque[float]] = {}  # per name, when each was
-        # Due once schedule() times it: the policy and payload of each
-        self._wanted: dict[str, tuple[RestartPolicy, P]] = {}
+        # Due once schedule() times it: the policy, count and payload of each
+        self._wanted: dict[str, tuple[RestartPolicy, deque[float], P]] = {}
         self._due: list[tuple[float, str]] = []  # a heap of (time, name)
-        self._at: dict[str, tuple[float, P]] = {}  # each timed: when, its payload
+        self._at: dict[str, tuple[float, deque[float], P]] = {}  # each timed
 
-    def want(self, name: str, policy: RestartPolicy, payload: P) -> None:
-        """A run of *name* ended and *policy* restarts it: schedule() times it."""
-        self._wanted[name] = (policy, payload)
+    def want(
+        self, name: str, policy: RestartPolicy, counted: deque[float], payload: P
+    ) -> None:
+        """A run of *name* ended and *policy* restarts it, *counted* the
+        restarts before it: schedule() times it."""
+        self._wanted[name] = (policy, counted, payload)
 
     def pending(self, name: str) -> bool:
         """True if a restart of *name* is wanted or due."""
@@ -92,32 +94,30 @@ class Restarts(Generic[P]):
     def schedule(self, now: float) -> list[tuple[str, P]]:
         """Count and time each restart wanted; those the limit refused."""
         refused = []
-        for name, (policy, payload) in self._wanted.items():
-            counted = self._counted.setdefault(name, deque(maxlen=_kept(policy)))
+        for name, (policy, counted, payload) in self._wanted.items():
             if policy.window is not None:
                 while counted and counted[0] <= now - policy.window:
                     counted.popleft()
             limit = policy.max_restarts
             if limit is not None and len(counted) >= limit:
-                del self._counted[name]  # given up: a later spawn counts from 0
                 refused.append((name, payload))
                 continue
             counted.append(now)
             at = now + policy.delay_of(len(counted))
-            self._at[name] = (at, payload)
+            self._at[name] = (at, counted, payload)
             heapq.heappush(self._due, (at, name))
         self._wanted.clear()
         return refused
 
-    def due(self, now: float) -> list[tuple[str, P]]:
-        """Take the restarts due at *now*, with their payloads."""
+    def due(self, now: float) -> list[tuple[str, deque[float], P]]:
+        """Take the restarts due at *now*, with their counts and payloads."""
         taken = []
         while self._due and self._due[0][0] <= now:
             at, name = heapq.heappop(self._due)
             entry = self._at.get(name)
             if entry is not None and entry[0] == at:
                 del self._at[name]
-                taken.append((name, entry[1]))
+                taken.append((name, entry[1], entry[2]))
         return taken
 
     def next_due(self) -> float | None:
@@ -131,29 +131,18 @@ class Restarts(Generic[P]):
         return None
 
     def drop(self, name: str) -> P | None:
-        """Restart *name* no more, and forget its count; its payload, if pending."""
-        self._counted.pop(name, None)
+        """Restart *name* no more; its payload, if one was pending."""
         wanted = self._wanted.pop(name, None)
         at = self._at.pop(name, None)  # its heap entry is skipped from now on
         if wanted is not None:
-            return wanted[1]
-        return None if at is None else at[1]
-
-    def forget(self, name: str) -> None:
-        """No restart follows the last run of *name*: a later spawn counts from 0."""
-        self._counted.pop(name, None)
-
-    def ready(self, name: str, policy: RestartPolicy) -> None:
-        """A run of *name* is ready: restarts in a row count from 0 again."""
-        if policy.window is None:
-            self._counted.pop(name, None)
+            return wanted[2]
+        return None if at is None else at[2]
 
     def cancel(self) -> list[tuple[str, P]]:
         """Restart none of those wanted or due; their payloads, by name."""
-        taken = [(name, payload) for name, (_, payload) in self._wanted.items()]
-        taken += [(name, payload) for name, (_, payload) in self._at.items()]
+        taken = [(name, entry[2]) for name, entry in self._wanted.items()]
+        taken += [(name, entry[2]) for name, entry in self._at.items()]
         self._wanted.clear()
         self._at.clear()
         self._due.clear()
-        self._counted.clear()
         return taken

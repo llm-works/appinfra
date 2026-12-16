@@ -293,16 +293,20 @@ services.remove("api")  # ended for good: not restarted
 ```
 
 The task `spawn()` returns is the first run's: its `wait_ready()` raises once that run ends.
-`services.wait_ready(name)` follows the service through its restarts. `services.current(name)`
-waits while a restart is due, and with `after` while that run is still running: give it a
-`timeout`. Both take `stop`, as `ServiceTask.wait_ready()` does.
+`services.wait_ready(name)` follows the service through its restarts. A name not spawned, or
+given up on, raises `NotReadyError` at once, as after the `Services` has stopped: `depends_on`
+waits for a name not yet spawned, `wait_ready(name)` does not. `services.current(name)` waits
+while a restart is due, and with `after` while that run is still running: give it a `timeout`.
+Both take `stop`, as `ServiceTask.wait_ready()` does.
 
 A restart runs the same service object again, unless `spawn()` was given a factory: then each
 restart calls it for a new one, which must have the same name. Either way, what one run needs
-belongs in `setup()` and `finalize()`, not in `__init__`, so each run starts clean. `spawn()`
-calls the factory once for the first run, and an error from it is raised there. For each restart
-the manager calls it on its own thread, so it only builds the object and leaves connecting to
-`setup()`; one that raises counts as a failed restart.
+belongs in `setup()` and `finalize()`, not in `__init__`, so each run starts clean: without a
+factory, a run in a worker or a process of its own starts from the object as spawned, one on
+`LOCAL` from where the last run left it. `spawn()` calls the factory once for the first run, and
+an error from it is raised there. For each restart the manager calls it on its own thread, so it
+only builds the object and leaves connecting to `setup()`; one that raises counts as a failed
+restart.
 
 ```python
 services.spawn(lambda: Api(lg), restart=RestartPolicy())  # a new Api for each run

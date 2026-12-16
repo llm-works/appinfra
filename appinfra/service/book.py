@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import graphlib
 import heapq
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,7 @@ from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
 from .messages import (
     READY,
     Current,
+    Forget,
     Launch,
     Readiness,
     Ready,
@@ -36,7 +38,7 @@ from .messages import (
     Stopped,
     TimedOut,
 )
-from .restart import RestartPolicy, Restarts
+from .restart import RestartPolicy, Restarts, counter
 
 # Spawns a service's next run, as Services.spawn() does: its Spawned
 Respawn = Callable[[Launch], Spawned]
@@ -59,6 +61,8 @@ class _Run:
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
     stopped: bool = False  # it ended with its stop set: never restarted
+    # The restarts counted before it, passed on from run to run of one spawn
+    counted: deque[float] | None = None
 
 
 class Book:
@@ -134,8 +138,8 @@ class Book:
             return
         run.ready = READY  # its own is the handle's to keep, not the book's
         policy = run.launch.restart
-        if policy is not None:
-            self._restarts.ready(run.name, policy)
+        if policy is not None and policy.window is None:
+            run.counted = None  # restarts in a row count from 0 again
         if not self._is_ready(run.name):
             return
         for task_id in list(self._waiting.get(run.name, ())):
@@ -160,7 +164,8 @@ class Book:
             del self._names[run.name]
             policy = self._restart_policy(run, done.error)
             if policy is not None:
-                self._restarts.want(run.name, policy, (run.launch, done.error))
+                counted = counter(policy) if run.counted is None else run.counted
+                self._restarts.want(run.name, policy, counted, (run.launch, done.error))
                 self._answer(run.name)
             else:
                 self._give_up(run.name, done.error)
@@ -190,6 +195,15 @@ class Book:
         """Answer *msg*, at once or once its next run is spawned or none will be."""
         self._lookups.setdefault(msg.name, []).append((msg.after, msg.reply))
         self._answer(msg.name)
+
+    def forget(self, msg: Forget) -> None:
+        """Drop the lookup of *msg*, its caller gone."""
+        waiting = self._lookups.get(msg.name, [])
+        left = [entry for entry in waiting if entry[1] is not msg.reply]
+        if left:
+            self._lookups[msg.name] = left
+        else:
+            self._lookups.pop(msg.name, None)
 
     def stop_restarts(self) -> None:
         """Restart nothing from now on; those waiting on a restart fail."""
@@ -224,8 +238,8 @@ class Book:
     def _restart(self, now: float) -> float | None:
         """Schedule each restart wanted, spawn each due; the next due, if any."""
         self._schedule(now)
-        for name, (launch, error) in self._restarts.due(now):
-            self._run_again(name, launch, error, now)
+        for name, counted, (launch, error) in self._restarts.due(now):
+            self._run_again(name, counted, launch, error, now)
         self._schedule(now)  # those a factory failed, counted as failed runs
         return self._restarts.next_due()
 
@@ -238,7 +252,12 @@ class Book:
             self._give_up(name, error)
 
     def _run_again(
-        self, name: str, launch: Launch, error: BaseException | None, now: float
+        self,
+        name: str,
+        counted: deque[float],
+        launch: Launch,
+        error: BaseException | None,
+        now: float,
     ) -> None:
         """Spawn the next run of *name* from *launch*, its restart due."""
         try:
@@ -248,7 +267,7 @@ class Book:
                 "service factory failed", extra={"service": name, "exception": e}
             )
             assert launch.restart is not None, "restarted by its policy"
-            self._restarts.want(name, launch.restart, (launch, e))
+            self._restarts.want(name, launch.restart, counted, (launch, e))
             return
         made = getattr(launch.service, "name", None)  # a factory's, unchecked
         if made != name:
@@ -258,28 +277,35 @@ class Book:
             )
             self._give_up(name, error)
             return
-        self._spawn_again(name, launch, error, now)
+        self._spawn_again(name, counted, launch, error, now)
 
     def _spawn_again(
-        self, name: str, launch: Launch, error: BaseException | None, now: float
+        self,
+        name: str,
+        counted: deque[float],
+        launch: Launch,
+        error: BaseException | None,
+        now: float,
     ) -> None:
-        """Spawn the next run of *name* from *launch*; give up if refused."""
+        """Spawn the next run of *name* from *launch*, *counted* passed on to
+        it; give up if refused."""
         try:
             msg = self._respawn(launch)
-        except Exception as e:  # the Services is closing
+        # The Services is closing, or a factory's object cannot run
+        except Exception as e:
             self._lg.warning(
                 "service not restarted", extra={"service": name, "exception": e}
             )
             self._give_up(name, e)
             return
         if self.spawned(msg, now):
+            self._runs[msg.task_id].counted = counted
             self._lg.info("service restarted", extra={"service": name})
         else:
             self._give_up(name, error)
 
     def _give_up(self, name: str, error: BaseException | None) -> None:
         """No run of *name* follows: fail those waiting, by *error*, and answer."""
-        self._restarts.forget(name)
         self._fail_waiting(name, error)
         self._answer(name)
 
@@ -372,12 +398,13 @@ class Book:
         return None
 
     def _not_started(self, name: str) -> bool:
-        """True if no run holds *name*, or its run was let go and has not started."""
+        """True if no run holds *name* nor a restart of it is due, or its run
+        was let go and has not started."""
         # One started has its own deadline, and its end fails those waiting;
         # one held is logged for what it waits on itself
         holder = self._names.get(name)
         if holder is None:
-            return True
+            return not self._restarts.pending(name)
         run = self._runs[holder]
         return run.go is None and not run.started
 

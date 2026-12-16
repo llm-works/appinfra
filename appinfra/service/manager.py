@@ -22,7 +22,7 @@ from ..runtime import (
 )
 from .book import Book, Respawn
 from .config import Config
-from .messages import Current, Message, Remove, Spawned, Started, Stopped
+from .messages import Current, Forget, Message, Remove, Spawned, Started, Stopped
 from .stop import stop_all
 
 
@@ -92,6 +92,8 @@ def _take_message(book: Book, msg: Message, now: float) -> None:
         book.started(msg, now)
     elif isinstance(msg, Current):
         book.current(msg)
+    elif isinstance(msg, Forget):
+        book.forget(msg)
     elif isinstance(msg, Remove):
         book.remove(msg)
     elif isinstance(msg, Stopped):
