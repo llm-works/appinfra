@@ -27,6 +27,8 @@ For API stability guarantees and deprecation policy, see
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises
   `TypeError`.
+- `IPCConfig.reply_capacity` (`with_reply_capacity()`): the capacity of a FastAPI IPC reply
+  Chan, 64 by default (it was 1); `None` makes it unbounded, so the main process can `post()`.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.

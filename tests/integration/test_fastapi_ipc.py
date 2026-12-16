@@ -98,6 +98,13 @@ def _spell(data: str, reply: Chan[str]) -> None:
     reply.close()  # ends the route's stream
 
 
+def _spell_posted(data: str, reply: Chan[str]) -> None:
+    """_spell() waiting for nothing: its reply Chan is unbounded."""
+    for letter in data:
+        reply.post(letter)
+    reply.close()  # arrives after the posts before it
+
+
 class _Serving:
     """The parent's side on a thread: every request handed to *answer* with
     its reply Chan, until the requests Chan is closed."""
@@ -167,6 +174,19 @@ class TestSubmit:
             resp = _get(server, "/stream/abc")
             assert resp.status_code == 200, resp.text
             assert resp.json() == {"values": ["a", "b", "c"]}
+        finally:
+            server.stop(timeout=5.0)
+            serving.close()
+
+    def test_a_stream_of_posts_ends_after_its_last_value(self, rt: Runtime) -> None:
+        """The close the parent posts after its values does not overtake them."""
+        server = _start(rt, reply_capacity=None)
+        serving = _Serving(server.requests, _spell_posted)
+        data = "abcdefghij" * 50
+        try:
+            resp = _get(server, f"/stream/{data}")
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"values": list(data)}
         finally:
             server.stop(timeout=5.0)
             serving.close()

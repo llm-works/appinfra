@@ -22,8 +22,12 @@ class IPCConfig:
             the capacity of the server's requests Chan.
         enable_health_reporting: Include IPC status in health endpoint
             (default: True). Reports pending_count and is_healthy status.
+        reply_capacity: Capacity of each request's reply Chan (default: 64;
+            None = unbounded, so the main process can post() replies). Values
+            the route has not read yet wait there, up to this many per request.
     """
 
     response_timeout: float = 60.0
     max_pending: int = 100
     enable_health_reporting: bool = True
+    reply_capacity: int | None = 64

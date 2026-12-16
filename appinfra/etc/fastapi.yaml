@@ -53,6 +53,7 @@ ipc:
   response_timeout: 60.0       # Default timeout waiting for response from main process
   max_pending: 100             # Max requests in flight before rejection; also the requests Chan's capacity
   enable_health_reporting: true  # Include IPC status in /_health endpoint
+  reply_capacity: 64           # Unread values each reply Chan holds; null = unbounded, for post()
 
 # Usage Examples
 # ==============

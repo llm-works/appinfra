@@ -199,6 +199,7 @@ server = (
     # IPC tuning
     .with_response_timeout(30.0)  # Per-request timeout
     .with_max_pending(200)  # Max concurrent requests; the requests Chan's capacity
+    .with_reply_capacity(64)  # Unread values a reply Chan holds; None = unbounded
     .with_health_reporting(True)  # Include IPC in health endpoint
     # Or bulk config
     .with_config(IPCConfig(...))
@@ -638,6 +639,23 @@ async def stream_handler(request: Request):
     return StreamingResponse(generate())
 ```
 
+### Reply Capacity
+
+Each reply Chan holds up to `IPCConfig.reply_capacity` values (64 by default) that its route has
+not read yet. The reply Chan lives in the subprocess, so the main process holds a proxy of it: every
+`send()` waits for the subprocess's answer, and also for room once the route falls that far behind.
+A main process that must not wait for a slow client sends with `timeout=0`, and handles
+`TimeoutError`: keep the value for later, or give up on the stream. With `reply_capacity=None`
+the reply Chan is unbounded, and the main process can `post()` values without waiting at all; a
+client that stops reading then leaves the values it has not read in the subprocess's memory, as
+many as the main process sends.
+
+Memory: a stalled client holds up to `reply_capacity` values; at most `max_pending` requests are
+in flight, so the bound across all of them is `reply_capacity × max_pending` values.
+
+Values the main process sends or posts on a reply Chan before it closes the reply Chan reach the
+route before the close, so the stream ends after its last value.
+
 ## IPC Pattern Guide
 
 Complete guide to implementing the subprocess IPC pattern.
@@ -853,6 +871,7 @@ config = IPCConfig(
     response_timeout=60.0,  # Default request timeout
     max_pending=100,  # Max pending requests; the requests Chan's capacity
     enable_health_reporting=True,  # IPC status in health endpoint
+    reply_capacity=64,  # Unread values a reply Chan holds; None = unbounded
 )
 ```
 
