@@ -3,9 +3,11 @@
 
 """
 Measure what a runtime task costs, for each kind of task: on the event loop
-(loop), on a thread of its own, and in a process of its own.
+(loop), on a thread of its own, and in a process of its own; and what a value
+costs to send to a Chan homed in another process.
 """
 
+from .link import LinkRates, Stream, link_rates
 from .loop import (
     loop_cost,
     loop_latencies,
@@ -46,13 +48,16 @@ from .thread import (
 __all__ = [
     "Arrivals",
     "Latencies",
+    "LinkRates",
     "ProcessCost",
+    "Stream",
     "TaskCost",
     "ThreadArrivals",
     "astart_stamp",
     "bytes_per",
     "cancel_all",
     "check_count",
+    "link_rates",
     "loop_cost",
     "loop_latencies",
     "loop_rates",

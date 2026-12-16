@@ -11,7 +11,9 @@ thread of their own, and async on Scheduler workers. For each, the net memory co
 (and for loop tasks, threads and async services on the loop, the part without
 appinfra and appinfra's), the rate they start and stop, alone and by one stop of a
 runtime, or a Services, of their own, and the request/reply rate between two of them
-over Chans. See appinfra.runtime.bench and appinfra.service.bench.
+over Chans. Last, what a value costs to send to a Chan homed in another process,
+next to a multiprocessing.Queue. See appinfra.runtime.bench and
+appinfra.service.bench.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ from appinfra.runtime import (  # noqa: E402
 )
 from appinfra.runtime.bench import (  # noqa: E402
     Latencies,
+    link_rates,
     loop_cost,
     loop_latencies,
     loop_rates,
@@ -176,6 +179,7 @@ class Bench(App):
         sizes |= {
             "sync": (a.threads, a.count),
             "sched": (_sched_size(a.services), a.count),
+            "link": (a.count, a.count),
         }
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
         self.lg.info(
@@ -195,6 +199,7 @@ class Bench(App):
         self.lg.info("done")
         columns = {kind: _column(kind, sizes, results) for kind in _KINDS}
         _report(a.count, columns)
+        _report_link(a.count, results["link rates"])
         return 0
 
 
@@ -313,6 +318,24 @@ def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
     return {"net": cost.resident if cost.private is None else cost.private}
 
 
+def _link(lg: Logger, n: int, trips: int) -> JobResult:
+    """What *n* values cost to send to a child: each way's seconds per value at
+    the sender and values per second delivered, and the round trip floor."""
+    rates = _on_runtime(lg, link_rates, n)
+    fields: JobResult = {"floor": rates.floor}
+    for way in _LINK_WAYS:
+        stream = getattr(rates, way)
+        fields |= {f"{way} sender": stream.sender, f"{way} delivered": stream.delivered}
+    return fields
+
+
+# The ways a value is sent to another process, as (LinkRates field, row label)
+_LINK_WAYS = {
+    "queue": "multiprocessing.Queue",
+    "post": "Chan.post()",
+    "send": "Chan.send()",
+}
+
 # The measurements by name, the longest first, so the short ones fill in
 # around them instead of the long ones starting last
 _JOBS: dict[str, Job] = {
@@ -321,6 +344,7 @@ _JOBS: dict[str, Job] = {
     "process rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
+    "link rates": _link,
     "async latency": lambda lg, n, _: _service_latency(
         lg, Stamp, _on_runtime, Target.LOCAL
     ),
@@ -381,7 +405,7 @@ def _job(name: str, count: int, trips: int) -> JobResult:
     """In a process task's child: run the measurement *name*, logging through
     the task's logger, whose records the bench's handlers emit."""
     lg = this_task().lg
-    if name.startswith("process"):
+    if name.startswith(("process", "link")):
         # The fork server starts with this process's first process task: a
         # cost paid once, not by every task, so not in what is measured
         with Runtime(lg) as rt:
@@ -517,6 +541,31 @@ def _report(trips: int, columns: dict[str, _Column]) -> None:
     print()
     for label, note in _NOTES:
         print(f"  {label:<16}{note}")
+
+
+def _report_link(count: int, link: JobResult) -> None:
+    """Print what a value cost to send to a child, each way, and the round
+    trip of a send() next to the least one costs."""
+    print(f"\nLink: {count:,} values of 200 B from one process to another\n")
+    print(f"  {'':<24}{'sender, per value':>20}{'delivered':>15}")
+    for way, label in _LINK_WAYS.items():
+        sender = _micros(link[f"{way} sender"])
+        delivered = _cell(_number(link[f"{way} delivered"]), "/s")
+        print(f"  {label:<24}{sender:>20}{delivered:>15}")
+    print(f"\n  {'round trip, least':<24}{_micros(link['floor']):>20}")
+    print("  least: a pickled ping-pong over a socket pair, both ends blocking")
+    print("  Chan.send() is a round trip per value: its sender column is one\n")
+
+
+def _micros(value: float | Latencies | None) -> str:
+    """Seconds as microseconds to a tenth: delta_str() rounds them to whole ones."""
+    seconds = _number(value)
+    return "—" if seconds is None else f"{seconds * 1e6:,.1f}μs"
+
+
+def _number(value: float | Latencies | None) -> float | None:
+    """A job's field that is a number, as one."""
+    return None if value is None or isinstance(value, Latencies) else float(value)
 
 
 app = (
