@@ -293,11 +293,12 @@ services.remove("api")  # ended for good: not restarted
 ```
 
 The task `spawn()` returns is the first run's: its `wait_ready()` raises once that run ends.
-`services.wait_ready(name)` follows the service through its restarts. A name not spawned, or
-given up on, raises `NotReadyError` at once, as after the `Services` has stopped: `depends_on`
-waits for a name not yet spawned, `wait_ready(name)` does not. `services.current(name)` waits
-while a restart is due, and with `after` while that run is still running: give it a `timeout`.
-Both take `stop`, as `ServiceTask.wait_ready()` does.
+`services.wait_ready(name)` follows the service through its restarts. A name that no run holds
+and no restart will follow (not spawned, ended for good, removed or given up on) raises
+`NotReadyError` at once, as after the `Services` has stopped: `depends_on` waits for a name not
+yet spawned, `wait_ready(name)` does not. `services.current(name)` waits while a restart is due,
+and with `after` while that run is still running: give it a `timeout`. Both take `stop`, as
+`ServiceTask.wait_ready()` does.
 
 A restart runs the same service object again, unless `spawn()` was given a factory: then each
 restart calls it for a new one, which must have the same name. Either way, what one run needs

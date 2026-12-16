@@ -192,14 +192,3 @@ def test_a_setup_failing_once_stopped_is_not_restarted(
     assert told.recv(timeout=DUE) == "setup"
     assert first.cancel().join(DUE)  # its setup() fails on the stop
     assert services.current("api", after=first, timeout=DUE) is None
-
-
-def test_a_lookup_given_up_on_leaves_the_services_answering(
-    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
-) -> None:
-    first = services.spawn(Crashes(lg, "api", steps, go), target=LOCAL, restart=ALWAYS)
-    go.send("ready")
-    first.wait_ready(DUE)
-    with pytest.raises(TimeoutError):  # no run after it yet: it is forgotten
-        services.current("api", after=first, timeout=0)
-    assert services.current("api", timeout=DUE) is first

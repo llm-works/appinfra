@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -24,6 +25,7 @@ from appinfra.service import (
     DuplicateServiceError,
     RestartPolicy,
     Service,
+    Services,
 )
 from appinfra.service.book import Book
 from appinfra.service.manager import _serve, manage
@@ -238,6 +240,16 @@ class TestLookup:
         book.ended(fail(scope, 1, RuntimeError()))
         with pytest.raises(TimeoutError):
             reply.wait(0)  # dropped, not answered
+
+    def test_a_lookup_given_up_on_tells_the_manager(self) -> None:
+        inbox: Chan[Message] = Chan(None)
+        services = cast(Services, SimpleNamespace(_inbox=inbox))
+        with pytest.raises(TimeoutError):
+            Services._ask(services, "svc", lambda r: Current("svc", 1, r), 0, None)
+        asked = inbox.recv(timeout=0)
+        forget = inbox.recv(timeout=0)
+        assert isinstance(asked, Current) and isinstance(forget, Forget)
+        assert forget.reply is asked.reply
 
     def test_the_stop_answers_those_waiting_on_a_restart(
         self, book: Book, scope: FakeScope
