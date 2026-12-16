@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A subprocess-mode server's IPC: its routes submit to the parent over
-server.requests, a process Chan homed here, each request with the Chan its
-reply comes back on."""
+"""A subprocess-mode server's IPC: its routes submit to the parent, which
+takes each request from server.inbox and replies by its key."""
 
 from __future__ import annotations
 
@@ -16,8 +15,7 @@ import pytest
 import requests
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, Runtime
-from appinfra.runtime.chan import ClosedError
+from appinfra.runtime import Runtime
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 from tests.helpers.wait import wait_until
@@ -36,16 +34,15 @@ if not _fastapi_available():
     pytest.skip("FastAPI not available (may be shadowed)", allow_module_level=True)
 
 from starlette.requests import Request  # noqa: E402  # after the skip: FastAPI's
-from starlette.responses import StreamingResponse  # noqa: E402
 
-from tests.helpers.runtime import local_config
+from appinfra.app.fastapi import IPCStreamingResponse  # noqa: E402
+from appinfra.app.fastapi.runtime.inbox import Inbox  # noqa: E402
+from tests.helpers.runtime import local_config  # noqa: E402
 
 NAME = "test-ipc"
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 10.0
-
-Requests = Chan[tuple[str, Chan[str]]]
 
 
 # The child runs these by name: module level, as the spawn method needs
@@ -65,10 +62,10 @@ async def _stream_handler(data: str, request: Request) -> dict[str, Any]:
     return {"values": [value async for value in ipc.stream(data, timeout=DUE)]}
 
 
-async def _live_handler(data: str, request: Request) -> StreamingResponse:
+async def _live_handler(data: str, request: Request) -> IPCStreamingResponse:
     """Sends each value the parent replies with as it comes."""
     ipc = request.app.state.ipc_channel
-    return StreamingResponse(ipc.stream(data, timeout=DUE))
+    return IPCStreamingResponse(ipc.stream(data, timeout=DUE))
 
 
 async def _failing_handler(data: str, request: Request) -> dict[str, Any]:
@@ -96,36 +93,32 @@ def rt() -> Iterator[Runtime]:
     runtime.shutdown(timeout=10.0)
 
 
-def _echo(data: str, reply: Chan[str]) -> None:
-    reply.send(f"processed:{data}", timeout=DUE)
+Answer = Callable[[Inbox, Any, str], None]
 
 
-def _spell(data: str, reply: Chan[str]) -> None:
-    for letter in data:
-        reply.send(letter, timeout=DUE)
-    reply.close()  # ends the route's stream
+def _echo(inbox: Inbox, key: Any, data: str) -> None:
+    inbox.reply(key, f"processed:{data}")
 
 
-def _spell_posted(data: str, reply: Chan[str]) -> None:
-    """_spell() waiting for nothing: its reply Chan is unbounded."""
-    for letter in data:
-        reply.post(letter)
-    reply.close()  # arrives after the posts before it
+def _spell(inbox: Inbox, key: Any, data: str) -> None:
+    """Each letter a value; the last ends the route's stream."""
+    for at, letter in enumerate(data):
+        inbox.reply(key, letter, final=at == len(data) - 1)
 
 
 class _Serving:
-    """The parent's side on a thread: every request handed to *answer* with
-    its reply Chan, until the requests Chan is closed."""
+    """The parent's side on a thread: every request handed to *answer*,
+    until the inbox is closed."""
 
-    def __init__(self, inbox: Requests, answer: Callable[[str, Chan[str]], None]):
+    def __init__(self, inbox: Inbox, answer: Answer):
         self._inbox = inbox
         self._answer = answer
         self._thread = threading.Thread(target=self._run)
         self._thread.start()
 
     def _run(self) -> None:
-        for data, reply in self._inbox:
-            self._answer(data, reply)
+        for key, data in self._inbox:
+            self._answer(self._inbox, key, data)
 
     def close(self) -> None:
         self._inbox.close()
@@ -167,7 +160,7 @@ def _get(server: Any, path: str) -> requests.Response:
 class TestSubmit:
     def test_a_route_submits_and_the_parent_replies(self, rt: Runtime) -> None:
         server = _start(rt)
-        serving = _Serving(server.requests, _echo)
+        serving = _Serving(server.inbox, _echo)
         try:
             resp = _get(server, "/echo/abc")
             assert resp.status_code == 200, resp.text
@@ -176,9 +169,9 @@ class TestSubmit:
             server.stop(timeout=5.0)
             serving.close()
 
-    def test_a_stream_ends_when_the_parent_closes_the_reply(self, rt: Runtime) -> None:
+    def test_a_stream_ends_at_the_final_reply(self, rt: Runtime) -> None:
         server = _start(rt)
-        serving = _Serving(server.requests, _spell)
+        serving = _Serving(server.inbox, _spell)
         try:
             resp = _get(server, "/stream/abc")
             assert resp.status_code == 200, resp.text
@@ -187,10 +180,10 @@ class TestSubmit:
             server.stop(timeout=5.0)
             serving.close()
 
-    def test_a_stream_of_posts_ends_after_its_last_value(self, rt: Runtime) -> None:
-        """The close the parent posts after its values does not overtake them."""
+    def test_an_unbounded_stream_ends_after_its_last_value(self, rt: Runtime) -> None:
+        """The close that follows the final value does not overtake the values."""
         server = _start(rt, reply_capacity=None)
-        serving = _Serving(server.requests, _spell_posted)
+        serving = _Serving(server.inbox, _spell)
         data = "abcdefghij" * 50
         try:
             resp = _get(server, f"/stream/{data}")
@@ -200,35 +193,54 @@ class TestSubmit:
             server.stop(timeout=5.0)
             serving.close()
 
-    def test_a_reply_after_the_route_gave_up_is_refused(self, rt: Runtime) -> None:
-        """The route's reply Chan is closed once it stops waiting: the
-        parent learns nobody reads it, rather than sending into the void."""
+    def test_a_reply_after_the_route_gave_up_is_dropped(self, rt: Runtime) -> None:
+        """It reaches no later request: the next one gets its own reply."""
         server = _start(rt)
+        inbox = server.inbox
         try:
             assert _get(server, "/impatient/abc").json() == {"timed_out": True}
-            data, reply = server.requests.recv(timeout=DUE)
+            key, data = inbox.recv(timeout=DUE)
             assert data == "abc"
-            with pytest.raises(ClosedError):
-                reply.send("too late", timeout=DUE)
+            assert inbox.reply(key, "too late")  # sent, and dropped there
+            serving = threading.Thread(target=_answer_one, args=(inbox,))
+            serving.start()
+            assert _get(server, "/echo/next").json() == {"result": "processed:next"}
+            serving.join(DUE)
+            assert inbox.pending == 0
         finally:
             server.stop(timeout=5.0)
-            server.requests.close()
+            inbox.close()
 
-    def test_a_post_after_the_route_gave_up_is_dropped_untold(
-        self, rt: Runtime
-    ) -> None:
-        """A post is not answered, so only a send tells the parent the route
-        has gone."""
-        server = _start(rt, reply_capacity=None)
+    def test_many_requests_answered_from_several_threads(self, rt: Runtime) -> None:
+        """Each route gets its own reply, though all share one Chan back."""
+        server = _start(rt)
+        inbox = server.inbox
+        got: dict[int, Any] = {}
+
+        def ask(i: int) -> None:
+            got[i] = _get(server, f"/echo/{i}").json()
+
+        def answer(taken: list[tuple[Any, str]]) -> None:
+            for key, data in taken:
+                _echo(inbox, key, data)
+
+        askers = [threading.Thread(target=ask, args=(i,)) for i in range(32)]
+        for asker in askers:
+            asker.start()
         try:
-            assert _get(server, "/impatient/abc").json() == {"timed_out": True}
-            _, reply = server.requests.recv(timeout=DUE)
-            reply.post("too late")
-            with pytest.raises(ClosedError):
-                reply.send("too late", timeout=DUE)
+            taken = [inbox.recv(timeout=DUE) for _ in askers]  # all in flight
+            repliers = [
+                threading.Thread(target=answer, args=(taken[at::4],)) for at in range(4)
+            ]
+            for replier in repliers:
+                replier.start()
+            for thread in repliers + askers:
+                thread.join(DUE)
+            assert got == {i: {"result": f"processed:{i}"} for i in range(32)}
+            assert inbox.pending == 0
         finally:
             server.stop(timeout=5.0)
-            server.requests.close()
+            inbox.close()
 
 
 class TestRuns:
@@ -240,16 +252,16 @@ class TestRuns:
         asking = threading.Thread(target=lambda: got.append(_get(server, "/failing/x")))
         asking.start()
         try:
-            assert wait_until(lambda: len(server.requests) == 1, DUE)
+            server.inbox.recv(timeout=DUE)  # taken, never answered
         finally:
             server.stop(timeout=5.0)
             asking.join(DUE)
-            server.requests.close()
+            server.inbox.close()
         assert [resp.json() for resp in got] == [{"error": "StoppedError"}]
 
     def test_a_restarted_server_reaches_the_same_requests(self, rt: Runtime) -> None:
         server = _start(rt, restart_delay=0.1)
-        serving = _Serving(server.requests, _echo)
+        serving = _Serving(server.inbox, _echo)
         try:
             first = server.pid
             process = server.process

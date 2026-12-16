@@ -3,14 +3,17 @@
 
 """The FastAPI subprocess's side of its IPC with the parent.
 
-Requests go to the parent on server.requests, a Chan homed there;
-each carries the Chan its reply comes back on, made here. IPCChannel adds
-what the routes need on top: a bound on the requests in flight, the health
-it reports, and the configured response timeout.
+Requests go to the parent on a Chan homed there, which server.inbox reads.
+Each carries where its reply goes: a stream() a Chan of its own, made here;
+a submit() a Slot on the Chan all of one run's submit() calls share.
+IPCChannel adds what the routes need on top: a bound on the requests in
+flight, the health it reports, and the configured response timeout.
 """
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -21,8 +24,18 @@ from ....runtime.chan import ClosedError
 from ....runtime.core.task import _current_stop
 from ..config.ipc import IPCConfig
 
-#: What server.requests carries: a request, and the Chan its reply comes back on
-Request = tuple[Any, Chan[Any]]
+
+@dataclass(frozen=True, slots=True)
+class Slot:
+    """Where a submit()'s one reply goes: posted as (number, value) on
+    *replies*, the Chan the submit() calls of one subprocess run share."""
+
+    replies: Chan[tuple[int, Any]]
+    number: int
+
+
+#: What the requests Chan carries: a request, and where its reply goes
+Request = tuple[Any, "Chan[Any] | Slot"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,13 +49,13 @@ class IPCChannel:
     """
     Request/reply from the FastAPI subprocess to the parent.
 
-    The parent answers each request on the reply Chan it came with: one
-    value for submit(), any number for stream(), which ends when the parent
-    closes the reply Chan. A reply Chan holds up to IPCConfig.reply_capacity
-    values not yet read. It is closed here once its route stops waiting
-    (answered, timed out or gone), so a parent's send() to it after that
-    raises ClosedError rather than leaving a value nobody reads. A Failure
-    in place of a value is raised as its error.
+    submit() gets one reply, on a Chan all submit() calls share: one that
+    comes after its submit() gave up is dropped. stream() gets any number,
+    on a reply Chan of its own holding up to IPCConfig.reply_capacity values
+    not yet read; it ends when the parent closes that Chan. The Chan is
+    closed here once the stream is closed (IPCStreamingResponse does that
+    as its response ends), so the parent's next send to it raises
+    ClosedError. A Failure in place of a value is raised as its error.
 
     Example usage in FastAPI handler:
         async def inference(request: InferenceRequest, ipc: IPCChannel = Depends(get_ipc)):
@@ -60,6 +73,11 @@ class IPCChannel:
         self._requests = requests
         self._config = config
         self._pending_count = 0
+        # The replies of every submit(), unbounded: the parent posts to it
+        self._replies: Chan[tuple[int, Any]] = Chan(None)
+        self._numbers = itertools.count(1)
+        self._waiting: dict[int, Chan[Any]] = {}  # each submit() in flight
+        self._handing: asyncio.Task[None] | None = None  # _hand_out()'s
 
     @property
     def pending_count(self) -> int:
@@ -97,30 +115,49 @@ class IPCChannel:
         Raises:
             RuntimeError: If max_pending requests are already in flight
             TimeoutError: If no reply came within *timeout*
-            ClosedError: If the parent closed its requests Chan, or the reply
-                Chan without a reply
+            ClosedError: If the parent closed its requests Chan
             Exception: What the parent failed the request with (Inbox.fail())
         """
-        reply: Chan[Any] = Chan(self._config.reply_capacity)
         self._admit()
+        number = next(self._numbers)
+        got: Chan[Any] = Chan(None, process=False)
+        self._waiting[number] = got
         try:
+            self._start_handing_out()
             deadline = time.monotonic() + self._timeout(timeout)
             # The stop of the task the server runs in ends the exchange
             stop = _current_stop()
+            slot = Slot(self._replies, number)
             await self._requests.asend(
-                (request, reply), timeout=_left(deadline), stop=stop
+                (request, slot), timeout=_left(deadline), stop=stop
             )
-            return _checked(await reply.arecv(timeout=_left(deadline), stop=stop))
+            return _checked(await got.arecv(timeout=_left(deadline), stop=stop))
         finally:
-            reply.close()
+            del self._waiting[number]
             self._pending_count -= 1
+
+    def _start_handing_out(self) -> None:
+        """Start _hand_out() on this event loop, unless it runs."""
+        if self._handing is None or self._handing.done():
+            self._handing = asyncio.get_running_loop().create_task(self._hand_out())
+
+    async def _hand_out(self) -> None:
+        """Give each submit() reply to the submit() waiting for it; drop one
+        nobody waits for, as its submit() gave up."""
+        while True:
+            number, value = await self._replies.arecv()
+            got = self._waiting.get(number)
+            if got is not None:
+                got.post(value)
 
     async def stream(
         self, request: Any, timeout: float | None = None
     ) -> AsyncIterator[Any]:
         """
         Send *request* to the parent and yield each value it replies with,
-        until it closes the reply Chan.
+        until it closes the reply Chan. Hand it to IPCStreamingResponse, or
+        close it with aclose(): one left unclosed tells the parent nothing
+        until it is garbage collected.
 
         Args:
             request: Any value that pickles

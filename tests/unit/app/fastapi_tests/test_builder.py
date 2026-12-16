@@ -329,7 +329,7 @@ class TestSubprocessConfigurer:
 
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().with_max_pending(7).done()
-        requests = builder.build().requests
+        requests = builder.build()._requests  # Private: the Chan under inbox
 
         assert requests is not None
         for i in range(7):
@@ -351,17 +351,17 @@ class TestSubprocessConfigurer:
 
         ipc = server.config.ipc
         assert isinstance(ipc, IPCConfig)
-        requests = server.requests
+        requests = server._requests  # Private: the Chan under inbox
         assert requests is not None
         for i in range(ipc.max_pending):
             requests.send((i, None), timeout=0)
         with pytest.raises(TimeoutError):
             requests.send((ipc.max_pending, None), timeout=0)
 
-    def test_without_ipc_the_server_has_no_requests(self, mock_fastapi, mock_lg):
+    def test_without_ipc_the_server_has_no_inbox(self, mock_fastapi, mock_lg):
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
-        assert ServerBuilder(mock_lg, "test-api").build().requests is None
+        assert ServerBuilder(mock_lg, "test-api").build().inbox is None
 
     def test_auto_restart_configuration(self, mock_fastapi, mock_lg):
         """Test auto-restart configuration."""
@@ -493,7 +493,7 @@ class TestSubprocessConfigurer:
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().with_reply_key(str.upper).done()
         server = builder.build()
-        server.requests.send(("abc", Chan(1)))
+        server._requests.send(("abc", Chan(1)))  # Private: as a route sends
 
         assert server.inbox.recv(timeout=0) == ("ABC", "abc")
 

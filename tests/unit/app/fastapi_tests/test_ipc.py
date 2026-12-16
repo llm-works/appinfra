@@ -9,7 +9,7 @@ import asyncio
 import pytest
 
 from appinfra.app.fastapi.config.ipc import IPCConfig
-from appinfra.app.fastapi.runtime.ipc import Failure, IPCChannel
+from appinfra.app.fastapi.runtime.ipc import Failure, IPCChannel, Slot
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 
@@ -30,14 +30,19 @@ class TestHealth:
         }
 
 
+def _answer(slot: Slot, value: object) -> None:
+    """Reply on *slot* as the parent's inbox does."""
+    slot.replies.post((slot.number, value))
+
+
 class TestSubmit:
     @pytest.mark.asyncio
     async def test_the_reply_is_returned(self) -> None:
         channel, requests = _channel()
 
         async def parent() -> None:
-            data, reply = await requests.arecv()
-            await reply.asend(data * 2)
+            data, slot = await requests.arecv()
+            _answer(slot, data * 2)
 
         answering = asyncio.create_task(parent())
         assert await channel.submit("ab", timeout=5.0) == "abab"
@@ -47,11 +52,32 @@ class TestSubmit:
     async def test_a_request_in_flight_is_counted(self) -> None:
         channel, requests = _channel()
         submitting = asyncio.create_task(channel.submit("x", timeout=5.0))
-        _, reply = await requests.arecv()  # the request is out: it waits
+        _, slot = await requests.arecv()  # the request is out: it waits
         assert channel.pending_count == 1
-        await reply.asend("done")
+        _answer(slot, "done")
         assert await submitting == "done"
         assert channel.pending_count == 0
+
+    @pytest.mark.asyncio
+    async def test_replies_in_any_order_reach_their_own_submit(self) -> None:
+        channel, requests = _channel(capacity=3)
+        submits = [
+            asyncio.create_task(channel.submit(i, timeout=5.0)) for i in range(3)
+        ]
+        taken = [await requests.arecv() for _ in submits]
+        assert len({slot.replies for _, slot in taken}) == 1  # one Chan for all
+        for data, slot in reversed(taken):
+            _answer(slot, data * 10)
+        assert [await submit for submit in submits] == [0, 10, 20]
+
+    @pytest.mark.asyncio
+    async def test_a_failure_is_raised(self) -> None:
+        channel, requests = _channel()
+        submitting = asyncio.create_task(channel.submit("x", timeout=5.0))
+        _, slot = await requests.arecv()
+        _answer(slot, Failure(LookupError("no such model")))
+        with pytest.raises(LookupError):
+            await submitting
 
     @pytest.mark.asyncio
     async def test_a_request_over_max_pending_is_refused(self) -> None:
@@ -69,13 +95,18 @@ class TestSubmit:
         assert channel.pending_count == 0
 
     @pytest.mark.asyncio
-    async def test_a_reply_after_a_timeout_is_refused(self) -> None:
-        channel, requests = _channel()
+    async def test_a_reply_after_a_timeout_is_dropped(self) -> None:
+        """It reaches no later submit(): each waits for its own number."""
+        channel, requests = _channel(capacity=2)
         with pytest.raises(TimeoutError):
             await channel.submit("x", timeout=0)
-        _, reply = await requests.arecv()
-        with pytest.raises(ClosedError):
-            await reply.asend("late")
+        _, late = await requests.arecv()
+        submitting = asyncio.create_task(channel.submit("y", timeout=5.0))
+        _, slot = await requests.arecv()
+        _answer(late, "late")
+        _answer(slot, "on time")
+        assert await submitting == "on time"
+        assert channel.pending_count == 0
 
 
 class TestStream:

@@ -67,9 +67,8 @@ class SubprocessConfigurer(Generic[P]):
         """
         Enable subprocess mode with Chan-based IPC.
 
-        The built server's ``requests`` is a Chan homed in this
-        process: the subprocess's routes send each request on it with a
-        Chan to reply on, and this process answers there.
+        The subprocess's routes send their requests to this process, where
+        the built server's ``inbox`` takes them and replies to each.
 
         Returns:
             Self for method chaining
@@ -135,11 +134,11 @@ class SubprocessConfigurer(Generic[P]):
 
     def with_reply_capacity(self, capacity: int | None) -> Self:
         """
-        Set the capacity of each request's reply Chan.
+        Set the capacity of each stream's reply Chan.
 
         Args:
-            capacity: Values a reply Chan holds unread (default: 64); None =
-                unbounded. server.inbox keeps what does not fit.
+            capacity: Values a stream's reply Chan holds unread (default:
+                64); None = unbounded. server.inbox keeps what does not fit.
 
         Returns:
             Self for method chaining

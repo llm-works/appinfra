@@ -18,7 +18,7 @@ from typing import Any
 from ....log import Logger
 from ....runtime import Chan, StopSignal
 from ....runtime.chan import ClosedError
-from .ipc import Failure, Request
+from .ipc import Failure, Request, Slot
 
 #: Gives the key a request is replied to by
 KeyOf = Callable[[Any], Hashable]
@@ -46,10 +46,12 @@ class Inbox:
 
     Take requests on one thread, with recv() or by iterating; reply() and
     fail() from any thread but an event loop's. A reply never waits for a
-    client: one whose
-    client reads slowly is kept here, in order, and sent by a later recv()
-    or flush(). Once a request has ended (replied to with final, failed, or
-    its client gone) a reply to it returns False.
+    client: one to a stream whose client reads slowly is kept here, in
+    order, and sent by a later recv() or flush(). Once a request has ended
+    (replied to with final, failed, or its client gone) a reply to it
+    returns False. A route's submit() takes one reply, whatever its final:
+    that reply ends the request, and if the submit() gave up already it is
+    dropped in the subprocess, untold.
 
     Example:
         for key, request in server.inbox:
@@ -63,8 +65,9 @@ class Inbox:
         self._lg = lg
         self._requests = requests
         self._key = key
-        self._lock = threading.Lock()  # guards both dicts, orders each key's sends
-        self._replies: dict[Hashable, Chan[Any]] = {}
+        self._lock = threading.Lock()  # guards the dicts, orders each key's sends
+        self._replies: dict[Hashable, Chan[Any]] = {}  # each stream()'s
+        self._slots: dict[Hashable, Slot] = {}  # each submit()'s
         # Per key, the (value, final) not sent yet: its reply Chan was full
         self._kept: dict[Hashable, deque[tuple[Any, bool]]] = {}
 
@@ -72,7 +75,7 @@ class Inbox:
     def pending(self) -> int:
         """Requests taken and not ended."""
         with self._lock:
-            return len(self._replies)
+            return len(self._replies) + len(self._slots)
 
     def recv(
         self, timeout: float | None = None, *, stop: StopSignal | None = None
@@ -117,6 +120,9 @@ class Inbox:
             Exception: As pickle.dumps() for *value*; the request goes on.
         """
         with self._lock:
+            slot = self._slots.get(key)
+            if slot is not None:
+                return self._answer(key, slot, value)
             if key not in self._replies:
                 return False
             kept = self._kept.get(key)
@@ -151,7 +157,7 @@ class Inbox:
         are taken. Requests already taken may still be replied to."""
         self._requests.close()
 
-    def _take(self, request: Any, reply: Chan[Any]) -> Hashable:
+    def _take(self, request: Any, reply: Chan[Any] | Slot) -> Hashable:
         """Register *reply* under *request*'s key, and return it; _REFUSED,
         the request failed, if it has none or a request not ended has it."""
         try:
@@ -160,20 +166,39 @@ class Inbox:
             self._refuse(reply, "request refused: no reply key", e)
             return _REFUSED
         with self._lock:
-            if key not in self._replies:
-                self._replies[key] = reply
+            if key not in self._replies and key not in self._slots:
+                if isinstance(reply, Slot):
+                    self._slots[key] = reply
+                else:
+                    self._replies[key] = reply
                 return key
         in_use = ValueError(f"{key!r} is the key of a request not ended")
         self._refuse(reply, "request refused: reply key in use", in_use)
         return _REFUSED
 
-    def _refuse(self, reply: Chan[Any], why: str, error: Exception) -> None:
+    def _refuse(self, reply: Chan[Any] | Slot, why: str, error: Exception) -> None:
         """Fail the request of *reply*, which was not taken."""
         self._lg.warning(why, extra={"exception": error})
+        failure = Failure(ValueError(f"{why}: {error}"))
+        if isinstance(reply, Slot):
+            with contextlib.suppress(ClosedError):  # its run has ended
+                reply.replies.post((reply.number, failure))
+            return
         # Its route gone, or taking no value: the close tells it
         with contextlib.suppress(ClosedError, TimeoutError):
-            reply.send(Failure(ValueError(f"{why}: {error}")), timeout=0)
+            reply.send(failure, timeout=0)
         reply.close()
+
+    def _answer(self, key: Hashable, slot: Slot, value: Any) -> bool:
+        """Post *value*, the one reply of a submit(), and end its request;
+        False if its subprocess run has ended. Raises as pickle.dumps()."""
+        try:
+            slot.replies.post((slot.number, value))
+        except ClosedError:
+            del self._slots[key]
+            return False
+        del self._slots[key]
+        return True
 
     def _send(self, key: Hashable, value: Any, final: bool) -> bool:
         """Send *value* without waiting for room; False if there is none.

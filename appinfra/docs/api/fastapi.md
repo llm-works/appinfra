@@ -194,7 +194,9 @@ server = (
     # IPC tuning
     .with_response_timeout(30.0)  # Per-request timeout
     .with_max_pending(200)  # Max concurrent requests; the requests Chan's capacity
-    .with_reply_capacity(64)  # Unread values a reply Chan holds; None = unbounded
+    .with_reply_capacity(
+        64
+    )  # Unread values a stream's reply Chan holds; None = unbounded
     .with_reply_key(lambda request: request.id)  # Reply by a key the request carries
     .with_health_reporting(True)  # Include IPC in health endpoint
     # Or bulk config
@@ -562,7 +564,6 @@ server.config  # ApiConfig
 server.app  # FastAPI instance (built on first access)
 server.is_subprocess_mode  # True if IPC is configured
 server.inbox  # Inbox: requests by key, replied to from any thread (subprocess mode)
-server.requests  # The raw Chan of (request, reply Chan) under inbox (subprocess mode)
 server.port  # Port served on; in subprocess mode, the one the current run bound
 server.process  # Current run's TaskProcess, or None (subprocess mode)
 server.pid  # Current run's pid, or None (subprocess mode)
@@ -614,31 +615,52 @@ async def process_handler(request: Request):
 `submit()` raises `TimeoutError` when no reply comes within the timeout, which covers sending the
 request too, and `RuntimeError` when `max_pending` requests are already in flight. A request the
 main process failed (`inbox.fail(key, error)`) raises that error, from `submit()` and from
-`stream()`. A request ends once its handler stops waiting, and the main process's replies to it
-return False from then on, instead of sending values nobody reads.
+`stream()`.
+
+`submit()` takes one reply: the first the main process sends ends the request, whatever its
+`final`. The replies of all `submit()` calls come back on one Chan, so a reply costs one message and
+no round trip. A reply that comes after its `submit()` gave up (timed out, or its client gone) is
+dropped in the subprocess; `inbox.reply()` still returns True for it.
 
 ### Streaming Responses
 
 `stream()` yields each value the main process replies with, up to and including its final one, the
-first not replied with `final=False`:
+first not replied with `final=False`. Each stream has a reply Chan of its own, closed once the
+stream is closed; the main process's replies to it return False from then on, instead of sending
+values nobody reads. Return it in an `IPCStreamingResponse`, which closes it as the response ends,
+its client gone included. Starlette's `StreamingResponse` leaves it open until it is garbage
+collected, and the main process goes on replying to it until then.
 
 ```python
-from fastapi.responses import StreamingResponse
+from appinfra.app.fastapi import IPCStreamingResponse
 
 
 async def stream_handler(request: Request):
     ipc: IPCChannel = request.app.state.ipc_channel
+    return IPCStreamingResponse(ipc.stream(WorkRequest(prompt="...")))
+```
 
-    async def generate():
-        async for chunk in ipc.stream(WorkRequest(prompt="...")):
-            yield chunk
+A body that changes each value wraps the stream in `contextlib.aclosing()`, so that closing the
+body closes the stream too:
 
-    return StreamingResponse(generate())
+```python
+from contextlib import aclosing
+
+
+async def sse_handler(request: Request):
+    ipc: IPCChannel = request.app.state.ipc_channel
+
+    async def events():
+        async with aclosing(ipc.stream(WorkRequest(prompt="..."))) as chunks:
+            async for chunk in chunks:
+                yield f"data: {chunk}\n\n"
+
+    return IPCStreamingResponse(events(), media_type="text/event-stream")
 ```
 
 ### Reply Capacity
 
-Each request's reply Chan, in the subprocess, holds up to `IPCConfig.reply_capacity` values (64 by
+Each stream's reply Chan, in the subprocess, holds up to `IPCConfig.reply_capacity` values (64 by
 default) that its route has not read yet. `inbox.reply()` does not wait for room there: a value
 that finds the reply Chan full is kept in the main process, with those after it for that request,
 and sent in order once there is room. `inbox.recv()` sends what is kept as it waits for a request,
@@ -702,19 +724,14 @@ async def generate(body: GenerateRequest, request: Request):
 For streaming responses:
 
 ```python
-from fastapi.responses import StreamingResponse
+from appinfra.app.fastapi import IPCStreamingResponse
 
 
 @router.post("/stream")
 async def stream(body: GenerateRequest, request: Request):
     ipc = request.app.state.ipc_channel
     work_request = WorkRequest(prompt=body.prompt, max_tokens=body.max_tokens)
-
-    async def generate():
-        async for chunk in ipc.stream(work_request):
-            yield chunk
-
-    return StreamingResponse(generate(), media_type="text/plain")
+    return IPCStreamingResponse(ipc.stream(work_request), media_type="text/plain")
 ```
 
 ### Main Process Loop
@@ -728,8 +745,9 @@ The main process takes each request from `server.inbox` under a key, and replies
   `stream()` raises. The exception must pickle, and its class be importable in both processes.
 - Both may be called from any thread but an event loop's, and neither waits for a client (see
   [Reply Capacity](#reply-capacity)). Both return False once the request has ended: a final reply
-  or a failure was sent, its handler stopped waiting, or its client went. A producer stops
-  working on that request then.
+  or a failure was sent, or, for a stream, its handler stopped waiting or its client went. A
+  producer stops working on that request then. A `submit()` that gave up is not told: the reply to
+  it returns True, and is dropped in the subprocess.
 
 The key is one the inbox issues (1, 2, ...), or, with `.subprocess.with_reply_key()`, one the
 request carries, such as its id: code that only has a reply in hand then replies by the id in it.
@@ -780,14 +798,6 @@ def run_worker(inbox: Inbox) -> None:
 `inbox.close()` ends the loops once the requests already sent are taken. Every run of the
 subprocess sends to the same inbox: after a restart the loop goes on as it was, and a reply to a
 request of a run that ended returns False. `inbox.pending` counts the requests taken and not ended.
-
-### Raw Requests
-
-`server.inbox` is built on `server.requests`, a Chan homed in the main process carrying each
-request with its reply Chan, homed in the subprocess. A server is served through one of the two.
-On the reply Chan, `send()` waits for the subprocess's answer, and for room once the route is
-`reply_capacity` values behind, and raises `ClosedError` once the route has gone; `close()` ends a
-stream.
 
 ### Complete Example
 
@@ -899,7 +909,7 @@ config = IPCConfig(
     response_timeout=60.0,  # Default request timeout
     max_pending=100,  # Max pending requests; the requests Chan's capacity
     enable_health_reporting=True,  # IPC status in health endpoint
-    reply_capacity=64,  # Unread values a reply Chan holds; None = unbounded
+    reply_capacity=64,  # Unread values a stream's reply Chan holds; None = unbounded
 )
 ```
 

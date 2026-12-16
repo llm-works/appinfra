@@ -45,7 +45,7 @@ class TestServer:
         assert server.name == "test-server"
         assert server.config is config
         assert server._adapter is adapter
-        assert server.requests is None
+        assert server.inbox is None
 
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without a requests Chan."""
@@ -77,7 +77,7 @@ class TestServer:
 
         assert server.is_running is False
 
-    def test_requests_property(self, mock_dependencies, mock_lg):
+    def test_inbox_reads_the_requests_chan(self, mock_dependencies, mock_lg):
         from appinfra.app.fastapi.runtime.server import Server
 
         requests: Chan = Chan(1)
@@ -88,8 +88,10 @@ class TestServer:
             adapter=MagicMock(),
             requests=requests,
         )
+        requests.send(("x", Chan(1)))
 
-        assert server.requests is requests
+        assert server.inbox is not None
+        assert server.inbox.recv(timeout=0) == (1, "x")
 
     def test_app_property_builds_on_demand(self, mock_dependencies, mock_lg):
         """Test app property builds app on first access."""
@@ -234,7 +236,7 @@ class TestServerSubprocessMode:
             "uvicorn-test",
             server._adapter,
             server._config,
-            server.requests,
+            server._requests,
             events,
         )
         rt.spawn.assert_called_once_with(

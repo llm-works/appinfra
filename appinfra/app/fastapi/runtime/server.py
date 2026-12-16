@@ -208,18 +208,11 @@ class Server:
         return process is not None and process.detail().alive
 
     @property
-    def requests(self) -> Chan[Request] | None:
-        """The subprocess's IPC requests, each with the Chan to reply on
-        (None without IPC). Homed here: every run of the subprocess sends to
-        the same Chan, so a restart leaves the parent's side as it was. The
-        raw transport under inbox: a server is served through one of the two."""
-        return self._requests
-
-    @property
     def inbox(self) -> Inbox | None:
         """The subprocess's IPC requests, each under the key it is replied to
-        by (None without IPC): the way to serve them. Survives a restart as
-        requests does; the requests of the run that ended are found gone."""
+        by (None without IPC). Every run of the subprocess sends to the same
+        one, so it survives a restart; the requests of the run that ended
+        are found gone."""
         return self._inbox
 
     def start(self) -> None:

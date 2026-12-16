@@ -135,6 +135,8 @@ For API stability guarantees and deprecation policy, see
   `server.request_queue` and `server.response_queue`. `.subprocess.with_reply_key()` keys
   requests by a field they carry.
   `IPCConfig.poll_interval` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
+- `IPCStreamingResponse` returns an `ipc.stream()` and closes it as the response ends, its client
+  gone included; Starlette's `StreamingResponse` leaves it open until it is garbage collected.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
 - The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with
   once it has no restart left, instead of returning.

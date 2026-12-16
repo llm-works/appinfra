@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.app.fastapi.runtime.inbox import Inbox, KeyOf, Serial
-from appinfra.app.fastapi.runtime.ipc import Failure
+from appinfra.app.fastapi.runtime.ipc import Failure, Slot
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 
@@ -150,6 +150,72 @@ class TestReply:
         assert _held(reply) == [Failure(error)]
         assert _closed(reply)
         assert not inbox.fail(key, error)
+
+
+class TestSubmitted:
+    """Requests of a route's submit(): one reply each, posted to the Chan
+    all of a run's submit() calls share."""
+
+    def _taken(self, inbox: Inbox, requests: Chan[Any], replies: Chan[Any]) -> Any:
+        requests.send(("x", Slot(replies, 7)))
+        key, _ = inbox.recv(timeout=0)
+        return key
+
+    def test_the_reply_goes_out_by_number_and_ends_the_request(self) -> None:
+        inbox, requests = _inbox()
+        replies: Chan[Any] = Chan(None)
+        key = self._taken(inbox, requests, replies)
+        assert inbox.pending == 1
+        assert inbox.reply(key, "done", final=False)  # one reply, whatever final
+        assert _held(replies) == [(7, "done")]
+        assert inbox.pending == 0
+        assert not inbox.reply(key, "more")
+
+    def test_fail_posts_the_failure(self) -> None:
+        inbox, requests = _inbox()
+        replies: Chan[Any] = Chan(None)
+        key = self._taken(inbox, requests, replies)
+        error = ValueError("no such model")
+        assert inbox.fail(key, error)
+        assert _held(replies) == [(7, Failure(error))]
+
+    def test_a_reply_after_the_run_ended_is_refused_and_forgotten(self) -> None:
+        inbox, requests = _inbox()
+        replies: Chan[Any] = Chan(None)
+        key = self._taken(inbox, requests, replies)
+        replies.close()  # as a proxy's link that ended
+        assert not inbox.reply(key, "late")
+        assert inbox.pending == 0
+
+    def test_a_reply_that_does_not_pickle_leaves_the_request_open(self) -> None:
+        inbox, requests = _inbox()
+        unsendable = _Unsendable()
+        requests.send(("x", Slot(unsendable, 7)))
+        key, _ = inbox.recv(timeout=0)
+        with pytest.raises(TypeError):
+            inbox.reply(key, "x")
+        assert inbox.pending == 1
+
+    def test_a_refused_request_gets_its_failure(self) -> None:
+        inbox, requests = _inbox(key=lambda request: request["id"])
+        replies: Chan[Any] = Chan(None)
+        requests.send(({}, Slot(replies, 3)))
+        with pytest.raises(TimeoutError):
+            inbox.recv(timeout=0)
+        ((number, failure),) = _held(replies)
+        assert number == 3
+        assert "no reply key" in str(failure.error)
+
+    def test_a_key_in_use_by_a_stream_refuses_a_submit(self) -> None:
+        inbox, requests = _inbox(key=lambda request: request["id"])
+        _request(requests, {"id": "r-1"})
+        inbox.recv(timeout=0)
+        replies: Chan[Any] = Chan(None)
+        requests.send(({"id": "r-1"}, Slot(replies, 1)))
+        with pytest.raises(TimeoutError):
+            inbox.recv(timeout=0)
+        ((_, failure),) = _held(replies)
+        assert "reply key in use" in str(failure.error)
 
 
 class TestSlowClient:

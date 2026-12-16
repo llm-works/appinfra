@@ -86,6 +86,7 @@ try:
     from .runtime.inbox import Inbox
     from .runtime.ipc import IPCChannel
     from .runtime.server import Server
+    from .runtime.streaming import IPCStreamingResponse
 
 except ImportError:
     # FastAPI not installed - provide stub classes with clear error messages
@@ -97,6 +98,7 @@ except ImportError:
         from .runtime.inbox import Inbox as Inbox
         from .runtime.ipc import IPCChannel as IPCChannel
         from .runtime.server import Server as Server
+        from .runtime.streaming import IPCStreamingResponse as IPCStreamingResponse
     else:
         # At runtime without FastAPI, provide helpful stubs
 
@@ -124,6 +126,12 @@ except ImportError:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raise ImportError(_INSTALL_MSG)
 
+        class IPCStreamingResponse:
+            """Stub for IPCStreamingResponse when FastAPI is not installed."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise ImportError(_INSTALL_MSG)
+
         class ExceptionHandler:
             """Stub for ExceptionHandler when FastAPI is not installed."""
 
@@ -144,6 +152,7 @@ __all__ = [
     "Server",
     "Inbox",
     "IPCChannel",
+    "IPCStreamingResponse",
     # Config (always available)
     "ApiConfig",
     "UvicornConfig",
