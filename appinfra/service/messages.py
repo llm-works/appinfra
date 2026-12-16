@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Services' manager is told, by a spawn, a run and a lookup."""
+"""What a Services' manager is told, by a spawn, a run, a lookup and a removal."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..runtime import ChanReply, Promise, Target, Task
@@ -31,11 +32,13 @@ READY.settle(None)
 
 @dataclass(frozen=True, slots=True)
 class Launch:
-    """A service as spawned: where its runs go, and its restart policy."""
+    """A service as spawned: where its runs go, its restart policy, and what
+    makes the service of each restart (None: the same object)."""
 
     service: Service
     target: Target
     restart: RestartPolicy | None
+    make: Callable[[], Service] | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,13 @@ class Ready:
 
 
 @dataclass(frozen=True)
+class Stopped:
+    """The run of task *task_id* ended with its stop set: never restarted."""
+
+    task_id: int
+
+
+@dataclass(frozen=True)
 class Current:
     """Asks for the task holding *name*, or the next after task id *after*."""
 
@@ -73,5 +83,14 @@ class Current:
     reply: ChanReply[Task | None]
 
 
-# What the manager is told: by a spawn, by a service's run, and by a lookup
-Message = Spawned | Started | Ready | Current
+@dataclass(frozen=True)
+class Remove:
+    """Ends service *name* for good; answered with the run cancelled, if any."""
+
+    name: str
+    reply: ChanReply[Task | None]
+
+
+# What the manager is told: by a spawn, by a service's run, by a lookup and
+# by a removal
+Message = Spawned | Started | Ready | Stopped | Current | Remove

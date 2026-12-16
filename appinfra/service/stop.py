@@ -19,10 +19,12 @@ from .book import Book
 def stop_all(
     book: Book, ends: Chan[TaskDone], scope: Scope[Any], timeout: float
 ) -> None:
-    """Stop the services in order within *timeout* seconds, then close the scope."""
+    """End restarts, stop the services in order within *timeout* seconds, then
+    close the scope."""
     deadline = time.monotonic() + timeout
     with scope:  # made with no timeout of its own: leaving kills what is left
         try:
+            book.stop_restarts()
             stop_in_order(
                 book,
                 scope,

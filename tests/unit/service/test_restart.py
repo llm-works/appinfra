@@ -6,16 +6,32 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import ChanReply, StoppedError, TaskDone, TaskLostError
-from appinfra.service import DependencyError, RestartPolicy
+from appinfra.runtime import (
+    Chan,
+    ChanReply,
+    StoppedError,
+    StopSignal,
+    TaskDone,
+    TaskLostError,
+)
+from appinfra.service import (
+    Config,
+    DependencyError,
+    DuplicateServiceError,
+    RestartPolicy,
+    Service,
+)
 from appinfra.service.book import Book
-from appinfra.service.messages import Current
-from tests.helpers.book import FakeScope, ready, spawn
+from appinfra.service.manager import _serve, manage
+from appinfra.service.messages import Current, Message, Remove
+from tests.helpers.book import FakeScope, ready, spawn, stub
 
 ONCE = RestartPolicy(delay=1.0, max_restarts=1)
+NOW = RestartPolicy(delay=0.0)
 
 
 def fail(scope: FakeScope, task_id: int, error: BaseException | None) -> TaskDone:
@@ -27,6 +43,12 @@ def fail(scope: FakeScope, task_id: int, error: BaseException | None) -> TaskDon
 def lookup(book: Book, after: int | None = None) -> ChanReply[Any]:
     reply: ChanReply[Any] = ChanReply()
     book.current(Current("svc", after, reply))
+    return reply
+
+
+def remove(book: Book) -> ChanReply[Any]:
+    reply: ChanReply[Any] = ChanReply()
+    book.remove(Remove("svc", reply))
     return reply
 
 
@@ -163,7 +185,7 @@ class TestDependents:
     ) -> None:
         spawn(book, scope, 1, name="svc", restart=RestartPolicy(max_restarts=1))
         api = spawn(book, scope, 2, name="api", depends_on=("svc",))
-        book.stop()  # nothing restarts from now on
+        book.stop_restarts()  # nothing restarts from now on
         book.ended(fail(scope, 1, RuntimeError()))
         assert isinstance(api.refusal, DependencyError)
 
@@ -196,6 +218,127 @@ class TestLookup:
         spawn(book, scope, 1, restart=ONCE)
         book.ended(fail(scope, 1, RuntimeError()))
         waiting = lookup(book, after=1)
-        book.stop()
+        book.stop_restarts()
         assert waiting.wait(0) is None
         assert book.expire(5.0) is None and scope.respawned == []
+
+
+class TestName:
+    def test_the_name_is_held_while_a_restart_is_due(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=ONCE)
+        book.ended(fail(scope, 1, RuntimeError()))
+        assert isinstance(spawn(book, scope, 2).refusal, DuplicateServiceError)
+
+    def test_a_restart_refused_fails_those_waiting_on_it(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, depends_on=("y",), restart=NOW)
+        book.ended(fail(scope, 1, RuntimeError()))
+        y = spawn(book, scope, 2, name="y", depends_on=("svc",))
+        waiting = lookup(book, after=1)
+        book.expire(0.0)  # the restart would close a cycle: refused
+        assert waiting.wait(0) is None
+        assert isinstance(y.refusal, DependencyError)
+
+    def test_past_the_limit_those_waiting_fail_with_the_last_error(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=RestartPolicy(max_restarts=0))
+        api = spawn(book, scope, 2, name="api", depends_on=("svc",))
+        crash = RuntimeError("crash")
+        book.ended(fail(scope, 1, crash))
+        book.expire(0.0)  # no restart allowed
+        assert scope.respawned == []
+        assert isinstance(api.refusal, DependencyError)
+        assert api.refusal.__cause__ is crash
+
+
+class TestStopping:
+    def test_no_restart_is_spawned_once_the_services_stops(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=NOW)
+        book.ended(fail(scope, 1, RuntimeError()))
+        stop = StopSignal()
+        stop.set()
+        _serve(book, Chan(None), Chan(None), stop)
+        assert scope.respawned == []
+
+    def test_a_lookup_left_in_the_inbox_is_answered(self) -> None:
+        inbox: Chan[Message] = Chan(None)
+        reply: ChanReply[Any] = ChanReply()
+        inbox.post(Current("svc", None, reply))
+        stop = StopSignal()
+        stop.set()
+        manage(MagicMock(), inbox, Chan(None), MagicMock(), Config(), stop, MagicMock())
+        assert reply.wait(0) is None
+
+
+class TestRemove:
+    def test_a_run_removed_is_cancelled_and_not_restarted(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=RestartPolicy(on="always", delay=0.0))
+        assert remove(book).wait(0) is scope.tasks[1]
+        scope.tasks[1].cancel.assert_called_once()
+        book.ended(fail(scope, 1, None))
+        book.expire(0.0)
+        assert scope.respawned == []
+        assert lookup(book).wait(0) is None
+
+    def test_a_restart_due_is_dropped_and_the_name_let_go(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=ONCE)
+        api = spawn(book, scope, 2, name="api", depends_on=("svc",))
+        book.ended(fail(scope, 1, RuntimeError()))
+        waiting = lookup(book, after=1)
+        assert remove(book).wait(0) is None
+        assert waiting.wait(0) is None
+        assert isinstance(api.refusal, DependencyError)
+        book.expire(5.0)
+        assert scope.respawned == []
+        assert spawn(book, scope, 3).let_go
+
+
+class TestFactory:
+    def test_each_restart_runs_a_service_the_factory_makes(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        made: list[Service] = []
+
+        def make() -> Service:
+            made.append(stub("svc"))
+            return made[-1]
+
+        spawn(book, scope, 1, restart=NOW, make=make)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        assert [launch.service for launch in scope.launches] == made
+        assert len(made) == 1
+
+    def test_a_factory_that_raises_counts_as_a_failed_restart(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        def make() -> Service:
+            raise RuntimeError("cannot make it")
+
+        policy = RestartPolicy(delay=0.0, max_restarts=2)
+        spawn(book, scope, 1, restart=policy, make=make)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        book.expire(0.0)
+        assert scope.respawned == []
+        assert lookup(book).wait(0) is None  # past the limit: none will run
+
+    def test_a_service_made_under_another_name_is_refused(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=NOW, make=lambda: stub("other"))
+        book.ended(fail(scope, 1, RuntimeError()))
+        waiting = lookup(book, after=1)
+        book.expire(0.0)
+        assert scope.respawned == []
+        assert waiting.wait(0) is None

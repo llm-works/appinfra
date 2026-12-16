@@ -156,3 +156,18 @@ def test_the_scope_closes_whatever_the_ordered_stop_raises(
         manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop, MagicMock())
     scope.close.assert_called_once()
     scope.__exit__.assert_called_once()  # its close kills what is left
+
+
+def test_the_scope_closes_whatever_the_end_of_restarts_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(self: Book) -> None:
+        raise RuntimeError("restarts")
+
+    monkeypatch.setattr(Book, "stop_restarts", broken)
+    scope = MagicMock()
+    stop = StopSignal()
+    stop.set()
+    with pytest.raises(RuntimeError, match="restarts"):
+        manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop, MagicMock())
+    scope.close.assert_called_once()

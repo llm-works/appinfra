@@ -104,3 +104,65 @@ def test_a_service_s_class_can_give_its_target_and_restarts(
     go.send("die")
     assert steps.recv(timeout=DUE) not in (pid, os.getpid())
     assert services.current("api", after=first, timeout=DUE) is not None
+
+
+LOCAL = Target.LOCAL
+ALWAYS = RestartPolicy(on="always", delay=0.0)
+
+
+def test_a_run_cancelled_on_its_own_is_not_restarted(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    # It returns at its stop, as a polling service does: a stop all the same
+    first = services.spawn(Crashes(lg, "api", steps, go), target=LOCAL, restart=ALWAYS)
+    go.send("ready")
+    first.wait_ready(DUE)
+    assert first.cancel().join(DUE)
+    assert services.current("api", after=first, timeout=DUE) is None
+
+
+def test_a_service_removed_ends_and_is_not_restarted(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    services.spawn(Crashes(lg, "api", steps, go), target=LOCAL, restart=ALWAYS)
+    go.send("ready")
+    task = services.wait_ready("api", DUE)
+    assert services.remove("api", timeout=DUE) is task
+    assert task.join(DUE)
+    assert services.current("api", timeout=DUE) is None
+
+
+def test_a_factory_makes_the_service_of_each_run(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    made: list[Crashes] = []
+
+    def make() -> Crashes:
+        made.append(Crashes(lg, "api", steps, go))
+        return made[-1]
+
+    first = services.spawn(make, target=LOCAL, restart=NOW)
+    steps.recv(timeout=DUE)
+    go.send("fail")
+    steps.recv(timeout=DUE)  # the next run, on the next service made
+    assert len(made) == 2
+    assert services.current("api", after=first, timeout=DUE) is not None
+    assert made[1].stopping is not made[0].stopping  # its own run began on it
+
+
+def test_spawn_s_arguments_win_over_the_class_s(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    never = RestartPolicy(max_restarts=0)
+    alone = CrashesAlone(lg, "api", steps, go)
+    first = services.spawn(alone, target=LOCAL, restart=never)
+    assert steps.recv(timeout=DUE) == os.getpid()  # here, not in a process
+    go.send("fail")
+    assert services.current("api", after=first, timeout=DUE) is None
+
+
+def test_a_restart_policy_of_another_type_is_refused(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    with pytest.raises(TypeError):
+        services.spawn(Crashes(lg, "api", steps, go), restart="always")  # type: ignore[arg-type]

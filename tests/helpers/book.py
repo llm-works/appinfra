@@ -22,6 +22,7 @@ class FakeScope:
     def __init__(self) -> None:
         self.tasks: dict[int, MagicMock] = {}
         self.respawned: list[tuple[int, Run]] = []  # each restart: task id, run
+        self.launches: list[Launch] = []  # each restart's launch
 
     def task(self, task_id: int) -> MagicMock | None:
         return self.tasks.get(task_id)
@@ -71,12 +72,18 @@ def told(
     depends_on: tuple[str, ...],
     run: Run,
     restart: RestartPolicy | None = None,
+    make: Callable[[], Service] | None = None,
 ) -> Spawned:
-    """The Spawned of *run*, a stub service's, spawned with *restart*."""
-    # A plain stub: a spec'd MagicMock costs ~90 us, and the stop bench makes 20,000
-    service = cast(Service, SimpleNamespace(name=name))
-    launch = Launch(service, Target.LOCAL, restart)
+    """The Spawned of *run*, a stub service's, spawned with *restart* and *make*."""
+    service = stub(name, depends_on)
+    launch = Launch(service, Target.LOCAL, restart, make)
     return Spawned(task_id, name, depends_on, run.go, run.ready, launch)
+
+
+def stub(name: str, depends_on: tuple[str, ...] = ()) -> Service:
+    """A service as the manager reads it: its name and depends_on."""
+    # A plain stub: a spec'd MagicMock costs ~90 us, and the stop bench makes 20,000
+    return cast(Service, SimpleNamespace(name=name, depends_on=depends_on))
 
 
 def respawn(scope: FakeScope) -> Callable[[Launch], Spawned]:
@@ -88,7 +95,10 @@ def respawn(scope: FakeScope) -> Callable[[Launch], Spawned]:
         scope.spawned(task_id)
         run = Run()
         scope.respawned.append((task_id, run))
-        return told(task_id, launch.service.name, (), run, launch.restart)
+        scope.launches.append(launch)
+        service = launch.service
+        depends_on = service.depends_on
+        return Spawned(task_id, service.name, depends_on, run.go, run.ready, launch)
 
     return respawned
 
@@ -101,12 +111,13 @@ def spawn(
     name: str = "svc",
     depends_on: tuple[str, ...] = (),
     restart: RestartPolicy | None = None,
+    make: Callable[[], Service] | None = None,
 ) -> Run:
     """Spawn the task *task_id* in *scope* under *name*, and tell *book*;
     once let go, its run starts at *now*."""
     scope.spawned(task_id)
     run = Run()
-    book.spawned(told(task_id, name, depends_on, run, restart), now)
+    book.spawned(told(task_id, name, depends_on, run, restart, make), now)
     if run.let_go:
         book.started(Started(task_id), now)
     return run

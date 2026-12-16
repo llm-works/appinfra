@@ -20,8 +20,8 @@ class RestartPolicy:
     """"failure": after a run failed or was not ready in time; "always": after
     a clean end too."""
 
-    max_restarts: int = 3
-    """Restarts counted at most, 0 for no limit."""
+    max_restarts: int | None = 3
+    """Restarts counted at most; None for no limit."""
 
     window: float | None = None
     """None: restarts in a row are counted, again from 0 once a run is ready;
@@ -39,7 +39,8 @@ class RestartPolicy:
     def __post_init__(self) -> None:
         if self.on not in ("failure", "always"):
             raise ValueError(f"on must be 'failure' or 'always', got {self.on!r}")
-        if self.max_restarts < 0 or self.delay < 0 or self.backoff < 1:
+        negative = self.max_restarts is not None and self.max_restarts < 0
+        if negative or self.delay < 0 or self.backoff < 1:
             raise ValueError(f"invalid restart policy: {self!r}")
         if self.window is not None and self.window <= 0:
             raise ValueError(f"window must be > 0, got {self.window!r}")
@@ -68,7 +69,7 @@ class Restarts:
         """True if a restart of *name* is wanted or due."""
         return name in self._wanted or name in self._at
 
-    def time(self, now: float) -> list[str]:
+    def schedule(self, now: float) -> list[str]:
         """Count and time each restart wanted; the names the limit refused."""
         refused = []
         for name, policy in self._wanted.items():
@@ -76,7 +77,8 @@ class Restarts:
             if policy.window is not None:
                 while counted and counted[0] <= now - policy.window:
                     counted.popleft()
-            if policy.max_restarts and len(counted) >= policy.max_restarts:
+            limit = policy.max_restarts
+            if limit is not None and len(counted) >= limit:
                 refused.append(name)
                 continue
             counted.append(now)
@@ -101,6 +103,14 @@ class Restarts:
         while self._due and self._at.get(self._due[0][1]) != self._due[0][0]:
             heapq.heappop(self._due)  # cancelled
         return self._due[0][0] if self._due else None
+
+    def drop(self, name: str) -> bool:
+        """Restart *name* no more, counting from 0 again; True if one was pending."""
+        pending = self.pending(name)
+        self._wanted.pop(name, None)
+        self._at.pop(name, None)  # its heap entry is skipped from now on
+        self._counted.pop(name, None)
+        return pending
 
     def ready(self, name: str, policy: RestartPolicy) -> None:
         """A run of *name* is ready: restarts in a row count from 0 again."""

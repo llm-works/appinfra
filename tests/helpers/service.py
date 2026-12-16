@@ -135,7 +135,8 @@ class Ticks(ScheduledService):
 
 class Crashes(Service):
     """Reports its pid on *steps* as it runs, then takes orders on *go*:
-    "ready" announces it ready, "die" ends its process. Returns at its stop."""
+    "ready" announces it ready, "fail" raises, "die" ends its process.
+    Returns at its stop."""
 
     announces_ready = True
 
@@ -155,6 +156,8 @@ class Crashes(Service):
                 return
             if order == "die":
                 os._exit(1)
+            if order == "fail":
+                raise RuntimeError("told to fail")
             self.ready()
 
 

@@ -14,7 +14,7 @@ from typing import Any
 from ..runtime import Chan, ChanClosedError, StoppedError, this_task
 from .base import AsyncService, Service
 from .errors import SetupError
-from .messages import Message, Readiness, Ready, Started
+from .messages import Message, Readiness, Ready, Started, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -32,6 +32,7 @@ def run_sync(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
     finally:
         with _finalizing(service):
             service.finalize()
+        _tell_if_stopped(service, inbox)
 
 
 async def run_async(service: AsyncService, ready: Handoff, inbox: Chan[Message]) -> Any:
@@ -44,6 +45,7 @@ async def run_async(service: AsyncService, ready: Handoff, inbox: Chan[Message])
         return await service.run()
     finally:
         await _finalize_async(service)
+        _tell_if_stopped(service, inbox)
 
 
 async def _finalize_async(service: AsyncService) -> None:
@@ -93,6 +95,14 @@ def _setting_up(service: Service) -> Iterator[None]:
         if stop and service.stopping.is_set():
             raise  # a wait in there ended on the stop
         raise SetupError.of(service.name, e) from e
+
+
+def _tell_if_stopped(service: Service, inbox: Chan[Message]) -> None:
+    """Tell the manager the run ended with its stop set, however it ended."""
+    # A run that polls its stop returns as one that ends on its own does, its
+    # result kept: told here, before its end, it is not restarted
+    if service.stopping.is_set():
+        _tell(inbox, Stopped(this_task().id))
 
 
 def _started(service: Service) -> None:

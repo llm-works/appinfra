@@ -6,15 +6,18 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import TypeVar
 
 from ..runtime import (
     After,
     Chan,
     ChanClosedError,
+    ChanReply,
     Promise,
     Scope,
     Spawner,
+    StopSignal,
     Target,
     Task,
     TaskDone,
@@ -24,7 +27,7 @@ from .base import Service
 from .config import Config
 from .errors import NotReadyError
 from .manager import manage
-from .messages import Current, Launch, Message, Readiness, Spawned
+from .messages import Current, Launch, Message, Readiness, Remove, Spawned
 from .restart import RestartPolicy
 from .task import ServiceTask, spawn
 
@@ -70,26 +73,19 @@ class Services(Task):
 
     def spawn(
         self,
-        service: Service,
+        service: Service | Callable[[], Service],
         *,
         target: Target | None = None,
         restart: RestartPolicy | None = None,
     ) -> ServiceTask:
-        """Spawn *service*'s task, returned before it is ready; it starts once
-        those it depends on are ready. Its runs go to *target* and restart as
-        *restart* says; each None for the service's own attribute, then
-        Config.target, or no restarts.
+        """Spawn a service's first run, returned before it is ready. *service*
+        is the service, or a factory called again for each restart; *target*
+        and *restart* default to its attributes, then Config.target.
 
         Raises:
             RuntimeError: Once the Services has stopped.
         """
-        launch = Launch(
-            service,
-            _or(target, _or(service.target, self._target)),
-            _or(restart, service.restart),
-        )
-        if not isinstance(launch.restart, RestartPolicy | None):
-            raise TypeError(f"restart must be a RestartPolicy, not {launch.restart!r}")
+        launch = _launch_of(service, target, restart, self._target)
         task, msg = _launch(self._services, self._inbox, self._ends, launch)
         try:
             self._inbox.post(msg)
@@ -98,50 +94,60 @@ class Services(Task):
             raise RuntimeError("the Services has stopped") from None
         return task
 
+    def remove(self, name: str, *, timeout: float | None = None) -> ServiceTask | None:
+        """End service *name* for good; the run cancelled, to join, or None."""
+        return self._ask(lambda r: Remove(name, r), timeout, None)
+
     def current(
         self,
         name: str,
         *,
         after: ServiceTask | None = None,
         timeout: float | None = None,
+        stop: StopSignal | None = None,
     ) -> ServiceTask | None:
-        """The task running service *name*; with *after*, the one after that
-        task, waiting for it while a restart is due. None if none runs nor
-        will, or the Services has stopped.
-
-        Raises:
-            TimeoutError: If the answer did not come within *timeout*.
-        """
+        """The run of *name*, or the one after *after*, once spawned; None if
+        none will be."""
         after_id = None if after is None else after.id
-        try:
-            task: Task | None = self._inbox.call(
-                lambda r: Current(name, after_id, r), timeout
-            )
-        except ChanClosedError:
-            return None
-        assert task is None or isinstance(task, ServiceTask), "of the services"
-        return task
+        return self._ask(lambda r: Current(name, after_id, r), timeout, stop)
 
-    def wait_ready(self, name: str, timeout: float | None = None) -> ServiceTask:
+    def wait_ready(
+        self, name: str, timeout: float | None = None, *, stop: StopSignal | None = None
+    ) -> ServiceTask:
         """Wait up to *timeout* seconds for service *name* to be ready,
         through its restarts; the task of the run that is.
 
         Raises:
             NotReadyError: If no run will be ready, caused by how the last ended.
             TimeoutError: If none is ready in time.
+            StoppedError: If *stop* is set meanwhile.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
-        task = self.current(name, timeout=_left(deadline))
+        task = self.current(name, timeout=_left(deadline), stop=stop)
         while task is not None:
             try:
-                task.wait_ready(_left(deadline))
+                task.wait_ready(_left(deadline), stop=stop)
                 return task
             except NotReadyError as e:
                 last = e
-            task = self.current(name, after=task, timeout=_left(deadline))
+            task = self.current(name, after=task, timeout=_left(deadline), stop=stop)
             if task is None:
                 raise last
         raise NotReadyError(name)
+
+    def _ask(
+        self,
+        make: Callable[[ChanReply[Task | None]], Message],
+        timeout: float | None,
+        stop: StopSignal | None,
+    ) -> ServiceTask | None:
+        """The manager's answer to what *make* makes; None once it has stopped."""
+        try:
+            task: Task | None = self._inbox.call(make, timeout, stop=stop)
+        except ChanClosedError:
+            return None
+        assert task is None or isinstance(task, ServiceTask), "of the services"
+        return task
 
 
 def _launch(
@@ -158,6 +164,25 @@ def _launch(
     gate = After(scope, go)
     task = spawn(gate, service, ready, launch.target, inbox, ends)
     return task, Spawned(task.id, service.name, depends_on, go, ready, launch)
+
+
+def _launch_of(
+    service: Service | Callable[[], Service],
+    target: Target | None,
+    restart: RestartPolicy | None,
+    default_target: Target,
+) -> Launch:
+    """The Launch of *service*, a service or its factory, as spawn() gives it."""
+    if isinstance(service, Service):
+        first, make = service, None
+    else:
+        first, make = service(), service
+        if not isinstance(first, Service):
+            raise TypeError(f"the factory made {first!r}, not a Service")
+    policy = _or(restart, first.restart)
+    if not isinstance(policy, RestartPolicy | None):
+        raise TypeError(f"restart must be a RestartPolicy, not {policy!r}")
+    return Launch(first, _or(target, _or(first.target, default_target)), policy, make)
 
 
 def _or(value: T | None, fallback: T) -> T:
