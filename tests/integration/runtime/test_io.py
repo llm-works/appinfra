@@ -28,7 +28,14 @@ import pytest
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.chan.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
+from appinfra.runtime.chan.io import (
+    _COMPACT_MIN,
+    _DIRECT,
+    IO,
+    LOW_WATER,
+    Conn,
+    Timer,
+)
 from appinfra.testing import FakeClock
 from tests.helpers.wait import wait_until
 
@@ -263,6 +270,45 @@ class TestFrames:
         io.call_soon(ran.set)
         assert ran.wait(DUE)
         assert not wake.send.called
+
+    def test_a_frame_is_written_by_its_sender_with_no_hand_to_the_thread(
+        self, io: IO, pair: Pair
+    ) -> None:
+        mine, peer = pair
+        conn, _ = opened(io, mine)
+        handed = io.call_soon = MagicMock(wraps=io.call_soon)  # type: ignore[method-assign]
+        assert conn.send_now(b"now")
+        assert read_frame(peer) == b"now"
+        assert not handed.called
+
+    def test_what_the_socket_does_not_take_from_its_sender_the_thread_writes(
+        self, io: IO
+    ) -> None:
+        mine, peer = socket.socketpair()
+        writes = Recording(mine, limit=3)
+        try:
+            conn, _ = opened(io, writes)
+            assert conn.send_now(b"hello world")
+            conn.send(b"after")  # behind the rest of it
+            assert [read_frame(peer), read_frame(peer)] == [b"hello world", b"after"]
+        finally:
+            peer.close()
+
+    def test_a_sender_writes_no_frame_ahead_of_queued_bytes_or_too_long_or_closed(
+        self, io: IO, pair: Pair
+    ) -> None:
+        mine, peer = pair
+        conn, _ = opened(io, mine)
+        assert not conn.send_now(bytes(_DIRECT + 1))
+        held = threading.Event()
+        io.call_soon(held.wait)  # the thread writes nothing meanwhile
+        conn.send(b"queued")
+        assert not conn.send_now(b"behind")
+        held.set()
+        assert read_frame(peer) == b"queued"
+        conn.close()
+        assert conn.closed.wait(DUE)
+        assert not conn.send_now(b"late")
 
     def test_frames_written_a_few_bytes_at_a_time_arrive_whole(self, io: IO) -> None:
         """Every write stops partway: each resumes where the last one ended,

@@ -43,6 +43,9 @@ LOW_WATER = HIGH_WATER // 2
 _BUFFER = 1 << 20
 # Bytes read from a socket at a time
 _CHUNK = 1 << 18
+# The longest frame a caller's thread writes itself: its bytes are copied once,
+# and written under the connection's lock
+_DIRECT = 1 << 16
 # Queued chunks one write gathers, well under IOV_MAX (1024 on Linux and macOS)
 _GATHER = 64
 # The longest a select waits: an early wake finds nothing due and waits again;
@@ -467,6 +470,29 @@ class Conn:
             if not on_thread and self._buffered > HIGH_WATER:
                 while self._buffered > LOW_WATER and self._state is _OPEN:
                     self._cond.wait()
+
+    def send_now(self, payload: bytes) -> bool:
+        """Write a frame of *payload* from the caller's thread, with no hand
+        to the IO thread; False, and nothing sent, unless the connection is
+        open, no bytes wait ahead of the frame and it is at most _DIRECT long."""
+        if len(payload) > _DIRECT:
+            return False
+        data = _HEADER.pack(len(payload)) + payload
+        # Under the lock: the thread writes only while _writing, and closes
+        # the socket only after it set _state under it
+        with self._cond:
+            if self._state is not _OPEN or self._writing:
+                return False
+            try:
+                n = self._sock.send(data)
+            except OSError:  # full, or failed: the thread finds which
+                n = 0
+            if n < len(data):
+                self._out.append(memoryview(data)[n:])
+                self._buffered += len(data) - n
+                self._writing = True
+                self._io.call_soon(self._want_write)
+        return True
 
     def close(self) -> None:
         """Close once the frames queued so far are written; idempotent."""

@@ -75,6 +75,28 @@ class TestCall:
         assert pair.caller.call(pair.object_id, "len", (), None) == 1
         assert len(answered) == 1 and answered[0] > 0
 
+    def test_a_call_is_written_by_its_caller_unless_a_frame_waits_ahead(
+        self, pair: Pair
+    ) -> None:
+        """Behind a posted frame it is queued too: they arrive in order."""
+        queued: list[Any] = []
+        held = threading.Event()  # rt-io sends nothing until both are queued
+        post = pair.caller._post  # Private: every frame queued goes through it
+
+        def record(frame: Any) -> None:
+            queued.append(frame)
+            post(frame)
+            if len(queued) == 2:
+                held.set()
+
+        pair.caller._post = record  # type: ignore[method-assign]
+        assert pair.caller.call(pair.object_id, "len", (), None) == 0
+        assert queued == []
+        pair.caller._io.call_soon(held.wait)
+        pair.caller.post(pair.object_id, "send", (7,))
+        assert pair.caller.call(pair.object_id, "len", (), None) == 1
+        assert [type(f).__name__ for f in queued] == ["Call", "Call"]
+
     def test_an_error_at_the_home_is_raised_by_the_caller(self, pair: Pair) -> None:
         with pytest.raises(TimeoutError):
             pair.caller.call(pair.object_id, "recv", (), 0)

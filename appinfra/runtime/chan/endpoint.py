@@ -79,9 +79,9 @@ class Endpoint:
         # posted, then _END. Never blocks, and put() is safe from a finalizer
         # at any point (a proxy's Release)
         self._outbox: queue.SimpleQueue[Frame | object] = queue.SimpleQueue()
-        # A drain of the outbox is queued on rt-io; read and set without a
-        # lock (_post() takes none): see _post()
-        self._draining = False
+        # A drain of the outbox is queued on rt-io, and rt-io is in one; read
+        # and set without a lock (_post() takes none): see _post(), _write()
+        self._draining = self._sending = False
         self._codec = LinkCodec(self)  # Chans in payloads as references
         self.home = Home(self._lg, io, self._answer, self._codec)
         # Guards _pending and _closed. Held as a waiter is settled, which may
@@ -258,7 +258,16 @@ class Endpoint:
         if closed:  # released outside the lock: the home takes its own
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             raise ClosedError("link closed")
-        self._post(Call(pending.call_id, pending.object_id, pending.op, data, timeout))
+        call = Call(pending.call_id, pending.object_id, pending.op, data, timeout)
+        if not self._write(call):
+            self._post(call)
+
+    def _write(self, call: Call) -> bool:
+        """Write *call* from this thread, if no frame of this side waits to be
+        sent ahead of it: a thread's frames keep their order. False if not."""
+        if self._ended or self._draining or self._sending or not self._outbox.empty():
+            return False
+        return self._conn.send_now(pack(call))
 
     def _number(self, pending: Pending) -> None:
         """Give *pending* the id of its next Call; under the lock."""
@@ -398,6 +407,7 @@ class Endpoint:
     @on_io
     def _drain(self) -> None:
         """rt-io: send the frames queued so far, up to _END, which closes the link."""
+        self._sending = True  # before _draining is cleared: see _write()
         self._draining = False
         try:
             for _ in range(self._outbox.qsize()):
@@ -412,6 +422,8 @@ class Endpoint:
                 self._draining = True
                 self._io.call_soon(self._drain)
             raise
+        finally:
+            self._sending = False
 
     @on_io
     def _send(self, frame: Frame) -> None:
