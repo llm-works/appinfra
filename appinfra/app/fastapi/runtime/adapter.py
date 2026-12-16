@@ -66,7 +66,7 @@ def check_telemetry(config: ApiConfig) -> None:
     """Refuse a telemetry other than the default on a FastAPI without native telemetry.
 
     Raises:
-        ConfigError: On FastAPI before 0.142, for any telemetry option given.
+        ConfigError: On FastAPI before 0.142, for a telemetry other than appinfra's default.
     """
     if NATIVE_TELEMETRY or config.telemetry == TELEMETRY_DEFAULT:
         return

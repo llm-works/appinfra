@@ -53,8 +53,8 @@ pytest_plugins = [
 ]
 
 # Tests of check.sh and the tooling only it runs (its pytest plugins, its warning policy, the
-# test-health report) are collected only with APPINFRA_TEST_CHECK_SH=1, which the CI jobs
-# running make check.ci set. They are expensive for what a local run catches: most run check.sh
+# test-health report) are collected only with APPINFRA_TEST_CHECK_SH=1, which one CI job,
+# Check (no DB), sets. They are expensive for what a local run catches: most run check.sh
 # itself, or pytest in a subprocess. Set it locally after a change to check.sh or that tooling.
 _CHECK_SH_TESTS = [
     "e2e/check_sh",

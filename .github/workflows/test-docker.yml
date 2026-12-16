@@ -87,16 +87,14 @@ jobs:
                         -f docker-compose.override.py${{ matrix.python-version }}.yml \
                         build
 
-      # tests/e2e/check_sh runs check.sh, whose behaviour does not depend on the Python
-      # version; the jobs running make check.ci (Check, macOS) set APPINFRA_TEST_CHECK_SH
-      # and cover it once each
+      # The tests of check.sh and its tooling are not collected here (APPINFRA_TEST_CHECK_SH
+      # unset, see tests/conftest.py): Check (no DB) runs them, once
       - name: Run tests
         working-directory: appinfra/scripts/cicd
         run: |
           docker compose -f docker-compose.yml \
                         -f docker-compose.override.py${{ matrix.python-version }}.yml \
-                        run --rm -e APPINFRA_PYTEST_ARGS=--ignore=tests/e2e/check_sh \
-                        cicd-test make test.all
+                        run --rm cicd-test make test.all
 
       - name: Cleanup Docker resources
         if: always()
@@ -351,7 +349,9 @@ jobs:
   # takes on first clone — `make setup` followed by `make check` — and catches
   # regressions where pytest tests forget to skip on PG-unavailable, or
   # imports require runtime services. Single Python version (3.12); the matrix
-  # `test` job already covers cross-version compat with a DB.
+  # `test` job already covers cross-version compat with a DB. Also the one job that
+  # runs the tests of check.sh and its tooling (APPINFRA_TEST_CHECK_SH, see
+  # tests/conftest.py), which a local make check leaves out.
   check-no-db:
     name: Check (no DB)
     runs-on: ubuntu-latest
@@ -514,8 +514,6 @@ jobs:
           make setup
 
       - name: Run make check.ci
-        env:
-          APPINFRA_TEST_CHECK_SH: "1"
         run: make check.ci
 
       - name: Stop postgres
