@@ -114,3 +114,34 @@ class TestStream:
         with pytest.raises(ClosedError):
             await reply.asend("second")
         assert channel.pending_count == 0
+
+
+class TestReplyCapacity:
+    @pytest.mark.asyncio
+    async def test_a_reply_holds_up_to_reply_capacity_unread_values(self) -> None:
+        channel, requests = _channel(reply_capacity=3)
+        stream = channel.stream("x", timeout=5.0)
+        reading = asyncio.create_task(anext(stream))
+        _, reply = await requests.arecv()
+        await reply.asend("first")
+        assert await reading == "first"  # the route reads no more
+        for i in range(3):
+            await reply.asend(i, timeout=0)
+        with pytest.raises(TimeoutError):
+            await reply.asend(3, timeout=0)
+        await stream.aclose()
+
+    @pytest.mark.asyncio
+    async def test_an_unbounded_reply_takes_posts(self) -> None:
+        channel, requests = _channel(reply_capacity=None)
+
+        async def parent() -> None:
+            _, reply = await requests.arecv()
+            for i in range(100):
+                reply.post(i)
+            reply.close()
+
+        answering = asyncio.create_task(parent())
+        values = [v async for v in channel.stream("x", timeout=5.0)]
+        assert values == list(range(100))
+        await answering

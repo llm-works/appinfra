@@ -94,6 +94,7 @@ class TestIPCConfig:
         assert config.response_timeout == 60.0
         assert config.max_pending == 100
         assert config.enable_health_reporting is True
+        assert config.reply_capacity == 64
 
     def test_custom_values(self):
         """Test custom configuration values."""
@@ -101,10 +102,12 @@ class TestIPCConfig:
             response_timeout=30.0,
             max_pending=50,
             enable_health_reporting=False,
+            reply_capacity=None,
         )
         assert config.response_timeout == 30.0
         assert config.max_pending == 50
         assert config.enable_health_reporting is False
+        assert config.reply_capacity is None
 
 
 class TestApiConfig:

@@ -476,6 +476,15 @@ class TestSubprocessConfigurer:
 
         assert builder._api.ipc.max_pending == 200
 
+    def test_reply_capacity(self, mock_fastapi, mock_lg):
+        """None included: an unbounded reply Chan."""
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.subprocess.with_ipc().with_reply_capacity(None).done()
+
+        assert builder._api.ipc.reply_capacity is None
+
     def test_health_reporting(self, mock_fastapi, mock_lg):
         """Test health reporting configuration."""
         from appinfra.app.fastapi.builder.server import ServerBuilder

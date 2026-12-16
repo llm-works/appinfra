@@ -136,6 +136,20 @@ class SubprocessConfigurer(Generic[P]):
         self._ipc().max_pending = max_pending
         return self
 
+    def with_reply_capacity(self, capacity: int | None) -> Self:
+        """
+        Set the capacity of each request's reply Chan.
+
+        Args:
+            capacity: Values a reply Chan holds unread (default: 64); None =
+                unbounded, so the main process can post() replies
+
+        Returns:
+            Self for method chaining
+        """
+        self._ipc().reply_capacity = capacity
+        return self
+
     def with_health_reporting(self, enabled: bool = True) -> Self:
         """
         Enable/disable IPC health reporting in health endpoint.

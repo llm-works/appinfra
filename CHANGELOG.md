@@ -27,6 +27,8 @@ For API stability guarantees and deprecation policy, see
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises
   `TypeError`.
+- `IPCConfig.reply_capacity` (`with_reply_capacity()`): the capacity of a FastAPI IPC reply
+  Chan; `None` makes it unbounded, so the main process can `post()`.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.
@@ -95,6 +97,8 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- A FastAPI IPC reply Chan holds 64 values by default, not 1: a main process's `send()` waits for
+  room only once a route has 64 values unread.
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their
   contract: `execute()` is `run()`, `teardown()` is `finalize()`, readiness is announced with
   `ready()`, and `is_healthy()` is gone.

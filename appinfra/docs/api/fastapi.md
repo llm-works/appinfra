@@ -199,6 +199,7 @@ server = (
     # IPC tuning
     .with_response_timeout(30.0)  # Per-request timeout
     .with_max_pending(200)  # Max concurrent requests; the requests Chan's capacity
+    .with_reply_capacity(64)  # Unread values a reply Chan holds; None = unbounded
     .with_health_reporting(True)  # Include IPC in health endpoint
     # Or bulk config
     .with_config(IPCConfig(...))
@@ -616,8 +617,8 @@ async def process_handler(request: Request):
 
 `submit()` raises `TimeoutError` when no reply comes within the timeout, which covers sending the
 request too, and `RuntimeError` when `max_pending` requests are already in flight. A reply Chan is
-closed once its handler stops waiting, so the main process replying after that gets `ClosedError`
-instead of sending a value nobody reads.
+closed once its handler stops waiting, so the main process `send()`ing after that gets
+`ClosedError` instead of sending a value nobody reads.
 
 ### Streaming Responses
 
@@ -637,6 +638,31 @@ async def stream_handler(request: Request):
 
     return StreamingResponse(generate())
 ```
+
+### Reply Capacity
+
+Each reply Chan holds up to `IPCConfig.reply_capacity` values (64 by default) that its route has
+not read yet. The reply Chan lives in the subprocess, so the main process holds a proxy of it: every
+`send()` waits for the subprocess's answer, and also for room once the route falls that far behind.
+A main process that must not wait for a slow client sends with `timeout=0`, and handles
+`TimeoutError`: keep the value for later, or give up on the stream. With `reply_capacity=None`
+the reply Chan is unbounded, and the main process can `post()` values without waiting at all
+(`post()` raises `TypeError` on a bounded reply Chan, so a main process that posts needs `None`); a
+client that stops reading then leaves the values it has not read in the subprocess's memory, as
+many as the main process sends. A `post()` is not answered, so one to a reply Chan its route has
+closed is dropped without an error: a main process that posts, and must stop once the route has
+gone, `send()`s now and then (`ClosedError` once it has gone), or learns of the disconnect its
+own way.
+
+Memory: each reply Chan holds up to `reply_capacity` values, and keeps those its route did not read
+after the route stops, until the main process lets go of the reply Chan. The bound is
+`reply_capacity` values per request in flight (at most `max_pending`) and per reply Chan the main
+process still holds; dropping a reply Chan once its stream is over, or once a `send()` raised
+`ClosedError`, frees its values. With `reply_capacity=None` a reply Chan has no bound: it holds
+what the main process posts and its route has not read.
+
+Values the main process sends or posts on a reply Chan before it closes the reply Chan reach the
+route before the close, so the stream ends after its last value.
 
 ## IPC Pattern Guide
 
@@ -853,6 +879,7 @@ config = IPCConfig(
     response_timeout=60.0,  # Default request timeout
     max_pending=100,  # Max pending requests; the requests Chan's capacity
     enable_health_reporting=True,  # IPC status in health endpoint
+    reply_capacity=64,  # Unread values a reply Chan holds; None = unbounded
 )
 ```
 

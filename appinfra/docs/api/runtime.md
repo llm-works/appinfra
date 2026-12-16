@@ -992,6 +992,11 @@ result = reply.recv(timeout=5.0)
 - a close on any side closes the channel for all of them; the home exiting fails the calls of
   every proxy with `ChanClosedError`; a proxy's process exiting drops its waiting calls, and the
   values it already sent stay
+- values a proxy sends or posts before its `close()` reach the home before the close, so a
+  receiver gets each of them, then `ChanClosedError`. That holds for a `post()` too, which waits
+  for nothing, and through a proxy handed on to a third process. It covers calls made on one
+  thread, or ordered before the close; a send racing the close from another thread may come
+  after it, and is refused
 - on an event loop's thread a proxy refuses `send()`, `recv()` and `len()`, `timeout=0`
   included: coroutines `await asend()` and `arecv()`. Its `close()` only posts, and is taken there
 - `post(v)` on a proxy of an unbounded channel sends without waiting, from any thread or event
