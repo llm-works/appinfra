@@ -83,8 +83,11 @@ validation = [
 fastapi = [
     # Both are 0.x and break APIs in minor releases: capped one minor past the newest
     # tested version, raised after testing a newer one
-    # 0.142 first takes FastAPI(telemetry=...), which ApiConfig.telemetry sets
-    "fastapi>=0.142.0,<0.169",
+    # FastAPI takes telemetry= from 0.142: on an older one ApiConfig.telemetry must keep
+    # its default. A floor of 0.142 lets the NATIVE_TELEMETRY check in
+    # appinfra/app/fastapi/runtime/adapter.py go; 0.165.2, TELEMETRY_DEFAULT in
+    # appinfra/app/fastapi/config/api.py
+    "fastapi>=0.133.0,<0.169",
     "uvicorn[standard]>=0.23.0,<0.58",
 ]
 hotreload = [
@@ -230,7 +233,8 @@ source = ["appinfra"]
 omit = ["*/test/*", "*/tests/*", "*_test.py", "*/testing.py", "*/scripts/check_pytest/*",
         "*/service/bench.py"]
 # Python subprocesses the tests start count too: the pytest plugins are tested through pytest
-# runs in subprocesses, as their audit hook and patches cannot be undone in the test process.
+# runs in subprocesses (with APPINFRA_TEST_CHECK_SH=1, see tests/conftest.py), as their audit
+# hook and patches cannot be undone in the test process.
 # _exit saves the data of processes that end through os._exit, as multiprocessing children do.
 patch = ["subprocess", "_exit"]
 

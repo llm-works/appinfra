@@ -101,8 +101,9 @@ For API stability guarantees and deprecation policy, see
 - A task spawned with `done=` is no longer detached: `wait()` and `await` return its outcome, which
   is also sent on the channel. A failure sent there is not logged.
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
-  OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
-  FastAPI 0.142 or later.
+  OpenTelemetry options, over appinfra's default of `logs` off. They need FastAPI 0.142 or
+  later: on an older FastAPI, a `telemetry` other than the default raises `ConfigError` when the
+  app is built, or before the subprocess starts.
 - `make check` runs examples with the project's pytest `filterwarnings` ignores applied: a warning
   the test suite ignores does not fail an example.
 - The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise
@@ -174,6 +175,9 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- `make deps`: the available column shows the newest release whenever it is newer than the
+  installed one, within the range or not. It showed only releases outside the range, so a package
+  behind that CI does not install showed the release it is behind in no column.
 - A task killed before its function is called ends as stopped at once, never lost: a thread not
   yet run, an async function behind a held loop, a process task whose child is not being started,
   a Scheduler job no worker has. It was lost after `kill_timeout`, and then its call never began.

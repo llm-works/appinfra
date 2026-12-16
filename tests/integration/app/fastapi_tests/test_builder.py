@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from appinfra.app.fastapi.runtime.adapter import NATIVE_TELEMETRY
+
 
 @pytest.fixture
 def mock_lg():
@@ -49,7 +51,17 @@ class TestDocsRoutes:
 
 class TestTelemetry:
     @pytest.mark.parametrize(
-        "telemetry", [None, {"tracing": False}], ids=["default", "other-option"]
+        "telemetry",
+        [
+            None,
+            pytest.param(
+                {"tracing": False},
+                marks=pytest.mark.skipif(
+                    not NATIVE_TELEMETRY, reason="FastAPI before 0.142 takes no option"
+                ),
+            ),
+        ],
+        ids=["default", "other-option"],
     )
     def test_the_app_answers_with_fastapis_otel_logs_off(self, mock_lg, telemetry):
         """The app answers with FastAPI's OTel log records off, other options named or not."""

@@ -11,8 +11,9 @@ from .ipc import IPCConfig
 from .uvicorn import UvicornConfig
 
 # FastAPI's OTel log records call opentelemetry._logs.get_logger() on every request,
-# which opentelemetry-api 1.46 no longer takes as FastAPI calls it: every request raises
-_TELEMETRY_DEFAULT: dict[str, Any] = {"logs": False}
+# which opentelemetry-api 1.46 no longer takes as FastAPI 0.142 to 0.165.1 call it: every
+# request raises. Fixed in FastAPI 0.165.2: drop this default once the fastapi floor is there
+TELEMETRY_DEFAULT: dict[str, Any] = {"logs": False}
 
 
 @dataclass
@@ -78,4 +79,4 @@ class ApiConfig:
                 "ApiConfig.telemetry must be a mapping (api.telemetry in the config), "
                 f"got {type(self.telemetry).__name__}"
             )
-        self.telemetry = {**_TELEMETRY_DEFAULT, **self.telemetry}
+        self.telemetry = {**TELEMETRY_DEFAULT, **self.telemetry}

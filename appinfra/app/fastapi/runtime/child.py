@@ -10,7 +10,7 @@ from typing import Any
 from ....runtime import Chan, this_task
 from ..config.api import ApiConfig
 from ..errors import ConfigError
-from .adapter import FastAPIAdapter
+from .adapter import FastAPIAdapter, check_telemetry
 from .ipc import IPCChannel, Request
 
 
@@ -68,8 +68,10 @@ def check_config(config: ApiConfig) -> None:
     Raises:
         ConfigError: For a port outside 0-65535, no host, or more than one
             worker: uvicorn's multi-worker mode needs the app as an import
-            string, and the subprocess is given the built app object.
+            string, and the subprocess is given the built app object. For a
+            telemetry the installed FastAPI cannot take (check_telemetry()).
     """
+    check_telemetry(config)
     if config.port < 0 or config.port > 65535:
         raise ConfigError(f"Invalid port: {config.port}")
     if not config.host:
