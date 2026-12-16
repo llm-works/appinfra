@@ -297,8 +297,6 @@ class _TaskOps(Protocol):
 
     def _kill(self, t: _Task) -> None: ...
 
-    def _kill_after(self, t: _Task, timeout: float) -> None: ...
-
 
 class Task:
     """A task, as spawn() returns it: what its caller waits on and cancels it with.
@@ -572,10 +570,6 @@ class Task:
     def _failed(self) -> bool:
         """True if the task raised; answered from an end hook, before wait() can."""
         return self._t.exception is not None
-
-    def _kill_after(self, timeout: float) -> None:
-        """kill() the task if it is still running *timeout* seconds on; returns at once."""
-        self._rt._kill_after(self._t, timeout)
 
     def __repr__(self) -> str:
         """``<Task 7 running>``, or ``<Task 7 db running>`` with its name."""

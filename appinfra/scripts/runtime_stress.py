@@ -91,12 +91,11 @@ _SHOWN = 1.0
 
 # How a round that went wrong is reported
 _STUCK = "stuck"
-_RAISED = "stop raised"
 _UNEXPECTED = "unexpected:"
 
 # A command's own options, which follow its name
 _OWN_OPTIONS = ("-n", "--rounds", "-s", "--seed")
-_WRONG = (_STUCK, _RAISED, _UNEXPECTED)
+_WRONG = (_STUCK, _UNEXPECTED)
 
 
 def _spin(steps: int) -> None:

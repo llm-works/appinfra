@@ -1989,20 +1989,6 @@ class TestFlush:
             fn.release.set()
         assert t.join(5.0)
 
-    def test_a_thread_still_running_at_its_kill_after_is_lost(
-        self, rt: Runtime
-    ) -> None:
-        """Task._kill_after() is a kill() on a timer: a thread is lost by it."""
-        fn = IgnoresItsStop()
-        t = rt.spawn(fn, name="deaf")
-        assert fn.entered.wait(5.0)
-        try:
-            t.cancel()._kill_after(0)  # Private: the delayed kill
-            assert t.join(5.0)
-            assert t.lost and not t.alive()
-        finally:
-            fn.release.set()
-
     def test_a_task_not_told_to_stop_is_left_alone(self, rt: Runtime) -> None:
         parked = Parked()
         t = rt.spawn(parked.run)

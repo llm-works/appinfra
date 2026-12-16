@@ -42,6 +42,7 @@ appinfra docs find <text>        # Search documentation for text
 - [Logging System](api/logging.md) - Logger and handlers
 - [Database Layer](api/database.md) - PostgreSQL interface
 - [Runtime](api/runtime.md) - Tasks, channels and worker processes
+- [Services](api/service.md) - Long-running services on the runtime
 - [Time & Scheduling](api/time.md) - Ticker, scheduler, utilities
 - [Utilities](api/utilities.md) - DotDict, Config, rate limiting
 - [Exceptions](api/errors.md) - Exception hierarchy

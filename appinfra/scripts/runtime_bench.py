@@ -6,8 +6,9 @@
 """
 Print what idle tasks cost on this machine and Python version, side by side: a task
 of each kind on appinfra.runtime (on the event loop, on a thread of its own, in a
-process of its own), and an async service of appinfra.service on the loop. For each,
-the net memory cost (and for loop tasks, threads and services, the part without
+process of its own), and services of appinfra.service: async on the loop, sync on a
+thread of their own, and async on Scheduler workers. For each, the net memory cost
+(and for loop tasks, threads and async services on the loop, the part without
 appinfra and appinfra's), the rate they start and stop, alone and by one stop of a
 runtime, or a Services, of their own, and the request/reply rate between two of them
 over Chans. See appinfra.runtime.bench and appinfra.service.bench.
@@ -16,7 +17,6 @@ over Chans. See appinfra.runtime.bench and appinfra.service.bench.
 from __future__ import annotations
 
 import argparse
-import operator
 import platform
 import sys
 from collections.abc import Callable
@@ -39,6 +39,7 @@ from appinfra.runtime import (  # noqa: E402
     Chan,
     Config,
     Runtime,
+    SchedulerPolicy,
     Target,
     TaskDone,
     this_task,
@@ -61,8 +62,13 @@ from appinfra.runtime.bench import (  # noqa: E402
     thread_round_trip_rate,
     thread_runtime_rates,
 )
+from appinfra.runtime.scheduler import Scheduler  # noqa: E402
 from appinfra.service.bench import (  # noqa: E402
     Idle,
+    IdleSync,
+    ServiceMaker,
+    Stamp,
+    StampSync,
     service_cost,
     service_latencies,
     service_rates,
@@ -76,17 +82,19 @@ from appinfra.time import delta_str  # noqa: E402
 class _Column:
     """The numbers of one column: bytes per item, rates per second, and the
     start latencies. A number a column has no measurement for is None,
-    printed as a dash: a process has no part without appinfra to tell apart."""
+    printed as a dash: a process has no part without appinfra to tell apart,
+    and the bench measures neither the memory of sync and SCHED services nor
+    request/reply between sync ones."""
 
     count: int
-    net: float
-    base: float | None
-    appinfra: float | None
-    start: float
-    latency: Latencies
-    stop: float
-    stop_all: float
-    trips: float
+    net: float | None = None
+    base: float | None = None
+    appinfra: float | None = None
+    start: float | None = None
+    latency: Latencies | None = None
+    stop: float | None = None
+    stop_all: float | None = None
+    trips: float | None = None
 
 
 # Spawns each column's start latencies are taken over, whatever its item
@@ -98,17 +106,37 @@ _NOTES = [
     ("net cost", "per idle item; a process: its child's private memory (Linux)"),
     ("base", "a plain asyncio task or thread, parked alike; no thread stack"),
     ("start", "spawn() of all at once, until each runs (a service: is ready)"),
-    (
-        "start latency",
-        f"spawn() of {_SAMPLES:,}, one at a time, to the first instruction",
-    ),
-    ("", "(a service: its run())"),
+    ("start latency", f"{_SAMPLES:,} spawn()s, one at a time, to the call or run()"),
     ("stop, each", "cancel() of each, then wait()"),
     ("stop, all", "one stop() of the runtime; for services, of the Services"),
     ("request/reply", "round trips over Chans between two of them"),
+    ("SCHED service", "async, on warm Scheduler workers; one per async slot at most"),
+    ("—", "not measured: a process's parts, sync/SCHED memory, sync trips"),
 ]
-# The columns, in the order printed
-_HEADS = ["process task", "thread task", "loop task", "service"]
+# The columns of each table, in the order printed, as (kind, head): tasks,
+# then services, each slowest first
+_TABLES = [
+    [("process", "process task"), ("thread", "thread task"), ("loop", "loop task")],
+    [
+        ("sched", "SCHED service"),
+        ("sync", "sync service"),
+        ("async", "async service"),
+    ],
+]
+
+
+# The item counts the command line sets: flag, name, default and help
+_COUNTS = [
+    ("-n", "--count", 20_000, "loop tasks to run, and round trips for every column"),
+    (
+        "-s",
+        "--services",
+        5_000,
+        "async services to run; on Scheduler workers, at most one per async slot",
+    ),
+    ("-t", "--threads", 1_000, "thread tasks, and sync services, to run"),
+    ("-p", "--processes", 20, "process tasks to run"),
+]
 
 
 def _positive(value: str) -> int:
@@ -126,22 +154,10 @@ class Bench(App):
     def add_args(self) -> None:
         """The standard arguments, and how many items to measure."""
         super().add_args()
-        self.parser.add_argument(
-            "-n",
-            "--count",
-            type=_positive,
-            default=20_000,
-            help="loop tasks to run, and round trips for every column",
-        )
-        self.parser.add_argument(
-            "-s", "--services", type=_positive, default=5_000, help="services to run"
-        )
-        self.parser.add_argument(
-            "-t", "--threads", type=_positive, default=1_000, help="thread tasks to run"
-        )
-        self.parser.add_argument(
-            "-p", "--processes", type=_positive, default=20, help="process tasks to run"
-        )
+        for short, name, default, text in _COUNTS:
+            self.parser.add_argument(
+                short, name, type=_positive, default=default, help=text
+            )
         self.parser.add_argument(
             "-c",
             "--cores",
@@ -156,7 +172,11 @@ class Bench(App):
         --cores at once, and print their numbers."""
         a = self.args
         sizes = {"process": (a.processes, a.count), "thread": (a.threads, a.count)}
-        sizes |= {"loop": (a.count, a.count), "service": (a.services, a.count)}
+        sizes |= {"loop": (a.count, a.count), "async": (a.services, a.count)}
+        sizes |= {
+            "sync": (a.threads, a.count),
+            "sched": (_sched_size(a.services), a.count),
+        }
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
         self.lg.info(
             "measuring",
@@ -173,7 +193,7 @@ class Bench(App):
         if results is None:
             return 1
         self.lg.info("done")
-        columns = [_column(head, sizes, results) for head in _KINDS]
+        columns = {kind: _column(kind, sizes, results) for kind in _KINDS}
         _report(a.count, columns)
         return 0
 
@@ -212,22 +232,73 @@ def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
-def _service_rates(lg: Logger, n: int, trips: int) -> JobResult:
-    """Services spawned until ready, and stopped by a cancel() of each."""
+# The Scheduler workers' policy, and what caps the SCHED column's count
+_SCHED_POLICY = SchedulerPolicy()
+
+
+def _on_sched(lg: Logger, measure: Callable[[Runtime, int], Any], n: int) -> Any:
+    """*measure*(runtime, *n*), on a runtime of its own with Scheduler workers,
+    each one up before: their start is paid once, not by what is measured."""
+    config = Config(default_target=Target.LOCAL)
+    with Runtime(lg, config, spawner=lambda rt: Scheduler(rt, _SCHED_POLICY)) as rt:
+        # A worker of its own for each while fewer than max_workers run
+        service_rates(rt, lg, _SCHED_POLICY.max_workers, Idle, target=Target.SCHED)
+        return measure(rt, n)
+
+
+def _sched_size(services: int) -> int:
+    """Services on Scheduler workers: *services*, at most one per async slot,
+    which an idle one holds for good."""
+    return min(services, _SCHED_POLICY.max_workers * _SCHED_POLICY.async_slots)
+
+
+# Runs a measurement on a runtime of its own: _on_runtime or _on_sched
+Runner = Callable[[Logger, Callable[[Runtime, int], Any], int], Any]
+
+
+def _service_rates(
+    lg: Logger, n: int, make: ServiceMaker, on: Runner, target: Target
+) -> JobResult:
+    """Services *make* makes, on *target*, spawned until ready, and stopped by
+    a cancel() of each."""
 
     def measure(rt: Runtime, n: int) -> tuple[float, float]:
-        return service_rates(rt, lg, n, Idle, target=Target.LOCAL)
+        return service_rates(rt, lg, n, make, target=target)
 
-    return _pair("start", "stop", _on_runtime(lg, measure, n))
+    return _pair("start", "stop", on(lg, measure, n))
 
 
-def _service_stop_all(lg: Logger, n: int, trips: int) -> JobResult:
-    """Services stopped by one cancel() of their Services."""
+def _service_stop_all(
+    lg: Logger, n: int, make: ServiceMaker, on: Runner, target: Target
+) -> JobResult:
+    """Services *make* makes, on *target*, stopped by one cancel() of their
+    Services."""
 
     def measure(rt: Runtime, n: int) -> float:
-        return service_stop_all_rate(rt, lg, n, Idle, target=Target.LOCAL)
+        return service_stop_all_rate(rt, lg, n, make, target=target)
 
-    return {"stop_all": _on_runtime(lg, measure, n)}
+    return {"stop_all": on(lg, measure, n)}
+
+
+def _service_latency(
+    lg: Logger, make: ServiceMaker, on: Runner, target: Target
+) -> JobResult:
+    """Start latencies of services *make* makes, on *target*, over _SAMPLES
+    spawns."""
+
+    def measure(rt: Runtime, n: int) -> Latencies:
+        return service_latencies(rt, lg, n, make, target=target)
+
+    return {"latency": on(lg, measure, _SAMPLES)}
+
+
+def _service_trips(lg: Logger, trips: int, on: Runner, target: Target) -> JobResult:
+    """Round trips between two async services on *target*."""
+
+    def measure(rt: Runtime, trips: int) -> float:
+        return service_round_trip_rate(rt, lg, trips, target=target)
+
+    return {"trips": on(lg, measure, trips)}
 
 
 def _latencies(lg: Logger, measure: Callable[[Runtime, int], Latencies]) -> JobResult:
@@ -250,9 +321,22 @@ _JOBS: dict[str, Job] = {
     "process rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
-    "service latency": lambda lg, n, _: _latencies(
-        lg, lambda rt, n: service_latencies(rt, lg, n)
+    "async latency": lambda lg, n, _: _service_latency(
+        lg, Stamp, _on_runtime, Target.LOCAL
     ),
+    "sched latency": lambda lg, n, _: _service_latency(
+        lg, Stamp, _on_sched, Target.SCHED
+    ),
+    "sync latency": lambda lg, n, _: _service_latency(
+        lg, StampSync, _on_runtime, Target.LOCAL
+    ),
+    "sched rates": lambda lg, n, _: _service_rates(
+        lg, n, Idle, _on_sched, Target.SCHED
+    ),
+    "sched stop": lambda lg, n, _: _service_stop_all(
+        lg, n, Idle, _on_sched, Target.SCHED
+    ),
+    "sched trips": lambda lg, _, t: _service_trips(lg, t, _on_sched, Target.SCHED),
     "loop runtime": lambda lg, n, _: {"stop_all": loop_runtime_rates(lg, n)[1]},
     "process memory": _process_memory,
     "thread runtime": lambda lg, n, _: {"stop_all": thread_runtime_rates(lg, n)[1]},
@@ -262,9 +346,19 @@ _JOBS: dict[str, Job] = {
     "loop rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, loop_rates, n)
     ),
-    "service memory": _service_memory,
-    "service stop": _service_stop_all,
-    "service rates": _service_rates,
+    "async memory": _service_memory,
+    "async stop": lambda lg, n, _: _service_stop_all(
+        lg, n, Idle, _on_runtime, Target.LOCAL
+    ),
+    "async rates": lambda lg, n, _: _service_rates(
+        lg, n, Idle, _on_runtime, Target.LOCAL
+    ),
+    "sync stop": lambda lg, n, _: _service_stop_all(
+        lg, n, IdleSync, _on_runtime, Target.LOCAL
+    ),
+    "sync rates": lambda lg, n, _: _service_rates(
+        lg, n, IdleSync, _on_runtime, Target.LOCAL
+    ),
     "process latency": lambda lg, n, _: _latencies(lg, process_latencies),
     "loop latency": lambda lg, n, _: _latencies(lg, loop_latencies),
     "thread latency": lambda lg, n, _: _latencies(lg, thread_latencies),
@@ -277,12 +371,10 @@ _JOBS: dict[str, Job] = {
         "trips": _on_runtime(lg, thread_round_trip_rate, t)
     },
     "loop trips": lambda lg, _, t: {"trips": _on_runtime(lg, loop_round_trip_rate, t)},
-    "service trips": lambda lg, _, t: {
-        "trips": _on_runtime(lg, lambda rt, t: service_round_trip_rate(rt, lg, t), t)
-    },
+    "async trips": lambda lg, _, t: _service_trips(lg, t, _on_runtime, Target.LOCAL),
 }
 # The kinds, by column, in the order printed
-_KINDS = ["process", "thread", "loop", "service"]
+_KINDS = [kind for table in _TABLES for kind, _ in table]
 
 
 def _job(name: str, count: int, trips: int) -> JobResult:
@@ -358,7 +450,7 @@ def _column(
     kind: str, sizes: dict[str, tuple[int, int]], results: dict[str, JobResult]
 ) -> _Column:
     """The column of *kind*, from its measurements' results."""
-    fields: JobResult = {"base": None, "appinfra": None}
+    fields: JobResult = {}
     for name, result in results.items():
         if name.split()[0] == kind:
             fields |= result
@@ -395,19 +487,33 @@ def _rows(columns: list[_Column]) -> list[tuple[str, list[str]]]:
         ("request/reply", "trips", "/s"),
     ]
     return [
-        (label, [_cell(operator.attrgetter(f)(c), unit) for c in columns])
-        for label, f, unit in rows
+        (label, [_cell(_value(c, f), unit) for c in columns]) for label, f, unit in rows
     ]
 
 
-def _report(trips: int, columns: list[_Column]) -> None:
-    """Print the numbers of one run, a column for each task kind."""
+def _value(column: _Column, path: str) -> float | None:
+    """The value at *path* of *column*: None where the column has none."""
+    value: Any = column
+    for name in path.split("."):
+        value = getattr(value, name)
+        if value is None:
+            return None
+    return float(value)
+
+
+def _report(trips: int, columns: dict[str, _Column]) -> None:
+    """Print the numbers of one run, from its *columns* by kind: a table of
+    the task kinds, then one of the services, a column for each."""
     python = f"{platform.python_implementation()} {platform.python_version()}"
-    counts = ", ".join(f"{c.count:,} {h}s" for h, c in zip(_HEADS, columns))
-    print(f"\nIdle {counts}; {trips:,} round trips each; {python}\n")
-    print(f"  {'':<20}" + "".join(f"{h:>15}" for h in _HEADS))
-    for label, cells in _rows(columns):
-        print(f"  {label:<20}" + "".join(f"{cell:>15}" for cell in cells))
+    print(f"\n{python}; {trips:,} round trips each")
+    for pairs in _TABLES:
+        heads = [head for _, head in pairs]
+        table = [columns[kind] for kind, _ in pairs]
+        counts = ", ".join(f"{c.count:,} {h}s" for h, c in zip(heads, table))
+        print(f"\nIdle {counts}\n")
+        print(f"  {'':<20}" + "".join(f"{h:>15}" for h in heads))
+        for label, cells in _rows(table):
+            print(f"  {label:<20}" + "".join(f"{cell:>15}" for cell in cells))
     print()
     for label, note in _NOTES:
         print(f"  {label:<16}{note}")

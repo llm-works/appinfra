@@ -413,12 +413,6 @@ class _Runtime:
                 interrupt = interrupt or e
         return interrupt
 
-    def _kill_after(self, t: _Task, timeout: float) -> None:
-        """Task._kill_after(): kill *t* if still running *timeout* seconds on,
-        on an rt-io timer, which a held loop does not delay. Dropped once rt-io
-        has stopped: shutdown() hard-stops instead."""
-        self._unless_ended(t, timeout, functools.partial(self._kill, t))
-
     def _unless_ended(self, t: _Task, delay: float, fn: Callable[[], None]) -> None:
         """Call *fn* on rt-io *delay* seconds on, unless *t* has ended by then.
         Dropped once rt-io has stopped."""

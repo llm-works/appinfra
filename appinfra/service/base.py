@@ -72,7 +72,8 @@ class Service(ABC):
         """Announce the service ready; a later call does nothing.
 
         Raises:
-            RuntimeError: Outside the service's run.
+            RuntimeError: On a service object no run has begun on, such as
+                the caller's copy of one run in a worker.
         """
         announce = getattr(self, "_announce", None)
         if announce is None:
