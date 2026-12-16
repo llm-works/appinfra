@@ -144,6 +144,8 @@ def _queue_stream(count: int, value: bytes) -> Stream:
         stream = _stream(count, put, functools.partial(done.get, timeout=DUE))
     except BaseException:
         taking.kill()
+        # The values still on their way go nowhere: not waited for at exit
+        values.cancel_join_thread()
         raise
     finally:
         taking.join(DUE)
@@ -177,8 +179,10 @@ def echo(sock: socket.socket) -> None:
 
 def _socket_round_trip(count: int, value: bytes) -> float:
     """Seconds per round trip, over *count*: *value* pickled to a child over a
-    socket pair, both ends blocking, and its answer read."""
+    socket pair, both ends blocking, and its answer read; TimeoutError if
+    the child does not answer within DUE."""
     near, far = socket.socketpair()
+    near.settimeout(DUE)  # a child that does not answer: TimeoutError
     with near:
         with far:  # the child holds its own copy once started
             echoing = _context().Process(target=echo, args=(far,))
@@ -194,3 +198,6 @@ def _socket_round_trip(count: int, value: bytes) -> float:
         finally:
             near.close()  # ends echo()
             echoing.join(DUE)
+            if echoing.is_alive():  # one that hangs: not left running
+                echoing.kill()
+                echoing.join()

@@ -294,6 +294,22 @@ class TestFrames:
         finally:
             peer.close()
 
+    def test_a_frame_sent_as_a_round_ends_its_write_is_written_the_next_round(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """Sent by a callback the end-of-round write runs (here a close), with
+        nothing else queued: the thread does not wait for other traffic."""
+        mine, peer = pair
+        b_mine, b_peer = socket.socketpair()
+        try:
+            b, _ = opened(io, b_mine)
+            mine.shutdown(socket.SHUT_WR)  # its next write fails, unread
+            a = io.open(mine, lambda conn, payload: None, lambda conn: b.send(b"after"))
+            io.call_soon(lambda: a.send(b"lost"))
+            assert read_frame(b_peer) == b"after"
+        finally:
+            b_peer.close()
+
     def test_a_sender_writes_no_frame_ahead_of_queued_bytes_or_too_long_or_closed(
         self, io: IO, pair: Pair
     ) -> None:

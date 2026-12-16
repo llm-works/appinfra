@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The link benchmark's least round trip, when its child cannot start."""
+"""The link benchmark's least round trip, when its child cannot start or
+does not answer."""
 
 from __future__ import annotations
 
 import multiprocessing
 import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from appinfra.runtime.bench import link as link_module
+
+_ROOT = Path(__file__).parents[3]  # where tests.helpers imports from
 
 
 class _NoStart(multiprocessing.Process):
@@ -45,3 +52,32 @@ def test_a_child_that_cannot_start_raises_its_own_error(
         link_module._socket_round_trip(1, b"x")
     assert len(made) == 2
     assert all(end.fileno() == -1 for end in made)  # both closed
+
+
+def test_an_aborted_queue_stream_lets_its_process_exit() -> None:
+    """Its values never reach the child: the process ends with the abort."""
+    ended = subprocess.run(
+        [sys.executable, "-m", "tests.helpers.queue_abort"],
+        capture_output=True,
+        text=True,
+        timeout=60,  # the failure path: a process waiting at exit
+        cwd=_ROOT,
+    )
+    assert ended.returncode == 1
+    assert "RuntimeError: aborted" in ended.stderr
+
+
+def hang(sock: socket.socket) -> None:
+    """In the child: hold the socket, answer nothing, end only when killed."""
+    threading.Event().wait()
+
+
+def test_a_child_that_does_not_answer_times_out_and_is_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timeout is what is tested: DUE is made short."""
+    monkeypatch.setattr(link_module, "DUE", 0.2)
+    monkeypatch.setattr(link_module, "echo", hang)
+    with pytest.raises(TimeoutError):
+        link_module._socket_round_trip(1, b"x")
+    assert multiprocessing.active_children() == []

@@ -138,7 +138,10 @@ def unpack(payload: bytes) -> Frame:
     """The frame pack() made *payload* of; TypeError for bytes of no frame."""
     packed = pickle.loads(payload)
     try:
-        frame: Frame = _TYPES[packed[0]](*packed[1:])
+        tag = packed[0]
+        if type(tag) is not int or not 0 <= tag < len(_TYPES):  # a bool or -1 too
+            raise TypeError(f"no frame tag: {tag!r}")
+        frame: Frame = _TYPES[tag](*packed[1:])
         return frame
     except (IndexError, KeyError, TypeError) as e:
         raise TypeError(f"unknown link frame: {type(packed).__name__}") from e

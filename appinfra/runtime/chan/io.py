@@ -319,9 +319,9 @@ class IO:
 
     def _timeout(self) -> float | None:
         """Seconds until the next timer is due, at most _MAX_WAIT; None with
-        none; 0 while hot, or while a call waits unannounced."""
+        none; 0 while hot, or while a call or a write waits unannounced."""
         self._hot = bool(self._hot_until) and time.monotonic() < self._hot_until
-        if self._hot or not self._calls.empty():
+        if self._hot or self._unwritten or not self._calls.empty():
             return 0.0
         while self._timers and self._timers[0].cancelled:
             heapq.heappop(self._timers)
