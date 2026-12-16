@@ -110,7 +110,8 @@ The stop reaches each kind in its own way:
 
 A service is ready as `run()` begins, unless its class sets `announces_ready = True`: then it is
 ready once it calls `self.ready()`, within the start timeout. A later call does nothing; a call
-on a service whose run has not begun raises `RuntimeError`.
+on a service object no run has begun on (the caller's copy of a service run in a worker, say)
+raises `RuntimeError`.
 
 `task.wait_ready(timeout=None, *, stop=None)` waits for it, and `await task.await_ready()` in a
 coroutine. Both return once the service is ready, and raise `NotReadyError` if it will not be:
