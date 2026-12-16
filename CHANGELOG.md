@@ -174,6 +174,9 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- `make deps`: the available column shows the newest release whenever it is newer than the
+  installed one, within the range or not. It showed only releases outside the range, so a package
+  behind that CI does not install showed the release it is behind in no column.
 - A task killed before its function is called ends as stopped at once, never lost: a thread not
   yet run, an async function behind a held loop, a process task whose child is not being started,
   a Scheduler job no worker has. It was lost after `kill_timeout`, and then its call never began.

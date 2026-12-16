@@ -12,8 +12,8 @@ in the running interpreter, and the releases pip finds for each: ``pip index
 versions`` asks the indexes pip itself installs from (index-url,
 extra-index-url, find-links, credentials), skipping yanked releases and
 releases for other Python versions. Each package gets a line: required range,
-installed version, newest release within the range and outside it, and a
-status:
+installed version, the version CI installs, the newest release if newer than
+the installed one, and a status:
 
 - ✓: up to date, the newest release within the range is installed
 - behind: a newer release within the range is not installed
@@ -453,29 +453,20 @@ def shown_version(version: Version) -> str:
     return str(version)
 
 
-def _newer(row: Row) -> dict[str, Version]:
-    """The newer releases: "behind" within the range, "capped" the newest outside it."""
-    if row.installed is None:
-        return {}
-    newer = {}
-    if row.in_range is not None and row.in_range > row.installed:
-        newer["behind"] = row.in_range
-    if row.newest is not None and row.newest > max(
-        row.in_range or row.installed, row.installed
-    ):
-        newer["capped"] = row.newest
-    return newer
+def _capped(row: Row) -> Version | None:
+    """The newest release when it is outside the range and newer than the installed one."""
+    if row.installed is None or row.newest is None:
+        return None
+    if row.newest > max(row.in_range or row.installed, row.installed):
+        return row.newest
+    return None
 
 
 def available(row: Row) -> Cell:
-    """The newest release outside the range, colored by how far it is from the installed one.
-
-    A newer release within the range is what a fresh install gets: the ci column.
-    """
-    capped = _newer(row).get("capped")
-    if row.installed is None or capped is None:
+    """The newest release if newer than the installed one, colored by how far it is."""
+    if row.installed is None or row.newest is None or row.newest <= row.installed:
         return []
-    return [(str(capped), _gap_style(row.installed, capped))]
+    return [(str(row.newest), _gap_style(row.installed, row.newest))]
 
 
 def _status_cell(row: Row) -> Cell:
@@ -484,7 +475,7 @@ def _status_cell(row: Row) -> Cell:
     behind is about the ci column, so it is in the ci color; capped is about
     available, so it is colored by the distance to that release, as available is.
     """
-    capped = _newer(row).get("capped")  # None when nothing is installed
+    capped = _capped(row)
     cell: Cell = []
     for label in row.status.split(", ") if row.status else []:
         cell += [(", ", "")] if cell else []
@@ -563,7 +554,7 @@ class _Tree:
 _HEADER = ["package", "floor", "ceil", "installed", "ci", "available", "status"]
 _LEGEND = """\
 ci: ✓ = CI installs the same version, - = CI does not install it, else the version it installs
-available: newest release outside the range"""
+available: newest release, if newer than the installed one"""
 
 
 def _plain(cell: Cell) -> str:

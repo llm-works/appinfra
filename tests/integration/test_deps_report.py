@@ -153,7 +153,7 @@ def test_reports_against_the_configured_index(
     assert cols["pyyaml"][3:] == [
         installed_yaml,
         "6.99",
-        "",
+        "6.99",
         f"behind ({minors} minors)",
     ]
     # the index has no such project, so what CI gets is unknown
@@ -270,7 +270,7 @@ class TestReport:
         cols = {row[0]: row[1:] for row in self.table(self.run(dr, deep=False))}
         # floor, ceil, installed, ci, available, status
         assert cols["web"] == ["", "2", "1.9", "✓", "2.0", "capped (1 major)"]
-        assert cols["lib"] == ["1", "", "1.0", "1.1", "", "behind (1 minor)"]
+        assert cols["lib"] == ["1", "", "1.0", "1.1", "1.1", "behind (1 minor)"]
         assert cols["gone"] == ["", "", "-", "?", "", "missing"]
         assert cols["offline"][3:] == ["?", "", "unknown"]
         assert cols["local"][3:] == ["index", "", "local"]
@@ -312,7 +312,7 @@ class TestReport:
         assert lines[-2:] == [
             "ci: ✓ = CI installs the same version, - = CI does not install it, else "
             "the version it installs",
-            "available: newest release outside the range",
+            "available: newest release, if newer than the installed one",
         ]
 
     def test_color_keeps_the_columns_aligned(self, dr: ModuleType) -> None:
