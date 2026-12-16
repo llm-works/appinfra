@@ -164,6 +164,31 @@ class TestDeltaStrMicroseconds:
         assert delta_str(0.00001) == "10μs"
 
 
+class TestDeltaStrSpace:
+    """Test space=True: a space between each number and its unit."""
+
+    @pytest.mark.parametrize(
+        ("secs", "precise", "spaced"),
+        [
+            (0, False, "0 s"),
+            (0.000027, False, "27 μs"),
+            (0.009123, False, "9.123 ms"),
+            (9.123, False, "9.123 s"),
+            (3661.5, False, "1 h 1 m 1 s"),
+            (3661.123456, True, "1 h 01 m 01.123,456 s"),
+        ],
+    )
+    def test_each_number_is_set_apart_from_its_unit(self, secs, precise, spaced):
+        assert delta_str(secs, precise, space=True) == spaced
+        assert delta_to_secs(spaced) == pytest.approx(secs, abs=1.0)
+
+    def test_none_stays_empty(self):
+        assert delta_str(None, space=True) == ""
+
+    def test_no_space_by_default(self):
+        assert delta_str(3661.5) == "1h1m1s"
+
+
 class TestDeltaStrBoundaries:
     """Test boundary values and edge cases."""
 
@@ -513,6 +538,8 @@ class TestEdgeCases:
         """Test parsing handles spaces gracefully."""
         # The parser removes spaces
         assert delta_to_secs("1h 30m") == 5400.0
+        assert delta_to_secs("1 h 30 m") == 5400.0
+        assert delta_to_secs("27 μs") == pytest.approx(27e-6)
 
     def test_format_parse_none(self):
         """Test that formatting None returns empty string."""

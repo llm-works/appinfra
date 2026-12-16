@@ -290,13 +290,15 @@ def _format_duration_components(
     return result or "0s"
 
 
-def delta_str(secs: float | None, precise: bool = False) -> str:
+def delta_str(secs: float | None, precise: bool = False, *, space: bool = False) -> str:
     """
     Format a duration in seconds as a compact human-readable string.
 
     Args:
         secs: Duration in seconds (can be None)
         precise: Whether to show full precision (microseconds, zero-padding)
+        space: Whether to put a space between each number and its unit, and
+            between the parts: "1 h 1 m 1 s", "27 μs"
 
     Returns:
         Formatted duration string, or empty string if secs is None
@@ -348,16 +350,22 @@ def delta_str(secs: float | None, precise: bool = False) -> str:
     # Validate input
     _validate_duration_input(secs)
 
-    # Handle special cases
-    special_result = _handle_special_cases(secs, precise)
-    if special_result is not None:
-        return special_result
+    # Special cases, else each time component in turn
+    text = _handle_special_cases(secs, precise)
+    if text is None:
+        components = _extract_time_components(secs)
+        text = _format_duration_components(*components, precise)
+    return _spaced(text) if space else text
 
-    # Extract time components
-    days, hours, minutes, isecs, fractional = _extract_time_components(secs)
 
-    # Format components into string
-    return _format_duration_components(days, hours, minutes, isecs, fractional, precise)
+# A unit in a formatted duration: the rest of it is digits and separators
+_UNIT = re.compile(r"μs|ms|[dhms]")
+
+
+def _spaced(text: str) -> str:
+    """*text*, a formatted duration, with a space between each number and its
+    unit, and between its parts: "1h5m" as "1 h 5 m"."""
+    return _UNIT.sub(r" \g<0> ", text).rstrip()
 
 
 def _convert_unit_to_seconds(value_str: str, unit: str, seen_units: set[str]) -> float:
@@ -425,8 +433,9 @@ def delta_to_secs(duration_str: str) -> float:
     """
     Parse a duration string back to seconds.
 
-    Supports formats produced by delta_str():
+    Supports formats produced by delta_str(), with or without its spaces:
     - "1h30m" → 5400.0
+    - "1 h 30 m" → 5400.0
     - "45.5s" → 45.5
     - "2d12h30m45s" → 219045.0
     - "1ms" → 0.001
@@ -455,7 +464,8 @@ def delta_to_secs(duration_str: str) -> float:
     # Supports: d, h, m, s (with decimals and comma separator for μs), ms, μs
     # IMPORTANT: Match longer units first (ms, μs before m, s)
     # Format with comma: "1.123,456s" = 1.123456 seconds
-    pattern = r"(\d+(?:\.\d+)?(?:,\d+)?)(ms|μs|d|h|m|s)"
+    # A space may stand before the unit, as delta_str(space=True) puts one
+    pattern = r"(\d+(?:\.\d+)?(?:,\d+)?)\s*(ms|μs|d|h|m|s)"
     matches = re.findall(pattern, duration_str)
 
     if not matches:

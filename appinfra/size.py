@@ -107,7 +107,11 @@ def _format_value(value: float, precise: bool) -> str:
 
 
 def size_str(
-    size: float | int | None, precise: bool = False, binary: bool = True
+    size: float | int | None,
+    precise: bool = False,
+    binary: bool = True,
+    *,
+    space: bool = False,
 ) -> str:
     """
     Format a size in bytes as a compact human-readable string.
@@ -118,6 +122,8 @@ def size_str(
         precise: Whether to show fixed 3 decimal places of a unit above bytes
             (default: False)
         binary: Whether to use binary (1024) or SI (1000) units (default: True)
+        space: Whether to put a space between the number and its unit:
+            "1.5 KB" (default: False)
 
     Returns:
         Formatted size string, or empty string if size is None
@@ -150,21 +156,22 @@ def size_str(
 
     units = _BINARY_UNITS if binary else _SI_UNITS
     kilo = BYTES_PER_KB if binary else BYTES_PER_KB_SI
+    gap = " " if space else ""
 
     # No part of a byte: below a kilobyte, the size is whole bytes, rounded
     # first, so one that rounds up to a kilobyte is shown as one
     if size < kilo:
         size = round(size)
         if size < kilo:
-            return f"{size}B"
+            return f"{size}{gap}B"
 
     for threshold, suffix in units:
         if size >= threshold:
             value = size / threshold
-            return f"{_format_value(value, precise)}{suffix}"
+            return f"{_format_value(value, precise)}{gap}{suffix}"
 
     # Fallback (shouldn't reach here)
-    return f"{int(size)}B"
+    return f"{int(size)}{gap}B"
 
 
 def _parse_unit_to_bytes(value: float, unit: str) -> int:

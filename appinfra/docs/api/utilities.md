@@ -411,6 +411,9 @@ size_str(815, precise=True)  # "815B": no part of a byte, a fraction rounded
 # SI units (1000-based instead of 1024)
 size_str(1500, binary=False)  # "1.5KB"
 
+# A space between the number and its unit
+size_str(1536, space=True)  # "1.5 KB"
+
 # Parse size string back to bytes
 size_to_bytes("1.5MB")  # 1572864
 size_to_bytes("500B")  # 500
@@ -423,6 +426,7 @@ size_to_bytes("1GiB")  # 1073741824 (IEC suffixes supported)
 |-----------|---------|-------------|
 | `precise` | `False` | Show 3 decimal places |
 | `binary`  | `True`  | Use 1024-based (binary) vs 1000-based (SI) |
+| `space`   | `False` | Put a space between the number and its unit |
 
 **Validation:**
 

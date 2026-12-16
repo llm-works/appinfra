@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- `delta_str(..., space=True)` and `size_str(..., space=True)`: a space between each number and
+  its unit (`"1 h 1 m 1 s"`, `"27 μs"`, `"1.5 KB"`); `delta_to_secs()` reads that form too, as
+  `size_to_bytes()` already did.
 - `After(spawner, promise)`: a gate in front of a spawner, as a `Pool` is; each task spawned
   through it is pending, holding no thread, slot or worker, until the promise is settled, and
   ends stopped without its call if the promise fails.
