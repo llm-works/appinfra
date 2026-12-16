@@ -97,14 +97,20 @@ def test_past_the_limit_it_is_not_ready(
     services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
 ) -> None:
     once = RestartPolicy(delay=0.0, max_restarts=1)
-    services.spawn(Crashes(lg, "api", steps, go), target=ISOLATED, restart=once)
-    for _ in range(2):
-        steps.recv(timeout=DUE)
-        go.send("die")
+    first = services.spawn(Crashes(lg, "api", steps, go), target=ISOLATED, restart=once)
+    steps.recv(timeout=DUE)
+    go.send("die")
+    last = services.current("api", after=first, timeout=DUE)
+    assert last is not None
+    steps.recv(timeout=DUE)
+    go.send("die")
+    # Through its own task: the manager may take its end before any lookup
     with pytest.raises(NotReadyError) as raised:
-        services.wait_ready("api", DUE)
+        last.wait_ready(DUE)
     assert isinstance(raised.value.__cause__, ProcessExitError)
-    assert services.current("api", timeout=DUE) is None
+    assert services.current("api", after=last, timeout=DUE) is None
+    with pytest.raises(NotReadyError):
+        services.wait_ready("api", DUE)
 
 
 def test_a_service_s_class_can_give_its_target_and_restarts(
@@ -162,6 +168,31 @@ def test_a_factory_makes_the_service_of_each_run(
     assert len(made) == 2
     assert services.current("api", after=first, timeout=DUE) is not None
     assert made[1].stopping is not made[0].stopping  # its own run began on it
+
+
+def test_a_factory_asking_its_services_fails_its_restart_at_once(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    calls: list[None] = []
+    asked: list[BaseException] = []
+
+    def make() -> Crashes:
+        calls.append(None)
+        if len(calls) > 1:  # a restart's: on the manager's own task
+            try:
+                services.current("api", timeout=DUE)
+            except Exception as e:
+                asked.append(e)
+                raise
+        return Crashes(lg, "api", steps, go)
+
+    once = RestartPolicy(delay=0.0, max_restarts=1)
+    services.spawn(make, target=LOCAL, restart=once)
+    steps.recv(timeout=DUE)
+    go.send("fail")
+    with pytest.raises(NotReadyError):
+        services.wait_ready("api", DUE)
+    assert [type(e) for e in asked] == [RuntimeError]
 
 
 def test_spawn_s_arguments_win_over_the_class_s(

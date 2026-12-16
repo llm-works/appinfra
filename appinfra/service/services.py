@@ -145,7 +145,9 @@ class Services(Task):
         stop: StopSignal | None,
     ) -> ServiceTask | None:
         """The manager's answer to what *make* makes about *name*; None once
-        it has stopped."""
+        it has stopped. RuntimeError from the manager's own task."""
+        if _task_id() == self.id:  # a restart's factory: no one would answer
+            raise RuntimeError("a restart factory cannot wait on its Services")
         replies: list[ChanReply[Task | None]] = []
 
         def made(reply: ChanReply[Task | None]) -> Message:
@@ -200,6 +202,14 @@ def _launch_of(
     # The class's default over the Config's: the narrower says it
     placed = _or(target, _or(first.default_target, default_target))
     return Launch(first, placed, policy, make)
+
+
+def _task_id() -> int | None:
+    """The id of the task the caller runs in, if any."""
+    try:
+        return this_task().id
+    except RuntimeError:  # outside a task
+        return None
 
 
 def _or(value: T | None, fallback: T) -> T:

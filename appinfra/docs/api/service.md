@@ -307,7 +307,8 @@ factory, a run in a worker or a process of its own starts from the object as spa
 `LOCAL` from where the last run left it. `spawn()` calls the factory once for the first run, and
 an error from it is raised there. For each restart the manager calls it on its own thread, so it
 only builds the object and leaves connecting to `setup()`; one that raises counts as a failed
-restart.
+restart. There it cannot wait on its own `Services`: `current()`, `wait_ready()` and `remove()`
+raise `RuntimeError`.
 
 ```python
 services.spawn(lambda: Api(lg), restart=RestartPolicy())  # a new Api for each run

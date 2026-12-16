@@ -52,16 +52,24 @@ class RestartPolicy:
 
     def delay_of(self, restart: int) -> float:
         """Seconds before restart number *restart* counted, from 1."""
-        # Past its steps the delay grows no more, and the power could overflow
+        if self.delay == 0:
+            return 0.0
+        # Past its steps the delay grows no more; a power past the largest
+        # float is past any max_delay too
         grown = min(restart, _steps(self)) - 1
-        return min(self.delay * self.backoff**grown, self.max_delay)
+        try:
+            return min(self.delay * self.backoff**grown, self.max_delay)
+        except OverflowError:
+            return self.max_delay
 
 
 def _steps(policy: RestartPolicy) -> int:
     """Restarts counted until *policy*'s delay reaches its max_delay."""
     if policy.delay == 0 or policy.backoff == 1 or policy.delay >= policy.max_delay:
         return 1
-    return math.ceil(math.log(policy.max_delay / policy.delay, policy.backoff)) + 1
+    # A difference of logs: max_delay / delay can be past the largest float
+    span = math.log(policy.max_delay) - math.log(policy.delay)
+    return math.ceil(span / math.log(policy.backoff)) + 1
 
 
 def counter(policy: RestartPolicy) -> deque[float]:

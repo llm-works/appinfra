@@ -59,6 +59,14 @@ class TestPolicy:
         policy = RestartPolicy(delay=1.0, backoff=2.0, max_delay=5.0)
         assert [policy.delay_of(n) for n in range(1, 5)] == [1.0, 2.0, 4.0, 5.0]
 
+    def test_a_delay_tiny_against_max_delay_does_not_overflow(self) -> None:
+        # max_delay / delay is past the largest float
+        assert RestartPolicy(delay=1e-310, max_delay=60.0).delay_of(1) == 1e-310
+
+    def test_a_huge_backoff_reaches_max_delay_without_overflow(self) -> None:
+        policy = RestartPolicy(delay=1e-200, backoff=1e200, max_delay=60.0)
+        assert policy.delay_of(3) == 60.0  # 1e200 ** 2 is past the largest float
+
     @pytest.mark.parametrize(
         "fields",
         [
@@ -161,10 +169,19 @@ class TestRestart:
         book.ended(fail(scope, task_id, RuntimeError()))
         book.expire(5.0)
         assert len(scope.respawned) == 1  # refused: one within 10 s already
-        spawn(book, scope, 2, restart=policy)
-        book.ended(fail(scope, 2, RuntimeError()))
+
+    def test_a_restart_past_the_window_counts_no_more(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        policy = RestartPolicy(delay=0.0, max_restarts=1, window=10.0)
+        spawn(book, scope, 1, restart=policy)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        task_id, run = scope.respawned[0]
+        ready(book, task_id, run)
+        book.ended(fail(scope, task_id, RuntimeError()))
         book.expire(20.0)
-        assert len(scope.respawned) == 2  # the first has left the window
+        assert len(scope.respawned) == 2  # the one at 0 has left the window
 
 
 class TestDependents:
@@ -243,7 +260,7 @@ class TestLookup:
 
     def test_a_lookup_given_up_on_tells_the_manager(self) -> None:
         inbox: Chan[Message] = Chan(None)
-        services = cast(Services, SimpleNamespace(_inbox=inbox))
+        services = cast(Services, SimpleNamespace(id=1, _inbox=inbox))
         with pytest.raises(TimeoutError):
             Services._ask(services, "svc", lambda r: Current("svc", 1, r), 0, None)
         asked = inbox.recv(timeout=0)
