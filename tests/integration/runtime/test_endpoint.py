@@ -72,7 +72,7 @@ class TestCall:
         settle = pair.caller._settle  # Private: every Result goes through it
         pair.caller._settle = lambda r: (answered.append(r.call_id), settle(r))[1]  # type: ignore[method-assign]
         pair.caller.post(pair.object_id, "send", (7,))
-        assert pair.caller.call(pair.object_id, "len", (), None) == 1
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 1
         assert len(answered) == 1 and answered[0] > 0
 
     def test_a_call_is_written_by_its_caller_unless_a_frame_waits_ahead(
@@ -90,11 +90,11 @@ class TestCall:
                 held.set()
 
         pair.caller._post = record  # type: ignore[method-assign]
-        assert pair.caller.call(pair.object_id, "len", (), None) == 0
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
         assert queued == []
-        pair.caller._io.call_soon(held.wait)
+        pair.caller._io.call_soon(lambda: held.wait(DUE))
         pair.caller.post(pair.object_id, "send", (7,))
-        assert pair.caller.call(pair.object_id, "len", (), None) == 1
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 1
         assert [type(f).__name__ for f in queued] == ["Call", "Call"]
 
     def test_each_thread_s_values_arrive_in_the_order_it_sent_them(
@@ -124,6 +124,7 @@ class TestCall:
             got[thread].append(i)
         for producer in producers:
             producer.join(DUE)
+        assert not any(producer.is_alive() for producer in producers)
         assert got == {t: list(range(count)) for t in range(threads)}
 
     def test_an_error_at_the_home_is_raised_by_the_caller(self, pair: Pair) -> None:

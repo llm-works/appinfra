@@ -53,8 +53,9 @@ _GATHER = 64
 _MAX_WAIT = 3600.0
 
 # Seconds the thread stays hot after traffic: it polls, not waits, so the next
-# frame or call finds it awake and call_soon() writes it no wake byte. Zero,
-# never hot: measured, polling gains no rate over waiting as the loop stands
+# frame or call finds it awake and call_soon() writes it no wake byte. Turned
+# off for now (zero: never hot): at 10 ms it made no measurable difference to
+# a send() or a post() across a link
 _HOT = 0.0
 
 # Timers on the heap before cancelled ones are first dropped from it
@@ -124,8 +125,8 @@ class IO:
         self._lg = lg
         self._selector = selectors.DefaultSelector()
         self._wake_r, self._wake_w = _wake_pair()
-        # Every read's buffer, the thread's only: one a read is slow to make
-        self._read = memoryview(bytearray(_CHUNK))
+        # The buffer every read on the thread goes into: one made per read is slow
+        self._read_buffer = memoryview(bytearray(_CHUNK))
         self._selector.register(self._wake_r, selectors.EVENT_READ, None)
         self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._timers: list[Timer] = []  # a heap; the thread's only
@@ -515,7 +516,7 @@ class Conn:
 
     def _on_readable(self) -> None:
         """Thread: read what the socket holds, and deliver the whole frames."""
-        read = self._io._read
+        read = self._io._read_buffer
         try:
             n = self._sock.recv_into(read)
         except BlockingIOError:
@@ -599,12 +600,12 @@ class Conn:
         """Thread: after a failed write, deliver the frames the socket still holds."""
         while self._state is not _CLOSED:
             try:
-                n = self._sock.recv_into(self._io._read)
+                n = self._sock.recv_into(self._io._read_buffer)
             except OSError:  # BlockingIOError too: nothing more held
                 return
             if not n:
                 return
-            self._in += self._io._read[:n]
+            self._in += self._io._read_buffer[:n]
             self._deliver_frames()
 
     def _lost(self) -> None:

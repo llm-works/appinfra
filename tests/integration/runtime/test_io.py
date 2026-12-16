@@ -301,10 +301,12 @@ class TestFrames:
         conn, _ = opened(io, mine)
         assert not conn.send_now(bytes(_DIRECT + 1))
         held = threading.Event()
-        io.call_soon(held.wait)  # the thread writes nothing meanwhile
-        conn.send(b"queued")
-        assert not conn.send_now(b"behind")
-        held.set()
+        io.call_soon(lambda: held.wait(DUE))  # the thread writes nothing meanwhile
+        try:
+            conn.send(b"queued")
+            assert not conn.send_now(b"behind")
+        finally:
+            held.set()
         assert read_frame(peer) == b"queued"
         conn.close()
         assert conn.closed.wait(DUE)

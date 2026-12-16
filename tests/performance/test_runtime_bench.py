@@ -278,6 +278,7 @@ class TestLinkCost:
     def test_values_to_a_chan_homed_in_a_child(self, prt):
         rates = link_rates(prt, TASKS)
 
+        assert rates.size == 200  # what it measured: the default value size
         for way in ("queue", "post", "send"):
             stream = getattr(rates, way)
             print(
@@ -285,5 +286,5 @@ class TestLinkCost:
                 f" {stream.delivered:,.0f}/s delivered"
             )
             assert stream.sender > 0 and stream.delivered > 0
-        print(f"\nround trip, least: {rates.floor * 1e6:,.1f} us")
-        assert rates.floor > 0
+        print(f"\nround trip, least: {rates.least_round_trip * 1e6:,.1f} us")
+        assert rates.least_round_trip > 0

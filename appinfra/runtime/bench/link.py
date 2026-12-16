@@ -46,12 +46,14 @@ class Stream:
 @dataclass(frozen=True)
 class LinkRates:
     """A Chan homed in a child, sent to by send() and by post(), next to a
-    multiprocessing.Queue, and the seconds a round trip takes at the least."""
+    multiprocessing.Queue, and the least seconds a round trip over a socket
+    takes; for values of *size* bytes."""
 
     send: Stream
     post: Stream
     queue: Stream
-    floor: float
+    least_round_trip: float
+    size: int
 
 
 def link_rates(tasks: Runtime, count: int, size: int = 200) -> LinkRates:
@@ -63,7 +65,8 @@ def link_rates(tasks: Runtime, count: int, size: int = 200) -> LinkRates:
         send=_chan_stream(tasks, count, value, CAPACITY),
         post=_chan_stream(tasks, count, value, None),
         queue=_queue_stream(count, value),
-        floor=_socket_round_trip(count, value),
+        least_round_trip=_socket_round_trip(count, value),
+        size=size,
     )
 
 
@@ -176,17 +179,18 @@ def _socket_round_trip(count: int, value: bytes) -> float:
     """Seconds per round trip, over *count*: *value* pickled to a child over a
     socket pair, both ends blocking, and its answer read."""
     near, far = socket.socketpair()
-    echoing = _context().Process(target=echo, args=(far,))
-    try:
-        echoing.start()
-        far.close()
-        _send_frame(near, value)  # the child runs: its start is not measured
-        _recv_frame(near)
-        began = time.perf_counter()
-        for _ in range(count):
-            _send_frame(near, value)
+    with near:
+        with far:  # the child holds its own copy once started
+            echoing = _context().Process(target=echo, args=(far,))
+            echoing.start()
+        try:
+            _send_frame(near, value)  # the child runs: its start is not measured
             _recv_frame(near)
-        return (time.perf_counter() - began) / count
-    finally:
-        near.close()  # ends echo()
-        echoing.join(DUE)
+            began = time.perf_counter()
+            for _ in range(count):
+                _send_frame(near, value)
+                _recv_frame(near)
+            return (time.perf_counter() - began) / count
+        finally:
+            near.close()  # ends echo()
+            echoing.join(DUE)

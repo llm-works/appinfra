@@ -98,6 +98,12 @@ class Control:
 Homed = Call | Cancel | Return | Taken | Release
 Frame = Homed | Result | Control
 
+
+def posted(call_id: int) -> bool:
+    """Whether a Call of *call_id* was posted: one with an id below zero has no Result."""
+    return call_id < 0
+
+
 # On the link a frame is a tuple of its type's place here, then its fields:
 # several times cheaper to pickle than the frame itself
 _TYPES: tuple[type[Frame], ...] = (

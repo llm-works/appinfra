@@ -4,8 +4,10 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-The endpoint has no thread: rt-io (io.py) handles the other side's
-frames in order, and sends this side's in the order posted."""
+The endpoint has no thread of its own: rt-io (io.py) handles the other
+side's frames in order, and sends this side's. A thread's frames leave in the
+order it made them; one that waits for its Result writes its Call itself when
+nothing of this side is queued ahead of it."""
 
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ from .link import (
     Taken,
     describe,
     pack,
+    posted,
     unpack,
 )
 from .pending import Decoded, Pending
@@ -189,7 +192,7 @@ class Endpoint:
         if self._closed:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             return False
-        call_id = -next(self._ids)  # below zero: the home sends no Result
+        call_id = -next(self._ids)  # below zero: posted(), it has no Result
         self._post(Call(call_id, object_id, op, data, None))
         return True
 
@@ -392,7 +395,7 @@ class Endpoint:
     def _answer(self, result: Result) -> None:
         """Post the home's *result*, unless its call was posted: no one waits
         for that one."""
-        if result.call_id > 0:
+        if not posted(result.call_id):
             self._post(result)
 
     def _post(self, frame: Frame) -> None:

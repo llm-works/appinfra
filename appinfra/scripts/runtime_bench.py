@@ -355,9 +355,12 @@ def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
 
 def _link(lg: Logger, n: int, trips: int) -> JobResult:
     """What *n* values cost to send to a child: each way's seconds per value at
-    the sender and values per second delivered, and the round trip floor."""
+    the sender and values per second delivered, and the least a round trip takes."""
     rates = _on_runtime(lg, link_rates, n)
-    fields: JobResult = {"floor": rates.floor}
+    fields: JobResult = {
+        "least round trip": rates.least_round_trip,
+        "size": rates.size,
+    }
     for way in _LINK_WAYS:
         stream = getattr(rates, way)
         fields |= {f"{way} sender": stream.sender, f"{way} delivered": stream.delivered}
@@ -595,7 +598,8 @@ def _report(trips: int, columns: dict[str, _Column], paint: _Paint) -> None:
 def _report_link(count: int, link: JobResult, paint: _Paint) -> None:
     """Print what a value cost to send to a child, each way, and the round
     trip of a send() next to the least one costs."""
-    text = f"Link: {count:,} values of 200 B from one process to another"
+    size = size_str(_number(link["size"]) or 0, space=True)
+    text = f"Link: {count:,} values of {size} from one process to another"
     print(_heading(paint, text))
     heads = f"{'sender, per value':>20}{'delivered':>15}"
     print(f"  {'':<24}" + paint(heads, _BOLD))
@@ -603,7 +607,7 @@ def _report_link(count: int, link: JobResult, paint: _Paint) -> None:
         sender = _aligned(_micros(link[f"{way} sender"]), 20, paint)
         delivered = _cell(_number(link[f"{way} delivered"]), "/s")
         print(f"  {label:<24}{sender}{_aligned(delivered, 15, paint)}")
-    least = _aligned(_micros(link["floor"]), 20, paint)
+    least = _aligned(_micros(link["least round trip"]), 20, paint)
     print(f"  {'round trip, least':<24}{least}\n")
     for label, note in _LINK_NOTES:
         print(paint(f"  {label:<16}{note}", _MUTED))

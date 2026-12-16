@@ -136,14 +136,16 @@ class Counted(ThreadWaiter):
 
 
 class Run:
-    """An Endpoint over a fake link and rt-io, with one recv() waiting on it."""
+    """An Endpoint over a fake link and rt-io, with one recv() waiting on it:
+    its Call written by the caller if *direct*, else queued for rt-io."""
 
-    def __init__(self) -> None:
+    def __init__(self, direct: bool) -> None:
         self.queued: list[Callable[[], None]] = []
         io = MagicMock()
         io.call_soon.side_effect = self.queued.append
         io.on_thread.return_value = False
         self.conn = MagicMock()
+        self.conn.send_now.return_value = direct
         end = MagicMock()
         end.open.return_value = self.conn
         self.controls = MagicMock(wraps=NO_CONTROLS)
@@ -193,9 +195,10 @@ class Run:
             self.outcome = type(e)
 
 
+@pytest.mark.parametrize("direct", [True, False], ids=["written", "queued"])
 @pytest.mark.parametrize("order", ORDERS)
-def test_the_call_ends_as_the_order_gives(order: str) -> None:
-    want, run = expected(order), Run()
+def test_the_call_ends_as_the_order_gives(order: str, direct: bool) -> None:
+    want, run = expected(order), Run(direct)
     for event in order:
         run.play(event)
     assert run.waiter.woken == want.settles
