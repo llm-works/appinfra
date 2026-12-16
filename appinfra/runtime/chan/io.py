@@ -124,6 +124,9 @@ class IO:
         self._compact_at = _COMPACT_MIN  # the heap's size to rebuild it at
         self._seq = itertools.count()
         self._conns: set[Conn] = set()  # the thread's only
+        # Connections sent on from the thread this round, written at its end:
+        # one write for all a round queued; the thread's only
+        self._unwritten: list[Conn] = []
         self._stopping = False  # the thread's: leave the loop this round
         self._ended = False  # the thread has ended: call_soon() drops
         # Set by stop() under _lock, which open() takes too: a connection
@@ -166,6 +169,8 @@ class IO:
         # put: then this call releases what it left, as _shut() would have
         if self._ended:
             self._drain_calls()
+            return
+        if self.on_thread():  # awake: it runs the call before it waits again
             return
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
@@ -294,11 +299,15 @@ class IO:
                 self._run_calls()
                 if not self._stopping:  # stop() drops the timers still pending
                     self._run_timers()
+                self._write_unwritten()
         finally:
             self._shut()
 
     def _timeout(self) -> float | None:
-        """Seconds until the next timer is due, at most _MAX_WAIT; None with none."""
+        """Seconds until the next timer is due, at most _MAX_WAIT; None with
+        none; 0 while a call the thread handed itself waits, unannounced."""
+        if not self._calls.empty():
+            return 0.0
         while self._timers and self._timers[0].cancelled:
             heapq.heappop(self._timers)
         if not self._timers:
@@ -329,6 +338,13 @@ class IO:
         """Thread: run the callbacks handed in so far."""
         for _ in range(self._calls.qsize()):
             self._guarded(self._calls.get_nowait())
+
+    def _write_unwritten(self) -> None:
+        """Thread: write what this round queued on its connections."""
+        unwritten, self._unwritten = self._unwritten, []
+        for conn in unwritten:
+            if conn._state is not _CLOSED:
+                conn._on_writable()
 
     def _run_timers(self) -> None:
         """Thread: run the timers due, in order; none once stop() was called."""
@@ -411,6 +427,7 @@ class Conn:
         self._sent = 0  # of the first chunk of _out; the thread's only
         self._buffered = 0  # bytes in _out
         self._writing = False  # the thread was told to write
+        self._watched = False  # the selector tells when writable; the thread's
         self._in = bytearray()  # bytes read, not yet a whole frame; the thread's
         self.closed = threading.Event()  # set once the connection has closed
 
@@ -427,10 +444,14 @@ class Conn:
             if size:  # no empty chunk: a write of it would take no bytes
                 self._out.append(memoryview(payload))
             self._buffered += _HEADER.size + size
+            on_thread = self._io.on_thread()
             if not self._writing:
                 self._writing = True
-                self._io.call_soon(self._want_write)
-            if not self._io.on_thread() and self._buffered > HIGH_WATER:
+                if on_thread:  # written as its round ends, with what follows
+                    self._io._unwritten.append(self)
+                else:
+                    self._io.call_soon(self._want_write)
+            if not on_thread and self._buffered > HIGH_WATER:
                 while self._buffered > LOW_WATER and self._state is _OPEN:
                     self._cond.wait()
 
@@ -444,9 +465,9 @@ class Conn:
         self._io.call_soon(self._flush_close)
 
     def _want_write(self) -> None:
-        """Thread: write once the socket takes bytes."""
+        """Thread: write now; what the socket does not take, once it does."""
         if self._state is not _CLOSED:
-            self._io._interest(self, writing=True)
+            self._on_writable()
 
     def _flush_close(self) -> None:
         """Thread: close now if nothing is left to write, else once it is."""
@@ -528,11 +549,11 @@ class Conn:
             if idle:
                 self._writing = False
             closing = self._state is _CLOSING
-        if idle:
-            if closing:
-                self._finish()
-            else:
-                self._io._interest(self, writing=False)
+        if idle and closing:
+            self._finish()
+        elif idle == self._watched:  # watch while bytes wait, and only then
+            self._watched = not idle
+            self._io._interest(self, writing=self._watched)
 
     def _read_rest(self) -> None:
         """Thread: after a failed write, deliver the frames the socket still holds."""

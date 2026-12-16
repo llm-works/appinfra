@@ -6,7 +6,8 @@ across it stays in its process, its home; the other side holds a proxy, whose
 operations reach the home as calls.
 
 Frames:
-    Call     proxy -> home   an operation on an object, with its timeout
+    Call     proxy -> home   an operation on an object, with its timeout; one
+                             with an id below zero was posted: it has no Result
     Result   home -> proxy   how a call ended: a value, an error, or cancelled
     Cancel   proxy -> home   the caller gave up waiting
     Return   proxy -> home   a value received for a caller that left, given
@@ -22,9 +23,11 @@ A frame of any other type is refused by the side that reads it.
 
 from __future__ import annotations
 
+import operator
 import pickle
 import socket
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, fields
 from typing import Any, Self
 
 from .io import IO, Conn, OnClose, OnFrame
@@ -94,6 +97,45 @@ class Control:
 # The frames a home handles, and every frame of a link
 Homed = Call | Cancel | Return | Taken | Release
 Frame = Homed | Result | Control
+
+# On the link a frame is a tuple of its type's place here, then its fields:
+# several times cheaper to pickle than the frame itself
+_TYPES: tuple[type[Frame], ...] = (
+    Call,
+    Result,
+    Cancel,
+    Return,
+    Taken,
+    Release,
+    Control,
+)
+_TAGS = {kind: tag for tag, kind in enumerate(_TYPES)}
+
+
+def _fields_of(kind: type[Frame]) -> Callable[[Frame], tuple[Any, ...]]:
+    """What gives a frame of *kind* as the tuple of its fields."""
+    names = [field.name for field in fields(kind)]
+    get = operator.attrgetter(*names)
+    return get if len(names) > 1 else lambda frame: (get(frame),)
+
+
+_FIELDS = {kind: _fields_of(kind) for kind in _TYPES}
+
+
+def pack(frame: Frame) -> bytes:
+    """*frame* as its bytes on the link."""
+    kind = type(frame)
+    return pickle.dumps((_TAGS[kind], *_FIELDS[kind](frame)), pickle.HIGHEST_PROTOCOL)
+
+
+def unpack(payload: bytes) -> Frame:
+    """The frame pack() made *payload* of; TypeError for bytes of no frame."""
+    packed = pickle.loads(payload)
+    try:
+        frame: Frame = _TYPES[packed[0]](*packed[1:])
+        return frame
+    except (IndexError, KeyError, TypeError) as e:
+        raise TypeError(f"unknown link frame: {type(packed).__name__}") from e
 
 
 class Codec:

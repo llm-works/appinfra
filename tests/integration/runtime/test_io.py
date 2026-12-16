@@ -232,6 +232,22 @@ class TestFrames:
         finally:
             peer.close()
 
+    def test_frames_sent_from_the_thread_go_in_one_write_of_their_round(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """Without the selector asked whether the socket takes bytes."""
+        mine, peer = socket.socketpair()
+        writes = Recording(mine)
+        try:
+            conn, _ = opened(io, writes)
+            asked = io._interest = MagicMock(wraps=io._interest)  # type: ignore[method-assign]  # Private
+            io.call_soon(lambda: [conn.send(p) for p in (b"a", b"b", b"c")])
+            assert [read_frame(peer) for _ in range(3)] == [b"a", b"b", b"c"]
+            assert writes.sizes == [3 * (_HEADER.size + 1)]
+            assert not asked.called
+        finally:
+            peer.close()
+
     def test_frames_written_a_few_bytes_at_a_time_arrive_whole(self, io: IO) -> None:
         """Every write stops partway: each resumes where the last one ended,
         inside a header, a payload or between frames."""

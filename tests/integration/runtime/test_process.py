@@ -39,7 +39,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.runtime.chan.link import Control, link
+from appinfra.runtime.chan.link import Control, link, pack, unpack
 from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.cross import controls as controls_module
 from appinfra.runtime.core.cross.controls import Report, Stop
@@ -585,12 +585,10 @@ class TestStop:
         called = threading.Event()
         frames: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io:
-            parent = near.open(
-                io, lambda c, p: frames.put(pickle.loads(p)), lambda c: None
-            )
+            parent = near.open(io, lambda c, p: frames.put(unpack(p)), lambda c: None)
             if before == "stop":
                 # As the task's cancel() does
-                parent.send(pickle.dumps(Control(Stop())))
+                parent.send(pack(Control(Stop())))
                 # Queued: rt-io writes it in its own time, which a busy machine
                 # delays. In the child's socket before the child starts
                 assert select.select([far._sock], [], [], DUE)[0]

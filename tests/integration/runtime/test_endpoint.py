@@ -25,7 +25,7 @@ from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan import waiter as waiter_module
 from appinfra.runtime.chan.endpoint import Endpoint, _answered_soon
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.link import Control, link
+from appinfra.runtime.chan.link import Control, link, pack
 from appinfra.runtime.chan.waits import watched_by
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
@@ -65,6 +65,15 @@ class TestCall:
         assert pair.chan.recv(timeout=0) == {"x": [1]}
         pair.chan.send(8)
         assert pair.caller.call(pair.object_id, "recv", (), DUE) == 8
+
+    def test_a_posted_call_is_not_answered(self, pair: Pair) -> None:
+        """Its sender does not wait: only the call after it gets a Result."""
+        answered: list[int] = []
+        settle = pair.caller._settle  # Private: every Result goes through it
+        pair.caller._settle = lambda r: (answered.append(r.call_id), settle(r))[1]  # type: ignore[method-assign]
+        pair.caller.post(pair.object_id, "send", (7,))
+        assert pair.caller.call(pair.object_id, "len", (), None) == 1
+        assert len(answered) == 1 and answered[0] > 0
 
     def test_an_error_at_the_home_is_raised_by_the_caller(self, pair: Pair) -> None:
         with pytest.raises(TimeoutError):
@@ -526,7 +535,7 @@ class TestControls:
             endpoint = Endpoint(MagicMock(), io, near, kept)
             raw = far.open(io, lambda conn, payload: None, lambda conn: None)
             raw.send(pickle.dumps(("stray", 1)))
-            raw.send(pickle.dumps(Control("after")))
+            raw.send(pack(Control("after")))
             assert kept.frames.get(timeout=DUE) == "after"
             assert kept.frames.empty()
             raw.close()

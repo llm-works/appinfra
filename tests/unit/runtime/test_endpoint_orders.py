@@ -10,7 +10,6 @@ rt-io, or the caller's thread, calls it."""
 
 from __future__ import annotations
 
-import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
 from unittest.mock import MagicMock
@@ -19,7 +18,7 @@ import pytest
 
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.chan.link import Cancel, Result, Return, Taken
+from appinfra.runtime.chan.link import Cancel, Result, Return, Taken, pack, unpack
 from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter
 from appinfra.runtime.errors import StoppedError
 from tests.helpers.orders import orders
@@ -173,7 +172,7 @@ class Run:
 
     def sent(self, kind: type) -> int:
         """How many frames of *kind* went on the link."""
-        frames = [pickle.loads(c.args[0]) for c in self.conn.send.call_args_list]
+        frames = [unpack(c.args[0]) for c in self.conn.send.call_args_list]
         return sum(isinstance(f, kind) for f in frames)
 
     def _value(self) -> bytes:
@@ -181,7 +180,7 @@ class Run:
 
     def _frame(self, frame: Result) -> None:
         with as_rt_io():
-            self.endpoint._on_frame(self.conn, pickle.dumps(frame))
+            self.endpoint._on_frame(self.conn, pack(frame))
 
     def _link_ended(self) -> None:
         with as_rt_io():

@@ -13,7 +13,6 @@ import asyncio
 import contextlib
 import functools
 import itertools
-import pickle
 import queue
 import threading
 from collections.abc import Callable
@@ -29,13 +28,14 @@ from .link import (
     Cancel,
     Control,
     Frame,
-    Homed,
     LinkEnd,
     Release,
     Result,
     Return,
     Taken,
     describe,
+    pack,
+    unpack,
 )
 from .pending import Decoded, Pending
 from .waiter import (
@@ -83,7 +83,7 @@ class Endpoint:
         # lock (_post() takes none): see _post()
         self._draining = False
         self._codec = LinkCodec(self)  # Chans in payloads as references
-        self.home = Home(self._lg, io, self._post, self._codec)
+        self.home = Home(self._lg, io, self._answer, self._codec)
         # Guards _pending and _closed. Held as a waiter is settled, which may
         # take a lock of its own (a Latest's, a Relays'), never as one is held
         self._lock = threading.Lock()
@@ -189,7 +189,7 @@ class Endpoint:
         if self._closed:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             return False
-        call_id = next(self._ids)  # no pending call: _settle() drops it
+        call_id = -next(self._ids)  # below zero: the home sends no Result
         self._post(Call(call_id, object_id, op, data, None))
         return True
 
@@ -380,6 +380,12 @@ class Endpoint:
             return
         self._post(Return(pending.object_id, data, answer.seq, pending.call_id))
 
+    def _answer(self, result: Result) -> None:
+        """Post the home's *result*, unless its call was posted: no one waits
+        for that one."""
+        if result.call_id > 0:
+            self._post(result)
+
     def _post(self, frame: Frame) -> None:
         """Queue *frame* for rt-io; never waits, never raises, takes no lock."""
         if self._ended:
@@ -413,22 +419,20 @@ class Endpoint:
         if isinstance(frame, Result):
             frame = self.home.ready(frame)
         with contextlib.suppress(ClosedError):
-            self._conn.send(pickle.dumps(frame, pickle.HIGHEST_PROTOCOL))
+            self._conn.send(pack(frame))
 
     @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
         """rt-io: route a frame to its caller, the controls, or the home;
         TypeError, which rt-io logs, for one of no link frame type."""
         self._conn = conn
-        frame = pickle.loads(payload)
+        frame = unpack(payload)
         if isinstance(frame, Result):
             self._settle(frame)
         elif isinstance(frame, Control):
             self._controls.control(frame.frame)
-        elif isinstance(frame, Homed):
-            self.home.handle(frame)
         else:
-            raise TypeError(f"unknown link frame: {type(frame).__name__}")
+            self.home.handle(frame)
 
     @on_io
     def _on_close(self, conn: Conn) -> None:
