@@ -205,6 +205,22 @@ class TestSubmit:
             server.stop(timeout=5.0)
             server.requests.close()
 
+    def test_a_post_after_the_route_gave_up_is_dropped_untold(
+        self, rt: Runtime
+    ) -> None:
+        """A post is not answered, so only a send tells the parent the route
+        has gone."""
+        server = _start(rt, reply_capacity=None)
+        try:
+            assert _get(server, "/impatient/abc").json() == {"timed_out": True}
+            _, reply = server.requests.recv(timeout=DUE)
+            reply.post("too late")
+            with pytest.raises(ClosedError):
+                reply.send("too late", timeout=DUE)
+        finally:
+            server.stop(timeout=5.0)
+            server.requests.close()
+
 
 class TestRuns:
     def test_a_stop_ends_a_route_waiting_for_its_reply(self, rt: Runtime) -> None:

@@ -631,3 +631,16 @@ class TestCheckConfig:
         from appinfra.app.fastapi.runtime.child import check_config
 
         check_config(ApiConfig(port=port))
+
+    def test_rejects_a_negative_reply_capacity(self):
+        """Refused in the parent, not by every request in the subprocess."""
+        from appinfra.app.fastapi.runtime.child import check_config
+
+        with pytest.raises(ConfigError, match="reply_capacity"):
+            check_config(ApiConfig(ipc=IPCConfig(reply_capacity=-1)))
+
+    @pytest.mark.parametrize("capacity", [0, 64, None])
+    def test_accepts_a_reply_capacity_of_0_or_more_or_none(self, capacity: int | None):
+        from appinfra.app.fastapi.runtime.child import check_config
+
+        check_config(ApiConfig(ipc=IPCConfig(reply_capacity=capacity)))

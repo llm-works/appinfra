@@ -70,6 +70,7 @@ def check_config(config: ApiConfig) -> None:
             worker: uvicorn's multi-worker mode needs the app as an import
             string, and the subprocess is given the built app object. For a
             telemetry the installed FastAPI cannot take (check_telemetry()).
+            For a negative IPC reply_capacity.
     """
     check_telemetry(config)
     if config.port < 0 or config.port > 65535:
@@ -78,3 +79,6 @@ def check_config(config: ApiConfig) -> None:
         raise ConfigError("Host is required")
     if config.uvicorn.workers != 1:
         raise ConfigError("uvicorn workers must be 1 in subprocess mode")
+    capacity = config.ipc.reply_capacity if config.ipc is not None else None
+    if capacity is not None and capacity < 0:
+        raise ConfigError(f"reply_capacity must be 0 or more, or None, not {capacity}")

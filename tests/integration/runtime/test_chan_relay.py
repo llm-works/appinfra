@@ -193,6 +193,19 @@ class TestPost:
         asyncio.run(posts())
         assert chan.recv(timeout=DUE) == 1
 
+    def test_posts_and_a_close_through_the_process_between_arrive_in_order(
+        self, path: Path
+    ) -> None:
+        """The close posted last does not overtake the values posted before it."""
+        chan: Chan[int] = Chan(None)
+        proxy = path.proxy(chan)
+        for i in range(500):
+            proxy.post(i)
+        proxy.close()
+        assert [chan.recv(timeout=DUE) for _ in range(500)] == list(range(500))
+        with pytest.raises(ChanClosedError):
+            chan.recv(timeout=DUE)
+
 
 class TestEnds:
     def test_a_receive_cancelled_takes_nothing(self, path: Path) -> None:

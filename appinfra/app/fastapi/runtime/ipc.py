@@ -30,10 +30,10 @@ class IPCChannel:
 
     The parent answers each request on the reply Chan it came with: one
     value for submit(), any number for stream(), which ends when the parent
-    closes the reply Chan. A reply Chan holds up to
-    IPCConfig.reply_capacity values not yet read. A reply Chan is closed here once its route stops
-    waiting (answered, timed out or gone), so a parent sending to it after
-    that gets ClosedError rather than a value nobody reads.
+    closes the reply Chan. A reply Chan holds up to IPCConfig.reply_capacity
+    values not yet read. It is closed here once its route stops waiting
+    (answered, timed out or gone), so a parent's send() to it after that
+    raises ClosedError rather than leaving a value nobody reads.
 
     Example usage in FastAPI handler:
         async def inference(request: InferenceRequest, ipc: IPCChannel = Depends(get_ipc)):

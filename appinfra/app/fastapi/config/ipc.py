@@ -25,6 +25,8 @@ class IPCConfig:
         reply_capacity: Capacity of each request's reply Chan (default: 64;
             None = unbounded, so the main process can post() replies). Values
             the route has not read yet wait there, up to this many per request.
+            post() raises TypeError on a bounded reply Chan: a main process
+            that posts needs None.
     """
 
     response_timeout: float = 60.0
