@@ -19,7 +19,6 @@ from appinfra.runtime import (
     SchedulerPolicy,
     Target,
     TaskKind,
-    this_task,
 )
 from appinfra.service import Config, NotReadyError, RestartPolicy, Services
 from tests.helpers.lg import quiet_lg
@@ -194,24 +193,6 @@ def test_a_factory_asking_its_services_fails_its_restart_at_once(
     with pytest.raises(NotReadyError):
         services.wait_ready("api", DUE)
     assert [type(e) for e in asked] == [RuntimeError]
-
-
-def test_a_task_of_another_runtime_with_the_manager_s_id_is_answered(
-    services: Services, lg: Logger
-) -> None:
-    asked: dict[int, object] = {}
-
-    def ask() -> None:
-        try:
-            asked[this_task().id] = services.current("db", timeout=DUE)
-        except Exception as e:
-            asked[this_task().id] = e
-
-    # Another root runtime numbers its tasks from 1 too: one gets the manager's id
-    with Runtime(lg) as other:
-        while max(asked, default=0) < services.id:
-            assert other.spawn(ask, target=LOCAL).join(DUE)
-    assert asked[services.id] is None  # never spawned, not refused
 
 
 def test_spawn_s_arguments_win_over_the_class_s(

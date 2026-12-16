@@ -265,7 +265,7 @@ class TestLookup:
 
     def test_a_lookup_given_up_on_tells_the_manager(self) -> None:
         inbox: Chan[Message] = Chan(None)
-        services = cast(Services, SimpleNamespace(_inbox=inbox))
+        services = cast(Services, SimpleNamespace(_inbox=inbox, _thread=[]))
         with pytest.raises(TimeoutError):
             Services._ask(services, "svc", lambda r: Current("svc", 1, r), 0, None)
         asked = inbox.recv(timeout=0)

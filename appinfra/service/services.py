@@ -6,9 +6,9 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections.abc import Callable
-from contextvars import ContextVar
 from typing import TypeVar
 
 from ..runtime import (
@@ -36,10 +36,6 @@ from .task import ServiceTask, spawn
 
 T = TypeVar("T")
 
-# The inbox of the manager the caller runs in: set on its task, so in a
-# restart's factory too
-_managing: ContextVar[Chan[Message] | None] = ContextVar("managing", default=None)
-
 
 class Services(Task):
     """A set of services, and the task that supervises them: their starts in
@@ -57,6 +53,7 @@ class Services(Task):
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]
     _target: Target
+    _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
     def start(cls, spawner: Spawner, config: Config) -> Services:
@@ -65,16 +62,18 @@ class Services(Task):
         ends: Chan[TaskDone] = Chan(None)
         # No timeout of its own: the manager closes it within the stop timeout
         services = Scope(spawner, task_type=ServiceTask, timeout=0)
+        thread: list[int] = []
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
             inbox,
             ends,
             services,
             config,
+            thread,
             name="services",
             target=Target.LOCAL,
         )
-        manager._inbox, manager._ends = inbox, ends
+        manager._inbox, manager._ends, manager._thread = inbox, ends, thread
         manager._services, manager._target = services, config.target
         return manager
 
@@ -150,8 +149,8 @@ class Services(Task):
         stop: StopSignal | None,
     ) -> ServiceTask | None:
         """The manager's answer to what *make* makes about *name*; None once
-        it has stopped. RuntimeError from the manager's own task."""
-        if _managing.get() is self._inbox:  # a restart's factory: no one would answer
+        it has stopped. RuntimeError from the manager's own thread."""
+        if threading.get_ident() in self._thread:  # a factory: no one would answer
             raise RuntimeError("a restart factory cannot wait on its Services")
         replies: list[ChanReply[Task | None]] = []
 
@@ -236,16 +235,14 @@ def _manage(
     ends: Chan[TaskDone],
     services: Scope[ServiceTask],
     config: Config,
+    thread: list[int],
 ) -> None:
     """The manager task's function."""
     me = this_task()
+    thread.append(threading.get_ident())
 
     def respawn(launch: Launch) -> Spawned:
         """Spawn the next run of *launch*'s service."""
         return _launch(services, inbox, ends, launch)[1]
 
-    managing = _managing.set(inbox)
-    try:
-        manage(me.lg, inbox, ends, services, config, me.stop, respawn)
-    finally:
-        _managing.reset(managing)
+    manage(me.lg, inbox, ends, services, config, me.stop, respawn)
