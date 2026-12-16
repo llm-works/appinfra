@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import bisect
 from collections import deque
-from typing import Any, Generic, NoReturn, TypeVar
+from typing import Any, Generic, NoReturn, SupportsIndex, TypeVar
 
 from .errors import ClosedError
 from .waiter import Outcome, Waiter, Waiters
@@ -38,7 +38,7 @@ class _Unused(deque[Any]):
         """Refused: see _refused()."""
         _refused()
 
-    def insert(self, i: int, x: Any) -> NoReturn:
+    def insert(self, i: SupportsIndex, x: Any) -> NoReturn:
         """Refused: see _refused()."""
         _refused()
 
