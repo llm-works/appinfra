@@ -49,6 +49,11 @@ _GATHER = 64
 # epoll takes its timeout as int milliseconds (about 24.8 days at most)
 _MAX_WAIT = 3600.0
 
+# Seconds the thread stays hot after traffic: it polls, not waits, so the next
+# frame or call finds it awake and call_soon() writes it no wake byte. Zero,
+# never hot: measured, polling gains no rate over waiting as the loop stands
+_HOT = 0.0
+
 # Timers on the heap before cancelled ones are first dropped from it
 _COMPACT_MIN = 64
 
@@ -128,6 +133,7 @@ class IO:
         # one write for all a round queued; the thread's only
         self._unwritten: list[Conn] = []
         self._stopping = False  # the thread's: leave the loop this round
+        self._hot, self._hot_until = False, 0.0  # polling, and until when: _HOT
         self._ended = False  # the thread has ended: call_soon() drops
         # Set by stop() under _lock, which open() takes too: a connection
         # opened before it queues its registration ahead of _stop, so the
@@ -170,7 +176,9 @@ class IO:
         if self._ended:
             self._drain_calls()
             return
-        if self.on_thread():  # awake: it runs the call before it waits again
+        # Awake, or hot: it runs the call before it waits again. A thread going
+        # cold clears _hot before it looks for calls, so it sees this one
+        if self._hot or self.on_thread():
             return
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
@@ -294,9 +302,11 @@ class IO:
         serves_io()
         try:
             while not self._stopping:
-                for key, events in self._selector.select(self._timeout()):
+                ready = self._selector.select(self._timeout())
+                for key, events in ready:
                     self._dispatch(key, events)
-                self._run_calls()
+                if (self._run_calls() or ready) and _HOT:
+                    self._hot_until = time.monotonic() + _HOT
                 if not self._stopping:  # stop() drops the timers still pending
                     self._run_timers()
                 self._write_unwritten()
@@ -305,8 +315,9 @@ class IO:
 
     def _timeout(self) -> float | None:
         """Seconds until the next timer is due, at most _MAX_WAIT; None with
-        none; 0 while a call the thread handed itself waits, unannounced."""
-        if not self._calls.empty():
+        none; 0 while hot, or while a call waits unannounced."""
+        self._hot = bool(self._hot_until) and time.monotonic() < self._hot_until
+        if self._hot or not self._calls.empty():
             return 0.0
         while self._timers and self._timers[0].cancelled:
             heapq.heappop(self._timers)
@@ -334,10 +345,12 @@ class IO:
         if events & selectors.EVENT_WRITE and conn._state is not _CLOSED:
             conn._on_writable()
 
-    def _run_calls(self) -> None:
-        """Thread: run the callbacks handed in so far."""
-        for _ in range(self._calls.qsize()):
+    def _run_calls(self) -> int:
+        """Thread: run the callbacks handed in so far; returns how many."""
+        count = self._calls.qsize()
+        for _ in range(count):
             self._guarded(self._calls.get_nowait())
+        return count
 
     def _write_unwritten(self) -> None:
         """Thread: write what this round queued on its connections."""

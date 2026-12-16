@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
+from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
 from appinfra.testing import FakeClock
@@ -247,6 +248,21 @@ class TestFrames:
             assert not asked.called
         finally:
             peer.close()
+
+    def test_a_hot_thread_runs_a_call_it_was_not_woken_for(
+        self, io: IO, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Within _HOT seconds of traffic it polls: call_soon() writes no wake byte."""
+        monkeypatch.setattr(io_module, "_HOT", 3600.0)
+        hot, ran = threading.Event(), threading.Event()
+        # The second call runs a round after the first: the thread is hot by then
+        io.call_soon(lambda: io.call_soon(hot.set))
+        assert hot.wait(DUE)
+        # Private: the socket call_soon() wakes it by
+        wake = io._wake_w = MagicMock(wraps=io._wake_w)
+        io.call_soon(ran.set)
+        assert ran.wait(DUE)
+        assert not wake.send.called
 
     def test_frames_written_a_few_bytes_at_a_time_arrive_whole(self, io: IO) -> None:
         """Every write stops partway: each resumes where the last one ended,
