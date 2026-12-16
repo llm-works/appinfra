@@ -103,7 +103,7 @@ For API stability guarantees and deprecation policy, see
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
   OpenTelemetry options, over appinfra's default of `logs` off. They need FastAPI 0.142 or
   later: on an older FastAPI, a `telemetry` other than the default raises `ConfigError` when the
-  app is built.
+  app is built, or before the subprocess starts.
 - `make check` runs examples with the project's pytest `filterwarnings` ignores applied: a warning
   the test suite ignores does not fail an example.
 - The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise

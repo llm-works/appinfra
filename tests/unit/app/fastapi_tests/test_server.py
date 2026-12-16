@@ -615,6 +615,17 @@ class TestCheckConfig:
         with pytest.raises(ConfigError, match="Host"):
             check_config(ApiConfig(host=""))
 
+    def test_rejects_a_telemetry_option_on_a_fastapi_without_telemetry(self):
+        """Refused in the parent, before a spawn, as in direct mode."""
+        from appinfra.app.fastapi.runtime.child import check_config
+
+        config = ApiConfig(telemetry={"tracing": False})
+        with (
+            patch("appinfra.app.fastapi.runtime.adapter.NATIVE_TELEMETRY", False),
+            pytest.raises(ConfigError, match="needs FastAPI 0.142"),
+        ):
+            check_config(config)
+
     @pytest.mark.parametrize("port", [0, 8000, 65535])
     def test_accepts_a_port_in_range(self, port: int):
         from appinfra.app.fastapi.runtime.child import check_config

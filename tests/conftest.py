@@ -53,11 +53,10 @@ pytest_plugins = [
 ]
 
 # Tests of check.sh and the tooling only it runs (its pytest plugins, its warning policy, the
-# test-health report) are not collected. check.sh is stable, and these tests are expensive for
-# what they catch: most run check.sh itself, or pytest in a subprocess, and slowed every
-# make check. They still pass; remove an entry to run its tests again, as after a change to
-# check.sh or that tooling.
-collect_ignore = [
+# test-health report) are collected only with APPINFRA_TEST_CHECK_SH=1, which the CI jobs
+# running make check.ci set. They are expensive for what a local run catches: most run check.sh
+# itself, or pytest in a subprocess. Set it locally after a change to check.sh or that tooling.
+_CHECK_SH_TESTS = [
     "e2e/check_sh",
     "integration/test_check_pytest_exit_warnings.py",
     "integration/test_check_pytest_hang.py",
@@ -69,6 +68,9 @@ collect_ignore = [
     "unit/test_suite_behavior.py",
     "unit/test_check_warnings.py",
 ]
+collect_ignore = (
+    [] if os.environ.get("APPINFRA_TEST_CHECK_SH") == "1" else _CHECK_SH_TESTS
+)
 
 
 # =============================================================================

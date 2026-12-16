@@ -820,7 +820,7 @@ config = ApiConfig(
 appinfra's default, `logs` off: on opentelemetry-api 1.46 FastAPI's log records fail every request
 with `TypeError`. An option neither names keeps FastAPI's default. FastAPI before 0.142 has no
 native telemetry: there, a `telemetry` other than appinfra's default raises `ConfigError` when
-the app is built.
+the app is built, or in subprocess mode before the subprocess starts.
 
 ### UvicornConfig
 

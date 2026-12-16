@@ -88,7 +88,8 @@ jobs:
                         build
 
       # tests/e2e/check_sh runs check.sh, whose behaviour does not depend on the Python
-      # version; the jobs running make check.ci (Check, macOS) cover it once each
+      # version; the jobs running make check.ci (Check, macOS) set APPINFRA_TEST_CHECK_SH
+      # and cover it once each
       - name: Run tests
         working-directory: appinfra/scripts/cicd
         run: |
@@ -375,6 +376,8 @@ jobs:
           make setup
 
       - name: Run make check.ci (no postgres, no docker, no podman)
+        env:
+          APPINFRA_TEST_CHECK_SH: "1"
         run: make check.ci
 
   # Install verification: run `make install` against a clean ubuntu runner and
@@ -511,6 +514,8 @@ jobs:
           make setup
 
       - name: Run make check.ci
+        env:
+          APPINFRA_TEST_CHECK_SH: "1"
         run: make check.ci
 
       - name: Stop postgres

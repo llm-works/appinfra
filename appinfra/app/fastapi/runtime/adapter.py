@@ -50,6 +50,9 @@ except ImportError:
     CORSMiddleware = Any  # type: ignore[assignment,misc]
     APIRouter = Any  # type: ignore[assignment,misc]
 
+# NATIVE_TELEMETRY and check_telemetry() are only for FastAPI before 0.142, which the fastapi
+# extra's floor still admits. Once the floor is 0.142 or later, remove both, the
+# check_telemetry() call in child.check_config(), and the tests that patch NATIVE_TELEMETRY
 try:
     from fastapi.telemetry import TelemetryConfig
 
@@ -57,6 +60,22 @@ try:
 except ImportError:  # no FastAPI, or one before 0.142, which has no native telemetry
     NATIVE_TELEMETRY = False
     TelemetryConfig = Any  # type: ignore[assignment,misc]
+
+
+def check_telemetry(config: ApiConfig) -> None:
+    """Refuse a telemetry other than the default on a FastAPI without native telemetry.
+
+    Raises:
+        ConfigError: On FastAPI before 0.142, for any telemetry option given.
+    """
+    if NATIVE_TELEMETRY or config.telemetry == TELEMETRY_DEFAULT:
+        return
+    import fastapi
+
+    raise ConfigError(
+        "ApiConfig.telemetry (api.telemetry in the config) needs FastAPI 0.142 "
+        f"or later, installed: {fastapi.__version__}"
+    )
 
 
 def _resolve_field(obj: Any, field_name: str) -> None:
@@ -436,16 +455,10 @@ class FastAPIAdapter:
 
     def _telemetry_arg(self) -> dict[str, Any]:
         """FastAPI's telemetry= argument, on a FastAPI that takes it."""
+        check_telemetry(self._config)
         if NATIVE_TELEMETRY:
             # The configured mapping as given: TelemetryConfig is a TypedDict
             return {"telemetry": cast(TelemetryConfig, self._config.telemetry)}
-        if self._config.telemetry != TELEMETRY_DEFAULT:
-            import fastapi
-
-            raise ConfigError(
-                "ApiConfig.telemetry (api.telemetry in the config) needs FastAPI 0.142 "
-                f"or later, installed: {fastapi.__version__}"
-            )
         return {}
 
     def _configure_ipc(self, app: FastAPI, ipc_channel: IPCChannel | None) -> None:
