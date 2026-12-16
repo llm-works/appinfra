@@ -202,7 +202,8 @@ class Home:
             if done:
                 if not sending:
                     self._track(call.call_id, chan, counted=False)
-                self._post(Result(call.call_id, value=value, seq=seq))
+                if call.call_id > 0:  # a posted call's sender reads no Result
+                    self._post(Result(call.call_id, value=value, seq=seq))
                 return
             if call.timeout == 0:
                 self._post(_error(call, TimeoutError("channel not ready")))

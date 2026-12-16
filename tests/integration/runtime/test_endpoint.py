@@ -97,6 +97,35 @@ class TestCall:
         assert pair.caller.call(pair.object_id, "len", (), None) == 1
         assert [type(f).__name__ for f in queued] == ["Call", "Call"]
 
+    def test_each_thread_s_values_arrive_in_the_order_it_sent_them(
+        self, pair: Pair
+    ) -> None:
+        """Threads at once on one link, each posting some values and sending
+        others: a sent one is written by its thread, a posted one by rt-io."""
+        threads, count = 6, 400
+        chan: Chan[tuple[int, int]] = Chan(None)
+        object_id = pair.home.home.register(chan)
+
+        def produce(thread: int) -> None:
+            for i in range(count):
+                if (i + thread) % 3:  # runs of posts, a send between them
+                    pair.caller.post(object_id, "send", ((thread, i),))
+                else:
+                    pair.caller.call(object_id, "send", ((thread, i),), DUE)
+
+        producers = [
+            threading.Thread(target=produce, args=(t,)) for t in range(threads)
+        ]
+        for producer in producers:
+            producer.start()
+        got: dict[int, list[int]] = {t: [] for t in range(threads)}
+        for _ in range(threads * count):
+            thread, i = chan.recv(timeout=DUE)
+            got[thread].append(i)
+        for producer in producers:
+            producer.join(DUE)
+        assert got == {t: list(range(count)) for t in range(threads)}
+
     def test_an_error_at_the_home_is_raised_by_the_caller(self, pair: Pair) -> None:
         with pytest.raises(TimeoutError):
             pair.caller.call(pair.object_id, "recv", (), 0)

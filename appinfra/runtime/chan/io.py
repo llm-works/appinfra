@@ -123,9 +123,9 @@ class IO:
         """A thread not yet started, logging a callback's failure on *lg*."""
         self._lg = lg
         self._selector = selectors.DefaultSelector()
-        self._wake_r, self._wake_w = socket.socketpair()
-        for end in (self._wake_r, self._wake_w):
-            end.setblocking(False)
+        self._wake_r, self._wake_w = _wake_pair()
+        # Every read's buffer, the thread's only: one a read is slow to make
+        self._read = memoryview(bytearray(_CHUNK))
         self._selector.register(self._wake_r, selectors.EVENT_READ, None)
         self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._timers: list[Timer] = []  # a heap; the thread's only
@@ -515,17 +515,18 @@ class Conn:
 
     def _on_readable(self) -> None:
         """Thread: read what the socket holds, and deliver the whole frames."""
+        read = self._io._read
         try:
-            data = self._sock.recv(_CHUNK)
+            n = self._sock.recv_into(read)
         except BlockingIOError:
             return
         except OSError:
             self._lost()
             return
-        if not data:  # the peer closed, or its process ended
+        if not n:  # the peer closed, or its process ended
             self._lost()
             return
-        self._in += data
+        self._in += read[:n]
         self._deliver_frames()
 
     def _deliver_frames(self) -> None:
@@ -598,12 +599,12 @@ class Conn:
         """Thread: after a failed write, deliver the frames the socket still holds."""
         while self._state is not _CLOSED:
             try:
-                data = self._sock.recv(_CHUNK)
+                n = self._sock.recv_into(self._io._read)
             except OSError:  # BlockingIOError too: nothing more held
                 return
-            if not data:
+            if not n:
                 return
-            self._in += data
+            self._in += self._io._read[:n]
             self._deliver_frames()
 
     def _lost(self) -> None:
@@ -624,6 +625,14 @@ class Conn:
         self._sock.close()
         self.closed.set()
         self._io._guarded(lambda: self._on_close(self))
+
+
+def _wake_pair() -> tuple[socket.socket, socket.socket]:
+    """The sockets a thread is woken by, read and write end, non-blocking."""
+    ends = socket.socketpair()
+    for end in ends:
+        end.setblocking(False)
+    return ends
 
 
 def _tune(sock: socket.socket) -> None:
