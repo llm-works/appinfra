@@ -5,13 +5,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
+import time
+from collections.abc import Callable
+from typing import TypeVar
+
 from ..runtime import (
     After,
     Chan,
     ChanClosedError,
+    ChanReply,
     Promise,
     Scope,
     Spawner,
+    StoppedError,
+    StopSignal,
     Target,
     Task,
     TaskDone,
@@ -19,18 +28,19 @@ from ..runtime import (
 )
 from .base import Service
 from .config import Config
+from .errors import NotReadyError
 from .manager import manage
-from .messages import Message, Readiness, Spawned
+from .messages import Current, Forget, Launch, Message, Readiness, Remove, Spawned
+from .restart import RestartPolicy
 from .task import ServiceTask, spawn
+
+T = TypeVar("T")
 
 
 class Services(Task):
-    """A set of services, and the task that manages them: a service runs once
-    its name is free and each service in its depends_on is ready, and one not
-    ready within the start timeout is stopped. cancel() stops every service,
-    each before those it depends on, within the stop timeout: each is killed
-    once its share of it has passed (see Config.stop_timeout); then wait()
-    returns.
+    """A set of services, and the task that supervises them: their starts in
+    dependency order, readiness, restarts and stop. cancel() stops every
+    service within Config.stop_timeout; then wait() returns.
 
     Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())
@@ -43,49 +53,164 @@ class Services(Task):
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]
     _target: Target
+    _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
     def start(cls, spawner: Spawner, config: Config) -> Services:
-        """Start the manager task on *spawner*, a Runtime as a rule. The
-        manager runs through it as the services do: a Pool gives it one of
-        its slots while it runs, so a pool of N runs at most N-1 services."""
+        """Start the manager task on *spawner*, a Runtime as a rule."""
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
         # No timeout of its own: the manager closes it within the stop timeout
         services = Scope(spawner, task_type=ServiceTask, timeout=0)
+        thread: list[int] = []
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
             inbox,
             ends,
             services,
             config,
+            thread,
             name="services",
             target=Target.LOCAL,
         )
-        manager._inbox, manager._ends = inbox, ends
+        manager._inbox, manager._ends, manager._thread = inbox, ends, thread
         manager._services, manager._target = services, config.target
         return manager
 
-    def spawn(self, service: Service) -> ServiceTask:
-        """Spawn *service*'s task; it is returned at once, before it is ready,
-        and starts once each service it depends on is ready.
+    def spawn(
+        self,
+        service: Service | Callable[[], Service],
+        *,
+        target: Target | None = None,
+        restart: RestartPolicy | None = None,
+    ) -> ServiceTask:
+        """Spawn a service's first run, returned before it is ready. *service*
+        is the service, or a factory called again for each restart; *target*
+        and *restart* default to its attributes, then Config.target.
 
         Raises:
             RuntimeError: Once the Services has stopped.
-            TypeError: If its depends_on is not a sequence of names.
         """
-        depends_on = _depends_on(service)  # before the spawn: may raise
-        go: Promise[None] = Promise()
-        ready: Readiness = Promise()
-        gate = After(self._services, go)
-        task = spawn(gate, service, ready, self._target, self._inbox, self._ends)
-        msg = Spawned(task.id, service.name, depends_on, go, ready)
+        launch = _launch_of(service, target, restart, self._target)
+        task, msg = _launch(self._services, self._inbox, self._ends, launch)
         try:
             self._inbox.post(msg)
         except ChanClosedError:  # the manager is stopping the services
             task.cancel()
             raise RuntimeError("the Services has stopped") from None
         return task
+
+    def remove(self, name: str, *, timeout: float | None = None) -> ServiceTask | None:
+        """End service *name* for good; the run cancelled, to join, or None."""
+        return self._ask(name, lambda r: Remove(name, r), timeout, None)
+
+    def current(
+        self,
+        name: str,
+        *,
+        after: ServiceTask | None = None,
+        timeout: float | None = None,
+        stop: StopSignal | None = None,
+    ) -> ServiceTask | None:
+        """The run of *name*, or the one after *after*, once spawned; None if
+        none will be."""
+        after_id = None if after is None else after.id
+        return self._ask(name, lambda r: Current(name, after_id, r), timeout, stop)
+
+    def wait_ready(
+        self, name: str, timeout: float | None = None, *, stop: StopSignal | None = None
+    ) -> ServiceTask:
+        """Wait up to *timeout* seconds for service *name* to be ready,
+        through its restarts; the task of the run that is.
+
+        Raises:
+            NotReadyError: If no run will be ready, caused by how the last ended.
+            TimeoutError: If none is ready in time.
+            StoppedError: If *stop* is set meanwhile.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        task = self.current(name, timeout=_left(deadline), stop=stop)
+        while task is not None:
+            try:
+                task.wait_ready(_left(deadline), stop=stop)
+                return task
+            except NotReadyError as e:
+                last = e
+            task = self.current(name, after=task, timeout=_left(deadline), stop=stop)
+            if task is None:
+                raise last
+        raise NotReadyError(name)
+
+    def _ask(
+        self,
+        name: str,
+        make: Callable[[ChanReply[Task | None]], Message],
+        timeout: float | None,
+        stop: StopSignal | None,
+    ) -> ServiceTask | None:
+        """The manager's answer to what *make* makes about *name*; None once
+        it has stopped. RuntimeError from the manager's own thread."""
+        if threading.get_ident() in self._thread:  # a factory: no one would answer
+            raise RuntimeError("a restart factory cannot wait on its Services")
+        replies: list[ChanReply[Task | None]] = []
+
+        def made(reply: ChanReply[Task | None]) -> Message:
+            replies.append(reply)
+            return make(reply)
+
+        try:
+            task: Task | None = self._inbox.call(made, timeout, stop=stop)
+        except ChanClosedError:
+            return None
+        except (TimeoutError, StoppedError):
+            # Given up on: the manager drops what it holds for the answer
+            with contextlib.suppress(ChanClosedError):
+                self._inbox.post(Forget(name, replies[0]))
+            raise
+        assert task is None or isinstance(task, ServiceTask), "of the services"
+        return task
+
+
+def _launch(
+    scope: Scope[ServiceTask],
+    inbox: Chan[Message],
+    ends: Chan[TaskDone],
+    launch: Launch,
+) -> tuple[ServiceTask, Spawned]:
+    """Spawn a run of *launch*'s service, held by a gate; its task and Spawned."""
+    service = launch.service
+    depends_on = _depends_on(service)  # before the spawn: may raise
+    go: Promise[None] = Promise()
+    ready: Readiness = Promise()
+    gate = After(scope, go)
+    task = spawn(gate, service, ready, launch.target, inbox, ends)
+    return task, Spawned(task.id, service.name, depends_on, go, ready, launch)
+
+
+def _launch_of(
+    service: Service | Callable[[], Service],
+    target: Target | None,
+    restart: RestartPolicy | None,
+    default_target: Target,
+) -> Launch:
+    """The Launch of *service*, a service or its factory, as spawn() gives it."""
+    if isinstance(service, Service):
+        first, make = service, None
+    else:
+        first, make = service(), service
+        if not isinstance(first, Service):
+            raise TypeError(f"the factory made {first!r}, not a Service")
+    policy = _or(restart, first.restart_policy)
+    if not isinstance(policy, RestartPolicy | None):
+        raise TypeError(f"restart must be a RestartPolicy, not {policy!r}")
+    # The class's default over the Config's: the narrower says it
+    placed = _or(target, _or(first.default_target, default_target))
+    return Launch(first, placed, policy, make)
+
+
+def _or(value: T | None, fallback: T) -> T:
+    """*value*, or *fallback* if it is None."""
+    return fallback if value is None else value
 
 
 def _depends_on(service: Service) -> tuple[str, ...]:
@@ -100,12 +225,27 @@ def _depends_on(service: Service) -> tuple[str, ...]:
     return names
 
 
+def _left(deadline: float | None) -> float | None:
+    """Seconds left until *deadline*, 0 once passed; None for no deadline."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 def _manage(
     inbox: Chan[Message],
     ends: Chan[TaskDone],
     services: Scope[ServiceTask],
     config: Config,
+    thread: list[int],
 ) -> None:
     """The manager task's function."""
     me = this_task()
-    manage(me.lg, inbox, ends, services, config, me.stop)
+    thread.append(threading.get_ident())
+
+    def respawn(launch: Launch) -> Spawned:
+        """Spawn the next run of *launch*'s service."""
+        return _launch(services, inbox, ends, launch)[1]
+
+    try:
+        manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+    finally:
+        thread.clear()  # the id is another thread's once this one has ended

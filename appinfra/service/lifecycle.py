@@ -14,7 +14,7 @@ from typing import Any
 from ..runtime import Chan, ChanClosedError, StoppedError, this_task
 from .base import AsyncService, Service
 from .errors import SetupError
-from .messages import Message, Readiness, Ready, Started
+from .messages import Message, Readiness, Ready, Started, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -24,44 +24,48 @@ Handoff = list[Readiness]
 def run_sync(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
     """The lifecycle on a thread; returns what run() returned."""
     _begin(service, ready, inbox)
-    with _setting_up(service):
-        service.setup()
     try:
-        _started(service)
-        return service.run()
+        with _setting_up(service):
+            service.setup()
+        try:
+            _started(service)
+            return service.run()
+        finally:
+            with _finalizing(service):
+                service.finalize()
     finally:
-        with _finalizing(service):
-            service.finalize()
+        _tell_if_stopped(service, inbox)
 
 
 async def run_async(service: AsyncService, ready: Handoff, inbox: Chan[Message]) -> Any:
     """The lifecycle on an event loop; returns what run() returned."""
     _begin(service, ready, inbox)
-    with _setting_up(service):
-        await service.setup()
     try:
-        _started(service)
-        return await service.run()
+        with _setting_up(service):
+            await service.setup()
+        try:
+            _started(service)
+            return await service.run()
+        finally:
+            await _finalize_async(service)
     finally:
-        await _finalize_async(service)
+        _tell_if_stopped(service, inbox)
 
 
 async def _finalize_async(service: AsyncService) -> None:
-    """finalize() run to its end; a stop meanwhile is raised once it has ended.
-    The runtime cancels a task once: the second await is not cut short."""
+    """finalize() run to its end; a stop meanwhile is raised once it has ended."""
     finalize = asyncio.ensure_future(service.finalize())
     try:
         with _finalizing(service):
             await asyncio.shield(finalize)
     except asyncio.CancelledError:
         with _finalizing(service):
-            await finalize
+            await finalize  # the runtime cancels a task once: not cut short
         raise
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:
-    """A run of *service* begins on the calling task: the manager is told on
-    *inbox*, now and as its ready() is called."""
+    """Begin a run of *service*, telling *inbox* now and as it is ready."""
     me = this_task()
     service.stopping = me.stop
     _tell(inbox, Started(me.id))
@@ -97,9 +101,16 @@ def _setting_up(service: Service) -> Iterator[None]:
         raise SetupError.of(service.name, e) from e
 
 
+def _tell_if_stopped(service: Service, inbox: Chan[Message]) -> None:
+    """Tell the manager the run ended with its stop set, however it ended."""
+    # A run that polls its stop returns as one that ends on its own does, its
+    # result kept: told here, before its end, it is not restarted
+    if service.stopping.is_set():
+        _tell(inbox, Stopped(this_task().id))
+
+
 def _started(service: Service) -> None:
-    """setup() has returned: StoppedError if the service was stopped meanwhile;
-    else ready, unless it announces that itself."""
+    """After setup(): StoppedError if stopped meanwhile, else ready unless it announces."""
     if service.stopping.is_set():
         raise StoppedError()
     if not service.announces_ready:

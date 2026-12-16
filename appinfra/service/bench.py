@@ -230,8 +230,7 @@ def service_round_trip_rate(
 def _start_services(
     rt: Runtime, lg: Logger, make: ServiceMaker, count: int, config: Config
 ) -> End:
-    """Start a Services on *rt* and *count* services *make* makes, and wait
-    until each is ready; returns what stops them all."""
+    """Start a Services with *count* ready services; what stops them all."""
     end, services = _manager(rt, config)
     try:
         _spawn_ready(services, lg, make, count)
@@ -244,8 +243,7 @@ def _start_services(
 def _spawn_ready(
     services: Services, lg: Logger, make: ServiceMaker, count: int
 ) -> list[ServiceTask]:
-    """Spawn *count* services *make* makes into *services*, and wait until
-    each is ready; returns their tasks."""
+    """Spawn *count* services into *services*; their tasks, once each is ready."""
     check_count(count)
     tasks = [services.spawn(make(lg, f"idle-{i}")) for i in range(count)]
     for task in tasks:
@@ -266,8 +264,7 @@ def _manager(rt: Runtime, config: Config) -> tuple[End, Services]:
 
 
 def _start_plain(rt: Runtime, count: int) -> End:
-    """Start *count* plain asyncio tasks on the loop of *rt*, each parked;
-    returns what cancels them and waits for their end."""
+    """Start *count* parked asyncio tasks on *rt*'s loop; what ends them."""
     check_count(count)
     arrivals = Arrivals(count)
 

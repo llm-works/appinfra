@@ -10,35 +10,32 @@ from collections.abc import Callable
 from typing import Any, ClassVar
 
 from ..log import Logger
-from ..runtime import StopSignal
+from ..runtime import StopSignal, Target
+from .restart import RestartPolicy
 
 
 class Service(ABC):
-    """Base class for service definitions: what to run.
-
-    A Services runs setup(), run() and finalize() in turn, as one task. The
-    service is ready once it calls ready(); one that does not announce it
-    (announces_ready False) is ready as run() is called.
-
-    A task its run spawns through this_task() is a sibling of the service,
-    stopped as the Services closes, after its services. Tasks spawned through
-    a Scope(this_task()) opened in run() stop with the service, before its
-    finalize().
-    """
+    """What a Services runs: setup(), run() and finalize() in turn, as one
+    task, ready once it calls ready() or, unless announces_ready, as run()
+    is called."""
 
     announces_ready: ClassVar[bool] = False
     """True for a service that calls ready() itself, within the start timeout."""
 
     depends_on: tuple[str, ...] = ()
-    """Names of the services of its Services it starts after, once each is
-    ready; it is stopped before them."""
+    """Names of the services it starts after, once ready, and stops before."""
+
+    default_target: Target | None = None
+    """Where its runs go when spawn() names none; None: Config.target."""
+
+    restart_policy: RestartPolicy | None = None
+    """Its restart policy when spawn() is given none; None: no restarts."""
 
     _lg: Logger
     """Logger instance, set by the subclass's __init__."""
 
     stopping: StopSignal
-    """The stop of the service's task: set when the service is to stop. Set
-    on the object as its run begins."""
+    """Set when the service is to stop; set on the object as its run begins."""
 
     # Settles the current run's readiness: set on the object as its run begins
     _announce: Callable[[], None]
@@ -69,12 +66,7 @@ class Service(ABC):
         or in its place if the service was stopped before it began."""
 
     def ready(self) -> None:
-        """Announce the service ready; a later call does nothing.
-
-        Raises:
-            RuntimeError: On a service object no run has begun on, such as
-                the caller's copy of one run in a worker.
-        """
+        """Announce the service ready, from its run; a later call does nothing."""
         announce = getattr(self, "_announce", None)
         if announce is None:
             raise RuntimeError(f"service '{self.name}' is not running here")
@@ -82,12 +74,8 @@ class Service(ABC):
 
 
 class AsyncService(Service):
-    """Service whose setup(), run() and finalize() are coroutines, run as a task
-    on an event loop.
-
-    Stopping it cancels setup() or run(), not finalize(). None of them may block
-    without awaiting.
-    """
+    """Service whose setup(), run() and finalize() are coroutines on an event
+    loop; a stop cancels setup() or run(), not finalize(). None may block."""
 
     # Coroutines, unlike Service's: they run on an event loop
     @abstractmethod
@@ -96,20 +84,15 @@ class AsyncService(Service):
         ...
 
     async def setup(self) -> None:  # type: ignore[override]
-        """Initialize the service before run(); raise to abort the start. A
-        raise is not followed by finalize(): undo partial work here."""
+        """As Service.setup(), a coroutine."""
 
     async def finalize(self) -> None:  # type: ignore[override]
-        """Clean up once setup() has returned: after run(), however it ended,
-        or in its place if the service was stopped before it began."""
+        """As Service.finalize(), a coroutine."""
 
 
 class ScheduledService(Service):
-    """Service whose tick() is called every ``interval`` seconds until stopped.
-
-    An exception from tick() fails the service. A subclass implements tick()
-    and must not override run().
-    """
+    """Service whose tick() is called every ``interval`` seconds until stopped;
+    a tick() that raises fails it. A subclass must not override run()."""
 
     interval: float = 1.0
     """Seconds from the end of one tick() to the start of the next."""

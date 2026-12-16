@@ -9,16 +9,18 @@ order, watched until ready, and stopped in reverse order within a time bound.
 - **A service is a class**: a `Service` (on a thread), an `AsyncService` (on an event loop) or a
   `ScheduledService` (a `tick()` every `interval` seconds), with a unique `name`, a `run()` and
   optional `setup()` and `finalize()`
-- **One task per service**: `Services.spawn(service)` returns a `ServiceTask`, the runtime `Task`
-  the service runs as, with `wait_ready()` on top
+- **One task per run**: `Services.spawn(service)` returns a `ServiceTask`, the runtime `Task`
+  the service runs as, with `wait_ready()` on top; a service restarted runs as a new one under
+  its name (see [Restarts](#restarts))
 - **Readiness**: a service is ready as `run()` begins, or once it calls `ready()` itself; one not
   ready within the start timeout is stopped
 - **Dependencies**: a service names the services it needs in `depends_on`; it starts once each
   of them is ready and is stopped before them
 - **A bounded stop**: `Services.cancel()` stops every service, dependents first, and kills one
   that has not ended once its share of the stop timeout has passed
-- **Where services run**: in a worker of a `Scheduler` by default, or in the caller's process
-  with `Target.LOCAL`
+- **Where services run**: in a worker of a `Scheduler` by default, in the caller's process with
+  `Target.LOCAL`, or in a process of its own with `Target.ISOLATED`
+- **Restarts**: a service spawned with a `RestartPolicy` runs again after its run ends
 
 ## Quick Start
 
@@ -73,13 +75,19 @@ with Runtime(lg) as rt:
 
 `Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
 and returns it: a `Services`, which is a `Task`. The manager runs in the caller's process; its
-services run where `config.target` says (see [Where services run](#where-services-run)). A `Pool`
-as the spawner gives the manager one of its slots while it runs, so a pool of N runs at most N-1
-services.
+services run where `spawn()` or `config.target` says (see
+[Where services run](#where-services-run)). A `Pool` as the spawner gives the manager one of its
+slots while it runs, so a pool of N runs at most N-1 services.
 
-`services.spawn(service)` returns the service's `ServiceTask` at once, before the service is
-ready, and before it starts. It raises `TypeError` if `depends_on` is not a sequence of names,
-and `RuntimeError` once the `Services` has stopped.
+`services.spawn(service, target=..., restart=...)` returns the `ServiceTask` of the service's
+first run at once, before the service is ready, and before it starts. In place of a service it
+takes a factory, a function that makes one (see [Restarts](#restarts)). It raises `TypeError` if
+`depends_on` is not a sequence of names or `restart` not a `RestartPolicy`, and `RuntimeError`
+once the `Services` has stopped.
+
+`services.remove(name)` ends one service for good: its run is cancelled, or the restart due
+dropped, and it is not restarted. It returns the run's task, to join, or `None`; the name is
+free once that run has ended.
 
 `services.cancel()` stops every service (see [Stopping](#stopping)); `join()` or `wait()` then
 waits for the manager.
@@ -120,9 +128,9 @@ coroutine. Both return once the service is ready, and raise `NotReadyError` if i
 |--------|------|
 | `NotReadyError` | its task ended before it was ready, caused by how it ended (a `SetupError`, the run's error, a stop) |
 | `StartTimeoutError` | it was not ready within the start timeout, and is stopped for it |
-| `DependencyError` | a service it depends on ended while it waited: it is stopped before its `setup()` |
+| `DependencyError` | a service it depends on ended while it waited, and no restart of it follows: it is stopped before its `setup()` |
 | `DependencyCycleError` | its `depends_on` closes a cycle: it is refused, and stopped before its `setup()` |
-| `DuplicateServiceError` | another running service of the same `Services` holds its name: it is stopped before its `setup()` |
+| `DuplicateServiceError` | another service of the same `Services` holds its name, running or due a restart: it is stopped before its `setup()` |
 
 All but `NotReadyError` itself are its subclasses. `wait_ready()` also raises `TimeoutError`
 after `timeout`, the service still starting, and `StoppedError` if `stop` is set meanwhile.
@@ -163,14 +171,14 @@ services.spawn(Compute(lg, "embed", depends_on=("db", "cache")))
 
 A service is held until each one it names is ready, pending and holding no worker meanwhile; then
 it starts. It may be spawned before them, or after: a name not yet spawned is waited for. If one
-of them ends while it waits, its readiness fails with `DependencyError`, caused by how that one
-ended. The spawn whose `depends_on` closes a cycle is refused with `DependencyCycleError`; the
-services already on the cycle wait on for its name, as for a service not spawned, and start
-once a service of that name closes no cycle. A service that ends after it was ready does not
-stop those depending on it: they run on.
+of them ends while it waits, and no restart of it follows, its readiness fails with
+`DependencyError`, caused by how that one ended. The spawn whose `depends_on` closes a cycle is
+refused with `DependencyCycleError`; the services already on the cycle wait on for its name, as
+for a service not spawned, and start once a service of that name closes no cycle. A service that
+ends after it was ready does not stop those depending on it: they run on.
 
 Names are unique among the running services of a `Services`. A name is free again once its
-service's task has ended.
+service's task has ended and no restart of it is due.
 
 ## Stopping
 
@@ -237,12 +245,19 @@ tasks once the timeout passes; a thread is lost, not ended (see the runtime's
 
 ## Where services run
 
-`config.target` places every service of a `Services`:
+`services.spawn(service, target=...)` places a service. Without it, the service class's
+`default_target` attribute does, if set, and else `config.target`, which places every service of
+a `Services` that names none:
+
+```python
+services.spawn(Indexer(lg), target=Target.ISOLATED)
+```
 
 | `Target` | A service runs |
 |----------|----------------|
 | `SCHED` (default) | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
 | `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
+| `ISOLATED` | in a child process of its own, which ends with it |
 
 On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
 task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an
@@ -259,6 +274,64 @@ Where many services run at once:
 - **`Target.LOCAL`**: each `Service` on a thread of its own in the caller's process, with no
   slot to wait for
 
+## Restarts
+
+A `Services` is its services' supervisor: a service spawned with a `RestartPolicy` is run again
+once its run ends, as the policy says. Each run is a `ServiceTask` of its own, under the service's
+name, on the service's target, starting again as any spawn does: once those it depends on are
+ready, with a start deadline of its own. The name is the service's identity across its runs, held
+while a restart is due: a spawn under it meanwhile is refused with `DuplicateServiceError`.
+
+```python
+from appinfra.service import RestartPolicy
+
+services.spawn(Api(lg), restart=RestartPolicy(max_restarts=5, delay=1.0))
+task = services.wait_ready("api", 10.0)  # the run that is ready, through restarts
+services.current("api", timeout=1.0)  # the run holding the name, once one does
+services.current("api", after=task, timeout=1.0)  # the run after that one
+services.remove("api")  # ended for good: not restarted
+```
+
+The task `spawn()` returns is the first run's: its `wait_ready()` raises once that run ends.
+`services.wait_ready(name)` follows the service through its restarts. A name that no run holds
+and no restart will follow (not spawned, ended for good, removed or given up on) raises
+`NotReadyError` at once, as after the `Services` has stopped: `depends_on` waits for a name not
+yet spawned, `wait_ready(name)` does not. `services.current(name)` waits while a restart is due,
+and with `after` while that run is still running: give it a `timeout`. Both take `stop`, as
+`ServiceTask.wait_ready()` does.
+
+A restart runs the same service object again, unless `spawn()` was given a factory: then each
+restart calls it for a new one, which must have the same name. Either way, what one run needs
+belongs in `setup()` and `finalize()`, not in `__init__`, so each run starts clean: without a
+factory, a run in a worker or a process of its own starts from the object as spawned, one on
+`LOCAL` from where the last run left it. `spawn()` calls the factory once for the first run, and
+an error from it is raised there. For each restart the manager calls it on its own thread, so it
+only builds the object and leaves connecting to `setup()`; one that raises counts as a failed
+restart. There it cannot wait on its own `Services`: `current()`, `wait_ready()` and `remove()`
+raise `RuntimeError`.
+
+```python
+services.spawn(lambda: Api(lg), restart=RestartPolicy())  # a new Api for each run
+```
+
+As with `default_target`, a service class may give a default policy as a `restart_policy`
+attribute, used when `spawn()` is given none.
+
+| `RestartPolicy` field | Default | Meaning |
+|-----------------------|---------|---------|
+| `on` | `"failure"` | `"failure"`: after a run raised, its process died, or it was not ready in time; `"always"`: after a clean end too |
+| `max_restarts` | `3` | restarts counted at most, `None` for no limit |
+| `window` | `None` | `None`: restarts in a row are counted, from 0 again once a run is ready; seconds: those within the last `window` seconds |
+| `delay` | `1.0` | seconds from an end to the first restart counted |
+| `backoff` | `2.0` | factor the delay grows by with each further restart counted |
+| `max_delay` | `60.0` | seconds the delay grows to at most |
+
+A run that ended with its stop set (its own `cancel()`, `remove()`, or the `Services`' stop),
+however it ended, that was refused, or whose task was lost is not run again. While a restart is
+due, the services waiting on the name keep waiting; once none is left, they fail with
+`DependencyError` caused by how the last run ended, and `wait_ready(name)` raises `NotReadyError`.
+Services already running are left as they are.
+
 ## Configuration
 
 `Config` is a frozen dataclass:
@@ -267,7 +340,7 @@ Where many services run at once:
 |-------|---------|---------|
 | `start_timeout` | `30.0` | seconds a service has to be ready (see [Readiness](#readiness)) |
 | `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)) |
-| `target` | `Target.SCHED` | where the services run (see [Where services run](#where-services-run)) |
+| `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
 
 Both timeouts must be above 0, or `Config()` raises `ValueError`.
 
@@ -281,8 +354,8 @@ process with its attributes, and with its cause if that can be pickled. `SetupEr
 ## Cost
 
 An idle `AsyncService` on the event loop adds about 2.6 KiB over a plain asyncio task, over 5,000
-of them on CPython 3.12. A performance test holds it under 3.25 KiB at 200, where it reads about
-2.7 KiB on 3.12 and 3.0 KiB on 3.14. `scripts/runtime_bench.py` prints, for this machine, the
+of them on CPython 3.12. A performance test holds it under 4 KiB at 200, where it reads about
+2.8 KiB on 3.12 and 3.1 KiB on 3.14. `scripts/runtime_bench.py` prints, for this machine, the
 memory and the start, stop and request/reply rates of async services on the loop, sync services
 on threads and async services on `Scheduler` workers, beside the runtime's task kinds; `-s` sets
 the number of async services, `-t` of sync ones.

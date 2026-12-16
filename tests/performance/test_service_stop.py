@@ -10,10 +10,11 @@ import collections
 import time
 from unittest.mock import MagicMock
 
-from appinfra.runtime import Promise, TaskDone
+from appinfra.runtime import TaskDone
 from appinfra.service.book import Book
-from appinfra.service.messages import Spawned, Started
+from appinfra.service.messages import Started
 from appinfra.service.stop import stop_in_order
+from tests.helpers.book import Run, told
 from tests.helpers.perf import times_under
 
 # Services stopped: enough that work per end growing with them shows
@@ -62,10 +63,9 @@ class Scope:
 
 def book_of(scope: Scope) -> Book:
     """A Book holding a run, started, for each task of *scope*."""
-    book = Book(MagicMock(), scope, start_timeout=10.0)  # type: ignore[arg-type]
+    book = Book(MagicMock(), scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
     for task_id in scope.tasks:
-        msg = Spawned(task_id, f"svc-{task_id}", (), Promise(), Promise())
-        book.spawned(msg, 0.0)
+        book.spawned(told(task_id, f"svc-{task_id}", (), Run()), 0.0)
         book.started(Started(task_id), 0.0)
     return book
 

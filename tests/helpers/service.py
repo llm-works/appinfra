@@ -14,8 +14,8 @@ import weakref
 from typing import Any
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan
-from appinfra.service import AsyncService, ScheduledService, Service
+from appinfra.runtime import Chan, StoppedError, Target
+from appinfra.service import AsyncService, RestartPolicy, ScheduledService, Service
 
 # Seconds a wait may take at most, a worker's start included: the failure path
 DUE = 30.0
@@ -131,6 +131,41 @@ class Ticks(ScheduledService):
 
     def tick(self) -> None:
         self._steps.send("tick", timeout=DUE, stop=self.stopping)
+
+
+class Crashes(Service):
+    """Reports its pid on *steps* as it runs, then takes orders on *go*:
+    "ready" announces it ready, "fail" raises, "die" ends its process.
+    Returns at its stop."""
+
+    announces_ready = True
+
+    def __init__(self, lg: Logger, name: str, steps: Chan[int], go: Chan[str]):
+        self._lg, self._name, self._steps, self._go = lg, name, steps, go
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        self._steps.send(os.getpid(), timeout=DUE)
+        while True:
+            try:
+                order = self._go.recv(stop=self.stopping)
+            except StoppedError:
+                return
+            if order == "die":
+                os._exit(1)
+            if order == "fail":
+                raise RuntimeError("told to fail")
+            self.ready()
+
+
+class CrashesAlone(Crashes):
+    """A Crashes whose class gives where it runs and how it restarts."""
+
+    default_target = Target.ISOLATED
+    restart_policy = RestartPolicy(delay=0.0)
 
 
 class Stubborn(Service):

@@ -156,9 +156,10 @@ def _add_metadata_section(formatter: Any, fmt: str, content: bool) -> str:
     if content:
         fmt += " "
 
-    fmt += formatter._field_formatter.format_field("%(process)d", col, bold)
-    fmt += " " + formatter._field_formatter.format_field("%(name)s", col, bold)
-    return fmt
+    field = formatter._field_formatter.format_field
+    process: str = field("%(process)d", col, bold)
+    name: str = field("%(name)s", col, bold)
+    return f"{fmt}{process} {name}"
 
 
 def _format_record(formatter: Any, record: logging.LogRecord, width: int) -> str:

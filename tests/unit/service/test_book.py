@@ -21,11 +21,10 @@ from appinfra.service.manager import _take
 from appinfra.service.messages import (
     Message,
     Ready,
-    Spawned,
     Started,
     TimedOut,
 )
-from tests.helpers.book import FakeScope, Run, ready, spawn
+from tests.helpers.book import FakeScope, Run, ready, spawn, told
 
 
 class TestNames:
@@ -69,7 +68,7 @@ class TestNames:
     ) -> None:
         # Cancelled while pending: its end may come before its spawn is told
         run = Run()
-        book.spawned(Spawned(1, "svc", (), run.go, run.ready), 0.0)  # not in the scope
+        book.spawned(told(1, "svc", (), run), 0.0)  # not in the scope
         assert not run.go.is_settled()
         assert spawn(book, scope, 2).let_go  # the name was never held
 
@@ -185,7 +184,7 @@ class TestDeadline:
         # Let go, its task may wait for a worker: the deadline is not running
         scope.spawned(1)
         run = Run()
-        book.spawned(Spawned(1, "svc", (), run.go, run.ready), 0.0)
+        book.spawned(told(1, "svc", (), run), 0.0)
         assert run.let_go
         assert book.expire(1000.0) is None
         book.started(Started(1), 1000.0)
@@ -204,7 +203,7 @@ class TestLoop:
         done = scope.end(1)
         scope.spawned(3)
         successor = Run()
-        inbox.send(Spawned(3, "db", (), successor.go, successor.ready))
+        inbox.send(told(3, "db", (), successor))
         _take(book, done, inbox, 0.0)  # the end, chosen first by select
         assert api.refusal is None
         ready(book, 3, successor)
@@ -367,7 +366,7 @@ class TestDependsOn:
         self, scope: FakeScope
     ) -> None:
         lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
         api = spawn(book, scope, 1, now=100.0, name="api", depends_on=("db", "cache"))
         ready(book, 2, spawn(book, scope, 2, now=100.0, name="cache"))
         assert book.expire(105.0) == 110.0
@@ -386,7 +385,7 @@ class TestDependsOn:
     ) -> None:
         # Its dependency has its own deadline, and its end fails those waiting
         lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
         api = spawn(book, scope, 1, name="api", depends_on=("db",))
         spawn(book, scope, 2, now=5.0, name="db")  # started; not ready yet
         book.expire(10.0)
@@ -398,11 +397,11 @@ class TestDependsOn:
     ) -> None:
         # Let go, its task waits for a worker: no deadline runs for it yet
         lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
         spawn(book, scope, 1, name="api", depends_on=("db",))
         scope.spawned(2)
         db = Run()
-        book.spawned(Spawned(2, "db", (), db.go, db.ready), 0.0)
+        book.spawned(told(2, "db", (), db), 0.0)
         assert db.let_go
         book.expire(10.0)
         lg.warning.assert_called_once_with(
@@ -415,7 +414,7 @@ class TestDependsOn:
     ) -> None:
         # The one held is logged for what it waits on, if anything
         lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
         spawn(book, scope, 1, name="web", depends_on=("api",))
         spawn(book, scope, 2, name="api", depends_on=("db",))
         spawn(book, scope, 3, now=5.0, name="db")  # started; not ready yet
@@ -424,7 +423,7 @@ class TestDependsOn:
 
     def test_one_let_go_in_time_is_not_logged(self, scope: FakeScope) -> None:
         lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0)  # type: ignore[arg-type]
+        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
         spawn(book, scope, 1, name="api", depends_on=("db",))
         ready(book, 2, spawn(book, scope, 2, name="db"))
         book.expire(1000.0)
@@ -533,6 +532,7 @@ def test_the_package_exports_its_api() -> None:
         "DuplicateServiceError",
         "Error",
         "NotReadyError",
+        "RestartPolicy",
         "ScheduledService",
         "Service",
         "ServiceTask",

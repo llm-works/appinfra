@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.service.book import Book
-from tests.helpers.book import FakeScope
+from tests.helpers.book import FakeScope, respawn
 
 
 @pytest.fixture
@@ -20,4 +20,4 @@ def scope() -> FakeScope:
 
 @pytest.fixture
 def book(scope: FakeScope) -> Book:
-    return Book(MagicMock(), scope, start_timeout=10.0)  # type: ignore[arg-type]
+    return Book(MagicMock(), scope, start_timeout=10.0, respawn=respawn(scope))  # type: ignore[arg-type]
