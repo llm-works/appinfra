@@ -162,10 +162,10 @@ class TestSupervision:
 
             assert wait_until(lambda: server.process is None, DUE)
             assert process.detail().exitcode == 0
-            # Private: the watcher, which ends just after the run's end is seen
-            supervisor = server._supervisor
+            # Private: the follower, which ends just after the run's end is seen
+            follower = server._follower
             assert wait_until(
-                lambda: supervisor is not None and not supervisor.running, DUE
+                lambda: follower is not None and not follower.alive(), DUE
             )
             server.start_subprocess()  # taken: no run follows a clean end
         finally:
@@ -246,17 +246,10 @@ class TestStop:
             .with_on_startup(_startup_until_stopped, name="hold")
             .build()
         )
-        launched = threading.Event()
-        launch = server._launch  # Private: the start of a run, to stop after
-
-        def launch_then_signal(*args: Any) -> Any:
-            task = launch(*args)
-            launched.set()
-            return task
-
-        monkeypatch.setattr(server, "_launch", launch_then_signal)
+        # Private: the first run, spawned; nothing signals it
+        launched = lambda: wait_until(lambda: server._run is not None, DUE)  # noqa: E731
         stopper = threading.Thread(
-            target=lambda: launched.wait(30.0) and server.stop(timeout=5.0)
+            target=lambda: launched() and server.stop(timeout=5.0)
         )
         stopper.start()
         try:

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import time
 from typing import Any
 
@@ -20,16 +19,23 @@ from ....runtime import (
     Target,
     Task,
     TaskProcess,
+    this_task,
 )
+from ....runtime.core.task import _current_stop
+from ....service import Config as ServicesConfig
+from ....service import NotReadyError, RestartPolicy, Services, ServiceTask
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
+from ..errors import StartError, StartTimeoutError
 from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
-from .child import check_config, serve
+from .child import Uvicorn, check_config
 from .inbox import Inbox, KeyOf, Serial
-from .supervisor import Restarts, Supervisor
 
-# Seconds start_subprocess() waits for the server to come up
+# Seconds each run of the subprocess has to serve
 START_TIMEOUT = 30.0
+
+# Seconds the follower of the runs is given to end once no run follows
+FOLLOWER_GRACE = 1.0
 
 # Guard imports for optional dependency
 try:
@@ -134,8 +140,12 @@ class Server:
         self._runtime = runtime
         # The runtime start_subprocess() started, when none was given
         self._own_runtime: Runtime | None = None
-        self._supervisor: Supervisor | None = None  # the latest start's
-        self._runs = 0  # the subprocess runs launched: each stamps its requests
+        self._services: Services | None = None  # the latest start's
+        self._run: ServiceTask | None = None  # the current run, or the last
+        self._follower: Task | None = None  # follows the runs once one serves
+        # Each run's task id and the port it bound, as it serves
+        self._ports: Chan[tuple[int, int]] = Chan(None)
+        self._port = (0, 0)  # the last of them taken
         # Set by stop(): a start still under way stops the runs it made
         self._stop_asked = False
         self._app: FastAPI | None = None
@@ -159,10 +169,11 @@ class Server:
         the OS picked); while no run serves, the configured port: 0 for an
         OS-picked one. Otherwise the configured port.
         """
-        supervisor = self._supervisor
-        if supervisor is not None and supervisor.port:
-            return supervisor.port
-        return self._config.port
+        with contextlib.suppress(TimeoutError):
+            while True:
+                self._port = self._ports.recv(timeout=0)
+        run, (task_id, port) = self._live(), self._port
+        return port if run is not None and run.id == task_id else self._config.port
 
     @property
     def app(self) -> FastAPI:
@@ -192,9 +203,8 @@ class Server:
         start_subprocess(), between a crash and its restart, after stop()).
         A restart runs a new one: read it when needed. Held on to, it still
         gives the ended child's detail, its exit code included."""
-        supervisor = self._supervisor
-        task = None if supervisor is None else supervisor.task
-        return None if task is None else task.process
+        run = self._live()
+        return None if run is None else run.process
 
     @property
     def pid(self) -> int | None:
@@ -207,6 +217,11 @@ class Server:
         """True while the current run's subprocess is alive."""
         process = self.process
         return process is not None and process.detail().alive
+
+    def _live(self) -> ServiceTask | None:
+        """The current run while it is alive."""
+        run = self._run
+        return run if run is not None and run.alive() else None
 
     @property
     def inbox(self) -> Inbox | None:
@@ -237,11 +252,12 @@ class Server:
         try:
             # None: a stop() from another thread came in between, and ended
             # the server already
-            supervisor = self._supervisor
-            if supervisor is not None:
+            follower = self._follower
+            if follower is not None:
                 # A stop() ended it, or a stop of the calling task
                 with contextlib.suppress(StoppedError):
-                    supervisor.wait()
+                    follower.join(stop=_current_stop())
+                    follower.wait()
         except BaseException:  # Ctrl-C included; a runtime of its own stops too
             self._stop_after_failure()
             raise
@@ -254,9 +270,9 @@ class Server:
                 "start_subprocess() requires subprocess mode. "
                 "Configure IPC with .subprocess.with_ipc() first."
             )
-        supervisor = self._supervisor
+        follower = self._follower
         # Running, or waiting out a restart's delay
-        if supervisor is not None and supervisor.running:
+        if self._live() is not None or (follower is not None and follower.alive()):
             raise RuntimeError("Server subprocess is already running")
 
     def _start_runtime(self) -> Runtime:
@@ -271,29 +287,17 @@ class Server:
             self._own_runtime = runtime
         return self._own_runtime
 
-    def _restarts(self) -> Restarts:
-        """The configured restarts; ApiConfig's 0 max_restarts is no limit."""
-        return Restarts(
-            enabled=self._config.auto_restart,
-            limit=self._config.max_restarts,
-            delay=self._config.restart_delay,
+    def _policy(self) -> RestartPolicy | None:
+        """The configured restarts: a flat delay; ApiConfig's 0 max_restarts
+        is no limit."""
+        config = self._config
+        if not config.auto_restart:
+            return None
+        delay = config.restart_delay
+        limit = config.max_restarts or None
+        return RestartPolicy(
+            max_restarts=limit, delay=delay, backoff=1.0, max_delay=delay
         )
-
-    def _launch(self, rt: Runtime, events: Chan[Any]) -> Task:
-        """Start a run of the subprocess on *rt*: it sends the port it serves
-        on, then its end, on *events*."""
-        self._runs += 1
-        # Before the spawn: the run's first request can come at once
-        self._bind_run(self._runs)
-        name = self.subprocess_name
-        args = (name, self._adapter, self._config, self._requests, events, self._runs)
-        return rt.spawn(serve, *args, name=name, target=Target.ISOLATED, done=events)
-
-    def _bind_run(self, run: int | None) -> None:
-        """The inbox takes the requests of subprocess run *run*; None while
-        none runs."""
-        if self._inbox is not None:
-            self._inbox._bind_run(run)
 
     def start_subprocess(self) -> None:
         """
@@ -335,18 +339,63 @@ class Server:
             self._lg.warning("subprocess did not stop", extra={"exception": e})
 
     def _supervise(self, rt: Runtime) -> None:
-        """Start the subprocess's first run on *rt*, under a new supervisor."""
-        launch = functools.partial(self._launch, rt)
-        ended = functools.partial(self._bind_run, None)
-        supervisor = Supervisor(
-            self._lg, rt, self.subprocess_name, launch, self._restarts(), ended
-        )
+        """Start the subprocess's first run on *rt*, under a Services of its
+        own; return once it serves, and follow the runs.
+
+        Raises:
+            StartError: If it ended before it served, or stop() came first.
+            StartTimeoutError: If it did not serve in time.
+        """
+        name = self.subprocess_name
+        services = Services.start(rt, ServicesConfig(start_timeout=START_TIMEOUT))
         # Set before stop() reads it, read after it is set: a stop() from
         # another thread during the start is seen on one side or both
-        self._supervisor = supervisor
+        self._services = services
         if self._stop_asked:
-            supervisor.stop(0)
-        supervisor.start(START_TIMEOUT)
+            services.cancel()
+        service = Uvicorn(
+            name, self._adapter, self._config, self._requests, self._ports
+        )
+        try:
+            self._run = services.spawn(service, restart=self._policy())
+            self._bind_run(self._run.id)
+            self._run.wait_ready(START_TIMEOUT, stop=_current_stop())
+        except TimeoutError:  # the service's StartTimeoutError too
+            why = f"{name}: not serving after {START_TIMEOUT}s"
+            raise StartTimeoutError(why) from None
+        except (NotReadyError, RuntimeError) as e:  # ended, or stop() came first
+            if self._stop_asked:
+                raise StartError(f"{name}: stopped while starting") from None
+            raise StartError(f"{name}: ended before it served: {e}") from e
+        follow = f"{name}-runs"
+        self._follower = rt.spawn(
+            self._follow, services, self._run, name=follow, target=Target.LOCAL
+        )
+
+    def _follow(self, services: Services, run: ServiceTask) -> None:
+        """Keep the current run in view until no run follows *run*; raise the
+        last one's failure once no restart was left."""
+        stop = this_task().stop
+        try:
+            while True:
+                self._run = run
+                run.join(stop=stop)
+                self._bind_run(None)
+                after = services.current(self.subprocess_name, after=run, stop=stop)
+                if after is None:
+                    break
+                self._bind_run(after.id)
+                run = after
+        except StoppedError:
+            return  # stop(), or the runtime's
+        if not self._stop_asked:
+            run.wait()
+
+    def _bind_run(self, run: int | None) -> None:
+        """The inbox takes the requests of subprocess run *run*; None while
+        none runs."""
+        if self._inbox is not None:
+            self._inbox._bind_run(run)
 
     def _log_started(self) -> None:
         """Log that the server serves in its subprocess, and where."""
@@ -384,16 +433,38 @@ class Server:
             raise ValueError(f"timeout must not be negative, got {timeout}")
         deadline = time.monotonic() + timeout
         self._stop_asked = True
-        supervisor = self._supervisor
+        services = self._services
         own, self._own_runtime = self._own_runtime, None
         try:
-            if supervisor is not None:
+            if services is not None:
                 self._lg.debug("stopping server...", extra={"server": self._name})
-                supervisor.stop(timeout)
+                self._stop_runs(services, deadline)
                 self._lg.info("server stopped", extra={"server": self._name})
         finally:
             if own is not None:  # it kills a subprocess its stop could not end
-                own.shutdown(timeout=max(0.0, deadline - time.monotonic()))
+                own.shutdown(timeout=_left(deadline))
+
+    def _stop_runs(self, services: Services, deadline: float) -> None:
+        """Start no run again, end the current one by *deadline*, killed past
+        it, then stop *services*.
+
+        Raises:
+            TimeoutError: If the run outlived its kill. It is lost: a later
+                stop() has none to stop.
+        """
+        run = services.remove(self.subprocess_name)
+        try:
+            if run is not None:
+                _end(run, _left(deadline))
+        finally:
+            self._bind_run(None)  # its follower, cancelled, does not see it end
+            services.cancel().join(_left(deadline))
+            follower = self._follower
+            grace = max(_left(deadline), FOLLOWER_GRACE)
+            if follower is not None and not follower.join(grace):
+                self._lg.warning(
+                    "server follower did not stop", extra={"server": self._name}
+                )
 
     def _run_direct(self) -> None:
         """Run uvicorn directly in current process (blocking)."""
@@ -432,3 +503,20 @@ class Server:
             )
 
         return LifecycleCallbackDefinition(log_server_started, "_server_started")
+
+
+def _left(deadline: float) -> float:
+    """Seconds to *deadline*; 0 once it has passed."""
+    return max(0.0, deadline - time.monotonic())
+
+
+def _end(task: Task, timeout: float) -> None:
+    """Stop *task*, killed if still running after *timeout* seconds.
+
+    Raises:
+        TimeoutError: If it outlived its kill, and is lost.
+    """
+    if not task.cancel().join(timeout):
+        task.kill().join()  # it ends, or is lost after the runtime's kill_timeout
+    if task.lost:
+        raise TimeoutError(f"{task.name}: still running after its kill")
