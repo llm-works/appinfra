@@ -138,7 +138,7 @@ class TestCall:
         monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
         watching = MagicMock()
         with watched_by(watching):
-            assert pair.caller.call(pair.object_id, "len", (), None) == 0
+            assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
             with pytest.raises(TimeoutError):
                 pair.caller.call(pair.object_id, "recv", (), 0)
             with pytest.raises(TimeoutError):

@@ -18,7 +18,15 @@ import pytest
 
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.chan.link import Cancel, Result, Return, Taken, pack, unpack
+from appinfra.runtime.chan.link import (
+    Call,
+    Cancel,
+    Result,
+    Return,
+    Taken,
+    pack,
+    unpack,
+)
 from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter
 from appinfra.runtime.errors import StoppedError
 from tests.helpers.orders import orders
@@ -174,8 +182,14 @@ class Run:
 
     def sent(self, kind: type) -> int:
         """How many frames of *kind* went on the link."""
-        frames = [unpack(c.args[0]) for c in self.conn.send.call_args_list]
-        return sum(isinstance(f, kind) for f in frames)
+        return sum(isinstance(f, kind) for f in self._frames())
+
+    def first(self) -> object:
+        """The first frame that went on the link, or None."""
+        return next(iter(self._frames()), None)
+
+    def _frames(self) -> list[object]:
+        return [unpack(c.args[0]) for c in self.conn.send.call_args_list]
 
     def _value(self) -> bytes:
         return self.endpoint.encode(VALUE)
@@ -203,6 +217,9 @@ def test_the_call_ends_as_the_order_gives(order: str, direct: bool) -> None:
         run.play(event)
     assert run.waiter.woken == want.settles
     assert run.outcome == want.outcome
+    # Written by its caller, or queued: then sent once, ahead of what follows it
+    assert run.sent(Call) == (0 if direct else 1)
+    assert direct or isinstance(run.first(), Call)
     assert run.sent(Cancel) == want.cancels
     assert run.sent(Return) == want.returns
     assert run.sent(Taken) == want.takens
