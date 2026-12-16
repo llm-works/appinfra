@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The manager of a Services: the one owner of its services' names, their
-dependencies and start deadlines.
+"""The manager of a Services, its supervisor: the one owner of its services'
+names, their dependencies, start deadlines and restarts.
 
 A service's task is spawned pending, behind a go Promise (runtime After),
 and its spawn is told to the manager: it lets the task go under its name
 once each service it depends on is ready, or refuses it, which stops it
 before it starts. A pending task holds no worker. The run tells the manager
 as it starts, and as it is ready; past the start deadline the manager
-settles its readiness instead, and stops it. A TaskDone ends a run. The
-stop takes the services down in reverse dependency order.
+settles its readiness instead, and stops it. A TaskDone ends a run; the
+service's RestartPolicy may spawn the next under its name. The stop takes
+the services down in reverse dependency order.
 """
 
 from __future__ import annotations
@@ -28,9 +29,9 @@ from ..runtime import (
     TaskDone,
     select,
 )
-from .book import Book
+from .book import Book, Respawn
 from .config import Config
-from .messages import Message, Spawned, Started
+from .messages import Current, Message, Spawned, Started
 from .stop import stop_all
 
 
@@ -41,17 +42,23 @@ def manage(
     scope: Scope[Any],
     config: Config,
     stop: StopSignal,
+    respawn: Respawn,
 ) -> None:
-    """Serve *inbox* and *ends* until *stop*, then stop the services in
-    reverse dependency order within the stop timeout, each killed past its
-    share of it. A task whose spawn is not taken by then, pending, is stopped
-    as the scope closes."""
-    book = Book(lg, scope, config.start_timeout)
+    """Serve *inbox* and *ends* until *stop*, restarting services through
+    *respawn* as their policies say, then stop the services in reverse
+    dependency order within the stop timeout, each killed past its share of
+    it. A task whose spawn is not taken by then, pending, is stopped as the
+    scope closes."""
+    book = Book(lg, scope, config.start_timeout, respawn)
     try:
         _serve(book, inbox, ends, stop)
     finally:
         inbox.close()  # a spawn from now on is refused
-        stop_all(book, ends, scope, config.stop_timeout)
+        book.stop()
+        try:
+            stop_all(book, ends, scope, config.stop_timeout)
+        finally:
+            book.closed()
 
 
 def _serve(
@@ -90,10 +97,12 @@ def _take(
 
 
 def _take_message(book: Book, msg: Message, now: float) -> None:
-    """Take a spawn, a start or a readiness into *book*."""
+    """Take a spawn, a start, a readiness or a lookup into *book*."""
     if isinstance(msg, Spawned):
         book.spawned(msg, now)
     elif isinstance(msg, Started):
         book.started(msg, now)
+    elif isinstance(msg, Current):
+        book.current(msg)
     else:
         book.ready(msg)

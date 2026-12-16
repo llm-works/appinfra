@@ -237,12 +237,19 @@ tasks once the timeout passes; a thread is lost, not ended (see the runtime's
 
 ## Where services run
 
-`config.target` places every service of a `Services`:
+`services.spawn(service, target=...)` places a service; without it, `config.target` places every
+service of a `Services`. A service class may also give a default of its own as a `target` class
+attribute, used when `spawn()` is given none:
+
+```python
+services.spawn(Indexer(lg), target=Target.ISOLATED)
+```
 
 | `Target` | A service runs |
 |----------|----------------|
 | `SCHED` (default) | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
 | `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
+| `ISOLATED` | in a child process of its own, which ends with it |
 
 On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
 task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an
@@ -258,6 +265,39 @@ Where many services run at once:
   services then share their worker's cores
 - **`Target.LOCAL`**: each `Service` on a thread of its own in the caller's process, with no
   slot to wait for
+
+## Restarts
+
+A `Services` is its services' supervisor: a service spawned with a `RestartPolicy` is run again
+once its run ends, as the policy says. Each run is a `ServiceTask` of its own, under the service's
+name, on the service's target, starting again as any spawn does: once those it depends on are
+ready, with a start deadline of its own. The name is the service's identity across its runs:
+
+```python
+from appinfra.service import RestartPolicy
+
+services.spawn(Api(lg), restart=RestartPolicy(max_restarts=5, delay=1.0))
+task = services.wait_ready("api", 10.0)  # the run that is ready, through restarts
+services.current("api")  # the run holding the name now
+services.current("api", after=task)  # the run after that one, once it is spawned
+```
+
+As with `target`, a service class may give a default policy as a `restart` class attribute, used
+when `spawn()` is given none.
+
+| `RestartPolicy` field | Default | Meaning |
+|-----------------------|---------|---------|
+| `on` | `"failure"` | `"failure"`: after a run raised, its process died, or it was not ready in time; `"always"`: after a clean end too |
+| `max_restarts` | `3` | restarts counted at most, `0` for no limit |
+| `window` | `None` | `None`: restarts in a row are counted, from 0 again once a run is ready; seconds: those within the last `window` seconds |
+| `delay` | `1.0` | seconds from an end to the first restart counted |
+| `backoff` | `2.0` | factor the delay grows by with each further restart counted |
+| `max_delay` | `60.0` | seconds the delay grows to at most |
+
+A run that ended by a stop (its own `cancel()`, or the `Services`'), that was refused, or whose task
+was lost is not run again. While a restart is due, the services waiting on the name keep waiting;
+once none is left, they fail with `DependencyError`, and `wait_ready(name)` raises `NotReadyError`
+caused by how the last run ended. Services already running are left as they are.
 
 ## Configuration
 

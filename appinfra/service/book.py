@@ -8,13 +8,35 @@ from __future__ import annotations
 
 import graphlib
 import heapq
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from ..log import Logger
-from ..runtime import Promise, Scope, TaskDone
+from ..runtime import (
+    ChanReply,
+    Promise,
+    Scope,
+    StoppedError,
+    Task,
+    TaskDone,
+    TaskLostError,
+)
 from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
-from .messages import READY, Readiness, Ready, Spawned, Started, TimedOut
+from .messages import (
+    READY,
+    Current,
+    Launch,
+    Readiness,
+    Ready,
+    Spawned,
+    Started,
+    TimedOut,
+)
+from .restart import RestartPolicy, Restarts
+
+# Spawns a service's next run, as Services.spawn() does: its Spawned
+Respawn = Callable[[Launch], Spawned]
 
 
 @dataclass(slots=True)
@@ -25,16 +47,27 @@ class _Run:
     depends_on: tuple[str, ...]
     ready: Readiness
     go: Promise[None] | None
+    launch: Launch  # what a restart spawns again
     started: bool = False  # its run has begun, on a worker if it went to one
+    late: bool = False  # stopped for not being ready in time: a failure
+    refused: bool = False  # stopped before it started: never restarted
 
 
 class Book:
     """The state of a Services' runs, read and written by its manager alone."""
 
-    def __init__(self, lg: Logger, scope: Scope[Any], start_timeout: float) -> None:
+    def __init__(
+        self, lg: Logger, scope: Scope[Any], start_timeout: float, respawn: Respawn
+    ) -> None:
         self._lg = lg
         self._scope = scope
         self._start_timeout = start_timeout
+        self._respawn = respawn
+        self._restarts = Restarts()
+        self._runs_ended: dict[str, Launch] = {}  # per name to restart, its last
+        self._stopping = False  # no restart from now on
+        # Per name, the lookups waiting for its next run: (after, reply)
+        self._lookups: dict[str, list[tuple[int | None, ChanReply[Task | None]]]] = {}
         self._runs: dict[int, _Run] = {}  # each run taken, by task id
         self._names: dict[str, int] = {}  # the task id holding each name
         # The held runs, by task id, under each name they depend on
@@ -62,7 +95,7 @@ class Book:
             self._refuse(msg, DependencyCycleError(cycle), "service dependency cycle")
             return
         self._names[msg.name] = msg.task_id
-        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go)
+        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch)
         self._runs[msg.task_id] = run
         for name in msg.depends_on:
             self._waiting.setdefault(name, set()).add(msg.task_id)
@@ -70,6 +103,7 @@ class Book:
         if run.go is not None:
             due = now + self._start_timeout
             heapq.heappush(self._missing_due, (due, msg.task_id))
+        self._answer(msg.name)
 
     def started(self, msg: Started, now: float) -> None:
         """The run of *msg* has begun: its start deadline runs from *now*."""
@@ -92,6 +126,9 @@ class Book:
         except Exception:  # a settle lost on its way: its deadline stops it
             return
         run.ready = READY  # its own is the handle's to keep, not the book's
+        policy = run.launch.restart
+        if policy is not None:
+            self._restarts.ready(run.name, policy)
         if not self._is_ready(run.name):
             return
         for task_id in list(self._waiting.get(run.name, ())):
@@ -109,13 +146,99 @@ class Book:
             self._unhold(done.task_id, run)
         if self._names.get(run.name) == done.task_id:
             del self._names[run.name]
-            self._fail_waiting(run.name, done.error)
+            policy = self._restart_policy(run, done.error)
+            if policy is not None:
+                self._restarts.want(run.name, policy)
+                self._runs_ended[run.name] = run.launch
+            else:
+                self._fail_waiting(run.name, done.error)
+            self._answer(run.name)
 
     def expire(self, now: float) -> float | None:
-        """Stop each run not ready by its deadline, and log each held past its
-        start timeout on a service not started; the next time due, if any."""
-        dues = (self._stop_late(now), self._log_missing(now))
+        """Stop each run not ready by its deadline, log each held past its
+        start timeout on a service not started, and spawn each restart due;
+        the next time due, if any."""
+        dues = (self._stop_late(now), self._log_missing(now), self._restart(now))
         return min((due for due in dues if due is not None), default=None)
+
+    def current(self, msg: Current) -> None:
+        """Answer *msg* with the run holding its name: at once, or once the
+        run after *msg.after* is spawned, or none will be."""
+        self._lookups.setdefault(msg.name, []).append((msg.after, msg.reply))
+        self._answer(msg.name)
+
+    def stop(self) -> None:
+        """Restart nothing from now on; those waiting on a restart fail."""
+        self._stopping = True
+        for name in self._restarts.cancel():
+            self._runs_ended.pop(name, None)
+            self._fail_waiting(name, None)
+            self._answer(name)
+        for name in list(self._lookups):
+            self._answer(name)
+
+    def closed(self) -> None:
+        """The manager has stopped: no run follows any lookup still waiting."""
+        for waiting in self._lookups.values():
+            for _, reply in waiting:
+                reply.answer(None)
+        self._lookups.clear()
+
+    def _restart_policy(
+        self, run: _Run, error: BaseException | None
+    ) -> RestartPolicy | None:
+        """The policy of *run*'s service if it restarts it after it ended with
+        *error*: never after a stop, a refusal or a loss."""
+        policy = run.launch.restart
+        if policy is None or self._stopping or run.refused:
+            return None
+        if isinstance(error, TaskLostError):
+            return None
+        if run.late:
+            return policy  # a failure to start, though its stop ended it
+        if isinstance(error, StoppedError):
+            return None
+        return policy if error is not None or policy.on == "always" else None
+
+    def _restart(self, now: float) -> float | None:
+        """Time each restart wanted, spawn each due; the next due, if any."""
+        for name in self._restarts.time(now):
+            self._lg.warning(
+                "service not restarted: restart limit", extra={"service": name}
+            )
+            self._fail_waiting(name, None)
+            self._runs_ended.pop(name, None)
+            self._answer(name)
+        for name in self._restarts.due(now):
+            launch = self._runs_ended.pop(name)
+            try:
+                msg = self._respawn(launch)
+            except Exception as e:  # the Services is closing
+                self._lg.warning(
+                    "service not restarted", extra={"service": name, "exception": e}
+                )
+                self._fail_waiting(name, e)
+                self._answer(name)
+                continue
+            self._lg.info("service restarted", extra={"service": name})
+            self.spawned(msg, now)
+        return self._restarts.next_due()
+
+    def _answer(self, name: str) -> None:
+        """Answer the lookups of *name* that its runs can answer now."""
+        waiting = self._lookups.pop(name, [])
+        left = []
+        for after, reply in waiting:
+            holder = self._names.get(name)
+            task = None if holder is None else self._scope.task(holder)
+            if task is not None and holder != after:
+                reply.answer(task)
+            elif holder is None and not self._restarts.pending(name):
+                reply.answer(None)  # none holds it, and none will
+            else:
+                left.append((after, reply))  # its end, or its restart, to come
+        if left:
+            self._lookups[name] = left
 
     def stop_order(self) -> graphlib.TopologicalSorter[int]:
         """The runs taken, by task id, in the order to stop them: each once
@@ -219,6 +342,7 @@ class Book:
                 extra={"service": run.name, "dependency": name, "exception": error},
             )
             self._unhold(task_id, run)
+            run.refused = True
             run.ready.fail(error)
             go.fail(error)  # its gate stops the task
 
@@ -293,6 +417,7 @@ class Book:
             )
         else:
             self._lg.warning("service not ready in time", extra={"service": name})
+        self._runs[task_id].late = True
         task.cancel()
 
 

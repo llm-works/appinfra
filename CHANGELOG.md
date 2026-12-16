@@ -26,6 +26,10 @@ For API stability guarantees and deprecation policy, see
   `Services`, itself a task, keeps names unique, starts a service once those in its `depends_on`
   are ready (pending until then, on no worker; `DependencyError` if one ends first) and stops it
   before them, and stops one not ready within its start timeout.
+- `services.spawn(service, target=..., restart=RestartPolicy(...))`: a `Services` restarts a
+  service as its policy says (on failure or always, a limit in a row or within a window, delay
+  with backoff), each run under its name, which `services.wait_ready(name)` and
+  `services.current(name)` follow; `Target.ISOLATED` runs it in a process of its own.
 - `Chan.post(value)`: send on an unbounded channel without waiting, from any thread or event loop,
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises

@@ -153,6 +153,6 @@ def test_the_scope_closes_whatever_the_ordered_stop_raises(
     stop = StopSignal()
     stop.set()  # the Services is stopping: the serve loop returns at once
     with pytest.raises(RuntimeError, match="stop order"):
-        manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop)
+        manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop, MagicMock())
     scope.close.assert_called_once()
     scope.__exit__.assert_called_once()  # its close kills what is left

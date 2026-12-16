@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..runtime import Promise
+from ..runtime import ChanReply, Promise, Target, Task
+from .base import Service
+from .restart import RestartPolicy
 
 
 @dataclass(frozen=True)
@@ -28,17 +30,27 @@ READY: Readiness = Promise()
 READY.settle(None)
 
 
+@dataclass(frozen=True, slots=True)
+class Launch:
+    """A service as spawned: where its runs go, and its restart policy."""
+
+    service: Service
+    target: Target
+    restart: RestartPolicy | None
+
+
 @dataclass(frozen=True)
 class Spawned:
     """A service's task, *task_id*, was spawned under *name*, pending until
     *go* is settled: once each service named in *depends_on* is ready.
-    *ready* is its readiness."""
+    *ready* is its readiness; *launch*, what a restart spawns again."""
 
     task_id: int
     name: str
     depends_on: tuple[str, ...]
     go: Promise[None]
     ready: Readiness
+    launch: Launch
 
 
 @dataclass(frozen=True)
@@ -55,5 +67,15 @@ class Ready:
     task_id: int
 
 
-# What the manager is told: by a spawn, and by a service's run
-Message = Spawned | Started | Ready
+@dataclass(frozen=True)
+class Current:
+    """Asks for the task holding *name*, answered on *reply*: if *after* (a
+    task id) holds it, the next once it has ended; None if none will."""
+
+    name: str
+    after: int | None
+    reply: ChanReply[Task | None]
+
+
+# What the manager is told: by a spawn, by a service's run, and by a lookup
+Message = Spawned | Started | Ready | Current

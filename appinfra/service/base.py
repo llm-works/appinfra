@@ -10,7 +10,8 @@ from collections.abc import Callable
 from typing import Any, ClassVar
 
 from ..log import Logger
-from ..runtime import StopSignal
+from ..runtime import StopSignal, Target
+from .restart import RestartPolicy
 
 
 class Service(ABC):
@@ -32,6 +33,13 @@ class Service(ABC):
     depends_on: tuple[str, ...] = ()
     """Names of the services of its Services it starts after, once each is
     ready; it is stopped before them."""
+
+    target: Target | None = None
+    """Where its runs go when spawn() is given no target; None for its
+    Services' Config.target."""
+
+    restart: RestartPolicy | None = None
+    """Its restart policy when spawn() is given none; None: no restarts."""
 
     _lg: Logger
     """Logger instance, set by the subclass's __init__."""
