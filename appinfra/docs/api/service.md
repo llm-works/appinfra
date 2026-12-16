@@ -110,7 +110,7 @@ The stop reaches each kind in its own way:
 
 A service is ready as `run()` begins, unless its class sets `announces_ready = True`: then it is
 ready once it calls `self.ready()`, within the start timeout. A later call does nothing; a call
-outside the service's run raises `RuntimeError`.
+on a service whose run has not begun raises `RuntimeError`.
 
 `task.wait_ready(timeout=None, *, stop=None)` waits for it, and `await task.await_ready()` in a
 coroutine. Both return once the service is ready, and raise `NotReadyError` if it will not be:
@@ -202,17 +202,37 @@ child: it runs on when the service stops, and is stopped as the `Services` close
 services. A task that must end with the service runs in a `Scope` opened in `run()`:
 
 ```python
+from appinfra.log import Logger
 from appinfra.runtime import Scope, this_task
+from appinfra.service import Service
+
+
+def fetch(url: str) -> None:
+    stop = this_task().stop
+    while not stop.is_set():
+        stop.wait(1.0)  # fetch url, then wait for the next round
 
 
 class Crawler(Service):
+    def __init__(self, lg: Logger, urls: list[str]) -> None:
+        self._lg, self._urls = lg, urls
+
+    @property
+    def name(self) -> str:
+        return "crawler"
+
     def run(self) -> None:
-        with Scope(this_task()) as fetchers:  # none outlives the service
+        with Scope(this_task()) as fetchers:  # stopped with the service
             for url in self._urls:
                 fetchers.spawn(fetch, url)
             self.stopping.wait()
         # leaving the block stopped them and waited for each, before finalize()
 ```
+
+As in any `Scope`, leaving the block waits for each task to end: one that ignores its stop holds
+the service in `run()` until the stop kills it. A `Scope(this_task(), timeout=...)` kills its
+tasks once the timeout passes; a thread is lost, not ended (see the runtime's
+[Scope](runtime.md#scope)).
 
 ## Where services run
 
@@ -259,11 +279,12 @@ process with its attributes, and with its cause if that can be pickled. `SetupEr
 
 ## Cost
 
-An idle `AsyncService` on the event loop adds about 2.6 KiB over a plain asyncio task on CPython
-3.12 (about 3.0 KiB on 3.14); a performance test holds it under 3.25 KiB. `scripts/runtime_bench.py`
-prints, for this machine, the memory and the start, stop and request/reply rates of async services
-on the loop, sync services on threads and async services on `Scheduler` workers, beside the
-runtime's task kinds; `-s` sets the number of services.
+An idle `AsyncService` on the event loop adds about 2.6 KiB over a plain asyncio task, over 5,000
+of them on CPython 3.12. A performance test holds it under 3.25 KiB at 200, where it reads about
+2.7 KiB on 3.12 and 3.0 KiB on 3.14. `scripts/runtime_bench.py` prints, for this machine, the
+memory and the start, stop and request/reply rates of async services on the loop, sync services
+on threads and async services on `Scheduler` workers, beside the runtime's task kinds; `-s` sets
+the number of async services, `-t` of sync ones.
 
 ## See Also
 
