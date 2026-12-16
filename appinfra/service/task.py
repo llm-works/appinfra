@@ -23,14 +23,9 @@ from .messages import READY, Message, Readiness
 
 
 class ServiceTask(Task):
-    """The task a service runs as: its stop, state, result and error are the
-    task's; it adds whether the service is ready. It is pending until each
-    service it depends on is ready, holding no worker meanwhile.
-
-    Its name is the service's. A task a service's run spawns through
-    this_task() is one too, of no service: waiting for it to be ready raises
-    TypeError.
-    """
+    """A run of a service, named after it: a Task that also tells whether
+    the service is ready. A task a run spawns through this_task() is one too,
+    of no service, with no readiness."""
 
     # Set on a service's handle as it is spawned
     _ready: Readiness | None = None
@@ -41,19 +36,10 @@ class ServiceTask(Task):
         """Wait up to *timeout* seconds for the service to be ready.
 
         Raises:
-            NotReadyError: If it will not be ready: its task ended before it
-                was, caused by how it ended; or as one of these subclasses:
-            StartTimeoutError: It was not ready within its start timeout, and
-                is stopped for it.
-            DuplicateServiceError: Its name was taken: its task is stopped
-                before it starts.
-            DependencyCycleError: Its depends_on closed a cycle: its task is
-                stopped before it starts.
-            DependencyError: A service it depends on ended while it waited:
-                its task is stopped before it starts.
-            TimeoutError: If it is not ready after *timeout*.
+            NotReadyError: If it will not be: caused by how its task ended, or
+                a subclass saying why (StartTimeoutError, a refusal).
+            TimeoutError: If it is not ready in time.
             StoppedError: If *stop* is set meanwhile.
-            TypeError: If it is not a service's task.
         """
         ready = self._readiness_of()
         with self.ended() as end:
@@ -82,8 +68,7 @@ class ServiceTask(Task):
         return self._ready
 
     def _raise_unless_ready(self, ready: Readiness) -> None:
-        """Return if *ready* says the service is ready, else raise why it will
-        not be: its start timeout, or how its task ended first."""
+        """Return if *ready* says ready, else raise why the service is not."""
         if not ready.is_settled():
             self._raise_not_ready()
         timed_out = ready.wait(0)
@@ -91,8 +76,7 @@ class ServiceTask(Task):
             raise StartTimeoutError(self._service_name(), timed_out.timeout)
 
     def _raise_not_ready(self) -> None:
-        """Raise why the task, ended, never was ready: a NotReadyError caused
-        by its outcome."""
+        """Raise a NotReadyError caused by how the ended task ended."""
         try:
             self.wait(0)
         except BaseException as e:
@@ -113,9 +97,7 @@ def spawn(
     inbox: Chan[Message],
     done: Chan[TaskDone],
 ) -> ServiceTask:
-    """Spawn *service*'s task through *gate*, which holds it in front of a
-    Scope of ServiceTask, with *ready* its readiness; its run tells the
-    manager on *inbox*, its end is sent on *done*."""
+    """Spawn *service*'s task through *gate*, with *ready* its readiness."""
     job = run_async if isinstance(service, AsyncService) else run_sync
     call = (job, service, [ready], inbox)
     task = gate.spawn(*call, name=service.name, target=target, done=done)

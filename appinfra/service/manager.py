@@ -2,17 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The manager of a Services, its supervisor: the one owner of its services'
-names, their dependencies, start deadlines and restarts.
-
-A service's task is spawned pending, behind a go Promise (runtime After),
-and its spawn is told to the manager: it lets the task go under its name
-once each service it depends on is ready, or refuses it, which stops it
-before it starts. A pending task holds no worker. The run tells the manager
-as it starts, and as it is ready; past the start deadline the manager
-settles its readiness instead, and stops it. A TaskDone ends a run; the
-service's RestartPolicy may spawn the next under its name. The stop takes
-the services down in reverse dependency order.
-"""
+names, dependencies, start deadlines, restarts and stop."""
 
 from __future__ import annotations
 
@@ -44,11 +34,7 @@ def manage(
     stop: StopSignal,
     respawn: Respawn,
 ) -> None:
-    """Serve *inbox* and *ends* until *stop*, restarting services through
-    *respawn* as their policies say, then stop the services in reverse
-    dependency order within the stop timeout, each killed past its share of
-    it. A task whose spawn is not taken by then, pending, is stopped as the
-    scope closes."""
+    """Serve *inbox* and *ends* until *stop*, then stop the services."""
     book = Book(lg, scope, config.start_timeout, respawn)
     try:
         _serve(book, inbox, ends, stop)
@@ -82,10 +68,9 @@ def _serve(
 def _take(
     book: Book, value: Message | TaskDone, inbox: Chan[Message], now: float
 ) -> None:
-    """Take *value*, a message or an end, into *book*. Before an end, the
-    messages buffered by then: its task's are among them, as they were sent
-    before it ended."""
+    """Take *value*, a message or an end, into *book*."""
     if isinstance(value, TaskDone):
+        # The messages buffered first: the task's own were sent before it ended
         while True:
             try:
                 _take_message(book, inbox.recv(timeout=0), now)

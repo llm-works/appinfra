@@ -52,8 +52,7 @@ class RestartPolicy:
 
 
 class Restarts:
-    """The restarts of a Services' services, by name: those counted, and
-    those wanted, each due once its delay has passed."""
+    """A Services' restarts by name: counted, wanted, and when each is due."""
 
     def __init__(self) -> None:
         self._counted: dict[str, deque[float]] = {}  # per name, when each was
@@ -70,8 +69,7 @@ class Restarts:
         return name in self._wanted or name in self._at
 
     def time(self, now: float) -> list[str]:
-        """Count each restart wanted at *now*, due once its delay has passed;
-        the names whose restart the limit refused."""
+        """Count and time each restart wanted; the names the limit refused."""
         refused = []
         for name, policy in self._wanted.items():
             counted = self._counted.setdefault(name, deque())

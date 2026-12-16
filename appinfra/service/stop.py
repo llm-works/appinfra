@@ -19,10 +19,7 @@ from .book import Book
 def stop_all(
     book: Book, ends: Chan[TaskDone], scope: Scope[Any], timeout: float
 ) -> None:
-    """Stop the services in dependency order within *timeout* seconds, then
-    close the scope with what is left of them: its close stops the rest, a
-    spawn not taken or a task a run spawned, and kills what outlasts it,
-    whatever the ordered stop raised."""
+    """Stop the services in order within *timeout* seconds, then close the scope."""
     deadline = time.monotonic() + timeout
     with scope:  # made with no timeout of its own: leaving kills what is left
         try:
@@ -44,11 +41,7 @@ def stop_in_order(
     recv: Callable[[float], TaskDone],
     clock: Callable[[], float],
 ) -> None:
-    """Cancel each run taken once every run depending on it has ended, and
-    kill it once it has had its share of the time left to *deadline*: an
-    equal one with each level of runs it depends on, all of it for one that
-    depends on none. A kill counts as its end. *recv* takes the next end
-    within a timeout; *clock* tells the time."""
+    """Cancel each run after those depending on it; kill it past its share."""
     order = book.stop_order()
     heights = book.heights()
     due = _Due()
@@ -72,8 +65,7 @@ def stop_in_order(
 
 
 class _Due:
-    """The runs cancelled and not ended, by task id: when to kill each. The
-    first deadline and those past are found without a scan of them all."""
+    """When to kill each run cancelled and not ended, by task id."""
 
     def __init__(self) -> None:
         self._at: dict[int, float] = {}
@@ -114,9 +106,7 @@ def _cancel_ready(
     left: float,
     now: float,
 ) -> bool:
-    """Cancel each run *order* has ready to stop, due to be killed once its
-    share of the *left* seconds has passed; True if one of them had ended
-    already, and is done in *order*."""
+    """Cancel each run *order* has ready, due a kill; True if one had ended."""
     freed = False
     for task_id in order.get_ready():
         task = scope.task(task_id)
@@ -124,6 +114,7 @@ def _cancel_ready(
             order.done(task_id)
             freed = True
         else:
+            # Its share: the time left, split equally with each level below it
             due.add(task_id, now + left / (heights[task_id] + 1))
             task.cancel()
     return freed
@@ -135,8 +126,7 @@ def _kill_due(
     due: _Due,
     now: float,
 ) -> bool:
-    """Kill each run past its share, and have it done in *order*; True if
-    one was."""
+    """Kill each run past its share, done in *order*; True if one was."""
     over = due.past(now)
     for task_id in over:
         task = scope.task(task_id)

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Services' manager keeps of its runs: names, dependencies, holds and
-start deadlines, and the dependency graph its stop is ordered by."""
+"""What a Services' manager keeps of its runs: names, dependencies, holds,
+start deadlines, restarts and lookups."""
 
 from __future__ import annotations
 
@@ -80,10 +80,7 @@ class Book:
         self._missing_due: list[tuple[float, int]] = []
 
     def spawned(self, msg: Spawned, now: float) -> None:
-        """Take *msg*'s task under its name, held until what it depends on is
-        ready, and logged if a start timeout from *now* it still waits on a
-        service not started; or refuse it: the name is held, or it closes a
-        cycle."""
+        """Take *msg*'s task under its name, held for its dependencies; or refuse it."""
         if self._scope.task(msg.task_id) is None:
             return  # it has ended: cancelled while pending, say
         if self._holder(msg.name) is not None:
@@ -113,8 +110,7 @@ class Book:
             heapq.heappush(self._due, (now + self._start_timeout, msg.task_id))
 
     def ready(self, msg: Ready) -> None:
-        """The run of *msg* announced itself ready: let go the runs held for
-        it. One past its deadline stays not ready."""
+        """The run of *msg* is ready, unless past its deadline: let go those held for it."""
         run = self._runs.get(msg.task_id)
         if run is None:
             return  # ended, and its end taken
@@ -135,8 +131,7 @@ class Book:
             self._release(task_id)
 
     def ended(self, done: TaskDone) -> None:
-        """The task of *done* has ended: its name is free, and the runs held
-        for it fail, unless a successor holds the name by now."""
+        """The task of *done* has ended: free its name, restart it or fail those held for it."""
         if done.overdue is not None:
             return  # a lost task's second end: the first one counted
         run = self._runs.pop(done.task_id, None)
@@ -155,15 +150,12 @@ class Book:
             self._answer(run.name)
 
     def expire(self, now: float) -> float | None:
-        """Stop each run not ready by its deadline, log each held past its
-        start timeout on a service not started, and spawn each restart due;
-        the next time due, if any."""
+        """Act on the deadlines, holds and restarts due by *now*; the next due, if any."""
         dues = (self._stop_late(now), self._log_missing(now), self._restart(now))
         return min((due for due in dues if due is not None), default=None)
 
     def current(self, msg: Current) -> None:
-        """Answer *msg* with the run holding its name: at once, or once the
-        run after *msg.after* is spawned, or none will be."""
+        """Answer *msg*, at once or once its next run is spawned or none will be."""
         self._lookups.setdefault(msg.name, []).append((msg.after, msg.reply))
         self._answer(msg.name)
 
@@ -187,8 +179,7 @@ class Book:
     def _restart_policy(
         self, run: _Run, error: BaseException | None
     ) -> RestartPolicy | None:
-        """The policy of *run*'s service if it restarts it after it ended with
-        *error*: never after a stop, a refusal or a loss."""
+        """*run*'s restart policy if it restarts after an end with *error*, else None."""
         policy = run.launch.restart
         if policy is None or self._stopping or run.refused:
             return None
@@ -241,8 +232,7 @@ class Book:
             self._lookups[name] = left
 
     def stop_order(self) -> graphlib.TopologicalSorter[int]:
-        """The runs taken, by task id, in the order to stop them: each once
-        every run depending on it has ended."""
+        """The runs taken, by task id, each after those depending on it."""
         users: dict[int, set[int]] = {task_id: set() for task_id in self._runs}
         for task_id, run in self._runs.items():
             for name in run.depends_on:
@@ -254,8 +244,7 @@ class Book:
         return order
 
     def heights(self) -> dict[int, int]:
-        """Each run taken, by task id, and how many levels of runs it depends
-        on lie below it: 0 for one that depends on none."""
+        """Per run taken, by task id, the levels of runs it depends on: 0 for none."""
         used: dict[int, set[int]] = {}
         for task_id, run in self._runs.items():
             names = (self._names.get(n) for n in run.depends_on)
@@ -287,8 +276,7 @@ class Book:
         msg.go.fail(error)  # its gate stops the task
 
     def _release(self, task_id: int) -> None:
-        """Let *task_id*'s task go if it is held and each service it depends on
-        is ready."""
+        """Let *task_id*'s task go if held and its dependencies are ready."""
         run = self._runs[task_id]
         go = run.go
         if go is None or not all(map(self._is_ready, run.depends_on)):
@@ -297,8 +285,7 @@ class Book:
         go.settle(None)
 
     def _log_missing(self, now: float) -> float | None:
-        """Log, once, each run still held past its time on services not
-        started; the next time, if any."""
+        """Log once each run held too long on services not started; the next time."""
         while self._missing_due:
             due, task_id = self._missing_due[0]
             run = self._runs.get(task_id)
@@ -317,8 +304,7 @@ class Book:
         return None
 
     def _not_started(self, name: str) -> bool:
-        """True if no run holds *name*, or its run was let go and has not
-        started: not spawned, refused, or waiting for a worker."""
+        """True if no run holds *name*, or its run was let go and has not started."""
         # One started has its own deadline, and its end fails those waiting;
         # one held is logged for what it waits on itself
         holder = self._names.get(name)
@@ -328,8 +314,7 @@ class Book:
         return run.go is None and not run.started
 
     def _fail_waiting(self, name: str, cause: BaseException | None) -> None:
-        """Stop each run held for *name* before it starts: that one ended, and
-        *cause* tells how."""
+        """Refuse each run held for *name*, which ended by *cause*."""
         for task_id in sorted(self._waiting.get(name, ())):
             run = self._runs[task_id]
             go = run.go
@@ -366,8 +351,7 @@ class Book:
         return holder
 
     def _is_ready(self, name: str) -> bool:
-        """True if the run holding *name* was let go, is ready and its task is
-        alive."""
+        """True if the run holding *name* was let go, is ready and is alive."""
         # Alive by the scope, which knows an end before its TaskDone is taken
         # here: a run let go must find those it depends on running
         holder = self._holder(name)
@@ -382,8 +366,7 @@ class Book:
             return False
 
     def _cycle(self, name: str, depends_on: tuple[str, ...]) -> list[str] | None:
-        """The names on a dependency cycle *name* would close, from it back to
-        it; None if it closes none."""
+        """The names on the dependency cycle *name* would close, if any."""
         stack = [(dep, [name, dep]) for dep in depends_on]
         seen: set[str] = set()
         while stack:
@@ -399,8 +382,7 @@ class Book:
         return None
 
     def _expire(self, task_id: int, ready: Readiness) -> None:
-        """Stop the run of *task_id*, unless its ready() settles *ready* first
-        or its task has ended: then its end tells why it was not ready."""
+        """Stop the run of *task_id* as late, unless ready or ended first."""
         # A task is marked ended before its TaskDone is sent: one still queued
         # on the ends, or on its way, finds it gone here
         task = self._scope.task(task_id)

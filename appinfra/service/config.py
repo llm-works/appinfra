@@ -15,19 +15,14 @@ class Config:
     """How a Services runs its services."""
 
     start_timeout: float = 30.0
-    """Seconds a service has to be ready, from its run's start once each service it
-    depends on is ready (not counting a wait for a worker); past them it is stopped.
-    One still waiting this long after its spawn on services not started (not spawned,
-    refused, or waiting for a worker) is logged."""
+    """Seconds a run has to be ready, from its start; past them it is stopped."""
 
     stop_timeout: float = 30.0
-    """Seconds a stop of the Services takes at most. Its services stop in reverse
-    dependency order: each, once those depending on it have ended, gets an equal
-    share of the time left with each level it depends on, and is killed past it."""
+    """Seconds a stop of the Services takes at most; see docs/api/service.md."""
 
     target: Target = Target.SCHED
-    """Where a service's task runs: by default in a worker of the runtime's spawner,
-    which a runtime built without ``spawner=`` lacks; Target.LOCAL needs none."""
+    """Where a service's runs go when spawn() names none; SCHED needs a
+    runtime built with ``spawner=``."""
 
     def __post_init__(self) -> None:
         for field in ("start_timeout", "stop_timeout"):

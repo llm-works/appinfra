@@ -32,13 +32,9 @@ T = TypeVar("T")
 
 
 class Services(Task):
-    """A set of services, and the task that manages them, their supervisor: a
-    service runs once its name is free and each service in its depends_on is
-    ready, one not ready within the start timeout is stopped, and one whose
-    run ended is run again as its restart policy says. cancel() stops every
-    service, each before those it depends on, within the stop timeout: each
-    is killed once its share of it has passed (see Config.stop_timeout); then
-    wait() returns.
+    """A set of services, and the task that supervises them: their starts in
+    dependency order, readiness, restarts and stop. cancel() stops every
+    service within Config.stop_timeout; then wait() returns.
 
     Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())
@@ -54,9 +50,7 @@ class Services(Task):
 
     @classmethod
     def start(cls, spawner: Spawner, config: Config) -> Services:
-        """Start the manager task on *spawner*, a Runtime as a rule. The
-        manager runs through it as the services do: a Pool gives it one of
-        its slots while it runs, so a pool of N runs at most N-1 services."""
+        """Start the manager task on *spawner*, a Runtime as a rule."""
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
         # No timeout of its own: the manager closes it within the stop timeout
@@ -81,15 +75,13 @@ class Services(Task):
         target: Target | None = None,
         restart: RestartPolicy | None = None,
     ) -> ServiceTask:
-        """Spawn *service*'s task; it is returned at once, before it is ready,
-        and starts once each service it depends on is ready. Its runs go to
-        *target*, run again as *restart* says; each None for the service's
-        own attribute, then the Config's target, or no restart.
+        """Spawn *service*'s task, returned before it is ready; it starts once
+        those it depends on are ready. Its runs go to *target* and restart as
+        *restart* says; each None for the service's own attribute, then
+        Config.target, or no restarts.
 
         Raises:
             RuntimeError: Once the Services has stopped.
-            TypeError: If its depends_on is not a sequence of names, or its
-                restart not a RestartPolicy.
         """
         launch = Launch(
             service,
@@ -158,8 +150,7 @@ def _launch(
     ends: Chan[TaskDone],
     launch: Launch,
 ) -> tuple[ServiceTask, Spawned]:
-    """Spawn a run of *launch*'s service pending, held by a gate; its task,
-    and the Spawned that tells the manager of it."""
+    """Spawn a run of *launch*'s service, held by a gate; its task and Spawned."""
     service = launch.service
     depends_on = _depends_on(service)  # before the spawn: may raise
     go: Promise[None] = Promise()

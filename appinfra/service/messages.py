@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Services' manager is told, by a spawn and by a service's run, and
-a run's readiness. A run sends its messages from its worker's process."""
+"""What a Services' manager is told, by a spawn, a run and a lookup."""
 
 from __future__ import annotations
 
@@ -41,9 +40,7 @@ class Launch:
 
 @dataclass(frozen=True)
 class Spawned:
-    """A service's task, *task_id*, was spawned under *name*, pending until
-    *go* is settled: once each service named in *depends_on* is ready.
-    *ready* is its readiness; *launch*, what a restart spawns again."""
+    """A service's task was spawned, pending until *go* is settled."""
 
     task_id: int
     name: str
@@ -69,8 +66,7 @@ class Ready:
 
 @dataclass(frozen=True)
 class Current:
-    """Asks for the task holding *name*, answered on *reply*: if *after* (a
-    task id) holds it, the next once it has ended; None if none will."""
+    """Asks for the task holding *name*, or the next after task id *after*."""
 
     name: str
     after: int | None

@@ -36,8 +36,7 @@ def _restore(
 
 
 def _portable(cause: BaseException | None) -> BaseException | None:
-    """*cause*, or None if it cannot cross to another process: it is a service's
-    own, and would take the error it caused down with it."""
+    """*cause*, or None if it cannot cross to another process."""
     try:
         pickle.loads(pickle.dumps(cause))
     except Exception:
@@ -71,8 +70,9 @@ class SetupError(Error):
 
 
 class NotReadyError(Error):
-    """A service will not be ready: its task ended before it was, or is being
-    stopped. Its subclasses say why, where the task's own error does not."""
+    """A service will not be ready: its task ended, or is stopped, first. A
+    subclass says why where the task's own error does not; a refusal stops the
+    task before its setup()."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name
@@ -89,9 +89,7 @@ class StartTimeoutError(NotReadyError, TimeoutError):
 
 
 class DependencyCycleError(NotReadyError):
-    """A service's depends_on closes a cycle among the services of its
-    Services: its readiness fails with this error, and its task is stopped
-    before its setup()."""
+    """Refused: the service's depends_on closes a cycle."""
 
     def __init__(self, cycle: list[str]) -> None:
         self.service_name = cycle[0]
@@ -100,9 +98,7 @@ class DependencyCycleError(NotReadyError):
 
 
 class DependencyError(NotReadyError):
-    """A service its depends_on names ended while the service waited on it:
-    its readiness fails with this error, caused by how that one ended, and its
-    task is stopped before its setup()."""
+    """Refused: a service it depends on ended first; caused by how it ended."""
 
     def __init__(self, name: str, dependency: str) -> None:
         self.service_name = name
@@ -111,9 +107,7 @@ class DependencyError(NotReadyError):
 
 
 class DuplicateServiceError(NotReadyError):
-    """A service was spawned under a name another service of the same Services
-    holds: its readiness fails with this error, and its task is stopped before
-    its setup()."""
+    """Refused: another service of the Services holds the name."""
 
     def __init__(self, name: str) -> None:
         self.service_name = name
