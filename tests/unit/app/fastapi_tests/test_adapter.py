@@ -1317,8 +1317,8 @@ async def _parent():
     requests = Chan(1)
 
     async def answer():
-        async for data, slot in requests:
-            slot.replies.post((slot.number, data * 2))
+        async for data, reply in requests:
+            reply.answer(data * 2)
 
     answering = asyncio.create_task(answer())
     try:

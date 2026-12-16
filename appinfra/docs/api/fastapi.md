@@ -618,9 +618,9 @@ main process failed (`inbox.fail(key, error)`) raises that error, from `submit()
 `stream()`.
 
 `submit()` takes one reply: the first the main process sends ends the request, whatever its
-`final`. The replies of all `submit()` calls come back on one Chan, so a reply costs one message and
-no round trip. A reply that comes after its `submit()` gave up (timed out, or its client gone) is
-dropped in the subprocess; `inbox.reply()` still returns True for it.
+`final`. It goes back as a `ChanReply` answer, one message with no round trip. A reply that comes
+after its `submit()` gave up (timed out, or its client gone) is dropped in the subprocess;
+`inbox.reply()` still returns True for it.
 
 ### Streaming Responses
 

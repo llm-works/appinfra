@@ -10,8 +10,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.app.fastapi.runtime.inbox import Inbox, KeyOf, Serial
-from appinfra.app.fastapi.runtime.ipc import Failure, Slot
-from appinfra.runtime import Chan
+from appinfra.app.fastapi.runtime.ipc import Failure
+from appinfra.runtime import Chan, ChanReply
 from appinfra.runtime.chan import ClosedError
 
 
@@ -153,69 +153,57 @@ class TestReply:
 
 
 class TestSubmitted:
-    """Requests of a route's submit(): one reply each, posted to the Chan
-    all of a run's submit() calls share."""
+    """Requests of a route's submit(): one reply each, through a ChanReply."""
 
-    def _taken(self, inbox: Inbox, requests: Chan[Any], replies: Chan[Any]) -> Any:
-        requests.send(("x", Slot(replies, 7)))
+    def _taken(self, inbox: Inbox, requests: Chan[Any], data: Any = "x") -> Any:
+        reply: ChanReply[Any] = ChanReply()
+        requests.send((data, reply))
         key, _ = inbox.recv(timeout=0)
-        return key
+        return key, reply
 
-    def test_the_reply_goes_out_by_number_and_ends_the_request(self) -> None:
+    def test_the_reply_answers_and_ends_the_request(self) -> None:
         inbox, requests = _inbox()
-        replies: Chan[Any] = Chan(None)
-        key = self._taken(inbox, requests, replies)
+        key, reply = self._taken(inbox, requests)
         assert inbox.pending == 1
         assert inbox.reply(key, "done", final=False)  # one reply, whatever final
-        assert _held(replies) == [(7, "done")]
+        assert reply.wait(timeout=0) == "done"
         assert inbox.pending == 0
         assert not inbox.reply(key, "more")
 
-    def test_fail_posts_the_failure(self) -> None:
+    def test_fail_raises_the_error_in_the_route(self) -> None:
         inbox, requests = _inbox()
-        replies: Chan[Any] = Chan(None)
-        key = self._taken(inbox, requests, replies)
-        error = ValueError("no such model")
-        assert inbox.fail(key, error)
-        assert _held(replies) == [(7, Failure(error))]
+        key, reply = self._taken(inbox, requests)
+        assert inbox.fail(key, ValueError("no such model"))
+        with pytest.raises(ValueError, match="no such model"):
+            reply.wait(timeout=0)
 
-    def test_a_reply_after_the_run_ended_is_refused_and_forgotten(self) -> None:
+    def test_a_reply_its_route_gave_up_on_is_taken_and_dropped(self) -> None:
         inbox, requests = _inbox()
-        replies: Chan[Any] = Chan(None)
-        key = self._taken(inbox, requests, replies)
-        replies.close()  # as a proxy's link that ended
-        assert not inbox.reply(key, "late")
+        key, reply = self._taken(inbox, requests)
+        with pytest.raises(TimeoutError):
+            reply.wait(timeout=0)  # as a submit() that timed out
+        assert inbox.reply(key, "late")
         assert inbox.pending == 0
-
-    def test_a_reply_that_does_not_pickle_leaves_the_request_open(self) -> None:
-        inbox, requests = _inbox()
-        unsendable = _Unsendable()
-        requests.send(("x", Slot(unsendable, 7)))
-        key, _ = inbox.recv(timeout=0)
-        with pytest.raises(TypeError):
-            inbox.reply(key, "x")
-        assert inbox.pending == 1
 
     def test_a_refused_request_gets_its_failure(self) -> None:
         inbox, requests = _inbox(key=lambda request: request["id"])
-        replies: Chan[Any] = Chan(None)
-        requests.send(({}, Slot(replies, 3)))
+        reply: ChanReply[Any] = ChanReply()
+        requests.send(({}, reply))
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
-        ((number, failure),) = _held(replies)
-        assert number == 3
-        assert "no reply key" in str(failure.error)
+        with pytest.raises(ValueError, match="no reply key"):
+            reply.wait(timeout=0)
 
     def test_a_key_in_use_by_a_stream_refuses_a_submit(self) -> None:
         inbox, requests = _inbox(key=lambda request: request["id"])
         _request(requests, {"id": "r-1"})
         inbox.recv(timeout=0)
-        replies: Chan[Any] = Chan(None)
-        requests.send(({"id": "r-1"}, Slot(replies, 1)))
+        reply: ChanReply[Any] = ChanReply()
+        requests.send(({"id": "r-1"}, reply))
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
-        ((_, failure),) = _held(replies)
-        assert "reply key in use" in str(failure.error)
+        with pytest.raises(ValueError, match="reply key in use"):
+            reply.wait(timeout=0)
 
 
 class TestSlowClient:
@@ -281,7 +269,7 @@ class TestSlowClient:
         key, reply = _taken(inbox, requests, capacity=1)
         inbox.reply(key, "a", final=False)
         inbox.reply(key, "b", final=False)
-        inbox._replies[key] = unsendable = _Unsendable()  # Private
+        inbox._streams[key] = unsendable = _Unsendable()  # Private
         assert not inbox.flush()
         assert inbox.pending == 0
         assert _closed(unsendable)
