@@ -5,6 +5,8 @@
 with values still waiting to reach a child that reads none. The process
 should end with the abort's error, not wait for them at exit."""
 
+from __future__ import annotations  # Queue[...] is not subscriptable on 3.11
+
 import threading
 from multiprocessing.queues import Queue
 from typing import Any
