@@ -15,7 +15,7 @@ from appinfra.log import Logger
 from appinfra.runtime import Chan, ProcessExitError, Runtime, Target
 from appinfra.service import Config, NotReadyError, RestartPolicy, Services
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, Crashes, CrashesAlone
+from tests.helpers.service import DUE, Crashes, CrashesAlone, Probe
 
 NOW = RestartPolicy(delay=0.0)
 ISOLATED = Target.ISOLATED
@@ -110,11 +110,13 @@ LOCAL = Target.LOCAL
 ALWAYS = RestartPolicy(on="always", delay=0.0)
 
 
+@pytest.mark.parametrize("target", [LOCAL, ISOLATED])
 def test_a_run_cancelled_on_its_own_is_not_restarted(
-    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str], target: Target
 ) -> None:
-    # It returns at its stop, as a polling service does: a stop all the same
-    first = services.spawn(Crashes(lg, "api", steps, go), target=LOCAL, restart=ALWAYS)
+    # It returns at its stop, as a polling service does: a stop all the same;
+    # in a process of its own, its telling so comes before its end too
+    first = services.spawn(Crashes(lg, "api", steps, go), target=target, restart=ALWAYS)
     go.send("ready")
     first.wait_ready(DUE)
     assert first.cancel().join(DUE)
@@ -166,3 +168,15 @@ def test_a_restart_policy_of_another_type_is_refused(
 ) -> None:
     with pytest.raises(TypeError):
         services.spawn(Crashes(lg, "api", steps, go), restart="always")  # type: ignore[arg-type]
+
+
+def test_a_setup_failing_once_stopped_is_not_restarted(
+    services: Services, lg: Logger
+) -> None:
+    told: Chan[str] = Chan(None)
+    down = RuntimeError("down")
+    probe = Probe(lg, "api", told, setup_waits=True, setup_error=down)
+    first = services.spawn(probe, target=LOCAL, restart=NOW)
+    assert told.recv(timeout=DUE) == "setup"
+    assert first.cancel().join(DUE)  # its setup() fails on the stop
+    assert services.current("api", after=first, timeout=DUE) is None

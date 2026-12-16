@@ -21,8 +21,8 @@ class Config:
     """Seconds a stop of the Services takes at most; see docs/api/service.md."""
 
     target: Target = Target.SCHED
-    """Where a service's runs go when spawn() names none; SCHED needs a
-    runtime built with ``spawner=``."""
+    """Where a service's runs go when neither spawn() nor its class names a
+    target; SCHED needs a runtime built with ``spawner=``."""
 
     def __post_init__(self) -> None:
         for field in ("start_timeout", "stop_timeout"):

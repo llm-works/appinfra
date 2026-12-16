@@ -41,6 +41,9 @@ from .restart import RestartPolicy, Restarts
 # Spawns a service's next run, as Services.spawn() does: its Spawned
 Respawn = Callable[[Launch], Spawned]
 
+# What a restart spawns again, and how the run before it ended
+_Next = tuple[Launch, BaseException | None]
+
 
 @dataclass(slots=True)
 class _Run:
@@ -59,7 +62,8 @@ class _Run:
 
 
 class Book:
-    """The state of a Services' runs, read and written by its manager alone."""
+    """The state of a Services' runs, read and written by its manager alone;
+    it spawns their restarts."""
 
     def __init__(
         self, lg: Logger, scope: Scope[Any], start_timeout: float, respawn: Respawn
@@ -68,9 +72,7 @@ class Book:
         self._scope = scope
         self._start_timeout = start_timeout
         self._respawn = respawn
-        self._restarts = Restarts()
-        # Per name to restart: its last run's launch, and how that run ended
-        self._to_restart: dict[str, tuple[Launch, BaseException | None]] = {}
+        self._restarts: Restarts[_Next] = Restarts()
         self._stopping = False  # no restart from now on
         # Per name, the lookups waiting for its next run: (after, reply)
         self._lookups: dict[str, list[tuple[int | None, ChanReply[Task | None]]]] = {}
@@ -158,11 +160,10 @@ class Book:
             del self._names[run.name]
             policy = self._restart_policy(run, done.error)
             if policy is not None:
-                self._restarts.want(run.name, policy)
-                self._to_restart[run.name] = (run.launch, done.error)
+                self._restarts.want(run.name, policy, (run.launch, done.error))
+                self._answer(run.name)
             else:
-                self._fail_waiting(run.name, done.error)
-            self._answer(run.name)
+                self._give_up(run.name, done.error)
 
     def expire(self, now: float) -> float | None:
         """Act on the restarts, deadlines and holds due by *now*; the next due, if any."""
@@ -180,9 +181,9 @@ class Book:
                 task.cancel()
             msg.reply.answer(task)
             return
-        if self._restarts.drop(msg.name):
-            _, error = self._to_restart.pop(msg.name)
-            self._give_up(msg.name, error)
+        dropped = self._restarts.drop(msg.name)
+        if dropped is not None:
+            self._give_up(msg.name, dropped[1])
         msg.reply.answer(None)
 
     def current(self, msg: Current) -> None:
@@ -193,8 +194,7 @@ class Book:
     def stop_restarts(self) -> None:
         """Restart nothing from now on; those waiting on a restart fail."""
         self._stopping = True
-        for name in self._restarts.cancel():
-            _, error = self._to_restart.pop(name)
+        for name, (_, error) in self._restarts.cancel():
             self._give_up(name, error)
         for name in list(self._lookups):
             self._answer(name)
@@ -224,23 +224,23 @@ class Book:
     def _restart(self, now: float) -> float | None:
         """Schedule each restart wanted, spawn each due; the next due, if any."""
         self._schedule(now)
-        for name in self._restarts.due(now):
-            self._run_again(name, now)
+        for name, (launch, error) in self._restarts.due(now):
+            self._run_again(name, launch, error, now)
         self._schedule(now)  # those a factory failed, counted as failed runs
         return self._restarts.next_due()
 
     def _schedule(self, now: float) -> None:
         """Schedule each restart wanted; give up on those past the limit."""
-        for name in self._restarts.schedule(now):
+        for name, (_, error) in self._restarts.schedule(now):
             self._lg.warning(
                 "service not restarted: restart limit", extra={"service": name}
             )
-            _, error = self._to_restart.pop(name)
             self._give_up(name, error)
 
-    def _run_again(self, name: str, now: float) -> None:
-        """Spawn the next run of *name*, its restart due."""
-        launch, error = self._to_restart.pop(name)
+    def _run_again(
+        self, name: str, launch: Launch, error: BaseException | None, now: float
+    ) -> None:
+        """Spawn the next run of *name* from *launch*, its restart due."""
         try:
             launch = _remade(launch)
         except Exception as e:
@@ -248,13 +248,13 @@ class Book:
                 "service factory failed", extra={"service": name, "exception": e}
             )
             assert launch.restart is not None, "restarted by its policy"
-            self._restarts.want(name, launch.restart)
-            self._to_restart[name] = (launch, e)
+            self._restarts.want(name, launch.restart, (launch, e))
             return
-        if launch.service.name != name:
+        made = getattr(launch.service, "name", None)  # a factory's, unchecked
+        if made != name:
             self._lg.warning(
                 "service not restarted: factory made another",
-                extra={"service": name, "made": launch.service.name},
+                extra={"service": name, "made": made},
             )
             self._give_up(name, error)
             return
@@ -279,6 +279,7 @@ class Book:
 
     def _give_up(self, name: str, error: BaseException | None) -> None:
         """No run of *name* follows: fail those waiting, by *error*, and answer."""
+        self._restarts.forget(name)
         self._fail_waiting(name, error)
         self._answer(name)
 

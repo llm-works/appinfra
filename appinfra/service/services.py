@@ -179,10 +179,12 @@ def _launch_of(
         first, make = service(), service
         if not isinstance(first, Service):
             raise TypeError(f"the factory made {first!r}, not a Service")
-    policy = _or(restart, first.restart)
+    policy = _or(restart, first.restart_policy)
     if not isinstance(policy, RestartPolicy | None):
         raise TypeError(f"restart must be a RestartPolicy, not {policy!r}")
-    return Launch(first, _or(target, _or(first.target, default_target)), policy, make)
+    # The class's default over the Config's: the narrower says it
+    placed = _or(target, _or(first.default_target, default_target))
+    return Launch(first, placed, policy, make)
 
 
 def _or(value: T | None, fallback: T) -> T:

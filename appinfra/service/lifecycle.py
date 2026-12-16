@@ -24,27 +24,31 @@ Handoff = list[Readiness]
 def run_sync(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
     """The lifecycle on a thread; returns what run() returned."""
     _begin(service, ready, inbox)
-    with _setting_up(service):
-        service.setup()
     try:
-        _started(service)
-        return service.run()
+        with _setting_up(service):
+            service.setup()
+        try:
+            _started(service)
+            return service.run()
+        finally:
+            with _finalizing(service):
+                service.finalize()
     finally:
-        with _finalizing(service):
-            service.finalize()
         _tell_if_stopped(service, inbox)
 
 
 async def run_async(service: AsyncService, ready: Handoff, inbox: Chan[Message]) -> Any:
     """The lifecycle on an event loop; returns what run() returned."""
     _begin(service, ready, inbox)
-    with _setting_up(service):
-        await service.setup()
     try:
-        _started(service)
-        return await service.run()
+        with _setting_up(service):
+            await service.setup()
+        try:
+            _started(service)
+            return await service.run()
+        finally:
+            await _finalize_async(service)
     finally:
-        await _finalize_async(service)
         _tell_if_stopped(service, inbox)
 
 

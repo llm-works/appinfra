@@ -25,10 +25,10 @@ class Service(ABC):
     depends_on: tuple[str, ...] = ()
     """Names of the services it starts after, once ready, and stops before."""
 
-    target: Target | None = None
+    default_target: Target | None = None
     """Where its runs go when spawn() names none; None: Config.target."""
 
-    restart: RestartPolicy | None = None
+    restart_policy: RestartPolicy | None = None
     """Its restart policy when spawn() is given none; None: no restarts."""
 
     _lg: Logger

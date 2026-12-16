@@ -130,7 +130,7 @@ coroutine. Both return once the service is ready, and raise `NotReadyError` if i
 | `StartTimeoutError` | it was not ready within the start timeout, and is stopped for it |
 | `DependencyError` | a service it depends on ended while it waited, and no restart of it follows: it is stopped before its `setup()` |
 | `DependencyCycleError` | its `depends_on` closes a cycle: it is refused, and stopped before its `setup()` |
-| `DuplicateServiceError` | another running service of the same `Services` holds its name: it is stopped before its `setup()` |
+| `DuplicateServiceError` | another service of the same `Services` holds its name, running or due a restart: it is stopped before its `setup()` |
 
 All but `NotReadyError` itself are its subclasses. `wait_ready()` also raises `TimeoutError`
 after `timeout`, the service still starting, and `StoppedError` if `stop` is set meanwhile.
@@ -171,14 +171,14 @@ services.spawn(Compute(lg, "embed", depends_on=("db", "cache")))
 
 A service is held until each one it names is ready, pending and holding no worker meanwhile; then
 it starts. It may be spawned before them, or after: a name not yet spawned is waited for. If one
-of them ends while it waits, its readiness fails with `DependencyError`, caused by how that one
-ended. The spawn whose `depends_on` closes a cycle is refused with `DependencyCycleError`; the
-services already on the cycle wait on for its name, as for a service not spawned, and start
-once a service of that name closes no cycle. A service that ends after it was ready does not
-stop those depending on it: they run on.
+of them ends while it waits, and no restart of it follows, its readiness fails with
+`DependencyError`, caused by how that one ended. The spawn whose `depends_on` closes a cycle is
+refused with `DependencyCycleError`; the services already on the cycle wait on for its name, as
+for a service not spawned, and start once a service of that name closes no cycle. A service that
+ends after it was ready does not stop those depending on it: they run on.
 
 Names are unique among the running services of a `Services`. A name is free again once its
-service's task has ended.
+service's task has ended and no restart of it is due.
 
 ## Stopping
 
@@ -245,9 +245,9 @@ tasks once the timeout passes; a thread is lost, not ended (see the runtime's
 
 ## Where services run
 
-`services.spawn(service, target=...)` places a service; without it, `config.target` places every
-service of a `Services`. A service class may also give a default of its own as a `target` class
-attribute, used when `spawn()` is given none:
+`services.spawn(service, target=...)` places a service. Without it, the service class's
+`default_target` attribute does, if set, and else `config.target`, which places every service of
+a `Services` that names none:
 
 ```python
 services.spawn(Indexer(lg), target=Target.ISOLATED)
@@ -299,16 +299,17 @@ waits while a restart is due, and with `after` while that run is still running: 
 
 A restart runs the same service object again, unless `spawn()` was given a factory: then each
 restart calls it for a new one, which must have the same name. Either way, what one run needs
-belongs in `setup()` and `finalize()`, not in `__init__`, so each run starts clean. A factory runs
-on the manager's thread: it only builds the object, and leaves connecting to `setup()`. One that
-raises counts as a failed restart.
+belongs in `setup()` and `finalize()`, not in `__init__`, so each run starts clean. `spawn()`
+calls the factory once for the first run, and an error from it is raised there. For each restart
+the manager calls it on its own thread, so it only builds the object and leaves connecting to
+`setup()`; one that raises counts as a failed restart.
 
 ```python
 services.spawn(lambda: Api(lg), restart=RestartPolicy())  # a new Api for each run
 ```
 
-As with `target`, a service class may give a default policy as a `restart` class attribute, used
-when `spawn()` is given none.
+As with `default_target`, a service class may give a default policy as a `restart_policy`
+attribute, used when `spawn()` is given none.
 
 | `RestartPolicy` field | Default | Meaning |
 |-----------------------|---------|---------|
@@ -333,7 +334,7 @@ Services already running are left as they are.
 |-------|---------|---------|
 | `start_timeout` | `30.0` | seconds a service has to be ready (see [Readiness](#readiness)) |
 | `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)) |
-| `target` | `Target.SCHED` | where the services run (see [Where services run](#where-services-run)) |
+| `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
 
 Both timeouts must be above 0, or `Config()` raises `ValueError`.
 
@@ -347,8 +348,8 @@ process with its attributes, and with its cause if that can be pickled. `SetupEr
 ## Cost
 
 An idle `AsyncService` on the event loop adds about 2.6 KiB over a plain asyncio task, over 5,000
-of them on CPython 3.12. A performance test holds it under 3.25 KiB at 200, where it reads about
-2.7 KiB on 3.12 and 3.0 KiB on 3.14. `scripts/runtime_bench.py` prints, for this machine, the
+of them on CPython 3.12. A performance test holds it under 4 KiB at 200, where it reads about
+2.8 KiB on 3.12 and 3.1 KiB on 3.14. `scripts/runtime_bench.py` prints, for this machine, the
 memory and the start, stop and request/reply rates of async services on the loop, sync services
 on threads and async services on `Scheduler` workers, beside the runtime's task kinds; `-s` sets
 the number of async services, `-t` of sync ones.

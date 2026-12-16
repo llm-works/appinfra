@@ -342,3 +342,42 @@ class TestFactory:
         book.expire(0.0)
         assert scope.respawned == []
         assert waiting.wait(0) is None
+
+
+class TestCount:
+    def test_a_service_restarted_without_limit_keeps_restarting(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        # Past ~1024 restarts counted, an unbounded backoff power overflows
+        spawn(book, scope, 1, restart=RestartPolicy(delay=0.0, max_restarts=None))
+        task_id = 1
+        for n in range(1, 1101):
+            book.ended(fail(scope, task_id, RuntimeError()))
+            book.expire(float(n))
+            task_id, _ = scope.respawned[-1]
+        assert len(scope.respawned) == 1100
+
+    def test_a_service_given_up_on_counts_from_0_when_spawned_again(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        once = RestartPolicy(delay=0.0, max_restarts=1)
+        spawn(book, scope, 1, restart=once)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        ((task_id, _),) = scope.respawned
+        book.ended(fail(scope, task_id, RuntimeError()))
+        book.expire(1.0)  # past the limit: given up
+        spawn(book, scope, 2, restart=once)
+        book.ended(fail(scope, 2, RuntimeError()))
+        book.expire(2.0)
+        assert len(scope.respawned) == 2
+
+    def test_a_factory_making_no_service_is_refused(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, restart=NOW, make=lambda: object())  # type: ignore[arg-type,return-value]
+        book.ended(fail(scope, 1, RuntimeError()))
+        waiting = lookup(book, after=1)
+        book.expire(0.0)
+        assert scope.respawned == []
+        assert waiting.wait(0) is None

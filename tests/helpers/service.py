@@ -164,8 +164,8 @@ class Crashes(Service):
 class CrashesAlone(Crashes):
     """A Crashes whose class gives where it runs and how it restarts."""
 
-    target = Target.ISOLATED
-    restart = RestartPolicy(delay=0.0)
+    default_target = Target.ISOLATED
+    restart_policy = RestartPolicy(delay=0.0)
 
 
 class Stubborn(Service):
