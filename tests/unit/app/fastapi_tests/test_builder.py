@@ -10,6 +10,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
+from appinfra.runtime import Chan
 
 
 @pytest.fixture
@@ -484,6 +485,17 @@ class TestSubprocessConfigurer:
         builder.subprocess.with_ipc().with_reply_capacity(None).done()
 
         assert builder._api.ipc.reply_capacity is None
+
+    def test_reply_key(self, mock_fastapi, mock_lg):
+        """The built server's inbox takes each request under that key."""
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.subprocess.with_ipc().with_reply_key(str.upper).done()
+        server = builder.build()
+        server.requests.send(("abc", Chan(1)))
+
+        assert server.inbox.recv(timeout=0) == ("ABC", "abc")
 
     def test_health_reporting(self, mock_fastapi, mock_lg):
         """Test health reporting configuration."""

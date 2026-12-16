@@ -34,6 +34,7 @@ from ..runtime.adapter import (
     ResponseCallbackDefinition,
     ServerDefinitions,
 )
+from ..runtime.inbox import KeyOf
 from ..runtime.server import Server
 from .route import RouteConfigurer
 from .subprocess import SubprocessConfigurer
@@ -95,13 +96,9 @@ class ServerBuilder:
 
         server.start_subprocess()  # Non-blocking
 
-        # Main process answers each request on the Chan it came with
-        for request, reply in server.requests:
-            response = process(request)
-            try:
-                reply.send(response)
-            except ChanClosedError:
-                pass  # the route stopped waiting for it
+        # Main process answers each request by the key it came under
+        for key, request in server.inbox:
+            server.inbox.reply(key, process(request))
     """
 
     def __init__(self, lg: Logger, name: str) -> None:
@@ -119,6 +116,8 @@ class ServerBuilder:
         self._api = ApiConfig()
         # Set by subprocess.with_ipc(): build() makes the requests Chan
         self._ipc_enabled = False
+        # Set by subprocess.with_reply_key(); None: the inbox issues the keys
+        self._reply_key: KeyOf | None = None
         # The Runtime the server's subprocess runs on; None: one of its own
         self._runtime: Runtime | None = None
         self._defs = ServerDefinitions()
@@ -549,4 +548,5 @@ class ServerBuilder:
             adapter=adapter,
             requests=requests,
             runtime=self._runtime,
+            reply_key=self._reply_key,
         )

@@ -7,6 +7,7 @@ reply comes back on."""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -35,6 +36,7 @@ if not _fastapi_available():
     pytest.skip("FastAPI not available (may be shadowed)", allow_module_level=True)
 
 from starlette.requests import Request  # noqa: E402  # after the skip: FastAPI's
+from starlette.responses import StreamingResponse  # noqa: E402
 
 from tests.helpers.runtime import local_config
 
@@ -61,6 +63,12 @@ async def _echo_handler(data: str, request: Request) -> dict[str, Any]:
 async def _stream_handler(data: str, request: Request) -> dict[str, Any]:
     ipc = request.app.state.ipc_channel
     return {"values": [value async for value in ipc.stream(data, timeout=DUE)]}
+
+
+async def _live_handler(data: str, request: Request) -> StreamingResponse:
+    """Sends each value the parent replies with as it comes."""
+    ipc = request.app.state.ipc_channel
+    return StreamingResponse(ipc.stream(data, timeout=DUE))
 
 
 async def _failing_handler(data: str, request: Request) -> dict[str, Any]:
@@ -137,6 +145,7 @@ def _start(rt: Runtime, **subprocess: Any) -> Any:
         .routes.with_route("/ping", _ping_handler, methods=["GET"])
         .with_route("/echo/{data}", _echo_handler, methods=["GET"])
         .with_route("/stream/{data}", _stream_handler, methods=["GET"])
+        .with_route("/live/{data}", _live_handler, methods=["GET"])
         .with_route("/impatient/{data}", _impatient_handler, methods=["GET"])
         .with_route("/failing/{data}", _failing_handler, methods=["GET"])
         .done()
@@ -255,3 +264,133 @@ class TestRuns:
         finally:
             server.stop(timeout=5.0)
             serving.close()
+
+
+def _get_quietly(server: Any, path: str) -> None:
+    """GET *path*, whatever becomes of it: for a request the test ends."""
+    with contextlib.suppress(requests.RequestException):
+        _get(server, path)
+
+
+class TestInbox:
+    """server.inbox: requests by key, replied to from anywhere, never waiting."""
+
+    def test_one_producer_serves_many_streams_at_once(self, rt: Runtime) -> None:
+        server = _start(rt)
+        inbox = server.inbox
+        got: dict[int, Any] = {}
+
+        def ask(i: int) -> None:
+            got[i] = _get(server, f"/stream/{i}abc").json()
+
+        askers = [threading.Thread(target=ask, args=(i,)) for i in range(8)]
+        for asker in askers:
+            asker.start()
+        try:
+            taken = [inbox.recv(timeout=DUE) for _ in askers]  # all in flight
+            for at in range(4):  # one value to each in turn
+                for key, data in taken:
+                    assert inbox.reply(key, data[at], final=False)
+            for key, _ in taken:
+                assert inbox.reply(key, "end")
+            for asker in askers:
+                asker.join(DUE)
+            assert got == {i: {"values": [*f"{i}abc", "end"]} for i in range(8)}
+            assert inbox.pending == 0
+        finally:
+            server.stop(timeout=5.0)
+            inbox.close()
+
+    def test_a_client_that_disconnects_ends_its_request(self, rt: Runtime) -> None:
+        server = _start(rt)
+        inbox = server.inbox
+        url = f"http://127.0.0.1:{server.port}/live/x"
+        try:
+            with requests.get(url, stream=True, timeout=DUE) as resp:
+                key, _ = inbox.recv(timeout=DUE)
+                assert inbox.reply(key, "first", final=False)
+                assert next(resp.iter_content(chunk_size=None)) == b"first"
+            # Nothing signals the parent: a reply finds the request gone
+            assert wait_until(lambda: not inbox.reply(key, "more", final=False), DUE)
+            assert inbox.pending == 0
+        finally:
+            server.stop(timeout=5.0)
+            inbox.close()
+
+    def test_a_client_that_stops_reading_holds_up_no_other(self, rt: Runtime) -> None:
+        """Its route falls behind once the socket buffers are full, and its
+        reply Chan fills: replies to it are kept, and none waits."""
+        server = _start(rt, reply_capacity=4)
+        inbox = server.inbox
+        url = f"http://127.0.0.1:{server.port}/live/x"
+        chunk = "x" * (1 << 20)
+        got: dict[str, Any] = {}
+        asking = threading.Thread(
+            target=lambda: got.update(_get(server, "/echo/other").json())
+        )
+        try:
+            with requests.get(url, stream=True, timeout=DUE):  # never read
+                slow, _ = inbox.recv(timeout=DUE)
+                for _ in range(64):  # far past the buffers and the capacity
+                    assert inbox.reply(slow, chunk, final=False)
+                asking.start()
+                _answer_one(inbox)
+                asking.join(DUE)
+                assert got == {"result": "processed:other"}
+                assert inbox.pending == 1
+            # The client went: a flush finds its request gone, and drops the rest
+            assert wait_until(lambda: not inbox.flush() and not inbox.pending, DUE)
+            assert not inbox.reply(slow, chunk)
+        finally:
+            server.stop(timeout=5.0)
+            inbox.close()
+
+    def test_a_failed_request_raises_the_error_in_its_route(self, rt: Runtime) -> None:
+        server = _start(rt)
+        inbox = server.inbox
+        got: dict[str, Any] = {}
+        asking = threading.Thread(
+            target=lambda: got.update(_get(server, "/failing/x").json())
+        )
+        asking.start()
+        try:
+            key, _ = inbox.recv(timeout=DUE)
+            assert inbox.fail(key, LookupError("no such model"))
+            asking.join(DUE)
+            assert got == {"error": "LookupError"}
+            assert inbox.pending == 0
+        finally:
+            server.stop(timeout=5.0)
+            inbox.close()
+
+    def test_requests_of_a_run_that_ended_are_found_gone(self, rt: Runtime) -> None:
+        server = _start(rt, restart_delay=0.1)
+        inbox = server.inbox
+        asking = threading.Thread(target=_get_quietly, args=(server, "/failing/x"))
+        asking.start()
+        try:
+            lost, _ = inbox.recv(timeout=DUE)
+            first = server.pid
+            process = server.process
+            assert process is not None
+            crash(process)
+            assert wait_until(lambda: not inbox.reply(lost, "late", final=False), DUE)
+            assert wait_until(
+                lambda: server.pid not in (None, first) and server.port != 0, DUE
+            )
+            wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=DUE)
+            serving = threading.Thread(target=_answer_one, args=(inbox,))
+            serving.start()
+            assert _get(server, "/echo/again").json() == {"result": "processed:again"}
+            serving.join(DUE)
+            assert inbox.pending == 0
+        finally:
+            server.stop(timeout=5.0)
+            inbox.close()
+            asking.join(DUE)
+
+
+def _answer_one(inbox: Any) -> None:
+    """Take one request from *inbox*, and reply to it as _echo() does."""
+    key, data = inbox.recv(timeout=DUE)
+    inbox.reply(key, f"processed:{data}")

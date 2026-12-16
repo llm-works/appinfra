@@ -31,7 +31,6 @@ Example (Subprocess Mode with IPC):
 
     from appinfra.app.fastapi import ServerBuilder
     from appinfra.log import Logger
-    from appinfra.runtime import ChanClosedError
 
     async def work(data: str, request: Request):
         ipc = request.app.state.ipc_channel
@@ -46,21 +45,18 @@ Example (Subprocess Mode with IPC):
             .done()
         .build())
 
-    # The main process answers each request on the Chan it came with, until
-    # the requests Chan is closed; a restarted server sends to the same one
+    # The main process answers each request by its key, until the inbox is
+    # closed; a restarted server sends to the same one
     def answer():
-        for data, reply in server.requests:
-            try:
-                reply.send(data.upper())
-            except ChanClosedError:
-                pass  # the route stopped waiting for it
+        for key, data in server.inbox:
+            server.inbox.reply(key, data.upper())
 
     serving = threading.Thread(target=answer)
     serving.start()
     try:
         server.start()  # Blocking; start_subprocess() returns once it serves
     finally:
-        server.requests.close()
+        server.inbox.close()
         serving.join()
 """
 
@@ -87,6 +83,7 @@ _INSTALL_MSG = "FastAPI is not installed. Install with: pip install appinfra[fas
 try:
     from .builder.server import ServerBuilder
     from .handlers import ExceptionHandler, LoggerInjectable
+    from .runtime.inbox import Inbox
     from .runtime.ipc import IPCChannel
     from .runtime.server import Server
 
@@ -97,6 +94,7 @@ except ImportError:
         from .builder.server import ServerBuilder as ServerBuilder
         from .handlers import ExceptionHandler as ExceptionHandler
         from .handlers import LoggerInjectable as LoggerInjectable
+        from .runtime.inbox import Inbox as Inbox
         from .runtime.ipc import IPCChannel as IPCChannel
         from .runtime.server import Server as Server
     else:
@@ -120,6 +118,12 @@ except ImportError:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raise ImportError(_INSTALL_MSG)
 
+        class Inbox:
+            """Stub for Inbox when FastAPI is not installed."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise ImportError(_INSTALL_MSG)
+
         class ExceptionHandler:
             """Stub for ExceptionHandler when FastAPI is not installed."""
 
@@ -138,6 +142,7 @@ __all__ = [
     "ServerBuilder",
     # Runtime
     "Server",
+    "Inbox",
     "IPCChannel",
     # Config (always available)
     "ApiConfig",

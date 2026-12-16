@@ -25,6 +25,7 @@ from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
 from .child import check_config, serve
+from .inbox import Inbox, KeyOf, Serial
 from .ipc import Request
 from .supervisor import Restarts, Supervisor
 
@@ -84,12 +85,8 @@ class Server:
     Example (subprocess mode):
         server = ServerBuilder(lg, "myapi").subprocess.with_ipc().done().build()
         server.start_subprocess()  # Non-blocking
-        for request, reply in server.requests:
-            response = handle(request)
-            try:
-                reply.send(response)
-            except ChanClosedError:
-                pass  # the route stopped waiting for it
+        for key, request in server.inbox:
+            server.inbox.reply(key, handle(request))
     """
 
     def __init__(
@@ -100,6 +97,7 @@ class Server:
         adapter: FastAPIAdapter,
         requests: Chan[Request] | None = None,
         runtime: Runtime | None = None,
+        reply_key: KeyOf | None = None,
     ) -> None:
         """
         Initialize server.
@@ -114,6 +112,8 @@ class Server:
             runtime: A started Runtime to run the subprocess on, the
                 application's; None: start_subprocess() starts one of its
                 own, which stop() stops
+            reply_key: Gives the key inbox takes a request under; None:
+                the inbox issues one per request
 
         Raises:
             ImportError: If FastAPI is not installed
@@ -127,6 +127,9 @@ class Server:
         self._config = config
         self._adapter = adapter
         self._requests = requests
+        self._inbox = (
+            None if requests is None else Inbox(lg, requests, reply_key or Serial())
+        )
         self._lg = lg
         self._runtime = runtime
         # The runtime start_subprocess() started, when none was given
@@ -208,8 +211,16 @@ class Server:
     def requests(self) -> Chan[Request] | None:
         """The subprocess's IPC requests, each with the Chan to reply on
         (None without IPC). Homed here: every run of the subprocess sends to
-        the same Chan, so a restart leaves the parent's side as it was."""
+        the same Chan, so a restart leaves the parent's side as it was. The
+        raw transport under inbox: a server is served through one of the two."""
         return self._requests
+
+    @property
+    def inbox(self) -> Inbox | None:
+        """The subprocess's IPC requests, each under the key it is replied to
+        by (None without IPC): the way to serve them. Survives a restart as
+        requests does; the requests of the run that ended are found gone."""
+        return self._inbox
 
     def start(self) -> None:
         """

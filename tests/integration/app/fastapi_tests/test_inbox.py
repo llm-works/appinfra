@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Inbox replied to from several threads, over Chans in this process."""
+
+import threading
+from collections.abc import Hashable
+from typing import Any
+from unittest.mock import MagicMock
+
+from appinfra.app.fastapi.runtime.inbox import Inbox, Serial
+from appinfra.runtime import Chan
+from appinfra.runtime.chan import ClosedError
+from tests.helpers.wait import wait_until
+
+# Seconds a thread expected to end now may take: the failure path, not a wait
+DUE = 5.0
+
+
+def _read(reply: Chan[Any], into: list[Any]) -> None:
+    """Take *reply*'s values, as a route does, up to its close."""
+    while True:
+        try:
+            into.append(reply.recv(timeout=DUE))
+        except ClosedError:
+            return
+
+
+def test_replies_from_several_threads_keep_each_key_in_order() -> None:
+    """Reply Chans of capacity 2: most replies are kept, and flushed as the
+    producers go on."""
+    requests: Chan[Any] = Chan(None)
+    inbox = Inbox(MagicMock(), requests, Serial())
+    replies: list[Chan[Any]] = [Chan(2) for _ in range(4)]
+    for i, reply in enumerate(replies):
+        requests.send((i, reply))
+    keys = [inbox.recv(timeout=0)[0] for _ in replies]
+    got: list[list[Any]] = [[] for _ in replies]
+
+    def produce(key: Hashable) -> None:
+        for i in range(200):
+            assert inbox.reply(key, i, final=False)
+        assert inbox.reply(key, "end")
+
+    threads = [threading.Thread(target=produce, args=(key,)) for key in keys]
+    threads += [
+        threading.Thread(target=_read, args=(reply, into))
+        for reply, into in zip(replies, got, strict=True)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads[: len(keys)]:
+        thread.join(DUE)
+        assert not thread.is_alive()
+    # The readers take what the Chans hold; each flush sends more of the rest
+    assert wait_until(lambda: not inbox.flush(), DUE)
+    for thread in threads[len(keys) :]:
+        thread.join(DUE)
+        assert not thread.is_alive()
+    assert got == [[*range(200), "end"]] * 4
+    assert inbox.pending == 0

@@ -9,7 +9,7 @@ import asyncio
 import pytest
 
 from appinfra.app.fastapi.config.ipc import IPCConfig
-from appinfra.app.fastapi.runtime.ipc import IPCChannel
+from appinfra.app.fastapi.runtime.ipc import Failure, IPCChannel
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 
@@ -113,6 +113,27 @@ class TestStream:
         await stream.aclose()
         with pytest.raises(ClosedError):
             await reply.asend("second")
+        assert channel.pending_count == 0
+
+
+class TestFailure:
+    @pytest.mark.asyncio
+    async def test_a_failure_in_a_stream_is_raised_after_the_values_before_it(
+        self,
+    ) -> None:
+        channel, requests = _channel()
+
+        async def parent() -> None:
+            _, reply = await requests.arecv()
+            await reply.asend("first")
+            await reply.asend(Failure(LookupError("no such model")))
+
+        answering = asyncio.create_task(parent())
+        stream = channel.stream("x", timeout=5.0)
+        assert await anext(stream) == "first"
+        with pytest.raises(LookupError):
+            await anext(stream)
+        await answering
         assert channel.pending_count == 0
 
 

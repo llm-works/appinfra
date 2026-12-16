@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 from ....runtime import Chan
@@ -24,6 +25,13 @@ from ..config.ipc import IPCConfig
 Request = tuple[Any, Chan[Any]]
 
 
+@dataclass(frozen=True, slots=True)
+class Failure:
+    """A reply that fails its request: submit() and stream() raise *error*."""
+
+    error: Exception
+
+
 class IPCChannel:
     """
     Request/reply from the FastAPI subprocess to the parent.
@@ -33,7 +41,8 @@ class IPCChannel:
     closes the reply Chan. A reply Chan holds up to IPCConfig.reply_capacity
     values not yet read. It is closed here once its route stops waiting
     (answered, timed out or gone), so a parent's send() to it after that
-    raises ClosedError rather than leaving a value nobody reads.
+    raises ClosedError rather than leaving a value nobody reads. A Failure
+    in place of a value is raised as its error.
 
     Example usage in FastAPI handler:
         async def inference(request: InferenceRequest, ipc: IPCChannel = Depends(get_ipc)):
@@ -90,6 +99,7 @@ class IPCChannel:
             TimeoutError: If no reply came within *timeout*
             ClosedError: If the parent closed its requests Chan, or the reply
                 Chan without a reply
+            Exception: What the parent failed the request with (Inbox.fail())
         """
         reply: Chan[Any] = Chan(self._config.reply_capacity)
         self._admit()
@@ -100,7 +110,7 @@ class IPCChannel:
             await self._requests.asend(
                 (request, reply), timeout=_left(deadline), stop=stop
             )
-            return await reply.arecv(timeout=_left(deadline), stop=stop)
+            return _checked(await reply.arecv(timeout=_left(deadline), stop=stop))
         finally:
             reply.close()
             self._pending_count -= 1
@@ -124,6 +134,7 @@ class IPCChannel:
             RuntimeError: If max_pending requests are already in flight
             TimeoutError: If a value did not come within *timeout*
             ClosedError: If the parent closed its requests Chan
+            Exception: What the parent failed the request with (Inbox.fail())
         """
         reply: Chan[Any] = Chan(self._config.reply_capacity)
         self._admit()
@@ -136,7 +147,7 @@ class IPCChannel:
                     value = await reply.arecv(timeout=wait, stop=stop)
                 except ClosedError:
                     return
-                yield value
+                yield _checked(value)
         finally:
             reply.close()
             self._pending_count -= 1
@@ -151,6 +162,13 @@ class IPCChannel:
 
     def _timeout(self, timeout: float | None) -> float:
         return self._config.response_timeout if timeout is None else timeout
+
+
+def _checked(value: Any) -> Any:
+    """*value*, a reply; raises its error if it is a Failure."""
+    if isinstance(value, Failure):
+        raise value.error
+    return value
 
 
 def _left(deadline: float) -> float:
