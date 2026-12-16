@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import TypeVar
 
 from ..runtime import (
@@ -34,6 +35,10 @@ from .restart import RestartPolicy
 from .task import ServiceTask, spawn
 
 T = TypeVar("T")
+
+# The inbox of the manager the caller runs in: set on its task, so in a
+# restart's factory too
+_managing: ContextVar[Chan[Message] | None] = ContextVar("managing", default=None)
 
 
 class Services(Task):
@@ -146,7 +151,7 @@ class Services(Task):
     ) -> ServiceTask | None:
         """The manager's answer to what *make* makes about *name*; None once
         it has stopped. RuntimeError from the manager's own task."""
-        if _task_id() == self.id:  # a restart's factory: no one would answer
+        if _managing.get() is self._inbox:  # a restart's factory: no one would answer
             raise RuntimeError("a restart factory cannot wait on its Services")
         replies: list[ChanReply[Task | None]] = []
 
@@ -204,14 +209,6 @@ def _launch_of(
     return Launch(first, placed, policy, make)
 
 
-def _task_id() -> int | None:
-    """The id of the task the caller runs in, if any."""
-    try:
-        return this_task().id
-    except RuntimeError:  # outside a task
-        return None
-
-
 def _or(value: T | None, fallback: T) -> T:
     """*value*, or *fallback* if it is None."""
     return fallback if value is None else value
@@ -247,4 +244,8 @@ def _manage(
         """Spawn the next run of *launch*'s service."""
         return _launch(services, inbox, ends, launch)[1]
 
-    manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+    managing = _managing.set(inbox)
+    try:
+        manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+    finally:
+        _managing.reset(managing)

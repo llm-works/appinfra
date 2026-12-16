@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -76,6 +77,10 @@ class TestPolicy:
             {"backoff": 0.5},
             {"window": 0.0},
             {"delay": 2.0, "max_delay": 1.0},
+            {"max_delay": math.inf},
+            {"delay": math.nan},
+            {"backoff": math.inf},
+            {"window": math.nan},
         ],
     )
     def test_an_invalid_policy_is_refused(self, fields: dict[str, Any]) -> None:
@@ -260,7 +265,7 @@ class TestLookup:
 
     def test_a_lookup_given_up_on_tells_the_manager(self) -> None:
         inbox: Chan[Message] = Chan(None)
-        services = cast(Services, SimpleNamespace(id=1, _inbox=inbox))
+        services = cast(Services, SimpleNamespace(_inbox=inbox))
         with pytest.raises(TimeoutError):
             Services._ask(services, "svc", lambda r: Current("svc", 1, r), 0, None)
         asked = inbox.recv(timeout=0)

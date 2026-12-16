@@ -43,6 +43,9 @@ class RestartPolicy:
         if self.on not in ("failure", "always"):
             raise ValueError(f"on must be 'failure' or 'always', got {self.on!r}")
         negative = self.max_restarts is not None and self.max_restarts < 0
+        floats = (self.delay, self.backoff, self.max_delay, self.window or 1.0)
+        if not all(math.isfinite(f) for f in floats):
+            raise ValueError(f"restart policy not finite: {self!r}")
         if negative or self.delay < 0 or self.backoff < 1:
             raise ValueError(f"invalid restart policy: {self!r}")
         if self.window is not None and self.window <= 0:
