@@ -25,7 +25,7 @@ from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan import waiter as waiter_module
 from appinfra.runtime.chan.endpoint import Endpoint, _answered_soon
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.link import Control, link
+from appinfra.runtime.chan.link import Control, link, pack
 from appinfra.runtime.chan.waits import watched_by
 from tests.helpers.rt_io import NO_CONTROLS, running_io
 
@@ -66,6 +66,67 @@ class TestCall:
         pair.chan.send(8)
         assert pair.caller.call(pair.object_id, "recv", (), DUE) == 8
 
+    def test_a_posted_call_is_not_answered(self, pair: Pair) -> None:
+        """Its sender does not wait: only the call after it gets a Result."""
+        answered: list[int] = []
+        settle = pair.caller._settle  # Private: every Result goes through it
+        pair.caller._settle = lambda r: (answered.append(r.call_id), settle(r))[1]  # type: ignore[method-assign]
+        pair.caller.post(pair.object_id, "send", (7,))
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 1
+        assert len(answered) == 1 and answered[0] > 0
+
+    def test_a_call_is_written_by_its_caller_unless_a_frame_waits_ahead(
+        self, pair: Pair
+    ) -> None:
+        """Behind a posted frame it is queued too: they arrive in order."""
+        queued: list[Any] = []
+        held = threading.Event()  # rt-io sends nothing until both are queued
+        post = pair.caller._post  # Private: every frame queued goes through it
+
+        def record(frame: Any) -> None:
+            queued.append(frame)
+            post(frame)
+            if len(queued) == 2:
+                held.set()
+
+        pair.caller._post = record  # type: ignore[method-assign]
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
+        assert queued == []
+        pair.caller._io.call_soon(lambda: held.wait(DUE))
+        pair.caller.post(pair.object_id, "send", (7,))
+        assert pair.caller.call(pair.object_id, "len", (), DUE) == 1
+        assert [type(f).__name__ for f in queued] == ["Call", "Call"]
+
+    def test_each_thread_s_values_arrive_in_the_order_it_sent_them(
+        self, pair: Pair
+    ) -> None:
+        """Threads at once on one link, each posting some values and sending
+        others: a sent one is written by its thread, a posted one by rt-io."""
+        threads, count = 6, 400
+        chan: Chan[tuple[int, int]] = Chan(None)
+        object_id = pair.home.home.register(chan)
+
+        def produce(thread: int) -> None:
+            for i in range(count):
+                if (i + thread) % 3:  # runs of posts, a send between them
+                    pair.caller.post(object_id, "send", ((thread, i),))
+                else:
+                    pair.caller.call(object_id, "send", ((thread, i),), DUE)
+
+        producers = [
+            threading.Thread(target=produce, args=(t,)) for t in range(threads)
+        ]
+        for producer in producers:
+            producer.start()
+        got: dict[int, list[int]] = {t: [] for t in range(threads)}
+        for _ in range(threads * count):
+            thread, i = chan.recv(timeout=DUE)
+            got[thread].append(i)
+        for producer in producers:
+            producer.join(DUE)
+        assert not any(producer.is_alive() for producer in producers)
+        assert got == {t: list(range(count)) for t in range(threads)}
+
     def test_an_error_at_the_home_is_raised_by_the_caller(self, pair: Pair) -> None:
         with pytest.raises(TimeoutError):
             pair.caller.call(pair.object_id, "recv", (), 0)
@@ -77,7 +138,7 @@ class TestCall:
         monkeypatch.setattr(waiter_module, "_BRIEF", 0.0)
         watching = MagicMock()
         with watched_by(watching):
-            assert pair.caller.call(pair.object_id, "len", (), None) == 0
+            assert pair.caller.call(pair.object_id, "len", (), DUE) == 0
             with pytest.raises(TimeoutError):
                 pair.caller.call(pair.object_id, "recv", (), 0)
             with pytest.raises(TimeoutError):
@@ -526,7 +587,7 @@ class TestControls:
             endpoint = Endpoint(MagicMock(), io, near, kept)
             raw = far.open(io, lambda conn, payload: None, lambda conn: None)
             raw.send(pickle.dumps(("stray", 1)))
-            raw.send(pickle.dumps(Control("after")))
+            raw.send(pack(Control("after")))
             assert kept.frames.get(timeout=DUE) == "after"
             assert kept.frames.empty()
             raw.close()

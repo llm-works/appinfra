@@ -323,11 +323,12 @@ class TestAnswers:
         results: list[Result] = []
         relays = Relays(results.append)
 
-        def answers(frame: Any) -> None:
-            if isinstance(frame, Call):
-                value = path.far._codec.encode(7)
-                path.far._settle(Result(frame.call_id, value=value, seq=1))
+        def answers(call: Call) -> bool:
+            value = path.far._codec.encode(7)
+            path.far._settle(Result(call.call_id, value=value, seq=1))
+            return True
 
-        with patch.object(path.far, "_post", side_effect=answers):
+        # Private: where a relay's thread writes the Call it makes
+        with patch.object(path.far, "_write", side_effect=answers):
             relays.start(Call(1, 1, "recv", b"", None), path.far, 1, ())
         assert results == [Result(1, value=7, seq=1)]

@@ -10,7 +10,6 @@ rt-io, or the caller's thread, calls it."""
 
 from __future__ import annotations
 
-import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
 from unittest.mock import MagicMock
@@ -19,7 +18,15 @@ import pytest
 
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.chan.link import Cancel, Result, Return, Taken
+from appinfra.runtime.chan.link import (
+    Call,
+    Cancel,
+    Result,
+    Return,
+    Taken,
+    pack,
+    unpack,
+)
 from appinfra.runtime.chan.waiter import Outcome, ThreadWaiter
 from appinfra.runtime.errors import StoppedError
 from tests.helpers.orders import orders
@@ -137,14 +144,16 @@ class Counted(ThreadWaiter):
 
 
 class Run:
-    """An Endpoint over a fake link and rt-io, with one recv() waiting on it."""
+    """An Endpoint over a fake link and rt-io, with one recv() waiting on it:
+    its Call written by the caller if *direct*, else queued for rt-io."""
 
-    def __init__(self) -> None:
+    def __init__(self, direct: bool) -> None:
         self.queued: list[Callable[[], None]] = []
         io = MagicMock()
         io.call_soon.side_effect = self.queued.append
         io.on_thread.return_value = False
         self.conn = MagicMock()
+        self.conn.send_now.return_value = direct
         end = MagicMock()
         end.open.return_value = self.conn
         self.controls = MagicMock(wraps=NO_CONTROLS)
@@ -173,15 +182,21 @@ class Run:
 
     def sent(self, kind: type) -> int:
         """How many frames of *kind* went on the link."""
-        frames = [pickle.loads(c.args[0]) for c in self.conn.send.call_args_list]
-        return sum(isinstance(f, kind) for f in frames)
+        return sum(isinstance(f, kind) for f in self._frames())
+
+    def first(self) -> object:
+        """The first frame that went on the link, or None."""
+        return next(iter(self._frames()), None)
+
+    def _frames(self) -> list[object]:
+        return [unpack(c.args[0]) for c in self.conn.send.call_args_list]
 
     def _value(self) -> bytes:
         return self.endpoint.encode(VALUE)
 
     def _frame(self, frame: Result) -> None:
         with as_rt_io():
-            self.endpoint._on_frame(self.conn, pickle.dumps(frame))
+            self.endpoint._on_frame(self.conn, pack(frame))
 
     def _link_ended(self) -> None:
         with as_rt_io():
@@ -194,13 +209,17 @@ class Run:
             self.outcome = type(e)
 
 
+@pytest.mark.parametrize("direct", [True, False], ids=["written", "queued"])
 @pytest.mark.parametrize("order", ORDERS)
-def test_the_call_ends_as_the_order_gives(order: str) -> None:
-    want, run = expected(order), Run()
+def test_the_call_ends_as_the_order_gives(order: str, direct: bool) -> None:
+    want, run = expected(order), Run(direct)
     for event in order:
         run.play(event)
     assert run.waiter.woken == want.settles
     assert run.outcome == want.outcome
+    # Written by its caller, or queued: then sent once, ahead of what follows it
+    assert run.sent(Call) == (0 if direct else 1)
+    assert direct or isinstance(run.first(), Call)
     assert run.sent(Cancel) == want.cancels
     assert run.sent(Return) == want.returns
     assert run.sent(Taken) == want.takens

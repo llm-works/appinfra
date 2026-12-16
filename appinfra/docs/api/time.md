@@ -369,6 +369,10 @@ print(delta_str(9.123))  # "9.123s"
 # Full precision mode
 print(delta_str(3661.5, precise=True))  # "1h01m01.500s"
 
+# A space between each number and its unit
+print(delta_str(3661, space=True))  # "1 h 1 m 1 s"
+print(delta_str(0.000027, space=True))  # "27 μs"
+
 # Different formats
 print(delta_str(3661, format="short"))  # "1h1m1s"
 print(delta_str(3661, format="long"))  # "1 hour 1 minute 1 second"

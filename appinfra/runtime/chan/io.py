@@ -43,11 +43,20 @@ LOW_WATER = HIGH_WATER // 2
 _BUFFER = 1 << 20
 # Bytes read from a socket at a time
 _CHUNK = 1 << 18
+# The longest frame a caller's thread writes itself: its bytes are copied once,
+# and written under the connection's lock
+_DIRECT = 1 << 16
 # Queued chunks one write gathers, well under IOV_MAX (1024 on Linux and macOS)
 _GATHER = 64
 # The longest a select waits: an early wake finds nothing due and waits again;
 # epoll takes its timeout as int milliseconds (about 24.8 days at most)
 _MAX_WAIT = 3600.0
+
+# Seconds the thread stays hot after traffic: it polls, not waits, so the next
+# frame or call finds it awake and call_soon() writes it no wake byte. Turned
+# off for now (zero: never hot): at 10 ms it made no measurable difference to
+# a send() or a post() across a link
+_HOT = 0.0
 
 # Timers on the heap before cancelled ones are first dropped from it
 _COMPACT_MIN = 64
@@ -115,16 +124,20 @@ class IO:
         """A thread not yet started, logging a callback's failure on *lg*."""
         self._lg = lg
         self._selector = selectors.DefaultSelector()
-        self._wake_r, self._wake_w = socket.socketpair()
-        for end in (self._wake_r, self._wake_w):
-            end.setblocking(False)
+        self._wake_r, self._wake_w = _wake_pair()
+        # The buffer every read on the thread goes into: one made per read is slow
+        self._read_buffer = memoryview(bytearray(_CHUNK))
         self._selector.register(self._wake_r, selectors.EVENT_READ, None)
         self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._timers: list[Timer] = []  # a heap; the thread's only
         self._compact_at = _COMPACT_MIN  # the heap's size to rebuild it at
         self._seq = itertools.count()
         self._conns: set[Conn] = set()  # the thread's only
+        # Connections sent on from the thread this round, written at its end:
+        # one write for all a round queued; the thread's only
+        self._unwritten: list[Conn] = []
         self._stopping = False  # the thread's: leave the loop this round
+        self._hot, self._hot_until = False, 0.0  # polling, and until when: _HOT
         self._ended = False  # the thread has ended: call_soon() drops
         # Set by stop() under _lock, which open() takes too: a connection
         # opened before it queues its registration ahead of _stop, so the
@@ -166,6 +179,10 @@ class IO:
         # put: then this call releases what it left, as _shut() would have
         if self._ended:
             self._drain_calls()
+            return
+        # Awake, or hot: it runs the call before it waits again. A thread going
+        # cold clears _hot before it looks for calls, so it sees this one
+        if self._hot or self.on_thread():
             return
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
@@ -289,16 +306,23 @@ class IO:
         serves_io()
         try:
             while not self._stopping:
-                for key, events in self._selector.select(self._timeout()):
+                ready = self._selector.select(self._timeout())
+                for key, events in ready:
                     self._dispatch(key, events)
-                self._run_calls()
+                if (self._run_calls() or ready) and _HOT:
+                    self._hot_until = time.monotonic() + _HOT
                 if not self._stopping:  # stop() drops the timers still pending
                     self._run_timers()
+                self._write_unwritten()
         finally:
             self._shut()
 
     def _timeout(self) -> float | None:
-        """Seconds until the next timer is due, at most _MAX_WAIT; None with none."""
+        """Seconds until the next timer is due, at most _MAX_WAIT; None with
+        none; 0 while hot, or while a call or a write waits unannounced."""
+        self._hot = bool(self._hot_until) and time.monotonic() < self._hot_until
+        if self._hot or self._unwritten or not self._calls.empty():
+            return 0.0
         while self._timers and self._timers[0].cancelled:
             heapq.heappop(self._timers)
         if not self._timers:
@@ -325,10 +349,19 @@ class IO:
         if events & selectors.EVENT_WRITE and conn._state is not _CLOSED:
             conn._on_writable()
 
-    def _run_calls(self) -> None:
-        """Thread: run the callbacks handed in so far."""
-        for _ in range(self._calls.qsize()):
+    def _run_calls(self) -> int:
+        """Thread: run the callbacks handed in so far; returns how many."""
+        count = self._calls.qsize()
+        for _ in range(count):
             self._guarded(self._calls.get_nowait())
+        return count
+
+    def _write_unwritten(self) -> None:
+        """Thread: write what this round queued on its connections."""
+        unwritten, self._unwritten = self._unwritten, []
+        for conn in unwritten:
+            if conn._state is not _CLOSED:
+                conn._on_writable()
 
     def _run_timers(self) -> None:
         """Thread: run the timers due, in order; none once stop() was called."""
@@ -411,6 +444,7 @@ class Conn:
         self._sent = 0  # of the first chunk of _out; the thread's only
         self._buffered = 0  # bytes in _out
         self._writing = False  # the thread was told to write
+        self._watched = False  # the selector tells when writable; the thread's
         self._in = bytearray()  # bytes read, not yet a whole frame; the thread's
         self.closed = threading.Event()  # set once the connection has closed
 
@@ -427,12 +461,39 @@ class Conn:
             if size:  # no empty chunk: a write of it would take no bytes
                 self._out.append(memoryview(payload))
             self._buffered += _HEADER.size + size
+            on_thread = self._io.on_thread()
             if not self._writing:
                 self._writing = True
-                self._io.call_soon(self._want_write)
-            if not self._io.on_thread() and self._buffered > HIGH_WATER:
+                if on_thread:  # written as its round ends, with what follows
+                    self._io._unwritten.append(self)
+                else:
+                    self._io.call_soon(self._want_write)
+            if not on_thread and self._buffered > HIGH_WATER:
                 while self._buffered > LOW_WATER and self._state is _OPEN:
                     self._cond.wait()
+
+    def send_now(self, payload: bytes) -> bool:
+        """Write a frame of *payload* from the caller's thread, with no hand
+        to the IO thread; False, and nothing sent, unless the connection is
+        open, no bytes wait ahead of the frame and it is at most _DIRECT long."""
+        if len(payload) > _DIRECT:
+            return False
+        data = _HEADER.pack(len(payload)) + payload
+        # Under the lock: the thread writes only while _writing, and closes
+        # the socket only after it set _state under it
+        with self._cond:
+            if self._state is not _OPEN or self._writing:
+                return False
+            try:
+                n = self._sock.send(data)
+            except OSError:  # full, or failed: the thread finds which
+                n = 0
+            if n < len(data):
+                self._out.append(memoryview(data)[n:])
+                self._buffered += len(data) - n
+                self._writing = True
+                self._io.call_soon(self._want_write)
+        return True
 
     def close(self) -> None:
         """Close once the frames queued so far are written; idempotent."""
@@ -444,9 +505,9 @@ class Conn:
         self._io.call_soon(self._flush_close)
 
     def _want_write(self) -> None:
-        """Thread: write once the socket takes bytes."""
+        """Thread: write now; what the socket does not take, once it does."""
         if self._state is not _CLOSED:
-            self._io._interest(self, writing=True)
+            self._on_writable()
 
     def _flush_close(self) -> None:
         """Thread: close now if nothing is left to write, else once it is."""
@@ -455,17 +516,18 @@ class Conn:
 
     def _on_readable(self) -> None:
         """Thread: read what the socket holds, and deliver the whole frames."""
+        read = self._io._read_buffer
         try:
-            data = self._sock.recv(_CHUNK)
+            n = self._sock.recv_into(read)
         except BlockingIOError:
             return
         except OSError:
             self._lost()
             return
-        if not data:  # the peer closed, or its process ended
+        if not n:  # the peer closed, or its process ended
             self._lost()
             return
-        self._in += data
+        self._in += read[:n]
         self._deliver_frames()
 
     def _deliver_frames(self) -> None:
@@ -528,22 +590,22 @@ class Conn:
             if idle:
                 self._writing = False
             closing = self._state is _CLOSING
-        if idle:
-            if closing:
-                self._finish()
-            else:
-                self._io._interest(self, writing=False)
+        if idle and closing:
+            self._finish()
+        elif idle == self._watched:  # watch while bytes wait, and only then
+            self._watched = not idle
+            self._io._interest(self, writing=self._watched)
 
     def _read_rest(self) -> None:
         """Thread: after a failed write, deliver the frames the socket still holds."""
         while self._state is not _CLOSED:
             try:
-                data = self._sock.recv(_CHUNK)
+                n = self._sock.recv_into(self._io._read_buffer)
             except OSError:  # BlockingIOError too: nothing more held
                 return
-            if not data:
+            if not n:
                 return
-            self._in += data
+            self._in += self._io._read_buffer[:n]
             self._deliver_frames()
 
     def _lost(self) -> None:
@@ -564,6 +626,14 @@ class Conn:
         self._sock.close()
         self.closed.set()
         self._io._guarded(lambda: self._on_close(self))
+
+
+def _wake_pair() -> tuple[socket.socket, socket.socket]:
+    """The sockets a thread is woken by, read and write end, non-blocking."""
+    ends = socket.socketpair()
+    for end in ends:
+        end.setblocking(False)
+    return ends
 
 
 def _tune(sock: socket.socket) -> None:

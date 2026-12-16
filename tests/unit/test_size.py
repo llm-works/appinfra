@@ -116,6 +116,33 @@ class TestSizeStrOptions:
 # =============================================================================
 
 
+class TestSizeStrSpace:
+    """Test space=True: a space between the number and its unit."""
+
+    @pytest.mark.parametrize(
+        ("size", "options", "spaced"),
+        [
+            (0, {}, "0 B"),
+            (500, {}, "500 B"),
+            (1536, {}, "1.5 KB"),
+            (1536, {"precise": True}, "1.500 KB"),
+            (1500, {"binary": False}, "1.5 KB"),
+            (1024**3, {}, "1 GB"),
+        ],
+    )
+    def test_the_number_is_set_apart_from_its_unit(self, size, options, spaced):
+        assert size_str(size, space=True, **options) == spaced
+
+    def test_the_spaced_form_parses_back(self):
+        assert size_to_bytes(size_str(1536, space=True)) == 1536
+
+    def test_none_stays_empty(self):
+        assert size_str(None, space=True) == ""
+
+    def test_no_space_by_default(self):
+        assert size_str(1536) == "1.5KB"
+
+
 class TestSizeStrValidation:
     """Test size_str input validation."""
 

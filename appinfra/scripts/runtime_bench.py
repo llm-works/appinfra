@@ -11,12 +11,15 @@ thread of their own, and async on Scheduler workers. For each, the net memory co
 (and for loop tasks, threads and async services on the loop, the part without
 appinfra and appinfra's), the rate they start and stop, alone and by one stop of a
 runtime, or a Services, of their own, and the request/reply rate between two of them
-over Chans. See appinfra.runtime.bench and appinfra.service.bench.
+over Chans. Last, what a value costs to send to a Chan homed in another process,
+next to a multiprocessing.Queue. See appinfra.runtime.bench and
+appinfra.service.bench.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import sys
 from collections.abc import Callable
@@ -46,6 +49,7 @@ from appinfra.runtime import (  # noqa: E402
 )
 from appinfra.runtime.bench import (  # noqa: E402
     Latencies,
+    link_rates,
     loop_cost,
     loop_latencies,
     loop_rates,
@@ -101,6 +105,29 @@ class _Column:
 # count: one at a time, and enough to resolve a 99th percentile
 _SAMPLES = 1_000
 
+# Leads each topic's heading, to find it among the rows
+_TOPIC = "●"
+# ANSI styles: a topic's heading, mark and title, in bold bright cyan, the
+# column heads bold, the legend under the numbers muted
+_TITLE, _BOLD, _MUTED = "1;96", "1", "2"
+
+
+class _Paint:
+    """Styles text for a terminal, or leaves it plain."""
+
+    def __init__(self, on: bool) -> None:
+        self._on = on
+
+    def __call__(self, text: str, style: str) -> str:
+        """*text* in the ANSI *style*, if styling is on."""
+        return f"\033[{style}m{text}\033[0m" if self._on else text
+
+
+def _use_color(no_color: bool) -> bool:
+    """Color on a terminal unless --no-color or NO_COLOR (https://no-color.org/)."""
+    return not no_color and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
+
+
 # What each row measures, printed under the table
 _NOTES = [
     ("net cost", "per idle item; a process: its child's private memory (Linux)"),
@@ -112,6 +139,13 @@ _NOTES = [
     ("request/reply", "round trips over Chans between two of them"),
     ("SCHED service", "async, on warm Scheduler workers; one per async slot at most"),
     ("—", "not measured: a process's parts, sync/SCHED memory, sync trips"),
+]
+# The same for the link's rows
+_LINK_NOTES = [
+    ("sender", "what one value costs the thread that sends it"),
+    ("delivered", "values the other process had taken, per second"),
+    ("Chan.send()", "a round trip per value: its sender column is one"),
+    ("least", "a pickled ping-pong over a socket pair, no event loop at either end"),
 ]
 # The columns of each table, in the order printed, as (kind, head): tasks,
 # then services, each slowest first
@@ -166,6 +200,9 @@ class Bench(App):
             help="measurements to run at once, each in a process of its own: "
             "faster, but ones sharing the machine read lower rates",
         )
+        self.parser.add_argument(
+            "--no-color", action="store_true", help="plain text, no colors"
+        )
 
     def run_no_tool(self) -> int:
         """Run the measurements, each a process task of its own and at most
@@ -176,6 +213,7 @@ class Bench(App):
         sizes |= {
             "sync": (a.threads, a.count),
             "sched": (_sched_size(a.services), a.count),
+            "link": (a.count, a.count),
         }
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
         self.lg.info(
@@ -194,7 +232,9 @@ class Bench(App):
             return 1
         self.lg.info("done")
         columns = {kind: _column(kind, sizes, results) for kind in _KINDS}
-        _report(a.count, columns)
+        paint = _Paint(_use_color(a.no_color))
+        _report(a.count, columns, paint)
+        _report_link(a.count, results["link rates"], paint)
         return 0
 
 
@@ -313,6 +353,27 @@ def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
     return {"net": cost.resident if cost.private is None else cost.private}
 
 
+def _link(lg: Logger, n: int, trips: int) -> JobResult:
+    """What *n* values cost to send to a child: each way's seconds per value at
+    the sender and values per second delivered, and the least a round trip takes."""
+    rates = _on_runtime(lg, link_rates, n)
+    fields: JobResult = {
+        "least round trip": rates.least_round_trip,
+        "size": rates.size,
+    }
+    for way in _LINK_WAYS:
+        stream = getattr(rates, way)
+        fields |= {f"{way} sender": stream.sender, f"{way} delivered": stream.delivered}
+    return fields
+
+
+# The ways a value is sent to another process, as (LinkRates field, row label)
+_LINK_WAYS = {
+    "queue": "multiprocessing.Queue",
+    "post": "Chan.post()",
+    "send": "Chan.send()",
+}
+
 # The measurements by name, the longest first, so the short ones fill in
 # around them instead of the long ones starting last
 _JOBS: dict[str, Job] = {
@@ -321,6 +382,7 @@ _JOBS: dict[str, Job] = {
     "process rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
+    "link rates": _link,
     "async latency": lambda lg, n, _: _service_latency(
         lg, Stamp, _on_runtime, Target.LOCAL
     ),
@@ -381,7 +443,7 @@ def _job(name: str, count: int, trips: int) -> JobResult:
     """In a process task's child: run the measurement *name*, logging through
     the task's logger, whose records the bench's handlers emit."""
     lg = this_task().lg
-    if name.startswith("process"):
+    if name.startswith(("process", "link")):
         # The fork server starts with this process's first process task: a
         # cost paid once, not by every task, so not in what is measured
         with Runtime(lg) as rt:
@@ -458,18 +520,27 @@ def _column(
 
 
 def _cell(value: float | None, unit: str) -> str:
-    """A value as printed, or a dash for none. Bytes in binary units; a part
+    """A value as numbers and units by turns, a space between them for
+    _aligned() to split at, or a dash for none. Bytes in binary units; a part
     measured as a difference can come out below zero, which size_str() refuses.
     Seconds in the unit that fits each."""
     if value is None:
         return "—"
     if unit == "B":
         size = round(value)  # A mean per item: a fraction of a byte says nothing
-        shown = size_str(abs(size), precise=True)
+        shown = size_str(abs(size), precise=True, space=True)
         return f"-{shown}" if size < 0 else shown
     if unit == "s":
-        return delta_str(value)
+        return delta_str(value, space=True)
     return f"{value:,.0f} {unit}"
+
+
+def _aligned(cell: str, width: int, paint: _Paint) -> str:
+    """*cell* set right in *width* columns, its spaces dropped and its units
+    muted: the parts of a cell are a number, its unit, a number, and so on."""
+    parts = cell.split(" ")
+    text = "".join(paint(p, _MUTED) if i % 2 else p for i, p in enumerate(parts))
+    return " " * (width - sum(map(len, parts))) + text
 
 
 def _rows(columns: list[_Column]) -> list[tuple[str, list[str]]]:
@@ -501,7 +572,12 @@ def _value(column: _Column, path: str) -> float | None:
     return float(value)
 
 
-def _report(trips: int, columns: dict[str, _Column]) -> None:
+def _heading(paint: _Paint, text: str) -> str:
+    """A topic's heading: its mark, then *text* as its title."""
+    return f"\n{paint(f'{_TOPIC} {text}', _TITLE)}\n"
+
+
+def _report(trips: int, columns: dict[str, _Column], paint: _Paint) -> None:
     """Print the numbers of one run, from its *columns* by kind: a table of
     the task kinds, then one of the services, a column for each."""
     python = f"{platform.python_implementation()} {platform.python_version()}"
@@ -510,13 +586,43 @@ def _report(trips: int, columns: dict[str, _Column]) -> None:
         heads = [head for _, head in pairs]
         table = [columns[kind] for kind, _ in pairs]
         counts = ", ".join(f"{c.count:,} {h}s" for h, c in zip(heads, table))
-        print(f"\nIdle {counts}\n")
-        print(f"  {'':<20}" + "".join(f"{h:>15}" for h in heads))
+        print(_heading(paint, f"Idle {counts}"))
+        print(f"  {'':<20}" + paint("".join(f"{h:>15}" for h in heads), _BOLD))
         for label, cells in _rows(table):
-            print(f"  {label:<20}" + "".join(f"{cell:>15}" for cell in cells))
+            print(f"  {label:<20}" + "".join(_aligned(c, 15, paint) for c in cells))
     print()
     for label, note in _NOTES:
-        print(f"  {label:<16}{note}")
+        print(paint(f"  {label:<16}{note}", _MUTED))
+
+
+def _report_link(count: int, link: JobResult, paint: _Paint) -> None:
+    """Print what a value cost to send to a child, each way, and the round
+    trip of a send() next to the least one costs."""
+    size = size_str(_number(link["size"]) or 0, space=True)
+    text = f"Link: {count:,} values of {size} from one process to another"
+    print(_heading(paint, text))
+    heads = f"{'sender, per value':>20}{'delivered':>15}"
+    print(f"  {'':<24}" + paint(heads, _BOLD))
+    for way, label in _LINK_WAYS.items():
+        sender = _aligned(_micros(link[f"{way} sender"]), 20, paint)
+        delivered = _cell(_number(link[f"{way} delivered"]), "/s")
+        print(f"  {label:<24}{sender}{_aligned(delivered, 15, paint)}")
+    least = _aligned(_micros(link["least round trip"]), 20, paint)
+    print(f"  {'round trip, least':<24}{least}\n")
+    for label, note in _LINK_NOTES:
+        print(paint(f"  {label:<16}{note}", _MUTED))
+    print()
+
+
+def _micros(value: float | Latencies | None) -> str:
+    """Seconds as microseconds to a tenth: delta_str() rounds them to whole ones."""
+    seconds = _number(value)
+    return "—" if seconds is None else f"{seconds * 1e6:,.1f} μs"
+
+
+def _number(value: float | Latencies | None) -> float | None:
+    """A job's field that is a number, as one."""
+    return None if value is None or isinstance(value, Latencies) else float(value)
 
 
 app = (

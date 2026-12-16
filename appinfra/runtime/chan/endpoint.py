@@ -4,8 +4,10 @@
 """One process's end of a link, open: the objects it homes for the other
 side, and the calls it makes on objects homed there.
 
-The endpoint has no thread: rt-io (io.py) handles the other side's
-frames in order, and sends this side's in the order posted."""
+The endpoint has no thread of its own: rt-io (io.py) handles the other
+side's frames in order, and sends this side's. A thread's frames leave in the
+order it made them; one that waits for its Result writes its Call itself when
+nothing of this side is queued ahead of it."""
 
 from __future__ import annotations
 
@@ -13,7 +15,6 @@ import asyncio
 import contextlib
 import functools
 import itertools
-import pickle
 import queue
 import threading
 from collections.abc import Callable
@@ -29,13 +30,15 @@ from .link import (
     Cancel,
     Control,
     Frame,
-    Homed,
     LinkEnd,
     Release,
     Result,
     Return,
     Taken,
     describe,
+    pack,
+    posted,
+    unpack,
 )
 from .pending import Decoded, Pending
 from .waiter import (
@@ -79,11 +82,11 @@ class Endpoint:
         # posted, then _END. Never blocks, and put() is safe from a finalizer
         # at any point (a proxy's Release)
         self._outbox: queue.SimpleQueue[Frame | object] = queue.SimpleQueue()
-        # A drain of the outbox is queued on rt-io; read and set without a
-        # lock (_post() takes none): see _post()
-        self._draining = False
+        # A drain of the outbox is queued on rt-io, and rt-io is in one; read
+        # and set without a lock (_post() takes none): see _post(), _write()
+        self._draining = self._sending = False
         self._codec = LinkCodec(self)  # Chans in payloads as references
-        self.home = Home(self._lg, io, self._post, self._codec)
+        self.home = Home(self._lg, io, self._answer, self._codec)
         # Guards _pending and _closed. Held as a waiter is settled, which may
         # take a lock of its own (a Latest's, a Relays'), never as one is held
         self._lock = threading.Lock()
@@ -189,7 +192,7 @@ class Endpoint:
         if self._closed:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             return False
-        call_id = next(self._ids)  # no pending call: _settle() drops it
+        call_id = -next(self._ids)  # below zero: posted(), it has no Result
         self._post(Call(call_id, object_id, op, data, None))
         return True
 
@@ -258,7 +261,16 @@ class Endpoint:
         if closed:  # released outside the lock: the home takes its own
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             raise ClosedError("link closed")
-        self._post(Call(pending.call_id, pending.object_id, pending.op, data, timeout))
+        call = Call(pending.call_id, pending.object_id, pending.op, data, timeout)
+        if not self._write(call):
+            self._post(call)
+
+    def _write(self, call: Call) -> bool:
+        """Write *call* from this thread, if no frame of this side waits to be
+        sent ahead of it: a thread's frames keep their order. False if not."""
+        if self._ended or self._draining or self._sending or not self._outbox.empty():
+            return False
+        return self._conn.send_now(pack(call))
 
     def _number(self, pending: Pending) -> None:
         """Give *pending* the id of its next Call; under the lock."""
@@ -380,6 +392,12 @@ class Endpoint:
             return
         self._post(Return(pending.object_id, data, answer.seq, pending.call_id))
 
+    def _answer(self, result: Result) -> None:
+        """Post the home's *result*, unless its call was posted: no one waits
+        for that one."""
+        if not posted(result.call_id):
+            self._post(result)
+
     def _post(self, frame: Frame) -> None:
         """Queue *frame* for rt-io; never waits, never raises, takes no lock."""
         if self._ended:
@@ -392,6 +410,7 @@ class Endpoint:
     @on_io
     def _drain(self) -> None:
         """rt-io: send the frames queued so far, up to _END, which closes the link."""
+        self._sending = True  # before _draining is cleared: see _write()
         self._draining = False
         try:
             for _ in range(self._outbox.qsize()):
@@ -406,6 +425,8 @@ class Endpoint:
                 self._draining = True
                 self._io.call_soon(self._drain)
             raise
+        finally:
+            self._sending = False
 
     @on_io
     def _send(self, frame: Frame) -> None:
@@ -413,22 +434,20 @@ class Endpoint:
         if isinstance(frame, Result):
             frame = self.home.ready(frame)
         with contextlib.suppress(ClosedError):
-            self._conn.send(pickle.dumps(frame, pickle.HIGHEST_PROTOCOL))
+            self._conn.send(pack(frame))
 
     @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
         """rt-io: route a frame to its caller, the controls, or the home;
         TypeError, which rt-io logs, for one of no link frame type."""
         self._conn = conn
-        frame = pickle.loads(payload)
+        frame = unpack(payload)
         if isinstance(frame, Result):
             self._settle(frame)
         elif isinstance(frame, Control):
             self._controls.control(frame.frame)
-        elif isinstance(frame, Homed):
-            self.home.handle(frame)
         else:
-            raise TypeError(f"unknown link frame: {type(frame).__name__}")
+            self.home.handle(frame)
 
     @on_io
     def _on_close(self, conn: Conn) -> None:

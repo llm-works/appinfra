@@ -5,7 +5,8 @@
 the calls on them that wait.
 
 A call that cannot complete at once is parked in its object as a waiter, no
-thread waiting for it; every call gets exactly one Result."""
+thread waiting for it. Every call gets exactly one Result, except a posted one
+(an id below zero), which gets none."""
 
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ from .link import (
     Return,
     Taken,
     describe,
+    posted,
 )
 from .proxy import _ChanProxy
 from .relay import Relays
@@ -87,7 +89,8 @@ class Home:
     def __init__(
         self, lg: Logger, io: IO, post: Callable[[Result], None], codec: Codec
     ) -> None:
-        """Results go out through *post*, which must neither wait nor raise."""
+        """Results go out through *post*, which must neither wait nor raise; it
+        drops those of posted calls (link.posted())."""
         self._lg = lg
         self._io = io
         self._post_frame = post
@@ -202,7 +205,8 @@ class Home:
             if done:
                 if not sending:
                     self._track(call.call_id, chan, counted=False)
-                self._post(Result(call.call_id, value=value, seq=seq))
+                if not posted(call.call_id):  # its Result would be dropped: none made
+                    self._post(Result(call.call_id, value=value, seq=seq))
                 return
             if call.timeout == 0:
                 self._post(_error(call, TimeoutError("channel not ready")))

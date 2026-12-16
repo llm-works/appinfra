@@ -26,8 +26,16 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
+from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan.errors import ClosedError
-from appinfra.runtime.chan.io import _COMPACT_MIN, IO, LOW_WATER, Conn, Timer
+from appinfra.runtime.chan.io import (
+    _COMPACT_MIN,
+    _DIRECT,
+    IO,
+    LOW_WATER,
+    Conn,
+    Timer,
+)
 from appinfra.testing import FakeClock
 from tests.helpers.wait import wait_until
 
@@ -231,6 +239,94 @@ class TestFrames:
             assert set(itertools.accumulate(writes.sizes)) <= frame_ends
         finally:
             peer.close()
+
+    def test_frames_sent_from_the_thread_go_in_one_write_of_their_round(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """Without the selector asked whether the socket takes bytes."""
+        mine, peer = socket.socketpair()
+        writes = Recording(mine)
+        try:
+            conn, _ = opened(io, writes)
+            asked = io._interest = MagicMock(wraps=io._interest)  # type: ignore[method-assign]  # Private
+            io.call_soon(lambda: [conn.send(p) for p in (b"a", b"b", b"c")])
+            assert [read_frame(peer) for _ in range(3)] == [b"a", b"b", b"c"]
+            assert writes.sizes == [3 * (_HEADER.size + 1)]
+            assert not asked.called
+        finally:
+            peer.close()
+
+    def test_a_hot_thread_runs_a_call_it_was_not_woken_for(
+        self, io: IO, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Within _HOT seconds of traffic it polls: call_soon() writes no wake byte."""
+        monkeypatch.setattr(io_module, "_HOT", 3600.0)
+        hot, ran = threading.Event(), threading.Event()
+        # The second call runs a round after the first: the thread is hot by then
+        io.call_soon(lambda: io.call_soon(hot.set))
+        assert hot.wait(DUE)
+        # Private: the socket call_soon() wakes it by
+        wake = io._wake_w = MagicMock(wraps=io._wake_w)
+        io.call_soon(ran.set)
+        assert ran.wait(DUE)
+        assert not wake.send.called
+
+    def test_a_frame_is_written_by_its_sender_with_no_hand_to_the_thread(
+        self, io: IO, pair: Pair
+    ) -> None:
+        mine, peer = pair
+        conn, _ = opened(io, mine)
+        handed = io.call_soon = MagicMock(wraps=io.call_soon)  # type: ignore[method-assign]
+        assert conn.send_now(b"now")
+        assert read_frame(peer) == b"now"
+        assert not handed.called
+
+    def test_what_the_socket_does_not_take_from_its_sender_the_thread_writes(
+        self, io: IO
+    ) -> None:
+        mine, peer = socket.socketpair()
+        writes = Recording(mine, limit=3)
+        try:
+            conn, _ = opened(io, writes)
+            assert conn.send_now(b"hello world")
+            conn.send(b"after")  # behind the rest of it
+            assert [read_frame(peer), read_frame(peer)] == [b"hello world", b"after"]
+        finally:
+            peer.close()
+
+    def test_a_frame_sent_as_a_round_ends_its_write_is_written_the_next_round(
+        self, io: IO, pair: Pair
+    ) -> None:
+        """Sent by a callback the end-of-round write runs (here a close), with
+        nothing else queued: the thread does not wait for other traffic."""
+        mine, peer = pair
+        b_mine, b_peer = socket.socketpair()
+        try:
+            b, _ = opened(io, b_mine)
+            mine.shutdown(socket.SHUT_WR)  # its next write fails, unread
+            a = io.open(mine, lambda conn, payload: None, lambda conn: b.send(b"after"))
+            io.call_soon(lambda: a.send(b"lost"))
+            assert read_frame(b_peer) == b"after"
+        finally:
+            b_peer.close()
+
+    def test_a_sender_writes_no_frame_ahead_of_queued_bytes_or_too_long_or_closed(
+        self, io: IO, pair: Pair
+    ) -> None:
+        mine, peer = pair
+        conn, _ = opened(io, mine)
+        assert not conn.send_now(bytes(_DIRECT + 1))
+        held = threading.Event()
+        io.call_soon(lambda: held.wait(DUE))  # the thread writes nothing meanwhile
+        try:
+            conn.send(b"queued")
+            assert not conn.send_now(b"behind")
+        finally:
+            held.set()
+        assert read_frame(peer) == b"queued"
+        conn.close()
+        assert conn.closed.wait(DUE)
+        assert not conn.send_now(b"late")
 
     def test_frames_written_a_few_bytes_at_a_time_arrive_whole(self, io: IO) -> None:
         """Every write stops partway: each resumes where the last one ended,

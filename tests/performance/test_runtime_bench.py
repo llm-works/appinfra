@@ -31,6 +31,7 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Chan, Promise, Runtime
 from appinfra.runtime.bench import (
     bytes_per,
+    link_rates,
     loop_cost,
     loop_rates,
     loop_round_trip_rate,
@@ -268,3 +269,22 @@ class TestProcessCost:
 
         print(f"\nround trips: {trips:,.0f}/s")
         assert trips > 0
+
+
+class TestLinkCost:
+    """No floors, as for process tasks: the numbers are for reading, next to
+    their baselines. The measurements run to their end."""
+
+    def test_values_to_a_chan_homed_in_a_child(self, prt):
+        rates = link_rates(prt, TASKS)
+
+        assert rates.size == 200  # what it measured: the default value size
+        for way in ("queue", "post", "send"):
+            stream = getattr(rates, way)
+            print(
+                f"\n{way}: {stream.sender * 1e6:,.1f} us per value at the sender,"
+                f" {stream.delivered:,.0f}/s delivered"
+            )
+            assert stream.sender > 0 and stream.delivered > 0
+        print(f"\nround trip, least: {rates.least_round_trip * 1e6:,.1f} us")
+        assert rates.least_round_trip > 0
