@@ -245,4 +245,7 @@ def _manage(
         """Spawn the next run of *launch*'s service."""
         return _launch(services, inbox, ends, launch)[1]
 
-    manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+    try:
+        manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+    finally:
+        thread.clear()  # the id is another thread's once this one has ended

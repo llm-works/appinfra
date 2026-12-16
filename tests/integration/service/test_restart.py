@@ -195,6 +195,12 @@ def test_a_factory_asking_its_services_fails_its_restart_at_once(
     assert [type(e) for e in asked] == [RuntimeError]
 
 
+def test_a_stopped_services_forgets_its_manager_s_thread(services: Services) -> None:
+    assert services.cancel().join(DUE)
+    # A thread given its id later is no restart's factory
+    assert services._thread == []
+
+
 def test_spawn_s_arguments_win_over_the_class_s(
     services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
 ) -> None:

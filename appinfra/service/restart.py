@@ -58,7 +58,7 @@ class RestartPolicy:
         if self.delay == 0:
             return 0.0
         # Past its steps the delay grows no more; a power past the largest
-        # float is past any max_delay too
+        # float gives max_delay, exact unless delay is near the smallest float
         grown = min(restart, _steps(self)) - 1
         try:
             return min(self.delay * self.backoff**grown, self.max_delay)
