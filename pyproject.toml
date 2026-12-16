@@ -83,8 +83,9 @@ validation = [
 fastapi = [
     # Both are 0.x and break APIs in minor releases: capped one minor past the newest
     # tested version, raised after testing a newer one
-    # 0.142 first takes FastAPI(telemetry=...), which ApiConfig.telemetry sets
-    "fastapi>=0.142.0,<0.169",
+    # FastAPI takes telemetry= from 0.142: on an older one ApiConfig.telemetry must keep
+    # its default
+    "fastapi>=0.133.0,<0.169",
     "uvicorn[standard]>=0.23.0,<0.58",
 ]
 hotreload = [

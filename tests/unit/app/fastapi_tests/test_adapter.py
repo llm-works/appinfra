@@ -12,6 +12,7 @@ import pytest
 
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
+from appinfra.app.fastapi.errors import ConfigError
 from appinfra.app.fastapi.runtime.adapter import (
     CORSDefinition,
     ExceptionCallbackDefinition,
@@ -215,9 +216,10 @@ class TestFastAPIAdapter:
 
     @pytest.fixture
     def mock_fastapi(self):
-        """Mock FastAPI module."""
+        """Mock FastAPI module, one with native telemetry."""
         with (
             patch("appinfra.app.fastapi.runtime.adapter.FASTAPI_AVAILABLE", True),
+            patch("appinfra.app.fastapi.runtime.adapter.NATIVE_TELEMETRY", True),
             patch("appinfra.app.fastapi.runtime.adapter.FastAPI") as mock_fastapi,
             patch("appinfra.app.fastapi.runtime.adapter.CORSMiddleware") as mock_cors,
         ):
@@ -316,6 +318,23 @@ class TestFastAPIAdapter:
         FastAPIAdapter(config).build()
         _, kwargs = mock_fastapi["FastAPI"].call_args
         assert kwargs["telemetry"] == {"logs": True, "metrics": False}
+
+    def test_a_fastapi_without_telemetry_gets_no_telemetry_arg(self, mock_fastapi):
+        with patch("appinfra.app.fastapi.runtime.adapter.NATIVE_TELEMETRY", False):
+            FastAPIAdapter(ApiConfig()).build()
+        _, kwargs = mock_fastapi["FastAPI"].call_args
+        assert "telemetry" not in kwargs
+
+    def test_a_telemetry_option_on_a_fastapi_without_telemetry_is_refused(
+        self, mock_fastapi
+    ):
+        config = ApiConfig(telemetry={"tracing": False})
+        with (
+            patch("appinfra.app.fastapi.runtime.adapter.NATIVE_TELEMETRY", False),
+            pytest.raises(ConfigError, match="needs FastAPI 0.142"),
+        ):
+            FastAPIAdapter(config).build()
+        mock_fastapi["FastAPI"].assert_not_called()
 
     def test_build_adds_routes(self, mock_fastapi):
         """Test build adds routes to app."""

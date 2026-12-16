@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from ....runtime import Lazy
-from ..config.api import ApiConfig
+from ..config.api import TELEMETRY_DEFAULT, ApiConfig
+from ..errors import ConfigError
 from ..ratelimit.interface import RateLimiter
 
 if TYPE_CHECKING:
@@ -51,7 +52,10 @@ except ImportError:
 
 try:
     from fastapi.telemetry import TelemetryConfig
-except ImportError:  # no FastAPI, or one before 0.142, below the floor
+
+    NATIVE_TELEMETRY = True
+except ImportError:  # no FastAPI, or one before 0.142, which has no native telemetry
+    NATIVE_TELEMETRY = False
     TelemetryConfig = Any  # type: ignore[assignment,misc]
 
 
@@ -416,8 +420,7 @@ class FastAPIAdapter:
             redoc_url=self._config.redoc_url,
             openapi_url=self._config.openapi_url,
             lifespan=lifespan,
-            # The configured mapping as given: TelemetryConfig is a TypedDict
-            telemetry=cast(TelemetryConfig, self._config.telemetry),
+            **self._telemetry_arg(),
         )
 
         self._configure_ipc(app, ipc_channel)
@@ -430,6 +433,20 @@ class FastAPIAdapter:
         self._configure_routers(app)
 
         return app
+
+    def _telemetry_arg(self) -> dict[str, Any]:
+        """FastAPI's telemetry= argument, on a FastAPI that takes it."""
+        if NATIVE_TELEMETRY:
+            # The configured mapping as given: TelemetryConfig is a TypedDict
+            return {"telemetry": cast(TelemetryConfig, self._config.telemetry)}
+        if self._config.telemetry != TELEMETRY_DEFAULT:
+            import fastapi
+
+            raise ConfigError(
+                "ApiConfig.telemetry (api.telemetry in the config) needs FastAPI 0.142 "
+                f"or later, installed: {fastapi.__version__}"
+            )
+        return {}
 
     def _configure_ipc(self, app: FastAPI, ipc_channel: IPCChannel | None) -> None:
         """Configure IPC channel on the app."""

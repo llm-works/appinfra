@@ -101,8 +101,9 @@ For API stability guarantees and deprecation policy, see
 - A task spawned with `done=` is no longer detached: `wait()` and `await` return its outcome, which
   is also sent on the channel. A failure sent there is not logged.
 - `ApiConfig.telemetry` (the `api.telemetry` key of `etc/fastapi.yaml`) passes FastAPI's native
-  OpenTelemetry options, over appinfra's default of `logs` off. The `fastapi` extra requires
-  FastAPI 0.142 or later.
+  OpenTelemetry options, over appinfra's default of `logs` off. They need FastAPI 0.142 or
+  later: on an older FastAPI, a `telemetry` other than the default raises `ConfigError` when the
+  app is built.
 - `make check` runs examples with the project's pytest `filterwarnings` ignores applied: a warning
   the test suite ignores does not fail an example.
 - The FastAPI `Server`'s `start_subprocess()`, `start()` in subprocess mode, and `stop()` raise

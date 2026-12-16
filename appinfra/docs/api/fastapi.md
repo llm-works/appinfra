@@ -818,7 +818,9 @@ config = ApiConfig(
 `telemetry` is passed to `FastAPI(telemetry=...)`: `tracing`, `metrics`, `logs` and
 `operation_spans` switch FastAPI's own spans, metrics and log records. A mapping given goes over
 appinfra's default, `logs` off: on opentelemetry-api 1.46 FastAPI's log records fail every request
-with `TypeError`. An option neither names keeps FastAPI's default.
+with `TypeError`. An option neither names keeps FastAPI's default. FastAPI before 0.142 has no
+native telemetry: there, a `telemetry` other than appinfra's default raises `ConfigError` when
+the app is built.
 
 ### UvicornConfig
 
