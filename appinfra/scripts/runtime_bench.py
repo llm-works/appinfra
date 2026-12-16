@@ -145,7 +145,7 @@ _LINK_NOTES = [
     ("sender", "what one value costs the thread that sends it"),
     ("delivered", "values the other process had taken, per second"),
     ("Chan.send()", "a round trip per value: its sender column is one"),
-    ("least", "a pickled ping-pong over a socket pair, both ends blocking"),
+    ("least", "a pickled ping-pong over a socket pair, no event loop at either end"),
 ]
 # The columns of each table, in the order printed, as (kind, head): tasks,
 # then services, each slowest first

@@ -68,8 +68,9 @@ def test_an_aborted_queue_stream_lets_its_process_exit() -> None:
 
 
 def hang(sock: socket.socket) -> None:
-    """In the child: hold the socket, answer nothing, end only when killed."""
-    threading.Event().wait()
+    """In the child: hold the socket and answer nothing, for far longer than
+    the patched DUE; without the bound, the parent's read then fails."""
+    threading.Event().wait(10.0)
 
 
 def test_a_child_that_does_not_answer_times_out_and_is_reaped(

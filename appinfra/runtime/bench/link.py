@@ -179,8 +179,8 @@ def echo(sock: socket.socket) -> None:
 
 def _socket_round_trip(count: int, value: bytes) -> float:
     """Seconds per round trip, over *count*: *value* pickled to a child over a
-    socket pair, both ends blocking, and its answer read; TimeoutError if
-    the child does not answer within DUE."""
+    socket pair, its answer read; the child's end blocking, this one with a
+    timeout of DUE: TimeoutError if the child does not answer within it."""
     near, far = socket.socketpair()
     near.settimeout(DUE)  # a child that does not answer: TimeoutError
     with near:
