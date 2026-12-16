@@ -658,7 +658,8 @@ Memory: each reply Chan holds up to `reply_capacity` values, and keeps those its
 after the route stops, until the main process lets go of the reply Chan. The bound is
 `reply_capacity` values per request in flight (at most `max_pending`) and per reply Chan the main
 process still holds; dropping a reply Chan once its stream is over, or once a `send()` raised
-`ClosedError`, frees its values.
+`ClosedError`, frees its values. With `reply_capacity=None` a reply Chan has no bound: it holds
+what the main process posts and its route has not read.
 
 Values the main process sends or posts on a reply Chan before it closes the reply Chan reach the
 route before the close, so the stream ends after its last value.
