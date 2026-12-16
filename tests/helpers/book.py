@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 from appinfra.runtime import Promise, Target, TaskDone
@@ -71,8 +73,8 @@ def told(
     restart: RestartPolicy | None = None,
 ) -> Spawned:
     """The Spawned of *run*, a stub service's, spawned with *restart*."""
-    service = MagicMock(spec=Service)
-    service.name = name
+    # A plain stub: a spec'd MagicMock costs ~90 us, and the stop bench makes 20,000
+    service = cast(Service, SimpleNamespace(name=name))
     launch = Launch(service, Target.LOCAL, restart)
     return Spawned(task_id, name, depends_on, run.go, run.ready, launch)
 
