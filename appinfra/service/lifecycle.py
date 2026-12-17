@@ -11,8 +11,8 @@ import contextlib
 from collections.abc import Iterator
 from typing import Any
 
-from ..runtime import Chan, ChanClosedError, StoppedError, this_task
-from .base import AsyncService, Service
+from ..runtime import Chan, ChanClosedError, StoppedError, sync_lane, this_task
+from .base import Service
 from .errors import SetupError
 from .messages import Message, Readiness, Ready, Started, Stopped
 
@@ -21,47 +21,30 @@ from .messages import Message, Readiness, Ready, Started, Stopped
 Handoff = list[Readiness]
 
 
-def run_sync(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
-    """The lifecycle on a thread; returns what run() returned."""
+async def run(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
+    """The lifecycle, its steps called as the service's kind needs; returns
+    what run() returned."""
     _begin(service, ready, inbox)
+    me = this_task()
     try:
         with _setting_up(service):
-            service.setup()
+            await me.call(service.setup)
         try:
             _started(service)
-            return service.run()
+            return await me.call(service.run)
         finally:
             with _finalizing(service):
-                service.finalize()
+                await me.call(service.finalize, uninterrupted=True)
     finally:
         _tell_if_stopped(service, inbox)
 
 
-async def run_async(service: AsyncService, ready: Handoff, inbox: Chan[Message]) -> Any:
-    """The lifecycle on an event loop; returns what run() returned."""
-    _begin(service, ready, inbox)
-    try:
-        with _setting_up(service):
-            await service.setup()
-        try:
-            _started(service)
-            return await service.run()
-        finally:
-            await _finalize_async(service)
-    finally:
-        _tell_if_stopped(service, inbox)
-
-
-async def _finalize_async(service: AsyncService) -> None:
-    """finalize() run to its end; a stop meanwhile is raised once it has ended."""
-    finalize = asyncio.ensure_future(service.finalize())
-    try:
-        with _finalizing(service):
-            await asyncio.shield(finalize)
-    except asyncio.CancelledError:
-        with _finalizing(service):
-            await finalize  # the runtime cancels a task once: not cut short
-        raise
+@sync_lane
+async def run_on_sync_lane(
+    service: Service, ready: Handoff, inbox: Chan[Message]
+) -> Any:
+    """run(), for a sync service: on a Scheduler, it holds a sync slot."""
+    return await run(service, ready, inbox)
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:

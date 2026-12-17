@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""this_task().call(): a callable of either kind, called as part of the task
+that awaits it."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import AsyncIterator, Iterator
+from typing import Any
+
+import pytest
+
+from appinfra.log import LogConfig, LoggerFactory
+from appinfra.runtime import Runtime, StoppedError, Target, this_task
+from tests.helpers.runtime import local_config
+
+DUE = 30.0
+
+
+# Module level: an ISOLATED task's call is pickled
+def _on_main_thread(barrier: threading.Barrier | None = None) -> bool:
+    if barrier is not None:
+        barrier.wait(DUE)  # both calls at once, or broken at the deadline
+    return threading.current_thread() is threading.main_thread()
+
+
+async def _calls_on_main() -> bool:
+    me = this_task()
+    first = await me.call(_on_main_thread)
+    return first and await me.call(_on_main_thread)
+
+
+async def _spawned_calls_elsewhere() -> tuple[bool, bool]:
+    other = this_task().spawn(_calls_on_main, target=Target.LOCAL)
+    return await this_task().call(_on_main_thread), await other
+
+
+async def _concurrent_calls() -> list[bool]:
+    barrier = threading.Barrier(2)
+    call = this_task().call
+    return sorted(
+        await asyncio.gather(
+            call(_on_main_thread, barrier), call(_on_main_thread, barrier)
+        )
+    )
+
+
+def _runtime(**config: Any) -> Iterator[Runtime]:
+    runtime = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="warning")),
+        local_config(**config),
+    )
+    runtime.start()
+    yield runtime
+    runtime.shutdown(timeout=DUE)
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    """A runtime."""
+    yield from _runtime()
+
+
+@pytest.fixture
+def rt_quick_kill() -> Iterator[Runtime]:
+    """A runtime that declares a task lost as soon as its kill finds it running."""
+    yield from _runtime(kill_timeout=0)
+
+
+def test_an_async_function_is_awaited_in_the_calling_task(rt: Runtime) -> None:
+    async def inner() -> asyncio.Task[Any] | None:
+        return asyncio.current_task()
+
+    async def outer() -> bool:
+        return await this_task().call(inner) is asyncio.current_task()
+
+    assert rt.spawn(outer).wait(DUE) is True
+
+
+def test_a_sync_function_runs_on_a_thread_as_the_calling_task(rt: Runtime) -> None:
+    def inner(x: int) -> tuple[int, int, Any, Any]:
+        me = this_task()
+        return x, threading.get_ident(), me.id, me.stop
+
+    async def outer() -> bool:
+        me = this_task()
+        x, ident, task_id, stop = await me.call(inner, 7)
+        return (
+            x == 7
+            and ident != threading.get_ident()
+            and task_id == me.id
+            and stop is me.stop
+        )
+
+    assert rt.spawn(outer).wait(DUE) is True
+
+
+def test_an_idle_call_thread_takes_the_next_call(rt: Runtime) -> None:
+    async def outer() -> bool:
+        me = this_task()
+        first = await me.call(threading.get_ident)
+        return first == await me.call(threading.get_ident)
+
+    assert rt.spawn(outer).wait(DUE) is True
+
+
+def test_a_sync_error_is_raised_in_the_caller(rt: Runtime) -> None:
+    def fails() -> None:
+        raise ValueError("boom")
+
+    async def outer() -> None:
+        await this_task().call(fails)
+
+    with pytest.raises(ValueError, match="boom"):
+        rt.spawn(outer).wait(DUE)
+
+
+def test_a_cancel_waits_for_the_sync_function_and_lands_at_the_next_await(
+    rt: Runtime,
+) -> None:
+    """The function sees the stop and returns; the call returns its value,
+    and the cancel is raised at the next await: the task ends stopped."""
+    entered = threading.Event()
+    seen: list[str] = []
+
+    def inner() -> str:
+        entered.set()
+        assert this_task().stop.wait(DUE)
+        return "value"
+
+    async def outer() -> None:
+        seen.append(await this_task().call(inner))
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            seen.append("cancelled at the next await")
+            raise
+        seen.append("not cancelled")
+
+    task = rt.spawn(outer)
+    assert entered.wait(DUE)
+    task.cancel()
+    with pytest.raises(StoppedError):
+        task.wait(DUE)
+    assert seen == ["value", "cancelled at the next await"]
+
+
+def test_a_cancel_asked_again_keeps_the_cancelling_count(rt: Runtime) -> None:
+    """One cancel during the call: one cancel asked for after it, so
+    asyncio.timeout() and TaskGroup still tell whose it was."""
+
+    async def outer() -> tuple[str, int, str]:
+        task = asyncio.current_task()
+        assert task is not None
+        loop = asyncio.get_running_loop()
+        released = threading.Event()
+
+        def inner() -> str:
+            # In this order on the loop: the cancel lands in the call's wait
+            loop.call_soon_threadsafe(task.cancel)
+            loop.call_soon_threadsafe(released.set)
+            assert released.wait(DUE)
+            return "value"
+
+        value = await this_task().call(inner)
+        count = task.cancelling()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            task.uncancel()
+            return value, count, "cancelled"
+        return value, count, "not cancelled"
+
+    assert rt.spawn(outer).wait(DUE) == ("value", 1, "cancelled")
+
+
+def test_a_kill_loses_the_task_while_its_sync_call_runs(
+    rt_quick_kill: Runtime,
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def deaf() -> None:
+        entered.set()
+        release.wait()
+
+    async def outer() -> None:
+        await this_task().call(deaf)
+
+    task = rt_quick_kill.spawn(outer)
+    assert entered.wait(DUE)
+    try:
+        task.kill()
+        assert task.join(DUE)
+        assert task.lost
+    finally:
+        release.set()
+
+
+def test_a_cancel_asked_for_before_the_call_is_not_lost_in_it(rt: Runtime) -> None:
+    """Delivered at the call's first await, it is asked for again after."""
+
+    async def outer() -> tuple[str, int, str]:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        value = await this_task().call(str, "value")
+        count = task.cancelling()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            task.uncancel()
+            return value, count, "cancelled"
+        return value, count, "not cancelled"
+
+    assert rt.spawn(outer).wait(DUE) == ("value", 1, "cancelled")
+
+
+def test_uninterrupted_runs_an_async_function_through_a_cancel(rt: Runtime) -> None:
+    entered = threading.Event()
+    seen: list[str] = []
+
+    async def inner() -> None:
+        entered.set()
+        assert await this_task().stop.stopped(DUE)
+        await asyncio.sleep(0)  # an await after the stop: not interrupted
+        seen.append("ended")
+
+    async def outer() -> None:
+        await this_task().call(inner, uninterrupted=True)
+        seen.append("returned")
+        await asyncio.sleep(0)
+        seen.append("not cancelled")
+
+    task = rt.spawn(outer)
+    assert entered.wait(DUE)
+    task.cancel()
+    with pytest.raises(StoppedError):
+        task.wait(DUE)
+    assert seen == ["ended", "returned"]
+
+
+def test_an_async_generator_function_is_refused(rt: Runtime) -> None:
+    async def gen() -> AsyncIterator[int]:
+        yield 1
+
+    async def outer() -> None:
+        await this_task().call(gen)
+
+    with pytest.raises(TypeError, match="async generator"):
+        rt.spawn(outer).wait(DUE)
+
+
+class TestInAProcessOfItsOwn:
+    def test_its_sync_calls_run_on_the_main_thread(self, rt: Runtime) -> None:
+        assert rt.spawn(_calls_on_main, target=Target.ISOLATED).wait(DUE) is True
+
+    def test_a_task_it_spawns_does_not_get_the_main_thread(self, rt: Runtime) -> None:
+        task = rt.spawn(_spawned_calls_elsewhere, target=Target.ISOLATED)
+        assert task.wait(DUE) == (True, False)
+
+    def test_a_call_while_the_main_thread_is_busy_runs_elsewhere(
+        self, rt: Runtime
+    ) -> None:
+        task = rt.spawn(_concurrent_calls, target=Target.ISOLATED)
+        assert task.wait(DUE) == [False, True]

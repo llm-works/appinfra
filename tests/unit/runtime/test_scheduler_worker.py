@@ -18,7 +18,7 @@ import pytest
 
 from appinfra.runtime import StoppedError, StopSignal, TaskDone, TaskLostError
 from appinfra.runtime.chan.chan import pickled
-from appinfra.runtime.core.args import _async_callable
+from appinfra.runtime.core.callables import _async_callable
 from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
     CANCEL,

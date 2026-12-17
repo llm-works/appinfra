@@ -28,7 +28,8 @@ from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
 from ..relay import Relay
 from ..scope import Scope
-from .args import _makes_coroutine
+from .callables import _makes_coroutine
+from .calls import Home, _home
 from .child import Asker, _asking_as
 from .cross import (
     Answer,
@@ -473,9 +474,17 @@ def _on_loop(
     spawner: _ChildSpawner, derive_lg: str | None, fn: Callable[..., Any], *args: Any
 ) -> Any:
     """In the child, as its call: run the async function *fn*(*args*) as a task
-    on the child's own loop, under this task's id, and end as it does."""
+    on the child's own loop, under this task's id, and end as it does. This,
+    the main thread, serves that task's sync calls meanwhile."""
     me = this_task()
-    task = spawner.spawn_own(me.id, fn, *args, name=me.name, derive_lg=derive_lg)
+    home = Home(me.id)
+    token = _home.set(home)  # copied by the task made next, its context made
+    try:
+        task = spawner.spawn_own(me.id, fn, *args, name=me.name, derive_lg=derive_lg)
+    finally:
+        _home.reset(token)
+    task._on_end(lambda _: home.close())
+    home.serve()
     return task.wait()
 
 

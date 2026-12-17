@@ -215,9 +215,9 @@ def test_one_not_ready_within_the_start_timeout_is_stopped(
         task.wait_ready(DUE)
     hold.send(None, timeout=DUE)
     assert task.join(DUE)
-    # Its run returns on the stop; a stop before it began ends the task stopped
-    ran = "run" in seen
-    assert task.state is (TaskState.SUCCEEDED if ran else TaskState.STOPPED)
+    # Stopped for its timeout: its run, if it began, returns on the stop, and
+    # the stop ends the task either way
+    assert task.state is TaskState.STOPPED
     with pytest.raises(NotReadyError):  # its timeout, or its end: as the manager knows
         task.wait_ready(DUE)
     assert services.cancel().join(DUE)

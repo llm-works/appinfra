@@ -56,7 +56,7 @@ from .scheduler import Config as SchedulerConfig
 from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
-from .scheduler import Scheduler, WorkerLoad
+from .scheduler import Scheduler, WorkerLoad, sync_lane
 from .scope import Scope
 
 __all__ = [
@@ -102,6 +102,7 @@ __all__ = [
     "aselect",
     "process_context",
     "select",
+    "sync_lane",
     "this_task",
     "uninterrupted",
 ]

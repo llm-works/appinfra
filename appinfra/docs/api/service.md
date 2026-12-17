@@ -101,7 +101,7 @@ it). The manager runs, as one task:
    `SetupError` caused by what was raised. `finalize()` does not follow a failed `setup()`: undo
    partial work in it
 2. `run()`: the service's work. What it returns is the task's result; what it raises, the task's
-   error
+   error. A run that was stopped ends the task stopped, of either kind, whatever it returned
 3. `finalize()`: once `setup()` has returned, after `run()` however it ended, or in its place if
    the service was stopped before it began. A raise from it is logged as a warning, and the run's
    outcome stands
@@ -200,7 +200,8 @@ db:  told as api ends  share all that is left
 ```
 
 A kill is `Task.kill()` (see the runtime's [Stopping](runtime.md#stopping)): a service on a
-thread that ignores its stop cannot be ended, and its task is lost, with a warning. Within the
+thread that ignores its stop cannot be ended, and its task is lost the runtime's `kill_timeout`
+after the kill, with a warning. Within the
 stop timeout, the manager also stops what is left: a spawn it had not taken yet, and tasks the
 services spawned through `this_task()`.
 
@@ -257,7 +258,7 @@ services.spawn(Indexer(lg), target=Target.ISOLATED)
 |----------|----------------|
 | `SCHED` (default) | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
 | `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
-| `ISOLATED` | in a child process of its own, which ends with it |
+| `ISOLATED` | in a child process of its own, which ends with it: a `Service` on its main thread, where it can install signal handlers |
 
 On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
 task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an

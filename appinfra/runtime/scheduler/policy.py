@@ -8,12 +8,18 @@ queues and the workers; subclass Policy to change any of them."""
 from __future__ import annotations
 
 import enum
+import inspect
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
-from ..core.args import _async_callable
+from ..core.callables import _async_callable
+from ..core.uninterrupted import _described, _mark, _marked
+
+F = TypeVar("F", bound=Callable[..., Coroutine[Any, Any, Any]])
+
+_MARK = "_appinfra_sync_lane"
 
 
 class Lane(enum.Enum):
@@ -21,6 +27,23 @@ class Lane(enum.Enum):
 
     SYNC = "sync"  # a plain function: holds a thread, and a core while it computes
     ASYNC = "async"  # a coroutine function: yields while it waits
+
+
+def sync_lane(fn: F) -> F:
+    """Mark the async function *fn* as sync work: on a Scheduler, its task
+    takes the sync lane, and holds a sync slot for its whole run.
+
+    For an async function that does its work in sync calls, through
+    ``this_task().call()``. *fn* is returned as it is; a callable made from it
+    is not marked.
+    """
+    if not inspect.iscoroutinefunction(fn):
+        raise TypeError(
+            f"@sync_lane is for an async function, not {_described(fn)}: "
+            "any other takes the sync lane already"
+        )
+    _mark(fn, _MARK)
+    return fn
 
 
 @dataclass(frozen=True)
@@ -148,8 +171,11 @@ class Policy:
                 raise TypeError(f"{name} must be seconds, not {value!r}")
 
     def lane(self, fn: Callable[..., Any]) -> Lane:
-        """The lane a task calling *fn* takes: async for a coroutine function."""
-        return Lane.ASYNC if _async_callable(fn) else Lane.SYNC
+        """The lane a task calling *fn* takes: async for a coroutine function,
+        unless marked @sync_lane."""
+        if _async_callable(fn) and not _marked(fn, _MARK):
+            return Lane.ASYNC
+        return Lane.SYNC
 
     def slots(self) -> dict[Lane, int]:
         """The slots each worker started from now on has, per lane."""

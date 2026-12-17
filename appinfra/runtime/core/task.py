@@ -26,6 +26,7 @@ from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
+from . import calls
 from .gate import ungated
 
 
@@ -141,6 +142,23 @@ class TaskContext:
                 target=target,
                 derive_lg=derive_lg,
             )
+
+    async def call(
+        self, fn: Callable[..., Any], *args: Any, uninterrupted: bool = False
+    ) -> Any:
+        """Call *fn*(*args*) as part of this task, from its loop, and return
+        what it returns.
+
+        An async *fn* is awaited here; with *uninterrupted* it runs to its end
+        through a cancel. A sync *fn* runs on a thread, where this_task() and
+        its stop are this task's, and runs to its end: a cancel sets the stop.
+        A cancel that came while *fn* ran to its end is raised at this task's
+        next await, after its outcome is returned.
+
+        Raises:
+            TypeError: If *fn* is an async generator function.
+        """
+        return await calls.call(self.id, fn, args, uninterrupted)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if

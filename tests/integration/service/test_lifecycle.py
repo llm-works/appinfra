@@ -16,6 +16,7 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    StoppedError,
     TaskKind,
     TaskState,
 )
@@ -56,7 +57,10 @@ def test_a_service_runs_until_stopped_then_finalizes(
     assert recv_all(steps, 2) == ["setup", "run"]
     assert task.name == "svc" and task.state is TaskState.RUNNING
     task.cancel()
-    assert task.wait(DUE) == 7
+    # Its run returns on the stop, and the stop ends the task, as it ends an
+    # async service's
+    with pytest.raises(StoppedError):
+        task.wait(DUE)
     assert steps.recv(timeout=DUE) == "finalize"
 
 

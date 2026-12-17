@@ -19,13 +19,8 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled, pickled
 from ..chan.codec import MAX_CALL
 from ..chan.link import describe
-from ..core.args import (
-    _async_callable,
-    _check_has_result,
-    _lg_suffix,
-    _task_name,
-    _task_target,
-)
+from ..core.args import _lg_suffix, _task_name, _task_target
+from ..core.callables import _async_callable, _check_has_result
 from ..core.runtime import Runtime
 from ..core.sent import InScope
 from ..core.task import Spawner, Target, Task, TaskDone, TaskKind

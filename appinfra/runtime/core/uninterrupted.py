@@ -32,23 +32,34 @@ def uninterrupted(fn: F) -> F:
             f"@uninterrupted is for an async function, not {_described(fn)}: "
             "nothing interrupts any other"
         )
-    setattr(fn, _MARK, weakref.ref(fn))
+    _mark(fn, _MARK)
     return fn
 
 
 def is_uninterrupted(fn: Callable[..., Any]) -> bool:
     """True if *fn* is marked @uninterrupted: the function, a method bound to
     it, or an object whose __call__ is marked."""
+    return _marked(fn, _MARK)
+
+
+def _marked(fn: Callable[..., Any], name: str) -> bool:
+    """True if *fn* carries the mark *name*: the function, a method bound to
+    it, or an object whose __call__ carries it."""
     # A classmethod __call__ is a method bound to the class
     call = getattr(type(fn), "__call__", None)
-    return _own_mark(getattr(fn, "__func__", fn)) or _own_mark(
-        getattr(call, "__func__", call)
+    return _own_mark(getattr(fn, "__func__", fn), name) or _own_mark(
+        getattr(call, "__func__", call), name
     )
 
 
-def _own_mark(fn: object) -> bool:
-    """True if *fn* carries the mark, and the mark is its own."""
-    mark = getattr(fn, _MARK, None)
+def _mark(fn: Callable[..., Any], name: str) -> None:
+    """Set the mark *name* on *fn*, naming *fn*."""
+    setattr(fn, name, weakref.ref(fn))
+
+
+def _own_mark(fn: object, name: str) -> bool:
+    """True if *fn* carries the mark *name*, and the mark is its own."""
+    mark = getattr(fn, name, None)
     return isinstance(mark, weakref.ref) and mark() is fn
 
 

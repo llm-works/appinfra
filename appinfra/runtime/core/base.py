@@ -22,13 +22,8 @@ from ..chan.waiter import StopLike, check_off_io
 from ..config import Config
 from ..errors import NotRunningError
 from ..relay import ThreadRelay
-from .args import (
-    _check_has_result,
-    _lg_suffix,
-    _makes_coroutine,
-    _task_name,
-    _task_target,
-)
+from .args import _lg_suffix, _task_name, _task_target
+from .callables import _check_has_result, _makes_coroutine
 from .delivery import Delivery
 from .ending import Ending
 from .gate import run_gates, take_gates

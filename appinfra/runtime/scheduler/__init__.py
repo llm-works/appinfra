@@ -5,7 +5,7 @@
 where each goes and how many workers run."""
 
 from .config import Config
-from .policy import Lane, Load, Policy, WorkerLoad
+from .policy import Lane, Load, Policy, WorkerLoad, sync_lane
 from .scheduler import Scheduler
 
 __all__ = [
@@ -15,4 +15,5 @@ __all__ = [
     "Policy",
     "Scheduler",
     "WorkerLoad",
+    "sync_lane",
 ]

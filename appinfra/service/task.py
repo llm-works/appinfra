@@ -18,7 +18,7 @@ from ..runtime import (
 )
 from .base import AsyncService, Service
 from .errors import NotReadyError, StartTimeoutError
-from .lifecycle import run_async, run_sync
+from .lifecycle import run, run_on_sync_lane
 from .messages import READY, Message, Readiness
 
 
@@ -98,7 +98,8 @@ def spawn(
     done: Chan[TaskDone],
 ) -> ServiceTask:
     """Spawn *service*'s task through *gate*, with *ready* its readiness."""
-    job = run_async if isinstance(service, AsyncService) else run_sync
+    # The same lifecycle either way; a sync service is placed as sync work
+    job = run if isinstance(service, AsyncService) else run_on_sync_lane
     call = (job, service, [ready], inbox)
     task = gate.spawn(*call, name=service.name, target=target, done=done)
     assert isinstance(task, ServiceTask), "spawned in a Scope of ServiceTask"
