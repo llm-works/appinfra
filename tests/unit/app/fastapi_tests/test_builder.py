@@ -356,6 +356,14 @@ class TestSubprocessConfigurer:
 
         assert builder._api.ipc.response_timeout == 30.0
 
+    def test_start_timeout(self, mock_lg):
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.subprocess.with_start_timeout(7.0).done()
+
+        assert builder._api.start_timeout == 7.0
+
     def test_max_pending(self, mock_lg):
         """Test max pending configuration."""
         from appinfra.app.fastapi.builder.server import ServerBuilder

@@ -22,7 +22,7 @@ from appinfra.app.fastapi import ServerBuilder
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import CallbackError, ConfigError
 from appinfra.app.fastapi.ratelimit.middleware import RateLimitMiddleware
-from appinfra.app.fastapi.runtime.app import build_app
+from appinfra.app.fastapi.runtime.app import Child, build_app
 from appinfra.app.fastapi.runtime.ipc import IPCChannel
 from appinfra.runtime import Chan, Lazy
 
@@ -64,7 +64,9 @@ def _builder() -> ServerBuilder:
 
 
 def _built(builder: ServerBuilder, ipc: Any = None, lg: Any = None) -> FastAPI:
-    return build_app(builder._api, builder._steps, ipc, lg)
+    """Built as in the subprocess when given *ipc* or *lg*."""
+    child = None if ipc is None and lg is None else Child(ipc, lg or MagicMock())
+    return build_app(builder._api, builder._steps, child)
 
 
 async def _get(app: FastAPI, path: str) -> httpx.Response:
@@ -308,6 +310,22 @@ class TestLifespan:
             async with app.router.lifespan_context(app):
                 pass
 
+    @pytest.mark.asyncio
+    async def test_a_failed_shutdown_is_logged(self):
+        """uvicorn's own report of it reaches no appinfra log."""
+        error = OSError("gone")
+
+        async def close(app: Any) -> None:
+            raise error
+
+        lg = MagicMock()
+        app = _built(_builder().with_on_shutdown(close), lg=lg)
+
+        with pytest.raises(CallbackError):
+            async with app.router.lifespan_context(app):
+                pass
+        assert lg.error.call_args.kwargs["extra"]["exception"] is error
+
 
 class TestRequestCallbacks:
     @pytest.mark.asyncio
@@ -374,6 +392,23 @@ class TestRequestCallbacks:
 
         with pytest.raises(RuntimeError, match=f"{kind.title()} callback 'cb' failed"):
             await _get(_built(builder), "/x")
+
+    @pytest.mark.asyncio
+    async def test_a_failed_exception_callback_is_logged(self):
+        error = OSError("broken")
+
+        async def broken(request: Any, exc: Exception) -> None:
+            raise error
+
+        async def fails() -> None:
+            raise ValueError("no")
+
+        lg = MagicMock()
+        builder = _builder().with_on_exception(broken).routes.with_route("/x", fails)
+
+        with pytest.raises(CallbackError):
+            await _get(_built(builder.done(), lg=lg), "/x")
+        assert lg.error.call_args.kwargs["extra"]["exception"] is error
 
     @pytest.mark.asyncio
     async def test_a_response_callback_returning_none_is_refused(self):

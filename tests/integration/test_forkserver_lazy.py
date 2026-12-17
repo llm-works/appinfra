@@ -57,21 +57,47 @@ def _build_startup(_cfg: Any = None) -> Any:
     return on_startup
 
 
-def _server(handler: Any, startup: Any = None) -> Any:
+async def _ok() -> dict[str, bool]:
+    return {"ok": True}
+
+
+def _server(
+    handler: Any, startup: Any = None, on_error: Any = None, restarts: bool = False
+) -> Any:
+    """*on_error* handles ValueError; *restarts* keeps the default restarts,
+    with no delay, else none."""
     from appinfra.app.fastapi import ServerBuilder
     from appinfra.log import Logger
 
     builder = ServerBuilder(Logger("test-lazy"), "test-lazy").with_host("127.0.0.1")
     builder.with_port(0).routes.with_route("/health", handler)
+    if on_error is not None:
+        builder.routes.with_exception_handler(ValueError, on_error)
     if startup is not None:
         builder.with_on_startup(startup)
-    return builder.subprocess.with_ipc().with_auto_restart(False).done().build()
+    facet = builder.subprocess.with_ipc()
+    if restarts:
+        facet.with_restart_delay(0.0)
+    else:
+        facet.with_auto_restart(False)
+    return facet.done().build()
 
 
-def test_a_nested_closure_fails_the_start_at_once() -> None:
-    server = _server(_nested())
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"handler": _nested()},
+        {"handler": _ok, "on_error": _nested(), "restarts": True},
+    ],
+    ids=["route", "exception-handler-restarted"],
+)
+def test_a_nested_closure_fails_the_start_at_once(kwargs: dict[str, Any]) -> None:
+    """With StartError, a restart due included."""
+    from appinfra.app.fastapi.errors import StartError
 
-    with pytest.raises(Exception, match="local"):
+    server = _server(**kwargs)
+
+    with pytest.raises(StartError, match="local"):
         server.start_subprocess()
 
     assert not server.is_running

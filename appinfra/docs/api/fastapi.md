@@ -189,6 +189,8 @@ server = (
     .with_auto_restart(True)
     .with_restart_delay(2.0)
     .with_max_restarts(10)
+    # Seconds each run has to serve, else it counts as a failure
+    .with_start_timeout(60.0)
     # Log isolation
     .with_log_file("/var/log/api.log")
     # IPC tuning
@@ -335,9 +337,6 @@ async def lifespan(app):
 server = ServerBuilder(lg, "myapi").with_lifespan(lifespan).build()
 ```
 
-**Note:** Using both `with_lifespan()` and startup/shutdown callbacks raises `ConfigError` at build
-time. Choose one approach: either use a lifespan context manager or individual callbacks.
-
 #### Request/Response Callbacks
 
 Run callbacks on every request:
@@ -388,7 +387,8 @@ or other values injected by your middleware.
 A callback that fails raises `CallbackError`, a `RuntimeError` naming the callback, with the
 failure as its cause. Startup and shutdown callbacks combine with `with_lifespan()`: startup
 callbacks run inside the lifespan (`after_lifespan=False`: before it), shutdown callbacks after it,
-even when a startup callback failed.
+even when a startup callback inside it failed. One registered with `after_lifespan=False` that
+fails ends the startup before the lifespan enters: no shutdown callback runs.
 
 ### Logger Access in Subprocess Mode
 
@@ -577,7 +577,8 @@ The server subprocess exits when:
 
 - `server.stop()` stops the subprocess's task. A subprocess still running after `timeout`
   (default 5s) gets SIGKILL; `stop()` waits up to the runtime's `kill_timeout` (default 1s) more for
-  it to exit, and raises `TimeoutError` if it has not.
+  it to exit, and raises `TimeoutError` if it has not. It can take up to 1s more to stop the
+  server's follower of its runs.
 - The parent process exits, including by SIGKILL. The subprocess checks for this every 0.1s, so an
   orphaned server releases its port instead of running on.
 - It receives SIGTERM or SIGINT (uvicorn's own signal handling). After SIGINT it ends cleanly and
@@ -870,6 +871,7 @@ config = ApiConfig(
     auto_restart=True,  # Restart on crash
     restart_delay=1.0,  # Delay before restart
     max_restarts=5,  # Max restarts (0=unlimited)
+    start_timeout=30.0,  # Seconds each run has to serve
     # Nested configs
     uvicorn=UvicornConfig(...),
     ipc=IPCConfig(...),  # None = direct mode

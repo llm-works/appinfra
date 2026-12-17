@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 from ....log import Logger
 from ....runtime import (
@@ -30,9 +30,6 @@ from ..errors import StartError, StartTimeoutError
 from .app import Step, build_app
 from .child import Uvicorn, check_config
 from .inbox import Inbox, KeyOf, Serial
-
-# Seconds each run of the subprocess has to serve
-START_TIMEOUT = 30.0
 
 # Seconds the follower of the runs is given to end once no run follows
 FOLLOWER_GRACE = 1.0
@@ -347,8 +344,8 @@ class Server:
             StartError: If it ended before it served, or stop() came first.
             StartTimeoutError: If it did not serve in time.
         """
-        name = self.subprocess_name
-        services = Services.start(rt, ServicesConfig(start_timeout=START_TIMEOUT))
+        name, timeout = self.subprocess_name, self._config.start_timeout
+        services = Services.start(rt, ServicesConfig(start_timeout=timeout))
         # Set before stop() reads it, read after it is set: a stop() from
         # another thread during the start is seen on one side or both
         self._services = services
@@ -359,27 +356,34 @@ class Server:
         service = Uvicorn(
             name, self._steps, self._config, self._requests, self._ports, start
         )
+        run: ServiceTask | None = None
         try:
-            self._run = services.spawn(service, restart=self._policy())
-            self._run.wait_ready(START_TIMEOUT, stop=_current_stop())
-        except TimeoutError:  # the service's StartTimeoutError too
-            why = f"{name}: not serving after {START_TIMEOUT}s"
-            raise StartTimeoutError(why) from None
-        except (NotReadyError, RuntimeError) as e:  # ended, or stop() came first
-            if self._stop_asked:
-                raise StartError(f"{name}: stopped while starting") from None
-            # A run that ended unready carries why as its cause
-            cause = e.__cause__ or e
-            raise StartError(f"{name}: ended before it served: {cause}") from e
+            run = self._run = services.spawn(service, restart=self._policy())
+            run.wait_ready(timeout, stop=_current_stop())
+        except (TimeoutError, NotReadyError, RuntimeError) as e:
+            if run is not None:  # its requests, from its startup: no follower yet
+                self._end_run(start, run)
+            self._raise_start_error(e, name)
         follow = f"{name}-runs"
         self._follower = rt.spawn(
             self._follow, services, start, self._run, name=follow, target=Target.LOCAL
         )
 
+    def _raise_start_error(self, e: Exception, name: str) -> NoReturn:
+        """Raise what *e*, from the first run's start, means for the server."""
+        if isinstance(e, TimeoutError):  # the service's StartTimeoutError too
+            why = f"{name}: not serving after {self._config.start_timeout}s"
+            raise StartTimeoutError(why) from None
+        if self._stop_asked:
+            raise StartError(f"{name}: stopped while starting") from None
+        # A run that ended unready carries why as its cause
+        cause = e.__cause__ or e
+        raise StartError(f"{name}: ended before it served: {cause}") from e
+
     def _follow(self, services: Services, start: int, run: ServiceTask) -> None:
         """Keep the current run of start *start* in view, ending each one's
-        requests as it ends, until no run follows *run*; raise the last one's
-        failure once no restart was left."""
+        requests as it ends, until no run follows *run*, then end *services*;
+        raise the last one's failure once no restart was left."""
         stop = this_task().stop
         try:
             while True:
@@ -388,6 +392,7 @@ class Server:
                 self._end_run(start, run)
                 after = services.current(self.subprocess_name, after=run, stop=stop)
                 if after is None:
+                    services.cancel()  # no stop() may come before a new start
                     break
                 run = after
         except StoppedError:
@@ -418,8 +423,9 @@ class Server:
 
         Stops the subprocess and waits up to ``timeout`` for it to exit; one
         still running then is killed, and waited for up to the runtime's
-        kill_timeout more. A runtime of the server's own is stopped too; a
-        given one keeps running.
+        kill_timeout more, and up to a second more for the server's follower
+        of its runs. A runtime of the server's own is stopped too; a given
+        one keeps running.
 
         Args:
             timeout: Seconds to wait for graceful shutdown

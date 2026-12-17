@@ -32,7 +32,8 @@ class Service(ABC):
     """Its restart policy when spawn() is given none; None: no restarts."""
 
     _lg: Logger
-    """Logger instance, set by the subclass's __init__."""
+    """Logger instance, set by the subclass: in __init__, or in setup() for a
+    service that runs in another process (this_task().lg)."""
 
     stopping: StopSignal
     """Set when the service is to stop; set on the object as its run begins."""

@@ -71,6 +71,15 @@ class Step:
     rank: int = ROUTE
 
 
+@dataclass(frozen=True)
+class Child:
+    """What an app built in the server's subprocess is given: its IPC channel,
+    if any, and the run's logger."""
+
+    ipc: IPCChannel | None
+    lg: Logger
+
+
 def check_telemetry(config: ApiConfig) -> None:
     """Refuse a telemetry other than the default on a FastAPI without native telemetry.
 
@@ -88,15 +97,13 @@ def check_telemetry(config: ApiConfig) -> None:
 
 
 def build_app(
-    config: ApiConfig,
-    steps: list[Step],
-    ipc: IPCChannel | None = None,
-    lg: Logger | None = None,
+    config: ApiConfig, steps: list[Step], child: Child | None = None
 ) -> FastAPI:
     """Replay *steps* on a new FastAPI app, each Lazy among their arguments
-    resolved. In subprocess mode, *ipc* goes on app.state with its health
-    route, and *lg* on app.state, on each request's state and to each
-    LoggerInjectable argument."""
+    resolved. In the subprocess, *child*'s IPC channel goes on app.state with
+    its health route, and its logger on app.state, on each request's state,
+    to each LoggerInjectable argument and to log a callback's failure."""
+    ipc, lg = (child.ipc, child.lg) if child is not None else (None, None)
     steps = [_resolved(step, lg) for step in steps]
     hooks = {hook: [s.args for s in steps if s.call == hook] for hook in HOOKS}
     app = FastAPI(
@@ -106,14 +113,14 @@ def build_app(
         docs_url=config.docs_url,
         redoc_url=config.redoc_url,
         openapi_url=config.openapi_url,
-        lifespan=_lifespan(hooks),
+        lifespan=_lifespan(hooks, lg),
         **_telemetry_arg(config),
     )
     if ipc is not None:
         _add_ipc(app, ipc, config)
     if lg is not None:
         _add_logger(app, lg)
-    _add_callbacks(app, hooks)
+    _add_callbacks(app, hooks, lg)
     for step in sorted(steps, key=lambda s: s.rank):
         if step.call not in HOOKS:
             getattr(app, step.call)(*step.args, **step.kwargs)
@@ -146,7 +153,7 @@ def _telemetry_arg(config: ApiConfig) -> dict[str, Any]:
     return {}
 
 
-def _lifespan(hooks: Hooks) -> Lifespan | None:
+def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan | None:
     """The user's lifespan, inside the startup and shutdown callbacks."""
     inner = hooks["lifespan"][-1][0] if hooks["lifespan"] else None
     if not (hooks["pre_startup"] or hooks["startup"] or hooks["shutdown"]):
@@ -155,20 +162,20 @@ def _lifespan(hooks: Hooks) -> Lifespan | None:
     @asynccontextmanager
     async def lifespan(app: Any) -> AsyncIterator[None]:
         for callback in hooks["pre_startup"]:
-            await _call(callback, "Startup", app)
+            await _call(callback, "Startup", lg, app)
         try:
             async with inner(app) if inner is not None else contextlib.nullcontext():
                 for callback in hooks["startup"]:
-                    await _call(callback, "Startup", app)
+                    await _call(callback, "Startup", lg, app)
                 yield
         finally:
             for callback in hooks["shutdown"]:
-                await _call(callback, "Shutdown", app)
+                await _call(callback, "Shutdown", lg, app)
 
     return lifespan
 
 
-def _add_callbacks(app: FastAPI, hooks: Hooks) -> None:
+def _add_callbacks(app: FastAPI, hooks: Hooks, lg: Logger | None) -> None:
     """One middleware running the request, response and exception
     callbacks, each kind in the order registered."""
     requests, responses, failures = (
@@ -183,15 +190,15 @@ def _add_callbacks(app: FastAPI, hooks: Hooks) -> None:
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         for callback in requests:
-            await _call(callback, "Request", request)
+            await _call(callback, "Request", lg, request)
         try:
             response = await call_next(request)
         except Exception as exc:
             for callback in failures:
-                await _call(callback, "Exception", request, exc)
+                await _call(callback, "Exception", lg, request, exc)
             raise
         for callback in responses:
-            response = await _call(callback, "Response", request, response)
+            response = await _call(callback, "Response", lg, request, response)
             if response is None:
                 raise CallbackError(
                     f"Response callback '{_name(callback)}' returned None "
@@ -202,8 +209,10 @@ def _add_callbacks(app: FastAPI, hooks: Hooks) -> None:
     app.middleware("http")(callbacks)
 
 
-async def _call(callback: tuple[Any, ...], kind: str, *args: Any) -> Any:
-    """Await *callback* with *args*.
+async def _call(
+    callback: tuple[Any, ...], kind: str, lg: Logger | None, *args: Any
+) -> Any:
+    """Await *callback* with *args*; a failure is logged to *lg*, if any.
 
     Raises:
         CallbackError: Naming the callback, if it failed.
@@ -211,7 +220,13 @@ async def _call(callback: tuple[Any, ...], kind: str, *args: Any) -> Any:
     try:
         return await callback[0](*args)
     except Exception as e:
-        raise CallbackError(f"{kind} callback '{_name(callback)}' failed") from e
+        name = _name(callback)
+        if lg is not None:  # uvicorn's own report of it reaches no appinfra log
+            lg.error(
+                "callback failed",
+                extra={"kind": kind, "callback": name, "exception": e},
+            )
+        raise CallbackError(f"{kind} callback '{name}' failed") from e
 
 
 def _name(callback: tuple[Any, ...]) -> str:

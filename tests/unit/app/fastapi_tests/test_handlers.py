@@ -193,7 +193,7 @@ class TestExceptionHandlerCall:
 def test_a_handler_sent_to_the_subprocess_gets_its_logger():
     """Pickling strips its logger; building the app there gives it one."""
     from appinfra.app.fastapi import ServerBuilder
-    from appinfra.app.fastapi.runtime.app import build_app
+    from appinfra.app.fastapi.runtime.app import Child, build_app
 
     handler = ConcreteHandler(MagicMock())
     builder = ServerBuilder(MagicMock(), "test").routes
@@ -201,6 +201,6 @@ def test_a_handler_sent_to_the_subprocess_gets_its_logger():
     steps = pickle.loads(pickle.dumps(builder.done()._steps))
     lg = MagicMock()
 
-    build_app(ApiConfig(), steps, lg=lg)
+    build_app(ApiConfig(), steps, Child(None, lg))
 
     assert steps[0].args[1]._lg is lg

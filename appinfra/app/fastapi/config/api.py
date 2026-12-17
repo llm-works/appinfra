@@ -46,6 +46,8 @@ class ApiConfig:
         restart_delay: Delay before restart in seconds (default: 1.0)
         max_restarts: Restarts in a row before giving up; a run that serves
             starts the count again (default: 5, 0=unlimited)
+        start_timeout: Seconds each run has to serve, else it is stopped and
+            counts as a failure (default: 30.0)
         uvicorn: Uvicorn server configuration
         ipc: IPC configuration (None = direct mode, no subprocess)
         telemetry: FastAPI's native OpenTelemetry options (`tracing`, `metrics`,
@@ -68,6 +70,7 @@ class ApiConfig:
     auto_restart: bool = True
     restart_delay: float = 1.0
     max_restarts: int = 5
+    start_timeout: float = 30.0
     uvicorn: UvicornConfig = field(default_factory=UvicornConfig)
     ipc: IPCConfig | None = None
     telemetry: dict[str, Any] = field(default_factory=dict)

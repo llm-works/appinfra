@@ -12,7 +12,7 @@ from ....runtime import Chan, ChanClosedError, StoppedError, Target, this_task
 from ....service import Service
 from ..config.api import ApiConfig
 from ..errors import ConfigError
-from .app import Step, build_app, check_telemetry
+from .app import Child, Step, build_app, check_telemetry
 from .ipc import IPCChannel
 
 
@@ -63,7 +63,7 @@ class Uvicorn(Service):
             if self._requests is None or config.ipc is None
             else IPCChannel(self._requests, config.ipc, (self._start, this_task().id))
         )
-        app = build_app(config, self._steps, ipc, self._lg)
+        app = build_app(config, self._steps, Child(ipc, self._lg))
         server = WatchedServer(
             uvicorn_config(app, config), self.stopping, self._serving
         )

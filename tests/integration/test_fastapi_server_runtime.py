@@ -263,18 +263,28 @@ class TestStop:
 
 
 class TestFailedStart:
-    def test_a_server_that_cannot_bind_fails_its_start(self, rt: Runtime) -> None:
+    @pytest.mark.parametrize(
+        "restarts",
+        [{"auto_restart": False}, {"restart_delay": 0.0}],
+        ids=["no-restart", "default-restart"],
+    )
+    def test_a_server_that_cannot_bind_fails_its_start(
+        self, rt: Runtime, restarts: dict[str, Any]
+    ) -> None:
         """Its port taken, the server's child fails to start: start_subprocess()
-        raises, and nothing is left running."""
+        raises, and nothing is left running, a restart already spawned included."""
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
             taken.bind(("127.0.0.1", 0))
             taken.listen()
             port = taken.getsockname()[1]
-            server = _build_server(rt, port=port, auto_restart=False).build()
+            server = _build_server(rt, port=port, **restarts).build()
 
             with pytest.raises(StartError) as raised:
                 server.start_subprocess()
 
-        assert f"uvicorn-{NAME}" in str(raised.value)
+        name = f"uvicorn-{NAME}"
+        assert name in str(raised.value)
         assert not server.is_running
         assert server.process is None
+        live = [t for t in rt._tasks.values() if t.name == name and not t.ended]
+        assert live == []  # Private: a run of it still in the runtime

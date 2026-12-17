@@ -95,7 +95,8 @@ class ExceptionHandler(ABC):
     def set_logger(self, lg: Logger) -> None:
         """Inject subprocess Logger after unpickling.
 
-        Called by the framework in subprocess mode after the adapter is unpickled.
+        Called by the framework in subprocess mode once the builder's steps
+        are unpickled.
 
         Args:
             lg: The subprocess Logger instance.

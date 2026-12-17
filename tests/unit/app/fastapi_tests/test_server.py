@@ -125,6 +125,7 @@ def runtime_deps():
         services = services_cls.start.return_value
         services.remove.return_value = None
         services.spawn.return_value.lost = False
+        services.spawn.return_value.id = 1  # task ids are ints: runs compare
         yield {
             "runtime_cls": runtime_cls,
             "runtime": runtime,
@@ -151,7 +152,7 @@ def _subprocess_server(config: ApiConfig | None = None, **kwargs):
 def _lost_run() -> MagicMock:
     """A run that outlives its kill."""
     run = MagicMock()
-    run.lost = True
+    run.lost, run.id = True, 2
     return run
 
 
@@ -186,8 +187,6 @@ class TestServerSubprocessMode:
     def test_start_subprocess_runs_on_a_runtime_of_its_own(self, runtime_deps):
         """Without a runtime given, it starts one, and returns once the first
         run serves."""
-        from appinfra.app.fastapi.runtime.server import START_TIMEOUT
-
         server = _subprocess_server()
 
         assert server.start_subprocess() is None
@@ -195,8 +194,15 @@ class TestServerSubprocessMode:
         runtime = runtime_deps["runtime"]
         runtime.start.assert_called_once()
         assert runtime_deps["services_cls"].start.call_args.args[0] is runtime
-        run = runtime_deps["run"]
-        assert run.wait_ready.call_args.args == (START_TIMEOUT,)
+
+    def test_each_run_has_the_configured_start_timeout(self, runtime_deps):
+        from appinfra.service import Config as ServicesConfig
+
+        _subprocess_server(ApiConfig(start_timeout=7.0)).start_subprocess()
+
+        services_config = runtime_deps["services_cls"].start.call_args.args[1]
+        assert services_config == ServicesConfig(start_timeout=7.0)
+        assert runtime_deps["run"].wait_ready.call_args.args == (7.0,)
 
     def test_start_subprocess_runs_on_a_given_runtime(self, runtime_deps):
         """A given runtime is used as is: neither made nor started here."""
@@ -422,6 +428,37 @@ class TestServerSubprocessMode:
 
 class TestServerRuns:
     """The inbox takes each run's requests, and ends them as the run ends."""
+
+    def test_the_services_end_once_no_run_follows(self, runtime_deps):
+        """Ended cleanly, or failed with no restart left: no stop() comes to
+        cancel them, and a start again makes new ones."""
+        server = _subprocess_server()
+        services, run = MagicMock(), MagicMock(id=7)
+        services.current.return_value = None
+
+        with patch("appinfra.app.fastapi.runtime.server.this_task"):
+            server._follow(services, 1, run)  # Private: the follower's loop
+
+        services.cancel.assert_called_once()
+
+    def test_a_first_run_that_fails_ends_its_requests(self, runtime_deps):
+        """Sent from its startup, say: no follower or stop() ends them."""
+        runtime_deps["run"].id = 7
+        server = _subprocess_server()
+        taken = []
+
+        def fails(*_args, **_kwargs):
+            server._requests.send(Request("x", Chan(1), (1, 7), 1))  # Private
+            taken.append(server.inbox.recv(timeout=0)[0])
+            raise NotReadyError("uvicorn-test")
+
+        runtime_deps["run"].wait_ready.side_effect = fails
+
+        with pytest.raises(StartError):
+            server.start_subprocess()
+
+        assert server.inbox.pending_count == 0
+        assert not server.inbox.reply(taken[0], "late")
 
     def test_a_restarts_request_is_taken_before_its_run_is_followed(self, runtime_deps):
         """The first request of a restart can come before the follower sees
