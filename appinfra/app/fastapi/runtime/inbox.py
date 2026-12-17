@@ -50,7 +50,8 @@ class Inbox:
     reply; its stream() takes values up to the final one, those its client
     has no room for yet kept here and sent by recv() or flush(). A request
     ends with its final reply, its failure, its route giving up on it, or the
-    end of the subprocess run that sent it.
+    end of the subprocess run that sent it. recv(), reply(), fail() and
+    flush() raise RuntimeError on an event loop's thread.
 
     Example:
         for key, request in server.inbox:
@@ -123,7 +124,8 @@ class Inbox:
         takes the give-up.
 
         Raises:
-            Exception: As pickle.dumps(), for a stream value; it goes on.
+            Exception: As pickle.dumps(), for a stream value, which must
+                pickle on its own, no Chan in it; the stream goes on.
         """
         _refuse_on_a_loop("reply")
         with self._lock:
@@ -173,14 +175,17 @@ class Inbox:
         if key not in self._streams:
             return False
         kept = self._kept.get(key)
+        if kept is not None and kept[-1][1]:
+            return False  # its final value is kept: ended
+        # The same answer whether it is sent now or kept: plain pickle, which
+        # also refuses the Chans a send would carry across
+        pickle.dumps(value)
         if kept is not None:
-            if kept[-1][1]:
-                return False  # its final value is kept: ended
-            kept.append((_pickled(value), final))
+            kept.append((value, final))
             return True
         try:
             if not self._send(key, value, final):
-                self._kept[key] = deque([(_pickled(value), final)])
+                self._kept[key] = deque([(value, final)])
         except ClosedError:
             self._forget(key)
             return False
@@ -279,12 +284,6 @@ def _answer(call: ChanReply[Any], value: Any) -> None:
         call.fail(value.error)
     else:
         call.answer(value)
-
-
-def _pickled(value: Any) -> Any:
-    """*value*, once it is known to pickle, as a send() would find it."""
-    pickle.dumps(value)
-    return value
 
 
 def _refuse_on_a_loop(call: str) -> None:

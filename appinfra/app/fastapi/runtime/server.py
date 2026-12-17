@@ -107,7 +107,8 @@ class Server:
             config: API configuration
             adapter: FastAPI adapter with route/middleware definitions
             requests: The Chan the subprocess's IPC requests arrive
-                on (enables subprocess mode)
+                on (enables subprocess mode), made by ipc.requests_chan():
+                room for the requests in flight and their give-ups
             runtime: A started Runtime to run the subprocess on, the
                 application's; None: start_subprocess() starts one of its
                 own, which stop() stops

@@ -133,9 +133,9 @@ For API stability guarantees and deprecation policy, see
   `TimeoutError`, if not in time); `server.process`, `pid` and `is_running` give the current run.
 - **Breaking:** the FastAPI server's IPC runs on runtime Chans: `server.inbox` yields each
   `(key, request)`, answered with `inbox.reply(key, value)` (`final=False` to stream) or
-  `inbox.fail(key, error)` from any thread, never waiting for a client, replacing
-  `server.request_queue` and `server.response_queue`. `.subprocess.with_reply_key()` keys
-  requests by a field unique to each. `IPCConfig.poll_interval`,
+  `inbox.fail(key, error)` from any thread but an event loop's, never waiting for a client,
+  replacing `server.request_queue` and `server.response_queue`. `.subprocess.with_reply_key()`
+  keys requests by a field unique to each. `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
 - The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with

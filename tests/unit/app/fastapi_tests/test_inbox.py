@@ -322,6 +322,18 @@ class TestSlowClient:
         assert inbox.reply(key, "b", final=False)
         assert inbox.kept(key) == 1
 
+    def test_a_value_that_pickles_only_over_a_link_raises_though_there_is_room(
+        self,
+    ) -> None:
+        """As it would once kept: a stream value pickles on its own, whatever
+        the client's speed."""
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests)
+        with pytest.raises(TypeError, match="only over a link"):
+            inbox.reply(key, {"more": Chan(1)}, final=False)
+        assert inbox.reply(key, "b")
+        assert _held(reply) == [Final("b")]
+
     def test_a_kept_value_whose_send_fails_ends_the_request(self) -> None:
         inbox, requests = _inbox()
         key, reply = _taken(inbox, requests, capacity=1)

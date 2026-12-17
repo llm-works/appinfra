@@ -630,7 +630,7 @@ stream is closed; the main process's replies to it return False from then on, in
 values nobody reads. Return it in an `IPCStreamingResponse`, which closes it as the response ends,
 its client gone included. Starlette's `StreamingResponse` leaves it open until it is garbage
 collected, and the main process goes on replying to it until then. A stream the main process ends
-before its final value, one of its values failing to pickle say, raises `ClosedError` in the
+before its final value, a failure whose error does not pickle say, raises `ClosedError` in the
 route: its response does not end as if it were whole.
 
 ```python
@@ -751,8 +751,8 @@ The main process takes each request from `server.inbox` under a key, and replies
   `stream()` raises. The exception must pickle, and its class be importable in both processes.
 - Both may be called from any thread but an event loop's, where they raise `RuntimeError`, as
   `recv()` and `flush()` do: a stream value waits for the subprocess to take it. Neither waits
-  for a client (see [Reply Capacity](#reply-capacity)). A stream value that does not pickle
-  raises from `reply()`, and the stream goes on.
+  for a client (see [Reply Capacity](#reply-capacity)). A stream value must pickle on its own,
+  with no Chan in it: one that does not raises from `reply()`, and the stream goes on.
 - Both return False once the request has ended: a final reply or a failure was sent, its route
   gave up on it or its client went, or the subprocess run it came from ended. A producer stops
   working on that request then.
