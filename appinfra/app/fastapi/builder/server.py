@@ -175,8 +175,8 @@ class ServerBuilder:
         name: str | None = None,
     ) -> Self:
         """Await *callback(request, sent)* once each response has ended, as the
-        client got it; not for an unhandled error's 500, whose exception
-        callbacks see a route's."""
+        client got it; not for an unhandled error's 500; exception callbacks
+        see one the route raises."""
         self._steps.append(Step("sent", (callback, name)))
         return self
 

@@ -403,13 +403,17 @@ class TestRequestCallbacks:
 
     @pytest.mark.asyncio
     async def test_exception_callbacks_see_a_stream_that_fails_midway(self):
-        ran: list[str] = []
-        builder = _builder().with_on_exception(_observer(ran, "exception"))
+        seen: list[str] = []
+
+        async def on_error(request: Any, exc: Exception) -> None:
+            seen.append(str(exc))
+
+        builder = _builder().with_on_exception(on_error)
         builder.routes.with_route("/s", _cut)
 
         with pytest.raises(ValueError, match="cut"):
             await _get(_built(builder), "/s")
-        assert ran == ["exception"]
+        assert seen == ["cut"]
 
     @pytest.mark.asyncio
     async def test_exception_callbacks_see_the_error_which_goes_on(self):

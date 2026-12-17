@@ -154,8 +154,8 @@ For API stability guarantees and deprecation policy, see
   read the logger from `request.app.state.lg`. The middleware that set it cut the server's request
   rate by about three quarters.
 - `ServerBuilder.with_on_response_sent()` awaits a callback once each response has ended, with its
-  status, headers, size, duration and whether it completed; not the 500 path of an unhandled error,
-  whose exception callbacks see a route's. Request and exception callbacks no longer cost each
+  status, headers, size, duration and whether it completed; not the 500 path of an unhandled error;
+  exception callbacks see one the route raises. Request and exception callbacks no longer cost each
   request a task; response callbacks still do, to hand over a replaceable response.
 - FastAPI exception callbacks also see a streamed response that fails after it started; one that
   fails no longer replaces the route's error, noted on it instead.
