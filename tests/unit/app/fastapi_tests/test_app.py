@@ -35,6 +35,27 @@ async def _ok() -> dict[str, str]:
     return {"from": "route"}
 
 
+async def _cut() -> StreamingResponse:
+    """A stream failing with ValueError("cut") after its first value."""
+
+    async def values() -> AsyncIterator[bytes]:
+        yield b"ab"
+        raise ValueError("cut")
+
+    return StreamingResponse(values())
+
+
+def _observer(ran: list[str], name: str, fails: bool = False) -> Any:
+    """A callback adding *name* to *ran*, then raising OSError(name) if it *fails*."""
+
+    async def observe(*_args: Any) -> None:
+        ran.append(name)
+        if fails:
+            raise OSError(name)
+
+    return observe
+
+
 def _make_handler(tag: str) -> Any:
     """A module-level factory, for Lazy."""
 
@@ -382,24 +403,13 @@ class TestRequestCallbacks:
 
     @pytest.mark.asyncio
     async def test_exception_callbacks_see_a_stream_that_fails_midway(self):
-        seen: list[str] = []
-
-        async def on_error(request: Any, exc: Exception) -> None:
-            seen.append(str(exc))
-
-        async def values() -> AsyncIterator[bytes]:
-            yield b"ab"
-            raise ValueError("cut")
-
-        async def stream() -> StreamingResponse:
-            return StreamingResponse(values())
-
-        builder = _builder().with_on_exception(on_error)
-        builder.routes.with_route("/s", stream)
+        ran: list[str] = []
+        builder = _builder().with_on_exception(_observer(ran, "exception"))
+        builder.routes.with_route("/s", _cut)
 
         with pytest.raises(ValueError, match="cut"):
             await _get(_built(builder), "/s")
-        assert seen == ["cut"]
+        assert ran == ["exception"]
 
     @pytest.mark.asyncio
     async def test_exception_callbacks_see_the_error_which_goes_on(self):
@@ -420,7 +430,7 @@ class TestRequestCallbacks:
         assert [str(e) for e in seen] == ["no"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("kind", ["request", "response", "exception"])
+    @pytest.mark.parametrize("kind", ["request", "response"])
     async def test_a_failed_callback_is_named(self, kind: str):
         """CallbackError, a RuntimeError: what a caller catching RuntimeError
         still catches."""
@@ -428,11 +438,8 @@ class TestRequestCallbacks:
         async def broken(*_args: Any) -> None:
             raise OSError("broken")
 
-        async def fails() -> None:
-            raise ValueError("no")
-
         builder = getattr(_builder(), f"with_on_{kind}")(broken, name="cb")
-        builder.routes.with_route("/x", fails if kind == "exception" else _ok)
+        builder.routes.with_route("/x", _ok)
 
         with pytest.raises(RuntimeError, match=f"{kind.title()} callback 'cb' failed"):
             await _get(_built(builder), "/x")
@@ -450,9 +457,26 @@ class TestRequestCallbacks:
         lg = MagicMock()
         builder = _builder().with_on_exception(broken).routes.with_route("/x", fails)
 
-        with pytest.raises(CallbackError):
+        with pytest.raises(ValueError, match="no"):
             await _get(_built(builder.done(), lg=lg), "/x")
         assert lg.error.call_args.kwargs["extra"]["exception"] is error
+
+    @pytest.mark.asyncio
+    async def test_every_exception_callback_runs_and_the_routes_error_wins(self):
+        ran: list[str] = []
+
+        async def fails() -> None:
+            raise ValueError("no")
+
+        builder = _builder().with_on_exception(_observer(ran, "a", True), name="a")
+        builder.with_on_exception(_observer(ran, "b"))
+        builder.routes.with_route("/x", fails)
+
+        with pytest.raises(ValueError, match="no") as raised:
+            await _get(_built(builder), "/x")
+        assert ran == ["a", "b"]
+        notes = getattr(raised.value, "__notes__", [])
+        assert notes == ["Exception callback 'a' failed: OSError('a')"]
 
     @pytest.mark.asyncio
     async def test_a_response_callback_returning_none_is_refused_and_logged(self):
@@ -520,15 +544,8 @@ class TestSentCallbacks:
         async def sent(request: Any, response: SentResponse) -> None:
             seen.append(response)
 
-        async def values() -> AsyncIterator[bytes]:
-            yield b"ab"
-            raise ValueError("cut")
-
-        async def stream() -> StreamingResponse:
-            return StreamingResponse(values())
-
         builder = _builder().with_on_response_sent(sent)
-        builder.routes.with_route("/s", stream)
+        builder.routes.with_route("/s", _cut)
 
         with pytest.raises(ValueError, match="cut"):
             await _get(_built(builder), "/s")
@@ -536,27 +553,32 @@ class TestSentCallbacks:
         assert (response.size, response.complete) == (2, False)
 
     @pytest.mark.asyncio
-    async def test_an_unhandled_error_reaches_exception_callbacks_not_sent_ones(self):
-        """Starlette's 500 goes out past the app's middleware."""
-        failed: list[Exception] = []
-        sent: list[SentResponse] = []
-
-        async def on_error(request: Any, exc: Exception) -> None:
-            failed.append(exc)
-
-        async def on_sent(request: Any, response: SentResponse) -> None:
-            sent.append(response)
+    @pytest.mark.parametrize("handled", [False, True])
+    async def test_an_unhandled_error_reaches_exception_callbacks_not_sent_ones(
+        self, handled: bool
+    ):
+        """Starlette's 500, or a handler for Exception's response, goes out
+        past the app's middleware."""
+        ran: list[str] = []
 
         async def crash() -> None:
             raise ValueError("boom")
 
-        builder = _builder().with_on_exception(on_error).with_on_response_sent(on_sent)
-        builder.routes.with_route("/x", crash)
+        async def busy(request: Any, exc: Exception) -> JSONResponse:
+            return JSONResponse({}, status_code=503)
 
-        with pytest.raises(ValueError, match="boom"):
-            await _get(_built(builder), "/x")
-        assert [str(e) for e in failed] == ["boom"]
-        assert sent == []
+        builder = _builder().with_on_exception(_observer(ran, "exception"))
+        builder.with_on_response_sent(_observer(ran, "sent"))
+        routes = builder.routes.with_route("/x", crash)
+        if handled:
+            routes.with_exception_handler(Exception, busy)
+        app = _built(builder)
+        transport = httpx2.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://t") as c:
+            response = await c.get("/x")
+
+        assert response.status_code == (503 if handled else 500)
+        assert ran == ["exception"]
 
     @pytest.mark.asyncio
     async def test_a_failed_sent_callback_is_named_and_logged(self):
@@ -575,21 +597,9 @@ class TestSentCallbacks:
     @pytest.mark.asyncio
     async def test_every_sent_callback_runs_and_the_first_failure_is_raised(self):
         ran: list[str] = []
-
-        def callback(name: str, fails: bool) -> Any:
-            async def tell(*_args: Any) -> None:
-                ran.append(name)
-                if fails:
-                    raise OSError(name)
-
-            return tell
-
-        builder = (
-            _builder()
-            .with_on_response_sent(callback("a", True), name="a")
-            .with_on_response_sent(callback("b", True), name="b")
-            .with_on_response_sent(callback("c", False), name="c")
-        )
+        builder = _builder().with_on_response_sent(_observer(ran, "a", True), name="a")
+        builder.with_on_response_sent(_observer(ran, "b", True))
+        builder.with_on_response_sent(_observer(ran, "c"))
         builder.routes.with_route("/x", _ok)
 
         with pytest.raises(CallbackError, match="Sent callback 'a' failed"):
@@ -598,21 +608,14 @@ class TestSentCallbacks:
 
     @pytest.mark.asyncio
     async def test_the_apps_error_outlives_a_failing_sent_callback(self):
-        async def broken(*_args: Any) -> None:
-            raise OSError("broken")
+        ran: list[str] = []
+        builder = _builder().with_on_response_sent(_observer(ran, "x", True), name="x")
+        builder.routes.with_route("/s", _cut)
 
-        async def values() -> AsyncIterator[bytes]:
-            yield b"ab"
-            raise ValueError("cut")
-
-        async def stream() -> StreamingResponse:
-            return StreamingResponse(values())
-
-        builder = _builder().with_on_response_sent(broken)
-        builder.routes.with_route("/s", stream)
-
-        with pytest.raises(ValueError, match="cut"):
+        with pytest.raises(ValueError, match="cut") as raised:
             await _get(_built(builder), "/s")
+        notes = getattr(raised.value, "__notes__", [])
+        assert notes == ["Sent callback 'x' failed: OSError('x')"]
 
 
 class TestTelemetry:

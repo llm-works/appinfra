@@ -377,7 +377,8 @@ false when the response ended before its last body message (the client gone, or 
 They run once the response has ended, streamed ones included, and cost a request almost nothing.
 They do not see the response to an unhandled error: Starlette sends that 500, or what a handler
 registered for `Exception` or 500 returns, past all of the app's middleware. `with_on_exception`
-callbacks see those requests.
+callbacks see those the route raises; one raised by middleware or a response callback neither kind
+sees.
 
 A `with_on_response` callback can change or replace the response, which costs each request a task
 and a channel the body passes through: a few times the cost of a plain FastAPI route. To only look
@@ -408,10 +409,12 @@ or other values injected by your middleware.
 #### Error Handling
 
 A callback that fails raises `CallbackError`, a `RuntimeError` naming the callback, with the
-failure as its cause. Startup and shutdown callbacks combine with `with_lifespan()`: startup
-callbacks run inside the lifespan (`after_lifespan=False`: before it), shutdown callbacks after it,
-even when a startup callback inside it failed. One registered with `after_lifespan=False` that
-fails ends the startup before the lifespan enters: no shutdown callback runs.
+failure as its cause. An exception or sent callback that fails after the app failed leaves the
+app's error to propagate, with its failure added as a note, and the others still run. Startup and
+shutdown callbacks combine with `with_lifespan()`: startup callbacks run inside the lifespan
+(`after_lifespan=False`: before it), shutdown callbacks after it, even when a startup callback
+inside it failed. One registered with `after_lifespan=False` that fails ends the startup before
+the lifespan enters: no shutdown callback runs.
 
 ### Logger Access in Subprocess Mode
 

@@ -227,8 +227,10 @@ class _Callbacks:
         try:
             await self.app(scope, replay, send)
         except Exception as exc:
-            for callback in self._failures:
-                await _call(callback, "Exception", self._lg, request, exc)
+            failures = await _observe(
+                self._failures, "Exception", self._lg, request, exc
+            )
+            _noted(exc, failures)
             raise
 
 
@@ -293,28 +295,26 @@ class _Sent:
 
         try:
             await self.app(scope, receive, watched)
-        except BaseException:
-            await self._tell(Request(scope, receive), seen, began, failed=True)
+        except BaseException as e:
+            await self._tell(Request(scope, receive), seen, began, failed=e)
             raise
-        await self._tell(Request(scope, receive), seen, began, failed=False)
+        await self._tell(Request(scope, receive), seen, began, failed=None)
 
     async def _tell(
-        self, request: Request, seen: _Seen, began: float, failed: bool
+        self, request: Request, seen: _Seen, began: float, failed: BaseException | None
     ) -> None:
-        """Await every sent callback; raise the first failure unless the app failed."""
+        """Await every sent callback; raise the first failure, or, if the app
+        *failed*, note each on its error."""
         # A request the app failed before responding has no response to tell:
         # the exception callbacks see it
         if seen.start is None:
             return
         sent = seen.response(time.monotonic() - began)
-        first: CallbackError | None = None
-        for callback in self._callbacks:
-            try:
-                await _call(callback, "Sent", self._lg, request, sent)
-            except CallbackError as e:
-                first = first or e
-        if first is not None and not failed:
-            raise first
+        failures = await _observe(self._callbacks, "Sent", self._lg, request, sent)
+        if failed is not None:
+            _noted(failed, failures)
+        elif failures:
+            raise failures[0]
 
 
 @dataclass
@@ -350,6 +350,25 @@ async def _call(
         return await callback[0](*args)
     except Exception as e:
         raise _failed(callback, kind, lg, e, "failed") from e
+
+
+async def _observe(
+    callbacks: list[NamedCallback], kind: str, lg: Logger | None, *args: Any
+) -> list[CallbackError]:
+    """Await every one of *callbacks* with *args*; the failures."""
+    failures = []
+    for callback in callbacks:
+        try:
+            await _call(callback, kind, lg, *args)
+        except CallbackError as e:
+            failures.append(e)
+    return failures
+
+
+def _noted(error: BaseException, failures: list[CallbackError]) -> None:
+    """Note each of *failures* on *error*, the app's, which goes on."""
+    for failure in failures:
+        error.add_note(f"{failure}: {failure.__cause__!r}")
 
 
 def _failed(
