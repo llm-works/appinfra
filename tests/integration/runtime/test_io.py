@@ -251,6 +251,11 @@ class TestFrames:
             asked = io._interest = MagicMock(wraps=io._interest)  # type: ignore[method-assign]  # Private
             io.call_soon(lambda: [conn.send(p) for p in (b"a", b"b", b"c")])
             assert [read_frame(peer) for _ in range(3)] == [b"a", b"b", b"c"]
+            # The thread records a write after making it: a call handed in
+            # now runs in a later round, once this one's write is recorded
+            written = threading.Event()
+            io.call_soon(written.set)
+            assert written.wait(DUE)
             assert writes.sizes == [3 * (_HEADER.size + 1)]
             assert not asked.called
         finally:

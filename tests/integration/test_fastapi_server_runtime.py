@@ -199,6 +199,8 @@ class TestStop:
         starter = threading.Thread(target=server.start, daemon=True)
         starter.start()
         assert wait_until(lambda: server.process is not None and server.port != 0, DUE)
+        # Its port is reported before it is ready: a crash then fails the start
+        assert wait_until(lambda: server._follower is not None, DUE)  # Private
         _crash_and_wait(server)
         server.stop(timeout=5.0)
 
