@@ -36,13 +36,14 @@ for _ancestor in (_script_dir, *_script_dir.parents):
         sys.path.insert(0, str(_ancestor))
         break
 
-from fastapi import FastAPI, Request  # noqa: E402
+from fastapi import FastAPI, Request, Response  # noqa: E402
 from starlette.responses import StreamingResponse  # noqa: E402
 
 from appinfra.app import App, AppBuilder  # noqa: E402
 from appinfra.app.fastapi import (  # noqa: E402
     Inbox,
     IPCStreamingResponse,
+    SentResponse,
     Server,
     ServerBuilder,
     UvicornConfig,
@@ -75,6 +76,23 @@ async def stream(request: Request) -> IPCStreamingResponse:
     return IPCStreamingResponse(values, media_type="application/octet-stream")
 
 
+async def _request_seen(request: Request) -> None:
+    """A request callback that only looks."""
+
+
+async def _failure_seen(request: Request, exc: Exception) -> None:
+    """An exception callback that only looks."""
+
+
+async def _sent_seen(request: Request, sent: SentResponse) -> None:
+    """A sent callback that only looks."""
+
+
+async def _response_kept(request: Request, response: Response) -> Response:
+    """A response callback that keeps the response."""
+    return response
+
+
 # The routes of the appinfra server, in the order printed
 _ROUTES: dict[str, Callable[..., Any]] = {
     "/echo": echo,
@@ -87,6 +105,11 @@ _STACKS = {
     "uvicorn": ("a bare ASGI app on uvicorn", ["/echo", "/stream"]),
     "FastAPI": ("a plain FastAPI app on uvicorn", ["/echo", "/stream"]),
     "appinfra": ("ServerBuilder's server, IPC to this process", list(_ROUTES)),
+    "appinfra+watch": (
+        "with a request, an exception and a sent callback",
+        ["/echo", "/stream"],
+    ),
+    "appinfra+edit": ("with a response callback", ["/echo", "/stream"]),
 }
 
 
@@ -181,13 +204,19 @@ def _load(rt: Runtime, port: int, path: str, args: argparse.Namespace) -> _Load:
     return _Load([t for x in loads for t in x.latencies], sum(x.failed for x in loads))
 
 
-def _server(lg: Logger, max_pending: int) -> Server:
-    """The server measured: its routes on an OS-picked port, with IPC."""
-    routes = ServerBuilder(lg, "bench").with_host("127.0.0.1").with_port(0).routes
+def _server(lg: Logger, max_pending: int, stack: str) -> Server:
+    """The server of *stack*: its routes on an OS-picked port, with IPC."""
+    builder = ServerBuilder(lg, "bench").with_host("127.0.0.1").with_port(0)
+    if stack == "appinfra+watch":
+        builder.with_on_request(_request_seen).with_on_exception(_failure_seen)
+        builder.with_on_response_sent(_sent_seen)
+    elif stack == "appinfra+edit":
+        builder.with_on_response(_response_kept)
+    routes = builder.routes
     for path, handler in _ROUTES.items():
         routes.with_route(path, handler)
-    builder = routes.done().subprocess.with_ipc().with_max_pending(max_pending)
-    return builder.done().build()
+    ipc = routes.done().subprocess.with_ipc().with_max_pending(max_pending)
+    return ipc.done().build()
 
 
 def _bare_app(chunks: int) -> Callable[..., Any]:
@@ -279,16 +308,18 @@ def _routes(
     return loads
 
 
-def _appinfra(lg: Logger, rt: Runtime, args: argparse.Namespace) -> dict[str, _Load]:
-    """Start the appinfra server, answer its IPC here, and load its routes."""
-    server = _server(lg, max(4 * args.connections, 100))
+def _appinfra(
+    lg: Logger, rt: Runtime, stack: str, args: argparse.Namespace
+) -> dict[str, _Load]:
+    """Start *stack*'s server, answer its IPC here, and load its routes."""
+    server = _server(lg, max(4 * args.connections, 100), stack)
     server.start_subprocess()
     inbox = server.inbox
     assert inbox is not None  # with_ipc()
     answers = threading.Thread(target=_answer, args=(inbox, args.chunks), daemon=True)
     answers.start()
     try:
-        return _routes(lg, rt, server.port, "appinfra", args)
+        return _routes(lg, rt, server.port, stack, args)
     finally:
         server.stop()
         inbox.close()
@@ -314,14 +345,24 @@ class Bench(App):
         add("-d", "--duration", type=float, default=2.0, help="seconds per route")
         add("--chunks", type=_positive, default=16, help="values per /stream")
         add("--no-color", action="store_true", help="plain text, no colors")
+        add(
+            "-s",
+            "--stack",
+            action="append",
+            choices=list(_STACKS),
+            help="a stack to measure, repeatable (default: all)",
+        )
 
     def run_no_tool(self) -> int:
         """Load each stack's routes in turn, and print the numbers."""
         a = self.args
         assert a is not None  # parsed before the command runs
+        results = {}
         with Runtime(self.lg) as rt:
-            results = {s: _plain(self.lg, rt, s, a) for s in ("uvicorn", "FastAPI")}
-            results["appinfra"] = _appinfra(self.lg, rt, a)
+            for s in [s for s in _STACKS if a.stack is None or s in a.stack]:
+                plain = s in ("uvicorn", "FastAPI")
+                measure = _plain if plain else _appinfra
+                results[s] = measure(self.lg, rt, s, a)
         _report(a, results, _use_color(a.no_color))
         return 0
 
