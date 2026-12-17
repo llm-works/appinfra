@@ -442,6 +442,23 @@ class TestServerRuns:
 
         services.cancel.assert_called_once()
 
+    def test_no_run_following_ends_the_requests_of_every_run_of_the_start(
+        self, runtime_deps
+    ):
+        """A restart that ended before the follower looked, the last: it never
+        saw that run end."""
+        server = _subprocess_server()
+        server._requests.send(Request("x", Chan(1), (1, 8), 1))  # Private
+        key, _ = server.inbox.recv(timeout=0)
+        services = MagicMock()
+        services.current.return_value = None
+
+        with patch("appinfra.app.fastapi.runtime.server.this_task"):
+            server._follow(services, 1, MagicMock(id=7))  # Private
+
+        assert server.inbox.pending_count == 0
+        assert not server.inbox.reply(key, "late")
+
     def test_a_first_run_that_fails_ends_its_requests(self, runtime_deps):
         """Sent from its startup, say: no follower or stop() ends them."""
         runtime_deps["run"].id = 7

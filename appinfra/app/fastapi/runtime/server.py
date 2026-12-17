@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import time
 from typing import Any, NoReturn
 
@@ -399,6 +400,7 @@ class Server:
                 self._end_run(start, run)
                 after = services.current(self.subprocess_name, after=run, stop=stop)
                 if after is None:
+                    self._end_start(start)  # a run it did not see ended too
                     services.cancel()  # no stop() may come before a new start
                     break
                 run = after
@@ -411,6 +413,11 @@ class Server:
         """End the inbox's requests of *run*, of start *start*: it ended."""
         if self._inbox is not None:
             self._inbox._end_run((start, run.id))
+
+    def _end_start(self, start: int) -> None:
+        """End the inbox's requests of every run of start *start*: none follows."""
+        if self._inbox is not None:
+            self._inbox._end_run((start, sys.maxsize))
 
     def _log_started(self) -> None:
         """Log that the server serves in its subprocess, and where."""
@@ -471,11 +478,9 @@ class Server:
         run = services.remove(self.subprocess_name)
         try:
             if run is not None:
-                try:
-                    _end(run, _left(deadline))
-                finally:  # its follower, cancelled, does not see it end
-                    self._end_run(start, run)
+                _end(run, _left(deadline))
         finally:
+            self._end_start(start)  # its follower, cancelled, sees no run end
             services.cancel().join(_left(deadline))
             follower = self._follower
             grace = max(_left(deadline), FOLLOWER_GRACE)

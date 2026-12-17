@@ -269,6 +269,7 @@ class TestStop:
         finally:
             stopper.join(30.0)
 
+        assert not stopper.is_alive(), "stop() still blocks"
         assert not server.is_running
         assert server.process is None
 
@@ -294,6 +295,7 @@ class TestStop:
             finally:
                 stopper.join(30.0)
 
+        assert not stopper.is_alive(), "stop() still blocks"
         assert not server.is_running
 
 
