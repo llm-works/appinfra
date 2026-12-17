@@ -177,7 +177,7 @@ class ServerBuilder:
     ) -> Self:
         """Await *callback(request, sent)* once each response has ended, as the
         client got it; not for an unhandled error's 500; exception callbacks
-        see one the route raises."""
+        see one the route raises. The request body is not readable there."""
         self._steps.append(Step("sent", (callback, name)))
         return self
 

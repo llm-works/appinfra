@@ -567,16 +567,17 @@ class TestSentCallbacks:
         assert response.seconds >= 0
 
     @pytest.mark.asyncio
-    async def test_a_sent_callback_times_the_response_not_its_background_task(self):
-        clock = MagicMock()
-        clock.monotonic.return_value = 0.0
+    async def test_a_sent_callback_times_the_response_not_its_background_task(
+        self, fake_clock
+    ):
+        fake_clock.patch("appinfra.app.fastapi.runtime.app")
         seen: list[SentResponse] = []
 
         async def sent(request: Any, response: SentResponse) -> None:
             seen.append(response)
 
         async def later() -> None:  # async: a sync one runs in a worker thread
-            clock.monotonic.return_value = 10.0  # the response went out before
+            fake_clock.sleep(1.0)  # the response went out before
 
         async def route() -> JSONResponse:
             return JSONResponse({}, background=BackgroundTask(later))
@@ -584,9 +585,9 @@ class TestSentCallbacks:
         builder = _builder().with_on_response_sent(sent)
         builder.routes.with_route("/x", route)
 
-        with patch("appinfra.app.fastapi.runtime.app.time", clock):
-            await _get(_built(builder), "/x")
-        assert [r.seconds for r in seen] == [0.0]
+        began = fake_clock.monotonic()
+        await _get(_built(builder), "/x")
+        assert seen[0].seconds <= fake_clock.monotonic() - began - 1.0
 
     @pytest.mark.asyncio
     async def test_a_stream_cut_short_is_incomplete(self):

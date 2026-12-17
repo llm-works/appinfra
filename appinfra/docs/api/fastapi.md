@@ -375,10 +375,11 @@ server = (
 the headers, the body's size, the seconds from the request to the response's end, and `complete`,
 false when the response ended before its last body message (the client gone, or the app failed).
 They run once the response has ended, streamed ones included, and cost a request almost nothing.
-They do not see the response to an unhandled error: Starlette sends that 500, or what a handler
-registered for `Exception` or 500 returns, past all of the app's middleware. `with_on_exception`
-callbacks see those the route raises; one raised by middleware or a response callback neither kind
-sees.
+The request body is not readable there: by then the server reports the client gone, and
+`request.body()` raises. They do not see the response to an unhandled error: Starlette sends that
+500, or what a handler registered for `Exception` or 500 returns, past all of the app's middleware.
+`with_on_exception` callbacks see those the route raises; one raised by middleware or a response
+callback neither kind sees.
 
 A `with_on_response` callback can change or replace the response, which costs each request a task
 and a channel the body passes through: a few times the cost of a plain FastAPI route. To only look
