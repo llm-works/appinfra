@@ -18,7 +18,7 @@ from typing import Any
 from ....log import Logger
 from ....runtime import Chan, ChanReply, StopSignal
 from ....runtime.chan import ClosedError
-from .ipc import Failure, Final, GaveUp, Request
+from .ipc import Failure, Final, GaveUp, Request, Run
 
 #: Gives the key a request is replied to by
 KeyOf = Callable[[Any], Hashable]
@@ -69,7 +69,10 @@ class Inbox:
         self._requests = requests
         self._key = key
         self._lock = threading.Lock()  # guards the state, orders each key's sends
-        self._run: int | None = None  # the subprocess run taken from; None: none
+        # The latest subprocess run ended: its requests, and earlier runs', are
+        # not taken; None: none has
+        self._ended: Run | None = None
+        self._run_of: dict[Hashable, Run] = {}  # each request's
         self._calls: dict[Hashable, tuple[int, ChanReply[Any]]] = {}  # submit()s
         self._streams: dict[Hashable, Chan[Any]] = {}  # each stream()'s
         # Per stream, the (value, final) not sent yet: its Chan was full
@@ -164,21 +167,26 @@ class Inbox:
         taken can still be replied to: flush() sends what is kept for them."""
         self._requests.close()
 
-    def _bind_run(self, run: int | None) -> None:
-        """Take the requests of subprocess run *run*; None while none runs.
-        Those of an earlier run have ended: no route waits for them."""
+    def _end_run(self, run: Run) -> None:
+        """End the requests of subprocess run *run*, which ended, and of the
+        runs before it: no route waits for them. A later run's stay."""
         with self._lock:
-            self._run = run
-            self._calls.clear()
-            self._streams.clear()
-            self._kept.clear()
+            if self._ended is None or run > self._ended:
+                self._ended = run
+            for key in [k for k, r in self._run_of.items() if r <= run]:
+                self._forget(key)
 
     def _reply(self, key: Hashable, value: Any, final: bool) -> bool:
         """reply(), under the lock."""
-        call = self._calls.pop(key, None)
-        if call is not None:
-            _answer(call[1], value)
-            return True
+        call = self._calls.get(key)
+        if call is None:
+            return self._reply_stream(key, value, final)
+        self._forget(key)
+        _answer(call[1], value)
+        return True
+
+    def _reply_stream(self, key: Hashable, value: Any, final: bool) -> bool:
+        """reply() to a stream, or to a key not taken, under the lock."""
         if key not in self._streams:
             return False
         kept = self._kept.get(key)
@@ -224,8 +232,9 @@ class Inbox:
             self._refuse(item.reply, "request refused: no reply key", e)
             return _SKIPPED
         with self._lock:
-            if item.run != self._run:
-                return _SKIPPED
+            if self._ended is not None and item.run <= self._ended:
+                return _SKIPPED  # its run has ended
+            self._run_of[key] = item.run
             if isinstance(item.reply, ChanReply):
                 self._calls[key] = (item.id, item.reply)
             else:
@@ -243,11 +252,9 @@ class Inbox:
     def _give_up(self, gave_up: GaveUp) -> None:
         """Forget the submit() whose route waits for its reply no more."""
         with self._lock:
-            if gave_up.run != self._run:
-                return
             for key, (ident, _) in self._calls.items():
-                if ident == gave_up.id:
-                    del self._calls[key]
+                if ident == gave_up.id and self._run_of[key] == gave_up.run:
+                    self._forget(key)
                     return
 
     def _refuse(
@@ -301,6 +308,8 @@ class Inbox:
                 stream.close()
 
     def _forget(self, key: Hashable) -> None:
+        self._run_of.pop(key, None)
+        self._calls.pop(key, None)
         self._streams.pop(key, None)
         self._kept.pop(key, None)
 

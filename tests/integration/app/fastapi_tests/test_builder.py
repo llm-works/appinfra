@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.app.fastapi.runtime.adapter import NATIVE_TELEMETRY
+from appinfra.app.fastapi.runtime.app import NATIVE_TELEMETRY
 
 
 @pytest.fixture

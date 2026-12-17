@@ -85,7 +85,7 @@ fastapi = [
     # tested version, raised after testing a newer one
     # FastAPI takes telemetry= from 0.142: on an older one ApiConfig.telemetry must keep
     # its default. A floor of 0.142 lets the NATIVE_TELEMETRY check in
-    # appinfra/app/fastapi/runtime/adapter.py go; 0.165.2, TELEMETRY_DEFAULT in
+    # appinfra/app/fastapi/runtime/app.py go; 0.165.2, TELEMETRY_DEFAULT in
     # appinfra/app/fastapi/config/api.py
     "fastapi>=0.133.0,<0.169",
     "uvicorn[standard]>=0.23.0,<0.58",

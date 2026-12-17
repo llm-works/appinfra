@@ -18,6 +18,10 @@ from ....runtime.chan import ClosedError
 from ....runtime.core.task import _current_stop
 from ..config.ipc import IPCConfig
 
+# A run of a server's subprocess: the server's start, the run's task id. Later
+# runs compare greater: a start's runs share a runtime, whose ids grow
+Run = tuple[int, int]
+
 
 @dataclass(frozen=True, slots=True)
 class Request:
@@ -26,7 +30,7 @@ class Request:
 
     body: Any
     reply: ChanReply[Any] | Chan[Any]
-    run: int
+    run: Run
     id: int
 
 
@@ -34,7 +38,7 @@ class Request:
 class GaveUp:
     """The route of submit() *id* of *run* stopped waiting for its reply."""
 
-    run: int
+    run: Run
     id: int
 
 
@@ -67,7 +71,7 @@ class IPCChannel:
             return await request.app.state.ipc_channel.submit(data, timeout=60.0)
     """
 
-    def __init__(self, requests: Chan[Any], config: IPCConfig, run: int) -> None:
+    def __init__(self, requests: Chan[Any], config: IPCConfig, run: Run) -> None:
         self._requests = requests
         self._config = config
         self._run = run  # the subprocess's run, its requests are stamped with

@@ -23,7 +23,7 @@ from tests.helpers.wait import wait_until
 
 def _fastapi_available() -> bool:
     try:
-        from appinfra.app.fastapi.runtime.adapter import FASTAPI_AVAILABLE
+        from appinfra.app.fastapi.runtime.app import FASTAPI_AVAILABLE
 
         return FASTAPI_AVAILABLE
     except ImportError:

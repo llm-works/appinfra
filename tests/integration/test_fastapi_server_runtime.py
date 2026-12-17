@@ -8,6 +8,7 @@ The server is given the test's runtime (with_runtime())."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import signal
 import socket
@@ -26,7 +27,7 @@ from tests.helpers.wait import wait_until
 
 def _fastapi_available() -> bool:
     try:
-        from appinfra.app.fastapi.runtime.adapter import FASTAPI_AVAILABLE
+        from appinfra.app.fastapi.runtime.app import FASTAPI_AVAILABLE
 
         return FASTAPI_AVAILABLE
     except ImportError:
@@ -52,6 +53,14 @@ def _ping_handler() -> dict[str, str]:
 async def _startup_until_stopped(_app: Any) -> None:
     """A startup callback held until the child's task is told to stop: uvicorn
     binds after it, so the child serves no port before the stop."""
+    await this_task().stop.stopped()
+
+
+async def _signal_then_hold(port: int, _app: Any) -> None:
+    """A startup callback that connects to *port* once it runs, then is held
+    until the child's task is told to stop."""
+    with socket.create_connection(("127.0.0.1", port), timeout=DUE):
+        pass
     await this_task().stop.stopped()
 
 
@@ -162,10 +171,10 @@ class TestSupervision:
 
             assert wait_until(lambda: server.process is None, DUE)
             assert process.detail().exitcode == 0
-            # Private: the watcher, which ends just after the run's end is seen
-            supervisor = server._supervisor
+            # Private: the follower, which ends just after the run's end is seen
+            follower = server._follower
             assert wait_until(
-                lambda: supervisor is not None and not supervisor.running, DUE
+                lambda: follower is not None and not follower.alive(), DUE
             )
             server.start_subprocess()  # taken: no run follows a clean end
         finally:
@@ -199,6 +208,8 @@ class TestStop:
         starter = threading.Thread(target=server.start, daemon=True)
         starter.start()
         assert wait_until(lambda: server.process is not None and server.port != 0, DUE)
+        # Its port is reported before it is ready: a crash then fails the start
+        assert wait_until(lambda: server._follower is not None, DUE)  # Private
         _crash_and_wait(server)
         server.stop(timeout=5.0)
 
@@ -246,17 +257,10 @@ class TestStop:
             .with_on_startup(_startup_until_stopped, name="hold")
             .build()
         )
-        launched = threading.Event()
-        launch = server._launch  # Private: the start of a run, to stop after
-
-        def launch_then_signal(*args: Any) -> Any:
-            task = launch(*args)
-            launched.set()
-            return task
-
-        monkeypatch.setattr(server, "_launch", launch_then_signal)
+        # Private: the first run, spawned; nothing signals it
+        launched = lambda: wait_until(lambda: server._run is not None, DUE)  # noqa: E731
         stopper = threading.Thread(
-            target=lambda: launched.wait(30.0) and server.stop(timeout=5.0)
+            target=lambda: launched() and server.stop(timeout=5.0)
         )
         stopper.start()
         try:
@@ -265,23 +269,59 @@ class TestStop:
         finally:
             stopper.join(30.0)
 
+        assert not stopper.is_alive(), "stop() still blocks"
         assert not server.is_running
         assert server.process is None
 
+    def test_a_stop_during_the_childs_startup_fails_the_start(
+        self, rt: Runtime
+    ) -> None:
+        """stop() once the child runs its startup callbacks: uvicorn binds and
+        the run is ready after it, but the start fails all the same."""
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(DUE)  # the timeout is the failure path
+            hold = functools.partial(_signal_then_hold, listener.getsockname()[1])
+            server = _build_server(rt).with_on_startup(hold, name="hold").build()
+
+            def stop_in_startup() -> None:
+                listener.accept()[0].close()
+                server.stop(timeout=5.0)
+
+            stopper = threading.Thread(target=stop_in_startup)
+            stopper.start()
+            try:
+                with pytest.raises(StartError, match="stopped while starting"):
+                    server.start_subprocess()
+            finally:
+                stopper.join(30.0)
+
+        assert not stopper.is_alive(), "stop() still blocks"
+        assert not server.is_running
+
 
 class TestFailedStart:
-    def test_a_server_that_cannot_bind_fails_its_start(self, rt: Runtime) -> None:
+    @pytest.mark.parametrize(
+        "restarts",
+        [{"auto_restart": False}, {"restart_delay": 0.0}],
+        ids=["no-restart", "default-restart"],
+    )
+    def test_a_server_that_cannot_bind_fails_its_start(
+        self, rt: Runtime, restarts: dict[str, Any]
+    ) -> None:
         """Its port taken, the server's child fails to start: start_subprocess()
-        raises, and nothing is left running."""
+        raises, and nothing is left running, a restart already spawned included."""
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
             taken.bind(("127.0.0.1", 0))
             taken.listen()
             port = taken.getsockname()[1]
-            server = _build_server(rt, port=port, auto_restart=False).build()
+            server = _build_server(rt, port=port, **restarts).build()
 
             with pytest.raises(StartError) as raised:
                 server.start_subprocess()
 
-        assert f"uvicorn-{NAME}" in str(raised.value)
+        name = f"uvicorn-{NAME}"
+        assert name in str(raised.value)
         assert not server.is_running
         assert server.process is None
+        live = [t for t in rt._tasks.values() if t.name == name and not t.ended]
+        assert live == []  # Private: a run of it still in the runtime

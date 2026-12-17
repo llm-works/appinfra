@@ -189,6 +189,8 @@ server = (
     .with_auto_restart(True)
     .with_restart_delay(2.0)
     .with_max_restarts(10)
+    # Seconds each run has to serve, else it counts as a failure
+    .with_start_timeout(60.0)
     # Log isolation
     .with_log_file("/var/log/api.log")
     # IPC tuning
@@ -335,9 +337,6 @@ async def lifespan(app):
 server = ServerBuilder(lg, "myapi").with_lifespan(lifespan).build()
 ```
 
-**Note:** Using both `with_lifespan()` and startup/shutdown callbacks raises `ConfigError` at build
-time. Choose one approach: either use a lifespan context manager or individual callbacks.
-
 #### Request/Response Callbacks
 
 Run callbacks on every request:
@@ -385,10 +384,11 @@ or other values injected by your middleware.
 
 #### Error Handling
 
-- **Startup failures:** Raises `CallbackError` with callback name for debugging
-- **Shutdown failures:** Logs error (if logger available), then raises `CallbackError`
-- **Configuration conflicts:** Using both `with_lifespan()` and startup/shutdown callbacks raises
-  `ConfigError` at build time
+A callback that fails raises `CallbackError`, a `RuntimeError` naming the callback, with the
+failure as its cause. Startup and shutdown callbacks combine with `with_lifespan()`: startup
+callbacks run inside the lifespan (`after_lifespan=False`: before it), shutdown callbacks after it,
+even when a startup callback inside it failed. One registered with `after_lifespan=False` that
+fails ends the startup before the lifespan enters: no shutdown callback runs.
 
 ### Logger Access in Subprocess Mode
 
@@ -444,9 +444,8 @@ server = ServerBuilder(lg, "api").routes.with_middleware(TraceMiddleware).done()
 ### Exception Handlers in Subprocess Mode
 
 Exception handlers containing `Logger` instances cannot be used directly in subprocess mode because
-`Logger` cannot be pickled. Build-time validation will raise `ConfigError` if an unpicklable
-handler is detected. Use the `ExceptionHandler` base class to handle Logger serialization
-automatically:
+`Logger` cannot be pickled: `start_subprocess()` raises `StartError` naming the pickling error. Use
+the `ExceptionHandler` base class to handle Logger serialization automatically:
 
 ```python
 from appinfra.app.fastapi import ServerBuilder, ExceptionHandler
@@ -477,15 +476,13 @@ server = (
 2. Framework calls `set_logger()` with subprocess Logger after unpickling
 3. Handler's `handle()` method can use `self._lg` normally
 
-**Build-time validation:** If a handler cannot be pickled and doesn't implement `LoggerInjectable`,
-`build()` raises `RuntimeError` with guidance on how to fix it.
-
 For custom implementations, implement the `LoggerInjectable` protocol (`set_logger()` method) and
-handle `__getstate__`/`__setstate__` yourself.
+handle `__getstate__`/`__setstate__` yourself. Any object given to the builder that implements it,
+not only an exception handler, gets the subprocess Logger.
 
 ### Nested Closures in Subprocess Mode
 
-The server's process is a process task: its arguments, and the definitions they hold, are
+The server's process is a process task: its arguments, the builder's calls among them, are
 pickled as it starts. Route handlers, routers, middleware, callbacks —
 anything constructed via a nested function or local class — cannot cross that boundary: the
 pickle protocol rejects any callable whose qualname contains `<locals>`.
@@ -515,10 +512,10 @@ server = (
 )
 ```
 
-Every FastAPI definition accepts `Callable | Lazy` (including `with_router`, `with_middleware`,
+Every builder call accepts `Callable | Lazy` (including `with_router`, `with_middleware`,
 `with_on_startup`, `with_on_shutdown`, `with_lifespan`, `with_on_request`, `with_on_response`,
-`with_on_exception`, `with_exception_handler`, and `with_rate_limiter`). The factory runs in the
-child during `FastAPIAdapter.build()`, so the closure never pickles.
+`with_on_exception`, `with_exception_handler`, and `with_rate_limiter`). The child replays the
+builder's calls on its own FastAPI app, running each factory first, so the closure never pickles.
 
 **Unsupported:** parent state created *after* subprocess spawn (e.g. an `mp.Value` shared
 post-spawn) cannot cross `spawn` at all — `Lazy` is not a workaround for that. See
@@ -580,7 +577,8 @@ The server subprocess exits when:
 
 - `server.stop()` stops the subprocess's task. A subprocess still running after `timeout`
   (default 5s) gets SIGKILL; `stop()` waits up to the runtime's `kill_timeout` (default 1s) more for
-  it to exit, and raises `TimeoutError` if it has not.
+  it to exit, and raises `TimeoutError` if it has not. It can take up to 1s more to stop the
+  server's follower of its runs.
 - The parent process exits, including by SIGKILL. The subprocess checks for this every 0.1s, so an
   orphaned server releases its port instead of running on.
 - It receives SIGTERM or SIGINT (uvicorn's own signal handling). After SIGINT it ends cleanly and
@@ -873,6 +871,7 @@ config = ApiConfig(
     auto_restart=True,  # Restart on crash
     restart_delay=1.0,  # Delay before restart
     max_restarts=5,  # Max restarts (0=unlimited)
+    start_timeout=30.0,  # Seconds each run has to serve
     # Nested configs
     uvicorn=UvicornConfig(...),
     ipc=IPCConfig(...),  # None = direct mode

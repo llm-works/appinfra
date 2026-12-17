@@ -195,6 +195,12 @@ class SubprocessConfigurer(Generic[P]):
         self._parent._api.max_restarts = count
         return self
 
+    def with_start_timeout(self, seconds: float) -> Self:
+        """Seconds each run has to serve, else it is stopped and counts as a
+        failure."""
+        self._parent._api.start_timeout = seconds
+        return self
+
     def with_config(self, config: IPCConfig) -> Self:
         """Set entire IPC config at once."""
         self._parent._api.ipc = replace(config)

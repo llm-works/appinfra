@@ -5,13 +5,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import socket
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import uvicorn
 
-from ....runtime import Chan, ChanClosedError, StoppedError, StopSignal
+from ....runtime import StopSignal
 
 
 class WatchedServer(uvicorn.Server):
@@ -25,8 +25,8 @@ class WatchedServer(uvicorn.Server):
     their wait with StoppedError; a call still out on a dead parent's link
     fails with ClosedError.
 
-    Once uvicorn has started, the port it bound is sent on *events*: with
-    port 0 the OS picks it, and the parent counts the server up on it.
+    Once uvicorn has started, *serving* is called with the port it bound:
+    with port 0 the OS picks it.
     """
 
     should_exit: bool  # inherited from uvicorn.Server, declared for mypy
@@ -34,21 +34,20 @@ class WatchedServer(uvicorn.Server):
     servers: list[Any]  # inherited from uvicorn.Server, declared for mypy
 
     def __init__(
-        self, config: uvicorn.Config, stopping: StopSignal, events: Chan[Any]
+        self,
+        config: uvicorn.Config,
+        stopping: StopSignal,
+        serving: Callable[[int], Awaitable[None]],
     ) -> None:
         super().__init__(config)
         self._stopping = stopping
-        self._events = events
+        self._serving = serving
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        """Start uvicorn, then send the port it bound."""
+        """Start uvicorn, then report the port it bound."""
         await super().startup(sockets=sockets)
         if self.started:
-            port: int = self.servers[0].sockets[0].getsockname()[1]
-            # A stop now, or the parent's death, is seen again by on_tick,
-            # which exits into the normal shutdown; raised, it would skip it
-            with contextlib.suppress(StoppedError, ChanClosedError):
-                await self._events.asend(port, stop=self._stopping)
+            await self._serving(self.servers[0].sockets[0].getsockname()[1])
 
     async def on_tick(self, counter: int) -> bool:
         """Start shutdown once the task is stopping."""
