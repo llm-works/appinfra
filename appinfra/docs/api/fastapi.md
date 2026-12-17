@@ -619,7 +619,8 @@ main process failed (`inbox.fail(key, error)`) raises that error, from `submit()
 `submit()` takes one reply: the first the main process sends ends the request, whatever its
 `final`. It goes back as a `ChanReply` answer, one message with no round trip. A `submit()` that
 gives up, timed out or cancelled, tells the main process so: once `inbox.recv()` has taken that,
-the request has ended and its key is free. A reply sent before then is dropped in the subprocess.
+the request has ended. A reply sent before then is dropped in the subprocess. The give-up is best
+effort: with the requests Chan full it is dropped, and the request stays until its reply.
 
 ### Streaming Responses
 
@@ -748,8 +749,10 @@ The main process takes each request from `server.inbox` under a key, and replies
   `submit()` returns the first value.
 - `inbox.fail(key, error)` ends the request with an exception, which the route's `submit()` or
   `stream()` raises. The exception must pickle, and its class be importable in both processes.
-- Both may be called from any thread but an event loop's: a stream value waits for the
-  subprocess to take it. Neither waits for a client (see [Reply Capacity](#reply-capacity)).
+- Both may be called from any thread but an event loop's, where they raise `RuntimeError`, as
+  `recv()` and `flush()` do: a stream value waits for the subprocess to take it. Neither waits
+  for a client (see [Reply Capacity](#reply-capacity)). A stream value that does not pickle
+  raises from `reply()`, and the stream goes on.
 - Both return False once the request has ended: a final reply or a failure was sent, its route
   gave up on it or its client went, or the subprocess run it came from ended. A producer stops
   working on that request then.

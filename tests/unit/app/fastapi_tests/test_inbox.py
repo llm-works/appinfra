@@ -22,7 +22,7 @@ _IDS = itertools.count(1)
 def _inbox(key: KeyOf | None = None) -> tuple[Inbox, Chan[Any]]:
     requests: Chan[Any] = Chan(None)
     inbox = Inbox(MagicMock(), requests, key or Serial())
-    inbox._serving(RUN)  # Private: as the server does on each run
+    inbox._bind_run(RUN)  # Private: as the server does on each run
     return inbox, requests
 
 
@@ -236,7 +236,7 @@ class TestRuns:
         stream, _ = _taken(inbox, requests)
         _send(requests, "x", ChanReply())
         call, _ = inbox.recv(timeout=0)
-        inbox._serving(None)  # Private: as the server does once the run ends
+        inbox._bind_run(None)  # Private: as the server does once the run ends
         assert inbox.pending_count == 0
         assert not inbox.reply(stream, "late", final=False)
         assert not inbox.reply(call, "late")
@@ -245,7 +245,7 @@ class TestRuns:
         inbox, requests = _inbox()
         _request(requests, "old")  # sent before its run ended, taken after
         _send(requests, "new", Chan(1), run=RUN + 1)
-        inbox._serving(RUN + 1)  # Private
+        inbox._bind_run(RUN + 1)  # Private
         assert inbox.recv(timeout=0)[1] == "new"
         assert inbox.pending_count == 1
 
@@ -310,7 +310,19 @@ class TestSlowClient:
         assert inbox.pending_count == 0
         assert not inbox.reply(key, "c", final=False)
 
-    def test_a_kept_value_that_does_not_pickle_ends_the_request(self) -> None:
+    def test_a_value_that_does_not_pickle_raises_though_it_would_be_kept(
+        self,
+    ) -> None:
+        """As one with room does: the stream goes on."""
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests, capacity=1)
+        inbox.reply(key, "a", final=False)
+        with pytest.raises(Exception, match="pickle"):
+            inbox.reply(key, lambda: 0, final=False)
+        assert inbox.reply(key, "b", final=False)
+        assert inbox.kept(key) == 1
+
+    def test_a_kept_value_whose_send_fails_ends_the_request(self) -> None:
         inbox, requests = _inbox()
         key, reply = _taken(inbox, requests, capacity=1)
         inbox.reply(key, "a", final=False)
@@ -321,6 +333,24 @@ class TestSlowClient:
         assert _closed(unsendable)  # no final value: the route raises
         assert inbox._lg.warning.called  # Private
         assert _held(reply) == ["a"]
+
+
+class TestOnALoop:
+    @pytest.mark.asyncio
+    async def test_its_blocking_calls_are_refused(self) -> None:
+        """Whether or not a call would cross to the subprocess."""
+        inbox, requests = _inbox()
+        reply = _request(requests, "x")
+        for call in (
+            lambda: inbox.recv(timeout=0),
+            lambda: inbox.reply(1, "a"),
+            lambda: inbox.fail(1, ValueError()),
+            inbox.flush,
+        ):
+            with pytest.raises(RuntimeError, match="to_thread"):
+                call()
+        assert len(requests) == 1  # not taken
+        assert _held(reply) == []
 
 
 class _Unsendable(Chan[Any]):

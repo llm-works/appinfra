@@ -53,6 +53,12 @@ class Final:
     value: Any
 
 
+def requests_chan(config: IPCConfig) -> Chan[Any]:
+    """A server's requests Chan: room for as many requests as the subprocess
+    lets be in flight, and a GaveUp for each."""
+    return Chan(2 * config.max_pending)
+
+
 class IPCChannel:
     """Request/reply from the FastAPI subprocess's routes to the parent.
 

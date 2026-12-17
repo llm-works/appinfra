@@ -89,7 +89,7 @@ class TestServer:
             adapter=MagicMock(),
             requests=requests,
         )
-        server._serving(1)  # Private: as the first run's launch does
+        server._bind_run(1)  # Private: as the first run's launch does
         requests.send(Request("x", Chan(1), 1, 1))
 
         assert server.inbox is not None
@@ -218,7 +218,7 @@ class TestServerSubprocessMode:
         server = _subprocess_server()
         server.start_subprocess()
         ended = runtime_deps["supervisor_cls"].call_args.args[5]
-        server._serving(1)  # Private: as the run's launch does
+        server._bind_run(1)  # Private: as the run's launch does
         server._requests.send(Request("x", Chan(1), 1, 1))  # Private: as a route
         key, _ = server.inbox.recv(timeout=0)
 

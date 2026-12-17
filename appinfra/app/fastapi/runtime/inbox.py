@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import itertools
+import pickle
 import threading
 import time
 from collections import deque
@@ -42,8 +44,9 @@ class Serial:
 class Inbox:
     """The requests of a FastAPI server's subprocess, each under a key.
 
-    Take requests on one thread; reply() and fail() from any thread but an
-    event loop's, never waiting for a client. A route's submit() takes one
+    Made by the Server, as server.inbox; not built directly. Take requests
+    on one thread; reply() and fail() from any thread but an event loop's,
+    never waiting for a client. A route's submit() takes one
     reply; its stream() takes values up to the final one, those its client
     has no room for yet kept here and sent by recv() or flush(). A request
     ends with its final reply, its failure, its route giving up on it, or the
@@ -89,6 +92,7 @@ class Inbox:
             StoppedError: If *stop* was set while waiting.
             ClosedError: Once the Inbox is closed and its requests taken.
         """
+        _refuse_on_a_loop("recv")
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             wait = _left(deadline)
@@ -121,6 +125,7 @@ class Inbox:
         Raises:
             Exception: As pickle.dumps(), for a stream value; it goes on.
         """
+        _refuse_on_a_loop("reply")
         with self._lock:
             return self._reply(key, value, final)
 
@@ -128,6 +133,7 @@ class Inbox:
         """End the request of *key* with *error*, raised in its route; False
         if it has ended. A stream whose *error* does not pickle ends without
         it, its route raising ClosedError."""
+        _refuse_on_a_loop("fail")
         with self._lock:
             try:
                 return self._reply(key, Failure(error), True)
@@ -138,6 +144,7 @@ class Inbox:
 
     def flush(self) -> bool:
         """Send what is kept that now has room; True if some is still kept."""
+        _refuse_on_a_loop("flush")
         with self._lock:
             for key in list(self._kept):
                 self._flush(key)
@@ -148,7 +155,7 @@ class Inbox:
         taken can still be replied to: flush() sends what is kept for them."""
         self._requests.close()
 
-    def _serving(self, run: int | None) -> None:
+    def _bind_run(self, run: int | None) -> None:
         """Take the requests of subprocess run *run*; None while none runs.
         Those of an earlier run have ended: no route waits for them."""
         with self._lock:
@@ -169,11 +176,11 @@ class Inbox:
         if kept is not None:
             if kept[-1][1]:
                 return False  # its final value is kept: ended
-            kept.append((value, final))
+            kept.append((_pickled(value), final))
             return True
         try:
             if not self._send(key, value, final):
-                self._kept[key] = deque([(value, final)])
+                self._kept[key] = deque([(_pickled(value), final)])
         except ClosedError:
             self._forget(key)
             return False
@@ -247,7 +254,7 @@ class Inbox:
                 kept.popleft()
         except ClosedError:
             self._forget(key)
-        except Exception as e:  # a kept value does not pickle
+        except Exception as e:  # the send itself failed; kept values pickle
             self._lg.warning("reply not sent, request ended", extra={"exception": e})
             self._end(key)
         if not kept:
@@ -272,6 +279,21 @@ def _answer(call: ChanReply[Any], value: Any) -> None:
         call.fail(value.error)
     else:
         call.answer(value)
+
+
+def _pickled(value: Any) -> Any:
+    """*value*, once it is known to pickle, as a send() would find it."""
+    pickle.dumps(value)
+    return value
+
+
+def _refuse_on_a_loop(call: str) -> None:
+    """Refuse Inbox.*call*(), which can block on the subprocess, on a loop."""
+    if asyncio._get_running_loop() is not None:
+        raise RuntimeError(
+            f"Inbox.{call}() would block the event loop; "
+            f"run it with asyncio.to_thread()"
+        )
 
 
 def _left(deadline: float | None) -> float | None:

@@ -229,14 +229,14 @@ class TestReplyCapacity:
         await stream.aclose()
 
     @pytest.mark.asyncio
-    async def test_an_unbounded_reply_takes_posts(self) -> None:
+    async def test_an_unbounded_reply_never_fills(self) -> None:
         channel, requests = _channel(reply_capacity=None)
 
         async def parent() -> None:
             _, reply = await _taken(requests)
             for i in range(99):
-                reply.post(i)
-            reply.post(Final(99))
+                reply.send(i, timeout=0)  # as the inbox sends
+            reply.send(Final(99), timeout=0)
 
         answering = asyncio.create_task(parent())
         values = [v async for v in channel.stream("x", timeout=5.0)]

@@ -32,7 +32,7 @@ def test_replies_from_several_threads_keep_each_key_in_order() -> None:
     producers go on."""
     requests: Chan[Any] = Chan(None)
     inbox = Inbox(MagicMock(), requests, Serial())
-    inbox._serving(1)  # Private: as the server does for its first run
+    inbox._bind_run(1)  # Private: as the server does for its first run
     replies: list[Chan[Any]] = [Chan(2) for _ in range(4)]
     for i, reply in enumerate(replies):
         requests.send(Request(i, reply, 1, i))

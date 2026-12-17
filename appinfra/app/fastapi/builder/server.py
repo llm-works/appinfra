@@ -35,6 +35,7 @@ from ..runtime.adapter import (
     ServerDefinitions,
 )
 from ..runtime.inbox import KeyOf
+from ..runtime.ipc import requests_chan
 from ..runtime.server import Server
 from .route import RouteConfigurer
 from .subprocess import SubprocessConfigurer
@@ -52,13 +53,6 @@ def _copy_api(config: ApiConfig) -> ApiConfig:
         uvicorn=replace(config.uvicorn),
         ipc=replace(config.ipc) if config.ipc is not None else None,
     )
-
-
-def _requests(config: IPCConfig) -> Chan[Any]:
-    """The server's requests Chan: room for as many requests as the
-    subprocess lets be in flight, so one it admits does not wait for room,
-    and for each one's give-up."""
-    return Chan(2 * config.max_pending)
 
 
 class ServerBuilder:
@@ -545,7 +539,7 @@ class ServerBuilder:
             # The one IPCConfig both ends read: it sizes requests here and
             # bounds the requests in flight in the subprocess
             config.ipc = config.ipc or IPCConfig()
-            requests = _requests(config.ipc)
+            requests = requests_chan(config.ipc)
         return Server(
             lg=self._lg,
             name=self._name,

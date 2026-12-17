@@ -58,7 +58,7 @@ class Supervisor:
         self._name = name
         self._launch = launch
         self._restarts = restarts
-        self._on_end = ended
+        self._report_end = ended
         self._lock = threading.Lock()  # the current run, between stop() and a restart
         self._stopped = False  # by stop(): no run starts after it
         self._task: Task | None = None  # the current run's, None between runs
@@ -153,7 +153,7 @@ class Supervisor:
             try:
                 _end(task, timeout)
             finally:
-                self._on_end()  # its cancelled watcher does not see it end
+                self._report_end()  # its cancelled watcher does not see it end
         # Cancelled first, it ends at once; one that has not keeps running true
         grace = max(_left(deadline), WATCHER_GRACE)
         if watcher is not None and not watcher.join(grace):
@@ -181,7 +181,7 @@ class Supervisor:
             if current:
                 self._task, self._port = None, 0
         if current:  # a stale end, of a run stop() took over, is not this run's
-            self._on_end()
+            self._report_end()
 
     def _watch(self, events: Chan[Any]) -> None:
         """Follow the runs until none will start again; raise the last one's
