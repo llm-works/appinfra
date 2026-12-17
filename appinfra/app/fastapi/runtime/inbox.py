@@ -74,6 +74,7 @@ class Inbox:
         self._streams: dict[Hashable, Chan[Any]] = {}  # each stream()'s
         # Per stream, the (value, final) not sent yet: its Chan was full
         self._kept: dict[Hashable, deque[tuple[Any, bool]]] = {}
+        self._woken = False  # a _WAKE is on the requests, not taken yet
 
     @property
     def pending_count(self) -> int:
@@ -129,8 +130,9 @@ class Inbox:
         takes the give-up.
 
         Raises:
-            Exception: As pickle.dumps(), for a stream value, which must
-                pickle on its own, no Chan in it; the stream goes on.
+            Exception: As pickle.dumps() and pickle.loads(), for a stream
+                value, which must pickle on its own, no Chan in it; the
+                stream goes on.
         """
         _refuse_on_a_loop("reply")
         with self._lock:
@@ -188,16 +190,17 @@ class Inbox:
                 return False
             kept = self._kept.get(key)
         # The same answer whether it is sent now or kept: plain pickle, which
-        # also refuses the Chans a send would carry across
-        data = pickle.dumps(value)
+        # also refuses the Chans a send would carry across; kept, the copy is
+        # the value as it is now, as a send takes it
+        copy = pickle.loads(pickle.dumps(value))
         if kept is not None:
-            kept.append((pickle.loads(data), final))  # as it is now, as sent
+            kept.append((copy, final))
             return True
         try:
             if not self._send(key, value, final):
-                if not self._kept:
+                if not self._kept and not self._woken:
                     self._wake()
-                self._kept[key] = deque([(pickle.loads(data), final)])
+                self._kept[key] = deque([(copy, final)])
         except ClosedError:
             self._forget(key)
             return False
@@ -208,6 +211,8 @@ class Inbox:
         a give-up, a request of a run that ended, or one refused for having
         no key."""
         if item is _WAKE:
+            with self._lock:
+                self._woken = False
             return _SKIPPED
         if isinstance(item, GaveUp):
             self._give_up(item)
@@ -228,10 +233,12 @@ class Inbox:
             return key
 
     def _wake(self) -> None:
-        """Wake a recv() waiting with nothing kept; a full requests Chan wakes
-        it anyway, and a closed one has no recv() left to wake."""
+        """Wake a recv() waiting with nothing kept, once until it takes the
+        wake; a full requests Chan wakes it anyway, and a closed one has no
+        recv() left to wake."""
         with contextlib.suppress(ClosedError, TimeoutError):
             self._requests.send(_WAKE, timeout=0)
+            self._woken = True
 
     def _give_up(self, gave_up: GaveUp) -> None:
         """Forget the submit() whose route waits for its reply no more."""

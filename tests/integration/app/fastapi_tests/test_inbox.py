@@ -66,15 +66,16 @@ def test_replies_from_several_threads_keep_each_key_in_order() -> None:
 
 def test_a_recv_waiting_with_nothing_kept_sends_what_is_kept_since() -> None:
     """No other request comes to wake it: the kept value does."""
-    requests: Chan[Any] = Chan(None)
+    requests = _Watched()
     inbox = Inbox(MagicMock(), requests, Serial())
     inbox._bind_run(1)  # Private: as the server does for its first run
     reply: Chan[Any] = Chan(1)
     requests.send(Request("x", reply, 1, 1))
     key, _ = inbox.recv(timeout=0)
     taking = threading.Thread(target=_take_until_closed, args=(inbox,))
-    taking.start()  # waits in recv(), nothing kept
+    taking.start()
     try:
+        assert requests.waiting.wait(DUE)  # flushed, and waits with no timeout
         assert inbox.reply(key, "a", final=False)
         assert inbox.reply(key, "end")  # kept: the Chan holds "a"
         assert reply.recv(timeout=DUE) == "a"
@@ -83,6 +84,19 @@ def test_a_recv_waiting_with_nothing_kept_sends_what_is_kept_since() -> None:
         inbox.close()
         taking.join(DUE)
     assert not taking.is_alive()
+
+
+class _Watched(Chan[Any]):
+    """A requests Chan that tells when a recv() waits on it with no timeout."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.waiting = threading.Event()
+
+    def recv(self, timeout: float | None = None, **kwargs: Any) -> Any:
+        if timeout is None:
+            self.waiting.set()
+        return super().recv(timeout, **kwargs)
 
 
 def _take_until_closed(inbox: Inbox) -> None:

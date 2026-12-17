@@ -299,6 +299,27 @@ class TestSlowClient:
         with pytest.raises(TimeoutError):  # takes the wake, and no request
             inbox.recv(timeout=0)
 
+    def test_one_wake_at_most_waits_on_the_requests(self) -> None:
+        """A client a value behind keeps and empties the backlog on each
+        reply: the wakes would fill the room requests and give-ups have."""
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests, capacity=1)
+        inbox.reply(key, 0, final=False)
+        for i in range(1, 10):
+            inbox.reply(key, i, final=False)  # kept, the one before it sent
+            reply.recv(timeout=0)  # the client takes one
+        assert len(requests) == 1
+        with pytest.raises(TimeoutError):  # takes it; the next keep wakes again
+            inbox.recv(timeout=0)
+
+    def test_a_value_that_does_not_load_is_refused_with_room_too(self) -> None:
+        """Not only when it is kept: the answer does not hang on the room."""
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests, capacity=1)
+        with pytest.raises(TypeError):
+            inbox.reply(key, _UnloadableError(1, 2), final=False)
+        assert _held(reply) == []
+
     def test_a_kept_value_is_sent_as_it_was_replied(self) -> None:
         """Not as its producer changed it since, as a send then would not."""
         inbox, requests = _inbox()
@@ -440,3 +461,10 @@ class _Unsendable(Chan[Any]):
 
     def send(self, value: Any, timeout: float | None = None, **_: Any) -> None:
         raise TypeError("cannot pickle '_thread.lock' object")
+
+
+class _UnloadableError(Exception):
+    """Pickles, but loads as _UnloadableError(a): b is missing."""
+
+    def __init__(self, a: int, b: int) -> None:
+        super().__init__(a)

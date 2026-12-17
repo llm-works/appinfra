@@ -55,8 +55,8 @@ class Final:
 
 def requests_chan(config: IPCConfig) -> Chan[Any]:
     """A server's requests Chan: room for as many requests as the subprocess
-    lets be in flight, and a GaveUp for each."""
-    return Chan(2 * config.max_pending)
+    lets be in flight, a GaveUp for each, and the inbox's one wake."""
+    return Chan(2 * config.max_pending + 1)
 
 
 class IPCChannel:
