@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import multiprocessing
 import os
 import platform
@@ -156,7 +157,11 @@ async def _connection(port: int, path: str, window: tuple[float, float]) -> _Loa
         while time.time() < window[1]:
             sent = time.time()
             writer.write(request)
-            ok = await _response(reader)
+            try:
+                ok = await _response(reader)
+            except (asyncio.IncompleteReadError, ConnectionError):
+                load.failed += 1  # the server dropped the connection
+                break
             done = time.time()
             if sent < window[0] or done > window[1]:
                 continue
@@ -333,6 +338,14 @@ def _positive(value: str) -> int:
     return count
 
 
+def _seconds(value: str) -> float:
+    """An argparse type: a finite number of seconds above 0."""
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError(f"must be above 0 and finite, got {value}")
+    return seconds
+
+
 class Bench(App):
     """The benchmark, as the app's one command."""
 
@@ -342,7 +355,7 @@ class Bench(App):
         add = self.parser.add_argument
         add("-c", "--connections", type=_positive, default=64, help="in all")
         add("-k", "--clients", type=_positive, default=4, help="client processes")
-        add("-d", "--duration", type=float, default=2.0, help="seconds per route")
+        add("-d", "--duration", type=_seconds, default=2.0, help="seconds per route")
         add("--chunks", type=_positive, default=16, help="values per /stream")
         add("--no-color", action="store_true", help="plain text, no colors")
         add(

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx2
 import pytest
+from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 
@@ -402,6 +403,30 @@ class TestRequestCallbacks:
         assert response.json() == {"len": 5}
 
     @pytest.mark.asyncio
+    async def test_request_and_response_callbacks_both_read_the_body(self):
+        bodies: list[bytes] = []
+
+        async def peek(request: Request) -> None:
+            bodies.append(await request.body())
+
+        async def after(request: Request, response: Any) -> Any:
+            bodies.append(await request.body())
+            return response
+
+        async def route(request: Request) -> dict[str, int]:
+            return {"len": len(await request.body())}
+
+        builder = _builder().with_on_request(peek).with_on_response(after)
+        builder.routes.with_route("/r", route, methods=["POST"])
+        transport = httpx2.ASGITransport(app=_built(builder))
+
+        async with httpx2.AsyncClient(transport=transport, base_url="http://t") as c:
+            response = await asyncio.wait_for(c.post("/r", content=b"hello"), 5.0)
+
+        assert response.json() == {"len": 5}
+        assert bodies == [b"hello", b"hello"]
+
+    @pytest.mark.asyncio
     async def test_exception_callbacks_see_a_stream_that_fails_midway(self):
         seen: list[str] = []
 
@@ -540,6 +565,28 @@ class TestSentCallbacks:
         assert response.size == len(got.content)
         assert response.complete
         assert response.seconds >= 0
+
+    @pytest.mark.asyncio
+    async def test_a_sent_callback_times_the_response_not_its_background_task(self):
+        clock = MagicMock()
+        clock.monotonic.return_value = 0.0
+        seen: list[SentResponse] = []
+
+        async def sent(request: Any, response: SentResponse) -> None:
+            seen.append(response)
+
+        async def later() -> None:  # async: a sync one runs in a worker thread
+            clock.monotonic.return_value = 10.0  # the response went out before
+
+        async def route() -> JSONResponse:
+            return JSONResponse({}, background=BackgroundTask(later))
+
+        builder = _builder().with_on_response_sent(sent)
+        builder.routes.with_route("/x", route)
+
+        with patch("appinfra.app.fastapi.runtime.app.time", clock):
+            await _get(_built(builder), "/x")
+        assert [r.seconds for r in seen] == [0.0]
 
     @pytest.mark.asyncio
     async def test_a_stream_cut_short_is_incomplete(self):

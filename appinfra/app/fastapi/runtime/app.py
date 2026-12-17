@@ -192,12 +192,15 @@ def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan | None:
 def _add_callbacks(app: FastAPI, hooks: Hooks, lg: Logger | None) -> None:
     """The request and exception callbacks' middleware, inside the response
     callbacks': an exception callback sees the app's errors only."""
-    if hooks["request"] or hooks["exception"]:
+    # With response callbacks, request callbacks share their Request: one body
+    requests, responses = hooks["request"], hooks["response"]
+    inner = [] if responses else requests
+    if inner or hooks["exception"]:
         app.add_middleware(
-            _Callbacks, requests=hooks["request"], failures=hooks["exception"], lg=lg
+            _Callbacks, requests=inner, failures=hooks["exception"], lg=lg
         )
-    if hooks["response"]:
-        app.middleware("http")(_responses(hooks["response"], lg))
+    if responses:
+        app.middleware("http")(_responses(requests, responses, lg))
 
 
 class _Callbacks:
@@ -253,13 +256,16 @@ class _Replay:
 
 
 def _responses(
-    callbacks: list[NamedCallback], lg: Logger | None
+    requests: list[NamedCallback], callbacks: list[NamedCallback], lg: Logger | None
 ) -> Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]:
-    """The response callbacks' BaseHTTPMiddleware: each gets a replaceable Response."""
+    """The response callbacks' BaseHTTPMiddleware, running *requests* first:
+    each gets a replaceable Response."""
 
     async def responses(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
+        for callback in requests:
+            await _call(callback, "Request", lg, request)
         response = await call_next(request)
         for callback in callbacks:
             response = await _call(callback, "Response", lg, request, response)
@@ -290,8 +296,8 @@ class _Sent:
         seen = _Seen()
 
         async def watched(message: Message) -> None:
-            seen.see(message)
             await send(message)
+            seen.see(message)
 
         try:
             await self.app(scope, receive, watched)
@@ -309,7 +315,8 @@ class _Sent:
         # the exception callbacks see it
         if seen.start is None:
             return
-        sent = seen.response(time.monotonic() - began)
+        ended = seen.ended if seen.ended is not None else time.monotonic()
+        sent = seen.response(ended - began)
         failures = await _observe(self._callbacks, "Sent", self._lg, request, sent)
         if failed is not None:
             _noted(failed, failures)
@@ -324,6 +331,7 @@ class _Seen:
     start: Message | None = None
     size: int = 0
     complete: bool = False
+    ended: float | None = None  # when the last body message went out
 
     def see(self, message: Message) -> None:
         """Take in a message sent to the client."""
@@ -332,6 +340,8 @@ class _Seen:
         elif message["type"] == "http.response.body":
             self.size += len(message.get("body", b""))
             self.complete = not message.get("more_body", False)
+            if self.complete:
+                self.ended = time.monotonic()
 
     def response(self, seconds: float) -> SentResponse:
         """The response seen, *seconds* after its request came."""
