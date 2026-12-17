@@ -702,6 +702,13 @@ class TestCheckConfig:
         with pytest.raises(ConfigError, match="Host"):
             check_config(ApiConfig(host=""))
 
+    @pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan")])
+    def test_rejects_a_start_timeout_not_above_0(self, timeout: float):
+        from appinfra.app.fastapi.runtime.child import check_config
+
+        with pytest.raises(ConfigError, match="start_timeout"):
+            check_config(ApiConfig(start_timeout=timeout))
+
     def test_rejects_a_telemetry_option_on_a_fastapi_without_telemetry(self):
         """Refused in the parent, before a spawn, as in direct mode."""
         from appinfra.app.fastapi.runtime.child import check_config
