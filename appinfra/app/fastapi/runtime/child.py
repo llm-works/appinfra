@@ -12,12 +12,12 @@ from ....runtime import Chan, ChanClosedError, StoppedError, Target, this_task
 from ....service import Service
 from ..config.api import ApiConfig
 from ..errors import ConfigError
-from .adapter import FastAPIAdapter, check_telemetry
+from .app import Step, build_app, check_telemetry
 from .ipc import IPCChannel
 
 
 class Uvicorn(Service):
-    """uvicorn serving the app *adapter* builds until stopped: ready once it
+    """uvicorn serving the app *steps* build until stopped: ready once it
     serves, its task's id and the port it bound sent on *ports* first. The
     routes reach the parent over *requests*, their requests stamped with the
     run: the server's *start* and the run's task id."""
@@ -28,14 +28,14 @@ class Uvicorn(Service):
     def __init__(
         self,
         name: str,
-        adapter: FastAPIAdapter,
+        steps: list[Step],
         config: ApiConfig,
         requests: Chan[Any] | None,
         ports: Chan[tuple[int, int]],
         start: int,
     ) -> None:
         self._name = name
-        self._adapter, self._config = adapter, config
+        self._steps, self._config = steps, config
         self._requests, self._ports = requests, ports
         self._start = start  # the server's start whose runs these are
 
@@ -58,13 +58,12 @@ class Uvicorn(Service):
 
         config = self._config
         setup_subprocess_logging(config.log_file, log_level=config.uvicorn.log_level)
-        self._adapter.inject_subprocess_logger(self._lg)
         ipc = (
             None
             if self._requests is None or config.ipc is None
             else IPCChannel(self._requests, config.ipc, (self._start, this_task().id))
         )
-        app = self._adapter.build(ipc_channel=ipc)
+        app = build_app(config, self._steps, ipc, self._lg)
         server = WatchedServer(
             uvicorn_config(app, config), self.stopping, self._serving
         )

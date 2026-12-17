@@ -27,7 +27,7 @@ from ....service import NotReadyError, RestartPolicy, Services, ServiceTask
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from ..errors import StartError, StartTimeoutError
-from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
+from .app import Step, build_app
 from .child import Uvicorn, check_config
 from .inbox import Inbox, KeyOf, Serial
 
@@ -99,7 +99,7 @@ class Server:
         lg: Logger,
         name: str,
         config: ApiConfig,
-        adapter: FastAPIAdapter,
+        steps: list[Step],
         requests: Chan[Any] | None = None,
         runtime: Runtime | None = None,
         reply_key: KeyOf | None = None,
@@ -111,7 +111,7 @@ class Server:
             lg: Logger instance
             name: Server name (for logging)
             config: API configuration
-            adapter: FastAPI adapter with route/middleware definitions
+            steps: The calls that build the app, as ServerBuilder records them
             requests: The Chan the subprocess's IPC requests arrive
                 on (enables subprocess mode), made by ipc.requests_chan():
                 room for the requests in flight and their give-ups
@@ -131,7 +131,7 @@ class Server:
 
         self._name = name
         self._config = config
-        self._adapter = adapter
+        self._steps = steps
         self._requests = requests
         self._inbox = (
             None if requests is None else Inbox(lg, requests, reply_key or Serial())
@@ -185,7 +185,7 @@ class Server:
         The actual running app is inside the subprocess.
         """
         if self._app is None:
-            self._app = self._adapter.build()
+            self._app = build_app(self._config, self._steps)
         return self._app
 
     @property
@@ -357,7 +357,7 @@ class Server:
         self._starts += 1
         start = self._starts
         service = Uvicorn(
-            name, self._adapter, self._config, self._requests, self._ports, start
+            name, self._steps, self._config, self._requests, self._ports, start
         )
         try:
             self._run = services.spawn(service, restart=self._policy())
@@ -368,7 +368,9 @@ class Server:
         except (NotReadyError, RuntimeError) as e:  # ended, or stop() came first
             if self._stop_asked:
                 raise StartError(f"{name}: stopped while starting") from None
-            raise StartError(f"{name}: ended before it served: {e}") from e
+            # A run that ended unready carries why as its cause
+            cause = e.__cause__ or e
+            raise StartError(f"{name}: ended before it served: {cause}") from e
         follow = f"{name}-runs"
         self._follower = rt.spawn(
             self._follow, services, start, self._run, name=follow, target=Target.LOCAL
@@ -473,8 +475,7 @@ class Server:
         """Run uvicorn directly in current process (blocking)."""
         import uvicorn
 
-        self._adapter.add_startup_callback(self._make_server_started_callback())
-        app = self._adapter.build()
+        app = build_app(self._config, [*self._steps, self._started_step()])
 
         self._lg.debug(
             "starting server...",
@@ -492,8 +493,8 @@ class Server:
             **self._config.uvicorn.to_uvicorn_kwargs(),
         )
 
-    def _make_server_started_callback(self) -> LifecycleCallbackDefinition:
-        """Create callback to log when server is actually listening."""
+    def _started_step(self) -> Step:
+        """A startup callback logging that the server listens."""
         lg = self._lg
         name = self._name
         host = self._config.host
@@ -505,7 +506,7 @@ class Server:
                 extra={"server": name, "host": host, "port": port},
             )
 
-        return LifecycleCallbackDefinition(log_server_started, "_server_started")
+        return Step("startup", (log_server_started, "_server_started"))
 
 
 def _left(deadline: float) -> float:

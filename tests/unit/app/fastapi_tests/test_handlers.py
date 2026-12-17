@@ -7,17 +7,12 @@ from __future__ import annotations
 
 import pickle
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.app.fastapi.config.api import ApiConfig
-from appinfra.app.fastapi.errors import ConfigError
 from appinfra.app.fastapi.handlers import ExceptionHandler, LoggerInjectable
-from appinfra.app.fastapi.runtime.adapter import (
-    ExceptionHandlerDefinition,
-    FastAPIAdapter,
-)
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -45,16 +40,6 @@ class HandlerWithState(ExceptionHandler):
         from starlette.responses import JSONResponse
 
         return JSONResponse({"error": str(exc)}, status_code=500)
-
-
-class PicklableHandlerWithLoggerAttr:
-    """Handler that can be pickled but has a Logger attribute (for warning test)."""
-
-    def __init__(self) -> None:
-        self.lg: object = None  # Will be set to a Logger
-
-    def __call__(self, request: object, exc: Exception) -> None:
-        pass
 
 
 class TestLoggerInjectableProtocol:
@@ -205,167 +190,17 @@ class TestExceptionHandlerCall:
         assert handler.handled is True
 
 
-class TestFastAPIAdapterInjectSubprocessLogger:
-    """Tests for FastAPIAdapter.inject_subprocess_logger."""
+def test_a_handler_sent_to_the_subprocess_gets_its_logger():
+    """Pickling strips its logger; building the app there gives it one."""
+    from appinfra.app.fastapi import ServerBuilder
+    from appinfra.app.fastapi.runtime.app import build_app
 
-    @pytest.fixture
-    def mock_fastapi(self):
-        """Mock FastAPI module."""
-        with (
-            patch("appinfra.app.fastapi.runtime.adapter.FASTAPI_AVAILABLE", True),
-            patch("appinfra.app.fastapi.runtime.adapter.FastAPI") as mock_fastapi,
-            patch("appinfra.app.fastapi.runtime.adapter.CORSMiddleware"),
-        ):
-            mock_app = MagicMock()
-            mock_fastapi.return_value = mock_app
-            yield {"FastAPI": mock_fastapi, "app": mock_app}
+    handler = ConcreteHandler(MagicMock())
+    builder = ServerBuilder(MagicMock(), "test").routes
+    builder.with_exception_handler(ValueError, handler)
+    steps = pickle.loads(pickle.dumps(builder.done()._steps))
+    lg = MagicMock()
 
-    def test_injects_into_logger_injectable_handler(self, mock_fastapi):
-        """Test inject_subprocess_logger injects logger into LoggerInjectable handlers."""
-        adapter = FastAPIAdapter(ApiConfig())
+    build_app(ApiConfig(), steps, lg=lg)
 
-        mock_lg = MagicMock()
-        handler = ConcreteHandler(mock_lg)
-        adapter.add_exception_handler(ExceptionHandlerDefinition(ValueError, handler))
-
-        # Simulate subprocess scenario: logger is None after unpickling
-        handler._lg = None
-
-        new_lg = MagicMock()
-        adapter.inject_subprocess_logger(new_lg)
-
-        assert handler._lg is new_lg
-
-    def test_ignores_non_injectable_handlers(self, mock_fastapi):
-        """Test inject_subprocess_logger ignores handlers without LoggerInjectable."""
-        adapter = FastAPIAdapter(ApiConfig())
-
-        def plain_handler(request, exc):
-            pass
-
-        adapter.add_exception_handler(
-            ExceptionHandlerDefinition(ValueError, plain_handler)
-        )
-
-        # Should not raise
-        new_lg = MagicMock()
-        adapter.inject_subprocess_logger(new_lg)
-
-    def test_injects_into_multiple_handlers(self, mock_fastapi):
-        """Test inject_subprocess_logger injects into multiple handlers."""
-        adapter = FastAPIAdapter(ApiConfig())
-
-        mock_lg = MagicMock()
-        handler1 = ConcreteHandler(mock_lg)
-        handler2 = ConcreteHandler(mock_lg)
-        handler1._lg = None
-        handler2._lg = None
-
-        adapter.add_exception_handler(ExceptionHandlerDefinition(ValueError, handler1))
-        adapter.add_exception_handler(ExceptionHandlerDefinition(TypeError, handler2))
-
-        new_lg = MagicMock()
-        adapter.inject_subprocess_logger(new_lg)
-
-        assert handler1._lg is new_lg
-        assert handler2._lg is new_lg
-
-
-class TestServerBuilderValidation:
-    """Tests for ServerBuilder subprocess handler validation."""
-
-    @pytest.fixture
-    def mock_fastapi(self):
-        """Mock FastAPI module."""
-        with (
-            patch("appinfra.app.fastapi.runtime.adapter.FASTAPI_AVAILABLE", True),
-            patch("appinfra.app.fastapi.runtime.adapter.FastAPI") as mock_fastapi,
-            patch("appinfra.app.fastapi.runtime.adapter.CORSMiddleware"),
-        ):
-            mock_app = MagicMock()
-            mock_fastapi.return_value = mock_app
-            yield {"FastAPI": mock_fastapi, "app": mock_app}
-
-    def test_build_validates_in_subprocess_mode(self, mock_fastapi):
-        """Test build() validates handlers when subprocess mode is enabled."""
-        from appinfra.app.fastapi.builder.server import ServerBuilder
-
-        # Create unpicklable handler (with a lambda that can't be pickled)
-        class UnpicklableHandler:
-            def __init__(self):
-                self.callback = lambda x: x  # Lambdas can't be pickled
-
-        handler = UnpicklableHandler()
-
-        mock_lg = MagicMock()
-        builder = ServerBuilder(mock_lg, "test")
-        builder._defs.exception_handlers.append(
-            ExceptionHandlerDefinition(ValueError, handler)
-        )
-        builder.subprocess.with_ipc()
-
-        with pytest.raises(ConfigError, match="cannot be pickled"):
-            builder.build()
-
-    def test_build_allows_picklable_handlers(self, mock_fastapi):
-        """Test build() allows picklable handlers in subprocess mode."""
-        from appinfra.app.fastapi.builder.server import ServerBuilder
-
-        mock_lg = MagicMock()
-        handler = ConcreteHandler(mock_lg)
-
-        builder = ServerBuilder(mock_lg, "test")
-        builder._defs.exception_handlers.append(
-            ExceptionHandlerDefinition(ValueError, handler)
-        )
-        builder.subprocess.with_ipc()
-
-        # Should not raise
-        server = builder.build()
-        assert server is not None
-
-    def test_build_skips_validation_without_subprocess(self, mock_fastapi):
-        """Test build() skips validation when not in subprocess mode."""
-        from appinfra.app.fastapi.builder.server import ServerBuilder
-
-        # Create unpicklable handler
-        class UnpicklableHandler:
-            def __init__(self):
-                self.callback = lambda x: x
-
-        handler = UnpicklableHandler()
-
-        mock_lg = MagicMock()
-        builder = ServerBuilder(mock_lg, "test")
-        builder._defs.exception_handlers.append(
-            ExceptionHandlerDefinition(ValueError, handler)
-        )
-        # No subprocess queues set
-
-        # Should not raise (not in subprocess mode)
-        server = builder.build()
-        assert server is not None
-
-    def test_warn_on_logger_attributes_function(self, mock_fastapi):
-        """Test _warn_on_logger_attributes logs warning for Logger attributes."""
-        from appinfra.app.fastapi.builder.server import ServerBuilder
-        from appinfra.log import Logger
-
-        # Use module-level class that can be pickled
-        handler = PicklableHandlerWithLoggerAttr()
-        handler.lg = Logger("test")  # Set a real Logger
-
-        mock_lg = MagicMock()
-        builder = ServerBuilder(mock_lg, "test")
-
-        # Call the warning function directly (bypasses pickle check)
-        builder._warn_on_logger_attributes(handler, "TestException")
-
-        # Verify warning was logged via appinfra Logger
-        mock_lg.warning.assert_called_once()
-        call_args = mock_lg.warning.call_args
-        assert "Logger attribute" in call_args[0][0]
-        extra = call_args[1]["extra"]
-        assert extra["handler"] == "PicklableHandlerWithLoggerAttr"
-        assert extra["attribute"] == "lg"
-        assert extra["exc_class"] == "TestException"
+    assert steps[0].args[1]._lg is lg

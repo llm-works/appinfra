@@ -4,12 +4,8 @@
 """FastAPI framework exceptions."""
 
 
-class CallbackError(Exception):
-    """Error raised when a lifecycle callback fails.
-
-    This exception is raised when exception/shutdown callbacks fail,
-    after logging the error if a logger is available.
-    """
+class CallbackError(RuntimeError):
+    """A callback given to ServerBuilder failed; the error is its cause."""
 
 
 class StartError(RuntimeError):

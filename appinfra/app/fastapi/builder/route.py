@@ -9,13 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
 
 from ....runtime import Lazy
-from ..runtime.adapter import (
-    CORSDefinition,
-    ExceptionHandlerDefinition,
-    MiddlewareDefinition,
-    RouteDefinition,
-    RouterDefinition,
-)
+from ..runtime.app import CORS, MIDDLEWARE, ROUTER, Step
 
 if TYPE_CHECKING:
     from .server import ServerBuilder
@@ -82,16 +76,13 @@ class RouteConfigurer(Generic[P]):
         Returns:
             Self for method chaining
         """
-        self._parent._defs.routes.append(
-            RouteDefinition(
-                path=path,
-                handler=handler,
-                methods=methods or ["GET"],
-                response_model=response_model,
-                tags=tags,
-                kwargs=kwargs,
-            )
-        )
+        options = {
+            "methods": methods or ["GET"],
+            "response_model": response_model,
+            "tags": tags,
+            **kwargs,
+        }
+        self._parent._steps.append(Step("add_api_route", (path, handler), options))
         return self
 
     def with_router(
@@ -111,13 +102,8 @@ class RouteConfigurer(Generic[P]):
         Returns:
             Self for method chaining
         """
-        self._parent._defs.routers.append(
-            RouterDefinition(
-                router=router,
-                prefix=prefix,
-                tags=tags,
-            )
-        )
+        options = {"prefix": prefix, "tags": tags}
+        self._parent._steps.append(Step("include_router", (router,), options, ROUTER))
         return self
 
     def with_exception_handler(
@@ -135,12 +121,8 @@ class RouteConfigurer(Generic[P]):
         Returns:
             Self for method chaining
         """
-        self._parent._defs.exception_handlers.append(
-            ExceptionHandlerDefinition(
-                exc_class=exc_class,
-                handler=handler,
-            )
-        )
+        step = Step("add_exception_handler", (exc_class, handler))
+        self._parent._steps.append(step)
         return self
 
     def with_middleware(
@@ -158,12 +140,8 @@ class RouteConfigurer(Generic[P]):
         Returns:
             Self for method chaining
         """
-        self._parent._defs.middleware.append(
-            MiddlewareDefinition(
-                middleware_class=middleware_class,
-                options=options,
-            )
-        )
+        step = Step("add_middleware", (middleware_class,), options, MIDDLEWARE)
+        self._parent._steps.append(step)
         return self
 
     def with_cors(
@@ -174,7 +152,7 @@ class RouteConfigurer(Generic[P]):
         allow_headers: list[str] | None = None,
     ) -> Self:
         """
-        Configure CORS.
+        Configure CORS, replacing an earlier with_cors().
 
         Args:
             origins: Allowed origins (e.g., ["http://localhost:3000", "*"])
@@ -185,12 +163,17 @@ class RouteConfigurer(Generic[P]):
         Returns:
             Self for method chaining
         """
-        self._parent._defs.cors = CORSDefinition(
-            origins=origins,
-            allow_credentials=allow_credentials,
-            allow_methods=allow_methods or ["*"],
-            allow_headers=allow_headers or ["*"],
-        )
+        from starlette.middleware.cors import CORSMiddleware
+
+        options = {
+            "allow_origins": origins,
+            "allow_credentials": allow_credentials,
+            "allow_methods": allow_methods or ["*"],
+            "allow_headers": allow_headers or ["*"],
+        }
+        steps = [s for s in self._parent._steps if s.rank != CORS]
+        steps.append(Step("add_middleware", (CORSMiddleware,), options, CORS))
+        self._parent._steps = steps
         return self
 
     def done(self) -> P:

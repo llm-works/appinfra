@@ -12,6 +12,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError, StartTimeoutError
+from appinfra.app.fastapi.runtime.app import Step
 from appinfra.app.fastapi.runtime.ipc import Request
 from appinfra.runtime import Chan, StoppedError, Target
 from appinfra.service import NotReadyError
@@ -40,20 +41,18 @@ class TestServer:
         from appinfra.app.fastapi.runtime.server import Server
 
         config = ApiConfig()
-        adapter = MagicMock()
 
-        server = Server(mock_lg, name="test-server", config=config, adapter=adapter)
+        server = Server(mock_lg, name="test-server", config=config, steps=[])
 
         assert server.name == "test-server"
         assert server.config is config
-        assert server._adapter is adapter
         assert server.inbox is None
 
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without a requests Chan."""
         from appinfra.app.fastapi.runtime.server import Server
 
-        server = Server(mock_lg, name="test", config=ApiConfig(), adapter=MagicMock())
+        server = Server(mock_lg, name="test", config=ApiConfig(), steps=[])
 
         assert server.is_subprocess_mode is False
 
@@ -65,7 +64,7 @@ class TestServer:
             mock_lg,
             name="test",
             config=ApiConfig(),
-            adapter=MagicMock(),
+            steps=[],
             requests=Chan(1),
         )
 
@@ -75,7 +74,7 @@ class TestServer:
         """Test is_running when no subprocess started."""
         from appinfra.app.fastapi.runtime.server import Server
 
-        server = Server(mock_lg, name="test", config=ApiConfig(), adapter=MagicMock())
+        server = Server(mock_lg, name="test", config=ApiConfig(), steps=[])
 
         assert server.is_running is False
 
@@ -87,7 +86,7 @@ class TestServer:
             mock_lg,
             name="test",
             config=ApiConfig(),
-            adapter=MagicMock(),
+            steps=[],
             requests=requests,
         )
         requests.send(Request("x", Chan(1), (1, 7), 1))
@@ -99,16 +98,14 @@ class TestServer:
         """Test app property builds app on first access."""
         from appinfra.app.fastapi.runtime.server import Server
 
-        adapter = MagicMock()
-        adapter.build.return_value = MagicMock()
+        config, steps = ApiConfig(), [Step("add_api_route")]
+        server = Server(mock_lg, name="test", config=config, steps=steps)
 
-        server = Server(mock_lg, name="test", config=ApiConfig(), adapter=adapter)
+        with patch("appinfra.app.fastapi.runtime.server.build_app") as build:
+            app1 = server.app
+            app2 = server.app
 
-        app1 = server.app
-        app2 = server.app
-
-        # Should only build once
-        adapter.build.assert_called_once()
+        build.assert_called_once_with(config, steps)
         assert app1 is app2
 
 
@@ -145,7 +142,7 @@ def _subprocess_server(config: ApiConfig | None = None, **kwargs):
         MagicMock(),
         name="test",
         config=config or ApiConfig(),
-        adapter=MagicMock(),
+        steps=[],
         requests=Chan(1),
         **kwargs,
     )
@@ -164,9 +161,7 @@ class TestServerSubprocessMode:
     def test_start_subprocess_requires_subprocess_mode(self, runtime_deps):
         from appinfra.app.fastapi.runtime.server import Server
 
-        server = Server(
-            MagicMock(), name="test", config=ApiConfig(), adapter=MagicMock()
-        )
+        server = Server(MagicMock(), name="test", config=ApiConfig(), steps=[])
 
         with pytest.raises(RuntimeError, match="subprocess mode"):
             server.start_subprocess()
@@ -522,9 +517,7 @@ class TestServerValidation:
     def test_validate_subprocess_mode_not_configured(self, runtime_deps):
         from appinfra.app.fastapi.runtime.server import Server
 
-        server = Server(
-            MagicMock(), name="test", config=ApiConfig(), adapter=MagicMock()
-        )
+        server = Server(MagicMock(), name="test", config=ApiConfig(), steps=[])
 
         with pytest.raises(RuntimeError, match="subprocess mode"):
             server._validate_subprocess_mode()
@@ -611,9 +604,7 @@ class TestServerStart:
         """Test start() in direct mode."""
         from appinfra.app.fastapi.runtime.server import Server
 
-        server = Server(
-            MagicMock(), name="test", config=ApiConfig(), adapter=MagicMock()
-        )
+        server = Server(MagicMock(), name="test", config=ApiConfig(), steps=[])
 
         with patch.object(server, "_run_direct") as mock_run:
             server.start()
@@ -623,25 +614,29 @@ class TestServerStart:
         """Test _run_direct runs uvicorn."""
         from appinfra.app.fastapi.runtime.server import Server
 
-        mock_adapter = MagicMock()
-        mock_app = MagicMock()
-        mock_adapter.build.return_value = mock_app
-
+        steps = [Step("add_api_route")]
         server = Server(
             MagicMock(),
             name="test",
             config=ApiConfig(host="127.0.0.1", port=9000),
-            adapter=mock_adapter,
+            steps=steps,
         )
 
         # uvicorn is lazily imported, so mock it in sys.modules
         mock_uvicorn = MagicMock()
-        with patch.dict(sys.modules, {"uvicorn": mock_uvicorn}):
+        with (
+            patch.dict(sys.modules, {"uvicorn": mock_uvicorn}),
+            patch("appinfra.app.fastapi.runtime.server.build_app") as build,
+        ):
             server._run_direct()
 
+            # Its steps, then the startup callback logging that it listens
+            built = build.call_args.args[1]
+            assert built[:1] == steps
+            assert [s.call for s in built[1:]] == ["startup"]
             mock_uvicorn.run.assert_called_once()
             call_args = mock_uvicorn.run.call_args
-            assert call_args[0][0] is mock_app
+            assert call_args[0][0] is build.return_value
             assert call_args[1]["host"] == "127.0.0.1"
             assert call_args[1]["port"] == 9000
 
@@ -676,7 +671,7 @@ class TestCheckConfig:
 
         config = ApiConfig(telemetry={"tracing": False})
         with (
-            patch("appinfra.app.fastapi.runtime.adapter.NATIVE_TELEMETRY", False),
+            patch("appinfra.app.fastapi.runtime.app.NATIVE_TELEMETRY", False),
             pytest.raises(ConfigError, match="needs FastAPI 0.142"),
         ):
             check_config(config)

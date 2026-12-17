@@ -143,6 +143,11 @@ For API stability guarantees and deprecation policy, see
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
   `RestartPolicy` its restart settings give: each run, not only the first, has 30 s to serve or
   is stopped and counted as a failure, and a run lost after its kill is not restarted.
+- **Breaking:** the FastAPI server's app is built from the `ServerBuilder` calls, recorded and
+  replayed in the subprocess; `Server` takes `steps=` instead of `adapter=`, and `FastAPIAdapter`
+  and its Definition classes are removed. A handler that cannot be pickled fails
+  `start_subprocess()` with `StartError` naming why, instead of `build()`. `CallbackError` is a
+  `RuntimeError`, and request and response callbacks raise it.
 - **Breaking:** `appinfra.log.LogConfigReloader` is renamed `ConfigReloader`.
 - `make check.ci` gives each pytest run `APPINFRA_PYTEST_WORKERS` workers (default: one per CPU),
   since its stages run one after another; `make check` keeps its worker shares.

@@ -385,10 +385,10 @@ or other values injected by your middleware.
 
 #### Error Handling
 
-- **Startup failures:** Raises `CallbackError` with callback name for debugging
-- **Shutdown failures:** Logs error (if logger available), then raises `CallbackError`
-- **Configuration conflicts:** Using both `with_lifespan()` and startup/shutdown callbacks raises
-  `ConfigError` at build time
+A callback that fails raises `CallbackError`, a `RuntimeError` naming the callback, with the
+failure as its cause. Startup and shutdown callbacks combine with `with_lifespan()`: startup
+callbacks run inside the lifespan (`after_lifespan=False`: before it), shutdown callbacks after it,
+even when a startup callback failed.
 
 ### Logger Access in Subprocess Mode
 
@@ -444,9 +444,8 @@ server = ServerBuilder(lg, "api").routes.with_middleware(TraceMiddleware).done()
 ### Exception Handlers in Subprocess Mode
 
 Exception handlers containing `Logger` instances cannot be used directly in subprocess mode because
-`Logger` cannot be pickled. Build-time validation will raise `ConfigError` if an unpicklable
-handler is detected. Use the `ExceptionHandler` base class to handle Logger serialization
-automatically:
+`Logger` cannot be pickled: `start_subprocess()` raises `StartError` naming the pickling error. Use
+the `ExceptionHandler` base class to handle Logger serialization automatically:
 
 ```python
 from appinfra.app.fastapi import ServerBuilder, ExceptionHandler
@@ -477,15 +476,13 @@ server = (
 2. Framework calls `set_logger()` with subprocess Logger after unpickling
 3. Handler's `handle()` method can use `self._lg` normally
 
-**Build-time validation:** If a handler cannot be pickled and doesn't implement `LoggerInjectable`,
-`build()` raises `RuntimeError` with guidance on how to fix it.
-
 For custom implementations, implement the `LoggerInjectable` protocol (`set_logger()` method) and
-handle `__getstate__`/`__setstate__` yourself.
+handle `__getstate__`/`__setstate__` yourself. Any object given to the builder that implements it,
+not only an exception handler, gets the subprocess Logger.
 
 ### Nested Closures in Subprocess Mode
 
-The server's process is a process task: its arguments, and the definitions they hold, are
+The server's process is a process task: its arguments, the builder's calls among them, are
 pickled as it starts. Route handlers, routers, middleware, callbacks —
 anything constructed via a nested function or local class — cannot cross that boundary: the
 pickle protocol rejects any callable whose qualname contains `<locals>`.
@@ -515,10 +512,10 @@ server = (
 )
 ```
 
-Every FastAPI definition accepts `Callable | Lazy` (including `with_router`, `with_middleware`,
+Every builder call accepts `Callable | Lazy` (including `with_router`, `with_middleware`,
 `with_on_startup`, `with_on_shutdown`, `with_lifespan`, `with_on_request`, `with_on_response`,
-`with_on_exception`, `with_exception_handler`, and `with_rate_limiter`). The factory runs in the
-child during `FastAPIAdapter.build()`, so the closure never pickles.
+`with_on_exception`, `with_exception_handler`, and `with_rate_limiter`). The child replays the
+builder's calls on its own FastAPI app, running each factory first, so the closure never pickles.
 
 **Unsupported:** parent state created *after* subprocess spawn (e.g. an `mp.Value` shared
 post-spawn) cannot cross `spawn` at all — `Lazy` is not a workaround for that. See

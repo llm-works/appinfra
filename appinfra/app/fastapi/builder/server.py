@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import pickle
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Self
@@ -24,16 +23,8 @@ from dataclasses import replace
 from ....runtime import Chan, Lazy, Runtime
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
-from ..runtime.adapter import (
-    ExceptionCallbackDefinition,
-    FastAPIAdapter,
-    LifecycleCallbackDefinition,
-    LifespanDefinition,
-    RateLimitDefinition,
-    RequestCallbackDefinition,
-    ResponseCallbackDefinition,
-    ServerDefinitions,
-)
+from ..ratelimit.middleware import RateLimitMiddleware
+from ..runtime.app import RATE_LIMIT, Step
 from ..runtime.inbox import KeyOf
 from ..runtime.ipc import requests_chan
 from ..runtime.server import Server
@@ -114,7 +105,8 @@ class ServerBuilder:
         self._reply_key: KeyOf | None = None
         # The Runtime the server's subprocess runs on; None: one of its own
         self._runtime: Runtime | None = None
-        self._defs = ServerDefinitions()
+        # The calls the app is built by, replayed where it runs
+        self._steps: list[Step] = []
 
     # Direct configuration methods
 
@@ -202,11 +194,8 @@ class ServerBuilder:
 
             builder.with_on_startup(log_ready)  # runs after lifespan
         """
-        self._defs.startup_callbacks.append(
-            LifecycleCallbackDefinition(
-                callback=callback, name=name, after_lifespan=after_lifespan
-            )
-        )
+        hook = "startup" if after_lifespan else "pre_startup"
+        self._steps.append(Step(hook, (callback, name)))
         return self
 
     def with_on_shutdown(
@@ -230,9 +219,7 @@ class ServerBuilder:
 
             builder.with_on_shutdown(close_db)
         """
-        self._defs.shutdown_callbacks.append(
-            LifecycleCallbackDefinition(callback=callback, name=name)
-        )
+        self._steps.append(Step("shutdown", (callback, name)))
         return self
 
     def with_lifespan(
@@ -240,12 +227,12 @@ class ServerBuilder:
         lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | Lazy,
     ) -> Self:
         """
-        Register a lifespan context manager.
+        Register a lifespan context manager, replacing an earlier one.
 
         The lifespan combines startup and shutdown in a single context manager.
-        This is FastAPI's modern pattern for lifecycle management.
-
-        Note: If lifespan is set, any startup/shutdown callbacks are ignored.
+        This is FastAPI's modern pattern for lifecycle management. Startup
+        callbacks run inside it, unless registered with after_lifespan=False,
+        and shutdown callbacks after it.
 
         Args:
             lifespan: Async context manager with signature matching FastAPI's lifespan
@@ -259,7 +246,8 @@ class ServerBuilder:
 
             builder.with_lifespan(lifespan)
         """
-        self._defs.lifespan = LifespanDefinition(lifespan=lifespan)
+        self._steps = [s for s in self._steps if s.call != "lifespan"]
+        self._steps.append(Step("lifespan", (lifespan, None)))
         return self
 
     def with_on_request(
@@ -288,9 +276,7 @@ class ServerBuilder:
 
             builder.with_on_request(log_request)
         """
-        self._defs.request_callbacks.append(
-            RequestCallbackDefinition(callback=callback, name=name)
-        )
+        self._steps.append(Step("request", (callback, name)))
         return self
 
     def with_on_response(
@@ -316,9 +302,7 @@ class ServerBuilder:
 
             builder.with_on_response(add_headers)
         """
-        self._defs.response_callbacks.append(
-            ResponseCallbackDefinition(callback=callback, name=name)
-        )
+        self._steps.append(Step("response", (callback, name)))
         return self
 
     def with_on_exception(
@@ -344,9 +328,7 @@ class ServerBuilder:
 
             builder.with_on_exception(log_error)
         """
-        self._defs.exception_callbacks.append(
-            ExceptionCallbackDefinition(callback=callback, name=name)
-        )
+        self._steps.append(Step("exception", (callback, name)))
         return self
 
     # Rate limiting
@@ -388,13 +370,13 @@ class ServerBuilder:
             raise ValueError(
                 f"cleanup_interval must be positive, got: {cleanup_interval}"
             )
-        self._defs.rate_limiters.append(
-            RateLimitDefinition(
-                limiter=limiter,
-                exempt_paths=list(exempt_paths) if exempt_paths else [],
-                cleanup_interval=cleanup_interval,
-            )
-        )
+        options = {
+            "limiter": limiter,
+            "exempt_paths": list(exempt_paths) if exempt_paths else [],
+            "cleanup_interval": cleanup_interval,
+        }
+        step = Step("add_middleware", (RateLimitMiddleware,), options, RATE_LIMIT)
+        self._steps.append(step)
         return self
 
     # Focused configurers
@@ -421,105 +403,10 @@ class ServerBuilder:
         later facet calls cannot reach it."""
         return _copy_api(self._api)
 
-    def _configure_adapter(self, adapter: FastAPIAdapter) -> None:
-        """Configure adapter with routes, middleware, handlers, and lifecycle callbacks."""
-        additions: list[tuple[list[Any], Callable[[Any], None]]] = [
-            (self._defs.routes, adapter.add_route),
-            (self._defs.routers, adapter.add_router),
-            (self._defs.middleware, adapter.add_middleware),
-            (self._defs.exception_handlers, adapter.add_exception_handler),
-            (self._defs.startup_callbacks, adapter.add_startup_callback),
-            (self._defs.shutdown_callbacks, adapter.add_shutdown_callback),
-            (self._defs.request_callbacks, adapter.add_request_callback),
-            (self._defs.response_callbacks, adapter.add_response_callback),
-            (self._defs.exception_callbacks, adapter.add_exception_callback),
-            (self._defs.rate_limiters, adapter.add_rate_limiter),
-        ]
-        for items, add in additions:
-            for item in items:
-                add(item)
-        if self._defs.cors:
-            adapter.set_cors(self._defs.cors)
-        if self._defs.lifespan:
-            adapter.set_lifespan(self._defs.lifespan)
-
-    def _is_subprocess_mode(self) -> bool:
-        """Check if subprocess mode is configured."""
-        return self._ipc_enabled
-
-    def _validate_handler_pickling(self, handler: Any, exc_class_name: str) -> bool:
-        """Validate a single handler can be pickled.
-
-        Returns True if validation passed, raises ConfigError if handler cannot be
-        pickled and doesn't implement LoggerInjectable.
-        """
-        from ..errors import ConfigError
-        from ..handlers import LoggerInjectable
-
-        try:
-            pickle.dumps(handler)
-            return True
-        except Exception as e:
-            # For LoggerInjectable handlers, verify __getstate__ result is picklable
-            if isinstance(handler, LoggerInjectable) and hasattr(
-                handler, "__getstate__"
-            ):
-                try:
-                    state = handler.__getstate__()
-                    pickle.dumps(state)
-                    return True  # State without Logger is picklable
-                except Exception as state_error:
-                    raise ConfigError(
-                        f"Exception handler for {exc_class_name} implements LoggerInjectable "
-                        f"but __getstate__() result cannot be pickled: {state_error}\n"
-                        f"Ensure __getstate__() strips all unpicklable attributes."
-                    ) from state_error
-
-            raise ConfigError(
-                f"Exception handler for {exc_class_name} cannot be pickled for "
-                f"subprocess mode: {e}\n"
-                f"Use appinfra.app.fastapi.ExceptionHandler base class or implement "
-                f"LoggerInjectable protocol (__getstate__, __setstate__, set_logger)."
-            ) from e
-
-    def _warn_on_logger_attributes(self, handler: Any, exc_class_name: str) -> None:
-        """Warn if handler has Logger attributes without implementing LoggerInjectable."""
-        from ....log import Logger
-        from ..handlers import LoggerInjectable
-
-        if not hasattr(handler, "__dict__") or isinstance(handler, LoggerInjectable):
-            return
-
-        for attr, value in handler.__dict__.items():
-            if isinstance(value, Logger):
-                self._lg.warning(
-                    "Exception handler contains Logger attribute that may not "
-                    "work correctly in subprocess mode",
-                    extra={
-                        "handler": type(handler).__name__,
-                        "attribute": attr,
-                        "exc_class": exc_class_name,
-                    },
-                )
-
-    def _validate_subprocess_handlers(self) -> None:
-        """Validate exception handlers are subprocess-compatible."""
-        for handler_def in self._defs.exception_handlers:
-            handler = handler_def.handler
-            exc_class_name = handler_def.exc_class.__name__
-            self._validate_handler_pickling(handler, exc_class_name)
-            self._warn_on_logger_attributes(handler, exc_class_name)
-
     def build(self) -> Server:
-        """
-        Build the Server runtime instance.
-
-        Returns:
-            Configured Server ready to start
+        """Build the Server; the builder's later calls do not reach it.
 
         Raises:
-            RuntimeError: If subprocess mode is enabled and an exception handler
-                cannot be pickled.
             ConfigError: If a reply key is set without IPC.
         """
         if self._reply_key is not None and not self._ipc_enabled:
@@ -527,13 +414,6 @@ class ServerBuilder:
 
             raise ConfigError("with_reply_key() needs with_ipc()")
         config = self._build_config()
-        adapter = FastAPIAdapter(config)
-        self._configure_adapter(adapter)
-
-        # Validate handlers are subprocess-compatible
-        if self._is_subprocess_mode():
-            self._validate_subprocess_handlers()
-
         requests: Chan[Any] | None = None
         if self._ipc_enabled:
             # The one IPCConfig both ends read: it sizes requests here and
@@ -544,7 +424,7 @@ class ServerBuilder:
             lg=self._lg,
             name=self._name,
             config=config,
-            adapter=adapter,
+            steps=list(self._steps),
             requests=requests,
             runtime=self._runtime,
             reply_key=self._reply_key,

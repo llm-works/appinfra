@@ -42,7 +42,7 @@ def _check_module_requirements():
     """Check requirements at module load time."""
     try:
         # This import might fail if fastapi is shadowed
-        from appinfra.app.fastapi.runtime.adapter import FASTAPI_AVAILABLE
+        from appinfra.app.fastapi.runtime.app import FASTAPI_AVAILABLE
 
         return FASTAPI_AVAILABLE
     except ImportError:
@@ -140,7 +140,7 @@ class TestFastAPIIPCWithLifecycleCallbacks:
         """Skip tests if FastAPI is not installed or shadowed by test package."""
         try:
             # Check if appinfra can import FastAPI (it may be shadowed in xdist)
-            from appinfra.app.fastapi.runtime.adapter import FASTAPI_AVAILABLE
+            from appinfra.app.fastapi.runtime.app import FASTAPI_AVAILABLE
 
             if not FASTAPI_AVAILABLE:
                 pytest.skip("FastAPI not available in appinfra")
