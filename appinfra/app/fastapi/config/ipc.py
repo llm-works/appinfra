@@ -18,8 +18,7 @@ class IPCConfig:
         response_timeout: Default timeout for waiting on responses in seconds
             (default: 60.0). Can be overridden per-request.
         max_pending: Maximum number of pending requests before rejection
-            (default: 100). Prevents unbounded memory growth under load; also
-            the capacity of the server's requests Chan.
+            (default: 100).
         enable_health_reporting: Include IPC status in health endpoint
             (default: True). Reports pending_count and is_healthy status.
         reply_capacity: Capacity of each stream's reply Chan (default: 64;

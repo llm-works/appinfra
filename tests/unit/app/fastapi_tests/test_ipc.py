@@ -16,6 +16,9 @@ from appinfra.runtime.chan import ClosedError
 
 RUN = 3  # the subprocess run the channel stamps its requests with
 
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 5.0
+
 
 def _channel(capacity: int = 1, **config: object) -> tuple[IPCChannel, Chan]:
     requests: Chan = Chan(capacity)
@@ -24,7 +27,7 @@ def _channel(capacity: int = 1, **config: object) -> tuple[IPCChannel, Chan]:
 
 async def _taken(requests: Chan) -> tuple[Any, Any]:
     """The next request's body and reply, as the parent takes it."""
-    request = await requests.arecv()
+    request = await requests.arecv(DUE)
     assert request.run == RUN
     return request.body, request.reply
 
@@ -103,18 +106,18 @@ class TestSubmit:
         channel, requests = _channel(capacity=2)
         with pytest.raises(TimeoutError):
             await channel.submit("x", timeout=0)
-        sent = await requests.arecv()
-        assert await requests.arecv() == GaveUp(RUN, sent.id)
+        sent = await requests.arecv(DUE)
+        assert await requests.arecv(DUE) == GaveUp(RUN, sent.id)
 
     @pytest.mark.asyncio
     async def test_a_cancelled_submit_tells_the_parent(self) -> None:
         channel, requests = _channel(capacity=2)
         submitting = asyncio.create_task(channel.submit("x", timeout=5.0))
-        sent = await requests.arecv()
+        sent = await requests.arecv(DUE)
         submitting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await submitting
-        assert await requests.arecv() == GaveUp(RUN, sent.id)
+        assert await requests.arecv(DUE) == GaveUp(RUN, sent.id)
         assert channel.pending_count == 0
 
     @pytest.mark.asyncio
@@ -124,7 +127,7 @@ class TestSubmit:
         with pytest.raises(TimeoutError):
             await channel.submit("x", timeout=0)
         _, late = await _taken(requests)
-        assert isinstance(await requests.arecv(), GaveUp)
+        assert isinstance(await requests.arecv(DUE), GaveUp)
         submitting = asyncio.create_task(channel.submit("y", timeout=5.0))
         _, reply = await _taken(requests)
         late.answer("late")

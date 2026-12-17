@@ -152,8 +152,9 @@ class SubprocessConfigurer(Generic[P]):
         the request carries; without it the inbox issues one per request.
 
         Args:
-            key: Gives a request's key, e.g. ``lambda request: request.id``;
-                a request whose key another in flight has is refused
+            key: Gives a request's key, e.g. ``lambda request: request.id``.
+                It must be unique to each request: one the route makes, such
+                as a uuid4, never one a client chose.
 
         Returns:
             Self for method chaining

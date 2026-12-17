@@ -107,20 +107,6 @@ class TestKey:
         assert inbox.reply("r-7", "done")
         assert _held(reply) == [Final("done")]
 
-    def test_a_key_in_use_refuses_the_later_request(self) -> None:
-        inbox, requests = _inbox(key=lambda request: request["id"])
-        first = _request(requests, {"id": "r-1"})
-        inbox.recv(timeout=0)
-        second = _request(requests, {"id": "r-1"})
-        with pytest.raises(TimeoutError):  # refused, not handed out
-            inbox.recv(timeout=0)
-        (failure,) = _held(second)
-        assert isinstance(failure, Failure)
-        assert "reply key in use" in str(failure.error)
-        assert _closed(second)
-        assert inbox.reply("r-1", "still the first's", final=False)
-        assert _held(first) == ["still the first's"]
-
     def test_a_request_without_a_key_is_refused_and_the_next_taken(self) -> None:
         inbox, requests = _inbox(key=lambda request: request["id"])
         bad = _request(requests, {})
@@ -207,13 +193,14 @@ class TestSubmitted:
         with pytest.raises(ValueError, match="no such model"):
             reply.wait(timeout=0)
 
-    def test_a_give_up_ends_the_request_and_frees_its_key(self) -> None:
-        inbox, requests = _inbox(key=lambda request: request["id"])
-        key, _, ident = self._taken(inbox, requests, {"id": "r-1"})
+    def test_a_give_up_ends_the_request(self) -> None:
+        inbox, requests = _inbox()
+        key, _, ident = self._taken(inbox, requests)
         requests.send(GaveUp(RUN, ident))  # as a submit() that timed out sends
-        _request(requests, {"id": "r-1"})  # the client's retry
-        assert inbox.recv(timeout=0)[0] == "r-1"
-        assert inbox.pending_count == 1  # the retry's alone
+        with pytest.raises(TimeoutError):  # takes the give-up
+            inbox.recv(timeout=0)
+        assert inbox.pending_count == 0
+        assert not inbox.reply(key, "late")
 
     def test_a_give_up_of_another_run_is_ignored(self) -> None:
         inbox, requests = _inbox()
@@ -238,17 +225,6 @@ class TestSubmitted:
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
         with pytest.raises(ValueError, match="no reply key"):
-            reply.wait(timeout=0)
-
-    def test_a_key_in_use_by_a_stream_refuses_a_submit(self) -> None:
-        inbox, requests = _inbox(key=lambda request: request["id"])
-        _request(requests, {"id": "r-1"})
-        inbox.recv(timeout=0)
-        reply: ChanReply[Any] = ChanReply()
-        _send(requests, {"id": "r-1"}, reply)
-        with pytest.raises(TimeoutError):
-            inbox.recv(timeout=0)
-        with pytest.raises(ValueError, match="reply key in use"):
             reply.wait(timeout=0)
 
 

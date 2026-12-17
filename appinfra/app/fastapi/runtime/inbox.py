@@ -181,8 +181,8 @@ class Inbox:
 
     def _take(self, item: Request | GaveUp) -> Hashable:
         """Register a request under its key and return the key; _SKIPPED for
-        a give-up, a request of a run that ended, or one refused: it has no
-        key, or one in use."""
+        a give-up, a request of a run that ended, or one refused for having
+        no key."""
         if isinstance(item, GaveUp):
             self._give_up(item)
             return _SKIPPED
@@ -195,15 +195,11 @@ class Inbox:
         with self._lock:
             if item.run != self._run:
                 return _SKIPPED
-            if key not in self._calls and key not in self._streams:
-                if isinstance(item.reply, ChanReply):
-                    self._calls[key] = (item.id, item.reply)
-                else:
-                    self._streams[key] = item.reply
-                return key
-        in_use = ValueError(f"{key!r} is the key of a request not ended")
-        self._refuse(item.reply, "request refused: reply key in use", in_use)
-        return _SKIPPED
+            if isinstance(item.reply, ChanReply):
+                self._calls[key] = (item.id, item.reply)
+            else:
+                self._streams[key] = item.reply
+            return key
 
     def _give_up(self, gave_up: GaveUp) -> None:
         """Forget the submit() whose route waits for its reply no more."""

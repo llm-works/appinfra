@@ -756,7 +756,8 @@ The main process takes each request from `server.inbox` under a key, and replies
 
 The key is one the inbox issues (1, 2, ...), or, with `.subprocess.with_reply_key()`, one the
 request carries, such as its id: code that only has a reply in hand then replies by the id in it.
-A request whose key another request in flight has is refused, and its route raises `ValueError`.
+A key must be unique to each request: one the route makes, such as a uuid4, never one a client
+chose. The inbox does not check it: a key used twice gives undefined behaviour.
 
 One thread can serve many requests at once, streaming each as its values are ready:
 

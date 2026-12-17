@@ -42,7 +42,7 @@ class Supervisor:
     """Runs a server's subprocess through *launch*, on *rt*, and starts it
     again after a failure as *restarts* allow; a run that ends cleanly, an
     interrupt's say, is not started again. *ended* is called as each run
-    is seen to end."""
+    is seen to end, or is stopped; it must not wait."""
 
     def __init__(
         self,
@@ -177,9 +177,11 @@ class Supervisor:
     def _ended(self, end: TaskDone) -> None:
         """The run *end* reports is over: none runs, nor serves, until the next."""
         with self._lock:
-            if self._task is not None and self._task.id == end.task_id:
+            current = self._task is not None and self._task.id == end.task_id
+            if current:
                 self._task, self._port = None, 0
-        self._on_end()
+        if current:  # a stale end, of a run stop() took over, is not this run's
+            self._on_end()
 
     def _watch(self, events: Chan[Any]) -> None:
         """Follow the runs until none will start again; raise the last one's

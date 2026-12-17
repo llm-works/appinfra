@@ -135,8 +135,8 @@ For API stability guarantees and deprecation policy, see
   `(key, request)`, answered with `inbox.reply(key, value)` (`final=False` to stream) or
   `inbox.fail(key, error)` from any thread, never waiting for a client, replacing
   `server.request_queue` and `server.response_queue`. `.subprocess.with_reply_key()` keys
-  requests by a field they carry. `IPCConfig.poll_interval`, `.subprocess.with_poll_interval()`
-  and `IPCChannel.start_polling()`/`stop_polling()` are gone.
+  requests by a field unique to each. `IPCConfig.poll_interval`,
+  `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
 - The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with
   once it has no restart left, instead of returning.

@@ -16,7 +16,7 @@ import pytest
 
 from appinfra.app.fastapi.errors import StartError
 from appinfra.app.fastapi.runtime.supervisor import Restarts, Supervisor
-from appinfra.runtime import Chan, Runtime, StoppedError, Task, this_task
+from appinfra.runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
@@ -117,6 +117,27 @@ class TestStart:
         assert runs.launched.recv(DUE) == 8002
         supervisor.stop(DUE)
         ends.recv(DUE)
+
+    def test_the_end_of_a_run_stop_took_over_is_not_reported_again(
+        self, rt: Runtime
+    ) -> None:
+        """A late report of it, from a watcher that outlived its stop, would
+        end a later run's requests."""
+        ends: list[None] = []
+        runs = Runs(rt, [8001])
+        restarts = Restarts(True, 0, 0.0)
+        supervisor = Supervisor(
+            rt.lg, rt, "srv", runs, restarts, lambda: ends.append(None)
+        )
+        supervisor.start(DUE)
+        task = supervisor.task
+        assert task is not None
+        supervisor.stop(DUE)
+        assert len(ends) == 1  # stop()'s own report
+
+        supervisor._ended(TaskDone(task.id, "run", None, None))  # Private: the late one
+
+        assert len(ends) == 1
 
     def test_a_run_that_does_not_serve_in_time_times_it_out(self, rt: Runtime) -> None:
         """A StartError, as any start that did not come up, and a TimeoutError."""
