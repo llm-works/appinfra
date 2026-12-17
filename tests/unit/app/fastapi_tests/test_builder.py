@@ -505,8 +505,7 @@ class TestSubprocessConfigurer:
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().with_reply_key(str.upper).done()
         server = builder.build()
-        server._bind_run(1)  # Private: as the launch of the first run does
-        server._requests.send(Request("abc", Chan(1), 1, 1))  # Private: as a route
+        server._requests.send(Request("abc", Chan(1), (1, 1), 1))  # Private: a route's
 
         assert server.inbox.recv(timeout=0) == ("ABC", "abc")
 

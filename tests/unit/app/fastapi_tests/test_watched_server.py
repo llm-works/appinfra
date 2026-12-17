@@ -49,7 +49,7 @@ async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run(
     shutdown."""
     ports = MagicMock()
     ports.asend = AsyncMock(side_effect=error)
-    service = Uvicorn("uvicorn-test", MagicMock(), MagicMock(), None, ports)
+    service = Uvicorn("uvicorn-test", MagicMock(), MagicMock(), None, ports, 1)
     service.stopping = MagicMock()
     service._announce = MagicMock()
 

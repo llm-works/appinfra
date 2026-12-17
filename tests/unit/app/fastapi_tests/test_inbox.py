@@ -12,22 +12,21 @@ import pytest
 
 from appinfra.app.fastapi.runtime import inbox as inbox_module
 from appinfra.app.fastapi.runtime.inbox import Inbox, KeyOf, Serial
-from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, Request
+from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, Request, Run
 from appinfra.runtime import Chan, ChanReply
 from appinfra.runtime.chan import ClosedError
 
-RUN = 1  # the subprocess run the inbox serves
+RUN = (1, 1)  # a subprocess run: the server's start, the run's task id
+NEXT = (1, 2)  # the run a restart starts after it
 _IDS = itertools.count(1)
 
 
 def _inbox(key: KeyOf | None = None) -> tuple[Inbox, Chan[Any]]:
     requests: Chan[Any] = Chan(None)
-    inbox = Inbox(MagicMock(), requests, key or Serial())
-    inbox._bind_run(RUN)  # Private: as the server does on each run
-    return inbox, requests
+    return Inbox(MagicMock(), requests, key or Serial()), requests
 
 
-def _send(requests: Chan[Any], data: Any, reply: Any, run: int = RUN) -> int:
+def _send(requests: Chan[Any], data: Any, reply: Any, run: Run = RUN) -> int:
     """Put *data* on *requests* as a route does; its id."""
     ident = next(_IDS)
     requests.send(Request(data, reply, run, ident))
@@ -223,9 +222,11 @@ class TestSubmitted:
         assert not inbox.reply(key, "late")
 
     def test_a_give_up_of_another_run_is_ignored(self) -> None:
+        """Ids are a run's own: another run's give-up, of the same id, is not
+        this request's."""
         inbox, requests = _inbox()
         key, _, ident = self._taken(inbox, requests)
-        requests.send(GaveUp(RUN + 1, ident))
+        requests.send(GaveUp(NEXT, ident))
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
         assert inbox.pending_count == 1
@@ -249,24 +250,47 @@ class TestSubmitted:
 
 
 class TestRuns:
-    """A subprocess run that ends takes its requests with it."""
+    """A subprocess run that ends takes its requests with it, and only its."""
 
     def test_the_requests_of_a_run_that_ended_have_ended(self) -> None:
         inbox, requests = _inbox()
         stream, _ = _taken(inbox, requests)
         _send(requests, "x", ChanReply())
         call, _ = inbox.recv(timeout=0)
-        inbox._bind_run(None)  # Private: as the server does once the run ends
+        inbox._end_run(RUN)  # Private: as the server does once the run ends
         assert inbox.pending_count == 0
         assert not inbox.reply(stream, "late", final=False)
         assert not inbox.reply(call, "late")
 
+    def test_the_next_runs_requests_outlive_the_end_of_the_one_before(self) -> None:
+        """A restart's first request can come before the server sees the run
+        before it end."""
+        inbox, requests = _inbox()
+        old, _ = _taken(inbox, requests)
+        _send(requests, "new", Chan(1), run=NEXT)
+        new, _ = inbox.recv(timeout=0)
+        inbox._end_run(RUN)  # Private
+        assert not inbox.reply(old, "late", final=False)
+        assert inbox.reply(new, "on time", final=False)
+        assert inbox.pending_count == 1
+
     def test_a_request_of_a_run_that_ended_is_not_taken(self) -> None:
         inbox, requests = _inbox()
         _request(requests, "old")  # sent before its run ended, taken after
-        _send(requests, "new", Chan(1), run=RUN + 1)
-        inbox._bind_run(RUN + 1)  # Private
+        _send(requests, "new", Chan(1), run=NEXT)
+        inbox._end_run(RUN)  # Private
         assert inbox.recv(timeout=0)[1] == "new"
+        assert inbox.pending_count == 1
+
+    def test_a_late_end_of_an_earlier_run_takes_back_no_later_one(self) -> None:
+        """An end seen after a later run's: the later run stays ended, and the
+        one after it is taken."""
+        inbox, requests = _inbox()
+        inbox._end_run(NEXT)  # Private
+        inbox._end_run(RUN)  # Private
+        _send(requests, "late", Chan(1), run=NEXT)
+        _send(requests, "after", Chan(1), run=(1, 3))
+        assert inbox.recv(timeout=0)[1] == "after"
         assert inbox.pending_count == 1
 
 

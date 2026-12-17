@@ -32,10 +32,9 @@ def test_replies_from_several_threads_keep_each_key_in_order() -> None:
     producers go on."""
     requests: Chan[Any] = Chan(None)
     inbox = Inbox(MagicMock(), requests, Serial())
-    inbox._bind_run(1)  # Private: as the server does for its first run
     replies: list[Chan[Any]] = [Chan(2) for _ in range(4)]
     for i, reply in enumerate(replies):
-        requests.send(Request(i, reply, 1, i))
+        requests.send(Request(i, reply, (1, 1), i))
     keys = [inbox.recv(timeout=0)[0] for _ in replies]
     got: list[list[Any]] = [[] for _ in replies]
     taken: list[bool] = []  # each reply()'s answer, checked here
@@ -68,9 +67,8 @@ def test_a_recv_waiting_with_nothing_kept_sends_what_is_kept_since() -> None:
     """No other request comes to wake it: the kept value does."""
     requests = _Watched()
     inbox = Inbox(MagicMock(), requests, Serial())
-    inbox._bind_run(1)  # Private: as the server does for its first run
     reply: Chan[Any] = Chan(1)
-    requests.send(Request("x", reply, 1, 1))
+    requests.send(Request("x", reply, (1, 1), 1))
     key, _ = inbox.recv(timeout=0)
     taking = threading.Thread(target=_take_until_closed, args=(inbox,))
     taking.start()

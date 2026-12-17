@@ -1322,7 +1322,7 @@ async def _parent():
 
     answering = asyncio.create_task(answer())
     try:
-        yield IPCChannel(requests, IPCConfig(), 1)
+        yield IPCChannel(requests, IPCConfig(), (1, 1))
     finally:
         requests.close()
         await answering

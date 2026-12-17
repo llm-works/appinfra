@@ -20,7 +20,7 @@ class Uvicorn(Service):
     """uvicorn serving the app *adapter* builds until stopped: ready once it
     serves, its task's id and the port it bound sent on *ports* first. The
     routes reach the parent over *requests*, their requests stamped with the
-    run's task id."""
+    run: the server's *start* and the run's task id."""
 
     announces_ready = True
     default_target = Target.ISOLATED
@@ -32,10 +32,12 @@ class Uvicorn(Service):
         config: ApiConfig,
         requests: Chan[Any] | None,
         ports: Chan[tuple[int, int]],
+        start: int,
     ) -> None:
         self._name = name
         self._adapter, self._config = adapter, config
         self._requests, self._ports = requests, ports
+        self._start = start  # the server's start whose runs these are
 
     @property
     def name(self) -> str:
@@ -60,7 +62,7 @@ class Uvicorn(Service):
         ipc = (
             None
             if self._requests is None or config.ipc is None
-            else IPCChannel(self._requests, config.ipc, this_task().id)
+            else IPCChannel(self._requests, config.ipc, (self._start, this_task().id))
         )
         app = self._adapter.build(ipc_channel=ipc)
         server = WatchedServer(

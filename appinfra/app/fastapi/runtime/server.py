@@ -141,6 +141,7 @@ class Server:
         # The runtime start_subprocess() started, when none was given
         self._own_runtime: Runtime | None = None
         self._services: Services | None = None  # the latest start's
+        self._starts = 0  # each start's runs stamp their requests with it
         self._run: ServiceTask | None = None  # the current run, or the last
         self._follower: Task | None = None  # follows the runs once one serves
         # Each run's task id and the port it bound, as it serves
@@ -353,12 +354,13 @@ class Server:
         self._services = services
         if self._stop_asked:
             services.cancel()
+        self._starts += 1
+        start = self._starts
         service = Uvicorn(
-            name, self._adapter, self._config, self._requests, self._ports
+            name, self._adapter, self._config, self._requests, self._ports, start
         )
         try:
             self._run = services.spawn(service, restart=self._policy())
-            self._bind_run(self._run.id)
             self._run.wait_ready(START_TIMEOUT, stop=_current_stop())
         except TimeoutError:  # the service's StartTimeoutError too
             why = f"{name}: not serving after {START_TIMEOUT}s"
@@ -369,33 +371,32 @@ class Server:
             raise StartError(f"{name}: ended before it served: {e}") from e
         follow = f"{name}-runs"
         self._follower = rt.spawn(
-            self._follow, services, self._run, name=follow, target=Target.LOCAL
+            self._follow, services, start, self._run, name=follow, target=Target.LOCAL
         )
 
-    def _follow(self, services: Services, run: ServiceTask) -> None:
-        """Keep the current run in view until no run follows *run*; raise the
-        last one's failure once no restart was left."""
+    def _follow(self, services: Services, start: int, run: ServiceTask) -> None:
+        """Keep the current run of start *start* in view, ending each one's
+        requests as it ends, until no run follows *run*; raise the last one's
+        failure once no restart was left."""
         stop = this_task().stop
         try:
             while True:
                 self._run = run
                 run.join(stop=stop)
-                self._bind_run(None)
+                self._end_run(start, run)
                 after = services.current(self.subprocess_name, after=run, stop=stop)
                 if after is None:
                     break
-                self._bind_run(after.id)
                 run = after
         except StoppedError:
             return  # stop(), or the runtime's
         if not self._stop_asked:
             run.wait()
 
-    def _bind_run(self, run: int | None) -> None:
-        """The inbox takes the requests of subprocess run *run*; None while
-        none runs."""
+    def _end_run(self, start: int, run: ServiceTask) -> None:
+        """End the inbox's requests of *run*, of start *start*: it ended."""
         if self._inbox is not None:
-            self._inbox._bind_run(run)
+            self._inbox._end_run((start, run.id))
 
     def _log_started(self) -> None:
         """Log that the server serves in its subprocess, and where."""
@@ -455,9 +456,11 @@ class Server:
         run = services.remove(self.subprocess_name)
         try:
             if run is not None:
-                _end(run, _left(deadline))
+                try:
+                    _end(run, _left(deadline))
+                finally:  # its follower, cancelled, does not see it end
+                    self._end_run(self._starts, run)
         finally:
-            self._bind_run(None)  # its follower, cancelled, does not see it end
             services.cancel().join(_left(deadline))
             follower = self._follower
             grace = max(_left(deadline), FOLLOWER_GRACE)

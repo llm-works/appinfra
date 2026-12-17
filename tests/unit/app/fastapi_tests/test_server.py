@@ -90,8 +90,7 @@ class TestServer:
             adapter=MagicMock(),
             requests=requests,
         )
-        server._bind_run(1)  # Private: as the first run's start does
-        requests.send(Request("x", Chan(1), 1, 1))
+        requests.send(Request("x", Chan(1), (1, 7), 1))
 
         assert server.inbox is not None
         assert server.inbox.recv(timeout=0) == (1, "x")
@@ -424,6 +423,52 @@ class TestServerSubprocessMode:
         server.stop()
 
         runtime_deps["runtime_cls"].assert_not_called()
+
+
+class TestServerRuns:
+    """The inbox takes each run's requests, and ends them as the run ends."""
+
+    def test_a_restarts_request_is_taken_before_its_run_is_followed(self, runtime_deps):
+        """The first request of a restart can come before the follower sees
+        the run it came from."""
+        runtime_deps["run"].id = 7
+        server = _subprocess_server()
+        server.start_subprocess()
+
+        server._requests.send(Request("x", Chan(1), (1, 8), 1))  # Private
+
+        assert server.inbox.recv(timeout=0)[1] == "x"
+
+    def test_stop_ends_the_current_runs_requests(self, runtime_deps):
+        runtime_deps["run"].id = 7
+        runtime_deps["services"].remove.return_value = runtime_deps["run"]
+        server = _subprocess_server()
+        server.start_subprocess()
+        server._requests.send(Request("x", Chan(1), (1, 7), 1))  # Private
+        key, _ = server.inbox.recv(timeout=0)
+
+        server.stop()
+
+        assert server.inbox.pending_count == 0
+        assert not server.inbox.reply(key, "late")
+
+    def test_a_server_started_again_takes_its_new_runs_requests(self, runtime_deps):
+        """Its runtime of its own starts anew, task ids too: a run of the new
+        start may have the task id of one ended before it."""
+        runtime_deps["run"].id = 7
+        runtime_deps["services"].remove.return_value = runtime_deps["run"]
+        server = _subprocess_server()
+        server.start_subprocess()
+        server.stop()
+        runtime_deps["run"].alive.return_value = False  # stop() ended it
+        server.start_subprocess()
+
+        server._requests.send(Request("old", Chan(1), (1, 7), 1))  # Private
+        with pytest.raises(TimeoutError):  # takes it, of a run that ended
+            server.inbox.recv(timeout=0)
+        server._requests.send(Request("new", Chan(1), (2, 7), 1))  # Private
+
+        assert server.inbox.recv(timeout=0)[1] == "new"
 
 
 class TestServerRun:

@@ -14,7 +14,7 @@ from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, IPCChannel
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 
-RUN = 3  # the subprocess run the channel stamps its requests with
+RUN = (1, 3)  # the subprocess run the channel stamps its requests with
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 5.0
