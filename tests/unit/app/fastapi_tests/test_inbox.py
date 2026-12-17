@@ -4,26 +4,39 @@
 """Inbox over a requests Chan in this process: each request is put on it as
 the subprocess's IPCChannel puts one, with its reply Chan."""
 
+import itertools
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.app.fastapi.runtime.inbox import Inbox, KeyOf, Serial
-from appinfra.app.fastapi.runtime.ipc import Failure
+from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, Request
 from appinfra.runtime import Chan, ChanReply
 from appinfra.runtime.chan import ClosedError
+
+RUN = 1  # the subprocess run the inbox serves
+_IDS = itertools.count(1)
 
 
 def _inbox(key: KeyOf | None = None) -> tuple[Inbox, Chan[Any]]:
     requests: Chan[Any] = Chan(None)
-    return Inbox(MagicMock(), requests, key or Serial()), requests
+    inbox = Inbox(MagicMock(), requests, key or Serial())
+    inbox._serving(RUN)  # Private: as the server does on each run
+    return inbox, requests
+
+
+def _send(requests: Chan[Any], data: Any, reply: Any, run: int = RUN) -> int:
+    """Put *data* on *requests* as a route does; its id."""
+    ident = next(_IDS)
+    requests.send(Request(data, reply, run, ident))
+    return ident
 
 
 def _request(requests: Chan[Any], data: Any, capacity: int | None = 64) -> Chan[Any]:
-    """Put *data* on *requests* as a route does; its reply Chan."""
+    """Put *data* on *requests* as a route's stream() does; its reply Chan."""
     reply: Chan[Any] = Chan(capacity)
-    requests.send((data, reply))
+    _send(requests, data, reply)
     return reply
 
 
@@ -92,7 +105,7 @@ class TestKey:
         key, request = inbox.recv(timeout=0)
         assert key == "r-7"
         assert inbox.reply("r-7", "done")
-        assert _held(reply) == ["done"]
+        assert _held(reply) == [Final("done")]
 
     def test_a_key_in_use_refuses_the_later_request(self) -> None:
         inbox, requests = _inbox(key=lambda request: request["id"])
@@ -115,7 +128,15 @@ class TestKey:
         assert inbox.recv(timeout=0)[0] == "r-2"
         (failure,) = _held(bad)
         assert "no reply key" in str(failure.error)
-        assert inbox.pending == 1
+        assert inbox.pending_count == 1
+
+    def test_a_key_that_does_not_hash_refuses_that_request_alone(self) -> None:
+        inbox, requests = _inbox(key=lambda request: request["id"])
+        bad = _request(requests, {"id": ["r", 1]})
+        _request(requests, {"id": "r-2"})
+        assert inbox.recv(timeout=0)[0] == "r-2"
+        (failure,) = _held(bad)
+        assert "no reply key" in str(failure.error)
 
 
 class TestReply:
@@ -125,9 +146,9 @@ class TestReply:
         assert inbox.reply(key, 1, final=False)
         assert inbox.reply(key, 2, final=False)
         assert inbox.reply(key, 3)
-        assert _held(reply) == [1, 2, 3]
+        assert _held(reply) == [1, 2, Final(3)]
         assert _closed(reply)
-        assert inbox.pending == 0
+        assert inbox.pending_count == 0
 
     def test_an_unknown_key_is_refused(self) -> None:
         inbox, _ = _inbox()
@@ -137,10 +158,10 @@ class TestReply:
         """The client went: the producer learns it from reply()."""
         inbox, requests = _inbox()
         key, reply = _taken(inbox, requests)
-        assert inbox.pending == 1
+        assert inbox.pending_count == 1
         reply.close()  # as the route does once it stops waiting
         assert not inbox.reply(key, "chunk")
-        assert inbox.pending == 0
+        assert inbox.pending_count == 0
 
     def test_fail_ends_the_request_with_the_error(self) -> None:
         inbox, requests = _inbox()
@@ -151,44 +172,69 @@ class TestReply:
         assert _closed(reply)
         assert not inbox.fail(key, error)
 
+    def test_a_failure_that_does_not_pickle_ends_the_stream_without_it(self) -> None:
+        inbox, requests = _inbox()
+        key, _ = _taken(inbox, requests)
+        inbox._streams[key] = unsendable = _Unsendable()  # Private
+        assert inbox.fail(key, ValueError("no such model"))
+        assert _closed(unsendable)  # no final value: the route raises
+        assert inbox.pending_count == 0
+        assert inbox._lg.warning.called  # Private
+
 
 class TestSubmitted:
     """Requests of a route's submit(): one reply each, through a ChanReply."""
 
     def _taken(self, inbox: Inbox, requests: Chan[Any], data: Any = "x") -> Any:
         reply: ChanReply[Any] = ChanReply()
-        requests.send((data, reply))
+        ident = _send(requests, data, reply)
         key, _ = inbox.recv(timeout=0)
-        return key, reply
+        return key, reply, ident
 
     def test_the_reply_answers_and_ends_the_request(self) -> None:
         inbox, requests = _inbox()
-        key, reply = self._taken(inbox, requests)
-        assert inbox.pending == 1
+        key, reply, _ = self._taken(inbox, requests)
+        assert inbox.pending_count == 1
         assert inbox.reply(key, "done", final=False)  # one reply, whatever final
         assert reply.wait(timeout=0) == "done"
-        assert inbox.pending == 0
+        assert inbox.pending_count == 0
         assert not inbox.reply(key, "more")
 
     def test_fail_raises_the_error_in_the_route(self) -> None:
         inbox, requests = _inbox()
-        key, reply = self._taken(inbox, requests)
+        key, reply, _ = self._taken(inbox, requests)
         assert inbox.fail(key, ValueError("no such model"))
         with pytest.raises(ValueError, match="no such model"):
             reply.wait(timeout=0)
 
-    def test_a_reply_its_route_gave_up_on_is_taken_and_dropped(self) -> None:
+    def test_a_give_up_ends_the_request_and_frees_its_key(self) -> None:
+        inbox, requests = _inbox(key=lambda request: request["id"])
+        key, _, ident = self._taken(inbox, requests, {"id": "r-1"})
+        requests.send(GaveUp(RUN, ident))  # as a submit() that timed out sends
+        _request(requests, {"id": "r-1"})  # the client's retry
+        assert inbox.recv(timeout=0)[0] == "r-1"
+        assert inbox.pending_count == 1  # the retry's alone
+
+    def test_a_give_up_of_another_run_is_ignored(self) -> None:
         inbox, requests = _inbox()
-        key, reply = self._taken(inbox, requests)
+        key, _, ident = self._taken(inbox, requests)
+        requests.send(GaveUp(RUN + 1, ident))
+        with pytest.raises(TimeoutError):
+            inbox.recv(timeout=0)
+        assert inbox.pending_count == 1
+
+    def test_a_reply_crossing_its_give_up_is_taken_and_dropped(self) -> None:
+        inbox, requests = _inbox()
+        key, reply, _ = self._taken(inbox, requests)
         with pytest.raises(TimeoutError):
             reply.wait(timeout=0)  # as a submit() that timed out
-        assert inbox.reply(key, "late")
-        assert inbox.pending == 0
+        assert inbox.reply(key, "late")  # its give-up not taken yet
+        assert inbox.pending_count == 0
 
     def test_a_refused_request_gets_its_failure(self) -> None:
         inbox, requests = _inbox(key=lambda request: request["id"])
         reply: ChanReply[Any] = ChanReply()
-        requests.send(({}, reply))
+        _send(requests, {}, reply)
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
         with pytest.raises(ValueError, match="no reply key"):
@@ -199,11 +245,33 @@ class TestSubmitted:
         _request(requests, {"id": "r-1"})
         inbox.recv(timeout=0)
         reply: ChanReply[Any] = ChanReply()
-        requests.send(({"id": "r-1"}, reply))
+        _send(requests, {"id": "r-1"}, reply)
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
         with pytest.raises(ValueError, match="reply key in use"):
             reply.wait(timeout=0)
+
+
+class TestRuns:
+    """A subprocess run that ends takes its requests with it."""
+
+    def test_the_requests_of_a_run_that_ended_have_ended(self) -> None:
+        inbox, requests = _inbox()
+        stream, _ = _taken(inbox, requests)
+        _send(requests, "x", ChanReply())
+        call, _ = inbox.recv(timeout=0)
+        inbox._serving(None)  # Private: as the server does once the run ends
+        assert inbox.pending_count == 0
+        assert not inbox.reply(stream, "late", final=False)
+        assert not inbox.reply(call, "late")
+
+    def test_a_request_of_a_run_that_ended_is_not_taken(self) -> None:
+        inbox, requests = _inbox()
+        _request(requests, "old")  # sent before its run ended, taken after
+        _send(requests, "new", Chan(1), run=RUN + 1)
+        inbox._serving(RUN + 1)  # Private
+        assert inbox.recv(timeout=0)[1] == "new"
+        assert inbox.pending_count == 1
 
 
 class TestSlowClient:
@@ -214,11 +282,13 @@ class TestSlowClient:
         key, reply = _taken(inbox, requests, capacity=2)
         for i in range(5):
             assert inbox.reply(key, i, final=False)  # never waits or refuses
+        assert inbox.kept(key) == 3
         assert _held(reply) == [0, 1]
         assert inbox.flush()  # room for two more: 4 is still kept
         assert _held(reply) == [2, 3]
         assert not inbox.flush()
         assert _held(reply) == [4]
+        assert inbox.kept(key) == 0
 
     def test_a_reply_behind_kept_ones_is_not_sent_ahead_of_them(self) -> None:
         inbox, requests = _inbox()
@@ -247,12 +317,12 @@ class TestSlowClient:
         inbox.reply(key, "a", final=False)
         assert inbox.reply(key, "last")  # kept
         assert not inbox.reply(key, "more")  # ended, though not sent yet
-        assert inbox.pending == 1
+        assert inbox.pending_count == 1
         assert _held(reply) == ["a"]
         assert not inbox.flush()
-        assert _held(reply) == ["last"]
+        assert _held(reply) == [Final("last")]
         assert _closed(reply)
-        assert inbox.pending == 0
+        assert inbox.pending_count == 0
 
     def test_a_slow_client_that_goes_drops_what_was_kept(self) -> None:
         inbox, requests = _inbox()
@@ -261,7 +331,7 @@ class TestSlowClient:
         inbox.reply(key, "b", final=False)
         reply.close()
         assert not inbox.flush()
-        assert inbox.pending == 0
+        assert inbox.pending_count == 0
         assert not inbox.reply(key, "c", final=False)
 
     def test_a_kept_value_that_does_not_pickle_ends_the_request(self) -> None:
@@ -271,8 +341,8 @@ class TestSlowClient:
         inbox.reply(key, "b", final=False)
         inbox._streams[key] = unsendable = _Unsendable()  # Private
         assert not inbox.flush()
-        assert inbox.pending == 0
-        assert _closed(unsendable)
+        assert inbox.pending_count == 0
+        assert _closed(unsendable)  # no final value: the route raises
         assert inbox._lg.warning.called  # Private
         assert _held(reply) == ["a"]
 

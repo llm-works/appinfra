@@ -55,10 +55,10 @@ def _copy_api(config: ApiConfig) -> ApiConfig:
 
 
 def _requests(config: IPCConfig) -> Chan[Any]:
-    """The server's requests Chan, holding up to max_pending: as many as
-    the subprocess lets be in flight, so a request it admits does not wait
-    for room."""
-    return Chan(config.max_pending)
+    """The server's requests Chan: room for as many requests as the
+    subprocess lets be in flight, so one it admits does not wait for room,
+    and for each one's give-up."""
+    return Chan(2 * config.max_pending)
 
 
 class ServerBuilder:
@@ -526,7 +526,12 @@ class ServerBuilder:
         Raises:
             RuntimeError: If subprocess mode is enabled and an exception handler
                 cannot be pickled.
+            ConfigError: If a reply key is set without IPC.
         """
+        if self._reply_key is not None and not self._ipc_enabled:
+            from ..errors import ConfigError
+
+            raise ConfigError("with_reply_key() needs with_ipc()")
         config = self._build_config()
         adapter = FastAPIAdapter(config)
         self._configure_adapter(adapter)

@@ -41,16 +41,24 @@ Launch = Callable[[Chan[Any]], Task]
 class Supervisor:
     """Runs a server's subprocess through *launch*, on *rt*, and starts it
     again after a failure as *restarts* allow; a run that ends cleanly, an
-    interrupt's say, is not started again."""
+    interrupt's say, is not started again. *ended* is called as each run
+    is seen to end."""
 
     def __init__(
-        self, lg: Logger, rt: Runtime, name: str, launch: Launch, restarts: Restarts
+        self,
+        lg: Logger,
+        rt: Runtime,
+        name: str,
+        launch: Launch,
+        restarts: Restarts,
+        ended: Callable[[], None],
     ) -> None:
         self._lg = lg
         self._rt = rt
         self._name = name
         self._launch = launch
         self._restarts = restarts
+        self._on_end = ended
         self._lock = threading.Lock()  # the current run, between stop() and a restart
         self._stopped = False  # by stop(): no run starts after it
         self._task: Task | None = None  # the current run's, None between runs
@@ -142,7 +150,10 @@ class Supervisor:
         if watcher is not None:
             watcher.cancel()
         if task is not None:
-            _end(task, timeout)
+            try:
+                _end(task, timeout)
+            finally:
+                self._on_end()  # its cancelled watcher does not see it end
         # Cancelled first, it ends at once; one that has not keeps running true
         grace = max(_left(deadline), WATCHER_GRACE)
         if watcher is not None and not watcher.join(grace):
@@ -168,6 +179,7 @@ class Supervisor:
         with self._lock:
             if self._task is not None and self._task.id == end.task_id:
                 self._task, self._port = None, 0
+        self._on_end()
 
     def _watch(self, events: Chan[Any]) -> None:
         """Follow the runs until none will start again; raise the last one's

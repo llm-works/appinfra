@@ -193,10 +193,9 @@ server = (
     .with_log_file("/var/log/api.log")
     # IPC tuning
     .with_response_timeout(30.0)  # Per-request timeout
-    .with_max_pending(200)  # Max concurrent requests; the requests Chan's capacity
-    .with_reply_capacity(
-        64
-    )  # Unread values a stream's reply Chan holds; None = unbounded
+    .with_max_pending(200)  # Max concurrent requests
+    # Unread values a stream's reply Chan holds; None = unbounded
+    .with_reply_capacity(64)
     .with_reply_key(lambda request: request.id)  # Reply by a key the request carries
     .with_health_reporting(True)  # Include IPC in health endpoint
     # Or bulk config
@@ -618,9 +617,9 @@ main process failed (`inbox.fail(key, error)`) raises that error, from `submit()
 `stream()`.
 
 `submit()` takes one reply: the first the main process sends ends the request, whatever its
-`final`. It goes back as a `ChanReply` answer, one message with no round trip. A reply that comes
-after its `submit()` gave up (timed out, or its client gone) is dropped in the subprocess;
-`inbox.reply()` still returns True for it.
+`final`. It goes back as a `ChanReply` answer, one message with no round trip. A `submit()` that
+gives up, timed out or cancelled, tells the main process so: once `inbox.recv()` has taken that,
+the request has ended and its key is free. A reply sent before then is dropped in the subprocess.
 
 ### Streaming Responses
 
@@ -629,7 +628,9 @@ first not replied with `final=False`. Each stream has a reply Chan of its own, c
 stream is closed; the main process's replies to it return False from then on, instead of sending
 values nobody reads. Return it in an `IPCStreamingResponse`, which closes it as the response ends,
 its client gone included. Starlette's `StreamingResponse` leaves it open until it is garbage
-collected, and the main process goes on replying to it until then.
+collected, and the main process goes on replying to it until then. A stream the main process ends
+before its final value, one of its values failing to pickle say, raises `ClosedError` in the
+route: its response does not end as if it were whole.
 
 ```python
 from appinfra.app.fastapi import IPCStreamingResponse
@@ -669,9 +670,13 @@ client that reads slowly thus holds up neither the thread that replies nor any o
 
 Memory: a request holds up to `reply_capacity` values in the subprocess and, past that, whatever
 its producer replies with and its client has not read, in the main process, without a bound. Both
-are freed when the request ends: with its final reply sent, or once its client has gone, which
-the next reply or flush finds. A producer of unbounded streams for clients that may stall bounds
-them itself, with `inbox.fail()` on the request.
+are freed when the request ends: with its final reply sent, or once its client has gone, which a
+flush finds, or a reply while nothing is kept for the request. `inbox.kept(key)` counts the values
+kept for a request: a producer of unbounded streams for clients that may stall bounds them with
+it, ending a request past a limit of its own with `inbox.fail()`.
+
+Throughput: each stream value is a round trip to the subprocess, made one at a time across all
+streams, so more producer threads do not stream more values. A `submit()` reply is one message.
 
 ## IPC Pattern Guide
 
@@ -743,11 +748,11 @@ The main process takes each request from `server.inbox` under a key, and replies
   `submit()` returns the first value.
 - `inbox.fail(key, error)` ends the request with an exception, which the route's `submit()` or
   `stream()` raises. The exception must pickle, and its class be importable in both processes.
-- Both may be called from any thread but an event loop's, and neither waits for a client (see
-  [Reply Capacity](#reply-capacity)). Both return False once the request has ended: a final reply
-  or a failure was sent, or, for a stream, its handler stopped waiting or its client went. A
-  producer stops working on that request then. A `submit()` that gave up is not told: the reply to
-  it returns True, and is dropped in the subprocess.
+- Both may be called from any thread but an event loop's: a stream value waits for the
+  subprocess to take it. Neither waits for a client (see [Reply Capacity](#reply-capacity)).
+- Both return False once the request has ended: a final reply or a failure was sent, its route
+  gave up on it or its client went, or the subprocess run it came from ended. A producer stops
+  working on that request then.
 
 The key is one the inbox issues (1, 2, ...), or, with `.subprocess.with_reply_key()`, one the
 request carries, such as its id: code that only has a reply in hand then replies by the id in it.
@@ -795,9 +800,10 @@ def run_worker(inbox: Inbox) -> None:
         inbox.reply(key, response)
 ```
 
-`inbox.close()` ends the loops once the requests already sent are taken. Every run of the
-subprocess sends to the same inbox: after a restart the loop goes on as it was, and a reply to a
-request of a run that ended returns False. `inbox.pending` counts the requests taken and not ended.
+`inbox.close()` ends the loops once the requests already sent are taken; those taken can still be
+replied to, and `inbox.flush()` sends what is kept for them. Every run of the subprocess sends to
+the same inbox: after a restart the loop goes on as it was, and the requests of the run that ended,
+or of a stopped server, have ended. `inbox.pending_count` counts the requests taken and not ended.
 
 ### Complete Example
 
@@ -907,7 +913,7 @@ from appinfra.app.fastapi import IPCConfig
 
 config = IPCConfig(
     response_timeout=60.0,  # Default request timeout
-    max_pending=100,  # Max pending requests; the requests Chan's capacity
+    max_pending=100,  # Max pending requests
     enable_health_reporting=True,  # IPC status in health endpoint
     reply_capacity=64,  # Unread values a stream's reply Chan holds; None = unbounded
 )

@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 from appinfra.app.fastapi.runtime.inbox import Inbox, Serial
+from appinfra.app.fastapi.runtime.ipc import Final, Request
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 from tests.helpers.wait import wait_until
@@ -31,16 +32,17 @@ def test_replies_from_several_threads_keep_each_key_in_order() -> None:
     producers go on."""
     requests: Chan[Any] = Chan(None)
     inbox = Inbox(MagicMock(), requests, Serial())
+    inbox._serving(1)  # Private: as the server does for its first run
     replies: list[Chan[Any]] = [Chan(2) for _ in range(4)]
     for i, reply in enumerate(replies):
-        requests.send((i, reply))
+        requests.send(Request(i, reply, 1, i))
     keys = [inbox.recv(timeout=0)[0] for _ in replies]
     got: list[list[Any]] = [[] for _ in replies]
+    taken: list[bool] = []  # each reply()'s answer, checked here
 
     def produce(key: Hashable) -> None:
-        for i in range(200):
-            assert inbox.reply(key, i, final=False)
-        assert inbox.reply(key, "end")
+        taken.extend(inbox.reply(key, i, final=False) for i in range(200))
+        taken.append(inbox.reply(key, "end"))
 
     threads = [threading.Thread(target=produce, args=(key,)) for key in keys]
     threads += [
@@ -52,10 +54,11 @@ def test_replies_from_several_threads_keep_each_key_in_order() -> None:
     for thread in threads[: len(keys)]:
         thread.join(DUE)
         assert not thread.is_alive()
+    assert taken == [True] * 201 * len(keys)
     # The readers take what the Chans hold; each flush sends more of the rest
     assert wait_until(lambda: not inbox.flush(), DUE)
     for thread in threads[len(keys) :]:
         thread.join(DUE)
         assert not thread.is_alive()
-    assert got == [[*range(200), "end"]] * 4
-    assert inbox.pending == 0
+    assert got == [[*range(200), Final("end")]] * 4
+    assert inbox.pending_count == 0

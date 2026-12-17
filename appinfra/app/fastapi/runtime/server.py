@@ -26,7 +26,6 @@ from ..config.ipc import IPCConfig
 from .adapter import FastAPIAdapter, LifecycleCallbackDefinition
 from .child import check_config, serve
 from .inbox import Inbox, KeyOf, Serial
-from .ipc import Request
 from .supervisor import Restarts, Supervisor
 
 # Seconds start_subprocess() waits for the server to come up
@@ -95,7 +94,7 @@ class Server:
         name: str,
         config: ApiConfig,
         adapter: FastAPIAdapter,
-        requests: Chan[Request] | None = None,
+        requests: Chan[Any] | None = None,
         runtime: Runtime | None = None,
         reply_key: KeyOf | None = None,
     ) -> None:
@@ -135,6 +134,7 @@ class Server:
         # The runtime start_subprocess() started, when none was given
         self._own_runtime: Runtime | None = None
         self._supervisor: Supervisor | None = None  # the latest start's
+        self._runs = 0  # the subprocess runs launched: each stamps its requests
         # Set by stop(): a start still under way stops the runs it made
         self._stop_asked = False
         self._app: FastAPI | None = None
@@ -211,8 +211,8 @@ class Server:
     def inbox(self) -> Inbox | None:
         """The subprocess's IPC requests, each under the key it is replied to
         by (None without IPC). Every run of the subprocess sends to the same
-        one, so it survives a restart; the requests of the run that ended
-        are found gone."""
+        one, so it survives a restart; the requests of a run that ended,
+        or of the server stopped, have ended."""
         return self._inbox
 
     def start(self) -> None:
@@ -281,9 +281,17 @@ class Server:
     def _launch(self, rt: Runtime, events: Chan[Any]) -> Task:
         """Start a run of the subprocess on *rt*: it sends the port it serves
         on, then its end, on *events*."""
+        self._runs += 1
+        self._serving(self._runs)
         name = self.subprocess_name
-        args = (name, self._adapter, self._config, self._requests, events)
+        args = (name, self._adapter, self._config, self._requests, events, self._runs)
         return rt.spawn(serve, *args, name=name, target=Target.ISOLATED, done=events)
+
+    def _serving(self, run: int | None) -> None:
+        """The inbox takes the requests of subprocess run *run*; None while
+        none runs."""
+        if self._inbox is not None:
+            self._inbox._serving(run)
 
     def start_subprocess(self) -> None:
         """
@@ -327,8 +335,9 @@ class Server:
     def _supervise(self, rt: Runtime) -> None:
         """Start the subprocess's first run on *rt*, under a new supervisor."""
         launch = functools.partial(self._launch, rt)
+        ended = functools.partial(self._serving, None)
         supervisor = Supervisor(
-            self._lg, rt, self.subprocess_name, launch, self._restarts()
+            self._lg, rt, self.subprocess_name, launch, self._restarts(), ended
         )
         # Set before stop() reads it, read after it is set: a stop() from
         # another thread during the start is seen on one side or both

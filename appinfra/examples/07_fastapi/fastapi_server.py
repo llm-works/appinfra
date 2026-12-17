@@ -146,7 +146,7 @@ def serve_requests(server: Server) -> None:
     assert server.inbox is not None
     for key, request in server.inbox:
         response = WorkResponse(result=request.data.upper())
-        server.inbox.reply(key, response)  # False: nobody waits
+        server.inbox.reply(key, response)  # dropped if its route gave up meanwhile
 
 
 def run_subprocess_demo() -> int:

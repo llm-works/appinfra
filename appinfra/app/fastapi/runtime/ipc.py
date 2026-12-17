@@ -6,6 +6,9 @@ server.inbox takes, each with where its reply goes."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import itertools
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -15,9 +18,24 @@ from ....runtime.chan import ClosedError
 from ....runtime.core.task import _current_stop
 from ..config.ipc import IPCConfig
 
-#: What the requests Chan carries: a request, and a ChanReply for submit()'s
-#: one reply or a Chan for stream()'s values
-Request = tuple[Any, "ChanReply[Any] | Chan[Any]"]
+
+@dataclass(frozen=True, slots=True)
+class Request:
+    """A route's request: a ChanReply for submit()'s one reply or a Chan for
+    stream()'s values, and its *id* within the subprocess's *run*."""
+
+    body: Any
+    reply: ChanReply[Any] | Chan[Any]
+    run: int
+    id: int
+
+
+@dataclass(frozen=True, slots=True)
+class GaveUp:
+    """The route of submit() *id* of *run* stopped waiting for its reply."""
+
+    run: int
+    id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +43,14 @@ class Failure:
     """A stream value that fails its stream: stream() raises *error*."""
 
     error: Exception
+
+
+@dataclass(frozen=True, slots=True)
+class Final:
+    """A stream's last value: a stream closed without one, or a Failure, ended
+    before it was done."""
+
+    value: Any
 
 
 class IPCChannel:
@@ -35,9 +61,11 @@ class IPCChannel:
             return await request.app.state.ipc_channel.submit(data, timeout=60.0)
     """
 
-    def __init__(self, requests: Chan[Request], config: IPCConfig) -> None:
+    def __init__(self, requests: Chan[Any], config: IPCConfig, run: int) -> None:
         self._requests = requests
         self._config = config
+        self._run = run  # the subprocess's run, its requests are stamped with
+        self._ids = itertools.count(1)
         self._pending_count = 0
 
     @property
@@ -65,13 +93,17 @@ class IPCChannel:
             Exception: What the parent failed the request with.
         """
         self._admit()
+        ident = next(self._ids)
         try:
             # The stop of the task the server runs in ends the exchange
             return await self._requests.acall(
-                lambda reply: (request, reply),
+                lambda reply: Request(request, reply, self._run, ident),
                 self._timeout(timeout),
                 stop=_current_stop(),
             )
+        except (TimeoutError, asyncio.CancelledError):
+            await self._give_up(ident)
+            raise
         finally:
             self._pending_count -= 1
 
@@ -85,7 +117,8 @@ class IPCChannel:
         Raises:
             RuntimeError: If max_pending requests are in flight already.
             TimeoutError: If a value did not come in time.
-            ClosedError: If the parent closed its requests.
+            ClosedError: If the parent closed its requests, or ended the
+                stream before its final value.
             Exception: What the parent failed the request with.
         """
         reply: Chan[Any] = Chan(self._config.reply_capacity)
@@ -93,14 +126,18 @@ class IPCChannel:
         try:
             wait = self._timeout(timeout)
             stop = _current_stop()
-            await self._requests.asend((request, reply), timeout=wait, stop=stop)
+            sent = Request(request, reply, self._run, next(self._ids))
+            await self._requests.asend(sent, timeout=wait, stop=stop)
             while True:
                 try:
                     value = await reply.arecv(timeout=wait, stop=stop)
                 except ClosedError:
-                    return
+                    raise ClosedError("stream ended before its final value") from None
                 if isinstance(value, Failure):
                     raise value.error
+                if isinstance(value, Final):
+                    yield value.value
+                    return
                 yield value
         finally:
             reply.close()  # the parent's next send to it raises ClosedError
@@ -113,6 +150,12 @@ class IPCChannel:
                 f"Max pending requests exceeded ({self._config.max_pending})"
             )
         self._pending_count += 1
+
+    async def _give_up(self, ident: int) -> None:
+        """Tell the parent submit() *ident* waits no more; dropped if the
+        requests Chan is full or closed."""
+        with contextlib.suppress(ClosedError, TimeoutError):
+            await self._requests.asend(GaveUp(self._run, ident), timeout=0)
 
     def _timeout(self, timeout: float | None) -> float:
         return self._config.response_timeout if timeout is None else timeout

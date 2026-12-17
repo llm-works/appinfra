@@ -11,18 +11,20 @@ from ....runtime import Chan, this_task
 from ..config.api import ApiConfig
 from ..errors import ConfigError
 from .adapter import FastAPIAdapter, check_telemetry
-from .ipc import IPCChannel, Request
+from .ipc import IPCChannel
 
 
 def serve(
     name: str,
     adapter: FastAPIAdapter,
     config: ApiConfig,
-    requests: Chan[Request] | None,
+    requests: Chan[Any] | None,
     events: Chan[Any],
+    run: int,
 ) -> None:
     """Run uvicorn until the task is stopped, sending the port it bound on
-    *events* once it serves; the routes reach the parent over *requests*.
+    *events* once it serves; the routes reach the parent over *requests*,
+    their requests stamped with *run*.
 
     Raises:
         RuntimeError: If uvicorn exits or fails to start.
@@ -35,7 +37,7 @@ def serve(
     ipc = (
         None
         if requests is None or config.ipc is None
-        else IPCChannel(requests, config.ipc)
+        else IPCChannel(requests, config.ipc, run)
     )
     app = adapter.build(ipc_channel=ipc)
     server = WatchedServer(uvicorn_config(app, config), this_task().stop, events)

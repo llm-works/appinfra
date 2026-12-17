@@ -16,7 +16,7 @@ from typing import Any
 from ....log import Logger
 from ....runtime import Chan, ChanReply, StopSignal
 from ....runtime.chan import ClosedError
-from .ipc import Failure, Request
+from .ipc import Failure, Final, GaveUp, Request
 
 #: Gives the key a request is replied to by
 KeyOf = Callable[[Any], Hashable]
@@ -25,8 +25,8 @@ KeyOf = Callable[[Any], Hashable]
 # clients: nothing signals that a stream's Chan has room again
 _RETRY = 0.01
 
-# _take()'s answer for a request it refused; no key is it
-_REFUSED: Hashable = object()
+# _take()'s answer for what it took no request from; no key is it
+_SKIPPED: Hashable = object()
 
 
 class Serial:
@@ -45,7 +45,9 @@ class Inbox:
     Take requests on one thread; reply() and fail() from any thread but an
     event loop's, never waiting for a client. A route's submit() takes one
     reply; its stream() takes values up to the final one, those its client
-    has no room for yet kept here and sent by recv() or flush().
+    has no room for yet kept here and sent by recv() or flush(). A request
+    ends with its final reply, its failure, its route giving up on it, or the
+    end of the subprocess run that sent it.
 
     Example:
         for key, request in server.inbox:
@@ -54,21 +56,28 @@ class Inbox:
         server.inbox.reply(key, chunk, final=False)
     """
 
-    def __init__(self, lg: Logger, requests: Chan[Request], key: KeyOf) -> None:
+    def __init__(self, lg: Logger, requests: Chan[Any], key: KeyOf) -> None:
         self._lg = lg
         self._requests = requests
         self._key = key
-        self._lock = threading.Lock()  # guards the dicts, orders each key's sends
-        self._calls: dict[Hashable, ChanReply[Any]] = {}  # each submit()'s
+        self._lock = threading.Lock()  # guards the state, orders each key's sends
+        self._run: int | None = None  # the subprocess run taken from; None: none
+        self._calls: dict[Hashable, tuple[int, ChanReply[Any]]] = {}  # submit()s
         self._streams: dict[Hashable, Chan[Any]] = {}  # each stream()'s
         # Per stream, the (value, final) not sent yet: its Chan was full
         self._kept: dict[Hashable, deque[tuple[Any, bool]]] = {}
 
     @property
-    def pending(self) -> int:
+    def pending_count(self) -> int:
         """Requests taken and not ended."""
         with self._lock:
             return len(self._calls) + len(self._streams)
+
+    def kept(self, key: Hashable) -> int:
+        """Values kept for the stream of *key*: its client has no room yet."""
+        with self._lock:
+            kept = self._kept.get(key)
+            return 0 if kept is None else len(kept)
 
     def recv(
         self, timeout: float | None = None, *, stop: StopSignal | None = None
@@ -86,14 +95,14 @@ class Inbox:
             if self.flush() and (wait is None or wait > _RETRY):
                 wait = _RETRY
             try:
-                request, reply = self._requests.recv(wait, stop=stop)
+                item = self._requests.recv(wait, stop=stop)
             except TimeoutError:
                 if _left(deadline) == 0:
                     raise
                 continue
-            key = self._take(request, reply)
-            if key is not _REFUSED:
-                return key, request
+            key = self._take(item)
+            if key is not _SKIPPED:
+                return key, item.body
 
     def __iter__(self) -> Iterator[tuple[Hashable, Any]]:
         """Take requests until the Inbox is closed."""
@@ -106,37 +115,26 @@ class Inbox:
     def reply(self, key: Hashable, value: Any, *, final: bool = True) -> bool:
         """Reply *value* to the request of *key*; final=False for a stream
         value with more to follow. False, nothing sent, if the request has
-        ended: answered, failed, or its stream closed by its route. A
-        submit() that gave up is not known here: its reply is dropped there.
+        ended. A reply crossing its route's give-up returns True: recv()
+        takes the give-up.
 
         Raises:
             Exception: As pickle.dumps(), for a stream value; it goes on.
         """
         with self._lock:
-            call = self._calls.pop(key, None)
-            if call is not None:
-                _answer(call, value)
-                return True
-            if key not in self._streams:
-                return False
-            kept = self._kept.get(key)
-            if kept is not None:
-                if kept[-1][1]:
-                    return False  # its final value is kept: ended
-                kept.append((value, final))
-                return True
-            try:
-                if not self._send(key, value, final):
-                    self._kept[key] = deque([(value, final)])
-            except ClosedError:
-                self._forget(key)
-                return False
-        return True
+            return self._reply(key, value, final)
 
     def fail(self, key: Hashable, error: Exception) -> bool:
         """End the request of *key* with *error*, raised in its route; False
-        if it has ended."""
-        return self.reply(key, Failure(error))
+        if it has ended. A stream whose *error* does not pickle ends without
+        it, its route raising ClosedError."""
+        with self._lock:
+            try:
+                return self._reply(key, Failure(error), True)
+            except Exception as e:
+                self._lg.warning("failure not sent", extra={"exception": e})
+                self._end(key)
+                return True
 
     def flush(self) -> bool:
         """Send what is kept that now has room; True if some is still kept."""
@@ -146,27 +144,76 @@ class Inbox:
             return bool(self._kept)
 
     def close(self) -> None:
-        """Take no more requests; recv() ends once those sent are taken."""
+        """Take no more requests; recv() ends once those sent are taken. Those
+        taken can still be replied to: flush() sends what is kept for them."""
         self._requests.close()
 
-    def _take(self, request: Any, reply: ChanReply[Any] | Chan[Any]) -> Hashable:
-        """Register *reply* under *request*'s key and return the key;
-        _REFUSED, the request failed, if it has none or it is in use."""
-        try:
-            key = self._key(request)
-        except Exception as e:
-            self._refuse(reply, "request refused: no reply key", e)
-            return _REFUSED
+    def _serving(self, run: int | None) -> None:
+        """Take the requests of subprocess run *run*; None while none runs.
+        Those of an earlier run have ended: no route waits for them."""
         with self._lock:
+            self._run = run
+            self._calls.clear()
+            self._streams.clear()
+            self._kept.clear()
+
+    def _reply(self, key: Hashable, value: Any, final: bool) -> bool:
+        """reply(), under the lock."""
+        call = self._calls.pop(key, None)
+        if call is not None:
+            _answer(call[1], value)
+            return True
+        if key not in self._streams:
+            return False
+        kept = self._kept.get(key)
+        if kept is not None:
+            if kept[-1][1]:
+                return False  # its final value is kept: ended
+            kept.append((value, final))
+            return True
+        try:
+            if not self._send(key, value, final):
+                self._kept[key] = deque([(value, final)])
+        except ClosedError:
+            self._forget(key)
+            return False
+        return True
+
+    def _take(self, item: Request | GaveUp) -> Hashable:
+        """Register a request under its key and return the key; _SKIPPED for
+        a give-up, a request of a run that ended, or one refused: it has no
+        key, or one in use."""
+        if isinstance(item, GaveUp):
+            self._give_up(item)
+            return _SKIPPED
+        try:
+            key = self._key(item.body)
+            hash(key)  # one that is not hashable fails this request alone
+        except Exception as e:
+            self._refuse(item.reply, "request refused: no reply key", e)
+            return _SKIPPED
+        with self._lock:
+            if item.run != self._run:
+                return _SKIPPED
             if key not in self._calls and key not in self._streams:
-                if isinstance(reply, ChanReply):
-                    self._calls[key] = reply
+                if isinstance(item.reply, ChanReply):
+                    self._calls[key] = (item.id, item.reply)
                 else:
-                    self._streams[key] = reply
+                    self._streams[key] = item.reply
                 return key
         in_use = ValueError(f"{key!r} is the key of a request not ended")
-        self._refuse(reply, "request refused: reply key in use", in_use)
-        return _REFUSED
+        self._refuse(item.reply, "request refused: reply key in use", in_use)
+        return _SKIPPED
+
+    def _give_up(self, gave_up: GaveUp) -> None:
+        """Forget the submit() whose route waits for its reply no more."""
+        with self._lock:
+            if gave_up.run != self._run:
+                return
+            for key, (ident, _) in self._calls.items():
+                if ident == gave_up.id:
+                    del self._calls[key]
+                    return
 
     def _refuse(
         self, reply: ChanReply[Any] | Chan[Any], why: str, error: Exception
@@ -177,7 +224,7 @@ class Inbox:
         if isinstance(reply, ChanReply):
             reply.fail(refused)
             return
-        # Its route gone, or taking no value: the close tells it
+        # Its route gone, or taking no value: the close without one tells it
         with contextlib.suppress(ClosedError, TimeoutError):
             reply.send(Failure(refused), timeout=0)
         reply.close()
@@ -186,8 +233,9 @@ class Inbox:
         """Send a stream value without waiting; False if there is no room.
         ClosedError once the route closed the stream."""
         stream = self._streams[key]
+        last = value if isinstance(value, Failure) else Final(value)
         try:
-            stream.send(value, timeout=0)
+            stream.send(last if final else value, timeout=0)
         except TimeoutError:
             return False
         if final:
@@ -205,10 +253,17 @@ class Inbox:
             self._forget(key)
         except Exception as e:  # a kept value does not pickle
             self._lg.warning("reply not sent, request ended", extra={"exception": e})
-            self._streams[key].close()
-            self._forget(key)
+            self._end(key)
         if not kept:
             self._kept.pop(key, None)
+
+    def _end(self, key: Hashable) -> None:
+        """End the stream of *key* before its final value: its route raises."""
+        stream = self._streams.get(key)
+        self._forget(key)
+        if stream is not None:
+            with contextlib.suppress(ClosedError):
+                stream.close()
 
     def _forget(self, key: Hashable) -> None:
         self._streams.pop(key, None)

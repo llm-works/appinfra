@@ -5,18 +5,28 @@
 plays the parent."""
 
 import asyncio
+from typing import Any
 
 import pytest
 
 from appinfra.app.fastapi.config.ipc import IPCConfig
-from appinfra.app.fastapi.runtime.ipc import Failure, IPCChannel
+from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, IPCChannel
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
+
+RUN = 3  # the subprocess run the channel stamps its requests with
 
 
 def _channel(capacity: int = 1, **config: object) -> tuple[IPCChannel, Chan]:
     requests: Chan = Chan(capacity)
-    return IPCChannel(requests, IPCConfig(**config)), requests  # type: ignore[arg-type]
+    return IPCChannel(requests, IPCConfig(**config), RUN), requests  # type: ignore[arg-type]
+
+
+async def _taken(requests: Chan) -> tuple[Any, Any]:
+    """The next request's body and reply, as the parent takes it."""
+    request = await requests.arecv()
+    assert request.run == RUN
+    return request.body, request.reply
 
 
 class TestHealth:
@@ -36,7 +46,7 @@ class TestSubmit:
         channel, requests = _channel()
 
         async def parent() -> None:
-            data, reply = await requests.arecv()
+            data, reply = await _taken(requests)
             reply.answer(data * 2)
 
         answering = asyncio.create_task(parent())
@@ -47,7 +57,7 @@ class TestSubmit:
     async def test_a_request_in_flight_is_counted(self) -> None:
         channel, requests = _channel()
         submitting = asyncio.create_task(channel.submit("x", timeout=5.0))
-        _, reply = await requests.arecv()  # the request is out: it waits
+        _, reply = await _taken(requests)  # the request is out: it waits
         assert channel.pending_count == 1
         reply.answer("done")
         assert await submitting == "done"
@@ -59,7 +69,7 @@ class TestSubmit:
         submits = [
             asyncio.create_task(channel.submit(i, timeout=5.0)) for i in range(3)
         ]
-        taken = [await requests.arecv() for _ in submits]
+        taken = [await _taken(requests) for _ in submits]
         for data, reply in reversed(taken):
             reply.answer(data * 10)
         assert [await submit for submit in submits] == [0, 10, 20]
@@ -68,7 +78,7 @@ class TestSubmit:
     async def test_a_failure_is_raised(self) -> None:
         channel, requests = _channel()
         submitting = asyncio.create_task(channel.submit("x", timeout=5.0))
-        _, reply = await requests.arecv()
+        _, reply = await _taken(requests)
         reply.fail(LookupError("no such model"))
         with pytest.raises(LookupError):
             await submitting
@@ -89,14 +99,34 @@ class TestSubmit:
         assert channel.pending_count == 0
 
     @pytest.mark.asyncio
-    async def test_a_reply_after_a_timeout_is_dropped(self) -> None:
-        """It reaches no later submit(): each has a reply of its own."""
+    async def test_a_submit_that_timed_out_tells_the_parent(self) -> None:
         channel, requests = _channel(capacity=2)
         with pytest.raises(TimeoutError):
             await channel.submit("x", timeout=0)
-        _, late = await requests.arecv()
+        sent = await requests.arecv()
+        assert await requests.arecv() == GaveUp(RUN, sent.id)
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_submit_tells_the_parent(self) -> None:
+        channel, requests = _channel(capacity=2)
+        submitting = asyncio.create_task(channel.submit("x", timeout=5.0))
+        sent = await requests.arecv()
+        submitting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await submitting
+        assert await requests.arecv() == GaveUp(RUN, sent.id)
+        assert channel.pending_count == 0
+
+    @pytest.mark.asyncio
+    async def test_a_reply_after_a_timeout_is_dropped(self) -> None:
+        """It reaches no later submit(): each has a reply of its own."""
+        channel, requests = _channel(capacity=3)
+        with pytest.raises(TimeoutError):
+            await channel.submit("x", timeout=0)
+        _, late = await _taken(requests)
+        assert isinstance(await requests.arecv(), GaveUp)
         submitting = asyncio.create_task(channel.submit("y", timeout=5.0))
-        _, reply = await requests.arecv()
+        _, reply = await _taken(requests)
         late.answer("late")
         reply.answer("on time")
         assert await submitting == "on time"
@@ -105,17 +135,35 @@ class TestSubmit:
 
 class TestStream:
     @pytest.mark.asyncio
-    async def test_values_until_the_reply_is_closed(self) -> None:
+    async def test_values_up_to_the_final_one(self) -> None:
         channel, requests = _channel()
 
         async def parent() -> None:
-            data, reply = await requests.arecv()
-            for letter in data:
+            data, reply = await _taken(requests)
+            for letter in data[:-1]:
                 await reply.asend(letter)
-            reply.close()
+            await reply.asend(Final(data[-1]))
 
         answering = asyncio.create_task(parent())
         assert [v async for v in channel.stream("abc", timeout=5.0)] == list("abc")
+        await answering
+        assert channel.pending_count == 0
+
+    @pytest.mark.asyncio
+    async def test_a_stream_closed_before_its_final_value_raises(self) -> None:
+        """The parent ended it, a value failing to cross say: not a whole one."""
+        channel, requests = _channel()
+
+        async def parent() -> None:
+            _, reply = await _taken(requests)
+            await reply.asend("first")
+            reply.close()
+
+        answering = asyncio.create_task(parent())
+        stream = channel.stream("x", timeout=5.0)
+        assert await anext(stream) == "first"
+        with pytest.raises(ClosedError, match="before its final value"):
+            await anext(stream)
         await answering
         assert channel.pending_count == 0
 
@@ -132,7 +180,7 @@ class TestStream:
         channel, requests = _channel()
         stream = channel.stream("x", timeout=5.0)
         reading = asyncio.create_task(anext(stream))
-        _, reply = await requests.arecv()
+        _, reply = await _taken(requests)
         await reply.asend("first")
         assert await reading == "first"
         await stream.aclose()
@@ -149,7 +197,7 @@ class TestFailure:
         channel, requests = _channel()
 
         async def parent() -> None:
-            _, reply = await requests.arecv()
+            _, reply = await _taken(requests)
             await reply.asend("first")
             await reply.asend(Failure(LookupError("no such model")))
 
@@ -168,7 +216,7 @@ class TestReplyCapacity:
         channel, requests = _channel(reply_capacity=3)
         stream = channel.stream("x", timeout=5.0)
         reading = asyncio.create_task(anext(stream))
-        _, reply = await requests.arecv()
+        _, reply = await _taken(requests)
         await reply.asend("first")
         assert await reading == "first"  # the route reads no more
         for i in range(3):
@@ -182,10 +230,10 @@ class TestReplyCapacity:
         channel, requests = _channel(reply_capacity=None)
 
         async def parent() -> None:
-            _, reply = await requests.arecv()
-            for i in range(100):
+            _, reply = await _taken(requests)
+            for i in range(99):
                 reply.post(i)
-            reply.close()
+            reply.post(Final(99))
 
         answering = asyncio.create_task(parent())
         values = [v async for v in channel.stream("x", timeout=5.0)]

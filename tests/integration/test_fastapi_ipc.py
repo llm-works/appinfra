@@ -193,20 +193,22 @@ class TestSubmit:
             server.stop(timeout=5.0)
             serving.close()
 
-    def test_a_reply_after_the_route_gave_up_is_dropped(self, rt: Runtime) -> None:
-        """It reaches no later request: the next one gets its own reply."""
+    def test_a_request_its_route_gave_up_on_ends(self, rt: Runtime) -> None:
+        """Once its give-up is taken; the next request gets its own reply."""
         server = _start(rt)
         inbox = server.inbox
         try:
             assert _get(server, "/impatient/abc").json() == {"timed_out": True}
             key, data = inbox.recv(timeout=DUE)
             assert data == "abc"
-            assert inbox.reply(key, "too late")  # sent, and dropped there
+            with pytest.raises(TimeoutError):  # takes the give-up behind it
+                inbox.recv(timeout=0)
+            assert not inbox.reply(key, "too late")
+            assert inbox.pending_count == 0
             serving = threading.Thread(target=_answer_one, args=(inbox,))
             serving.start()
             assert _get(server, "/echo/next").json() == {"result": "processed:next"}
-            serving.join(DUE)
-            assert inbox.pending == 0
+            _joined(serving)
         finally:
             server.stop(timeout=5.0)
             inbox.close()
@@ -234,10 +236,9 @@ class TestSubmit:
             ]
             for replier in repliers:
                 replier.start()
-            for thread in repliers + askers:
-                thread.join(DUE)
+            _joined(*repliers, *askers)
             assert got == {i: {"result": f"processed:{i}"} for i in range(32)}
-            assert inbox.pending == 0
+            assert inbox.pending_count == 0
         finally:
             server.stop(timeout=5.0)
             inbox.close()
@@ -255,7 +256,7 @@ class TestRuns:
             server.inbox.recv(timeout=DUE)  # taken, never answered
         finally:
             server.stop(timeout=5.0)
-            asking.join(DUE)
+            _joined(asking)
             server.inbox.close()
         assert [resp.json() for resp in got] == [{"error": "StoppedError"}]
 
@@ -305,10 +306,9 @@ class TestInbox:
                     assert inbox.reply(key, data[at], final=False)
             for key, _ in taken:
                 assert inbox.reply(key, "end")
-            for asker in askers:
-                asker.join(DUE)
+            _joined(*askers)
             assert got == {i: {"values": [*f"{i}abc", "end"]} for i in range(8)}
-            assert inbox.pending == 0
+            assert inbox.pending_count == 0
         finally:
             server.stop(timeout=5.0)
             inbox.close()
@@ -324,7 +324,7 @@ class TestInbox:
                 assert next(resp.iter_content(chunk_size=None)) == b"first"
             # Nothing signals the parent: a reply finds the request gone
             assert wait_until(lambda: not inbox.reply(key, "more", final=False), DUE)
-            assert inbox.pending == 0
+            assert inbox.pending_count == 0
         finally:
             server.stop(timeout=5.0)
             inbox.close()
@@ -347,11 +347,14 @@ class TestInbox:
                     assert inbox.reply(slow, chunk, final=False)
                 asking.start()
                 _answer_one(inbox)
-                asking.join(DUE)
+                _joined(asking)
                 assert got == {"result": "processed:other"}
-                assert inbox.pending == 1
+                assert inbox.pending_count == 1
+                assert inbox.kept(slow) > 0
             # The client went: a flush finds its request gone, and drops the rest
-            assert wait_until(lambda: not inbox.flush() and not inbox.pending, DUE)
+            assert wait_until(
+                lambda: not inbox.flush() and not inbox.pending_count, DUE
+            )
             assert not inbox.reply(slow, chunk)
         finally:
             server.stop(timeout=5.0)
@@ -368,25 +371,31 @@ class TestInbox:
         try:
             key, _ = inbox.recv(timeout=DUE)
             assert inbox.fail(key, LookupError("no such model"))
-            asking.join(DUE)
+            _joined(asking)
             assert got == {"error": "LookupError"}
-            assert inbox.pending == 0
+            assert inbox.pending_count == 0
         finally:
             server.stop(timeout=5.0)
             inbox.close()
 
-    def test_requests_of_a_run_that_ended_are_found_gone(self, rt: Runtime) -> None:
+    def test_the_requests_of_a_run_that_ended_end_with_it(self, rt: Runtime) -> None:
+        """A submit() and a stream(), both taken: neither is replied to after."""
         server = _start(rt, restart_delay=0.1)
         inbox = server.inbox
-        asking = threading.Thread(target=_get_quietly, args=(server, "/failing/x"))
-        asking.start()
+        asking = [
+            threading.Thread(target=_get_quietly, args=(server, path))
+            for path in ("/failing/x", "/live/y")
+        ]
+        for asker in asking:
+            asker.start()
         try:
-            lost, _ = inbox.recv(timeout=DUE)
+            lost = [inbox.recv(timeout=DUE)[0] for _ in asking]
             first = server.pid
             process = server.process
             assert process is not None
             crash(process)
-            assert wait_until(lambda: not inbox.reply(lost, "late", final=False), DUE)
+            assert wait_until(lambda: inbox.pending_count == 0, DUE)
+            assert not any(inbox.reply(key, "late") for key in lost)
             assert wait_until(
                 lambda: server.pid not in (None, first) and server.port != 0, DUE
             )
@@ -394,15 +403,22 @@ class TestInbox:
             serving = threading.Thread(target=_answer_one, args=(inbox,))
             serving.start()
             assert _get(server, "/echo/again").json() == {"result": "processed:again"}
-            serving.join(DUE)
-            assert inbox.pending == 0
+            _joined(serving)
+            assert inbox.pending_count == 0
         finally:
             server.stop(timeout=5.0)
             inbox.close()
-            asking.join(DUE)
+            _joined(*asking)
 
 
 def _answer_one(inbox: Any) -> None:
     """Take one request from *inbox*, and reply to it as _echo() does."""
     key, data = inbox.recv(timeout=DUE)
     inbox.reply(key, f"processed:{data}")
+
+
+def _joined(*threads: threading.Thread) -> None:
+    """Join each of *threads*; one still running at DUE fails the test."""
+    for thread in threads:
+        thread.join(DUE)
+        assert not thread.is_alive(), f"{thread.name} did not end"

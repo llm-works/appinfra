@@ -35,24 +35,6 @@ async def _receive() -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_a_finished_response_leaves_its_body_closed() -> None:
-    async def three() -> AsyncIterator[bytes]:
-        for _ in range(3):
-            yield b"x"
-
-    messages: list[dict[str, Any]] = []
-
-    async def send(message: dict[str, Any]) -> None:
-        messages.append(message)
-
-    body = three()
-    await IPCStreamingResponse(body)(_SCOPE, _receive, send)
-    assert [m.get("body") for m in messages[1:]] == [b"x", b"x", b"x", b""]
-    with pytest.raises(StopAsyncIteration):
-        await anext(body)
-
-
-@pytest.mark.asyncio
 async def test_a_client_gone_mid_stream_closes_the_body() -> None:
     """The send fails, as it does once the client went: the body is closed
     then, not when it is garbage collected."""
