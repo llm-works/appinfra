@@ -30,6 +30,10 @@ _RETRY = 0.01
 # _take()'s answer for what it took no request from; no key is it
 _SKIPPED: Hashable = object()
 
+# Put on the requests by the first value kept: a recv() waiting with nothing
+# kept has no timeout to send it on, and wakes to it
+_WAKE = object()
+
 
 class Serial:
     """A KeyOf that issues each request a new key: 1, 2, ..."""
@@ -96,8 +100,9 @@ class Inbox:
         _refuse_on_a_loop("recv")
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            wait = _left(deadline)
-            if self.flush() and (wait is None or wait > _RETRY):
+            kept = self.flush()
+            wait = _left(deadline)  # after the flush: it takes time too
+            if kept and (wait is None or wait > _RETRY):
                 wait = _RETRY
             try:
                 item = self._requests.recv(wait, stop=stop)
@@ -175,17 +180,24 @@ class Inbox:
         if key not in self._streams:
             return False
         kept = self._kept.get(key)
-        if kept is not None and kept[-1][1]:
-            return False  # its final value is kept: ended
+        if kept is not None:
+            if kept[-1][1]:
+                return False  # its final value is kept: ended
+            self._flush(key)  # finds a route gone now, not at the next flush
+            if key not in self._streams:
+                return False
+            kept = self._kept.get(key)
         # The same answer whether it is sent now or kept: plain pickle, which
         # also refuses the Chans a send would carry across
-        pickle.dumps(value)
+        data = pickle.dumps(value)
         if kept is not None:
-            kept.append((value, final))
+            kept.append((pickle.loads(data), final))  # as it is now, as sent
             return True
         try:
             if not self._send(key, value, final):
-                self._kept[key] = deque([(value, final)])
+                if not self._kept:
+                    self._wake()
+                self._kept[key] = deque([(pickle.loads(data), final)])
         except ClosedError:
             self._forget(key)
             return False
@@ -195,6 +207,8 @@ class Inbox:
         """Register a request under its key and return the key; _SKIPPED for
         a give-up, a request of a run that ended, or one refused for having
         no key."""
+        if item is _WAKE:
+            return _SKIPPED
         if isinstance(item, GaveUp):
             self._give_up(item)
             return _SKIPPED
@@ -212,6 +226,12 @@ class Inbox:
             else:
                 self._streams[key] = item.reply
             return key
+
+    def _wake(self) -> None:
+        """Wake a recv() waiting with nothing kept; a full requests Chan wakes
+        it anyway, and a closed one has no recv() left to wake."""
+        with contextlib.suppress(ClosedError, TimeoutError):
+            self._requests.send(_WAKE, timeout=0)
 
     def _give_up(self, gave_up: GaveUp) -> None:
         """Forget the submit() whose route waits for its reply no more."""

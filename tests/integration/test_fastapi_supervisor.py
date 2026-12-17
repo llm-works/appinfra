@@ -117,6 +117,8 @@ class TestStart:
         assert runs.launched.recv(DUE) == 8002
         supervisor.stop(DUE)
         ends.recv(DUE)
+        with pytest.raises(TimeoutError):  # each run reported once
+            ends.recv(timeout=0)
 
     def test_the_end_of_a_run_stop_took_over_is_not_reported_again(
         self, rt: Runtime

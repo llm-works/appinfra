@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from appinfra.app.fastapi.runtime import inbox as inbox_module
 from appinfra.app.fastapi.runtime.inbox import Inbox, KeyOf, Serial
 from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, Request
 from appinfra.runtime import Chan, ChanReply
@@ -83,6 +84,25 @@ class TestRecv:
         assert second != first
         assert not inbox.reply(first, "late")
         assert _held(reply) == []
+
+    def test_the_wait_is_what_is_left_after_the_flush(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A flush that takes the whole timeout leaves no wait after it."""
+        now = [0.0]
+        monkeypatch.setattr(inbox_module.time, "monotonic", lambda: now[0])
+        requests = MagicMock()
+        requests.recv.side_effect = TimeoutError
+        inbox = Inbox(MagicMock(), requests, Serial())
+
+        def flush() -> bool:
+            now[0] = 2.0  # past the deadline
+            return False
+
+        monkeypatch.setattr(inbox, "flush", flush)
+        with pytest.raises(TimeoutError):
+            inbox.recv(timeout=1.0)
+        assert requests.recv.call_args.args[0] == 0
 
     def test_no_request_in_time_raises(self) -> None:
         inbox, _ = _inbox()
@@ -266,16 +286,60 @@ class TestSlowClient:
         assert _held(reply) == [4]
         assert inbox.kept(key) == 0
 
+    def test_the_first_value_kept_wakes_a_waiting_recv(self) -> None:
+        """A recv() waiting with nothing kept has no timeout to send it on."""
+        inbox, requests = _inbox()
+        key, _ = _taken(inbox, requests, capacity=1)
+        inbox.reply(key, "a", final=False)
+        assert len(requests) == 0
+        inbox.reply(key, "b", final=False)  # kept: the first
+        assert len(requests) == 1  # what wakes recv()
+        inbox.reply(key, "c", final=False)  # kept behind it: recv() is awake
+        assert len(requests) == 1
+        with pytest.raises(TimeoutError):  # takes the wake, and no request
+            inbox.recv(timeout=0)
+
+    def test_a_kept_value_is_sent_as_it_was_replied(self) -> None:
+        """Not as its producer changed it since, as a send then would not."""
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests, capacity=1)
+        inbox.reply(key, "a", final=False)
+        chunk = ["b"]
+        inbox.reply(key, chunk, final=False)  # kept
+        chunk.append("changed")
+        assert _held(reply) == ["a"]
+        inbox.flush()
+        assert _held(reply) == [["b"]]
+
+    def test_a_reply_to_a_route_gone_with_values_kept_is_refused(self) -> None:
+        """reply() tells the producer the client went, kept values or none."""
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests, capacity=1)
+        inbox.reply(key, "a", final=False)
+        inbox.reply(key, "b", final=False)  # kept
+        reply.close()  # as the route does once its client went
+        assert not inbox.reply(key, "c", final=False)
+        assert inbox.pending_count == 0
+
+    def test_a_failure_to_a_route_gone_with_values_kept_is_refused(self) -> None:
+        inbox, requests = _inbox()
+        key, reply = _taken(inbox, requests, capacity=1)
+        inbox.reply(key, "a", final=False)
+        inbox.reply(key, "b", final=False)  # kept
+        reply.close()
+        assert not inbox.fail(key, ValueError("no such model"))
+
     def test_a_reply_behind_kept_ones_is_not_sent_ahead_of_them(self) -> None:
         inbox, requests = _inbox()
         key, reply = _taken(inbox, requests, capacity=1)
         inbox.reply(key, "a", final=False)
         inbox.reply(key, "b", final=False)  # kept
         assert _held(reply) == ["a"]
-        inbox.reply(key, "c", final=False)  # there is room, and "b" goes first
-        assert _held(reply) == []
-        inbox.flush()
+        inbox.reply(key, "c", final=False)  # there is room: "b" goes first
         assert _held(reply) == ["b"]
+        assert inbox.kept(key) == 1
+        inbox.flush()
+        assert _held(reply) == ["c"]
 
     def test_recv_sends_what_is_kept(self) -> None:
         inbox, requests = _inbox()

@@ -102,7 +102,9 @@ kill -9 <PID>
 - Check the server was built with `.subprocess.with_ipc()`: without it, `server.inbox` is `None`
 - Check the main process takes from `server.inbox` and replies to each key
 - Check it replies before the route's timeout (`submit(..., timeout=...)`, default
-  `IPCConfig.response_timeout`); `reply()` returns False once nobody waits for it
+  `IPCConfig.response_timeout`); `reply()` returns False once the inbox has ended the request.
+  True does not confirm the route still waits: a reply that crosses its give-up is dropped in
+  the subprocess
 
 ## Related Documentation
 
