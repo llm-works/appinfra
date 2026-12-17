@@ -8,23 +8,8 @@ from dataclasses import dataclass
 
 @dataclass
 class IPCConfig:
-    """
-    Inter-process communication configuration.
-
-    Controls the behavior of Chan-based IPC between the FastAPI subprocess
-    and the main process.
-
-    Attributes:
-        response_timeout: Default timeout for waiting on responses in seconds
-            (default: 60.0). Can be overridden per-request.
-        max_pending: Maximum number of pending requests before rejection
-            (default: 100).
-        enable_health_reporting: Include IPC status in health endpoint
-            (default: True). Reports pending_count and is_healthy status.
-        reply_capacity: Capacity of each stream's reply Chan (default: 64;
-            None = unbounded). Values the route has not read yet wait there,
-            up to this many per stream; server.inbox keeps what does not fit.
-    """
+    """The subprocess's IPC: requests in flight past max_pending are refused,
+    a stream holds reply_capacity values unread (None: no limit)."""
 
     response_timeout: float = 60.0
     max_pending: int = 100

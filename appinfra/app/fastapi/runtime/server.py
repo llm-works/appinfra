@@ -72,23 +72,12 @@ def _build_uvicorn_log_config(config: ApiConfig) -> dict[str, Any]:
 
 
 class Server:
-    """
-    Runtime HTTP server instance.
+    """A FastAPI server, as ServerBuilder builds it: uvicorn in this process,
+    or, given *requests*, in a subprocess restarted as configured.
 
-    Supports two modes:
-    1. Direct mode: uvicorn.run() in current process (blocking)
-    2. Subprocess mode: uvicorn in a process task of an appinfra Runtime, with
-       Chan IPC (non-blocking), started again after a crash as configured.
-
-    Mode is determined by whether a requests Chan is given at construction.
-
-    Example (direct mode):
-        server = ServerBuilder(lg, "myapi").with_port(8000).build()
-        server.start()  # Blocking
-
-    Example (subprocess mode):
+    Example:
         server = ServerBuilder(lg, "myapi").subprocess.with_ipc().done().build()
-        server.start_subprocess()  # Non-blocking
+        server.start_subprocess()
         for key, request in server.inbox:
             server.inbox.reply(key, handle(request))
     """
@@ -103,26 +92,9 @@ class Server:
         runtime: Runtime | None = None,
         reply_key: KeyOf | None = None,
     ) -> None:
-        """
-        Initialize server.
-
-        Args:
-            lg: Logger instance
-            name: Server name (for logging)
-            config: API configuration
-            steps: The calls that build the app, as ServerBuilder records them
-            requests: The Chan the subprocess's IPC requests arrive
-                on (enables subprocess mode), made by ipc.requests_chan():
-                room for the requests in flight and their give-ups
-            runtime: A started Runtime to run the subprocess on, the
-                application's; None: start_subprocess() starts one of its
-                own, which stop() stops
-            reply_key: Gives the key inbox takes a request under; None:
-                the inbox issues one per request
-
-        Raises:
-            ImportError: If FastAPI is not installed
-        """
+        """Set up the server. *requests*, made by ipc.requests_chan(), puts it in
+        subprocess mode; *runtime* None: it runs one of its own; *reply_key*
+        None: the inbox issues a key per request."""
         if not FASTAPI_AVAILABLE:
             raise ImportError(
                 "FastAPI is not installed. Install with: pip install appinfra[fastapi]"
@@ -163,13 +135,7 @@ class Server:
 
     @property
     def port(self) -> int:
-        """The port the server listens on.
-
-        In subprocess mode, the port the current run bound, once
-        start_subprocess() has returned (with port 0 in the config, the one
-        the OS picked); while no run serves, the configured port: 0 for an
-        OS-picked one. Otherwise the configured port.
-        """
+        """The port the current run bound; the configured one while none serves."""
         with contextlib.suppress(TimeoutError):
             while True:
                 self._port = self._ports.recv(timeout=0)
@@ -180,12 +146,7 @@ class Server:
 
     @property
     def app(self) -> FastAPI:
-        """
-        Access underlying FastAPI application.
-
-        In subprocess mode, this is the app template (not the running instance).
-        The actual running app is inside the subprocess.
-        """
+        """The app built here; in subprocess mode, not the one serving."""
         if self._app is None:
             self._app = build_app(self._config, self._steps)
         return self._app
@@ -202,10 +163,8 @@ class Server:
 
     @property
     def process(self) -> TaskProcess | None:
-        """The subprocess of the current run, or None while none runs (before
-        start_subprocess(), between a crash and its restart, after stop()).
-        A restart runs a new one: read it when needed. Held on to, it still
-        gives the ended child's detail, its exit code included."""
+        """The current run's subprocess; None while none runs. A restart runs a
+        new one; one held on to still gives its ended child's detail."""
         run = self._live()
         return None if run is None else run.process
 
@@ -228,25 +187,16 @@ class Server:
 
     @property
     def inbox(self) -> Inbox | None:
-        """The subprocess's IPC requests, each under the key it is replied to
-        by (None without IPC). Every run of the subprocess sends to the same
-        one, so it survives a restart; the requests of a run that ended,
-        or of the server stopped, have ended."""
+        """The subprocess's requests, by key, across restarts; None without IPC."""
         return self._inbox
 
     def start(self) -> None:
-        """
-        Start server (blocking).
-
-        In direct mode: calls uvicorn.run() directly.
-        In subprocess mode: starts the subprocess and blocks until it will
-        not run again: stopped, ended cleanly, or failed with no restart left.
+        """Serve until stopped; in subprocess mode, until no run follows.
 
         Raises:
-            Exception: In subprocess mode, what the server failed with, once
-                it has no restart left.
-            StoppedError: If the calling task is stopped before the subprocess
-                serves; stopped later, it returns.
+            Exception: In subprocess mode, the last run's failure, once no
+                restart is left.
+            StoppedError: If the calling task is stopped before it serves.
         """
         if not self.is_subprocess_mode:
             self._run_direct()
@@ -279,8 +229,7 @@ class Server:
             raise RuntimeError("Server subprocess is already running")
 
     def _start_runtime(self) -> Runtime:
-        """The runtime to run the subprocess on: the one given, else one of
-        the server's own, started on first use."""
+        """The runtime given, else one of the server's own."""
         if self._runtime is not None:
             return self._runtime
         if self._own_runtime is None:
@@ -291,8 +240,7 @@ class Server:
         return self._own_runtime
 
     def _policy(self) -> RestartPolicy | None:
-        """The configured restarts: a flat delay; ApiConfig's 0 max_restarts
-        is no limit."""
+        """The configured restarts; max_restarts 0 is no limit."""
         config = self._config
         if not config.auto_restart:
             return None
@@ -303,22 +251,14 @@ class Server:
         )
 
     def start_subprocess(self) -> None:
-        """
-        Start the server in its subprocess (non-blocking): returns once it
-        serves. A run that fails is started again, as configured; read
-        ``port``, ``pid`` and ``process`` for the current run.
+        """Start the subprocess and return once it serves; not in a coroutine.
 
         Raises:
-            RuntimeError: If not in subprocess mode or already running
-            ConfigError: If the configuration cannot run in a subprocess
-            StartError: If the subprocess ended before it served, stop() was
-                called while it started, or it did not serve in time
-                (StartTimeoutError, also a TimeoutError); the server is
-                stopped then
-            StoppedError: If the calling task is stopped while it started; the
-                server is stopped then
-            RuntimeError: In a coroutine, before anything starts: run it with
-                asyncio.to_thread() there
+            ConfigError: For a configuration a subprocess cannot run.
+            StartError: If it ended, or was stopped, before it served;
+                StartTimeoutError if it did not serve in time. Nothing is
+                left running.
+            StoppedError: If the calling task is stopped meanwhile.
         """
         _refuse_on_a_loop("start_subprocess")
         self._validate_subprocess_mode()
@@ -334,21 +274,14 @@ class Server:
         self._log_started()
 
     def _stop_after_failure(self) -> None:
-        """Stop, as another exception propagates: a stop that fails is logged,
-        that exception being the one raised."""
+        """Stop as another error propagates, logging a stop that fails."""
         try:
             self.stop()
         except TimeoutError as e:  # a child that outlived its kill
             self._lg.warning("subprocess did not stop", extra={"exception": e})
 
     def _supervise(self, rt: Runtime) -> None:
-        """Start the subprocess's first run on *rt*, under a Services of its
-        own; return once it serves, and follow the runs.
-
-        Raises:
-            StartError: If it ended before it served, or stop() came first.
-            StartTimeoutError: If it did not serve in time.
-        """
+        """Start the first run on *rt*, return once it serves, follow the runs."""
         name, timeout = self.subprocess_name, self._config.start_timeout
         services = Services.start(rt, ServicesConfig(start_timeout=timeout))
         self._starts += 1
@@ -389,9 +322,7 @@ class Server:
         raise StartError(f"{name}: ended before it served: {cause}") from e
 
     def _follow(self, services: Services, start: int, run: ServiceTask) -> None:
-        """Keep the current run of start *start* in view, ending each one's
-        requests as it ends, until no run follows *run*, then end *services*;
-        raise the last one's failure once no restart was left."""
+        """Track the current run until none follows; raise the last's failure."""
         stop = this_task().stop
         try:
             while True:
@@ -432,24 +363,12 @@ class Server:
         )
 
     def stop(self, timeout: float = 5.0) -> None:
-        """
-        Gracefully stop the server.
-
-        Stops the subprocess and waits up to ``timeout`` for it to exit; one
-        still running then is killed, and waited for up to the runtime's
-        kill_timeout more, and up to a second more for the server's follower
-        of its runs. A runtime of the server's own is stopped too; a given
-        one keeps running.
-
-        Args:
-            timeout: Seconds to wait for graceful shutdown
+        """Stop the subprocess, killed past *timeout*, and a runtime of the
+        server's own; not in a coroutine.
 
         Raises:
-            ValueError: If *timeout* is negative, before anything is stopped.
-            TimeoutError: If the subprocess outlived its kill. It is lost: a
-                later stop() has none to stop.
-            RuntimeError: In a coroutine, before anything is stopped: run it
-                with asyncio.to_thread() there
+            TimeoutError: If the subprocess outlived its kill; it is lost, and
+                a later stop() has none to stop.
         """
         _refuse_on_a_loop("stop")
         if timeout < 0:
@@ -468,13 +387,7 @@ class Server:
                 own.shutdown(timeout=_left(deadline))
 
     def _stop_runs(self, services: Services, start: int, deadline: float) -> None:
-        """Start no run again, end the current one of start *start* by
-        *deadline*, killed past it, then stop *services*.
-
-        Raises:
-            TimeoutError: If the run outlived its kill. It is lost: a later
-                stop() has none to stop.
-        """
+        """End the current run by *deadline*, killed past it, then *services*."""
         run = services.remove(self.subprocess_name)
         try:
             if run is not None:
@@ -533,11 +446,7 @@ def _left(deadline: float) -> float:
 
 
 def _end(task: Task, timeout: float) -> None:
-    """Stop *task*, killed if still running after *timeout* seconds.
-
-    Raises:
-        TimeoutError: If it outlived its kill, and is lost.
-    """
+    """Stop *task*, killed past *timeout*; TimeoutError if it outlives that."""
     if not task.cancel().join(timeout):
         task.kill().join()  # it ends, or is lost after the runtime's kill_timeout
     if task.lost:

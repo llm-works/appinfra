@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Rate string parsing.
-
-Parses human-readable rate strings like "60/min" or "1000/hour" into
-(count, window_seconds) tuples.
-"""
+"""Rate string parsing."""
 
 # Map of unit suffixes to seconds
 _UNITS: dict[str, float] = {
@@ -28,25 +24,7 @@ _UNITS: dict[str, float] = {
 
 
 def parse_rate(rate: str) -> tuple[int, float]:
-    """Parse a rate string into (count, window_seconds).
-
-    Args:
-        rate: Rate string in format "count/unit" (e.g., "60/min", "1000/hour", "10/s").
-
-    Returns:
-        Tuple of (max_requests, window_in_seconds).
-
-    Raises:
-        ValueError: If the rate string is malformed.
-
-    Examples:
-        >>> parse_rate("60/min")
-        (60, 60.0)
-        >>> parse_rate("1000/hour")
-        (1000, 3600.0)
-        >>> parse_rate("10/s")
-        (10, 1.0)
-    """
+    """Parse "count/unit" ("60/min", "10/s") into (count, window seconds)."""
     parts = rate.strip().split("/")
     if len(parts) != 2:
         raise ValueError(f"Rate must be in 'count/unit' format, got: {rate!r}")

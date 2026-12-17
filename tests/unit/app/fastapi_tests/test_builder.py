@@ -10,7 +10,6 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
-from appinfra.app.fastapi.runtime.ipc import Request
 from appinfra.runtime import Chan
 
 
@@ -389,7 +388,7 @@ class TestSubprocessConfigurer:
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().with_reply_key(str.upper).done()
         server = builder.build()
-        server._requests.send(Request("abc", Chan(1), (1, 1), 1))  # Private: a route's
+        server._requests.send(("abc", Chan(1), (1, 1), 1))  # Private: a route's
 
         assert server.inbox.recv(timeout=0) == ("ABC", "abc")
 
@@ -573,6 +572,7 @@ class TestServerBuilderLifecycleCallbacks:
             ("with_on_shutdown", "shutdown"),
             ("with_on_request", "request"),
             ("with_on_response", "response"),
+            ("with_on_response_sent", "sent"),
             ("with_on_exception", "exception"),
         ],
     )

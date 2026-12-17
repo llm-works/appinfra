@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from appinfra.app.fastapi.config.ipc import IPCConfig
-from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, IPCChannel
+from appinfra.app.fastapi.runtime.ipc import Failure, Final, IPCChannel
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 
@@ -27,9 +27,9 @@ def _channel(capacity: int = 1, **config: object) -> tuple[IPCChannel, Chan]:
 
 async def _taken(requests: Chan) -> tuple[Any, Any]:
     """The next request's body and reply, as the parent takes it."""
-    request = await requests.arecv(DUE)
-    assert request.run == RUN
-    return request.body, request.reply
+    body, reply, run, _ = await requests.arecv(DUE)
+    assert run == RUN
+    return body, reply
 
 
 class TestHealth:
@@ -107,7 +107,7 @@ class TestSubmit:
         with pytest.raises(TimeoutError):
             await channel.submit("x", timeout=0)
         sent = await requests.arecv(DUE)
-        assert await requests.arecv(DUE) == GaveUp(RUN, sent.id)
+        assert await requests.arecv(DUE) == (RUN, sent[3])  # a GaveUp
 
     @pytest.mark.asyncio
     async def test_a_cancelled_submit_tells_the_parent(self) -> None:
@@ -117,7 +117,7 @@ class TestSubmit:
         submitting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await submitting
-        assert await requests.arecv(DUE) == GaveUp(RUN, sent.id)
+        assert await requests.arecv(DUE) == (RUN, sent[3])  # a GaveUp
         assert channel.pending_count == 0
 
     @pytest.mark.asyncio
@@ -127,7 +127,7 @@ class TestSubmit:
         with pytest.raises(TimeoutError):
             await channel.submit("x", timeout=0)
         _, late = await _taken(requests)
-        assert isinstance(await requests.arecv(DUE), GaveUp)
+        assert len(await requests.arecv(DUE)) == 2  # a GaveUp
         submitting = asyncio.create_task(channel.submit("y", timeout=5.0))
         _, reply = await _taken(requests)
         late.answer("late")

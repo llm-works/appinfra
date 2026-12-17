@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The FastAPI app a server runs: ServerBuilder records its calls as steps,
-replayed on a new app where it runs; in subprocess mode, in the subprocess,
-so what a Lazy wraps is made there."""
+"""The FastAPI app a server runs, built by replaying ServerBuilder's calls
+where it runs, so what a Lazy wraps is made there."""
 
 from __future__ import annotations
 
 import contextlib
+import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -23,11 +24,14 @@ from .ipc import IPCChannel
 # Guard FastAPI imports for optional dependency
 try:
     from fastapi import FastAPI, Request, Response
+    from starlette.datastructures import Headers
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     FASTAPI_AVAILABLE = True
 except ImportError:
     FASTAPI_AVAILABLE = False
-    FastAPI = Request = Response = Any  # type: ignore[assignment,misc]
+    FastAPI = Request = Response = Headers = Any  # type: ignore[assignment,misc]
+    ASGIApp = Message = Receive = Scope = Send = Any  # type: ignore[assignment]
 
 # NATIVE_TELEMETRY and check_telemetry() are only for FastAPI before 0.142, which the fastapi
 # extra's floor still admits. Once the floor is 0.142 or later, remove both, the
@@ -54,16 +58,18 @@ HOOKS = (
     "request",
     "response",
     "exception",
+    "sent",
 )
 
 Lifespan = Callable[[Any], AbstractAsyncContextManager[None]]
-Hooks = dict[str, list[tuple[Any, ...]]]
+# A callback and the name it goes by in errors
+NamedCallback = tuple[Callable[..., Any], str | None]
+Hooks = dict[str, list[NamedCallback]]
 
 
 @dataclass(frozen=True)
 class Step:
-    """A builder call to replay: a FastAPI app method, or one of HOOKS, with
-    its arguments; *rank* orders the FastAPI calls."""
+    """A builder call: a FastAPI app method or one of HOOKS, and its arguments."""
 
     call: str
     args: tuple[Any, ...] = ()
@@ -73,19 +79,27 @@ class Step:
 
 @dataclass(frozen=True)
 class Child:
-    """What an app built in the server's subprocess is given: its IPC channel,
-    if any, and the run's logger."""
+    """What an app built in the subprocess gets: its IPC channel and logger."""
 
     ipc: IPCChannel | None
     lg: Logger
 
 
-def check_telemetry(config: ApiConfig) -> None:
-    """Refuse a telemetry other than the default on a FastAPI without native telemetry.
+@dataclass(frozen=True)
+class SentResponse:
+    """A response as it went to the client: *size* bytes of body, *seconds*
+    from the request to its end, *complete* unless it ended before its last
+    body message (the client gone, or the app failed)."""
 
-    Raises:
-        ConfigError: On FastAPI before 0.142, for a telemetry other than appinfra's default.
-    """
+    status_code: int
+    headers: Headers
+    size: int
+    seconds: float
+    complete: bool
+
+
+def check_telemetry(config: ApiConfig) -> None:
+    """Raise ConfigError for a telemetry config on a FastAPI before 0.142."""
     if NATIVE_TELEMETRY or config.telemetry == TELEMETRY_DEFAULT:
         return
     import fastapi
@@ -99,10 +113,8 @@ def check_telemetry(config: ApiConfig) -> None:
 def build_app(
     config: ApiConfig, steps: list[Step], child: Child | None = None
 ) -> FastAPI:
-    """Replay *steps* on a new FastAPI app, each Lazy among their arguments
-    resolved. In the subprocess, *child*'s IPC channel goes on app.state with
-    its health route, and its logger on app.state, on each request's state,
-    to each LoggerInjectable argument and to log a callback's failure."""
+    """Replay *steps* on a new app, Lazy arguments resolved; in the subprocess,
+    *child*'s IPC channel and logger go on app.state."""
     ipc, lg = (child.ipc, child.lg) if child is not None else (None, None)
     steps = [_resolved(step, lg) for step in steps]
     hooks = {hook: [s.args for s in steps if s.call == hook] for hook in HOOKS}
@@ -119,11 +131,13 @@ def build_app(
     if ipc is not None:
         _add_ipc(app, ipc, config)
     if lg is not None:
-        _add_logger(app, lg)
+        app.state.lg = lg
     _add_callbacks(app, hooks, lg)
     for step in sorted(steps, key=lambda s: s.rank):
         if step.call not in HOOKS:
             getattr(app, step.call)(*step.args, **step.kwargs)
+    if hooks["sent"]:  # outermost of the middleware: it sees what the client gets
+        app.add_middleware(_Sent, callbacks=hooks["sent"], lg=lg)
     return app
 
 
@@ -176,53 +190,199 @@ def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan | None:
 
 
 def _add_callbacks(app: FastAPI, hooks: Hooks, lg: Logger | None) -> None:
-    """One middleware running the request, response and exception
-    callbacks, each kind in the order registered."""
-    requests, responses, failures = (
-        hooks["request"],
-        hooks["response"],
-        hooks["exception"],
-    )
-    if not (requests or responses or failures):
-        return
+    """The request and exception callbacks' middleware, inside the response
+    callbacks': an exception callback sees the app's errors only."""
+    # With response callbacks, request callbacks share their Request: one body
+    requests, responses = hooks["request"], hooks["response"]
+    inner = [] if responses else requests
+    if inner or hooks["exception"]:
+        app.add_middleware(
+            _Callbacks, requests=inner, failures=hooks["exception"], lg=lg
+        )
+    if responses:
+        app.middleware("http")(_responses(requests, responses, lg))
 
-    async def callbacks(
+
+class _Callbacks:
+    """Raw ASGI middleware awaiting the request and exception callbacks."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        requests: list[NamedCallback],
+        failures: list[NamedCallback],
+        lg: Logger | None,
+    ) -> None:
+        self.app = app
+        self._requests = requests
+        self._failures = failures
+        self._lg = lg
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Run an HTTP request through the callbacks; pass other scopes."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        replay = _Replay(receive)
+        request = Request(scope, replay.taken)
+        for callback in self._requests:
+            await _call(callback, "Request", self._lg, request)
+        try:
+            await self.app(scope, replay, send)
+        except Exception as exc:
+            failures = await _observe(
+                self._failures, "Exception", self._lg, request, exc
+            )
+            _noted(exc, failures)
+            raise
+
+
+class _Replay:
+    """An ASGI receive that serves the app what the callbacks took first."""
+
+    def __init__(self, receive: Receive) -> None:
+        self._receive = receive
+        self._taken: deque[Message] = deque()
+
+    async def taken(self) -> Message:
+        """Receive for the callbacks, keeping each message for the app."""
+        message = await self._receive()
+        self._taken.append(message)
+        return message
+
+    async def __call__(self) -> Message:
+        """Receive for the app."""
+        return self._taken.popleft() if self._taken else await self._receive()
+
+
+def _responses(
+    requests: list[NamedCallback], callbacks: list[NamedCallback], lg: Logger | None
+) -> Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]:
+    """The response callbacks' BaseHTTPMiddleware, running *requests* first:
+    each gets a replaceable Response."""
+
+    async def responses(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         for callback in requests:
             await _call(callback, "Request", lg, request)
-        try:
-            response = await call_next(request)
-        except Exception as exc:
-            for callback in failures:
-                await _call(callback, "Exception", lg, request, exc)
-            raise
-        for callback in responses:
+        response = await call_next(request)
+        for callback in callbacks:
             response = await _call(callback, "Response", lg, request, response)
             if response is None:
                 why = "returned None (must return Response)"
                 raise _failed(callback, "Response", lg, ValueError(why), why)
         return response
 
-    app.middleware("http")(callbacks)
+    return responses
+
+
+class _Sent:
+    """Raw ASGI middleware awaiting the sent callbacks once a response ends."""
+
+    def __init__(
+        self, app: ASGIApp, callbacks: list[NamedCallback], lg: Logger | None
+    ) -> None:
+        self.app = app
+        self._callbacks = callbacks
+        self._lg = lg
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Watch an HTTP response's messages, then tell the callbacks."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        began = time.monotonic()
+        seen = _Seen()
+
+        async def watched(message: Message) -> None:
+            await send(message)
+            seen.see(message)
+
+        try:
+            await self.app(scope, receive, watched)
+        except BaseException as e:
+            await self._tell(Request(scope, receive), seen, began, failed=e)
+            raise
+        await self._tell(Request(scope, receive), seen, began, failed=None)
+
+    async def _tell(
+        self, request: Request, seen: _Seen, began: float, failed: BaseException | None
+    ) -> None:
+        """Await every sent callback; raise the first failure, or, if the app
+        *failed*, note each on its error."""
+        # A request the app failed before responding has no response to tell:
+        # the exception callbacks see it
+        if seen.start is None:
+            return
+        ended = seen.ended if seen.ended is not None else time.monotonic()
+        sent = seen.response(ended - began)
+        failures = await _observe(self._callbacks, "Sent", self._lg, request, sent)
+        if failed is not None:
+            _noted(failed, failures)
+        elif failures:
+            raise failures[0]
+
+
+@dataclass
+class _Seen:
+    """What the messages of one response told so far."""
+
+    start: Message | None = None
+    size: int = 0
+    complete: bool = False
+    ended: float | None = None  # when the last body message went out
+
+    def see(self, message: Message) -> None:
+        """Take in a message sent to the client."""
+        if message["type"] == "http.response.start":
+            self.start = message
+        elif message["type"] == "http.response.body":
+            self.size += len(message.get("body", b""))
+            self.complete = not message.get("more_body", False)
+            if self.complete:
+                self.ended = time.monotonic()
+
+    def response(self, seconds: float) -> SentResponse:
+        """The response seen, *seconds* after its request came."""
+        assert self.start is not None
+        headers = Headers(raw=list(self.start.get("headers", [])))
+        return SentResponse(
+            self.start["status"], headers, self.size, seconds, self.complete
+        )
 
 
 async def _call(
-    callback: tuple[Any, ...], kind: str, lg: Logger | None, *args: Any
+    callback: NamedCallback, kind: str, lg: Logger | None, *args: Any
 ) -> Any:
-    """Await *callback* with *args*; a failure is logged to *lg*, if any.
-
-    Raises:
-        CallbackError: Naming the callback, if it failed.
-    """
+    """Await *callback* with *args*; CallbackError naming it if it fails."""
     try:
         return await callback[0](*args)
     except Exception as e:
         raise _failed(callback, kind, lg, e, "failed") from e
 
 
+async def _observe(
+    callbacks: list[NamedCallback], kind: str, lg: Logger | None, *args: Any
+) -> list[CallbackError]:
+    """Await every one of *callbacks* with *args*; the failures."""
+    failures = []
+    for callback in callbacks:
+        try:
+            await _call(callback, kind, lg, *args)
+        except CallbackError as e:
+            failures.append(e)
+    return failures
+
+
+def _noted(error: BaseException, failures: list[CallbackError]) -> None:
+    """Note each of *failures* on *error*, the app's, which goes on."""
+    for failure in failures:
+        error.add_note(f"{failure}: {failure.__cause__!r}")
+
+
 def _failed(
-    callback: tuple[Any, ...], kind: str, lg: Logger | None, error: Exception, why: str
+    callback: NamedCallback, kind: str, lg: Logger | None, error: Exception, why: str
 ) -> CallbackError:
     """The CallbackError for *callback*, which *why*; *error* is logged to *lg*."""
     name = _name(callback)
@@ -234,9 +394,9 @@ def _failed(
     return CallbackError(f"{kind} callback '{name}' {why}")
 
 
-def _name(callback: tuple[Any, ...]) -> str:
+def _name(callback: NamedCallback) -> str:
     fn, name = callback
-    return str(name or getattr(fn, "__name__", fn))
+    return str(name or getattr(fn, "__name__", None) or fn)
 
 
 def _add_ipc(app: FastAPI, ipc: IPCChannel, config: ApiConfig) -> None:
@@ -255,17 +415,3 @@ def _add_ipc(app: FastAPI, ipc: IPCChannel, config: ApiConfig) -> None:
         tags=["Health"],
         summary="Health check with IPC status",
     )
-
-
-def _add_logger(app: FastAPI, lg: Logger) -> None:
-    """*lg* on app.state, for middleware and lifespans, and on each
-    request's state, for routes."""
-    app.state.lg = lg
-
-    async def inject_logger(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        request.state.lg = lg
-        return await call_next(request)
-
-    app.middleware("http")(inject_logger)

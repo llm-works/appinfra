@@ -15,19 +15,8 @@ from ....runtime import StopSignal
 
 
 class WatchedServer(uvicorn.Server):
-    """uvicorn Server that stops once its task is stopping.
-
-    uvicorn calls ``on_tick()`` from its main loop every 0.1s. Each tick checks
-    the task's stop, which the server's stop sets, and so does the parent's
-    death (the task's link ends, including on SIGKILL). Once set, the main
-    loop exits into uvicorn's normal shutdown, which drains in-flight
-    requests. Those waiting for an IPC reply do not hold it: the stop fails
-    their wait with StoppedError; a call still out on a dead parent's link
-    fails with ClosedError.
-
-    Once uvicorn has started, *serving* is called with the port it bound:
-    with port 0 the OS picks it.
-    """
+    """A uvicorn Server that shuts down once *stopping* is set, checked each tick;
+    *serving* is awaited with the port it bound once it has started."""
 
     should_exit: bool  # inherited from uvicorn.Server, declared for mypy
     started: bool  # inherited from uvicorn.Server, declared for mypy

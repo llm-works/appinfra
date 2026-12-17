@@ -12,7 +12,7 @@ import pytest
 
 from appinfra.app.fastapi.runtime import inbox as inbox_module
 from appinfra.app.fastapi.runtime.inbox import Inbox, KeyOf, Serial
-from appinfra.app.fastapi.runtime.ipc import Failure, Final, GaveUp, Request, Run
+from appinfra.app.fastapi.runtime.ipc import Failure, Final, Run
 from appinfra.runtime import Chan, ChanReply
 from appinfra.runtime.chan import ClosedError
 
@@ -29,7 +29,7 @@ def _inbox(key: KeyOf | None = None) -> tuple[Inbox, Chan[Any]]:
 def _send(requests: Chan[Any], data: Any, reply: Any, run: Run = RUN) -> int:
     """Put *data* on *requests* as a route does; its id."""
     ident = next(_IDS)
-    requests.send(Request(data, reply, run, ident))
+    requests.send((data, reply, run, ident))
     return ident
 
 
@@ -215,7 +215,7 @@ class TestSubmitted:
     def test_a_give_up_ends_the_request(self) -> None:
         inbox, requests = _inbox()
         key, _, ident = self._taken(inbox, requests)
-        requests.send(GaveUp(RUN, ident))  # as a submit() that timed out sends
+        requests.send((RUN, ident))  # a GaveUp, as a submit() that timed out sends
         with pytest.raises(TimeoutError):  # takes the give-up
             inbox.recv(timeout=0)
         assert inbox.pending_count == 0
@@ -226,7 +226,7 @@ class TestSubmitted:
         this request's."""
         inbox, requests = _inbox()
         key, _, ident = self._taken(inbox, requests)
-        requests.send(GaveUp(NEXT, ident))
+        requests.send((NEXT, ident))  # a GaveUp
         with pytest.raises(TimeoutError):
             inbox.recv(timeout=0)
         assert inbox.pending_count == 1

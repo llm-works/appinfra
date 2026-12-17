@@ -1,64 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""
-FastAPI server framework for appinfra.
-
-Provides production-ready FastAPI + Uvicorn server framework with subprocess
-isolation and Chan-based IPC.
-
-Installation:
-    pip install appinfra[fastapi]
-
-Example (Simple Server - Direct Mode):
-    from appinfra.app.fastapi import ServerBuilder
-    from appinfra.log import Logger
-
-    async def health():
-        return {"status": "ok"}
-
-    server = (ServerBuilder(Logger("myapi"), "myapi")
-        .with_port(8000)
-        .routes.with_route("/health", health).done()
-        .build())
-
-    server.start()  # Blocking
-
-Example (Subprocess Mode with IPC):
-    import threading
-
-    from fastapi import Request
-
-    from appinfra.app.fastapi import ServerBuilder
-    from appinfra.log import Logger
-
-    async def work(data: str, request: Request):
-        ipc = request.app.state.ipc_channel
-        return {"result": await ipc.submit(data, timeout=10.0)}
-
-    server = (ServerBuilder(Logger("worker-api"), "worker-api")
-        .with_port(8000)
-        .routes.with_route("/work/{data}", work).done()
-        .subprocess
-            .with_ipc()
-            .with_auto_restart(True)
-            .done()
-        .build())
-
-    # The main process answers each request by its key, until the inbox is
-    # closed; a restarted server sends to the same one
-    def answer():
-        for key, data in server.inbox:
-            server.inbox.reply(key, data.upper())
-
-    serving = threading.Thread(target=answer)
-    serving.start()
-    try:
-        server.start()  # Blocking; start_subprocess() returns once it serves
-    finally:
-        server.inbox.close()
-        serving.join()
-"""
+"""FastAPI servers run by uvicorn, here or in a subprocess whose routes send
+requests to this process (pip install appinfra[fastapi]). Guide:
+docs/api/fastapi.md."""
 
 from __future__ import annotations
 
@@ -83,6 +28,7 @@ _INSTALL_MSG = "FastAPI is not installed. Install with: pip install appinfra[fas
 try:
     from .builder.server import ServerBuilder
     from .handlers import ExceptionHandler, LoggerInjectable
+    from .runtime.app import SentResponse
     from .runtime.inbox import Inbox
     from .runtime.ipc import IPCChannel
     from .runtime.server import Server
@@ -95,6 +41,7 @@ except ImportError:
         from .builder.server import ServerBuilder as ServerBuilder
         from .handlers import ExceptionHandler as ExceptionHandler
         from .handlers import LoggerInjectable as LoggerInjectable
+        from .runtime.app import SentResponse as SentResponse
         from .runtime.inbox import Inbox as Inbox
         from .runtime.ipc import IPCChannel as IPCChannel
         from .runtime.server import Server as Server
@@ -132,6 +79,12 @@ except ImportError:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raise ImportError(_INSTALL_MSG)
 
+        class SentResponse:
+            """Stub for SentResponse when FastAPI is not installed."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise ImportError(_INSTALL_MSG)
+
         class ExceptionHandler:
             """Stub for ExceptionHandler when FastAPI is not installed."""
 
@@ -153,6 +106,7 @@ __all__ = [
     "Inbox",
     "IPCChannel",
     "IPCStreamingResponse",
+    "SentResponse",
     # Config (always available)
     "ApiConfig",
     "UvicornConfig",

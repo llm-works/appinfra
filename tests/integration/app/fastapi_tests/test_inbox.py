@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 from appinfra.app.fastapi.runtime.inbox import Inbox, Serial
-from appinfra.app.fastapi.runtime.ipc import Final, Request
+from appinfra.app.fastapi.runtime.ipc import Final
 from appinfra.runtime import Chan
 from appinfra.runtime.chan import ClosedError
 from tests.helpers.wait import wait_until
@@ -34,7 +34,7 @@ def test_replies_from_several_threads_keep_each_key_in_order() -> None:
     inbox = Inbox(MagicMock(), requests, Serial())
     replies: list[Chan[Any]] = [Chan(2) for _ in range(4)]
     for i, reply in enumerate(replies):
-        requests.send(Request(i, reply, (1, 1), i))
+        requests.send((i, reply, (1, 1), i))
     keys = [inbox.recv(timeout=0)[0] for _ in replies]
     got: list[list[Any]] = [[] for _ in replies]
     taken: list[bool] = []  # each reply()'s answer, checked here
@@ -68,7 +68,7 @@ def test_a_recv_waiting_with_nothing_kept_sends_what_is_kept_since() -> None:
     requests = _Watched()
     inbox = Inbox(MagicMock(), requests, Serial())
     reply: Chan[Any] = Chan(1)
-    requests.send(Request("x", reply, (1, 1), 1))
+    requests.send(("x", reply, (1, 1), 1))
     key, _ = inbox.recv(timeout=0)
     taking = threading.Thread(target=_take_until_closed, args=(inbox,))
     taking.start()

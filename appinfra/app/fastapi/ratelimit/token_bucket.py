@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Token bucket rate limiter.
-
-O(1) per-request rate limiting with configurable burst support.
-"""
+"""Token bucket rate limiter."""
 
 import threading
 import time
@@ -33,11 +30,7 @@ def _extract_ip_from_scope(scope: dict[str, Any]) -> str:
 
 
 def _extract_ip_with_header(scope: dict[str, Any], header_name: bytes) -> str:
-    """Extract client IP from a proxy header, falling back to direct connection.
-
-    For X-Forwarded-For style headers with comma-separated IPs, uses the
-    leftmost (original client) value.
-    """
+    """The leftmost IP in the *header_name* header, else the peer's."""
     for name, value in scope.get("headers", []):
         if name == header_name:
             # Take leftmost IP for X-Forwarded-For style headers
@@ -49,16 +42,12 @@ def _extract_ip_with_header(scope: dict[str, Any], header_name: bytes) -> str:
 
 
 class TokenBucketLimiter(RateLimiter):
-    """Per-key token bucket rate limiter.
+    """A token bucket per key, by default the client IP; thread-safe.
 
-    Each unique key gets its own bucket that refills at a steady rate.
-    Burst capacity allows short spikes above the sustained rate.
-
-    Thread-safe via threading.Lock. All operations are O(1).
-
-    Example:
-        limiter = TokenBucketLimiter(rate="60/min", burst=10)
-        allowed, headers = limiter.is_allowed("192.168.1.1")
+    *rate* is requests per *window* seconds, or a string like "60/min";
+    *burst* (default: the rate) is the bucket's size. *proxy_header* names a
+    header to take the client IP from, behind a proxy; *key_func* keys by the
+    ASGI scope instead, and does not cross to a subprocess.
     """
 
     def __init__(
@@ -70,25 +59,7 @@ class TokenBucketLimiter(RateLimiter):
         proxy_header: str | None = None,
         stale_ttl: float | None = None,
     ) -> None:
-        """Initialize token bucket rate limiter.
-
-        Args:
-            rate: Max requests per window. Either an int (requires window param)
-                or a string like "60/min", "1000/hour".
-            window: Window duration in seconds. Ignored when rate is a string.
-            burst: Max tokens (burst capacity). Defaults to the rate count,
-                meaning no extra burst beyond the sustained rate.
-            key_func: Custom key extraction function. Takes an ASGI scope dict,
-                returns a string key. Overrides proxy_header if both are set.
-            proxy_header: HTTP header name containing the real client IP
-                (e.g., "X-Forwarded-For", "CF-Connecting-IP"). Not trusted by
-                default - only set this if your server is behind a proxy.
-            stale_ttl: Seconds before an idle bucket is eligible for cleanup.
-                Defaults to window * 2.
-
-        Raises:
-            ValueError: If rate or burst values are invalid.
-        """
+        """Limit to *rate*; a bucket idle *stale_ttl* (2 windows) is dropped."""
         if isinstance(rate, str):
             self._max_requests, self._window = parse_rate(rate)
         else:
@@ -159,12 +130,7 @@ class TokenBucketLimiter(RateLimiter):
         return _extract_ip_from_scope(scope)
 
     def cleanup(self) -> None:
-        """Remove buckets that have been idle longer than stale_ttl.
-
-        Uses non-blocking lock acquisition so cleanup never stalls the
-        request path. If the lock is held (a request is being processed),
-        cleanup is silently skipped and retried on the next interval.
-        """
+        """Drop idle buckets; skipped while a request holds the lock."""
         if not self._lock.acquire(blocking=False):
             return
         try:
@@ -202,7 +168,7 @@ class TokenBucketLimiter(RateLimiter):
         }
 
     def __getstate__(self) -> dict[str, Any]:
-        """Pickle support: strip lock, buckets, and key_func for subprocess mode."""
+        """The state without the lock, the buckets and key_func."""
         state = self.__dict__.copy()
         del state["_lock"]
         state["_buckets"] = {}
@@ -210,6 +176,6 @@ class TokenBucketLimiter(RateLimiter):
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Pickle support: recreate lock in new process."""
+        """Restore the state, with a new lock."""
         self.__dict__.update(state)
         self._lock = threading.Lock()
