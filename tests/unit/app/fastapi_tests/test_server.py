@@ -12,6 +12,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError
+from appinfra.app.fastapi.runtime.ipc import Request
 from appinfra.runtime import Chan, StoppedError, Target
 
 
@@ -45,7 +46,7 @@ class TestServer:
         assert server.name == "test-server"
         assert server.config is config
         assert server._adapter is adapter
-        assert server.requests is None
+        assert server.inbox is None
 
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without a requests Chan."""
@@ -77,7 +78,7 @@ class TestServer:
 
         assert server.is_running is False
 
-    def test_requests_property(self, mock_dependencies, mock_lg):
+    def test_inbox_reads_the_requests_chan(self, mock_dependencies, mock_lg):
         from appinfra.app.fastapi.runtime.server import Server
 
         requests: Chan = Chan(1)
@@ -88,8 +89,27 @@ class TestServer:
             adapter=MagicMock(),
             requests=requests,
         )
+        server._bind_run(1)  # Private: as the first run's launch does
+        requests.send(Request("x", Chan(1), 1, 1))
 
-        assert server.requests is requests
+        assert server.inbox is not None
+        assert server.inbox.recv(timeout=0) == (1, "x")
+
+    def test_each_launch_takes_its_own_runs_requests(self, mock_dependencies, mock_lg):
+        """Those a run sent before it ended are not taken from the next."""
+        from appinfra.app.fastapi.runtime.server import Server
+
+        requests: Chan = Chan(2)
+        server = Server(
+            mock_lg, "test", ApiConfig(), adapter=MagicMock(), requests=requests
+        )
+        server._launch(MagicMock(), Chan(None))  # Private: the first run
+        requests.send(Request("old", Chan(1), 1, 1))
+        server._launch(MagicMock(), Chan(None))  # its restart
+        requests.send(Request("new", Chan(1), 2, 1))
+
+        assert server.inbox is not None
+        assert server.inbox.recv(timeout=0)[1] == "new"
 
     def test_app_property_builds_on_demand(self, mock_dependencies, mock_lg):
         """Test app property builds app on first access."""
@@ -189,9 +209,23 @@ class TestServerSubprocessMode:
 
         runtime = runtime_deps["runtime"]
         runtime.start.assert_called_once()
-        lg, rt, name, _launch, _restarts = runtime_deps["supervisor_cls"].call_args.args
+        lg, rt, name, *_ = runtime_deps["supervisor_cls"].call_args.args
         assert (rt, name) == (runtime, "uvicorn-test")
         runtime_deps["supervisor"].start.assert_called_once_with(START_TIMEOUT)
+
+    def test_a_runs_end_ends_its_requests(self, runtime_deps):
+        """The supervisor reports it: no route of that run waits any more."""
+        server = _subprocess_server()
+        server.start_subprocess()
+        ended = runtime_deps["supervisor_cls"].call_args.args[5]
+        server._bind_run(1)  # Private: as the run's launch does
+        server._requests.send(Request("x", Chan(1), 1, 1))  # Private: as a route
+        key, _ = server.inbox.recv(timeout=0)
+
+        ended()
+
+        assert server.inbox.pending_count == 0
+        assert not server.inbox.reply(key, "late")
 
     def test_start_subprocess_runs_on_a_given_runtime(self, runtime_deps):
         """A given runtime is used as is: neither made nor started here."""
@@ -234,8 +268,9 @@ class TestServerSubprocessMode:
             "uvicorn-test",
             server._adapter,
             server._config,
-            server.requests,
+            server._requests,
             events,
+            1,  # the first run
         )
         rt.spawn.assert_called_once_with(
             serve, *args, name="uvicorn-test", target=Target.ISOLATED, done=events

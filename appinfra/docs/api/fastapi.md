@@ -41,7 +41,6 @@ computation:
 ```python
 from appinfra.app.fastapi import ServerBuilder
 from appinfra.log import Logger
-from appinfra.runtime.chan import ClosedError
 
 # health and process at module scope: the server's process imports them
 
@@ -61,14 +60,10 @@ def main() -> None:
 
     server.start_subprocess()  # Non-blocking: returns once the server serves
 
-    # Main process answers each request on the Chan it came with
+    # Main process answers each request by the key it came under
     try:
-        for request, reply in server.requests:
-            response = process(request)
-            try:
-                reply.send(response)
-            except ClosedError:
-                pass  # the route stopped waiting for it
+        for key, request in server.inbox:
+            server.inbox.reply(key, process(request))
     finally:
         server.stop()
 
@@ -186,7 +181,7 @@ from appinfra.app.fastapi.config import IPCConfig
 server = (
     ServerBuilder(lg, "myapi")
     .subprocess
-    # IPC (required for subprocess mode): server.requests
+    # IPC (required for subprocess mode): server.inbox
     .with_ipc()
     # Run on the application's started Runtime (optional)
     .with_runtime(rt)
@@ -198,8 +193,10 @@ server = (
     .with_log_file("/var/log/api.log")
     # IPC tuning
     .with_response_timeout(30.0)  # Per-request timeout
-    .with_max_pending(200)  # Max concurrent requests; the requests Chan's capacity
-    .with_reply_capacity(64)  # Unread values a reply Chan holds; None = unbounded
+    .with_max_pending(200)  # Max concurrent requests
+    # Unread values a stream's reply Chan holds; None = unbounded
+    .with_reply_capacity(64)
+    .with_reply_key(lambda request: request.id)  # Reply by a key the request carries
     .with_health_reporting(True)  # Include IPC in health endpoint
     # Or bulk config
     .with_config(IPCConfig(...))
@@ -565,7 +562,7 @@ server.name  # Server name
 server.config  # ApiConfig
 server.app  # FastAPI instance (built on first access)
 server.is_subprocess_mode  # True if IPC is configured
-server.requests  # Chan of (request, reply Chan), homed here (subprocess mode)
+server.inbox  # Inbox: requests by key, replied to from any thread (subprocess mode)
 server.port  # Port served on; in subprocess mode, the one the current run bound
 server.process  # Current run's TaskProcess, or None (subprocess mode)
 server.pid  # Current run's pid, or None (subprocess mode)
@@ -597,9 +594,8 @@ handler can map it to another status such as 503.
 
 ## IPCChannel
 
-Async IPC for FastAPI route handlers to communicate with the main process. Each request goes to
-the main process on `server.requests`, a Chan homed there, together with a reply Chan made
-in the subprocess; the main process answers on that reply Chan. No ids, no polling.
+Async IPC for FastAPI route handlers to communicate with the main process, which takes each
+request from `server.inbox` and replies to it by its key. Messages need no ids.
 
 ```python
 from fastapi import Request
@@ -616,53 +612,72 @@ async def process_handler(request: Request):
 ```
 
 `submit()` raises `TimeoutError` when no reply comes within the timeout, which covers sending the
-request too, and `RuntimeError` when `max_pending` requests are already in flight. A reply Chan is
-closed once its handler stops waiting, so the main process `send()`ing after that gets
-`ClosedError` instead of sending a value nobody reads.
+request too, and `RuntimeError` when `max_pending` requests are already in flight. A request the
+main process failed (`inbox.fail(key, error)`) raises that error, from `submit()` and from
+`stream()`.
+
+`submit()` takes one reply: the first the main process sends ends the request, whatever its
+`final`. It goes back as a `ChanReply` answer, one message with no round trip. A `submit()` that
+gives up, timed out or cancelled, tells the main process so: once `inbox.recv()` has taken that,
+the request has ended. A reply sent before then is dropped in the subprocess. The give-up is best
+effort: with the requests Chan full it is dropped, and the request stays until its reply.
 
 ### Streaming Responses
 
-`stream()` yields each value the main process sends on the reply Chan, until the main process closes
-it:
+`stream()` yields each value the main process replies with, up to and including its final one, the
+first not replied with `final=False`. Each stream has a reply Chan of its own, closed once the
+stream is closed; the main process's replies to it return False from then on, instead of sending
+values nobody reads. Return it in an `IPCStreamingResponse`, which closes it as the response ends,
+its client gone included. Starlette's `StreamingResponse` leaves it open until it is garbage
+collected, and the main process goes on replying to it until then. A stream the main process ends
+before its final value, a failure whose error does not pickle say, raises `ClosedError` in the
+route: its response does not end as if it were whole.
 
 ```python
-from fastapi.responses import StreamingResponse
+from appinfra.app.fastapi import IPCStreamingResponse
 
 
 async def stream_handler(request: Request):
     ipc: IPCChannel = request.app.state.ipc_channel
+    return IPCStreamingResponse(ipc.stream(WorkRequest(prompt="...")))
+```
 
-    async def generate():
-        async for chunk in ipc.stream(WorkRequest(prompt="...")):
-            yield chunk
+A body that changes each value wraps the stream in `contextlib.aclosing()`, so that closing the
+body closes the stream too:
 
-    return StreamingResponse(generate())
+```python
+from contextlib import aclosing
+
+
+async def sse_handler(request: Request):
+    ipc: IPCChannel = request.app.state.ipc_channel
+
+    async def events():
+        async with aclosing(ipc.stream(WorkRequest(prompt="..."))) as chunks:
+            async for chunk in chunks:
+                yield f"data: {chunk}\n\n"
+
+    return IPCStreamingResponse(events(), media_type="text/event-stream")
 ```
 
 ### Reply Capacity
 
-Each reply Chan holds up to `IPCConfig.reply_capacity` values (64 by default) that its route has
-not read yet. The reply Chan lives in the subprocess, so the main process holds a proxy of it: every
-`send()` waits for the subprocess's answer, and also for room once the route falls that far behind.
-A main process that must not wait for a slow client sends with `timeout=0`, and handles
-`TimeoutError`: keep the value for later, or give up on the stream. With `reply_capacity=None`
-the reply Chan is unbounded, and the main process can `post()` values without waiting at all
-(`post()` raises `TypeError` on a bounded reply Chan, so a main process that posts needs `None`); a
-client that stops reading then leaves the values it has not read in the subprocess's memory, as
-many as the main process sends. A `post()` is not answered, so one to a reply Chan its route has
-closed is dropped without an error: a main process that posts, and must stop once the route has
-gone, `send()`s now and then (`ClosedError` once it has gone), or learns of the disconnect its
-own way.
+Each stream's reply Chan, in the subprocess, holds up to `IPCConfig.reply_capacity` values (64 by
+default) that its route has not read yet. `inbox.reply()` does not wait for room there: a value
+that finds the reply Chan full is kept in the main process, with those after it for that request,
+and sent in order once there is room. `inbox.recv()` sends what is kept as it waits for a request,
+every 10 ms while there is any; a main process that is not in `recv()` calls `inbox.flush()`. A
+client that reads slowly thus holds up neither the thread that replies nor any other request.
 
-Memory: each reply Chan holds up to `reply_capacity` values, and keeps those its route did not read
-after the route stops, until the main process lets go of the reply Chan. The bound is
-`reply_capacity` values per request in flight (at most `max_pending`) and per reply Chan the main
-process still holds; dropping a reply Chan once its stream is over, or once a `send()` raised
-`ClosedError`, frees its values. With `reply_capacity=None` a reply Chan has no bound: it holds
-what the main process posts and its route has not read.
+Memory: a request holds up to `reply_capacity` values in the subprocess and, past that, whatever
+its producer replies with and its client has not read, in the main process, without a bound. Both
+are freed when the request ends: with its final reply sent, or once its client has gone, which a
+flush finds, or a reply while nothing is kept for the request. `inbox.kept(key)` counts the values
+kept for a request: a producer of unbounded streams for clients that may stall bounds them with
+it, ending a request past a limit of its own with `inbox.fail()`.
 
-Values the main process sends or posts on a reply Chan before it closes the reply Chan reach the
-route before the close, so the stream ends after its last value.
+Throughput: each stream value is a round trip to the subprocess, made one at a time across all
+streams, so more producer threads do not stream more values. A `submit()` reply is one message.
 
 ## IPC Pattern Guide
 
@@ -670,8 +685,8 @@ Complete guide to implementing the subprocess IPC pattern.
 
 ### Message Protocol
 
-Messages are plain picklable values, with no fields required by the framework: the reply Chan that
-travels with each request is what routes its answer back.
+Messages are plain picklable values, with no fields required by the framework: the key each request
+comes under in the main process is what routes its replies back.
 
 ```python
 from dataclasses import dataclass
@@ -715,59 +730,84 @@ async def generate(body: GenerateRequest, request: Request):
 For streaming responses:
 
 ```python
-from fastapi.responses import StreamingResponse
+from appinfra.app.fastapi import IPCStreamingResponse
 
 
 @router.post("/stream")
 async def stream(body: GenerateRequest, request: Request):
     ipc = request.app.state.ipc_channel
     work_request = WorkRequest(prompt=body.prompt, max_tokens=body.max_tokens)
-
-    async def generate():
-        async for chunk in ipc.stream(work_request):
-            yield chunk
-
-    return StreamingResponse(generate(), media_type="text/plain")
+    return IPCStreamingResponse(ipc.stream(work_request), media_type="text/plain")
 ```
 
 ### Main Process Loop
 
-The main process receives each request with its reply Chan, and answers there:
+The main process takes each request from `server.inbox` under a key, and replies to it by that key:
+
+- `inbox.reply(key, value)` sends a value and ends the request. A stream passes `final=False`
+  with every value but its last: the route's `stream()` ends after the final one, and its
+  `submit()` returns the first value.
+- `inbox.fail(key, error)` ends the request with an exception, which the route's `submit()` or
+  `stream()` raises. The exception must pickle, and its class be importable in both processes.
+- Both may be called from any thread but an event loop's, where they raise `RuntimeError`, as
+  `recv()` and `flush()` do: a stream value waits for the subprocess to take it. Neither waits
+  for a client (see [Reply Capacity](#reply-capacity)). A stream value must pickle on its own,
+  with no Chan in it: one that does not raises from `reply()`, and the stream goes on.
+- Both return False once the request has ended: a final reply or a failure was sent, its route
+  gave up on it or its client went, or the subprocess run it came from ended. A producer stops
+  working on that request then.
+
+The key is one the inbox issues (1, 2, ...), or, with `.subprocess.with_reply_key()`, one the
+request carries, such as its id: code that only has a reply in hand then replies by the id in it.
+A key must be unique to each request: one the route makes, such as a uuid4, never one a client
+chose. The inbox does not check it: a key used twice gives undefined behaviour.
+
+One thread can serve many requests at once, streaming each as its values are ready:
 
 ```python
-from appinfra.runtime import Chan
+from appinfra.app.fastapi import Inbox
 from appinfra.runtime.chan import ClosedError
 
+# Built with .subprocess.with_ipc().with_reply_key(lambda request: request.id)
 
-def run_worker(requests: Chan) -> None:
-    """Main process worker loop: ends once the requests Chan is closed."""
-    for request, reply in requests:
+
+def run_engine(inbox: Inbox, engine: Engine) -> None:
+    """Take requests as they come, and step every stream in flight; ends once
+    the inbox is closed."""
+    while True:
+        try:
+            _, request = inbox.recv(timeout=0 if engine.busy else None)
+            engine.add(request)
+        except TimeoutError:
+            pass  # none waiting: step the streams in flight
+        except ClosedError:
+            return
+        for chunk in engine.step():  # a chunk for each stream, with its request's id
+            if chunk.error:
+                inbox.fail(chunk.id, GenerationError(chunk.error))
+            elif not inbox.reply(chunk.id, chunk, final=chunk.is_final):
+                engine.cancel(chunk.id)  # its client has gone: stop generating
+```
+
+A worker that answers one request at a time iterates the inbox:
+
+```python
+def run_worker(inbox: Inbox) -> None:
+    """Answer each request in turn; ends once the inbox is closed."""
+    for key, request in inbox:
         try:
             response = WorkResponse(
                 result=do_inference(request.prompt, request.max_tokens)
             )
         except Exception as e:
             response = WorkResponse(result="", error=str(e))
-        try:
-            reply.send(response, timeout=5.0)
-        except ClosedError:
-            pass  # the handler stopped waiting: timed out, or its server ended
-
-
-def run_stream_worker(requests: Chan) -> None:
-    """For stream(): any number of values, then close() ends the stream."""
-    for request, reply in requests:
-        try:
-            for token in generate_tokens(request.prompt):
-                reply.send(token, timeout=5.0)
-        except ClosedError:
-            pass  # the route stopped reading: stop generating
-        finally:
-            reply.close()  # ends the stream; a no-op once closed
+        inbox.reply(key, response)
 ```
 
-Every run of the subprocess sends to the same `server.requests`: after a restart the loop goes on
-as it was, and a reply to a request from a run that died raises `ClosedError`.
+`inbox.close()` ends the loops once the requests already sent are taken; those taken can still be
+replied to, and `inbox.flush()` sends what is kept for them. Every run of the subprocess sends to
+the same inbox: after a restart the loop goes on as it was, and the requests of the run that ended,
+or of a stopped server, have ended. `inbox.pending_count` counts the requests taken and not ended.
 
 ### Complete Example
 
@@ -780,7 +820,7 @@ from appinfra.log import Logger
 
 
 def main() -> None:
-    # Build server with IPC (the builder makes server.requests)
+    # Build server with IPC (the builder makes server.inbox)
     lg = Logger("worker-api")
     server = (
         ServerBuilder(lg, "worker-api")
@@ -799,7 +839,7 @@ def main() -> None:
 
     # Main process handles compute-intensive work
     try:
-        run_worker(server.requests)
+        run_worker(server.inbox)
     finally:
         server.stop()
 
@@ -877,20 +917,20 @@ from appinfra.app.fastapi import IPCConfig
 
 config = IPCConfig(
     response_timeout=60.0,  # Default request timeout
-    max_pending=100,  # Max pending requests; the requests Chan's capacity
+    max_pending=100,  # Max pending requests
     enable_health_reporting=True,  # IPC status in health endpoint
-    reply_capacity=64,  # Unread values a reply Chan holds; None = unbounded
+    reply_capacity=64,  # Unread values a stream's reply Chan holds; None = unbounded
 )
 ```
 
 ## Architecture
 
 ```
-┌─────────────────┐  server.requests  ┌──────────────────┐
+┌─────────────────┐   server.inbox    ┌──────────────────┐
 │   Main Process  │ ◄──────────────── │   FastAPI        │
-│                 │ (request, reply)  │   Subprocess     │
+│                 │  (key, request)   │   Subprocess     │
 │  - Heavy compute│ ────────────────► │                  │
-│  - ML inference │   reply.send()    │  - HTTP handling │
+│  - ML inference │   inbox.reply()   │  - HTTP handling │
 │  - Data loading │                   │  - Routing       │
 └─────────────────┘                   │  - Validation    │
                                       └──────────────────┘

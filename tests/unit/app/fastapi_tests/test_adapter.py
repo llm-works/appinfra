@@ -1317,12 +1317,12 @@ async def _parent():
     requests = Chan(1)
 
     async def answer():
-        async for data, reply in requests:
-            await reply.asend(data * 2)
+        async for request in requests:
+            request.reply.answer(request.body * 2)
 
     answering = asyncio.create_task(answer())
     try:
-        yield IPCChannel(requests, IPCConfig())
+        yield IPCChannel(requests, IPCConfig(), 1)
     finally:
         requests.close()
         await answering

@@ -16,7 +16,7 @@ import pytest
 
 from appinfra.app.fastapi.errors import StartError
 from appinfra.app.fastapi.runtime.supervisor import Restarts, Supervisor
-from appinfra.runtime import Chan, Runtime, StoppedError, Task, this_task
+from appinfra.runtime import Chan, Runtime, StoppedError, Task, TaskDone, this_task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
@@ -61,11 +61,15 @@ def rt() -> Iterator[Runtime]:
         yield runtime
 
 
+def _unwatched() -> None:
+    """A run's end, which the test does not watch."""
+
+
 def _supervisor(
     rt: Runtime, ports: list[int], restarts: Restarts = Restarts(True, 0, 0.0)
 ) -> tuple[Supervisor, Runs]:
     runs = Runs(rt, ports)
-    return Supervisor(rt.lg, rt, "srv", runs, restarts), runs
+    return Supervisor(rt.lg, rt, "srv", runs, restarts, _unwatched), runs
 
 
 def _wait(supervisor: Supervisor) -> None:
@@ -97,6 +101,46 @@ class TestStart:
         with pytest.raises(TimeoutError):
             runs.launched.recv(timeout=0)  # no second run
 
+    def test_each_run_that_ends_is_reported_and_one_stopped_too(
+        self, rt: Runtime
+    ) -> None:
+        ends: Chan[None] = Chan(None)
+        runs = Runs(rt, [8001, 8002])
+        restarts = Restarts(True, 0, 0.0)
+        supervisor = Supervisor(
+            rt.lg, rt, "srv", runs, restarts, lambda: ends.send(None)
+        )
+        supervisor.start(DUE)
+        runs.control.send("fail")
+        ends.recv(DUE)  # the first run's
+        assert runs.launched.recv(DUE) == 8001
+        assert runs.launched.recv(DUE) == 8002
+        supervisor.stop(DUE)
+        ends.recv(DUE)
+        with pytest.raises(TimeoutError):  # each run reported once
+            ends.recv(timeout=0)
+
+    def test_the_end_of_a_run_stop_took_over_is_not_reported_again(
+        self, rt: Runtime
+    ) -> None:
+        """A late report of it, from a watcher that outlived its stop, would
+        end a later run's requests."""
+        ends: list[None] = []
+        runs = Runs(rt, [8001])
+        restarts = Restarts(True, 0, 0.0)
+        supervisor = Supervisor(
+            rt.lg, rt, "srv", runs, restarts, lambda: ends.append(None)
+        )
+        supervisor.start(DUE)
+        task = supervisor.task
+        assert task is not None
+        supervisor.stop(DUE)
+        assert len(ends) == 1  # stop()'s own report
+
+        supervisor._ended(TaskDone(task.id, "run", None, None))  # Private: the late one
+
+        assert len(ends) == 1
+
     def test_a_run_that_does_not_serve_in_time_times_it_out(self, rt: Runtime) -> None:
         """A StartError, as any start that did not come up, and a TimeoutError."""
         supervisor, _ = _supervisor(rt, [SILENT])
@@ -109,7 +153,8 @@ class TestStart:
     def test_a_watcher_left_running_by_a_stop_is_logged(self, rt: Runtime) -> None:
         """Its join fails: the next start would say "already running"."""
         lg = MagicMock()
-        supervisor = Supervisor(lg, rt, "srv", Runs(rt, [8001]), Restarts(True, 0, 0.0))
+        runs = Runs(rt, [8001])
+        supervisor = Supervisor(lg, rt, "srv", runs, Restarts(True, 0, 0.0), _unwatched)
         supervisor.start(DUE)
         watcher = supervisor._watcher  # Private: replaced by one that never ends
         supervisor._watcher = MagicMock()
@@ -129,7 +174,9 @@ class TestStart:
         """stop(0): the cancelled watcher still has to wake, and is let."""
         lg = MagicMock()
         runs = Runs(rt, [8001])
-        supervisor = Supervisor(lg, rt, "srv", runs, Restarts(True, 0, 60.0))
+        supervisor = Supervisor(
+            lg, rt, "srv", runs, Restarts(True, 0, 60.0), _unwatched
+        )
         supervisor.start(DUE)
         runs.control.send("fail")
         assert wait_until(lambda: supervisor.task is None, DUE)
@@ -228,7 +275,8 @@ class TestStop:
         def launch(events: Chan[Any]) -> Task:
             return rt.spawn(deaf, events, name="run", done=events)
 
-        supervisor = Supervisor(rt.lg, rt, "srv", launch, Restarts(True, 0, 0.0))
+        restarts = Restarts(True, 0, 0.0)
+        supervisor = Supervisor(rt.lg, rt, "srv", launch, restarts, _unwatched)
         supervisor.start(DUE)
         with pytest.raises(TimeoutError, match="run: still running after its kill"):
             supervisor.stop(0)
@@ -280,7 +328,9 @@ class TestRestarts:
         """No one may wait on it (start_subprocess()): the log says why it ended."""
         lg = MagicMock()
         runs = Runs(rt, [8001])
-        supervisor = Supervisor(lg, rt, "srv", runs, Restarts(False, 0, 0.0))
+        supervisor = Supervisor(
+            lg, rt, "srv", runs, Restarts(False, 0, 0.0), _unwatched
+        )
         supervisor.start(DUE)
         runs.control.send("fail")
         with pytest.raises(RuntimeError, match="crashed"):

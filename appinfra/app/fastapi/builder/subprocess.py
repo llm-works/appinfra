@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Generic, Self, TypeVar
 
 from ....runtime import Runtime
 from ..config.ipc import IPCConfig
+from ..runtime.inbox import KeyOf
 
 if TYPE_CHECKING:
     from .server import ServerBuilder
@@ -39,12 +40,8 @@ class SubprocessConfigurer(Generic[P]):
                 .done()
             .build())
         server.start_subprocess()  # Non-blocking
-        for request, reply in server.requests:
-            response = handle(request)
-            try:
-                reply.send(response)
-            except ChanClosedError:
-                pass  # the route stopped waiting for it
+        for key, request in server.inbox:
+            server.inbox.reply(key, handle(request))
     """
 
     def __init__(self, parent: P) -> None:
@@ -70,9 +67,8 @@ class SubprocessConfigurer(Generic[P]):
         """
         Enable subprocess mode with Chan-based IPC.
 
-        The built server's ``requests`` is a Chan homed in this
-        process: the subprocess's routes send each request on it with a
-        Chan to reply on, and this process answers there.
+        The subprocess's routes send their requests to this process, where
+        the built server's ``inbox`` takes them and replies to each.
 
         Returns:
             Self for method chaining
@@ -138,16 +134,32 @@ class SubprocessConfigurer(Generic[P]):
 
     def with_reply_capacity(self, capacity: int | None) -> Self:
         """
-        Set the capacity of each request's reply Chan.
+        Set the capacity of each stream's reply Chan.
 
         Args:
-            capacity: Values a reply Chan holds unread (default: 64); None =
-                unbounded, so the main process can post() replies
+            capacity: Values a stream's reply Chan holds unread (default:
+                64); None = unbounded. server.inbox keeps what does not fit.
 
         Returns:
             Self for method chaining
         """
         self._ipc().reply_capacity = capacity
+        return self
+
+    def with_reply_key(self, key: KeyOf) -> Self:
+        """
+        Set what server.inbox keys each request by, to reply to it by a key
+        the request carries; without it the inbox issues one per request.
+
+        Args:
+            key: Gives a request's key, e.g. ``lambda request: request.id``.
+                It must be unique to each request: one the route makes, such
+                as a uuid4, never one a client chose.
+
+        Returns:
+            Self for method chaining
+        """
+        self._parent._reply_key = key
         return self
 
     def with_health_reporting(self, enabled: bool = True) -> Self:

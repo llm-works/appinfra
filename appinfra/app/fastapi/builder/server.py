@@ -34,6 +34,8 @@ from ..runtime.adapter import (
     ResponseCallbackDefinition,
     ServerDefinitions,
 )
+from ..runtime.inbox import KeyOf
+from ..runtime.ipc import requests_chan
 from ..runtime.server import Server
 from .route import RouteConfigurer
 from .subprocess import SubprocessConfigurer
@@ -51,13 +53,6 @@ def _copy_api(config: ApiConfig) -> ApiConfig:
         uvicorn=replace(config.uvicorn),
         ipc=replace(config.ipc) if config.ipc is not None else None,
     )
-
-
-def _requests(config: IPCConfig) -> Chan[Any]:
-    """The server's requests Chan, holding up to max_pending: as many as
-    the subprocess lets be in flight, so a request it admits does not wait
-    for room."""
-    return Chan(config.max_pending)
 
 
 class ServerBuilder:
@@ -95,13 +90,9 @@ class ServerBuilder:
 
         server.start_subprocess()  # Non-blocking
 
-        # Main process answers each request on the Chan it came with
-        for request, reply in server.requests:
-            response = process(request)
-            try:
-                reply.send(response)
-            except ChanClosedError:
-                pass  # the route stopped waiting for it
+        # Main process answers each request by the key it came under
+        for key, request in server.inbox:
+            server.inbox.reply(key, process(request))
     """
 
     def __init__(self, lg: Logger, name: str) -> None:
@@ -119,6 +110,8 @@ class ServerBuilder:
         self._api = ApiConfig()
         # Set by subprocess.with_ipc(): build() makes the requests Chan
         self._ipc_enabled = False
+        # Set by subprocess.with_reply_key(); None: the inbox issues the keys
+        self._reply_key: KeyOf | None = None
         # The Runtime the server's subprocess runs on; None: one of its own
         self._runtime: Runtime | None = None
         self._defs = ServerDefinitions()
@@ -527,7 +520,12 @@ class ServerBuilder:
         Raises:
             RuntimeError: If subprocess mode is enabled and an exception handler
                 cannot be pickled.
+            ConfigError: If a reply key is set without IPC.
         """
+        if self._reply_key is not None and not self._ipc_enabled:
+            from ..errors import ConfigError
+
+            raise ConfigError("with_reply_key() needs with_ipc()")
         config = self._build_config()
         adapter = FastAPIAdapter(config)
         self._configure_adapter(adapter)
@@ -541,7 +539,7 @@ class ServerBuilder:
             # The one IPCConfig both ends read: it sizes requests here and
             # bounds the requests in flight in the subprocess
             config.ipc = config.ipc or IPCConfig()
-            requests = _requests(config.ipc)
+            requests = requests_chan(config.ipc)
         return Server(
             lg=self._lg,
             name=self._name,
@@ -549,4 +547,5 @@ class ServerBuilder:
             adapter=adapter,
             requests=requests,
             runtime=self._runtime,
+            reply_key=self._reply_key,
         )

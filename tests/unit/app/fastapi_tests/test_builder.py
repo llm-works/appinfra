@@ -10,6 +10,8 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
+from appinfra.app.fastapi.runtime.ipc import Request
+from appinfra.runtime import Chan
 
 
 @pytest.fixture
@@ -323,18 +325,29 @@ class TestSubprocessConfigurer:
             yield mock
 
     def test_with_ipc_gives_the_server_a_process_chan(self, mock_fastapi, mock_lg):
-        """Holding max_pending as set when the server is built."""
+        """Holding max_pending as set when the server is built, as many
+        give-ups, and the inbox's one wake."""
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().with_max_pending(7).done()
-        requests = builder.build().requests
+        requests = builder.build()._requests  # Private: the Chan under inbox
 
         assert requests is not None
-        for i in range(7):
+        for i in range(15):
             requests.send((i, None), timeout=0)
         with pytest.raises(TimeoutError):
-            requests.send((7, None), timeout=0)
+            requests.send((15, None), timeout=0)
+
+    def test_a_reply_key_without_ipc_is_refused(self, mock_fastapi, mock_lg):
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+        from appinfra.app.fastapi.errors import ConfigError
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.subprocess.with_reply_key(str.upper).done()
+
+        with pytest.raises(ConfigError, match="with_ipc"):
+            builder.build()
 
     def test_with_ipc_alone_sizes_requests_from_the_servers_config(
         self, mock_fastapi, mock_lg
@@ -350,17 +363,17 @@ class TestSubprocessConfigurer:
 
         ipc = server.config.ipc
         assert isinstance(ipc, IPCConfig)
-        requests = server.requests
+        requests = server._requests  # Private: the Chan under inbox
         assert requests is not None
-        for i in range(ipc.max_pending):
+        for i in range(2 * ipc.max_pending + 1):
             requests.send((i, None), timeout=0)
         with pytest.raises(TimeoutError):
-            requests.send((ipc.max_pending, None), timeout=0)
+            requests.send((2 * ipc.max_pending + 1, None), timeout=0)
 
-    def test_without_ipc_the_server_has_no_requests(self, mock_fastapi, mock_lg):
+    def test_without_ipc_the_server_has_no_inbox(self, mock_fastapi, mock_lg):
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
-        assert ServerBuilder(mock_lg, "test-api").build().requests is None
+        assert ServerBuilder(mock_lg, "test-api").build().inbox is None
 
     def test_auto_restart_configuration(self, mock_fastapi, mock_lg):
         """Test auto-restart configuration."""
@@ -484,6 +497,18 @@ class TestSubprocessConfigurer:
         builder.subprocess.with_ipc().with_reply_capacity(None).done()
 
         assert builder._api.ipc.reply_capacity is None
+
+    def test_reply_key(self, mock_fastapi, mock_lg):
+        """The built server's inbox takes each request under that key."""
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.subprocess.with_ipc().with_reply_key(str.upper).done()
+        server = builder.build()
+        server._bind_run(1)  # Private: as the launch of the first run does
+        server._requests.send(Request("abc", Chan(1), 1, 1))  # Private: as a route
+
+        assert server.inbox.recv(timeout=0) == ("ABC", "abc")
 
     def test_health_reporting(self, mock_fastapi, mock_lg):
         """Test health reporting configuration."""

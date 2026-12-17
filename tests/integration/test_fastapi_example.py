@@ -80,6 +80,6 @@ def test_the_example_answers_across_a_restart(example: ModuleType) -> None:
         assert resp.json() == {"result": "AGAIN"}
     finally:
         server.stop(timeout=5.0)
-        server.requests.close()
+        server.inbox.close()
         serving.join(DUE)
     assert not serving.is_alive()

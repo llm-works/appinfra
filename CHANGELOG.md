@@ -34,8 +34,10 @@ For API stability guarantees and deprecation policy, see
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises
   `TypeError`.
-- `IPCConfig.reply_capacity` (`with_reply_capacity()`): the capacity of a FastAPI IPC reply
-  Chan; `None` makes it unbounded, so the main process can `post()`.
+- `IPCConfig.reply_capacity` (`with_reply_capacity()`): the unread values a FastAPI IPC stream's
+  reply Chan holds; `None` makes it unbounded.
+- `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`
+  that closes it as the response ends, its client gone included.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.
@@ -104,8 +106,8 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
-- A FastAPI IPC reply Chan holds 64 values by default, not 1: a main process's `send()` waits for
-  room only once a route has 64 values unread.
+- A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
+  process keeps what its route has not read.
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their
   contract: `execute()` is `run()`, `teardown()` is `finalize()`, readiness is announced with
   `ready()`, and `is_healthy()` is gone.
@@ -129,9 +131,11 @@ For API stability guarantees and deprecation policy, see
   (its own, or `.subprocess.with_runtime()`'s); `UvicornService` is removed. `start_subprocess()`
   returns `None` and raises `StartError` if the run does not serve (`StartTimeoutError`, also a
   `TimeoutError`, if not in time); `server.process`, `pid` and `is_running` give the current run.
-- **Breaking:** the FastAPI server's IPC is a runtime Chan: `server.requests` yields each
-  `(request, reply)`, answered with `reply.send()`, replacing `server.request_queue` and
-  `server.response_queue`. Messages need no `id`; `IPCConfig.poll_interval`,
+- **Breaking:** the FastAPI server's IPC runs on runtime Chans: `server.inbox` yields each
+  `(key, request)`, answered with `inbox.reply(key, value)` (`final=False` to stream) or
+  `inbox.fail(key, error)` from any thread but an event loop's, never waiting for a client,
+  replacing `server.request_queue` and `server.response_queue`. `.subprocess.with_reply_key()`
+  keys requests by a field unique to each. `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
 - The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with

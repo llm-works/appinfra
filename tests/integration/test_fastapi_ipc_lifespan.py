@@ -91,11 +91,11 @@ class _TestSubprocessErrorHandler(ExceptionHandler):
         )
 
 
-def _ipc_request_handler(requests) -> None:
-    """The main process's side: each request answered on its reply Chan,
-    until the requests Chan is closed."""
-    for request, reply in requests:
-        reply.send(IPCResponse(result=f"processed:{request.data}"), timeout=5.0)
+def _ipc_request_handler(inbox) -> None:
+    """The main process's side: each request answered by its key, until the
+    inbox is closed."""
+    for key, request in inbox:
+        inbox.reply(key, IPCResponse(result=f"processed:{request.data}"))
 
 
 def _ping_handler() -> dict:
@@ -216,7 +216,7 @@ class TestFastAPIIPCWithLifecycleCallbacks:
 
         # Start the "main process" handler thread
         handler_thread = threading.Thread(
-            target=_ipc_request_handler, args=(server.requests,), daemon=True
+            target=_ipc_request_handler, args=(server.inbox,), daemon=True
         )
         try:
             server.start_subprocess()
@@ -237,7 +237,7 @@ class TestFastAPIIPCWithLifecycleCallbacks:
 
         finally:
             server.stop(timeout=2.0)
-            server.requests.close()  # ends the handler thread's iteration
+            server.inbox.close()  # ends the handler thread's iteration
             if handler_thread.is_alive():  # not started if start_subprocess() raised
                 handler_thread.join(timeout=1.0)
 

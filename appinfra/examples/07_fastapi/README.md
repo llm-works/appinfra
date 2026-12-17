@@ -50,14 +50,14 @@ server.start()  # Blocking
 ```
 
 ### Subprocess Mode
-Runs uvicorn in a separate process with Chan-based IPC: its routes send requests to the main
-process on `server.requests`, each with a Chan to reply on.
+Runs uvicorn in a separate process with Chan-based IPC: the main process takes its routes'
+requests from `server.inbox`, each under a key, and replies by that key.
 
 ```python
 server = (
     ServerBuilder(lg, "worker-api")
     .with_port(25443)
-    .subprocess.with_ipc()  # makes server.requests
+    .subprocess.with_ipc()  # makes server.inbox
     .with_auto_restart(True)
     .with_max_restarts(3)
     .done()
@@ -68,8 +68,8 @@ server = (
 )
 
 server.start_subprocess()  # Non-blocking: returns once serving
-request, reply = server.requests.recv(timeout=1.0)
-reply.send(WorkResponse(result=request.data.upper()))
+key, request = server.inbox.recv(timeout=1.0)
+server.inbox.reply(key, WorkResponse(result=request.data.upper()))
 ```
 
 ## Features
@@ -99,10 +99,12 @@ kill -9 <PID>
 - Verify multiprocessing spawn method is compatible
 
 ### IPC requests not answered
-- Check the server was built with `.subprocess.with_ipc()`: without it, `server.requests` is `None`
-- Check the main process reads `server.requests` and answers each request on its reply Chan
+- Check the server was built with `.subprocess.with_ipc()`: without it, `server.inbox` is `None`
+- Check the main process takes from `server.inbox` and replies to each key
 - Check it replies before the route's timeout (`submit(..., timeout=...)`, default
-  `IPCConfig.response_timeout`); a reply after that raises `ChanClosedError`
+  `IPCConfig.response_timeout`); `reply()` returns False once the inbox has ended the request.
+  True does not confirm the route still waits: a reply that crosses its give-up is dropped in
+  the subprocess
 
 ## Related Documentation
 

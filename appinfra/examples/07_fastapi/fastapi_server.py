@@ -41,7 +41,6 @@ from fastapi import Request
 from appinfra.app.fastapi import ServerBuilder
 from appinfra.app.fastapi.runtime.server import Server
 from appinfra.log import Logger
-from appinfra.runtime import ChanClosedError
 
 # -----------------------------------------------------------------------------
 # Route handlers
@@ -113,15 +112,15 @@ def create_subprocess_server(port: int = 25443) -> Server:
     """
     Create a server running in subprocess mode with IPC.
 
-    Subprocess mode runs uvicorn in a separate process. Its routes send
-    requests to the main process on server.requests, a Chan homed there,
-    each with a Chan to reply on. This isolates the HTTP server from the
-    main application logic.
+    Subprocess mode runs uvicorn in a separate process. The main process
+    takes its routes' requests from server.inbox, each under a key, and
+    replies by that key. This isolates the HTTP server from the main
+    application logic.
 
     Features:
     - Non-blocking start (returns immediately)
-    - Auto-restart on crash; a restarted server sends to the same Chan
-    - Request/reply over Chans: no ids, no polling
+    - Auto-restart on crash; a restarted server sends to the same inbox
+    - Request/reply by key, from any thread: messages need no ids
     - Subprocess log isolation
     """
     lg = Logger("worker-api")
@@ -141,15 +140,13 @@ def create_subprocess_server(port: int = 25443) -> Server:
 
 
 def serve_requests(server: Server) -> None:
-    """Answer the server's requests, each on the Chan it came with, until
-    the requests Chan is closed. A restarted server sends to the same Chan,
-    so this goes on across a crash."""
-    assert server.requests is not None
-    for request, reply in server.requests:
-        try:
-            reply.send(WorkResponse(result=request.data.upper()), timeout=1.0)
-        except ChanClosedError:
-            pass  # the route stopped waiting for it
+    """Answer the server's requests, each by its key, until the inbox is
+    closed. A restarted server sends to the same inbox, so this goes on
+    across a crash."""
+    assert server.inbox is not None
+    for key, request in server.inbox:
+        response = WorkResponse(result=request.data.upper())
+        server.inbox.reply(key, response)  # dropped if its route gave up meanwhile
 
 
 def run_subprocess_demo() -> int:
@@ -157,13 +154,13 @@ def run_subprocess_demo() -> int:
     Demo subprocess mode with IPC communication.
 
     Shows the typical pattern:
-    1. Build server with subprocess config (it makes server.requests)
+    1. Build server with subprocess config (it makes server.inbox)
     2. Answer its requests on a thread (try GET /work/hello)
     3. Run the server: start() blocks until it is stopped, or has ended
        with no restart left, and stops it on Ctrl+C
     """
     server = create_subprocess_server()
-    assert server.requests is not None
+    assert server.inbox is not None
     print("Starting subprocess mode demo...")
     print(f"Listening on http://localhost:{server.config.port}")
     print("Press Ctrl+C to stop")
@@ -175,7 +172,7 @@ def run_subprocess_demo() -> int:
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:
-        server.requests.close()  # ends serve_requests()
+        server.inbox.close()  # ends serve_requests()
         serving.join()
 
     return 0
