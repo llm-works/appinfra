@@ -116,7 +116,7 @@ class Inbox:
                 continue
             key = self._take(item)
             if key is not _SKIPPED:
-                return key, item.body
+                return key, item[0]
 
     def __iter__(self) -> Iterator[tuple[Hashable, Any]]:
         """Take requests until the Inbox is closed."""
@@ -222,23 +222,24 @@ class Inbox:
             with self._lock:
                 self._woken = False
             return _SKIPPED
-        if isinstance(item, GaveUp):
-            self._give_up(item)
+        if len(item) == 2:  # a GaveUp
+            self._give_up(*item)
             return _SKIPPED
+        body, reply, run, ident = item
         try:
-            key = self._key(item.body)
+            key = self._key(body)
             hash(key)  # one that is not hashable fails this request alone
         except Exception as e:
-            self._refuse(item.reply, "request refused: no reply key", e)
+            self._refuse(reply, "request refused: no reply key", e)
             return _SKIPPED
         with self._lock:
-            if self._ended is not None and item.run <= self._ended:
+            if self._ended is not None and run <= self._ended:
                 return _SKIPPED  # its run has ended
-            self._run_of[key] = item.run
-            if isinstance(item.reply, ChanReply):
-                self._calls[key] = (item.id, item.reply)
+            self._run_of[key] = run
+            if isinstance(reply, ChanReply):
+                self._calls[key] = (ident, reply)
             else:
-                self._streams[key] = item.reply
+                self._streams[key] = reply
             return key
 
     def _wake(self) -> None:
@@ -249,11 +250,12 @@ class Inbox:
             self._requests.send(_WAKE, timeout=0)
             self._woken = True
 
-    def _give_up(self, gave_up: GaveUp) -> None:
-        """Forget the submit() whose route waits for its reply no more."""
+    def _give_up(self, run: Run, ident: int) -> None:
+        """Forget submit() *ident* of *run*, whose route waits for its reply
+        no more."""
         with self._lock:
-            for key, (ident, _) in self._calls.items():
-                if ident == gave_up.id and self._run_of[key] == gave_up.run:
+            for key, (call, _) in self._calls.items():
+                if call == ident and self._run_of[key] == run:
                     self._forget(key)
                     return
 

@@ -13,7 +13,6 @@ from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError, StartTimeoutError
 from appinfra.app.fastapi.runtime.app import Step
-from appinfra.app.fastapi.runtime.ipc import Request
 from appinfra.runtime import Chan, StoppedError, Target
 from appinfra.service import NotReadyError
 
@@ -89,7 +88,7 @@ class TestServer:
             steps=[],
             requests=requests,
         )
-        requests.send(Request("x", Chan(1), (1, 7), 1))
+        requests.send(("x", Chan(1), (1, 7), 1))
 
         assert server.inbox is not None
         assert server.inbox.recv(timeout=0) == (1, "x")
@@ -448,7 +447,7 @@ class TestServerRuns:
         """A restart that ended before the follower looked, the last: it never
         saw that run end."""
         server = _subprocess_server()
-        server._requests.send(Request("x", Chan(1), (1, 8), 1))  # Private
+        server._requests.send(("x", Chan(1), (1, 8), 1))  # Private
         key, _ = server.inbox.recv(timeout=0)
         services = MagicMock()
         services.current.return_value = None
@@ -466,7 +465,7 @@ class TestServerRuns:
         taken = []
 
         def fails(*_args, **_kwargs):
-            server._requests.send(Request("x", Chan(1), (1, 7), 1))  # Private
+            server._requests.send(("x", Chan(1), (1, 7), 1))  # Private
             taken.append(server.inbox.recv(timeout=0)[0])
             raise NotReadyError("uvicorn-test")
 
@@ -485,7 +484,7 @@ class TestServerRuns:
         server = _subprocess_server()
         server.start_subprocess()
 
-        server._requests.send(Request("x", Chan(1), (1, 8), 1))  # Private
+        server._requests.send(("x", Chan(1), (1, 8), 1))  # Private
 
         assert server.inbox.recv(timeout=0)[1] == "x"
 
@@ -494,7 +493,7 @@ class TestServerRuns:
         runtime_deps["services"].remove.return_value = runtime_deps["run"]
         server = _subprocess_server()
         server.start_subprocess()
-        server._requests.send(Request("x", Chan(1), (1, 7), 1))  # Private
+        server._requests.send(("x", Chan(1), (1, 7), 1))  # Private
         key, _ = server.inbox.recv(timeout=0)
 
         server.stop()
@@ -515,7 +514,7 @@ class TestServerRuns:
 
         with patch("appinfra.app.fastapi.runtime.server._end", ended_meanwhile):
             server.stop()
-        server._requests.send(Request("new", Chan(1), (2, 7), 1))  # Private
+        server._requests.send(("new", Chan(1), (2, 7), 1))  # Private
 
         assert server.inbox.recv(timeout=0)[1] == "new"
 
@@ -530,10 +529,10 @@ class TestServerRuns:
         runtime_deps["run"].alive.return_value = False  # stop() ended it
         server.start_subprocess()
 
-        server._requests.send(Request("old", Chan(1), (1, 7), 1))  # Private
+        server._requests.send(("old", Chan(1), (1, 7), 1))  # Private
         with pytest.raises(TimeoutError):  # takes it, of a run that ended
             server.inbox.recv(timeout=0)
-        server._requests.send(Request("new", Chan(1), (2, 7), 1))  # Private
+        server._requests.send(("new", Chan(1), (2, 7), 1))  # Private
 
         assert server.inbox.recv(timeout=0)[1] == "new"
 

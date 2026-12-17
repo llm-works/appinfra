@@ -24,7 +24,7 @@ from ....runtime import Chan, Lazy, Runtime
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from ..ratelimit.middleware import RateLimitMiddleware
-from ..runtime.app import RATE_LIMIT, Step
+from ..runtime.app import RATE_LIMIT, SentResponse, Step
 from ..runtime.inbox import KeyOf
 from ..runtime.ipc import requests_chan
 from ..runtime.server import Server
@@ -288,7 +288,8 @@ class ServerBuilder:
         Register a response callback.
 
         The callback runs after each request handler completes.
-        Can modify and must return the response.
+        Can modify and must return the response. Costs each request a task;
+        to only see responses, use with_on_response_sent().
 
         Args:
             callback: Async function with signature
@@ -303,6 +304,16 @@ class ServerBuilder:
             builder.with_on_response(add_headers)
         """
         self._steps.append(Step("response", (callback, name)))
+        return self
+
+    def with_on_response_sent(
+        self,
+        callback: Callable[[Request, SentResponse], Awaitable[None]] | Lazy,
+        name: str | None = None,
+    ) -> Self:
+        """Await *callback(request, sent)* once each response has ended, as the
+        client got it; not for a request that failed before responding."""
+        self._steps.append(Step("sent", (callback, name)))
         return self
 
     def with_on_exception(

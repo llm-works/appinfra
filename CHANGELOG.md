@@ -150,6 +150,12 @@ For API stability guarantees and deprecation policy, see
   `start_subprocess()` with `StartError` naming why, instead of `build()`. `CallbackError` is a
   `RuntimeError`, and request and response callbacks raise it. Any `LoggerInjectable` builder
   argument, not only an exception handler, gets the subprocess logger.
+- **Breaking:** the FastAPI subprocess no longer sets `request.state.lg` on each request; routes
+  read the logger from `request.app.state.lg`. The middleware that set it cut the server's request
+  rate by about three quarters.
+- `ServerBuilder.with_on_response_sent()` awaits a callback once each response has ended, with its
+  status, headers, size, duration and whether it completed. Request and exception callbacks no
+  longer cost each request a task; response callbacks still do, to hand over a replaceable response.
 - **Breaking:** `appinfra.log.LogConfigReloader` is renamed `ConfigReloader`.
 - `make check.ci` gives each pytest run `APPINFRA_PYTEST_WORKERS` workers (default: one per CPU),
   since its stages run one after another; `make check` keeps its worker shares.

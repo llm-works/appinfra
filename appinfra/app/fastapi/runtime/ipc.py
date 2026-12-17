@@ -23,23 +23,12 @@ from ..config.ipc import IPCConfig
 Run = tuple[int, int]
 
 
-@dataclass(frozen=True, slots=True)
-class Request:
-    """A route's request: a ChanReply for submit()'s one reply or a Chan for
-    stream()'s values, and its *id* within the subprocess's *run*."""
-
-    body: Any
-    reply: ChanReply[Any] | Chan[Any]
-    run: Run
-    id: int
-
-
-@dataclass(frozen=True, slots=True)
-class GaveUp:
-    """The route of submit() *id* of *run* stopped waiting for its reply."""
-
-    run: Run
-    id: int
+# A route's request, (body, reply, run, id): a ChanReply for submit()'s one
+# reply or a Chan for stream()'s values, and its id within the subprocess's
+# run. Plain tuples, as GaveUp: one pickles in a tenth of a dataclass's time
+Request = tuple[Any, "ChanReply[Any] | Chan[Any]", Run, int]
+# The route of submit() id of run stopped waiting for its reply, (run, id)
+GaveUp = tuple[Run, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +96,7 @@ class IPCChannel:
         try:
             # The stop of the task the server runs in ends the exchange
             return await self._requests.acall(
-                lambda reply: Request(request, reply, self._run, ident),
+                lambda reply: (request, reply, self._run, ident),
                 self._timeout(timeout),
                 stop=_current_stop(),
             )
@@ -136,7 +125,7 @@ class IPCChannel:
         try:
             wait = self._timeout(timeout)
             stop = _current_stop()
-            sent = Request(request, reply, self._run, next(self._ids))
+            sent: Request = (request, reply, self._run, next(self._ids))
             await self._requests.asend(sent, timeout=wait, stop=stop)
             while True:
                 try:
@@ -165,7 +154,8 @@ class IPCChannel:
         """Tell the parent submit() *ident* waits no more; dropped if the
         requests Chan is full or closed."""
         with contextlib.suppress(ClosedError, TimeoutError):
-            await self._requests.asend(GaveUp(self._run, ident), timeout=0)
+            gave_up: GaveUp = (self._run, ident)
+            await self._requests.asend(gave_up, timeout=0)
 
     def _timeout(self, timeout: float | None) -> float:
         return self._config.response_timeout if timeout is None else timeout

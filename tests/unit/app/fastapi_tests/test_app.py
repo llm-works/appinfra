@@ -7,6 +7,7 @@ app, driven in this process through httpx2's ASGI transport."""
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -16,7 +17,7 @@ import pytest
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 
-from appinfra.app.fastapi import ServerBuilder
+from appinfra.app.fastapi import SentResponse, ServerBuilder
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import CallbackError, ConfigError
 from appinfra.app.fastapi.ratelimit.middleware import RateLimitMiddleware
@@ -27,7 +28,7 @@ from appinfra.runtime import Chan, Lazy
 pytest.importorskip("fastapi", reason="FastAPI is not installed")
 
 from fastapi import APIRouter, FastAPI, Request  # noqa: E402  # after the skip
-from fastapi.responses import JSONResponse  # noqa: E402  # after the skip
+from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402  # after the skip
 
 
 async def _ok() -> dict[str, str]:
@@ -198,13 +199,14 @@ class TestSubprocessMode:
         assert (await _get(app, "/_health")).status_code == 404
 
     @pytest.mark.asyncio
-    async def test_the_logger_is_on_the_app_then_on_each_request(self):
-        """A user middleware sees it on app.state; request.state has it
-        once the middleware has passed the request on."""
+    async def test_the_logger_is_on_the_app_only(self):
+        """Middleware and routes find it on app.state; no middleware puts it
+        on each request's state."""
         lg = MagicMock()
 
         async def logged(request: Request) -> dict[str, bool]:
-            return {"lg": request.state.lg is lg}
+            on_request = getattr(request.state, "lg", None)
+            return {"lg": request.app.state.lg is lg and on_request is None}
 
         builder = (
             _builder().routes.with_middleware(Observer).with_route("/lg", logged).done()
@@ -426,6 +428,88 @@ class TestRequestCallbacks:
         extra = lg.error.call_args.kwargs["extra"]
         assert (extra["kind"], extra["callback"]) == ("Response", "forgets")
 
+    @pytest.mark.asyncio
+    async def test_an_exception_callback_does_not_see_a_response_callbacks_failure(
+        self,
+    ):
+        seen: list[Exception] = []
+
+        async def on_error(request: Any, exc: Exception) -> None:
+            seen.append(exc)
+
+        async def broken(request: Any, response: Any) -> Any:
+            raise OSError("broken")
+
+        builder = _builder().with_on_exception(on_error).with_on_response(broken)
+        builder.routes.with_route("/x", _ok)
+
+        with pytest.raises(CallbackError):
+            await _get(_built(builder), "/x")
+        assert seen == []
+
+
+class TestSentCallbacks:
+    @pytest.mark.asyncio
+    async def test_a_sent_callback_sees_the_response_the_client_got(self):
+        """A response callback's header included: it runs outside them."""
+        seen: list[tuple[str, SentResponse]] = []
+
+        async def sent(request: Any, response: SentResponse) -> None:
+            seen.append((request.url.path, response))
+
+        async def header(request: Any, response: Any) -> Any:
+            response.headers["x-seen"] = "1"
+            return response
+
+        builder = _builder().with_on_response_sent(sent).with_on_response(header)
+        builder.routes.with_route("/ok", _ok)
+
+        got = await _get(_built(builder), "/ok")
+
+        [(path, response)] = seen
+        assert path == "/ok"
+        assert response.status_code == 200
+        assert response.headers["x-seen"] == "1"
+        assert response.size == len(got.content)
+        assert response.complete
+        assert response.seconds >= 0
+
+    @pytest.mark.asyncio
+    async def test_a_stream_cut_short_is_incomplete(self):
+        seen: list[SentResponse] = []
+
+        async def sent(request: Any, response: SentResponse) -> None:
+            seen.append(response)
+
+        async def values() -> AsyncIterator[bytes]:
+            yield b"ab"
+            raise ValueError("cut")
+
+        async def stream() -> StreamingResponse:
+            return StreamingResponse(values())
+
+        builder = _builder().with_on_response_sent(sent)
+        builder.routes.with_route("/s", stream)
+
+        with pytest.raises(ValueError, match="cut"):
+            await _get(_built(builder), "/s")
+        [response] = seen
+        assert (response.size, response.complete) == (2, False)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_sent_callback_is_named_and_logged(self):
+        async def broken(*_args: Any) -> None:
+            raise OSError("broken")
+
+        lg = MagicMock()
+        builder = _builder().with_on_response_sent(broken, name="cb")
+        builder.routes.with_route("/x", _ok)
+
+        with pytest.raises(CallbackError, match="Sent callback 'cb' failed"):
+            await _get(_built(builder, lg=lg), "/x")
+        extra = lg.error.call_args.kwargs["extra"]
+        assert (extra["kind"], extra["callback"]) == ("Sent", "cb")
+
 
 class TestTelemetry:
     def test_the_telemetry_config_is_passed(self):
@@ -475,8 +559,8 @@ def test_the_ipc_channel_answers_in_lifecycle_callbacks():
         requests: Chan[Any] = Chan(1)
 
         async def answer() -> None:
-            async for request in requests:
-                request.reply.answer(request.body * 2)
+            async for body, reply, _, _ in requests:
+                reply.answer(body * 2)
 
         answering = asyncio.create_task(answer())
         builder = _builder().with_on_startup(up).with_on_shutdown(down)

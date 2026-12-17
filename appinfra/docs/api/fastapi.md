@@ -355,28 +355,48 @@ async def log_error(request, exc):
     logger.error(f"Error handling {request.url}: {exc}")
 
 
+async def log_response(request, sent):
+    logger.info(
+        f"{request.url} {sent.status_code} {sent.size} B in {sent.seconds:.3f} s"
+    )
+
+
 server = (
     ServerBuilder(lg, "myapi")
     .with_on_request(log_request)
     .with_on_response(add_headers)
+    .with_on_response_sent(log_response)
     .with_on_exception(log_error)
     .build()
 )
 ```
 
-**Note:** Due to BaseHTTPMiddleware limitations, reading the request body in `with_on_request`
-callbacks (via `request.body()` or `request.json()`) will prevent the route handler from reading it
-again. For body access, use custom middleware via `routes.with_middleware()` instead.
+`with_on_response_sent` callbacks only see responses: each gets a `SentResponse`, with the status,
+the headers, the body's size, the seconds from the request to the response's end, and `complete`,
+false when the response ended before its last body message (the client gone, or the app failed).
+They run once the response has ended, streamed ones included, and cost a request almost nothing.
+
+A `with_on_response` callback can change or replace the response, which costs each request a task
+and a channel the body passes through: a few times the cost of a plain FastAPI route. To only look
+at responses, use `with_on_response_sent`.
+
+**Note:** reading the request body in a `with_on_request` callback (via `request.body()` or
+`request.json()`) prevents the route handler from reading it again. For body access, use custom
+middleware via `routes.with_middleware()` instead.
 
 #### Execution Order
 
-Request/response callbacks run **inside** custom middleware (added via `routes.with_middleware()`).
-This means callbacks have access to state set by your middleware:
+Request, response and exception callbacks run **inside** custom middleware (added via
+`routes.with_middleware()`), so they have access to state set by that middleware. Sent callbacks
+run **outside** all middleware, so they see the response as the client got it, a rate limiter's
+429 included:
 
 ```
-Request flow:  custom middleware → CORS → request callbacks → route handler
-Response flow: route handler → response callbacks → CORS → custom middleware
+Request flow:  sent callbacks → custom middleware → CORS → request callbacks → route handler
+Response flow: route handler → response callbacks → CORS → custom middleware → sent callbacks
 ```
+
+An exception callback sees the route's unhandled errors, not a failing response callback's.
 
 Due to Starlette's LIFO (Last In, First Out) middleware ordering, custom middleware (added last)
 runs first on requests. This allows request callbacks to access authentication state, user context,
@@ -392,12 +412,8 @@ fails ends the startup before the lifespan enters: no shutdown callback runs.
 
 ### Logger Access in Subprocess Mode
 
-In subprocess mode, the logger is stored on **`app.state.lg`** at startup and accessed differently
-depending on context:
-
-- **`app.state.lg`** - App-scoped logger, set at startup. Middleware accesses this via
-  `request.app.state.lg` since they receive a request object.
-- **`request.state.lg`** - Per-request copy, set by middleware. Use in **route handlers**.
+In subprocess mode, the logger is on **`app.state.lg`**, set when the app is built. Route handlers
+and middleware reach it through the request, as `request.app.state.lg`.
 
 #### Route Handlers
 
@@ -412,14 +428,11 @@ async def process(request: Request):
         result = await do_work()
         return {"result": result}
     except TimeoutError as e:
-        request.state.lg.error("request timeout", extra={"error": str(e)})
+        request.app.state.lg.error("request timeout", extra={"error": str(e)})
         return JSONResponse({"error": "timeout"}, status_code=504)
 ```
 
 #### Custom Middleware
-
-Middleware runs before the logger injection middleware, so `request.state.lg` is not yet set.
-Use `request.app.state.lg` instead:
 
 ```python
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -427,7 +440,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 class TraceMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        lg = request.app.state.lg  # Use app.state, not request.state
+        lg = request.app.state.lg
         if lg and request.url.path.startswith("/v1/"):
             lg.trace("request", extra={"path": request.url.path})
         return await call_next(request)
@@ -436,10 +449,6 @@ class TraceMiddleware(BaseHTTPMiddleware):
 # Register via builder
 server = ServerBuilder(lg, "api").routes.with_middleware(TraceMiddleware).done().build()
 ```
-
-**Why the difference?** Due to Starlette's middleware ordering (LIFO), custom middleware added via
-`with_middleware()` runs before the logger injection middleware. The logger is stored on
-`app.state.lg` at startup, making it immediately available to all middleware.
 
 ### Exception Handlers in Subprocess Mode
 
@@ -514,8 +523,9 @@ server = (
 
 Every builder call accepts `Callable | Lazy` (including `with_router`, `with_middleware`,
 `with_on_startup`, `with_on_shutdown`, `with_lifespan`, `with_on_request`, `with_on_response`,
-`with_on_exception`, `with_exception_handler`, and `with_rate_limiter`). The child replays the
-builder's calls on its own FastAPI app, running each factory first, so the closure never pickles.
+`with_on_response_sent`, `with_on_exception`, `with_exception_handler`, and `with_rate_limiter`).
+The child replays the builder's calls on its own FastAPI app, running each factory first, so the
+closure never pickles.
 
 **Unsupported:** parent state created *after* subprocess spawn (e.g. an `mp.Value` shared
 post-spawn) cannot cross `spawn` at all — `Lazy` is not a workaround for that. See

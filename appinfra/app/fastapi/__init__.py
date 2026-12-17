@@ -83,6 +83,7 @@ _INSTALL_MSG = "FastAPI is not installed. Install with: pip install appinfra[fas
 try:
     from .builder.server import ServerBuilder
     from .handlers import ExceptionHandler, LoggerInjectable
+    from .runtime.app import SentResponse
     from .runtime.inbox import Inbox
     from .runtime.ipc import IPCChannel
     from .runtime.server import Server
@@ -95,6 +96,7 @@ except ImportError:
         from .builder.server import ServerBuilder as ServerBuilder
         from .handlers import ExceptionHandler as ExceptionHandler
         from .handlers import LoggerInjectable as LoggerInjectable
+        from .runtime.app import SentResponse as SentResponse
         from .runtime.inbox import Inbox as Inbox
         from .runtime.ipc import IPCChannel as IPCChannel
         from .runtime.server import Server as Server
@@ -132,6 +134,12 @@ except ImportError:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raise ImportError(_INSTALL_MSG)
 
+        class SentResponse:
+            """Stub for SentResponse when FastAPI is not installed."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise ImportError(_INSTALL_MSG)
+
         class ExceptionHandler:
             """Stub for ExceptionHandler when FastAPI is not installed."""
 
@@ -153,6 +161,7 @@ __all__ = [
     "Inbox",
     "IPCChannel",
     "IPCStreamingResponse",
+    "SentResponse",
     # Config (always available)
     "ApiConfig",
     "UvicornConfig",
