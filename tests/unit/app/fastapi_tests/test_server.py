@@ -315,7 +315,7 @@ class TestServerSubprocessMode:
 
     def test_a_stop_before_the_services_is_known_stops_it(self, runtime_deps):
         """stop() from another thread as the Services starts finds none yet:
-        the start stops it before its first run."""
+        the start stops it before its first run, and fails."""
         server = _subprocess_server(runtime=MagicMock())
         services = runtime_deps["services"]
 
@@ -325,7 +325,8 @@ class TestServerSubprocessMode:
 
         runtime_deps["services_cls"].start.side_effect = started
 
-        server.start_subprocess()
+        with pytest.raises(StartError, match="stopped while starting"):
+            server.start_subprocess()
 
         assert services.method_calls[0] == call.cancel()
 
@@ -484,6 +485,23 @@ class TestServerRuns:
         assert server.inbox.pending_count == 0
         assert not server.inbox.reply(key, "late")
 
+    def test_a_stop_ends_its_own_starts_run_not_a_later_starts(self, runtime_deps):
+        """A start on another thread, while the stop waits for the run's end:
+        its run may have the task id of the one stopped."""
+        runtime_deps["run"].id = 7
+        runtime_deps["services"].remove.return_value = runtime_deps["run"]
+        server = _subprocess_server()
+        server.start_subprocess()
+
+        def ended_meanwhile(run, timeout):
+            server._starts += 1  # Private: the later start's
+
+        with patch("appinfra.app.fastapi.runtime.server._end", ended_meanwhile):
+            server.stop()
+        server._requests.send(Request("new", Chan(1), (2, 7), 1))  # Private
+
+        assert server.inbox.recv(timeout=0)[1] == "new"
+
     def test_a_server_started_again_takes_its_new_runs_requests(self, runtime_deps):
         """Its runtime of its own starts anew, task ids too: a run of the new
         start may have the task id of one ended before it."""
@@ -509,7 +527,7 @@ class TestServerRun:
     @pytest.fixture
     def server(self, runtime_deps):
         server = _subprocess_server(ApiConfig(port=8000))
-        server._run = MagicMock(id=7)
+        server._run, server._starts = MagicMock(id=7), 1  # Private
         return server
 
     def test_process_is_the_current_runs(self, server):
@@ -533,7 +551,8 @@ class TestServerRun:
         assert server.is_running is alive
 
     @pytest.mark.parametrize(
-        ("reported", "port"), [([], 8000), ([(7, 8123)], 8123), ([(6, 8123)], 8000)]
+        ("reported", "port"),
+        [([], 8000), ([((1, 7), 8123)], 8123), ([((1, 6), 8123)], 8000)],
     )
     def test_the_port_is_the_current_runs_once_it_serves(self, server, reported, port):
         """Until the current run reports its port, the configured one: an
@@ -542,6 +561,14 @@ class TestServerRun:
             server._ports.send(item)
 
         assert server.port == port
+
+    def test_an_earlier_starts_port_is_not_the_current_runs(self, server):
+        """A start on a runtime of its own anew: its run may have the task id
+        of an earlier start's."""
+        server._ports.send(((1, 7), 8123))
+        server._starts = 2  # Private
+
+        assert server.port == 8000
 
     def test_the_subprocess_is_named_after_the_server(self, server):
         """Two servers on OS-picked ports are told apart in process and log names."""

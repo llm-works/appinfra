@@ -274,6 +274,17 @@ class TestRuns:
         assert inbox.reply(new, "on time", final=False)
         assert inbox.pending_count == 1
 
+    def test_the_end_of_a_run_ends_the_requests_of_the_runs_before_it(self) -> None:
+        """Runs the server never saw: restarts that ended before it looked."""
+        inbox, requests = _inbox()
+        first, _ = _taken(inbox, requests)
+        _send(requests, "next", Chan(1), run=NEXT)
+        second, _ = inbox.recv(timeout=0)
+        inbox._end_run((1, 3))  # Private
+        assert inbox.pending_count == 0
+        assert not inbox.reply(first, "late", final=False)
+        assert not inbox.reply(second, "late", final=False)
+
     def test_a_request_of_a_run_that_ended_is_not_taken(self) -> None:
         inbox, requests = _inbox()
         _request(requests, "old")  # sent before its run ended, taken after

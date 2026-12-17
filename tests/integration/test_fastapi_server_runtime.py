@@ -8,6 +8,7 @@ The server is given the test's runtime (with_runtime())."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import signal
 import socket
@@ -52,6 +53,14 @@ def _ping_handler() -> dict[str, str]:
 async def _startup_until_stopped(_app: Any) -> None:
     """A startup callback held until the child's task is told to stop: uvicorn
     binds after it, so the child serves no port before the stop."""
+    await this_task().stop.stopped()
+
+
+async def _signal_then_hold(port: int, _app: Any) -> None:
+    """A startup callback that connects to *port* once it runs, then is held
+    until the child's task is told to stop."""
+    with socket.create_connection(("127.0.0.1", port), timeout=DUE):
+        pass
     await this_task().stop.stopped()
 
 
@@ -262,6 +271,30 @@ class TestStop:
 
         assert not server.is_running
         assert server.process is None
+
+    def test_a_stop_during_the_childs_startup_fails_the_start(
+        self, rt: Runtime
+    ) -> None:
+        """stop() once the child runs its startup callbacks: uvicorn binds and
+        the run is ready after it, but the start fails all the same."""
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(DUE)  # the timeout is the failure path
+            hold = functools.partial(_signal_then_hold, listener.getsockname()[1])
+            server = _build_server(rt).with_on_startup(hold, name="hold").build()
+
+            def stop_in_startup() -> None:
+                listener.accept()[0].close()
+                server.stop(timeout=5.0)
+
+            stopper = threading.Thread(target=stop_in_startup)
+            stopper.start()
+            try:
+                with pytest.raises(StartError, match="stopped while starting"):
+                    server.start_subprocess()
+            finally:
+                stopper.join(30.0)
+
+        assert not server.is_running
 
 
 class TestFailedStart:

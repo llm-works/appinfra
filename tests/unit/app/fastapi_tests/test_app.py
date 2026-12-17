@@ -13,8 +13,6 @@ from unittest.mock import MagicMock, patch
 
 import httpx2
 import pytest
-from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 
@@ -25,6 +23,11 @@ from appinfra.app.fastapi.ratelimit.middleware import RateLimitMiddleware
 from appinfra.app.fastapi.runtime.app import Child, build_app
 from appinfra.app.fastapi.runtime.ipc import IPCChannel
 from appinfra.runtime import Chan, Lazy
+
+pytest.importorskip("fastapi", reason="FastAPI is not installed")
+
+from fastapi import APIRouter, FastAPI, Request  # noqa: E402  # after the skip
+from fastapi.responses import JSONResponse  # noqa: E402  # after the skip
 
 
 async def _ok() -> dict[str, str]:

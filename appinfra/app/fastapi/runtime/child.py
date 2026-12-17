@@ -13,14 +13,14 @@ from ....service import Service
 from ..config.api import ApiConfig
 from ..errors import ConfigError
 from .app import Child, Step, build_app, check_telemetry
-from .ipc import IPCChannel
+from .ipc import IPCChannel, Run
 
 
 class Uvicorn(Service):
     """uvicorn serving the app *steps* build until stopped: ready once it
-    serves, its task's id and the port it bound sent on *ports* first. The
-    routes reach the parent over *requests*, their requests stamped with the
-    run: the server's *start* and the run's task id."""
+    serves, the run and the port it bound sent on *ports* first. The routes
+    reach the parent over *requests*, their requests stamped with the run:
+    the server's *start* and the run's task id."""
 
     announces_ready = True
     default_target = Target.ISOLATED
@@ -31,7 +31,7 @@ class Uvicorn(Service):
         steps: list[Step],
         config: ApiConfig,
         requests: Chan[Any] | None,
-        ports: Chan[tuple[int, int]],
+        ports: Chan[tuple[Run, int]],
         start: int,
     ) -> None:
         self._name = name
@@ -84,7 +84,9 @@ class Uvicorn(Service):
         """Report *port*, then announce the run ready."""
         # A stop now, or the parent's death, is seen again by the next tick
         with contextlib.suppress(StoppedError, ChanClosedError):
-            await self._ports.asend((this_task().id, port), stop=self.stopping)
+            await self._ports.asend(
+                ((self._start, this_task().id), port), stop=self.stopping
+            )
         self.ready()
 
 

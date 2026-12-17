@@ -57,5 +57,5 @@ async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run(
         task.return_value.id = 7
         await service._serving(8123)
 
-    ports.asend.assert_awaited_once_with((7, 8123), stop=service.stopping)
+    ports.asend.assert_awaited_once_with(((1, 7), 8123), stop=service.stopping)
     service._announce.assert_called_once()

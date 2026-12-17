@@ -168,12 +168,12 @@ class Inbox:
         self._requests.close()
 
     def _end_run(self, run: Run) -> None:
-        """End the requests of subprocess run *run*, which ended: no route
-        waits for them. A later run's stay."""
+        """End the requests of subprocess run *run*, which ended, and of the
+        runs before it: no route waits for them. A later run's stay."""
         with self._lock:
             if self._ended is None or run > self._ended:
                 self._ended = run
-            for key in [k for k, r in self._run_of.items() if r == run]:
+            for key in [k for k, r in self._run_of.items() if r <= run]:
                 self._forget(key)
 
     def _reply(self, key: Hashable, value: Any, final: bool) -> bool:
