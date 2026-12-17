@@ -153,8 +153,8 @@ class ServerBuilder:
         callback: Callable[[Request], Awaitable[None]] | Lazy,
         name: str | None = None,
     ) -> Self:
-        """Await *callback(request)* before each request. A body it reads is
-        gone for the route: read bodies in a middleware instead."""
+        """Await *callback(request)* before each request; a body it reads still
+        reaches the route."""
         self._steps.append(Step("request", (callback, name)))
         return self
 
@@ -175,7 +175,8 @@ class ServerBuilder:
         name: str | None = None,
     ) -> Self:
         """Await *callback(request, sent)* once each response has ended, as the
-        client got it; not for a request that failed before responding."""
+        client got it; not for an unhandled error's 500, which exception
+        callbacks see."""
         self._steps.append(Step("sent", (callback, name)))
         return self
 
@@ -198,7 +199,8 @@ class ServerBuilder:
         cleanup_interval: float = 60.0,
     ) -> Self:
         """Limit requests by *limiter*, but to *exempt_paths*: a denied one
-        gets 429 with Retry-After. Stale entries go every *cleanup_interval*
+        gets 429 with Retry-After, an allowed one's response the limiter's
+        headers (X-RateLimit-*). Stale entries go every *cleanup_interval*
         seconds."""
         if cleanup_interval <= 0:
             raise ValueError(

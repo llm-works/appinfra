@@ -21,8 +21,9 @@ Scope = dict[str, Any]
 
 
 class RateLimitMiddleware:
-    """Answer an HTTP request *limiter* denies with 429 and Retry-After;
-    other scopes and *exempt_paths* pass."""
+    """Answer an HTTP request *limiter* denies with 429 and Retry-After, and
+    add its headers to an allowed one's response; other scopes and
+    *exempt_paths* pass."""
 
     def __init__(
         self,

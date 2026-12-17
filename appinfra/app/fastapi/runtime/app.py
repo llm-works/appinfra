@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -61,8 +62,9 @@ HOOKS = (
 )
 
 Lifespan = Callable[[Any], AbstractAsyncContextManager[None]]
-Callback = tuple[Any, ...]  # a callback and the name it goes by in errors
-Hooks = dict[str, list[Callback]]
+# A callback and the name it goes by in errors
+NamedCallback = tuple[Callable[..., Any], str | None]
+Hooks = dict[str, list[NamedCallback]]
 
 
 @dataclass(frozen=True)
@@ -204,8 +206,8 @@ class _Callbacks:
     def __init__(
         self,
         app: ASGIApp,
-        requests: list[Callback],
-        failures: list[Callback],
+        requests: list[NamedCallback],
+        failures: list[NamedCallback],
         lg: Logger | None,
     ) -> None:
         self.app = app
@@ -218,19 +220,38 @@ class _Callbacks:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        request = Request(scope, receive)
+        replay = _Replay(receive)
+        request = Request(scope, replay.taken)
         for callback in self._requests:
             await _call(callback, "Request", self._lg, request)
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, replay, send)
         except Exception as exc:
             for callback in self._failures:
                 await _call(callback, "Exception", self._lg, request, exc)
             raise
 
 
+class _Replay:
+    """An ASGI receive that serves the app what the callbacks took first."""
+
+    def __init__(self, receive: Receive) -> None:
+        self._receive = receive
+        self._taken: deque[Message] = deque()
+
+    async def taken(self) -> Message:
+        """Receive for the callbacks, keeping each message for the app."""
+        message = await self._receive()
+        self._taken.append(message)
+        return message
+
+    async def __call__(self) -> Message:
+        """Receive for the app."""
+        return self._taken.popleft() if self._taken else await self._receive()
+
+
 def _responses(
-    callbacks: list[Callback], lg: Logger | None
+    callbacks: list[NamedCallback], lg: Logger | None
 ) -> Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]:
     """The response callbacks' BaseHTTPMiddleware: each gets a replaceable Response."""
 
@@ -252,7 +273,7 @@ class _Sent:
     """Raw ASGI middleware awaiting the sent callbacks once a response ends."""
 
     def __init__(
-        self, app: ASGIApp, callbacks: list[Callback], lg: Logger | None
+        self, app: ASGIApp, callbacks: list[NamedCallback], lg: Logger | None
     ) -> None:
         self.app = app
         self._callbacks = callbacks
@@ -272,15 +293,28 @@ class _Sent:
 
         try:
             await self.app(scope, receive, watched)
-        finally:
-            # A request the app failed before responding has no response to
-            # tell: the exception callbacks see it
-            if seen.start is not None:
-                sent = seen.response(time.monotonic() - began)
-                for callback in self._callbacks:
-                    await _call(
-                        callback, "Sent", self._lg, Request(scope, receive), sent
-                    )
+        except BaseException:
+            await self._tell(Request(scope, receive), seen, began, failed=True)
+            raise
+        await self._tell(Request(scope, receive), seen, began, failed=False)
+
+    async def _tell(
+        self, request: Request, seen: _Seen, began: float, failed: bool
+    ) -> None:
+        """Await every sent callback; raise the first failure unless the app failed."""
+        # A request the app failed before responding has no response to tell:
+        # the exception callbacks see it
+        if seen.start is None:
+            return
+        sent = seen.response(time.monotonic() - began)
+        first: CallbackError | None = None
+        for callback in self._callbacks:
+            try:
+                await _call(callback, "Sent", self._lg, request, sent)
+            except CallbackError as e:
+                first = first or e
+        if first is not None and not failed:
+            raise first
 
 
 @dataclass
@@ -309,7 +343,7 @@ class _Seen:
 
 
 async def _call(
-    callback: tuple[Any, ...], kind: str, lg: Logger | None, *args: Any
+    callback: NamedCallback, kind: str, lg: Logger | None, *args: Any
 ) -> Any:
     """Await *callback* with *args*; CallbackError naming it if it fails."""
     try:
@@ -319,7 +353,7 @@ async def _call(
 
 
 def _failed(
-    callback: tuple[Any, ...], kind: str, lg: Logger | None, error: Exception, why: str
+    callback: NamedCallback, kind: str, lg: Logger | None, error: Exception, why: str
 ) -> CallbackError:
     """The CallbackError for *callback*, which *why*; *error* is logged to *lg*."""
     name = _name(callback)
@@ -331,9 +365,9 @@ def _failed(
     return CallbackError(f"{kind} callback '{name}' {why}")
 
 
-def _name(callback: tuple[Any, ...]) -> str:
+def _name(callback: NamedCallback) -> str:
     fn, name = callback
-    return str(name or getattr(fn, "__name__", fn))
+    return str(name or getattr(fn, "__name__", None) or fn)
 
 
 def _add_ipc(app: FastAPI, ipc: IPCChannel, config: ApiConfig) -> None:

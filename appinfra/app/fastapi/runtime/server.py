@@ -367,7 +367,8 @@ class Server:
         server's own; not in a coroutine.
 
         Raises:
-            TimeoutError: If the subprocess outlived its kill.
+            TimeoutError: If the subprocess outlived its kill; it is lost, and
+                a later stop() has none to stop.
         """
         _refuse_on_a_loop("stop")
         if timeout < 0:

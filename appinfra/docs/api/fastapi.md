@@ -375,28 +375,31 @@ server = (
 the headers, the body's size, the seconds from the request to the response's end, and `complete`,
 false when the response ended before its last body message (the client gone, or the app failed).
 They run once the response has ended, streamed ones included, and cost a request almost nothing.
+They do not see the response to an unhandled error: Starlette sends that 500, or what a handler
+registered for `Exception` or 500 returns, past all of the app's middleware. `with_on_exception`
+callbacks see those requests.
 
 A `with_on_response` callback can change or replace the response, which costs each request a task
 and a channel the body passes through: a few times the cost of a plain FastAPI route. To only look
 at responses, use `with_on_response_sent`.
 
-**Note:** reading the request body in a `with_on_request` callback (via `request.body()` or
-`request.json()`) prevents the route handler from reading it again. For body access, use custom
-middleware via `routes.with_middleware()` instead.
+A body a `with_on_request` callback reads (`request.body()`, `.json()`, `.stream()`) is replayed
+to the route, which can read it again.
 
 #### Execution Order
 
 Request, response and exception callbacks run **inside** custom middleware (added via
 `routes.with_middleware()`), so they have access to state set by that middleware. Sent callbacks
-run **outside** all middleware, so they see the response as the client got it, a rate limiter's
-429 included:
+run **outside** the middleware added through the builder, so they see the response as the client
+got it, a rate limiter's 429 included, but for the response to an unhandled error:
 
 ```
 Request flow:  sent callbacks → custom middleware → CORS → request callbacks → route handler
 Response flow: route handler → response callbacks → CORS → custom middleware → sent callbacks
 ```
 
-An exception callback sees the route's unhandled errors, not a failing response callback's.
+An exception callback sees the route's unhandled errors, a stream's that fails after its response
+started included, and not a failing response callback's.
 
 Due to Starlette's LIFO (Last In, First Out) middleware ordering, custom middleware (added last)
 runs first on requests. This allows request callbacks to access authentication state, user context,
