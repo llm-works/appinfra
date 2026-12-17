@@ -36,33 +36,11 @@ _UVICORN_KEYS = frozenset(f.name for f in fields(UvicornConfig))
 
 
 class UvicornConfigurer(Generic[P]):
-    """
-    Focused builder for Uvicorn configuration.
-
-    Follows appinfra configurer pattern:
-    - with_*() methods return self for chaining
-    - done() returns parent builder
-    - calling the block with keywords sets fields and returns the parent
-
-    Example:
-        server = (ServerBuilder(lg, "myapi")
-            .uvicorn
-                .with_workers(4)
-                .with_log_level("info")
-                .with_access_log()
-                .done()
-            .build())
-
-        server = ServerBuilder(lg, "myapi").uvicorn(workers=4, access_log=True).build()
-    """
+    """ServerBuilder's uvicorn settings; done(), or a call with keywords,
+    returns to it."""
 
     def __init__(self, parent: P) -> None:
-        """
-        Initialize configurer.
-
-        Args:
-            parent: Parent ServerBuilder instance
-        """
+        """Configure *parent*'s uvicorn."""
         self._parent: P = parent
         self._config = parent._api.uvicorn  # the parent's, mutated in place
 
@@ -114,20 +92,11 @@ class UvicornConfigurer(Generic[P]):
         return self
 
     def done(self) -> P:
-        """
-        Finish uvicorn configuration and return to parent builder.
-
-        Returns:
-            Parent ServerBuilder instance for continued chaining
-        """
+        """Return to the ServerBuilder."""
         return self._parent
 
     def __call__(self, **fields: Unpack[UvicornFields]) -> P:
-        """Keyword form of the block; sets ``UvicornConfig`` fields and returns the parent.
-
-        Raises:
-            TypeError: for a keyword that is not a ``UvicornConfig`` field.
-        """
+        """Set UvicornConfig fields by keyword and return to the ServerBuilder."""
         unknown = set(fields) - _UVICORN_KEYS
         if unknown:
             raise TypeError(f"unknown uvicorn field(s): {', '.join(sorted(unknown))}")

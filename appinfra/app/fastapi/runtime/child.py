@@ -17,10 +17,9 @@ from .ipc import IPCChannel, Run
 
 
 class Uvicorn(Service):
-    """uvicorn serving the app *steps* build until stopped: ready once it
-    serves, the run and the port it bound sent on *ports* first. The routes
-    reach the parent over *requests*, their requests stamped with the run:
-    the server's *start* and the run's task id."""
+    """uvicorn serving the app *steps* build; ready once it serves, its run
+    and port sent on *ports*. Routes reach the parent over *requests*, stamped
+    with the run: *start* and the task id."""
 
     announces_ready = True
     default_target = Target.ISOLATED
@@ -48,11 +47,7 @@ class Uvicorn(Service):
         self._lg = this_task().lg
 
     def run(self) -> None:
-        """Serve until stopped.
-
-        Raises:
-            RuntimeError: If uvicorn exits or fails to start.
-        """
+        """Serve until stopped; RuntimeError if uvicorn exits or did not start."""
         from .logging import setup_subprocess_logging
         from .watched_server import WatchedServer
 
@@ -102,15 +97,10 @@ def uvicorn_config(app: Any, config: ApiConfig) -> Any:
 
 
 def check_config(config: ApiConfig) -> None:
-    """Refuse a configuration uvicorn cannot run with in a subprocess.
-
-    Raises:
-        ConfigError: For a port outside 0-65535, no host, or more than one
-            worker: uvicorn's multi-worker mode needs the app as an import
-            string, and the subprocess is given the built app object. For a
-            telemetry the installed FastAPI cannot take (check_telemetry()).
-            For a negative IPC reply_capacity, or a start_timeout of 0 or less.
-    """
+    """Raise ConfigError for a config a subprocess cannot run: a port outside
+    0-65535, no host, more than one worker (uvicorn takes an app object only
+    with one), a telemetry the installed FastAPI cannot take, a negative
+    reply_capacity, or a start_timeout of 0 or less."""
     check_telemetry(config)
     if config.port < 0 or config.port > 65535:
         raise ConfigError(f"Invalid port: {config.port}")

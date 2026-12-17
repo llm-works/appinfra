@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The FastAPI app a server runs: ServerBuilder records its calls as steps,
-replayed on a new app where it runs; in subprocess mode, in the subprocess,
-so what a Lazy wraps is made there."""
+"""The FastAPI app a server runs, built by replaying ServerBuilder's calls
+where it runs, so what a Lazy wraps is made there."""
 
 from __future__ import annotations
 
@@ -68,8 +67,7 @@ Hooks = dict[str, list[Callback]]
 
 @dataclass(frozen=True)
 class Step:
-    """A builder call to replay: a FastAPI app method, or one of HOOKS, with
-    its arguments; *rank* orders the FastAPI calls."""
+    """A builder call: a FastAPI app method or one of HOOKS, and its arguments."""
 
     call: str
     args: tuple[Any, ...] = ()
@@ -79,8 +77,7 @@ class Step:
 
 @dataclass(frozen=True)
 class Child:
-    """What an app built in the server's subprocess is given: its IPC channel,
-    if any, and the run's logger."""
+    """What an app built in the subprocess gets: its IPC channel and logger."""
 
     ipc: IPCChannel | None
     lg: Logger
@@ -100,11 +97,7 @@ class SentResponse:
 
 
 def check_telemetry(config: ApiConfig) -> None:
-    """Refuse a telemetry other than the default on a FastAPI without native telemetry.
-
-    Raises:
-        ConfigError: On FastAPI before 0.142, for a telemetry other than appinfra's default.
-    """
+    """Raise ConfigError for a telemetry config on a FastAPI before 0.142."""
     if NATIVE_TELEMETRY or config.telemetry == TELEMETRY_DEFAULT:
         return
     import fastapi
@@ -118,10 +111,8 @@ def check_telemetry(config: ApiConfig) -> None:
 def build_app(
     config: ApiConfig, steps: list[Step], child: Child | None = None
 ) -> FastAPI:
-    """Replay *steps* on a new FastAPI app, each Lazy among their arguments
-    resolved. In the subprocess, *child*'s IPC channel goes on app.state with
-    its health route, and its logger on app.state, to each LoggerInjectable
-    argument and to log a callback's failure."""
+    """Replay *steps* on a new app, Lazy arguments resolved; in the subprocess,
+    *child*'s IPC channel and logger go on app.state."""
     ipc, lg = (child.ipc, child.lg) if child is not None else (None, None)
     steps = [_resolved(step, lg) for step in steps]
     hooks = {hook: [s.args for s in steps if s.call == hook] for hook in HOOKS}
@@ -197,9 +188,8 @@ def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan | None:
 
 
 def _add_callbacks(app: FastAPI, hooks: Hooks, lg: Logger | None) -> None:
-    """The request and exception callbacks' middleware, and outside it the
-    response callbacks': an exception callback sees the app's errors only.
-    Each kind runs in the order registered."""
+    """The request and exception callbacks' middleware, inside the response
+    callbacks': an exception callback sees the app's errors only."""
     if hooks["request"] or hooks["exception"]:
         app.add_middleware(
             _Callbacks, requests=hooks["request"], failures=hooks["exception"], lg=lg
@@ -242,8 +232,7 @@ class _Callbacks:
 def _responses(
     callbacks: list[Callback], lg: Logger | None
 ) -> Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]:
-    """The response callbacks' middleware: a BaseHTTPMiddleware, the cost of
-    handing each a Response it can replace."""
+    """The response callbacks' BaseHTTPMiddleware: each gets a replaceable Response."""
 
     async def responses(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -322,11 +311,7 @@ class _Seen:
 async def _call(
     callback: tuple[Any, ...], kind: str, lg: Logger | None, *args: Any
 ) -> Any:
-    """Await *callback* with *args*; a failure is logged to *lg*, if any.
-
-    Raises:
-        CallbackError: Naming the callback, if it failed.
-    """
+    """Await *callback* with *args*; CallbackError naming it if it fails."""
     try:
         return await callback[0](*args)
     except Exception as e:

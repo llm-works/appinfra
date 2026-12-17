@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Raw ASGI rate limiting middleware.
-
-Uses the ASGI interface directly (not BaseHTTPMiddleware) to avoid known
-issues with streaming responses and background tasks.
-"""
+"""Rate limiting middleware, on raw ASGI: BaseHTTPMiddleware has issues
+with streaming responses and background tasks."""
 
 import json
 import time
@@ -24,15 +21,8 @@ Scope = dict[str, Any]
 
 
 class RateLimitMiddleware:
-    """ASGI middleware that enforces rate limits on HTTP requests.
-
-    Extracts a key from each request (via the limiter's extract_key method),
-    checks the limiter, and either passes the request through or returns a
-    429 response with Retry-After header.
-
-    Non-HTTP scopes (websocket, lifespan) pass through unconditionally.
-    Exempt paths bypass rate limiting entirely.
-    """
+    """Answer an HTTP request *limiter* denies with 429 and Retry-After;
+    other scopes and *exempt_paths* pass."""
 
     def __init__(
         self,
@@ -42,14 +32,7 @@ class RateLimitMiddleware:
         exempt_paths: Sequence[str] = (),
         cleanup_interval: float = 60.0,
     ) -> None:
-        """Initialize rate limit middleware.
-
-        Args:
-            app: The inner ASGI application.
-            limiter: Rate limiter instance implementing the RateLimiter ABC.
-            exempt_paths: Paths that bypass rate limiting (e.g., ["/health"]).
-            cleanup_interval: Seconds between stale entry cleanup calls.
-        """
+        """Wrap *app*; the limiter is cleaned up every *cleanup_interval* s."""
         self.app = app
         self.limiter = limiter
         self.exempt_paths = frozenset(exempt_paths)

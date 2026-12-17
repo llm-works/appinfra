@@ -18,42 +18,14 @@ TELEMETRY_DEFAULT: dict[str, Any] = {"logs": False}
 
 @dataclass
 class ApiConfig:
-    """
-    HTTP API server configuration.
+    """An HTTP API server's configuration.
 
-    Combines server binding, OpenAPI metadata, subprocess settings, and
-    nested uvicorn/IPC configuration.
-
-    Attributes:
-        host: Bind address (default: "0.0.0.0")
-        port: Bind port (default: 8000); in subprocess mode, 0 lets the OS pick one,
-            which Server.port gives once start_subprocess() returns
-        title: API title for OpenAPI docs (default: "API Server")
-        description: API description for OpenAPI docs
-        version: API version (default: "0.1.0")
-        docs_url: Path of the Swagger UI page, or None to not serve it
-            (default: None). Also controls /docs/oauth2-redirect.
-        redoc_url: Path of the ReDoc page, or None to not serve it
-            (default: None)
-        openapi_url: Path of the OpenAPI schema, or None to not serve it
-            (default: None). The docs pages need it to render.
-        response_timeout: Default response timeout in seconds (default: 60.0).
-            Used when IPC is not configured.
-        log_file: Path for subprocess log isolation (optional).
-            When set, subprocess logs are written to this file and
-            stdout/stderr are redirected.
-        auto_restart: Restart subprocess on crash (default: True)
-        restart_delay: Delay before restart in seconds (default: 1.0)
-        max_restarts: Restarts in a row before giving up; a run that serves
-            starts the count again (default: 5, 0=unlimited)
-        start_timeout: Seconds each run has to serve, else it is stopped and
-            counts as a failure (default: 30.0)
-        uvicorn: Uvicorn server configuration
-        ipc: IPC configuration (None = direct mode, no subprocess)
-        telemetry: FastAPI's native OpenTelemetry options (`tracing`, `metrics`,
-            `logs`, `operation_spans`), over appinfra's default (`logs` off: on
-            opentelemetry-api 1.46 FastAPI's log records fail every request),
-            then FastAPI's
+    port 0 lets the OS pick one, as Server.port gives. A docs_url, redoc_url
+    or openapi_url of None does not serve that page. max_restarts counts
+    restarts in a row, 0 for no limit; a run that serves starts it again.
+    start_timeout is the seconds a run has to serve. ipc None runs no
+    subprocess. telemetry is FastAPI's OpenTelemetry options, over
+    TELEMETRY_DEFAULT.
     """
 
     host: str = "0.0.0.0"

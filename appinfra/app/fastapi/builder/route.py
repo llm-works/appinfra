@@ -20,33 +20,10 @@ P = TypeVar("P", bound="ServerBuilder")
 
 
 class RouteConfigurer(Generic[P]):
-    """
-    Focused builder for route and middleware configuration.
-
-    Follows appinfra configurer pattern:
-    - with_*() methods return self for chaining
-    - done() returns parent builder
-
-    Example:
-        server = (ServerBuilder(lg, "myapi")
-            .routes
-                .with_route("/health", health_handler)
-                .with_route("/api/users", get_users, methods=["GET"])
-                .with_route("/api/users", create_user, methods=["POST"])
-                .with_router(my_router, prefix="/v1")
-                .with_cors(origins=["http://localhost:3000"])
-                .with_middleware(GZipMiddleware, minimum_size=1000)
-                .done()
-            .build())
-    """
+    """ServerBuilder's routes, handlers and middleware; done() returns to it."""
 
     def __init__(self, parent: P) -> None:
-        """
-        Initialize configurer.
-
-        Args:
-            parent: Parent ServerBuilder instance
-        """
+        """Configure *parent*'s routes."""
         self._parent: P = parent
 
     def with_route(
@@ -58,24 +35,7 @@ class RouteConfigurer(Generic[P]):
         tags: list[str] | None = None,
         **kwargs: Any,
     ) -> Self:
-        """
-        Add a route.
-
-        Args:
-            path: URL path (e.g., "/users/{user_id}")
-            handler: Async function to handle requests, or a :class:`Lazy`
-                wrapping a module-level factory that returns one. Wrap in
-                ``Lazy`` when subprocess mode runs under Python 3.14+ (where
-                the ``forkserver`` start method cannot pickle nested
-                closures).
-            methods: HTTP methods (default: ["GET"])
-            response_model: Pydantic model for response serialization
-            tags: OpenAPI tags for documentation grouping
-            **kwargs: Additional FastAPI route kwargs
-
-        Returns:
-            Self for method chaining
-        """
+        """Add a route, as FastAPI's add_api_route(); GET by default."""
         options = {
             "methods": methods or ["GET"],
             "response_model": response_model,
@@ -91,17 +51,7 @@ class RouteConfigurer(Generic[P]):
         prefix: str = "",
         tags: list[str] | None = None,
     ) -> Self:
-        """
-        Include a FastAPI router.
-
-        Args:
-            router: APIRouter instance with routes defined
-            prefix: URL prefix for all routes in router
-            tags: OpenAPI tags for documentation grouping
-
-        Returns:
-            Self for method chaining
-        """
+        """Include an APIRouter; its routes come after with_route()'s."""
         options = {"prefix": prefix, "tags": tags}
         self._parent._steps.append(Step("include_router", (router,), options, ROUTER))
         return self
@@ -111,16 +61,7 @@ class RouteConfigurer(Generic[P]):
         exc_class: type[Exception],
         handler: Callable[..., Any] | Lazy,
     ) -> Self:
-        """
-        Add an exception handler.
-
-        Args:
-            exc_class: Exception class to handle
-            handler: Async function to handle the exception
-
-        Returns:
-            Self for method chaining
-        """
+        """Handle *exc_class* with *handler(request, exc)*."""
         step = Step("add_exception_handler", (exc_class, handler))
         self._parent._steps.append(step)
         return self
@@ -130,16 +71,7 @@ class RouteConfigurer(Generic[P]):
         middleware_class: type[Any] | Lazy,
         **options: Any,
     ) -> Self:
-        """
-        Add middleware.
-
-        Args:
-            middleware_class: Starlette/FastAPI middleware class
-            **options: Options passed to middleware constructor
-
-        Returns:
-            Self for method chaining
-        """
+        """Add middleware, outside CORS and inside the rate limiters."""
         step = Step("add_middleware", (middleware_class,), options, MIDDLEWARE)
         self._parent._steps.append(step)
         return self
@@ -151,18 +83,8 @@ class RouteConfigurer(Generic[P]):
         allow_methods: list[str] | None = None,
         allow_headers: list[str] | None = None,
     ) -> Self:
-        """
-        Configure CORS, replacing an earlier with_cors().
-
-        Args:
-            origins: Allowed origins (e.g., ["http://localhost:3000", "*"])
-            allow_credentials: Allow cookies/auth headers
-            allow_methods: Allowed HTTP methods (default: ["*"])
-            allow_headers: Allowed request headers (default: ["*"])
-
-        Returns:
-            Self for method chaining
-        """
+        """Allow *origins* by CORS, any method and header by default; replaces
+        an earlier with_cors()."""
         from starlette.middleware.cors import CORSMiddleware
 
         options = {
@@ -177,10 +99,5 @@ class RouteConfigurer(Generic[P]):
         return self
 
     def done(self) -> P:
-        """
-        Finish route configuration and return to parent builder.
-
-        Returns:
-            Parent ServerBuilder instance for continued chaining
-        """
+        """Return to the ServerBuilder."""
         return self._parent

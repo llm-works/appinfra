@@ -46,16 +46,12 @@ class Serial:
 
 
 class Inbox:
-    """The requests of a FastAPI server's subprocess, each under a key.
+    """The subprocess's requests, each under a key: server.inbox.
 
-    Made by the Server, as server.inbox; not built directly. Take requests
-    on one thread; reply() and fail() from any thread but an event loop's,
-    never waiting for a client. A route's submit() takes one
-    reply; its stream() takes values up to the final one, those its client
-    has no room for yet kept here and sent by recv() or flush(). A request
-    ends with its final reply, its failure, its route giving up on it, or the
-    end of the subprocess run that sent it. recv(), reply(), fail() and
-    flush() raise RuntimeError on an event loop's thread.
+    Take them on one thread; reply() and fail() from any thread but an event
+    loop's, never waiting: a stream value its client has no room for is kept
+    here, and sent by recv() or flush(). A request ends with its final reply,
+    its failure, its route giving up, or the end of the run that sent it.
 
     Example:
         for key, request in server.inbox:
@@ -127,24 +123,16 @@ class Inbox:
                 return
 
     def reply(self, key: Hashable, value: Any, *, final: bool = True) -> bool:
-        """Reply *value* to the request of *key*; final=False for a stream
-        value with more to follow. False, nothing sent, if the request has
-        ended. A reply crossing its route's give-up returns True: recv()
-        takes the give-up.
-
-        Raises:
-            Exception: As pickle.dumps() and pickle.loads(), for a stream
-                value, which must pickle on its own, no Chan in it; the
-                stream goes on.
-        """
+        """Reply *value* to the request of *key*, final=False for a stream
+        value with more to come; False if the request has ended. A stream
+        value that does not pickle on its own raises, and the stream goes on."""
         _refuse_on_a_loop("reply")
         with self._lock:
             return self._reply(key, value, final)
 
     def fail(self, key: Hashable, error: Exception) -> bool:
-        """End the request of *key* with *error*, raised in its route; False
-        if it has ended. A stream whose *error* does not pickle ends without
-        it, its route raising ClosedError."""
+        """Raise *error* in the route of *key*; False if it has ended. An
+        *error* that does not pickle ends a stream with ClosedError instead."""
         _refuse_on_a_loop("fail")
         with self._lock:
             try:
@@ -163,13 +151,11 @@ class Inbox:
             return bool(self._kept)
 
     def close(self) -> None:
-        """Take no more requests; recv() ends once those sent are taken. Those
-        taken can still be replied to: flush() sends what is kept for them."""
+        """Take no more requests; recv() ends once those sent are taken."""
         self._requests.close()
 
     def _end_run(self, run: Run) -> None:
-        """End the requests of subprocess run *run*, which ended, and of the
-        runs before it: no route waits for them. A later run's stay."""
+        """End the requests of *run*, which ended, and of the runs before it."""
         with self._lock:
             if self._ended is None or run > self._ended:
                 self._ended = run
@@ -215,9 +201,8 @@ class Inbox:
         return True
 
     def _take(self, item: Request | GaveUp) -> Hashable:
-        """Register a request under its key and return the key; _SKIPPED for
-        a give-up, a request of a run that ended, or one refused for having
-        no key."""
+        """The key *item* is kept under; _SKIPPED for a give-up, a wake, or a
+        request ended or refused."""
         if item is _WAKE:
             with self._lock:
                 self._woken = False
@@ -243,16 +228,14 @@ class Inbox:
             return key
 
     def _wake(self) -> None:
-        """Wake a recv() waiting with nothing kept, once until it takes the
-        wake; a full requests Chan wakes it anyway, and a closed one has no
-        recv() left to wake."""
+        """Wake a recv() waiting with nothing kept; once, until it is taken."""
+        # A full requests Chan wakes it anyway; a closed one has no recv() left
         with contextlib.suppress(ClosedError, TimeoutError):
             self._requests.send(_WAKE, timeout=0)
             self._woken = True
 
     def _give_up(self, run: Run, ident: int) -> None:
-        """Forget submit() *ident* of *run*, whose route waits for its reply
-        no more."""
+        """Forget submit() *ident* of *run*, whose route gave up on it."""
         with self._lock:
             for key, (call, _) in self._calls.items():
                 if call == ident and self._run_of[key] == run:
@@ -274,8 +257,7 @@ class Inbox:
         reply.close()
 
     def _send(self, key: Hashable, value: Any, final: bool) -> bool:
-        """Send a stream value without waiting; False if there is no room.
-        ClosedError once the route closed the stream."""
+        """Send a stream value without waiting; False if there is no room."""
         stream = self._streams[key]
         last = value if isinstance(value, Failure) else Final(value)
         try:

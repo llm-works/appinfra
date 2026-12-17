@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The FastAPI subprocess's side of its IPC: requests to the parent, which
-server.inbox takes, each with where its reply goes."""
+"""The subprocess's side of its IPC: requests to the parent's server.inbox."""
 
 from __future__ import annotations
 
@@ -40,25 +39,20 @@ class Failure:
 
 @dataclass(frozen=True, slots=True)
 class Final:
-    """A stream's last value: a stream closed without one, or a Failure, ended
-    before it was done."""
+    """A stream's last value; a stream closed without one ended early."""
 
     value: Any
 
 
 def requests_chan(config: IPCConfig) -> Chan[Any]:
-    """A server's requests Chan: room for as many requests as the subprocess
-    lets be in flight, a GaveUp for each, and the inbox's one wake."""
+    """A server's requests Chan: room for max_pending requests, a GaveUp for
+    each, and the inbox's one wake."""
     return Chan(2 * config.max_pending + 1)
 
 
 class IPCChannel:
-    """Request/reply from the FastAPI subprocess's routes to the parent.
-
-    Example:
-        async def work(data: str, request: Request):
-            return await request.app.state.ipc_channel.submit(data, timeout=60.0)
-    """
+    """Request/reply from the subprocess's routes to the parent, on
+    request.app.state.ipc_channel."""
 
     def __init__(self, requests: Chan[Any], config: IPCConfig, run: Run) -> None:
         self._requests = requests
@@ -82,8 +76,8 @@ class IPCChannel:
         }
 
     async def submit(self, request: Any, timeout: float | None = None) -> Any:
-        """Send *request* to the parent and return its reply; *timeout*
-        (default: the configured response timeout) bounds the whole exchange.
+        """Send *request* to the parent and return its reply, within *timeout*
+        (default: the configured one).
 
         Raises:
             RuntimeError: If max_pending requests are in flight already.
@@ -109,17 +103,10 @@ class IPCChannel:
     async def stream(
         self, request: Any, timeout: float | None = None
     ) -> AsyncIterator[Any]:
-        """Send *request* to the parent and yield the values it replies with,
-        up to its final one; *timeout* bounds the send and each value. Close
-        it as the response ends: IPCStreamingResponse does.
-
-        Raises:
-            RuntimeError: If max_pending requests are in flight already.
-            TimeoutError: If a value did not come in time.
-            ClosedError: If the parent closed its requests, or ended the
-                stream before its final value.
-            Exception: What the parent failed the request with.
-        """
+        """Send *request* to the parent and yield its values up to the final
+        one, each within *timeout*; close it as the response ends, as
+        IPCStreamingResponse does. Raises as submit(), and ClosedError for a
+        stream ended before its final value."""
         reply: Chan[Any] = Chan(self._config.reply_capacity)
         self._admit()
         try:
@@ -151,8 +138,7 @@ class IPCChannel:
         self._pending_count += 1
 
     async def _give_up(self, ident: int) -> None:
-        """Tell the parent submit() *ident* waits no more; dropped if the
-        requests Chan is full or closed."""
+        """Tell the parent submit() *ident* waits no more, if there is room."""
         with contextlib.suppress(ClosedError, TimeoutError):
             gave_up: GaveUp = (self._run, ident)
             await self._requests.asend(gave_up, timeout=0)

@@ -18,8 +18,4 @@ class StartTimeoutError(StartError, TimeoutError):
 
 
 class ConfigError(Exception):
-    """Error raised for invalid server configuration.
-
-    This exception is raised at build time when the server configuration
-    is invalid or contains conflicting settings.
-    """
+    """A server configuration that cannot run."""
