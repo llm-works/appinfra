@@ -164,8 +164,9 @@ class ServerBuilder:
         name: str | None = None,
     ) -> Self:
         """Await *callback(request, response)* after each request; it returns
-        the response to send. Costs each request a task; to only see
-        responses, use with_on_response_sent()."""
+        the response to send. A body the route read is readable there only
+        if a request callback read it first. Costs each request a task; to
+        only see responses, use with_on_response_sent()."""
         self._steps.append(Step("response", (callback, name)))
         return self
 

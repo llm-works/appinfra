@@ -384,8 +384,9 @@ A `with_on_response` callback can change or replace the response, which costs ea
 and a channel the body passes through: a few times the cost of a plain FastAPI route. To only look
 at responses, use `with_on_response_sent`.
 
-A body a `with_on_request` callback reads (`request.body()`, `.json()`, `.stream()`) is replayed
-to the route, which can read it again.
+A body a `with_on_request` callback reads with `request.body()` or `.json()` is replayed to the
+route, which can read it again. A `with_on_response` callback can read a body the route read only
+if a request callback read it first.
 
 #### Execution Order
 

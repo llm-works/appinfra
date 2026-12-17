@@ -137,7 +137,10 @@ async def _response(reader: asyncio.StreamReader) -> bool:
     head = (await reader.readuntil(b"\r\n\r\n")).lower()
     if b"transfer-encoding: chunked" in head:
         while True:
-            size = int((await reader.readline()).split(b";")[0], 16)
+            line = await reader.readline()
+            if not line.endswith(b"\n"):  # readline() returns what it has at EOF
+                raise asyncio.IncompleteReadError(line, None)
+            size = int(line.split(b";")[0], 16)
             await reader.readexactly(size + 2)  # its data and CRLF
             if size == 0:
                 break
