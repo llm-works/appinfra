@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """build_app(): ServerBuilder's recorded steps replayed on a real FastAPI
-app, driven in this process through httpx's ASGI transport."""
+app, driven in this process through httpx2's ASGI transport."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2
 import pytest
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -69,9 +69,9 @@ def _built(builder: ServerBuilder, ipc: Any = None, lg: Any = None) -> FastAPI:
     return build_app(builder._api, builder._steps, child)
 
 
-async def _get(app: FastAPI, path: str) -> httpx.Response:
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+async def _get(app: FastAPI, path: str) -> httpx2.Response:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://t") as client:
         return await client.get(path)
 
 
