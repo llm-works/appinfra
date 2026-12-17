@@ -414,14 +414,17 @@ class TestRequestCallbacks:
         assert lg.error.call_args.kwargs["extra"]["exception"] is error
 
     @pytest.mark.asyncio
-    async def test_a_response_callback_returning_none_is_refused(self):
+    async def test_a_response_callback_returning_none_is_refused_and_logged(self):
         async def forgets(request: Any, response: Any) -> None:
             return None
 
+        lg = MagicMock()
         builder = _builder().with_on_response(forgets).routes.with_route("/x", _ok)
 
         with pytest.raises(CallbackError, match="returned None"):
-            await _get(_built(builder.done()), "/x")
+            await _get(_built(builder.done(), lg=lg), "/x")
+        extra = lg.error.call_args.kwargs["extra"]
+        assert (extra["kind"], extra["callback"]) == ("Response", "forgets")
 
 
 class TestTelemetry:

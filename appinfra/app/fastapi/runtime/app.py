@@ -200,10 +200,8 @@ def _add_callbacks(app: FastAPI, hooks: Hooks, lg: Logger | None) -> None:
         for callback in responses:
             response = await _call(callback, "Response", lg, request, response)
             if response is None:
-                raise CallbackError(
-                    f"Response callback '{_name(callback)}' returned None "
-                    "(must return Response)"
-                )
+                why = "returned None (must return Response)"
+                raise _failed(callback, "Response", lg, ValueError(why), why)
         return response
 
     app.middleware("http")(callbacks)
@@ -220,13 +218,20 @@ async def _call(
     try:
         return await callback[0](*args)
     except Exception as e:
-        name = _name(callback)
-        if lg is not None:  # uvicorn's own report of it reaches no appinfra log
-            lg.error(
-                "callback failed",
-                extra={"kind": kind, "callback": name, "exception": e},
-            )
-        raise CallbackError(f"{kind} callback '{name}' failed") from e
+        raise _failed(callback, kind, lg, e, "failed") from e
+
+
+def _failed(
+    callback: tuple[Any, ...], kind: str, lg: Logger | None, error: Exception, why: str
+) -> CallbackError:
+    """The CallbackError for *callback*, which *why*; *error* is logged to *lg*."""
+    name = _name(callback)
+    if lg is not None:  # uvicorn's own report of it reaches no appinfra log
+        lg.error(
+            "callback failed",
+            extra={"kind": kind, "callback": name, "exception": error},
+        )
+    return CallbackError(f"{kind} callback '{name}' {why}")
 
 
 def _name(callback: tuple[Any, ...]) -> str:
