@@ -530,7 +530,8 @@ async def run_hooks(hooks: list[Callable[[Any], Any]], item: Any) -> Any:
   the cancel is raised at the task's next await. A task that returns before one ends stopped
 - any other cancel, of the task's own asyncio code (`asyncio.timeout()`, a `TaskGroup`), is raised
   by the call once *fn* has ended, its outcome dropped: the scope that asked for it sees its own
-  cancel, and `asyncio.timeout()` raises `TimeoutError`
+  cancel, and `asyncio.timeout()` raises `TimeoutError`. With a stop that came too, the call
+  raises all the same, and the stop's cancel, still counted, goes past the scope
 - `kill()` interrupts no plain function: its task is declared lost the config's `kill_timeout`
   later if *fn* has not returned (see [The Task handle](#the-task-handle)). The runtime's shutdown
   does not wait for it: *fn* is left to run on its thread

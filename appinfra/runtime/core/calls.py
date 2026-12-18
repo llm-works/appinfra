@@ -251,7 +251,7 @@ async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) ->
     done = begin()
     # Seen as it lands, not by the cancelling count: a cancel asked for
     # before the call, and delivered in it, leaves the count as it was
-    cancelled = stopped = False
+    cancelled = ordinary = False
     while not done.done():
         # A future of this wait's own: a cancel of this task ends the wait
         # alone, and neither *done*'s error nor its cancel is raised here
@@ -264,22 +264,23 @@ async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) ->
                 done.add_done_callback(_read)  # it ends with no one waiting
                 raise
             cancelled = True
-            # As the task wakes with it, not as the call ends: a stop is set
-            # before its cancel is sent, and an @uninterrupted task's sends
-            # none. One set between another cancel and this wake is taken
-            # for that cancel's
-            stopped = stopped or stop.is_set()
-    return _ended(task, done, cancelled, stopped)
+            # Told as the task wakes with it: a stop is set before its cancel
+            # is sent, and an @uninterrupted task's sends none. A cancel that
+            # wakes it after the stop is set, even one sent before, is taken
+            # for the stop's
+            ordinary = ordinary or not stop.is_set()
+    return _ended(task, done, cancelled, ordinary)
 
 
 def _ended(
-    task: asyncio.Task[Any], done: asyncio.Future[Any], cancelled: bool, stopped: bool
+    task: asyncio.Task[Any], done: asyncio.Future[Any], cancelled: bool, ordinary: bool
 ) -> Any:
     """The outcome of an ended call, or the cancel that came in it."""
-    if cancelled and not stopped:
+    if ordinary:
         _read(done)
         # Its asyncio code's own, asyncio.timeout()'s say: raised as it would
-        # have been at the wait, so the scope that asked for it can tell it
+        # have been at the wait, so the scope that asked for it can tell it,
+        # a stop's that came too still counted
         raise asyncio.CancelledError
     if cancelled:
         # The runtime's stop: the outcome is the step's, the cancel asked for

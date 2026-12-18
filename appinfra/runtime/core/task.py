@@ -182,7 +182,7 @@ class TaskContext:
         to its end through a cancel. A stop that came meanwhile is raised at
         this task's next await, after *fn*'s outcome is returned; any other
         cancel, asyncio.timeout()'s say, is raised by the call once *fn* has
-        ended.
+        ended, a stop that came too or not.
 
         Raises:
             TypeError: If *fn* is an async generator function.

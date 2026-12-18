@@ -296,6 +296,44 @@ def test_a_timeout_before_a_stop_with_no_cancel_is_raised_by_the_call(
     assert handles[0].wait(DUE) == ["timed out"]
 
 
+def test_a_timeout_then_a_stop_in_one_call_is_raised_by_the_call(rt: Runtime) -> None:
+    """Both kinds of cancel reach the call: the timeout's is raised by the
+    call, not after its value; the stop's leaves the task stopped."""
+    handles: list[Task] = []
+    spawned = threading.Event()
+    seen: list[str] = []
+
+    async def outer() -> None:
+        loop = asyncio.get_running_loop()
+        landed = threading.Event()
+        try:
+            async with asyncio.timeout(None) as timeout:
+
+                def expire() -> None:
+                    timeout.reschedule(loop.time())  # its _on_timeout, queued now
+                    # A hop after the task's wakeup, as in the test above
+                    loop.call_soon(loop.call_soon, landed.set)
+
+                def inner() -> None:
+                    loop.call_soon_threadsafe(expire)
+                    assert landed.wait(DUE) and spawned.wait(DUE)
+                    # Its cancel, queued before this call's outcome
+                    handles[0].cancel()
+
+                await this_task().call(inner)
+                seen.append("returned")
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            seen.append("cancelled")
+            raise
+
+    handles.append(rt.spawn(outer))
+    spawned.set()
+    with pytest.raises(StoppedError):
+        handles[0].wait(DUE)
+    assert seen == ["cancelled"]
+
+
 def test_a_kill_loses_the_task_while_its_sync_call_runs(
     rt_quick_kill: Runtime,
 ) -> None:
