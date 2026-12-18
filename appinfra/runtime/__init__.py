@@ -27,6 +27,7 @@ from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
 from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
+from .core.calls import CLOSING as LOOP_CLOSING
 from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
@@ -73,6 +74,7 @@ __all__ = [
     "Group",
     "Latest",
     "Lazy",
+    "LOOP_CLOSING",
     "Pool",
     "Promise",
     "ProcessConfig",

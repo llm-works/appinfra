@@ -104,7 +104,8 @@ it). The manager runs, as one task:
    error. A run that was stopped ends the task stopped, of either kind, whatever it returned
 3. `finalize()`: once `setup()` has returned, after `run()` however it ended, or in its place if
    the service was stopped before it began. A raise from it is logged as a warning, and the run's
-   outcome stands
+   outcome stands. It is not called once the runtime closes while `run()` runs, a `run()` that
+   ignored its stop and was lost: that is logged as a warning instead
 
 The stop reaches each kind in its own way:
 

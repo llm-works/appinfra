@@ -13,7 +13,14 @@ import functools
 from collections.abc import Callable, Iterator
 from typing import Any
 
-from ..runtime import Chan, ChanClosedError, StoppedError, sync_lane, this_task
+from ..runtime import (
+    LOOP_CLOSING,
+    Chan,
+    ChanClosedError,
+    StoppedError,
+    sync_lane,
+    this_task,
+)
 from .base import Service
 from .errors import SetupError
 from .messages import Message, Readiness, Ready, Started, Stopped
@@ -40,7 +47,8 @@ async def run_on_sync_lane(
     """run(), for a sync service: its steps in one context, as one plain
     function's; on a Scheduler, it holds a sync slot."""
     context = contextvars.copy_context()
-    # Entered by one step at a time: a call waits for its step to end
+    # Entered by one step at a time: a call waits for its step to end, but on
+    # the loop's closing, after which run() calls no step
     return await run(
         service, ready, inbox, lambda step: functools.partial(context.run, step)
     )
@@ -58,14 +66,32 @@ async def run(
     try:
         with _setting_up(service):
             await me.call(steps(service.setup))
+        closing = False
         try:
             _started(service)
             return await me.call(steps(service.run))
+        except asyncio.CancelledError as e:
+            closing = e.args == (LOOP_CLOSING,)
+            raise
         finally:
-            with _finalizing(service):
-                await me.call(steps(service.finalize), uninterrupted=True)
+            await _finalize(service, steps, closing)
     finally:
         _tell_if_stopped(service, inbox)
+
+
+async def _finalize(service: Service, steps: Steps, closing: bool) -> None:
+    """Call finalize(), unless the runtime's loop is *closing*."""
+    if closing:
+        # Its run() may still be running, and the loop's last wait has no
+        # bound: a finalize() now could hold it for good
+        extra = {"service": service.name}
+        service.lg.warning(
+            "finalize skipped: the runtime closed while run() was running",
+            extra=extra,
+        )
+        return
+    with _finalizing(service):
+        await this_task().call(steps(service.finalize), uninterrupted=True)
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:

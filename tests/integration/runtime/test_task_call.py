@@ -106,7 +106,12 @@ def test_a_sync_function_runs_on_a_thread_as_the_calling_task(rt: Runtime) -> No
     assert rt.spawn(outer).wait(DUE) is True
 
 
-def test_an_idle_call_thread_takes_the_next_call(rt: Runtime) -> None:
+def test_an_idle_call_thread_takes_the_next_call(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # None idle but the first call's: other tests leave idle threads behind
+    monkeypatch.setattr(calls, "_threads", calls._Threads(DUE))
+
     async def outer() -> bool:
         me = this_task()
         first = await me.call(threading.get_ident)

@@ -7,7 +7,9 @@ finalize(), and its readiness."""
 from __future__ import annotations
 
 import contextvars
+import threading
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -18,11 +20,13 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     StoppedError,
+    Target,
     TaskKind,
     TaskState,
 )
 from appinfra.service import Config, NotReadyError, Service, Services, SetupError
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 from tests.helpers.service import DUE, AsyncProbe, Probe, Ticks
 
 
@@ -148,6 +152,48 @@ def test_a_sync_service_s_steps_share_one_context(
     services: Services, lg: Logger
 ) -> None:
     assert services.spawn(_SetsUp(lg)).wait(DUE) == "yes"
+
+
+class _Deaf(Service):
+    """A run() that ignores its stop; a finalize() that says it ran."""
+
+    def __init__(self, lg: Logger, release: threading.Event) -> None:
+        self._lg, self._release = lg, release
+        self.running, self.finalized = threading.Event(), False
+
+    @property
+    def name(self) -> str:
+        return "deaf"
+
+    def run(self) -> None:
+        self.running.set()
+        self._release.wait()
+
+    def finalize(self) -> None:
+        self.finalized = True
+
+
+def test_a_run_the_runtime_closes_under_skips_its_finalize() -> None:
+    """Lost, its run() still running as the loop closes: finalize() is not
+    called beside it, and the log says so."""
+    lg = MagicMock(spec=Logger)
+    release = threading.Event()
+    deaf = _Deaf(lg, release)
+    rt = Runtime(quiet_lg(), local_config(kill_timeout=0))
+    rt.start()
+    try:
+        services = Services.start(rt, Config(target=Target.LOCAL, stop_timeout=0.01))
+        services.spawn(deaf)
+        assert deaf.running.wait(DUE)
+        assert services.cancel().join(DUE)
+        rt.shutdown(timeout=DUE)
+    finally:
+        release.set()
+        rt.shutdown(timeout=DUE)
+    assert not deaf.finalized
+    logged = [c.args[0] for c in lg.warning.call_args_list]
+    assert "finalize failed" not in logged
+    assert "finalize skipped: the runtime closed while run() was running" in logged
 
 
 def test_an_async_service_runs_on_the_loop(services: Services, lg: Logger) -> None:

@@ -86,3 +86,20 @@ async def in_plain_call(up: Chan[int]) -> None:
 async def in_held_call(up: Chan[int]) -> None:
     """Park in a call of a plain function, on the thread its task holds."""
     await this_task().call(parked_sync, up)
+
+
+@sync_lane
+async def held_parked(up: Chan[int]) -> None:
+    """Park on the event loop, in no call, holding a thread for its calls."""
+    await parked_async(up)
+
+
+async def until_stopped(up: Chan[int]) -> None:
+    """Park on the event loop until its task's stop: a cancel does not end it."""
+    _running(up)
+    await this_task().stop.stopped()
+
+
+async def in_uninterrupted_call(up: Chan[int]) -> None:
+    """Park in a call of an async function run to its end through a cancel."""
+    await this_task().call(until_stopped, up, uninterrupted=True)

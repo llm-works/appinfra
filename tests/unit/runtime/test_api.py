@@ -43,6 +43,7 @@ def test_the_runtime_exports_its_api() -> None:
         "Group",
         "Latest",
         "Lazy",
+        "LOOP_CLOSING",
         "NotRunningError",
         "Pool",
         "Promise",

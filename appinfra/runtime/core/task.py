@@ -163,16 +163,16 @@ class TaskContext:
         fn: Callable[[*Ts], Awaitable[T]],
         *args: *Ts,
         uninterrupted: bool = False,
-    ) -> Awaitable[T]: ...
+    ) -> Coroutine[Any, Any, T]: ...
 
     @overload
     def call(
         self, fn: Callable[[*Ts], T], *args: *Ts, uninterrupted: bool = False
-    ) -> Awaitable[T]: ...
+    ) -> Coroutine[Any, Any, T]: ...
 
     def call(
         self, fn: Callable[[*Ts], Any], *args: *Ts, uninterrupted: bool = False
-    ) -> Awaitable[Any]:
+    ) -> Coroutine[Any, Any, Any]:
         """Call *fn*(*args*) as part of this task: awaited from its loop, it
         gives what *fn* returns.
 

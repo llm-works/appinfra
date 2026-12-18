@@ -14,7 +14,7 @@ import functools
 import os
 import queue
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from ..chan.stop import StopSignal
@@ -181,7 +181,7 @@ def call(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     uninterrupted: bool,
-) -> Awaitable[Any]:
+) -> Coroutine[Any, Any, Any]:
     """TaskContext.call() for task *task_id*, whose stop is *stop*: what the
     task awaits for the call."""
     # No coroutine of the runtime's stays between the task and a call it
@@ -189,7 +189,7 @@ def call(
     if _async_callable(fn):
         _check_has_result(fn)
         if not (uninterrupted or is_uninterrupted(fn)):
-            own: Awaitable[Any] = fn(*args)  # the call's own coroutine
+            own: Coroutine[Any, Any, Any] = fn(*args)  # the call's own
             return own
         return _to_end(functools.partial(_begun, fn, args), stop)
     return _to_end(functools.partial(_handed, task_id, fn, args), stop)

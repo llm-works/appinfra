@@ -796,8 +796,10 @@ a child process logs. Each task adds this, and no more, for as long as it runs:
 | Task | Threads | Coroutines on the event loop |
 |------|---------|------------------------------|
 | an async task | none | its own: its function's, and those of what it awaits |
+| an async task marked [`@sync_lane`](#policy) | one, held while it runs; its plain calls run there | as an async task |
 | a sync task | one, its own | none |
 | an async task, in a [call](#calling-either-kind) of an async function | none | its own, and the called function's |
+| the same, the call `uninterrupted` | none | its own, the called function's, and one that waits for it, which runs as an asyncio task of its own |
 | an async task, in a call of a plain function | one, the call's | its own, and one that waits for the call |
 | a task with `Target.ISOLATED`, or on a `Scheduler`'s process workers | none: it runs in its child | none |
 
@@ -1748,6 +1750,7 @@ turns on the scheduler's decisions alone.
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
 | `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` a sync slot |
+| `LOOP_CLOSING` | the message of the cancel a runtime's loop gives each task left as it closes (`CancelledError.args`): after it, a task calls nothing it would wait for, as the loop's last wait has no bound |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |

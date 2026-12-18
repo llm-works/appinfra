@@ -82,6 +82,27 @@ KINDS = {
         each_coroutine=("in_held_call", "_to_end"),
         each_task=1,
     ),
+    # A @sync_lane task holds its thread while it runs, in a call or not
+    "held-task": Runs(
+        (IO, LOOP),
+        each_thread=(CALL,),
+        each_coroutine=("held_parked", "parked_async", "Event.wait"),
+        each_task=1,
+    ),
+    # A call run to its end through a cancel: a task of its own, and the one
+    # coroutine that waits for it; the stop's wait is the called function's
+    "uninterrupted-call": Runs(
+        (IO, LOOP),
+        each_coroutine=(
+            "in_uninterrupted_call",
+            "_to_end",
+            "until_stopped",
+            "StopSignal.stopped",
+            "Latest.awaited",
+            "apark",
+        ),
+        each_task=2,
+    ),
     "async-service": Runs(
         (IO, LOOP, "task-services"),
         each_coroutine=("run", "Logging.run", "Event.wait"),

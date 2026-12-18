@@ -147,6 +147,8 @@ def _units(kind: str, rt: Runtime, lg: Logger) -> Units:
         "async-call": jobs.in_async_call,
         "plain-call": jobs.in_plain_call,
         "held-call": jobs.in_held_call,
+        "held-task": jobs.held_parked,
+        "uninterrupted-call": jobs.in_uninterrupted_call,
     }
     if kind in local:
         return TaskUnits(rt, local[kind], Target.LOCAL)
@@ -168,6 +170,8 @@ _ON_LOOP = frozenset(
         "async-call",
         "plain-call",
         "held-call",
+        "held-task",
+        "uninterrupted-call",
         "async-service",
         "sync-service",
     }
