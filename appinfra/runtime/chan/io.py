@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""rt-io: one thread that serves a process's runtime communication.
+"""An I/O thread of the runtime: framed connections (Conn), descriptors
+watched until readable, and timers, served on one thread.
 
-It serves framed connections (Conn), descriptors watched until readable, and
-timers. Callbacks run on the thread and must not block; any thread may send,
-close and set timers. Internal."""
+A process has two: rt-io, which serves its runtime's links, and the log
+thread, which reads its children's log sockets. Callbacks run on the thread
+and must not block; any thread may send, close and set timers. Internal."""
 
 from __future__ import annotations
 
@@ -123,7 +124,7 @@ class Watch:
 
 
 class IO:
-    """The rt-io thread: its connections, watches, timers and handed-in
+    """An I/O thread: its connections, watches, timers and handed-in
     callbacks. start() it before use."""
 
     def __init__(self, lg: Logger, *, name: str = THREAD_NAME) -> None:
@@ -160,8 +161,15 @@ class IO:
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
-        """Start the thread."""
-        self._thread.start()
+        """Start the thread; one that cannot start leaves nothing open."""
+        try:
+            self._thread.start()
+        except BaseException:
+            self._ended = True  # call_soon() drops
+            self._selector.close()
+            for end in (self._wake_r, self._wake_w):
+                end.close()
+            raise
 
     def stop(self, timeout: float = 5.0) -> None:
         """End the thread, closing every connection; wait *timeout* seconds at most."""
@@ -210,13 +218,21 @@ class IO:
             heapq.heapify(self._timers)
             self._compact_at = max(_COMPACT_MIN, 2 * len(self._timers))
 
-    def open(self, sock: socket.socket, on_frame: OnFrame, on_close: OnClose) -> Conn:
-        """Serve *sock*: each frame goes to *on_frame* and its end, once, to
-        *on_close*; ClosedError if stop() was called."""
+    def open(
+        self,
+        sock: socket.socket,
+        on_frame: OnFrame,
+        on_close: OnClose,
+        *,
+        buffer: int = _BUFFER,
+    ) -> Conn:
+        """Serve *sock*, asking for socket buffers of *buffer* bytes: each
+        frame goes to *on_frame* and its end, once, to *on_close*; ClosedError
+        if stop() was called."""
         with self._lock:
             if self._stopped:
                 raise ClosedError(f"{self.name} stopped")
-            conn = Conn(self, self._lg, sock, on_frame, on_close)
+            conn = Conn(self, self._lg, sock, on_frame, on_close, buffer)
             self._pending.add(conn)
             self.call_soon(lambda: self._register(conn))
         return conn
@@ -281,7 +297,7 @@ class IO:
 
     def _run(self) -> None:
         """Thread: serve ready sockets, calls and due timers until stopped."""
-        serves_io()
+        serves_io(rt_io=self.name == THREAD_NAME)
         try:
             while not self._stopping:
                 ready = self._selector.select(self._timeout())
@@ -406,10 +422,12 @@ class Conn:
         sock: socket.socket,
         on_frame: OnFrame,
         on_close: OnClose,
+        buffer: int,
     ) -> None:
-        """*sock* made non-blocking, its buffers asked for; for IO.open()."""
+        """*sock* made non-blocking, its buffers of *buffer* bytes asked for;
+        for IO.open()."""
         sock.setblocking(False)
-        _tune(sock)
+        tune(sock, buffer)
         self._io, self._lg, self._sock = io, lg, sock
         self._on_frame, self._on_close = on_frame, on_close
         # Guards _state, _buffered, _written, _flushing and _writing; senders
@@ -626,8 +644,8 @@ def _wake_pair() -> tuple[socket.socket, socket.socket]:
     return ends
 
 
-def _tune(sock: socket.socket) -> None:
-    """Ask for socket buffers of _BUFFER bytes; the kernel may give less."""
+def tune(sock: socket.socket, buffer: int) -> None:
+    """Ask for socket buffers of *buffer* bytes; the kernel may give less."""
     for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
         with contextlib.suppress(OSError):  # kept at the kernel's default
-            sock.setsockopt(socket.SOL_SOCKET, option, _BUFFER)
+            sock.setsockopt(socket.SOL_SOCKET, option, buffer)

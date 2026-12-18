@@ -137,7 +137,8 @@ if __name__ == "__main__":
   without bound. The task ends once the child's records are handled, those it wrote before a
   kill too. A record the child logs after its task has ended, from an `atexit` handler say, is
   dropped. One the child's I/O thread logs, which must not wait, goes to the log thread over the
-  child's link instead: it may be handled after the task's end
+  child's link instead: it may be handled after the task's end. At shutdown, the records of a
+  child whose task has not ended by then, which the log thread has not read, are dropped
 - `this_task().spawn()` in the child runs a `LOCAL` task there, as a thread or async task, on a
   runtime of the child's own, made on the first spawn. One with no target is the runtime's
   `default_target`, in the child as in the main process. Each child process numbers its tasks in a

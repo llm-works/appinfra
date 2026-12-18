@@ -110,6 +110,8 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
+  records, refuses the runtime's blocking calls with `RuntimeError`, as on the I/O thread.
 - A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
   process keeps what its route has not read.
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their

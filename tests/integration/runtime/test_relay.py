@@ -13,16 +13,22 @@ import socket
 import struct
 import threading
 from collections.abc import Iterator
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime.chan.io import framed
+from appinfra.runtime import relay as relay_module
+from appinfra.runtime.chan import waiter
+from appinfra.runtime.chan.io import IO, framed
 from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.lg import quiet_lg
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
+
+# The buffer the relay asks for on a log socket, in bytes
+BUFFER = 16 << 10
 
 
 def payload(message: str) -> bytes:
@@ -87,7 +93,7 @@ class TestWatch:
     ) -> None:
         here, child = socket.socketpair()
         ended = Ended(keeps)
-        relay.watch(here, ended)
+        relay.watch(here, BUFFER, ended)
         with child:
             for i in range(3):
                 child.sendall(framed(payload(f"r{i}")))
@@ -105,7 +111,7 @@ class TestWatch:
         here, child = socket.socketpair()
         ended = Ended(keeps)
         try:
-            relay.watch(here, ended)
+            relay.watch(here, BUFFER, ended)
             with child:
                 for i in range(3):
                     child.sendall(framed(payload(f"r{i}")))
@@ -128,7 +134,7 @@ class TestWatch:
         here, child = socket.socketpair()
         ended = Ended(keeps)
         try:
-            relay.watch(here, ended)
+            relay.watch(here, BUFFER, ended)
             child.sendall(framed(payload("first")))
             assert keeps.entered.wait(DUE)
             child.setblocking(False)
@@ -147,7 +153,7 @@ class TestWatch:
     ) -> None:
         here, child = socket.socketpair()
         ended = Ended(keeps)
-        relay.watch(here, ended)
+        relay.watch(here, BUFFER, ended)
         with child:
             child.sendall(framed(payload("r0")))
             child.sendall(struct.pack("!I", 0xFFFFFFFF))
@@ -163,7 +169,7 @@ class TestWatch:
     ) -> None:
         here, child = socket.socketpair()
         ended = Ended(keeps)
-        relay.watch(here, ended)
+        relay.watch(here, BUFFER, ended)
         with child:
             child.sendall(framed(b"not a pickle"))
             child.sendall(framed(payload("r1")))
@@ -191,7 +197,7 @@ class TestSystemChan:
     def test_a_posted_record_is_handled(self, relay: ThreadRelay, keeps: Keeps) -> None:
         here, child = socket.socketpair()
         ended = Ended(keeps)
-        relay.watch(here, ended)  # the thread starts with the first watch
+        relay.watch(here, BUFFER, ended)  # the thread starts with the first watch
         relay.system.post(payload("posted"))
         child.close()
         assert ended.done.wait(DUE)
@@ -209,7 +215,7 @@ class TestClose:
         here, child = socket.socketpair()
         ended = Ended(keeps)
         with child:
-            relay.watch(here, ended)
+            relay.watch(here, BUFFER, ended)
             relay.close(DUE)
             assert ended.done.is_set()
             assert here.fileno() == -1
@@ -220,10 +226,35 @@ class TestClose:
         relay.close(DUE)
         here, child = socket.socketpair()
         on_end = MagicMock()
-        relay.watch(here, on_end)
+        relay.watch(here, BUFFER, on_end)
         assert here.fileno() == -1
         child.close()
         on_end.assert_not_called()
+
+    def test_a_thread_that_fails_to_start_leaves_a_relay_that_closes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Out of threads at the first watch: the watch raises, its socket is
+        not kept, and close() returns as with no thread started."""
+
+        def refuses() -> None:
+            raise RuntimeError("can't start new thread")
+
+        class Unstartable(IO):
+            """An IO whose thread cannot start."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._thread.start = refuses  # type: ignore[method-assign]
+
+        monkeypatch.setattr(relay_module, "IO", Unstartable)
+        relay = ThreadRelay(quiet_lg())
+        here, child = socket.socketpair()
+        with child, pytest.raises(RuntimeError, match="new thread"):
+            relay.watch(here, BUFFER, MagicMock())
+        assert here.fileno() == -1  # not kept: closed
+        relay.close(DUE)
+        assert relay._io is None  # Private: no thread left behind
 
     def test_with_no_thread_started_it_returns_at_once(self) -> None:
         relay = ThreadRelay(quiet_lg())
@@ -248,6 +279,27 @@ class ClosesTheRelay(logging.Handler):
             self.raised.append(e)
 
 
+def test_a_function_marked_on_io_is_caught_on_the_relays_thread(
+    relay: ThreadRelay, keeps: Keeps
+) -> None:
+    """The relay's thread refuses waits as rt-io does, but is not rt-io: a
+    function only rt-io may run is recorded when it runs there."""
+    ran = threading.Event()
+
+    @waiter.on_io
+    def rt_io_only() -> None:
+        ran.set()
+
+    here, child = socket.socketpair()
+    with child:
+        relay.watch(here, BUFFER, Ended(keeps))  # the thread starts with it
+        assert relay._io is not None  # Private: the relay's I/O thread
+        relay._io.call_soon(rt_io_only)
+        assert ran.wait(DUE)
+    off, waiter.OFF_IO[:] = list(waiter.OFF_IO), []  # read here, not failed
+    assert [entry.split(" on ")[1] for entry in off] == ["appinfra-rt-log"]
+
+
 def test_a_close_from_a_handler_does_not_wait_for_its_own_thread() -> None:
     """On the relay's thread, close() wakes the thread and returns: the thread
     ends once the handler has."""
@@ -257,7 +309,7 @@ def test_a_close_from_a_handler_does_not_wait_for_its_own_thread() -> None:
     relay = handler.relay = ThreadRelay(lg)
     here, child = socket.socketpair()
     with child:
-        relay.watch(here, MagicMock())
+        relay.watch(here, BUFFER, MagicMock())
         child.sendall(framed(payload("r0")))
         assert relay._io is not None  # Private: the relay's I/O thread
         thread = relay._io._thread

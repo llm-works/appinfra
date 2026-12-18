@@ -202,25 +202,28 @@ class Waiters(deque[Waiter]):
 Leave = Callable[[Outcome], None]
 
 
-# Marked on a runtime's I/O thread, which delivers what ends the waits of its
-# process: one made there would never end
+# Marks a runtime's I/O threads (serves_io), which must not wait: rt-io
+# delivers what ends the waits of its process, and the log thread what ends a
+# child's log calls. rt_io marks rt-io alone, for on_io
 _thread = threading.local()
 
 
-def serves_io() -> None:
-    """Mark the calling thread as a runtime's I/O thread, for its life."""
+def serves_io(rt_io: bool) -> None:
+    """Mark the calling thread, for its life, as an I/O thread of the runtime,
+    which must not wait; and as rt-io itself if *rt_io*."""
     _thread.serves_io = True
+    _thread.rt_io = rt_io
 
 
 @contextlib.contextmanager
 def serving_io() -> Iterator[None]:
-    """Mark the calling thread as a runtime's I/O thread for the block, as it was after."""
-    was = getattr(_thread, "serves_io", False)
-    _thread.serves_io = True
+    """Mark the calling thread as rt-io for the block, as it was after."""
+    was = getattr(_thread, "serves_io", False), getattr(_thread, "rt_io", False)
+    _thread.serves_io = _thread.rt_io = True
     try:
         yield
     finally:
-        _thread.serves_io = was
+        _thread.serves_io, _thread.rt_io = was
 
 
 def check_off_io(what: str) -> None:
@@ -252,7 +255,7 @@ def on_io(fn: _F) -> _F:
 
     @functools.wraps(fn)
     def checked(*args: Any, **kwargs: Any) -> Any:
-        if not getattr(_thread, "serves_io", False):
+        if not getattr(_thread, "rt_io", False):
             OFF_IO.append(f"{fn.__qualname__} on {threading.current_thread().name}")
         return fn(*args, **kwargs)
 

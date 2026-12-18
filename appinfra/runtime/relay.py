@@ -20,9 +20,9 @@ from typing import Protocol
 from ..log import Logger
 from ..log.mp.carry import handle_record
 from .chan import Chan
+from .chan.chan import follow
 from .chan.errors import ClosedError
 from .chan.io import IO, Conn
-from .chan.waiter import Outcome, Waiter
 
 THREAD_NAME = "appinfra-rt-log"
 
@@ -34,10 +34,13 @@ class Relay(Protocol):
     def system(self) -> Chan[bytes]:
         """The Chan a child's rt-io posts its pickled records to."""
 
-    def watch(self, sock: socket.socket, on_end: Callable[[], None]) -> None:
-        """Handle the records on *sock*, a child's log socket, until it ends
-        or the relay closes; then call *on_end*, which must not raise, on the
-        relay's thread. Closed unread once the relay is."""
+    def watch(
+        self, sock: socket.socket, buffer: int, on_end: Callable[[], None]
+    ) -> None:
+        """Handle the records on *sock*, a child's log socket buffering
+        *buffer* bytes, until it ends or the relay closes; then call *on_end*,
+        which must not raise, on the relay's thread. A socket watched once the
+        relay is closed is closed unread, and *on_end* is not called."""
 
     def close(self, timeout: float) -> None:
         """Stop, dropping the records not yet read; wait *timeout* seconds at most."""
@@ -60,15 +63,22 @@ class ThreadRelay:
         """The Chan a child's rt-io posts its pickled records to."""
         return self._system
 
-    def watch(self, sock: socket.socket, on_end: Callable[[], None]) -> None:
-        """Serve *sock* on the thread, starting it with the first."""
-        with self._lock:
-            io = None if self._closed else self._io or self._start()
+    def watch(
+        self, sock: socket.socket, buffer: int, on_end: Callable[[], None]
+    ) -> None:
+        """Serve *sock* on the thread, starting it with the first; *sock* is
+        closed if the thread cannot start."""
+        try:
+            with self._lock:
+                io = None if self._closed else self._io or self._start()
+        except BaseException:
+            sock.close()
+            raise
         if io is None:
             sock.close()
             return
         try:
-            io.open(sock, self._on_frame, lambda _: on_end())
+            io.open(sock, self._on_frame, lambda _: on_end(), buffer=buffer)
         except ClosedError:  # closed since: never read
             sock.close()
 
@@ -84,39 +94,16 @@ class ThreadRelay:
     def _start(self) -> IO:
         """Start the thread, which takes what the system Chan receives; under
         the lock."""
-        io = self._io = IO(self._lg, name=THREAD_NAME)
+        io = IO(self._lg, name=THREAD_NAME)
         io.start()
-        self._system._feed(_Posted(self._lg, io))
+        self._io = io  # once started: a failed start leaves none to stop
+        lg = self._lg
+        follow(self._system, lambda v: io.call_soon(functools.partial(_handle, lg, v)))
         return io
 
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
         """Thread: a record from a log socket."""
         _handle(self._lg, payload)
-
-
-class _Posted(Waiter):
-    """The relay's receiver on its system Chan: each value is handled on the
-    relay's thread. Settled under the Chan's lock."""
-
-    __slots__ = ("_lg", "_io")
-
-    stays = True
-
-    def __init__(self, lg: Logger, io: IO) -> None:
-        """The receiver handing values to *lg*'s handlers on *io*'s thread."""
-        super().__init__()
-        self._lg = lg
-        self._io = io
-
-    def settle(self, outcome: Outcome) -> None:
-        """Pass a value on and stay pending, for the next one; or end."""
-        if outcome is Outcome.DONE:
-            self._io.call_soon(functools.partial(_handle, self._lg, self.value))
-            return
-        self.outcome = outcome
-
-    def wake(self) -> None:
-        """Nothing waits on it."""
 
 
 def _handle(lg: Logger, payload: bytes) -> None:

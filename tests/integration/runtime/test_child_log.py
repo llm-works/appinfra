@@ -7,6 +7,7 @@ the child's log calls, loses nothing, and leaves the child's rt-io free."""
 from __future__ import annotations
 
 import logging
+import select
 import threading
 import time
 from collections.abc import Iterator
@@ -73,11 +74,36 @@ def rt(lg: Logger) -> Iterator[Runtime]:
 # The children run these by name: module level, as they find them by name
 
 
-def logs_many(count: int) -> None:
-    """Log *count* records, each about 200 bytes."""
+def logs_until_full(count: int, ask: Chan[str], out: Chan[tuple[int, bool]]) -> None:
+    """Log *count* records of about 1 KB on a thread. Once the log socket is
+    full, and the parent asks, send *out* how many were logged and whether
+    the thread still logs; or, if it ended first, that count and False."""
     lg = this_task().lg
-    for i in range(count):
-        lg.warning("r%d %s", i, "x" * 200)
+    logged = 0
+
+    def writes() -> None:
+        nonlocal logged
+        for i in range(count):
+            lg.warning("r%d %s", i, "x" * 1000)
+            logged = i + 1
+
+    writer = threading.Thread(target=writes)
+    writer.start()
+    _until_full(writer)
+    ask.recv(timeout=DUE)
+    out.send((logged, writer.is_alive()), timeout=DUE)
+    writer.join()
+
+
+def _until_full(writer: threading.Thread) -> None:
+    """Wait until the log socket has no room left, or *writer* has ended.
+    Polled: nothing signals it."""
+    sink = controls_module._Child.sink  # Private: the child's log sink
+    assert sink is not None and sink._sock is not None  # Private: its socket
+    deadline = time.monotonic() + DUE
+    while select.select([], [sink._sock], [], 0)[1] and writer.is_alive():
+        assert time.monotonic() < deadline, "the log socket never filled"
+        time.sleep(0.001)
 
 
 def logs_then_waits(count: int, out: Chan[str]) -> None:
@@ -119,16 +145,22 @@ def _until_writing() -> None:
 def test_records_beyond_the_log_socket_wait_and_all_arrive(
     rt: Runtime, lg: Logger
 ) -> None:
-    """The handler holds the first record while the child logs 50 times what
-    its log socket holds: once released, every record arrives, in order, by
-    the task's end."""
+    """The handler holds the first record while the child logs about 1 MB,
+    several times what the parent takes in meanwhile: the child's log calls
+    wait, far short of the end; once released, every record arrives, in
+    order, by the task's end."""
     held = Held()
     lg.addHandler(held)
-    task = rt.spawn(logs_many, 1000, target=Target.ISOLATED)
+    ask: Chan[str] = Chan(1)
+    out: Chan[tuple[int, bool]] = Chan(1)
+    task = rt.spawn(logs_until_full, 1000, ask, out, target=Target.ISOLATED)
     assert held.entered.wait(DUE)
+    ask.send("how far", timeout=DUE)
+    logged, logging = out.recv(timeout=DUE)
+    assert logging and logged < 1000
     held.go.set()
     task.wait(DUE)
-    assert held.handled == [f"r{i} {'x' * 200}" for i in range(1000)]
+    assert held.handled == [f"r{i} {'x' * 1000}" for i in range(1000)]
 
 
 def test_a_killed_childs_records_are_handled_by_its_end(

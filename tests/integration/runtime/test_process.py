@@ -45,6 +45,7 @@ from appinfra.runtime.core import process as process_module
 from appinfra.runtime.core.cross import controls as controls_module
 from appinfra.runtime.core.cross.controls import Report, Stop
 from appinfra.runtime.core.ids import BLOCK_SIZE
+from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import as_rt_io, running_io
@@ -358,6 +359,27 @@ def fails_to_report(_: Any) -> None:
 
 
 class TestEnd:
+    def test_a_log_watch_that_fails_leaves_no_child(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The relay cannot read the log socket, as when out of descriptors:
+        the task fails with that error, and no child is left running."""
+
+        def refuses(_: ThreadRelay, sock: socket.socket, *__: Any) -> None:
+            sock.close()  # as watch() does with what it cannot serve
+            raise OSError("no descriptors left")
+
+        monkeypatch.setattr(ThreadRelay, "watch", refuses)
+        try:
+            task = rt.spawn(ignores_everything, target=Target.ISOLATED)
+            with pytest.raises(OSError, match="no descriptors left"):
+                task.wait(DUE)
+            assert mp.active_children() == []
+        finally:  # what a failure leaves: not watched, so killed here
+            for child in mp.active_children():
+                child.kill()
+                child.join(DUE)
+
     def test_an_end_hook_that_raises_still_ends_the_task(self) -> None:
         """The error goes on to the caller; join() returns all the same."""
         task = process_task(fails_to_report)

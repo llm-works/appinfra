@@ -40,7 +40,7 @@ from ...chan.chan import Chan
 from ...chan.endpoint import Controls, Endpoint
 from ...chan.errors import ClosedError
 from ...chan.handing import handing
-from ...chan.io import IO, framed
+from ...chan.io import IO, framed, tune
 from ...chan.link import LinkEnd, link
 from ...chan.stop import StopSignal
 from ...relay import Relay
@@ -105,7 +105,7 @@ class Linked:
     end: LinkEnd
     carried: Carried
     log: socket.socket
-    system: int
+    system_id: int
 
     def endpoint(self) -> Endpoint:
         """In the child: its endpoint of the link, opened on the first call."""
@@ -146,10 +146,11 @@ class Crossing:
             far_log.close()
             raise
         self._log: socket.socket | None = log
+        self._log_buffer = log_buffer
         self._far: LinkEnd | None = far  # the child's end, until it has it
         self._far_log: socket.socket | None = far_log
-        system = self.endpoint.home.register(relay.system)
-        self.linked = Linked(far, self._carried, far_log, system)
+        system_id = self.endpoint.home.register(relay.system)
+        self.linked = Linked(far, self._carried, far_log, system_id)
         # The handles here of the child's own tasks, and the tasks it asked
         # for, which its frames reach
         self.receivers = Receivers(_task_frames(ToParent))
@@ -184,7 +185,7 @@ class Crossing:
         ends, then call *on_end* on the relay's thread; once."""
         log, self._log = self._log, None
         if log is not None:
-            self._relay.watch(log, on_end)
+            self._relay.watch(log, self._log_buffer, on_end)
 
     def stop_child(self) -> None:
         """Tell the child that the task was stopped; never waits."""
@@ -200,16 +201,10 @@ class Crossing:
 
 
 def _log_socket(buffer: int) -> tuple[socket.socket, socket.socket]:
-    """A run's log socket: the end the relay reads, and the child's, each
-    buffering *buffer* bytes as the OS allows."""
+    """A run's log socket: the end the relay reads, tuned to *buffer* bytes
+    as it watches it, and the child's, tuned here as the OS allows."""
     near, far = socket.socketpair()
-    try:
-        near.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer)
-        far.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buffer)
-    except BaseException:
-        near.close()
-        far.close()
-        raise
+    tune(far, buffer)
     return near, far
 
 
@@ -275,9 +270,11 @@ class _Sink:
                 return
             held, self._held = self._held, None
             self._sock, self._system = sock, system
+            # Before the held records' write, which may wait: rt-io's are
+            # posted from now on, never queued behind it
+            self._io = io
             for payload in held:
                 self._write(payload)
-        self._io = io
 
     def close(self) -> None:
         """Close the log socket: the parent handles what was written, then
@@ -417,7 +414,8 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
         _Child.io, _Child.stop, _Child.endpoint = io, stop, endpoint
         _Child.controls = controls
         if _Child.sink is not None:  # the logger carried over: its records
-            _Child.sink.opened(linked.log, endpoint.proxy(linked.system, False), io)
+            system = endpoint.proxy(linked.system_id, False)
+            _Child.sink.opened(linked.log, system, io)
     assert _Child.stop is not None  # set with the endpoint
     return _Child.endpoint, _Child.stop
 
