@@ -193,7 +193,7 @@ def test_a_run_the_runtime_closes_under_skips_its_finalize() -> None:
     assert not deaf.finalized
     logged = [c.args[0] for c in lg.warning.call_args_list]
     assert "finalize failed" not in logged
-    assert "finalize skipped: the runtime closed while run() was running" in logged
+    assert "finalize skipped: the runtime closed during run()" in logged
 
 
 def test_an_async_service_runs_on_the_loop(services: Services, lg: Logger) -> None:

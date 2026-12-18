@@ -799,7 +799,7 @@ a child process logs. Each task adds this, and no more, for as long as it runs:
 | an async task marked [`@sync_lane`](#policy) | one, held while it runs; its plain calls run there | as an async task |
 | a sync task | one, its own | none |
 | an async task, in a [call](#calling-either-kind) of an async function | none | its own, and the called function's |
-| the same, the call `uninterrupted` | none | its own, the called function's, and one that waits for it, which runs as an asyncio task of its own |
+| the same, the call `uninterrupted` or of an `@uninterrupted` function | none | its own, one that waits for the call, and the called function's, which runs as an asyncio task of its own |
 | an async task, in a call of a plain function | one, the call's | its own, and one that waits for the call |
 | a task with `Target.ISOLATED`, or on a `Scheduler`'s process workers | none: it runs in its child | none |
 

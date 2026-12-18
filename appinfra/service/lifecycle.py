@@ -82,12 +82,11 @@ async def run(
 async def _finalize(service: Service, steps: Steps, closing: bool) -> None:
     """Call finalize(), unless the runtime's loop is *closing*."""
     if closing:
-        # Its run() may still be running, and the loop's last wait has no
-        # bound: a finalize() now could hold it for good
+        # The loop's last wait has no bound: a finalize() now could hold it
+        # for good, and a sync run() may still be running on its thread
         extra = {"service": service.name}
         service.lg.warning(
-            "finalize skipped: the runtime closed while run() was running",
-            extra=extra,
+            "finalize skipped: the runtime closed during run()", extra=extra
         )
         return
     with _finalizing(service):
