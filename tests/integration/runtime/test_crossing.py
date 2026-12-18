@@ -131,9 +131,10 @@ def test_a_record_rt_io_logs_as_the_sink_opens_is_posted_not_held() -> None:
 
 
 def _until_writing(sink: controls_module._Sink) -> None:
-    """Wait until a thread holds *sink*'s lock, as it does while it writes.
-    Polled: nothing signals it."""
+    """Wait until *sink* has its I/O thread, which it takes under its lock just
+    before the write. Polled: nothing signals it."""
     deadline = time.monotonic() + DUE
-    while not sink._lock.locked():  # Private: held by the writing thread
+    # Private: the lock the writing thread holds, and the thread it took
+    while not (sink._lock.locked() and sink._io is not None):
         assert time.monotonic() < deadline, "the write never began"
         time.sleep(0.001)

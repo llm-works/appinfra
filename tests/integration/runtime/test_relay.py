@@ -234,8 +234,10 @@ class TestClose:
     def test_a_thread_that_fails_to_start_leaves_a_relay_that_closes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Out of threads at the first watch: the watch raises, its socket is
-        not kept, and close() returns as with no thread started."""
+        """Out of threads at the first watch: the watch raises, neither its
+        socket nor the IO's own are kept, and close() returns as with no
+        thread started."""
+        ios: list[IO] = []
 
         def refuses() -> None:
             raise RuntimeError("can't start new thread")
@@ -246,6 +248,7 @@ class TestClose:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__(*args, **kwargs)
                 self._thread.start = refuses  # type: ignore[method-assign]
+                ios.append(self)
 
         monkeypatch.setattr(relay_module, "IO", Unstartable)
         relay = ThreadRelay(quiet_lg())
@@ -253,6 +256,9 @@ class TestClose:
         with child, pytest.raises(RuntimeError, match="new thread"):
             relay.watch(here, BUFFER, MagicMock())
         assert here.fileno() == -1  # not kept: closed
+        io = ios[0]  # Private below: what the IO opened, closed
+        assert io._wake_r.fileno() == -1 and io._wake_w.fileno() == -1
+        assert io._selector.get_map() is None
         relay.close(DUE)
         assert relay._io is None  # Private: no thread left behind
 

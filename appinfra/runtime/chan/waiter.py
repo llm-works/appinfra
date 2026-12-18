@@ -239,7 +239,7 @@ def check_off_io(what: str) -> None:
 
 
 # Set to 1 by the tests, before the runtime is imported: each function marked
-# on_io records a call off a runtime's I/O thread in OFF_IO. Unset, on_io
+# on_io records a call off rt-io in OFF_IO. Unset, on_io
 # returns the function as it is. OFF_IO is this process's: a child inherits the
 # variable and records its own calls, which nothing reads
 CHECKS_ON_IO = os.environ.get("_APPINFRA_RT_CHECK_ON_IO") == "1"
@@ -249,7 +249,7 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def on_io(fn: _F) -> _F:
-    """Mark *fn* as running only on a runtime's I/O thread; see CHECKS_ON_IO."""
+    """Mark *fn* as running only on rt-io; see CHECKS_ON_IO."""
     if not CHECKS_ON_IO:
         return fn
 
