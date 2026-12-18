@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ..runtime import (
     After,
     Chan,
@@ -18,7 +20,7 @@ from ..runtime import (
 )
 from .base import AsyncService, Service
 from .errors import NotReadyError, StartTimeoutError
-from .lifecycle import run_async, run_sync
+from .lifecycle import as_is, run, run_on_sync_lane
 from .messages import READY, Message, Readiness
 
 
@@ -98,9 +100,12 @@ def spawn(
     done: Chan[TaskDone],
 ) -> ServiceTask:
     """Spawn *service*'s task through *gate*, with *ready* its readiness."""
-    job = run_async if isinstance(service, AsyncService) else run_sync
-    call = (job, service, [ready], inbox)
-    task = gate.spawn(*call, name=service.name, target=target, done=done)
+    # The same lifecycle either way; a sync service is placed as sync work
+    spawn = functools.partial(gate.spawn, name=service.name, target=target, done=done)
+    if isinstance(service, AsyncService):
+        task = spawn(run, service, [ready], inbox, as_is)
+    else:
+        task = spawn(run_on_sync_lane, service, [ready], inbox)
     assert isinstance(task, ServiceTask), "spawned in a Scope of ServiceTask"
     task._ready = ready
     return task

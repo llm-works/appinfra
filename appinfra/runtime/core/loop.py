@@ -15,6 +15,8 @@ from typing import Any
 from ...log import Logger
 from ..chan.stop import StopSignal
 from ..errors import StoppedError
+from . import calls
+from .callables import _on_sync_lane
 from .task import TaskKind, _label, _past_own_frames, _running, _Task
 from .uninterrupted import is_uninterrupted
 
@@ -97,8 +99,9 @@ class LoopHost:
         try:
             _resumed(loop.run_forever, lambda: self._after_exit(loop))
             tasks = asyncio.all_tasks(loop)
+            calls.close(loop)  # first: a call's wait reads it, at any cancel
             for task in tasks:
-                task.cancel()
+                task.cancel(calls.CLOSING)  # ends a sync call's wait too
             gathered = asyncio.gather(*tasks, return_exceptions=True)
             # Ends once everything gathered has: resumed until then
             _resumed(lambda: loop.run_until_complete(gathered), lambda: None)
@@ -137,6 +140,8 @@ class _LoopTask(_Task):
         "_finished",
         "_waiters",
         "_stop_only",
+        "_sync_lane",
+        "_home",
         "_cancel_sent",
         "killed",
     )
@@ -162,6 +167,9 @@ class _LoopTask(_Task):
         self._host = host
         # Read here: the function is let go of as it is called
         self._stop_only = is_uninterrupted(fn)
+        self._sync_lane = _on_sync_lane(fn)
+        # A thread held for a @sync_lane task's sync calls while it runs
+        self._home: calls.Home | None = None
         # Set on the loop by the one cancel the asyncio task gets (_cancel())
         self._cancel_sent = False
         self.killed = False  # set by hard_stop(), for was_killed()
@@ -184,8 +192,13 @@ class _LoopTask(_Task):
             return
         try:
             fn, args = call
+            if self._sync_lane:  # its sync calls on one thread, as a sync task's
+                self._home = calls.hold(self.id, self._context)
             coro = fn(*args)
-        except BaseException as e:  # Calling the function made no coroutine
+        except BaseException as e:  # No coroutine, or no thread for its calls
+            if self._home is not None:
+                self._home.close()
+                self._home = None
             self._raised(e)
             self._ended_on_loop()
             return
@@ -211,11 +224,14 @@ class _LoopTask(_Task):
     def _check_start(self) -> None:
         """Before the task's first step: cancel it if its stop is set."""
         if self.stop.is_set() and self._aio is not None:
-            self._aio.cancel()
+            self._aio.cancel(calls.STOP)
 
     def _finish(self, aio: asyncio.Task[Any]) -> None:
         """On the loop: record the ended asyncio task's outcome and end the task."""
         self._aio = None
+        if self._home is not None:  # its call thread is free for other calls
+            self._home.close()
+            self._home = None
         self._record(aio)
         self._ended_on_loop()
 
@@ -267,7 +283,7 @@ class _LoopTask(_Task):
         """On the loop: cancel the asyncio task, once, if it is still running."""
         if self._aio is not None and not self._cancel_sent:
             self._cancel_sent = True
-            self._aio.cancel()
+            self._aio.cancel(calls.STOP)  # a call's wait tells it by it
 
     def hard_stop(self) -> None:
         """Set the task's stop and cancel the asyncio task, @uninterrupted or not."""
@@ -283,7 +299,7 @@ class _LoopTask(_Task):
         """On the loop: cancel the asyncio task, if it is still running."""
         if self._aio is not None:
             self._cancel_sent = True
-            self._aio.cancel()
+            self._aio.cancel(calls.STOP)
 
     def join(self, timeout: float | None = None) -> bool:
         """Block up to *timeout* seconds for the task to end; False if it has not."""

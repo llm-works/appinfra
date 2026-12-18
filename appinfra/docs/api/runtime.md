@@ -125,6 +125,8 @@ if __name__ == "__main__":
 - the function and its arguments are pickled: the function is defined at module level, and
   process creation goes under `if __name__ == "__main__":`; the child does not see the parent's
   `contextvars`
+- a plain function runs on the child's main thread, where signal handlers can be installed; an
+  async one on the child's event loop, its plain [calls](#calling-either-kind) on the main thread
 - inside the child, `this_task()` works as in any task, with the parent's task id and name. Its
   logger has the runtime logger's name, or the derived one with `derive_lg`, and the runtime's
   handlers in the parent emit its records: they come back over the child's link, ahead of its
@@ -395,6 +397,7 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `name` | the name given to `spawn()`, or `None` |
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg`; a `Scheduler`'s task logs below its worker, `<runtime lg>/worker-<id>` (see [Scheduler](#scheduler)) |
 | `stop` | the task's `StopSignal` |
+| `call(fn, *args, uninterrupted=False)` | awaited in an async task: calls *fn* as part of this task, a plain function on a thread, an async one in the task itself (see [Calling either kind](#calling-either-kind)) |
 | `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is stopped with this task, and waited for as the scope closes. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns a `LOCAL` task on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `SCHED` or `ISOLATED` task is spawned from the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a `SCHED` task, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `shutdown()` or `start()`: a task
@@ -497,6 +500,56 @@ async def writer(batches: Chan[Batch]) -> None:
   function
 - `Runtime.shutdown()` still ends it: one that has not returned by the timeout is interrupted,
   as by `kill()`
+
+### Calling either kind
+
+`await this_task().call(fn, *args)` calls *fn* as part of the task, whatever its kind. Code that
+runs callables of either kind writes its sequence once, as async code:
+
+```python
+from collections.abc import Callable
+from typing import Any
+
+from appinfra.runtime import this_task
+
+
+async def run_hooks(hooks: list[Callable[[Any], Any]], item: Any) -> Any:
+    me = this_task()
+    for hook in hooks:  # each a plain or an async function
+        item = await me.call(hook, item)
+    return item
+```
+
+- an async *fn* is awaited in the task itself. With `uninterrupted=True`, or marked
+  `@uninterrupted`, it runs to its end through a cancel
+- a plain *fn* runs on a thread, never on the event loop, in a copy of the calling task's
+  context: `this_task()` there is the calling task's, with its stop, and a `ContextVar` *fn* sets
+  is seen neither by the caller nor by the next call. It runs to its end: the task's stop is what
+  *fn* sees, and the call waits for it to return through any cancel
+- a stop that came while *fn* ran to its end is not lost: the call returns *fn*'s outcome, and
+  the cancel is raised at the task's next await. A task that returns before one ends stopped
+- any other cancel, of the task's own asyncio code (`asyncio.timeout()`, a `TaskGroup`), is raised
+  by the call once *fn* has ended, its outcome dropped: the scope that asked for it sees its own
+  cancel, and `asyncio.timeout()` raises `TimeoutError`. With a stop that came too, the call
+  raises all the same, and the stop's cancel, still counted, goes past the scope
+- `kill()` interrupts no plain function: its task is declared lost the config's `kill_timeout`
+  later if *fn* has not returned (see [The Task handle](#the-task-handle)). The runtime's shutdown
+  does not wait for it: *fn* is left to run on its thread
+- the threads are appinfra's, shared by every runtime in the process: daemon threads kept for a
+  while between calls, one for each plain call running at once, as a thread task has one, and not
+  stopped by `shutdown()`. A plain call costs a hand-over each way, about 15 µs on one desktop
+  machine, against under 1 µs for an async one
+- a task whose function is marked [`@sync_lane`](#policy) holds one of those threads while it
+  runs, and its plain calls run there, one after another, as a plain function's steps do on its
+  thread: state a call leaves bound to its thread is there for the next
+- in a process task's child, the plain calls of the child's own task run on the child's main
+  thread, as a plain function given to the process task does: signal handlers, as a server
+  installs them, need it
+- a call made while the task's own thread is busy, or by a task spawned in the child, runs on
+  another of the call threads
+- on a `Scheduler`, a plain call holds no slot of its own: an async function that does its work in
+  plain calls is marked `@sync_lane` to hold a sync slot
+- an async generator function raises `TypeError`
 
 ### Promise
 
@@ -734,6 +787,26 @@ task; a stop is seen on `this_task().stop`; a value is received from a `Chan`. B
 the runtime runs what the caller defined or configured for it: the methods of a `Scheduler`'s
 [policy](#policy), the pickle methods of a value that crosses between processes, and the logger's
 handlers, on whichever thread logs.
+
+### What runs
+
+In its process a runtime runs a few threads whatever the number of its tasks: the I/O thread,
+the event loop's thread from the first async task on, and the log thread from the first record
+a child process logs. Each task adds this, and no more, for as long as it runs:
+
+| Task | Threads | Coroutines on the event loop |
+|------|---------|------------------------------|
+| an async task | none | its own: its function's, and those of what it awaits |
+| an async task marked [`@sync_lane`](#policy) | one, held while it runs; its plain calls run there | as an async task |
+| a sync task | one, its own | none |
+| an async task, in a [call](#calling-either-kind) of an async function | none | its own, and the called function's |
+| the same, the call `uninterrupted` or of an `@uninterrupted` function | none | its own, one that waits for the call, and the called function's, which runs as an asyncio task of its own |
+| an async task, in a call of a plain function | one, the call's | its own, and one that waits for the call |
+| a task with `Target.ISOLATED`, or on a `Scheduler`'s process workers | none: it runs in its child | none |
+
+So 100 sync tasks run on 100 threads besides those few, and 100 async tasks on none besides
+them. A `Scheduler` whose own task runs as a thread has that thread, whatever the number of its
+tasks.
 
 ### The I/O thread
 
@@ -1527,7 +1600,7 @@ scheduler's. `SchedulerPolicy` decides, by default:
 
 | Method | Default answer |
 |--------|----------------|
-| `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function, else `SYNC` |
+| `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function not marked `@sync_lane`, else `SYNC` |
 | `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
 | `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does. No task waits for a starting worker while `load.late` |
 | `start(load)` | up to `min_workers` (0: none before a task comes), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
@@ -1556,21 +1629,29 @@ by default:
 
 A load of async tasks that only wait runs best on a policy of its own with `max_workers=1`.
 
+`@sync_lane` marks an async function whose work is done in plain calls, through
+[`this_task().call()`](#calling-either-kind): its task takes the sync lane and holds a sync slot
+for its whole run, so such tasks spread over the workers as plain functions do. Its plain calls
+run within that slot, on one thread the task holds while it runs, on any runtime. The mark
+belongs to the function, as `@uninterrupted`'s does: a callable made from it is not marked. For
+any other than an async function it raises `TypeError`.
+
 The counts are `int`s and `idle_timeout` is seconds, an `int` or a `float`. `SchedulerPolicy()`
 raises `TypeError` for any other type, a `bool` included, and `ValueError` for a value out of
 range. A value of the wrong type read from a config section, a float count say, raises
 `ValueError` there, as any invalid entry does.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
-otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
-scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
-scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
-process. `lane()` runs as the task is spawned, in the main process: on the spawning thread, or
-on the I/O thread for a task a worker or a process task's child asks for. With
-`kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy does
-not update. In each dispatch the scheduler asks `start()` first, then `place()` for each queued
-task, the sync lane before the async one: the load `place()` is given shows the workers just
-started. A worker a policy retires gets no more tasks, drains what it has, and exits. A
+otherwise. A `lane()` of its own that is to honour `@sync_lane` returns `super().lane(fn)` for
+an async function: the mark is read there. Each method answers from the `SchedulerLoad` it is
+given, at once, on the scheduler's own task: on the runtime's loop thread, with
+`kind=TaskKind.THREAD` on the scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the
+policy in the scheduler's process. `lane()` runs as the task is spawned, in the main process: on
+the spawning thread, or on the I/O thread for a task a worker or a process task's child asks for.
+With `kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy
+does not update. In each dispatch the scheduler asks `start()` first, then `place()` for each
+queued task, the sync lane before the async one: the load `place()` is given shows the workers
+just started. A worker a policy retires gets no more tasks, drains what it has, and exits. A
 `place()` that names a worker without a free slot is a policy's error: the scheduler fails with
 it, as with any error its policy raises, and so do its tasks.
 
@@ -1669,6 +1750,8 @@ turns on the scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Scope` or a `Pool` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
+| `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` a sync slot |
+| `loop_closing()` | true on a runtime's event loop once it is closing and cancelling the tasks left on it: a task cancelled then calls nothing it would wait for, as the loop's last wait has no bound |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |

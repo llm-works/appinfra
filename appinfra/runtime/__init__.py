@@ -27,6 +27,7 @@ from .chan import ResponseError as ChanResponseError
 from .chan import Send as ChanSend
 from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
+from .core.calls import loop_closing
 from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
@@ -56,7 +57,7 @@ from .scheduler import Config as SchedulerConfig
 from .scheduler import Lane as SchedulerLane
 from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
-from .scheduler import Scheduler, WorkerLoad
+from .scheduler import Scheduler, WorkerLoad, sync_lane
 from .scope import Scope
 
 __all__ = [
@@ -100,8 +101,10 @@ __all__ = [
     "TaskState",
     "WorkerNotReadyError",
     "aselect",
+    "loop_closing",
     "process_context",
     "select",
+    "sync_lane",
     "this_task",
     "uninterrupted",
 ]

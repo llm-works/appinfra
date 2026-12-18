@@ -24,7 +24,7 @@ from ...chan import Chan, ClosedError
 from ...chan.codec import MAX_CALL
 from ...chan.stop import StopSignal
 from ...chan.waiter import on_io
-from ..args import _makes_coroutine
+from ..callables import _makes_coroutine
 from ..delivery import Delivery
 from ..sent import InScope
 from ..task import ProcessDetail, Target, Task, TaskDone, TaskKind

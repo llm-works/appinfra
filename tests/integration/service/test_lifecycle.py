@@ -6,7 +6,10 @@ finalize(), and its readiness."""
 
 from __future__ import annotations
 
+import contextvars
+import threading
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -16,11 +19,14 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    StoppedError,
+    Target,
     TaskKind,
     TaskState,
 )
-from appinfra.service import Config, NotReadyError, Services, SetupError
+from appinfra.service import Config, NotReadyError, Service, Services, SetupError
 from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
 from tests.helpers.service import DUE, AsyncProbe, Probe, Ticks
 
 
@@ -56,7 +62,10 @@ def test_a_service_runs_until_stopped_then_finalizes(
     assert recv_all(steps, 2) == ["setup", "run"]
     assert task.name == "svc" and task.state is TaskState.RUNNING
     task.cancel()
-    assert task.wait(DUE) == 7
+    # Its run returns on the stop, and the stop ends the task, as it ends an
+    # async service's
+    with pytest.raises(StoppedError):
+        task.wait(DUE)
     assert steps.recv(timeout=DUE) == "finalize"
 
 
@@ -117,6 +126,74 @@ def test_a_failed_finalize_leaves_the_outcome(services: Services, lg: Logger) ->
     task = services.spawn(probe)
     assert task.wait(DUE) == 3
     assert task.state is TaskState.SUCCEEDED
+
+
+_set_up: contextvars.ContextVar[str] = contextvars.ContextVar("set_up", default="no")
+
+
+class _SetsUp(Service):
+    """Sets a ContextVar in setup(); run() returns what it reads."""
+
+    def __init__(self, lg: Logger) -> None:
+        self._lg = lg
+
+    @property
+    def name(self) -> str:
+        return "svc"
+
+    def setup(self) -> None:
+        _set_up.set("yes")
+
+    def run(self) -> str:
+        return _set_up.get()
+
+
+def test_a_sync_service_s_steps_share_one_context(
+    services: Services, lg: Logger
+) -> None:
+    assert services.spawn(_SetsUp(lg)).wait(DUE) == "yes"
+
+
+class _Deaf(Service):
+    """A run() that ignores its stop; a finalize() that says it ran."""
+
+    def __init__(self, lg: Logger, release: threading.Event) -> None:
+        self._lg, self._release = lg, release
+        self.running, self.finalized = threading.Event(), False
+
+    @property
+    def name(self) -> str:
+        return "deaf"
+
+    def run(self) -> None:
+        self.running.set()
+        self._release.wait()
+
+    def finalize(self) -> None:
+        self.finalized = True
+
+
+def test_a_run_the_runtime_closes_under_skips_its_finalize() -> None:
+    """Lost, its run() still running as the loop closes: finalize() is not
+    called beside it, and the log says so."""
+    lg = MagicMock(spec=Logger)
+    release = threading.Event()
+    deaf = _Deaf(lg, release)
+    rt = Runtime(quiet_lg(), local_config(kill_timeout=0))
+    rt.start()
+    try:
+        services = Services.start(rt, Config(target=Target.LOCAL, stop_timeout=0.01))
+        services.spawn(deaf)
+        assert deaf.running.wait(DUE)
+        assert services.cancel().join(DUE)
+        rt.shutdown(timeout=DUE)
+    finally:
+        release.set()
+        rt.shutdown(timeout=DUE)
+    assert not deaf.finalized
+    logged = [c.args[0] for c in lg.warning.call_args_list]
+    assert "finalize failed" not in logged
+    assert "finalize skipped: the runtime closed during run()" in logged
 
 
 def test_an_async_service_runs_on_the_loop(services: Services, lg: Logger) -> None:

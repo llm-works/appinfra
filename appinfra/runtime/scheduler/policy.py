@@ -8,12 +8,21 @@ queues and the workers; subclass Policy to change any of them."""
 from __future__ import annotations
 
 import enum
+import inspect
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
-from ..core.args import _async_callable
+from ..core.callables import (
+    _SYNC_LANE,
+    _async_callable,
+    _described,
+    _mark,
+    _on_sync_lane,
+)
+
+F = TypeVar("F", bound=Callable[..., Coroutine[Any, Any, Any]])
 
 
 class Lane(enum.Enum):
@@ -21,6 +30,24 @@ class Lane(enum.Enum):
 
     SYNC = "sync"  # a plain function: holds a thread, and a core while it computes
     ASYNC = "async"  # a coroutine function: yields while it waits
+
+
+def sync_lane(fn: F) -> F:
+    """Mark the async function *fn* as sync work: its task holds one thread
+    for its sync calls while it runs, and on a Scheduler takes the sync lane,
+    holding a sync slot for its whole run.
+
+    For an async function that does its work in sync calls, through
+    ``this_task().call()``. *fn* is returned as it is; a callable made from it
+    is not marked.
+    """
+    if not inspect.iscoroutinefunction(fn):
+        raise TypeError(
+            f"@sync_lane is for an async function, not {_described(fn)}: "
+            "any other takes the sync lane already"
+        )
+    _mark(fn, _SYNC_LANE)
+    return fn
 
 
 @dataclass(frozen=True)
@@ -148,8 +175,12 @@ class Policy:
                 raise TypeError(f"{name} must be seconds, not {value!r}")
 
     def lane(self, fn: Callable[..., Any]) -> Lane:
-        """The lane a task calling *fn* takes: async for a coroutine function."""
-        return Lane.ASYNC if _async_callable(fn) else Lane.SYNC
+        """The lane a task calling *fn* takes: async for a coroutine function,
+        unless marked @sync_lane. An override honours the mark by returning
+        super().lane(fn) for an async function."""
+        if _async_callable(fn) and not _on_sync_lane(fn):
+            return Lane.ASYNC
+        return Lane.SYNC
 
     def slots(self) -> dict[Lane, int]:
         """The slots each worker started from now on has, per lane."""

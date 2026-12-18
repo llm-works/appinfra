@@ -324,8 +324,8 @@ def _appinfra(
     server.start_subprocess()
     inbox = server.inbox
     assert inbox is not None  # with_ipc()
-    answers = threading.Thread(target=_answer, args=(inbox, args.chunks), daemon=True)
-    answers.start()
+    for _ in range(args.repliers):
+        threading.Thread(target=_answer, args=(inbox, args.chunks), daemon=True).start()
     try:
         return _routes(lg, rt, server.port, stack, args)
     finally:
@@ -360,6 +360,13 @@ class Bench(App):
         add("-k", "--clients", type=_positive, default=4, help="client processes")
         add("-d", "--duration", type=_seconds, default=2.0, help="seconds per route")
         add("--chunks", type=_positive, default=16, help="values per /stream")
+        add(
+            "-r",
+            "--repliers",
+            type=_positive,
+            default=1,
+            help="threads replying from server.inbox",
+        )
         add("--no-color", action="store_true", help="plain text, no colors")
         add(
             "-s",
@@ -403,7 +410,7 @@ def _report(
     python = f"{platform.python_implementation()} {platform.python_version()}"
     title = (
         f"● {args.connections} connections from {args.clients} client processes,"
-        f" {args.duration:g} s per route; {python}"
+        f" {args.duration:g} s per route, {args.repliers} replier thread(s); {python}"
     )
     print(f"\n{paint(title, _TITLE)}\n")
     heads = ["req/s", "p50 ms", "p99 ms", "max ms", "failed"]

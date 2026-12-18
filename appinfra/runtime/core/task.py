@@ -18,7 +18,17 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator, Iterator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
-from typing import Any, ClassVar, Literal, Protocol, final, runtime_checkable
+from typing import (
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    TypeVar,
+    TypeVarTuple,
+    final,
+    overload,
+    runtime_checkable,
+)
 
 from ...log import Logger
 from ..chan import Chan, ClosedError, Promise
@@ -26,7 +36,12 @@ from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
 from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
+from . import calls
 from .gate import ungated
+
+# TaskContext.call()'s result, and its function's arguments
+T = TypeVar("T")
+Ts = TypeVarTuple("Ts")
 
 
 class Target(enum.StrEnum):
@@ -141,6 +156,38 @@ class TaskContext:
                 target=target,
                 derive_lg=derive_lg,
             )
+
+    @overload
+    def call(
+        self,
+        fn: Callable[[*Ts], Coroutine[Any, Any, T]],
+        *args: *Ts,
+        uninterrupted: bool = False,
+    ) -> Coroutine[Any, Any, T]: ...
+
+    @overload
+    def call(
+        self, fn: Callable[[*Ts], T], *args: *Ts, uninterrupted: bool = False
+    ) -> Coroutine[Any, Any, T]: ...
+
+    def call(
+        self, fn: Callable[[*Ts], Any], *args: *Ts, uninterrupted: bool = False
+    ) -> Coroutine[Any, Any, Any]:
+        """Call *fn*(*args*) as part of this task: awaited from its loop, it
+        gives what *fn* returns.
+
+        An async *fn* is awaited here; with *uninterrupted*, or marked
+        @uninterrupted, it runs to its end through a cancel. A sync *fn* runs
+        on a thread, where this_task() and its stop are this task's, and runs
+        to its end through a cancel. A stop that came meanwhile is raised at
+        this task's next await, after *fn*'s outcome is returned; any other
+        cancel, asyncio.timeout()'s say, is raised by the call once *fn* has
+        ended, a stop that came too or not.
+
+        Raises:
+            TypeError: If *fn* is an async generator function.
+        """
+        return calls.call(self.id, fn, args, uninterrupted)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if

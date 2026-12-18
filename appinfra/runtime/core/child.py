@@ -19,14 +19,9 @@ from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
 from ..waits import _current_watcher
-from .args import (
-    _check_has_result,
-    _lg_suffix,
-    _makes_coroutine,
-    _task_name,
-    _task_target,
-)
+from .args import _lg_suffix, _task_name, _task_target
 from .base import _Runtime
+from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
 from .sent import InScope

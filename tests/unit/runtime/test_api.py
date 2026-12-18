@@ -70,8 +70,10 @@ def test_the_runtime_exports_its_api() -> None:
         "WorkerLoad",
         "WorkerNotReadyError",
         "aselect",
+        "loop_closing",
         "process_context",
         "select",
+        "sync_lane",
         "this_task",
         "uninterrupted",
     }
