@@ -274,8 +274,10 @@ def test_a_timeout_before_a_stop_with_no_cancel_is_raised_by_the_call(
             async with asyncio.timeout(None) as timeout:
 
                 def expire() -> None:
-                    timeout.reschedule(loop.time())  # its cancel, queued now
-                    loop.call_soon(landed.set)  # after it
+                    timeout.reschedule(loop.time())  # its _on_timeout, queued now
+                    # A hop after _on_timeout, which queues the task's wakeup:
+                    # landed is set once the task has seen the cancel
+                    loop.call_soon(loop.call_soon, landed.set)
 
                 def inner() -> None:
                     loop.call_soon_threadsafe(expire)
@@ -361,6 +363,26 @@ def test_a_closing_loop_ends_a_wait_another_cancel_reached_first() -> None:
                 await task
 
     assert asyncio.run(main()) is True
+
+
+def test_a_call_s_error_after_a_closing_loop_ended_its_wait_is_read() -> None:
+    """The wait ends before the call: the error that ends it later is read
+    all the same, and asyncio does not report it as never retrieved."""
+
+    async def main() -> bool:
+        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        task = asyncio.ensure_future(calls._to_end(lambda: done, StopSignal()))
+        await asyncio.sleep(0)  # parked in the wait
+        calls.close(asyncio.get_running_loop())
+        task.cancel(calls.CLOSING)
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        done.set_exception(ValueError("after the wait"))
+        await asyncio.sleep(0)  # its done callbacks run
+        # Private: asyncio's own flag, reported when the future is collected
+        return bool(done._log_traceback)  # type: ignore[attr-defined]
+
+    assert asyncio.run(main()) is False
 
 
 def test_a_cancel_asked_for_before_the_call_is_not_lost_in_it(rt: Runtime) -> None:
