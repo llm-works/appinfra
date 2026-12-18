@@ -19,7 +19,6 @@ import multiprocessing as mp
 # its children; registered later, it would wait on children nothing stopped
 import multiprocessing.util  # noqa: F401
 import pickle
-import time
 from collections.abc import Callable
 from multiprocessing.context import BaseContext
 from types import TracebackType
@@ -40,7 +39,7 @@ from .child import _ChildRuntime, sched_refused
 from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
 from .process import _ProcessTask
 from .sent import InScope
-from .shutdown import IO_STOP_FLOOR
+from .shutdown import _left
 from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
 
 if TYPE_CHECKING:  # A cycle: a Scheduler is made on a Runtime, which may have one
@@ -386,9 +385,9 @@ class Runtime(_Runtime):
         atexit.unregister(self._atexit_stop)
 
     def _stop_io(self, deadline: float) -> None:
-        """Stop rt-io by *deadline*, giving it at least IO_STOP_FLOOR seconds."""
+        """Stop rt-io by *deadline*."""
         if self._io is not None:
-            self._io.stop(max(IO_STOP_FLOOR, deadline - time.monotonic()))
+            self._io.stop(_left(deadline))
 
     def __enter__(self) -> Runtime:
         """Start the runtime."""

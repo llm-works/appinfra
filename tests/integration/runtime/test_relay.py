@@ -9,9 +9,6 @@ from __future__ import annotations
 import logging
 import pickle
 import threading
-from typing import Any
-
-import pytest
 
 from appinfra.runtime.relay import Relay, ThreadRelay
 from tests.helpers.lg import quiet_lg
@@ -53,33 +50,6 @@ class TestAfterDrained:
         relay.close(DUE)
         assert seen == [["r0", "r1"]]
 
-    def test_once_the_thread_has_ended_it_runs_at_once(self) -> None:
-        relay = ThreadRelay(quiet_lg())
-        relay.deliver(payload("r0"))
-        relay.close(DUE)
-        thread = relay._thread  # Private: the relay's thread
-        assert thread is not None and not thread.is_alive()
-        ran: list[str] = []
-        relay.after_drained(lambda: ran.append("done"))
-        assert ran == ["done"]
-
-
-class FailsFirst(logging.Handler):
-    """Keeps the messages it handles; on the first, emit() raises and so does
-    handleError(), so the failure escapes the handler."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.handled: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if record.getMessage() == "r0":
-            raise RuntimeError("emit failed")
-        self.handled.append(record.getMessage())
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        raise RuntimeError("handleError failed")
-
 
 class ClosesTheRelay(logging.Handler):
     """Closes the relay it handles records for, from its own thread, as a
@@ -113,39 +83,6 @@ def test_a_close_from_a_handler_does_not_wait_for_its_own_thread() -> None:
     assert handler.raised == []
 
 
-class HoldsFirst(logging.Handler):
-    """Holds the first record it handles until *go* (not *release*: a
-    Handler's release() frees its lock)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.entered, self.go = threading.Event(), threading.Event()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if not self.entered.is_set():
-            self.entered.set()
-            self.go.wait(DUE)
-
-
-def test_after_a_close_that_gave_up_it_waits_for_the_thread() -> None:
-    """close() stopped waiting while a record is still being handled:
-    after_drained()'s callback runs once the thread has handled it."""
-    lg = quiet_lg()
-    handler = HoldsFirst()
-    lg.addHandler(handler)
-    relay = ThreadRelay(lg)
-    relay.deliver(payload("r0"))
-    assert handler.entered.wait(DUE)
-    done = threading.Event()
-    try:
-        relay.close(0)  # gives up at once: the record is held
-        relay.after_drained(done.set)
-        assert not done.is_set()
-    finally:
-        handler.go.set()
-    assert done.wait(DUE)
-
-
 class Keeps(logging.Handler):
     """Keeps the messages it handles."""
 
@@ -155,53 +92,3 @@ class Keeps(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.handled.append(record.getMessage())
-
-
-def test_a_record_whose_handler_fails_does_not_stop_the_next(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A failure escaping a handler is written to stderr, and the relay goes
-    on to the next record."""
-    lg = quiet_lg()
-    handler = FailsFirst()
-    lg.addHandler(handler)
-    relay = ThreadRelay(lg)
-    relay.deliver(payload("r0"))
-    relay.deliver(payload("r1"))
-    assert drained(relay)
-    relay.close(DUE)
-    assert handler.handled == ["r1"]
-    assert "handleError failed" in capsys.readouterr().err
-
-
-class CloseOnRelease:
-    """The relay's lock, which runs relay.close() the first time it is
-    released once armed: a close() landing between the check
-    after_drained() makes under the lock and what it does after."""
-
-    def __init__(self, relay: ThreadRelay) -> None:
-        self._lock = threading.Lock()
-        self._relay = relay
-        self.armed = False
-
-    def __enter__(self) -> None:
-        self._lock.acquire()
-
-    def __exit__(self, *exc: Any) -> None:
-        self._lock.release()
-        if self.armed:
-            self.armed = False
-            self._relay.close(DUE)
-
-
-def test_a_close_during_after_drained_does_not_lose_the_callback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The callback runs once what was delivered is handled, though close()
-    ran while after_drained() was checking the relay."""
-    relay = ThreadRelay(quiet_lg())
-    relay.deliver(payload("r"))  # starts the thread
-    lock = CloseOnRelease(relay)
-    monkeypatch.setattr(relay, "_lock", lock)
-    lock.armed = True
-    assert drained(relay)

@@ -31,7 +31,6 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
-from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.task import _STARTING, _Task
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
@@ -41,7 +40,6 @@ from tests.helpers.runtime import local_config
 # Where stop() reads the clock: its budget, its waits, and rt-io's share
 STOP_CLOCKS = [
     "appinfra.runtime.core.base",
-    "appinfra.runtime.core.runtime",
     "appinfra.runtime.core.shutdown",
 ]
 
@@ -2089,9 +2087,8 @@ class TestStop:
 
     @pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["spent", "left"])
     def test_rt_io_gets_what_is_left_of_the_budget(self, monkeypatch, timeout):
-        """rt-io's stop waits for what is left of stop()'s budget, at least
-        IO_STOP_FLOOR: a busy rt-io adds at most that past the budget, not
-        IO.stop()'s own default; an idle one is still joined."""
+        """rt-io's stop waits for what is left of stop()'s budget, nothing once
+        it is spent; not IO.stop()'s own default."""
         rt = Runtime(MagicMock(), local_config())
         rt.start()
         given: list[float] = []
@@ -2104,9 +2101,9 @@ class TestStop:
         monkeypatch.setattr(rt._io, "stop", recorded)
         rt.shutdown(timeout=timeout)
         if timeout == 0.0:
-            assert given == [IO_STOP_FLOOR]
+            assert given == [0.0]
         else:
-            assert given[0] > IO_STOP_FLOOR  # what is left: most of the 5 s
+            assert given[0] > 1.0  # what is left: most of the 5 s
 
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()

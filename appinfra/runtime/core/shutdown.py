@@ -10,12 +10,6 @@ from collections.abc import Callable
 
 from .task import _in_task, _Task
 
-# Seconds shutdown() waits for rt-io at least, once its budget is spent: an idle
-# rt-io ends well within it, so it is joined; a busy one (a payload slow to
-# encode or decode) adds at most this past the budget
-IO_STOP_FLOOR = 0.1
-
-
 # Waits up to so many seconds for a task's end; False if it has not ended
 Ended = Callable[[_Task, float], bool]
 

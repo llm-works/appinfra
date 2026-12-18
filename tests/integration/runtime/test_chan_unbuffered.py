@@ -6,9 +6,10 @@ could be: slower, never different in outcome.
 
 Each scenario runs rounds of random interleavings (tests.helpers.interleave)
 and checks, every round: each value whose send returned is received exactly
-once, and one whose send raised never; each sender's values reach each
-receiver in send order; every actor ends; no waiter is left on a channel and
-no send is left pending in the runtime."""
+once (one given back to the closed channel by a stopped receiver, by a
+receive after the round), and one whose send raised never; each sender's
+values reach each receiver in send order; every actor ends; no waiter is left
+on a channel and no send is left pending in the runtime."""
 
 from __future__ import annotations
 
@@ -243,6 +244,17 @@ def closer(
     return close
 
 
+def take_given_back(ch: Chan[Value], book: Ledger) -> None:
+    """Receive what the closed *ch* still holds: values given back after its
+    close by receivers that were stopped holding them, for a later receive."""
+    got = book.receiver()
+    while True:
+        try:
+            got.append(ch.recv(timeout=0))
+        except ChanClosedError:
+            return
+
+
 def wait_until(condition: Callable[[], bool]) -> bool:
     """Poll *condition* until it holds, or DUE passes: for a change that
     nothing signals."""
@@ -471,8 +483,10 @@ class TestStops:
         """A sender and a receiver that are never stopped keep the channel
         live; one of each on a thread task and on the loop are stopped at
         random points. A value handed to a receiver as it is stopped is given
-        back, and received once. Order per receiver is not checked: a value
-        given back reaches a receiver after later ones may have."""
+        back, and received once: by a receiver, or, given back after the
+        close, by a receive once the round is over. Order per receiver is not
+        checked: a value given back reaches a receiver after later ones may
+        have."""
 
         def scenario(r: Round) -> None:
             ch: Chan[Value] = Chan(0)
@@ -491,6 +505,7 @@ class TestStops:
             r.actor(stoppable.canceller(r))
             r.actor(closer(r, [ch], book, race=False))
             r.run()
+            take_given_back(ch, book)
             book.check(at_least=PER_SENDER)  # the sender never stopped
 
         rounds(scenario, ROUNDS)

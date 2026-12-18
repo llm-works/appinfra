@@ -19,10 +19,6 @@ from .ends import _asend, _snapshot
 from .loop import LoopHost
 from .task import TaskDone, _Task
 
-# Seconds drain() waits at least for the ends still being sent, once its
-# deadline has passed: one that crosses to another process arrives well within it
-SEND_FLOOR = 0.1
-
 
 class Delivery:
     """Sends each TaskDone without waiting: at once, or from the loop once a
@@ -79,9 +75,8 @@ class Delivery:
             self._on_loop(chan, end)
 
     def drain(self, deadline: float) -> None:
-        """Wait until *deadline*, and SEND_FLOOR seconds at least, until no end
-        is being reported or left to the loop, whose stop cancels those left to
-        it, logged here."""
+        """Wait until *deadline* until no end is being reported or left to the
+        loop, whose stop cancels those left to it, logged here."""
         me = threading.get_ident()
 
         def drained() -> bool:
@@ -90,9 +85,7 @@ class Delivery:
             return not self._unsent and all(ident == me for ident in self._reporting)
 
         with self._reported:
-            self._reported.wait_for(
-                drained, max(SEND_FLOOR, deadline - time.monotonic())
-            )
+            self._reported.wait_for(drained, max(0.0, deadline - time.monotonic()))
             left = self._unsent
         if left:
             self._lg.warning("task ends not delivered", extra={"count": left})
