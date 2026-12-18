@@ -165,10 +165,10 @@ class Crossing:
         """Tell the child that the task was stopped; never waits."""
         self.send(Stop())
 
-    def finish(self) -> None:
-        """Wait until the child's end closes, every frame it sent handled."""
+    def close(self) -> None:
+        """Close this side of the link now; never waits."""
         self.handed()  # a child that never started: its end goes too
-        self.endpoint.finish()
+        self.endpoint.close()
 
     def after_drained(self, fn: Callable[[], None]) -> None:
         """Call *fn* once the child's records delivered so far are handled."""
@@ -424,9 +424,10 @@ def read_sent() -> None:
 
 
 def report_child(payload: bytes) -> None:
-    """In the child: send the pickled report, close the link, and stop rt-io."""
+    """In the child: send the pickled report, flush the link, and stop rt-io,
+    which closes it."""
     endpoint, io = _Child.endpoint, _Child.io
     assert endpoint is not None and io is not None  # open_child() made them
     _to_parent(endpoint, Report(payload))
-    endpoint.close()
+    endpoint.flush()
     io.stop()

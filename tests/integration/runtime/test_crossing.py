@@ -37,7 +37,7 @@ class SlowFirst(logging.Handler):
 
 
 def test_the_end_follows_the_records_however_long_they_take() -> None:
-    """The relay is held on the first record as the link ends: finish() does
+    """The relay is held on the first record as the link ends: close() does
     not wait for it, and the callback runs once all three are handled."""
     lg = quiet_lg()
     slow = SlowFirst()
@@ -53,7 +53,7 @@ def test_the_end_follows_the_records_however_long_they_take() -> None:
             )
             relay.deliver(pickle.dumps(record))
         assert slow.entered.wait(DUE)
-        crossing.finish()  # the child's end released: the link ends at once
+        crossing.close()  # the child's end released: the link ends at once
         crossing.after_drained(lambda: (seen.append(list(slow.handled)), done.set()))
     assert not done.is_set()  # held behind the records, rt-io stopped or not
     slow.go.set()

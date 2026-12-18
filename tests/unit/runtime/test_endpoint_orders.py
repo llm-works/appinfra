@@ -213,9 +213,11 @@ def test_the_call_ends_as_the_order_gives(order: str, direct: bool) -> None:
         run.play(event)
     assert run.waiter.woken == want.settles
     assert run.outcome == want.outcome
-    # Written by its caller, or queued: then sent once, ahead of what follows it
-    assert run.sent(Call) == (0 if direct else 1)
-    assert direct or isinstance(run.first(), Call)
+    # Written by its caller, or queued: then sent once, ahead of what follows
+    # it, unless this side closed or the link ended before rt-io got to it
+    queued = not direct and order[0] not in "CE"
+    assert run.sent(Call) == int(queued)
+    assert not queued or isinstance(run.first(), Call)
     assert run.sent(Cancel) == want.cancels
     assert run.sent(Return) == want.returns
     assert run.controls.link_ended.call_count == int("E" in order)

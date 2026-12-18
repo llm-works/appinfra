@@ -403,7 +403,8 @@ class Conn:
         _tune(sock)
         self._io, self._lg, self._sock = io, lg, sock
         self._on_frame, self._on_close = on_frame, on_close
-        # Guards _state, _buffered and _writing; senders wait on it for room
+        # Guards _state, _buffered, _written, _flushing and _writing; senders
+        # wait on it for room, flush() for its bytes
         self._cond = threading.Condition()
         self._state = _OPEN
         self._out: deque[memoryview] = (
@@ -411,6 +412,8 @@ class Conn:
         )  # appended by senders, taken by the thread
         self._sent = 0  # of the first chunk of _out; the thread's only
         self._buffered = 0  # bytes in _out
+        self._written = 0  # bytes taken from _out by the socket, ever
+        self._flushing = 0  # flush() calls waiting
         self._writing = False  # the thread was told to write
         self._watched = False  # the selector tells when writable; the thread's
         self._in = bytearray()  # bytes read, not yet a whole frame; the thread's
@@ -463,24 +466,34 @@ class Conn:
                 self._io.call_soon(self._want_write)
         return True
 
+    def flush(self) -> bool:
+        """Wait, off the thread, until the frames queued so far are written;
+        False if the connection closed first."""
+        if self._io.on_thread():
+            raise RuntimeError("flush() would wait on the IO thread")
+        with self._cond:
+            target = self._written + self._buffered
+            self._flushing += 1
+            try:
+                while self._written < target and self._state is _OPEN:
+                    self._cond.wait()
+                return self._written >= target
+            finally:
+                self._flushing -= 1
+
     def close(self) -> None:
-        """Close once the frames queued so far are written; idempotent."""
+        """Close now, dropping the frames not written yet; idempotent."""
         with self._cond:
             if self._state is not _OPEN:
                 return
             self._state = _CLOSING
             self._cond.notify_all()
-        self._io.call_soon(self._flush_close)
+        self._io.call_soon(self._lost)
 
     def _want_write(self) -> None:
         """Thread: write now; what the socket does not take, once it does."""
         if self._state is not _CLOSED:
             self._on_writable()
-
-    def _flush_close(self) -> None:
-        """Thread: close now if nothing is left to write, else once it is."""
-        if self._state is not _CLOSED and not self._out:
-            self._finish()
 
     def _on_readable(self) -> None:
         """Thread: read what the socket holds, and deliver the whole frames."""
@@ -549,18 +562,16 @@ class Conn:
             self._sent = 0
 
     def _wrote(self, written: int) -> None:
-        """Thread: account for *written* bytes; close if a close waited for them."""
+        """Thread: account for *written* bytes, waking who waits for them."""
         with self._cond:
             self._buffered -= written
-            if self._buffered <= LOW_WATER:
+            self._written += written
+            if self._buffered <= LOW_WATER or (written and self._flushing):
                 self._cond.notify_all()
             idle = not self._out
             if idle:
                 self._writing = False
-            closing = self._state is _CLOSING
-        if idle and closing:
-            self._finish()
-        elif idle == self._watched:  # watch while bytes wait, and only then
+        if idle == self._watched:  # watch while bytes wait, and only then
             self._watched = not idle
             self._io._interest(self, writing=self._watched)
 

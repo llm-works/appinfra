@@ -31,6 +31,7 @@ from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.io import (
     _COMPACT_MIN,
     _DIRECT,
+    HIGH_WATER,
     IO,
     LOW_WATER,
     Conn,
@@ -123,6 +124,15 @@ def _read_exactly(sock: socket.socket, count: int) -> bytes:
         chunk = sock.recv(count - len(data))
         if not chunk:
             raise AssertionError(f"EOF after {len(data)} of {count} bytes")
+        data += chunk
+    return bytes(data)
+
+
+def read_all(sock: socket.socket) -> bytes:
+    """Every byte on *sock* until EOF; a read waiting DUE seconds fails."""
+    sock.settimeout(DUE)
+    data = bytearray()
+    while chunk := sock.recv(1 << 16):
         data += chunk
     return bytes(data)
 
@@ -442,14 +452,72 @@ class TestEnds:
         assert inbox.ended.wait(DUE)
         assert len(conn._in) == 0
 
-    def test_close_writes_the_frames_sent_before_it(self, io: IO, pair: Pair) -> None:
+    def test_a_flush_then_close_writes_the_frames_sent_before_it(
+        self, io: IO, pair: Pair
+    ) -> None:
         conn, inbox = opened(io, pair[0])
         payloads = [b"one", os.urandom(1 << 20), b"three"]
         for p in payloads:
             conn.send(p)
+        frames: list[bytes] = []
+        reader = threading.Thread(target=lambda: frames.extend(read_frames(pair[1])))
+        reader.start()  # the peer reads as the flush writes
+        assert conn.flush()
         conn.close()
-        assert read_frames(pair[1]) == payloads  # then EOF
+        reader.join(DUE)
+        assert frames == payloads  # then EOF
         assert inbox.ended.wait(DUE)
+
+    def test_close_drops_what_is_not_written(self, io: IO, pair: Pair) -> None:
+        """The peer reads nothing until the close: what the socket did not
+        take is dropped, and the peer reads EOF after the rest."""
+        conn, inbox = opened(io, pair[0])
+        payload = os.urandom(HIGH_WATER - (1 << 20))  # more than the socket holds
+        conn.send(payload)
+        conn.close()
+        assert inbox.ended.wait(DUE)
+        assert len(read_all(pair[1])) < _HEADER.size + len(payload)
+
+    def test_flush_waits_until_what_was_queued_is_written(
+        self, io: IO, pair: Pair
+    ) -> None:
+        conn, _ = opened(io, pair[0])
+        payload = os.urandom(HIGH_WATER - (1 << 20))  # more than the socket holds
+        conn.send(payload)
+        reader = threading.Thread(
+            target=read_count, args=(pair[1], _HEADER.size + len(payload))
+        )
+        reader.start()
+        assert conn.flush()
+        reader.join(DUE)
+        assert not reader.is_alive()
+
+    def test_a_flush_the_close_cuts_short_is_false(self, io: IO, pair: Pair) -> None:
+        conn, _ = opened(io, pair[0])
+        conn.send(os.urandom(HIGH_WATER - (1 << 20)))  # the peer reads none
+        flushed: list[bool] = []
+        flusher = threading.Thread(target=lambda: flushed.append(conn.flush()))
+        flusher.start()
+        assert wait_until(lambda: conn._flushing == 1)  # Private: it waits
+        conn.close()
+        flusher.join(DUE)
+        assert flushed == [False]
+
+    def test_a_flush_on_the_thread_is_refused(self, io: IO, pair: Pair) -> None:
+        conn, _ = opened(io, pair[0])
+        raised: list[BaseException] = []
+        done = threading.Event()
+
+        def flush() -> None:
+            try:
+                conn.flush()
+            except RuntimeError as e:
+                raised.append(e)
+            done.set()
+
+        io.call_soon(flush)
+        assert done.wait(DUE)
+        assert len(raised) == 1
 
     def test_a_send_after_close_raises(self, io: IO, pair: Pair) -> None:
         conn, inbox = opened(io, pair[0])
@@ -465,6 +533,18 @@ class TestEnds:
         rt_io.stop()
         assert inbox.ended.wait(DUE)
         assert conn.closed.is_set()
+
+    def test_stop_drops_what_is_not_written(self, pair: Pair) -> None:
+        """The peer reads nothing until the stop: the bytes the socket did
+        not take are dropped, and the peer reads EOF after the rest."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        conn, _ = opened(rt_io, pair[0])
+        payload = os.urandom(HIGH_WATER - (1 << 20))  # more than the socket holds
+        conn.send(payload)
+        rt_io.stop()
+        assert conn.closed.is_set()
+        assert len(read_all(pair[1])) < _HEADER.size + len(payload)
 
     def test_a_conn_whose_registration_fails_is_closed(
         self, io: IO, pair: Pair

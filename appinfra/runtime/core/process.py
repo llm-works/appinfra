@@ -286,7 +286,7 @@ class _ProcessTask(_Task):
                 process.start()
         except BaseException:
             self._child_gone()
-            crossing.finish()  # no child: its end goes, and the link ends
+            crossing.close()  # no child: its end goes, and the link ends
             raise
         crossing.handed()
         self._publish(process)
@@ -331,7 +331,7 @@ class _ProcessTask(_Task):
         crossing, process = self._crossing, self._process
         assert crossing is not None and process is not None  # set at the start
         self._child_gone()
-        crossing.finish()  # the link ended: closes this side, never waits
+        crossing.close()  # the link ended: closes this side
         # Its sentinel readable, the child has exited: the reap is at hand
         process.join()
         exitcode = process.exitcode

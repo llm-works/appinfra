@@ -1063,7 +1063,8 @@ result = reply.recv(timeout=5.0)
   local, so that its crossing raises
 - a close on any side closes the channel for all of them; the home exiting fails the calls of
   every proxy with `ChanClosedError`; a proxy's process exiting drops its waiting calls, and the
-  values it already sent stay
+  values it already sent stay. A process task's child that returns or raises writes what it
+  posted before its link closes; one killed may lose it
 - values a proxy sends or posts before its `close()` reach the home before the close, so a
   receiver gets each of them, then `ChanClosedError`. That holds for a `post()` too, which waits
   for nothing, and through a proxy handed on to a third process. It covers calls made on one
