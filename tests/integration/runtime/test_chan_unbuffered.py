@@ -71,9 +71,11 @@ def prt() -> Iterator[Runtime]:
     """A runtime with a real logger: the runtime carries it into each
     child, which a mock cannot be."""
     lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
-    runtime = with_log_thread(_started(Runtime(lg, local_config())))
-    yield runtime
-    runtime.shutdown()
+    runtime = _started(Runtime(lg, local_config()))
+    try:
+        yield with_log_thread(runtime)
+    finally:
+        runtime.shutdown()
 
 
 class Ledger:

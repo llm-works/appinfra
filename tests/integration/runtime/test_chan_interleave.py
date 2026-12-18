@@ -146,8 +146,10 @@ def rt() -> Iterator[Runtime]:
         local_config(),
     )
     runtime.start()
-    yield with_log_thread(runtime)
-    runtime.shutdown()
+    try:
+        yield with_log_thread(runtime)
+    finally:
+        runtime.shutdown()
 
 
 class TestAcrossProcesses:

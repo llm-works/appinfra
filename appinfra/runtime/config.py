@@ -32,7 +32,7 @@ class ProcessConfig:
         method: The multiprocessing start method of each child.
         log_buffer: Bytes of records a child may have on their way to the
             handlers before its log calls wait: the buffer of its log socket,
-            which the OS may round or cap.
+            below 2 GiB, which the OS may round or cap.
     """
 
     method: str = "forkserver"
@@ -50,8 +50,10 @@ class ProcessConfig:
         log_buffer = self.log_buffer
         if isinstance(log_buffer, bool) or not isinstance(log_buffer, int):
             raise ValueError(f"log_buffer must be an int, not {log_buffer!r}")
-        if log_buffer <= 0:
-            raise ValueError(f"log_buffer must be positive, not {log_buffer}")
+        if not 0 < log_buffer < 1 << 31:  # a C int, as a socket option takes
+            raise ValueError(
+                f"log_buffer must be between 1 and {(1 << 31) - 1}, not {log_buffer}"
+            )
 
 
 @dataclass(frozen=True)

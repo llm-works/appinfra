@@ -40,7 +40,7 @@ from ...chan.chan import Chan
 from ...chan.endpoint import Controls, Endpoint
 from ...chan.errors import ClosedError
 from ...chan.handing import handing
-from ...chan.io import IO, framed, tune
+from ...chan.io import IO, MAX_FRAME, framed, tune
 from ...chan.link import LinkEnd, link
 from ...chan.stop import StopSignal
 from ...relay import Relay
@@ -248,8 +248,10 @@ class _Sink:
 
     def put(self, record: logging.LogRecord) -> None:
         """Write *record*, waiting for room; on rt-io, post it; before the
-        link opens, hold it."""
+        link opens, hold it. ValueError if it is longer than a frame."""
         payload = pickle.dumps(record, pickle.HIGHEST_PROTOCOL)
+        if len(payload) > MAX_FRAME:  # the parent would end the socket at it
+            raise ValueError(f"log record of {len(payload)} bytes exceeds {MAX_FRAME}")
         io = self._io
         if io is not None and io.on_thread():
             _post(self._system, payload)

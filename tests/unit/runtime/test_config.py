@@ -56,8 +56,8 @@ class TestConfig:
         with pytest.raises(ValueError, match="'thread'"):
             ProcessConfig(method="thread")
 
-    @pytest.mark.parametrize("bad", [0, -1, 1.5, True, "64k"])
-    def test_a_log_buffer_must_be_a_positive_int(self, bad: object) -> None:
+    @pytest.mark.parametrize("bad", [0, -1, 1 << 31, 1.5, True, "64k"])
+    def test_a_log_buffer_must_be_an_int_a_socket_takes(self, bad: object) -> None:
         with pytest.raises(ValueError, match="log_buffer"):
             ProcessConfig(log_buffer=bad)  # type: ignore[arg-type]
 

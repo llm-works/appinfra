@@ -9,8 +9,11 @@ from __future__ import annotations
 import logging
 import pickle
 import socket
+import struct
 import threading
 import time
+
+import pytest
 
 from appinfra.runtime import Chan
 from appinfra.runtime.chan.io import framed
@@ -74,20 +77,22 @@ def test_the_log_ends_after_the_records_however_long_they_take() -> None:
         relay.close(DUE)
 
 
-def test_both_ends_of_the_log_socket_buffer_what_was_asked() -> None:
-    """The child's end, and the relay's once it watches it, not at the link's
-    size: at most twice the bytes asked, as Linux doubles them."""
+def test_the_log_socket_buffers_what_was_asked() -> None:
+    """The child's end holds the bytes asked, at most twice them, as Linux
+    doubles them; the relay's, once it watches it, is not at the link's size.
+    Only the sender's bounds a Unix socket: macOS may keep the receiver's
+    default, below what was asked."""
     lg = quiet_lg()
     relay = ThreadRelay(lg)
     with running_io() as io:
         crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
-        sizes = [crossing.linked.log.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)]
+        sent = crossing.linked.log.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        assert LOG_BUFFER <= sent <= 2 * LOG_BUFFER
         here = crossing._log  # Private: the relay's end, until watched
         assert here is not None
-        crossing.handed()  # closes the child's end here
+        # The child's end still open: no end read, so the relay keeps this one
         crossing.watch_log(lambda: None)
-        sizes.append(here.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
-        assert all(LOG_BUFFER <= size <= 2 * LOG_BUFFER for size in sizes), sizes
+        assert here.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) <= 2 * LOG_BUFFER
         crossing.close()
     relay.close(DUE)
 
@@ -138,3 +143,31 @@ def _until_writing(sink: controls_module._Sink) -> None:
     while not (sink._lock.locked() and sink._io is not None):
         assert time.monotonic() < deadline, "the write never began"
         time.sleep(0.001)
+
+
+def test_a_record_longer_than_a_frame_is_refused_and_the_next_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One record the parent would take for a corrupt stream raises in put(),
+    for its handler to report; the socket stays, and the next arrives."""
+    monkeypatch.setattr(controls_module, "MAX_FRAME", 400, raising=False)
+    sink = controls_module._Sink()  # Private: the child's sink, made directly
+    here, child_end = socket.socketpair()
+    with running_io() as io, here:
+        sink.opened(child_end, Chan(None), io)
+        with pytest.raises(ValueError, match="exceeds"):
+            sink.put(record("x" * 1000))
+        sink.put(record("next"))
+        sink.close()
+        (size,) = struct.unpack("!I", here.recv(4))
+        assert pickle.loads(_read(here, size)).getMessage() == "next"
+
+
+def _read(sock: socket.socket, size: int) -> bytes:
+    """*size* bytes from *sock*."""
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        assert chunk, "the socket ended early"
+        data += chunk
+    return data
