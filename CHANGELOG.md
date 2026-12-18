@@ -218,6 +218,7 @@ For API stability guarantees and deprecation policy, see
 - A process task's child logging faster than the parent's handlers waits for them, as a log call
   does in one process; its records no longer pile up in memory without bound. How far it may run
   ahead is `ProcessConfig.log_buffer` (`process.log_buffer`, 256 KiB by default).
+- `make clean` removes coverage's per-process data files (`.coverage.<host>.pid<N>.<random>`).
 - `make deps`: the available column shows the newest release whenever it is newer than the
   installed one, within the range or not. It showed only releases outside the range, so a package
   behind that CI does not install showed the release it is behind in no column.
