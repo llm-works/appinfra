@@ -209,11 +209,11 @@ class TestClose:
         self, homed: Callable[[int | None], Homed]
     ) -> None:
         """The caller is cancelled after its Result came, before it resumed:
-        the value is given back, and a receive at the closed home waiting
-        for it gets it."""
+        the value is given back to the closed home, and a later receive there
+        gets it. A receive at the home meanwhile does not wait for it."""
         h = homed(0)
 
-        async def scenario() -> Any:
+        async def scenario() -> None:
             task = asyncio.create_task(h.proxy.arecv(DUE))
             await asyncio.to_thread(_parked, h.chan, 1)
             # From here the loop is not let go until the cancel: the task
@@ -223,15 +223,18 @@ class TestClose:
             while h.caller._pending and time.monotonic() < deadline:  # Private
                 time.sleep(0.001)  # its Result settles the call, off the loop
             h.chan.close()
-            drain, got = _in_thread(lambda: h.chan.recv(timeout=DUE))
-            assert _parked(h.chan, 1), "drained with the value still out"
+            with pytest.raises(ClosedError):  # closed and empty for now
+                h.chan.recv(timeout=0)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            await asyncio.to_thread(drain.join, DUE)
-            return got[0]
 
-        assert asyncio.run(scenario()) == 3
+        asyncio.run(scenario())
+        # The Return crosses the link, which signals nothing here
+        deadline = time.monotonic() + DUE
+        while not len(h.chan) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert h.chan.recv(timeout=0) == 3
 
     def test_the_link_ending_closes_the_proxy(
         self, homed: Callable[[int | None], Homed]

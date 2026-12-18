@@ -13,13 +13,11 @@ from .waiter import Waiter
 
 @dataclass(frozen=True, slots=True)
 class Decoded:
-    """A decoded Result: the *value* received, or the *error* its caller raises;
-    *lost* when a value could not be decoded."""
+    """A decoded Result: the *value* received, or the *error* its caller raises."""
 
     value: Any = None
     error: BaseException | None = None
     received: bool = False
-    lost: bool = False
     cancelled: bool = False
     seq: int = 0
 

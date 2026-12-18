@@ -896,8 +896,7 @@ a depth means: log it, alert, or slow its senders.
 - `timeout=0` means do not wait (`TimeoutError` when the call would have to wait)
 - after `close()`, a receive still gets the buffered values, then raises `ChanClosedError`; a
   send raises `ChanClosedError`. A value handed to a receiver that is cancelled before it resumes
-  comes back to the channel: until it is back, or kept, a receive waits for it instead of
-  raising
+  comes back to the channel, closed or not, for a later receive; a receive does not wait for it
 - `send()`, `recv()`, `asend()`, `arecv()`, `call()`, `acall()`, `select()` and `aselect()` take
   `stop=`, a [`StopSignal`](#stopsignal): the wait ends with `StoppedError` once it is set.
   Without it a wait goes on past a stop of the waiting task. One that need not wait completes

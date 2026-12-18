@@ -34,7 +34,6 @@ from .link import (
     Release,
     Result,
     Return,
-    Taken,
     describe,
     pack,
     posted,
@@ -301,20 +300,13 @@ class Endpoint:
             if waiting:
                 pending.abandoned = True
         if not waiting:  # answered before the caller left
-            self.give_back(pending, pending.answer)
+            self._give_back(pending, pending.answer)
         elif not pending.stopped:  # else a stop's Cancel is on its way
             self._post(Cancel(pending.call_id))
 
-    def taken(self, pending: Pending) -> None:
-        """The value *pending* received was kept, or dropped."""
-        self._post(Taken(pending.call_id))
-
     def _kept(self, pending: Pending) -> Any:
         """The outcome of *pending* for its caller, as _outcome()."""
-        answer = pending.answer
-        if pending.op == "recv" and (answer.received or answer.lost):
-            self.taken(pending)
-        return _outcome(answer)
+        return _outcome(pending.answer)
 
     def _decoded(self, result: Result) -> Decoded:
         """*result* decoded; a payload that cannot be is its caller's error, and
@@ -336,7 +328,7 @@ class Endpoint:
             self._lg.error(
                 "value from another process cannot be decoded", extra={"exception": e}
             )
-            return Decoded(error=e, lost=True)
+            return Decoded(error=e)
         return Decoded(value, received=True, seq=result.seq)
 
     def _settle(self, result: Result) -> None:
@@ -353,13 +345,11 @@ class Endpoint:
                     pending.answer = answer
                     pending.waiter.settle(Outcome.DONE)  # wakes, waits for nothing
                 return
-        self.give_back(pending, answer)
+        self._give_back(pending, answer)
 
     def _feed(self, pending: Pending, answer: Decoded) -> None:
         """Hand the value of *answer* to a follower and receive the next one for
         it, or end it: closed, or with the error; under the lock."""
-        if answer.received or answer.lost:
-            self.taken(pending)
         if not answer.received:
             closed = isinstance(answer.error, ClosedError)
             pending.waiter.value = answer.error
@@ -371,26 +361,23 @@ class Endpoint:
         data = self._codec.encode(())
         self._post(Call(pending.call_id, pending.object_id, "recv", data, None))
 
-    def give_back(self, pending: Pending, answer: Decoded) -> None:
-        """Return the value of *answer*, if it is one *pending* received, to
-        the home; one that cannot be encoded again is logged."""
-        if pending.op != "recv":
-            return
-        if answer.lost:
-            self.taken(pending)
-            return
-        if not answer.received:
-            return
+    def _give_back(self, pending: Pending, answer: Decoded) -> None:
+        """Return the value of *answer*, if *pending* received one, to the home."""
+        if pending.op == "recv" and answer.received:
+            self.give_back(pending.object_id, answer.value, answer.seq)
+
+    def give_back(self, object_id: int, value: Any, seq: int) -> None:
+        """Return *value*, received from *object_id*, to its home at *seq*;
+        one that cannot be encoded again is logged."""
         try:
-            data = self._codec.encode(answer.value)
+            data = self._codec.encode(value)
         except Exception as e:
             self._lg.warning(
                 "given-back value dropped: cannot be encoded again",
-                extra={"object_id": pending.object_id, "exception": e},
+                extra={"object_id": object_id, "exception": e},
             )
-            self.taken(pending)
             return
-        self._post(Return(pending.object_id, data, answer.seq, pending.call_id))
+        self._post(Return(object_id, data, seq))
 
     def _answer(self, result: Result) -> None:
         """Post the home's *result*, unless its call was posted: no one waits

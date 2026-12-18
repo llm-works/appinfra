@@ -88,9 +88,8 @@ class TestPromise:
         with chan._lock:
             chan._state.queue(sending=False).append(waiter)
         promise.settle(1)
-        assert chan._state.inflight == 1  # handed to the waiter
+        assert waiter.outcome is Outcome.DONE  # handed to the waiter
         chan._end_wait(waiter, chan._state.receivers, Outcome.GONE)
-        assert chan._state.inflight == 0
         assert len(chan) == 1
         assert promise.wait(0) == 1
 
@@ -139,8 +138,7 @@ class TestWhenSettled:
         (post,) = posted
         post()
         assert reacted == [True]
-        state = promise._chan._state
-        assert not state.receivers and state.inflight == 0  # kept, as a receive
+        assert not promise._chan._state.receivers
 
     def test_a_failure_posts_it_too(self) -> None:
         promise: Promise[int] = Promise()
