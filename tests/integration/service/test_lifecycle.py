@@ -6,6 +6,7 @@ finalize(), and its readiness."""
 
 from __future__ import annotations
 
+import contextvars
 from collections.abc import Iterator
 
 import pytest
@@ -20,7 +21,7 @@ from appinfra.runtime import (
     TaskKind,
     TaskState,
 )
-from appinfra.service import Config, NotReadyError, Services, SetupError
+from appinfra.service import Config, NotReadyError, Service, Services, SetupError
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, AsyncProbe, Probe, Ticks
 
@@ -121,6 +122,32 @@ def test_a_failed_finalize_leaves_the_outcome(services: Services, lg: Logger) ->
     task = services.spawn(probe)
     assert task.wait(DUE) == 3
     assert task.state is TaskState.SUCCEEDED
+
+
+_set_up: contextvars.ContextVar[str] = contextvars.ContextVar("set_up", default="no")
+
+
+class _SetsUp(Service):
+    """Sets a ContextVar in setup(); run() returns what it reads."""
+
+    def __init__(self, lg: Logger) -> None:
+        self._lg = lg
+
+    @property
+    def name(self) -> str:
+        return "svc"
+
+    def setup(self) -> None:
+        _set_up.set("yes")
+
+    def run(self) -> str:
+        return _set_up.get()
+
+
+def test_a_sync_service_s_steps_share_one_context(
+    services: Services, lg: Logger
+) -> None:
+    assert services.spawn(_SetsUp(lg)).wait(DUE) == "yes"
 
 
 def test_an_async_service_runs_on_the_loop(services: Services, lg: Logger) -> None:

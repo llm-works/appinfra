@@ -522,9 +522,10 @@ async def run_hooks(hooks: list[Callable[[Any], Any]], item: Any) -> Any:
 
 - an async *fn* is awaited in the task itself. With `uninterrupted=True`, or marked
   `@uninterrupted`, it runs to its end through a cancel
-- a plain *fn* runs on a thread, never on the event loop, and `this_task()` there is the calling
-  task's, with its stop. It runs to its end: the task's stop is what *fn* sees, and the call waits
-  for it to return through any cancel
+- a plain *fn* runs on a thread, never on the event loop, in a copy of the calling task's
+  context: `this_task()` there is the calling task's, with its stop, and a `ContextVar` *fn* sets
+  is seen neither by the caller nor by the next call. It runs to its end: the task's stop is what
+  *fn* sees, and the call waits for it to return through any cancel
 - a stop that came while *fn* ran to its end is not lost: the call returns *fn*'s outcome, and
   the cancel is raised at the task's next await. A task that returns before one ends stopped
 - any other cancel, of the task's own asyncio code (`asyncio.timeout()`, a `TaskGroup`), is raised

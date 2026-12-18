@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+import contextvars
+import functools
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from ..runtime import Chan, ChanClosedError, StoppedError, sync_lane, this_task
@@ -21,30 +23,52 @@ from .messages import Message, Readiness, Ready, Started, Stopped
 Handoff = list[Readiness]
 
 
+# Given a step, what the lifecycle calls for it
+Step = Callable[[], Any]
+Steps = Callable[[Step], Step]
+
+
 async def run(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
-    """The lifecycle, its steps called as the service's kind needs; returns
-    what run() returned."""
-    _begin(service, ready, inbox)
-    me = this_task()
-    try:
-        with _setting_up(service):
-            await me.call(service.setup)
-        try:
-            _started(service)
-            return await me.call(service.run)
-        finally:
-            with _finalizing(service):
-                await me.call(service.finalize, uninterrupted=True)
-    finally:
-        _tell_if_stopped(service, inbox)
+    """The lifecycle of an AsyncService; returns what run() returned."""
+    return await _lifecycle(service, ready, inbox, _as_is)
 
 
 @sync_lane
 async def run_on_sync_lane(
     service: Service, ready: Handoff, inbox: Chan[Message]
 ) -> Any:
-    """run(), for a sync service: on a Scheduler, it holds a sync slot."""
-    return await run(service, ready, inbox)
+    """run(), for a sync service: its steps in one context, as one plain
+    function's; on a Scheduler, it holds a sync slot."""
+    context = contextvars.copy_context()
+    # Entered by one step at a time: a call waits for its step to end
+    return await _lifecycle(
+        service, ready, inbox, lambda step: functools.partial(context.run, step)
+    )
+
+
+def _as_is(step: Step) -> Step:
+    """*step* itself."""
+    return step
+
+
+async def _lifecycle(
+    service: Service, ready: Handoff, inbox: Chan[Message], steps: Steps
+) -> Any:
+    """The lifecycle, each step called as *steps* gives it; returns what
+    run() returned."""
+    _begin(service, ready, inbox)
+    me = this_task()
+    try:
+        with _setting_up(service):
+            await me.call(steps(service.setup))
+        try:
+            _started(service)
+            return await me.call(steps(service.run))
+        finally:
+            with _finalizing(service):
+                await me.call(steps(service.finalize), uninterrupted=True)
+    finally:
+        _tell_if_stopped(service, inbox)
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:
