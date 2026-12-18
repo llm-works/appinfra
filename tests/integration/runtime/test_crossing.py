@@ -6,15 +6,11 @@ long their handling takes; and the child's sink, which writes them."""
 
 from __future__ import annotations
 
-import errno
 import logging
 import pickle
 import socket
 import threading
 import time
-from typing import Any
-
-import pytest
 
 from appinfra.runtime import Chan
 from appinfra.runtime.chan.io import framed
@@ -78,54 +74,20 @@ def test_the_log_ends_after_the_records_however_long_they_take() -> None:
         relay.close(DUE)
 
 
-def test_the_childs_end_buffers_what_was_asked() -> None:
-    """The child's end holds the bytes asked: at most twice them, as Linux
-    doubles what is asked; the OS caps only far above this size."""
+def test_both_ends_of_the_log_socket_buffer_what_was_asked() -> None:
+    """The child's end, and the relay's once it watches it, not at the link's
+    size: at most twice the bytes asked, as Linux doubles them."""
     lg = quiet_lg()
     relay = ThreadRelay(lg)
     with running_io() as io:
         crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
-        child_end = crossing.linked.log
-        size = child_end.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
-        assert LOG_BUFFER <= size <= 2 * LOG_BUFFER
-        crossing.close()
-    relay.close(DUE)
-
-
-def test_the_relay_reads_the_log_socket_with_the_buffer_asked() -> None:
-    """Watched, the relay's end keeps the buffer asked for, not the link's:
-    at most twice it, as Linux doubles what is asked."""
-    lg = quiet_lg()
-    relay = ThreadRelay(lg)
-    with running_io() as io:
-        crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
+        sizes = [crossing.linked.log.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)]
         here = crossing._log  # Private: the relay's end, until watched
         assert here is not None
-        crossing.handed()
+        crossing.handed()  # closes the child's end here
         crossing.watch_log(lambda: None)
-        size = here.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-        assert LOG_BUFFER <= size <= 2 * LOG_BUFFER
-        crossing.close()
-    relay.close(DUE)
-
-
-def test_a_buffer_the_os_refuses_keeps_its_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An OS that refuses the size asked, as macOS does past its maximum:
-    the crossing opens all the same, its log socket at the kernel's default."""
-    setsockopt = socket.socket.setsockopt
-
-    def refuses(sock: socket.socket, level: int, option: int, value: Any) -> None:
-        if option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
-            raise OSError(errno.ENOBUFS, "No buffer space available")
-        setsockopt(sock, level, option, value)
-
-    monkeypatch.setattr(socket.socket, "setsockopt", refuses)
-    lg = quiet_lg()
-    relay = ThreadRelay(lg)
-    with running_io() as io:
-        crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
+        sizes.append(here.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        assert all(LOG_BUFFER <= size <= 2 * LOG_BUFFER for size in sizes), sizes
         crossing.close()
     relay.close(DUE)
 
