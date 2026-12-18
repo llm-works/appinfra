@@ -99,6 +99,7 @@ class LoopHost:
         try:
             _resumed(loop.run_forever, lambda: self._after_exit(loop))
             tasks = asyncio.all_tasks(loop)
+            calls.close(loop)  # first: a call's wait reads it, at any cancel
             for task in tasks:
                 task.cancel(calls.CLOSING)  # ends a sync call's wait too
             gathered = asyncio.gather(*tasks, return_exceptions=True)

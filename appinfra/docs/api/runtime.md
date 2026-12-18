@@ -1750,7 +1750,7 @@ turns on the scheduler's decisions alone.
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
 | `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` a sync slot |
-| `LOOP_CLOSING` | the message of the cancel a runtime's loop gives each task left as it closes (`CancelledError.args`): after it, a task calls nothing it would wait for, as the loop's last wait has no bound |
+| `loop_closing()` | true on a runtime's event loop once it is closing and cancelling the tasks left on it: a task cancelled then calls nothing it would wait for, as the loop's last wait has no bound |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |

@@ -14,10 +14,10 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from ..runtime import (
-    LOOP_CLOSING,
     Chan,
     ChanClosedError,
     StoppedError,
+    loop_closing,
     sync_lane,
     this_task,
 )
@@ -70,8 +70,8 @@ async def run(
         try:
             _started(service)
             return await me.call(steps(service.run))
-        except asyncio.CancelledError as e:
-            closing = e.args == (LOOP_CLOSING,)
+        except asyncio.CancelledError:
+            closing = loop_closing()
             raise
         finally:
             await _finalize(service, steps, closing)

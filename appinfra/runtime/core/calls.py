@@ -14,6 +14,7 @@ import functools
 import os
 import queue
 import threading
+import weakref
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -21,9 +22,29 @@ from ..chan.stop import StopSignal
 from .callables import _async_callable, _check_has_result
 from .uninterrupted import is_uninterrupted
 
-# The message of the cancels a closing loop ends its tasks with: a call's
-# wait ends on it, leaving its function to a thread no one waits for
+# The message of the cancels a closing loop ends its tasks with. Not what a
+# wait reads: a cancel that comes while another is pending loses its message
 CLOSING = "appinfra: the runtime's loop is closing"
+
+# The runtimes' loops that are closing: on one, a call's wait ends at the
+# first cancel, leaving its function to a thread no one waits for
+_closing: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+
+
+def close(loop: asyncio.AbstractEventLoop) -> None:
+    """Mark *loop* closing, before it cancels the tasks left on it."""
+    _closing.add(loop)
+
+
+def loop_closing() -> bool:
+    """True on a runtime's event loop once it is closing: a task cancelled
+    there is to call nothing it would wait for, as the loop's last wait has
+    no bound."""
+    try:
+        return asyncio.get_running_loop() in _closing
+    except RuntimeError:  # no loop running here
+        return False
+
 
 # Seconds a thread waits for another call before it retires
 _IDLE = 30.0
@@ -238,8 +259,8 @@ async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) ->
         done.add_done_callback(functools.partial(_wake, waiter))
         try:
             await waiter
-        except asyncio.CancelledError as e:
-            if e.args == (CLOSING,):
+        except asyncio.CancelledError:
+            if task.get_loop() in _closing:
                 raise
             cancelled = True
     if cancelled and not stop.is_set():

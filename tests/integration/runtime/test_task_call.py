@@ -7,6 +7,7 @@ that awaits it."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -17,6 +18,7 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Runtime,
     StoppedError,
+    StopSignal,
     Target,
     sync_lane,
     this_task,
@@ -264,6 +266,28 @@ def test_a_lost_sync_call_does_not_hold_the_loop_through_shutdown(
         assert rt._host._thread is None  # joined: the loop ended and closed
     finally:
         release.set()
+
+
+def test_a_closing_loop_ends_a_wait_another_cancel_reached_first() -> None:
+    """Two cancels before the task wakes: asyncio raises the first, without
+    the closing one's message. The wait still ends at once."""
+
+    async def main() -> bool:
+        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        task = asyncio.ensure_future(calls._to_end(lambda: done, StopSignal()))
+        await asyncio.sleep(0)  # parked in the wait
+        task.cancel()  # a kill's
+        calls.close(asyncio.get_running_loop())  # as LoopHost does, closing
+        task.cancel(calls.CLOSING)
+        try:
+            await asyncio.sleep(0)  # the task's step: it raises, or waits again
+            return task.done()
+        finally:
+            done.set_result(None)  # a task waiting again ends with the call
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert asyncio.run(main()) is True
 
 
 def test_a_cancel_asked_for_before_the_call_is_not_lost_in_it(rt: Runtime) -> None:
