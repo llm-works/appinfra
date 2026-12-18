@@ -32,7 +32,6 @@ from .link import (
     Release,
     Result,
     Return,
-    Taken,
     describe,
     posted,
 )
@@ -99,10 +98,6 @@ class Home:
         self._objects: dict[int, _Export] = {}
         self._by_object: dict[int, int] = {}  # id() of an object: its id here
         self._parked: dict[int, _CallWaiter] = {}
-        # The Chan of each receive whose value was posted to the other side:
-        # in flight there until a Taken or a Return for the call comes back,
-        # or the link ends (State.inflight)
-        self._handed: dict[int, Chan[Any]] = {}
         # The calls on objects that are proxies here, homed across another link
         self._relays = Relays(post)
         # Guards the tables and _closed. Taken after a Chan's lock,
@@ -131,8 +126,6 @@ class Home:
             self._cancel(frame.call_id)
         elif isinstance(frame, Return):
             self._give_back(frame)
-        elif isinstance(frame, Taken):
-            self._dropped(frame.call_id)
         else:
             self._release(frame)
 
@@ -143,13 +136,9 @@ class Home:
             self._objects.clear()
             self._by_object.clear()
             parked = list(self._parked.values())
-            handed = list(self._handed.values())
-            self._handed.clear()
         self._relays.close()
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
-        for chan in handed:
-            chan._kept()
 
     def _call(self, call: Call) -> None:
         """Run *call*; whatever it raises fails it alone."""
@@ -203,8 +192,6 @@ class Home:
             else:
                 done, value, seq = state.take()
             if done:
-                if not sending:
-                    self._track(call.call_id, chan, counted=False)
                 if not posted(call.call_id):  # its Result would be dropped: none made
                     self._post(Result(call.call_id, value=value, seq=seq))
                 return
@@ -248,7 +235,9 @@ class Home:
                 del self._by_object[id(export.chan)]
 
     def _give_back(self, frame: Return) -> None:
-        """Put the value of *frame* back in its object, in its send order."""
+        """Put the value of *frame* back in its object, in its send order: in
+        the Chan, or across the link the object is a proxy of. Dropped once the
+        object is released."""
         try:
             # First, also where the value is not used: a Chan in it is released
             # only once decoded
@@ -258,39 +247,13 @@ class Home:
                 "returned value dropped: cannot be decoded",
                 extra={"object_id": frame.object_id, "exception": e},
             )
-            self._dropped(frame.call_id)
             return
-        if self._relays.give_back(frame.call_id):
-            return
-        if self.exported(frame.object_id) is None:
-            self._dropped(frame.call_id)
-            return
-        with self._lock:
-            chan = self._handed.pop(frame.call_id, None)
-        if chan is not None:  # None once the link ended: out of flight already
+        chan = self.exported(frame.object_id)
+        if isinstance(chan, _ChanProxy):
+            chan._endpoint.give_back(chan._object_id, value, frame.seq)
+        elif chan is not None:
             with chan._lock:
                 chan._state.give_back(value, frame.seq)
-
-    def _track(self, call_id: int, chan: Chan[Any], *, counted: bool) -> None:
-        """Mark the value of the receive *call_id* in flight on *chan*."""
-        with self._lock:
-            closed = self._closed
-            if not closed:
-                self._handed[call_id] = chan
-        if closed:
-            if counted:
-                chan._state.kept()
-        elif not counted:
-            chan._state.out()
-
-    def _dropped(self, call_id: int) -> None:
-        """The value of the receive *call_id* is out of flight: kept, or lost."""
-        if self._relays.taken(call_id):
-            return
-        with self._lock:
-            chan = self._handed.pop(call_id, None)
-        if chan is not None:
-            chan._kept()
 
     def _cancel(self, call_id: int) -> None:
         """End the parked call *call_id* as cancelled, unless settled already."""
@@ -307,9 +270,6 @@ class Home:
         with self._lock:
             self._parked.pop(waiter.call_id, None)
             closed = self._closed
-        if waiter.receiving and waiter.outcome is Outcome.DONE:
-            # Handed a value, counted in flight (State._hand())
-            self._track(waiter.call_id, waiter.chan, counted=True)
         if not closed:
             self._post(_result(waiter))
 
@@ -321,8 +281,7 @@ class Home:
         """*result* with its payload encoded; a failure becomes its call's error."""
         try:
             return self._encoded(result)
-        except Exception as e:
-            self._dropped(result.call_id)  # a value it held is lost
+        except Exception as e:  # a value it held is lost
             error = RuntimeError(f"result could not be sent: {describe(e)}")
             return Result(result.call_id, error=self._codec.encode(error))
 
@@ -341,8 +300,7 @@ class Home:
         else:
             try:
                 return replace(result, value=self._codec.encode(result.value))
-            except Exception as e:
-                self._dropped(result.call_id)  # the value is lost, out of flight
+            except Exception as e:  # the value is lost
                 self._lg.error(
                     "value for another process cannot be encoded",
                     extra={"exception": e},

@@ -137,9 +137,10 @@ class TestFollow:
         latest.follow(chan)()  # ended at once: nothing to end
         assert (latest.get(), latest.is_closed()) == (5, True)
 
-    def test_a_value_given_back_to_a_closed_chan_is_its_last(self) -> None:
+    def test_the_close_ends_it_with_a_value_still_out(self) -> None:
         """Private: another receiver, handed the value before the close, leaves
-        without it. The follower gets it, and the close."""
+        without it after. The follower has ended at the close; the value is
+        back in the Chan for a later receive."""
         chan: Chan[int] = Chan(0)
         waiter = ThreadWaiter()
         with chan._lock:
@@ -148,9 +149,9 @@ class TestFollow:
         latest.follow(chan)
         chan.send(7, timeout=0)  # to the receiver that came first
         chan.close()
-        assert not latest.is_closed()
+        assert (latest.get(), latest.is_closed()) == (0, True)
         chan._end_wait(waiter, chan._state.receivers, Outcome.GONE)
-        assert (latest.get(), latest.is_closed()) == (7, True)
+        assert chan.recv(timeout=0) == 7
 
     def test_ended_it_takes_no_more(self) -> None:
         chan: Chan[int] = Chan(1)

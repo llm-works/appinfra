@@ -45,11 +45,6 @@ def waiting(promise: Promise[Any]) -> int:
     return len(promise._chan._state.receivers)
 
 
-def in_flight(promise: Promise[Any]) -> int:
-    """Private: how many values handed to a wait are not yet confirmed kept."""
-    return promise._chan._state.inflight
-
-
 def waiter(promise: Promise[int], got: Chan[object]) -> threading.Thread:
     """A started thread that waits on *promise* and sends what it got to *got*."""
 
@@ -98,7 +93,6 @@ class TestBlockingWaits:
         for thread in threads:
             joined(thread)
         assert waiting(promise) == 0
-        assert in_flight(promise) == 0
 
     def test_every_waiting_thread_has_the_error_raised(self) -> None:
         promise: Promise[int] = Promise()
@@ -203,7 +197,6 @@ class TestAwait:
         promise.settle(42)
         assert await asyncio.wait_for(both, DUE) == [42, 42]
         assert waiting(promise) == 0
-        assert in_flight(promise) == 0
 
     @pytest.mark.asyncio
     async def test_an_await_has_the_error_raised(self) -> None:
@@ -299,7 +292,6 @@ class TestSelect:
         assert [got.recv(DUE), got.recv(DUE)] == [(1, promise), (1, promise)]
         for thread in threads:
             joined(thread)
-        assert in_flight(promise) == 0
         assert len(other._state.receivers) == 0
 
     @pytest.mark.parametrize("error", SELECTS_OWN, ids=lambda e: type(e).__name__)
@@ -315,7 +307,6 @@ class TestSelect:
             promise.wait(0)
         assert raised.value is error
         assert getattr(error, "index", None) is None
-        assert in_flight(promise) == 0
 
     def test_a_select_another_case_completed_leaves_the_promise_as_it_was(
         self,
@@ -352,7 +343,6 @@ class TestSelect:
         promise.settle(42)
         assert await asyncio.wait_for(selected, DUE) == (1, promise)
         assert promise.wait(0) == 42
-        assert in_flight(promise) == 0
 
     @pytest.mark.asyncio
     async def test_an_awaited_select_cancelled_as_it_completes_gives_the_value_back(
@@ -363,11 +353,9 @@ class TestSelect:
         selected = asyncio.ensure_future(aselect(Recv(promise)))
         await parked(promise)
         promise.settle(42)
-        assert in_flight(promise) == 1  # handed over, not yet kept
         selected.cancel()
         with pytest.raises(asyncio.CancelledError):
             await selected
-        assert in_flight(promise) == 0
         assert promise.wait(0) == 42
 
     @pytest.mark.asyncio
@@ -504,8 +492,6 @@ class TestAcrossProcesses:
         promise.settle(42)
         assert [child.wait(DUE) for child in children] == [42, 42, 42]
         assert promise.wait(0) == 42  # still there, after three reads from afar
-        # Each child confirms its read over the link, or its link's end does
-        assert wait_until(lambda: in_flight(promise) == 0, DUE)
 
     def test_one_process_settles_it_for_another(self, rt: Runtime) -> None:
         promise: Promise[int] = Promise()

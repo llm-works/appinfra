@@ -23,7 +23,6 @@ from appinfra.runtime.chan.link import (
     Cancel,
     Result,
     Return,
-    Taken,
     pack,
     unpack,
 )
@@ -94,7 +93,6 @@ class Expected:
     outcome: object  # VALUE, or the error class the caller gets; None if gone
     cancels: int
     returns: int  # the value given back to its home
-    takens: int  # the value kept, told to its home
 
 
 def expected(order: str) -> Expected:
@@ -108,11 +106,10 @@ def expected(order: str) -> Expected:
     gone_waiting = "G" in order and terminal is None
     woken = terminal is not None and not gone_first and not gone_waiting
     outcome: object = None
-    takens = returns = 0
+    returns = 0
     if "T" in order:
         if answered and answer == "V":
             outcome = VALUE
-            takens = int(ended is None or ended > at("T"))
         elif answered:
             outcome = StoppedError
         else:
@@ -125,7 +122,6 @@ def expected(order: str) -> Expected:
         outcome=outcome,
         cancels=int(cancel_posted_at(order) is not None),
         returns=returns,
-        takens=takens,
     )
 
 
@@ -217,12 +213,13 @@ def test_the_call_ends_as_the_order_gives(order: str, direct: bool) -> None:
         run.play(event)
     assert run.waiter.woken == want.settles
     assert run.outcome == want.outcome
-    # Written by its caller, or queued: then sent once, ahead of what follows it
-    assert run.sent(Call) == (0 if direct else 1)
-    assert direct or isinstance(run.first(), Call)
+    # Written by its caller, or queued: then sent once, ahead of what follows
+    # it, unless this side closed or the link ended before rt-io got to it
+    queued = not direct and order[0] not in "CE"
+    assert run.sent(Call) == int(queued)
+    assert not queued or isinstance(run.first(), Call)
     assert run.sent(Cancel) == want.cancels
     assert run.sent(Return) == want.returns
-    assert run.sent(Taken) == want.takens
     assert run.controls.link_ended.call_count == int("E" in order)
     assert run.conn.close.call_count == int("C" in order or "E" in order)
 

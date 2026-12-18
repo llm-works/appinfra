@@ -29,7 +29,7 @@ from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
-from .shutdown import IO_STOP_FLOOR, _unjoined
+from .shutdown import _left, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
 
@@ -500,13 +500,13 @@ class _Runtime:
     def _close(self, deadline: float) -> None:
         """Stop the loop, then rt-io, then the relay, each however the last ended."""
         try:
-            self._host.stop(max(0.0, deadline - time.monotonic()))
+            self._host.stop(_left(deadline))
         finally:
             try:
                 self._stop_io(deadline)
             finally:
                 fork.ended(self)
-                self._relay.close(max(IO_STOP_FLOOR, deadline - time.monotonic()))
+                self._relay.close(_left(deadline))
 
     def _on_close(self) -> None:
         """Called once as shutdown() begins. Nothing here."""

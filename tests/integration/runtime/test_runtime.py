@@ -31,7 +31,6 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
-from appinfra.runtime.core.shutdown import IO_STOP_FLOOR
 from appinfra.runtime.core.task import _STARTING, _Task
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
@@ -41,7 +40,6 @@ from tests.helpers.runtime import local_config
 # Where stop() reads the clock: its budget, its waits, and rt-io's share
 STOP_CLOCKS = [
     "appinfra.runtime.core.base",
-    "appinfra.runtime.core.runtime",
     "appinfra.runtime.core.shutdown",
 ]
 
@@ -2089,24 +2087,31 @@ class TestStop:
 
     @pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["spent", "left"])
     def test_rt_io_gets_what_is_left_of_the_budget(self, monkeypatch, timeout):
-        """rt-io's stop waits for what is left of stop()'s budget, at least
-        IO_STOP_FLOOR: a busy rt-io adds at most that past the budget, not
-        IO.stop()'s own default; an idle one is still joined."""
+        """rt-io's stop waits for what is left of stop()'s budget once the
+        loop's stop took its share, nothing once it is spent; not IO.stop()'s
+        own default."""
         rt = Runtime(MagicMock(), local_config())
         rt.start()
         given: list[float] = []
         io_stop = rt._io.stop  # Private: rt-io's stop, wrapped to see its wait
+        real_host_stop = LoopHost.stop
+        with FakeClock(modules=STOP_CLOCKS) as clock:
 
-        def recorded(wait: float = 5.0) -> None:
-            given.append(wait)
-            io_stop(wait)
+            def slow_host_stop(host: LoopHost, wait: float = 5.0) -> None:
+                clock.sleep(0.4)  # the loop's stop takes time before rt-io's
+                real_host_stop(host, 5.0)  # the real loop gets real time to end
 
-        monkeypatch.setattr(rt._io, "stop", recorded)
-        rt.shutdown(timeout=timeout)
-        if timeout == 0.0:
-            assert given == [IO_STOP_FLOOR]
-        else:
-            assert given[0] > IO_STOP_FLOOR  # what is left: most of the 5 s
+            def recorded(wait: float = 5.0) -> None:
+                given.append(wait)
+                io_stop(5.0)  # the real thread gets real time to end
+
+            monkeypatch.setattr(LoopHost, "stop", slow_host_stop)
+            monkeypatch.setattr(rt._io, "stop", recorded)
+            try:
+                rt.shutdown(timeout=timeout)
+            finally:
+                monkeypatch.undo()
+        assert given == [pytest.approx(max(0.0, timeout - 0.4))]
 
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()

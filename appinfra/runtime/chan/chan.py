@@ -140,9 +140,7 @@ class Chan(Generic[T]):
             waiter = ThreadWaiter()
             queue = state.queue(sending=False)
             queue.append(waiter)
-        value = self._block(waiter, queue, timeout, stop)
-        self._kept()
-        return cast(T, value)
+        return cast(T, self._block(waiter, queue, timeout, stop))
 
     async def asend(
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
@@ -175,9 +173,7 @@ class Chan(Generic[T]):
             waiter = LoopWaiter(asyncio.get_running_loop())
             queue = state.queue(sending=False)
             queue.append(waiter)
-        value = await self._await(waiter, queue, timeout, stop)
-        self._kept()  # no await before it: a cancel cannot land in between
-        return cast(T, value)
+        return cast(T, await self._await(waiter, queue, timeout, stop))
 
     def call(
         self,
@@ -278,7 +274,7 @@ class Chan(Generic[T]):
             "task's arguments, or inside a value sent to another process"
         )
 
-    # home.py and select.py use _lock, _state, _leave() and _kept() too. They
+    # home.py and select.py use _lock, _state and _leave() too. They
     # rely on a Waiter being settled once under _lock, and on _leave() ending
     # a pending waiter without giving a handed value back.
 
@@ -336,11 +332,6 @@ class Chan(Generic[T]):
             except ClosedError:
                 follower.settle(Outcome.CLOSED)
         return functools.partial(self._leave, follower, queue, Outcome.GONE)
-
-    def _kept(self) -> None:
-        """A receiver kept the value handed to it while it waited."""
-        with self._lock:
-            self._state.kept()
 
 
 # The start of a process task's child under way on this thread, if any: its

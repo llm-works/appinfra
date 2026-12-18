@@ -33,7 +33,6 @@ from appinfra.runtime.chan.link import (
     Release,
     Result,
     Return,
-    Taken,
     link,
 )
 from tests.helpers.lg import quiet_lg
@@ -141,7 +140,7 @@ class Homed:
         """Send a call on the homed Chan, its arguments encoded."""
         self.send(Call(call_id, self.object_id, op, CODEC.encode(args), timeout))
 
-    def send(self, frame: Call | Cancel | Release | Return | Taken) -> None:
+    def send(self, frame: Call | Cancel | Release | Return) -> None:
         """Hand *frame* to the home, as rt-io does on its arrival."""
         self.home.handle(frame)
 
@@ -370,8 +369,8 @@ class TestHome:
                 # Its value as encoded, as a Return sends it
                 taken.append(homed.home.ready(homed.results.get(timeout=DUE)))
             assert [(_decoded(r).value, r.seq) for r in taken] == [(1, 1), (2, 2)]
-            for call_id, result in reversed(list(enumerate(taken, 1))):
-                homed.send(Return(homed.object_id, result.value, result.seq, call_id))
+            for result in reversed(taken):
+                homed.send(Return(homed.object_id, result.value, result.seq))
             homed.call(3, "recv", timeout=0)  # after both Returns
             assert homed.result() == Result(3, value=1, seq=1)
             assert [homed.chan.recv(timeout=0) for _ in range(2)] == [2, 3]
@@ -487,11 +486,10 @@ class TestHome:
         assert homed.chan.recv(timeout=0) == 7
 
 
-class TestInFlightAtTheHome:
-    """A receive's value posted to the other side is in flight at the home
-    until that side keeps it (Taken) or gives it back (Return): a closed
-    Chan is drained only once none is. A value that never crosses, or a
-    link that ends, takes it out of flight."""
+class TestGivenBackAtTheHome:
+    """A receive's value posted to the other side is that side's: a closed
+    Chan is drained without waiting for it. Given back (Return), it is
+    received again, closed or not; dropped once the object is released."""
 
     @staticmethod
     def _answered(homed: Homed) -> Result:
@@ -503,14 +501,11 @@ class TestInFlightAtTheHome:
         homed.chan.close()
         return result
 
-    def test_a_closed_chan_is_drained_once_the_value_is_taken(self) -> None:
+    def test_a_closed_chan_is_drained_with_its_value_out(self) -> None:
         with running_io() as io:
             homed = _homed(io, 0)
             try:
                 assert _decoded(self._answered(homed)) == Result(1, value=7, seq=1)
-                with pytest.raises(TimeoutError):  # not drained: 7 may come back
-                    homed.chan.recv(timeout=0)
-                homed.send(Taken(1))
                 with pytest.raises(ClosedError):
                     homed.chan.recv(timeout=0)
             finally:
@@ -521,50 +516,21 @@ class TestInFlightAtTheHome:
             homed = _homed(io, 0)
             try:
                 result = self._answered(homed)
-                homed.send(Return(homed.object_id, result.value, result.seq, 1))
+                homed.send(Return(homed.object_id, result.value, result.seq))
                 assert homed.chan.recv(timeout=0) == 7
                 with pytest.raises(ClosedError):
                     homed.chan.recv(timeout=0)
             finally:
                 homed.home.close()
 
-    def test_a_receive_answered_at_once_is_in_flight_too(self, homed: Homed) -> None:
-        homed.chan.send(5)
-        homed.call(1, "recv", timeout=0)
-        assert homed.result() == Result(1, value=5, seq=1)
-        homed.chan.close()
-        with pytest.raises(TimeoutError):
-            homed.chan.recv(timeout=0)
-        homed.send(Taken(1))
-        with pytest.raises(ClosedError):
-            homed.chan.recv(timeout=0)
-
-    def test_the_link_ending_takes_what_is_in_flight(self) -> None:
-        """Its peer gone, the values posted to it are not coming back."""
-        with running_io() as io:
-            homed = _homed(io, 0)
-            self._answered(homed)
-            homed.home.close()
-            with pytest.raises(ClosedError):
-                homed.chan.recv(timeout=0)
-
-    def test_a_value_that_cannot_cross_is_not_in_flight(self, homed: Homed) -> None:
-        """Its encoding fails its call: the value is lost at the home."""
-        homed.chan.send(lambda: None)
-        homed.call(1, "recv", timeout=0)
-        assert isinstance(homed.result().error, pickle.PicklingError)
-        homed.chan.close()
-        with pytest.raises(ClosedError):
-            homed.chan.recv(timeout=0)
-
     def test_a_value_given_back_to_a_released_object_is_dropped(self) -> None:
-        """No proxy is left to receive it: dropped, and out of flight."""
+        """No proxy is left to receive it: dropped."""
         with running_io() as io:
             homed = _homed(io, 0)
             try:
                 result = self._answered(homed)
                 homed.home.release(homed.object_id, 1)
-                homed.send(Return(homed.object_id, result.value, result.seq, 1))
+                homed.send(Return(homed.object_id, result.value, result.seq))
                 with pytest.raises(ClosedError):
                     homed.chan.recv(timeout=0)
             finally:

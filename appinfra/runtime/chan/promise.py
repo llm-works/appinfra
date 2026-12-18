@@ -52,29 +52,20 @@ class _Settled(Waiter):
     """Waits for a Promise's outcome, then posts a reaction; never if it
     leaves first."""
 
-    __slots__ = ("_chan", "_post", "_react")
+    __slots__ = ("_post", "_react")
 
     def __init__(
-        self,
-        chan: Chan[_Outcome],
-        post: Callable[[Callable[[], None]], None],
-        react: Callable[[], None],
+        self, post: Callable[[Callable[[], None]], None], react: Callable[[], None]
     ) -> None:
-        """A waiter on *chan*, reacting with *react* through *post*."""
+        """A waiter reacting with *react* through *post*."""
         super().__init__()
-        self._chan = chan
         self._post = post
         self._react = react
 
     def wake(self) -> None:
         """Post the reaction once handed the outcome; nothing once it left."""
         if self.outcome is Outcome.DONE:
-            self._post(self._run)
-
-    def _run(self) -> None:
-        """Keep the outcome handed to it, as a receive does, then react."""
-        self._chan._kept()
-        self._react()
+            self._post(self._react)
 
 
 class Promise(Generic[T]):
@@ -171,7 +162,7 @@ class Promise(Generic[T]):
         if not self._homed_here():
             raise TypeError("the promise must be made in this process")
         chan = self._chan
-        waiter = _Settled(chan, post, react)
+        waiter = _Settled(post, react)
         with chan._lock:
             if chan._state.take()[0]:
                 return None

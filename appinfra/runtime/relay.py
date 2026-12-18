@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import pickle
 import queue
-import sys
 import threading
-import traceback
 from collections.abc import Callable
 from typing import Protocol
 
@@ -28,7 +26,8 @@ class Relay(Protocol):
         """rt-io: a record a child sent, pickled. Never raises."""
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* once every record delivered so far is handled; never waits."""
+        """Call *fn* once every record delivered so far is handled; never waits.
+        Dropped once the relay is closed."""
 
     def close(self, timeout: float) -> None:
         """Handle what was delivered, within *timeout* seconds; drop the rest."""
@@ -45,10 +44,9 @@ class ThreadRelay:
         self._records: queue.SimpleQueue[bytes | Callable[[], None] | None] = (
             queue.SimpleQueue()
         )
-        self._lock = threading.Lock()  # guards _thread, _closed and _finished
+        self._lock = threading.Lock()  # guards _thread and _closed
         self._thread: threading.Thread | None = None
         self._closed = False
-        self._finished = False  # the thread has handled its last record
 
     def deliver(self, payload: bytes) -> None:
         """Queue the record, starting the thread on the first; dropped once closed."""
@@ -63,13 +61,16 @@ class ThreadRelay:
         self._records.put(payload)
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* after the records queued so far, or now with no thread running."""
+        """Call *fn* after the records queued so far, or now with no thread
+        started; dropped once closed."""
         with self._lock:
-            now = self._thread is None or self._finished
+            if self._closed:
+                return
+            now = self._thread is None
             if not now:
                 self._records.put(fn)
         if now:
-            _call(fn)
+            fn()
 
     def close(self, timeout: float) -> None:
         """End the thread once it has handled what was queued; drop the rest."""
@@ -87,46 +88,17 @@ class ThreadRelay:
             if isinstance(item, bytes):
                 _handle(self._lg, item)
             else:
-                _call(item)
+                item()
             del item  # not kept, with its record, until the next one
-        with self._lock:
-            self._finished = True
-        while True:
-            try:
-                item = self._records.get_nowait()
-            except queue.Empty:
-                return
-            if item is not None and not isinstance(item, bytes):
-                _call(item)
 
 
 def _handle(lg: Logger, payload: bytes) -> None:
-    """Hand the record *payload* pickles to *lg*'s handlers; never raises."""
+    """Hand the record *payload* pickles to *lg*'s handlers."""
     try:
-        try:
-            record = pickle.loads(payload)
-        except Exception as e:
-            lg.warning(
-                "child log record dropped: cannot be decoded", extra={"exception": e}
-            )
-            return
-        handle_record(lg, record)
-    except Exception:
-        _report_failure("handling a child's record")
-
-
-def _call(fn: Callable[[], None]) -> None:
-    """Call *fn*, an after_drained() callback; a failure is written to stderr."""
-    try:
-        fn()
-    except Exception:
-        _report_failure("in an after_drained() callback")
-
-
-def _report_failure(doing: str) -> None:
-    """Write the exception being handled, met *doing*, to stderr."""
-    try:
-        sys.stderr.write(f"runtime log relay: error {doing}:\n")
-        traceback.print_exc(file=sys.stderr)
-    except Exception:
-        pass
+        record = pickle.loads(payload)
+    except Exception as e:
+        lg.warning(
+            "child log record dropped: cannot be decoded", extra={"exception": e}
+        )
+        return
+    handle_record(lg, record)

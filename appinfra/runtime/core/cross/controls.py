@@ -26,7 +26,6 @@ import itertools
 import logging
 import pickle
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, get_args
@@ -49,10 +48,6 @@ from .frames import (
     TaskUnspawned,
     unknown,
 )
-
-# Seconds a run's end waits for the child's records to be handled; past it,
-# their handling goes on, on the relay's thread
-_DRAIN_WAIT = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,52 +165,15 @@ class Crossing:
         """Tell the child that the task was stopped; never waits."""
         self.send(Stop())
 
-    def finish(self) -> None:
-        """Wait until the child's end closes, every frame it sent handled."""
-        self.handed()  # a child that never started: its end goes too
-        self.endpoint.finish()
-
     def close(self) -> None:
-        """finish(), then wait up to _DRAIN_WAIT for the child's records."""
-        try:
-            self.finish()
-        finally:
-            drained = threading.Event()
-            self.after_drained(drained.set)
-            drained.wait(_DRAIN_WAIT)
+        """Close this side of the link now; never waits."""
+        self.handed()  # a child that never started: its end goes too
+        self.endpoint.close()
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* once the child's records are handled, or after _DRAIN_WAIT."""
-        once = _once(fn)
-        unshut = self._io.at_shut(once)
-
-        def waited() -> None:
-            unshut()
-            once()
-
-        timer = self._io.call_at(time.monotonic() + _DRAIN_WAIT, waited)
-
-        def drained() -> None:
-            timer.cancel()
-            unshut()
-            once()
-
-        self._relay.after_drained(drained)
-
-
-def _once(fn: Callable[[], None]) -> Callable[[], None]:
-    """A callable that runs *fn* on its first call only, from any thread."""
-    lock = threading.Lock()
-    held: Callable[[], None] | None = fn
-
-    def call() -> None:
-        nonlocal held
-        with lock:
-            run, held = held, None
-        if run is not None:
-            run()
-
-    return call
+        """Call *fn* once every record delivered so far, by any child, is handled;
+        dropped once the relay is closed."""
+        self._relay.after_drained(fn)
 
 
 def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
@@ -467,9 +425,10 @@ def read_sent() -> None:
 
 
 def report_child(payload: bytes) -> None:
-    """In the child: send the pickled report, close the link, and stop rt-io."""
+    """In the child: send the pickled report, flush the link, and stop rt-io,
+    which closes it."""
     endpoint, io = _Child.endpoint, _Child.io
     assert endpoint is not None and io is not None  # open_child() made them
     _to_parent(endpoint, Report(payload))
-    endpoint.close()
+    endpoint.flush()
     io.stop()

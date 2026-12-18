@@ -73,7 +73,6 @@ class State(Generic[T]):
         "_given_back",
         "_sent",
         "closed",
-        "inflight",
         "senders",
         "receivers",
     )
@@ -94,10 +93,6 @@ class State(Generic[T]):
         self._given_back: deque[tuple[int, T]] = _UNUSED
         self._sent = 0  # values put so far, numbering them in send order
         self.closed = False
-        # Values handed to waiting receivers, which may still give them back
-        # (_hand()): until each is kept or back, a closed channel is not
-        # drained, and its receivers wait instead of ending
-        self.inflight = 0
         # Waiters in the order they came. A waiter that leaves early (timeout,
         # stop, cancel) is removed in O(n); handing over pops the first
         self.senders = _NO_WAITERS
@@ -140,8 +135,8 @@ class State(Generic[T]):
         if sender is not None:
             sender.settle(Outcome.DONE)
             return True, sender.value, self._number()
-        # Drained: closed, empty, and nothing in flight that may come back
-        if self.closed and not self.inflight:
+        # Drained: closed and empty. A value given back later is still taken
+        if self.closed:
             raise ClosedError("receive on a closed channel")
         return False, None, 0
 
@@ -167,8 +162,8 @@ class State(Generic[T]):
         return self._given_back
 
     def give_back(self, value: Any, seq: int) -> None:
-        """Put *value* back, to be received at *seq* in the send order."""
-        self.inflight -= 1
+        """Put *value* back, to be received at *seq* in the send order, closed
+        or not."""
         receiver = self.receivers.first()
         if receiver is not None:
             # Receivers wait only while nothing is given back: it is next
@@ -178,35 +173,20 @@ class State(Generic[T]):
             self._returned().insert(at, (seq, value))
 
     def _hand(self, receiver: Waiter, value: Any, seq: int) -> None:
-        """Hand *value* to *receiver*: in flight until kept or given back."""
-        self.inflight += 1
+        """Hand *value* to *receiver*."""
         receiver.value = value
         receiver.seq = seq
         receiver.settle(Outcome.DONE)
         if receiver.stays:
             self.receivers.append(receiver)
-            self.kept()
-
-    def out(self) -> None:
-        """A value take() returned to a receive that did not wait is in flight
-        until kept or given back."""
-        self.inflight += 1
-
-    def kept(self) -> None:
-        """A receiver kept the value handed to it while it waited."""
-        self.inflight -= 1
-        if self.closed and not self.inflight and not self._given_back:
-            self.receivers.settle_all(Outcome.CLOSED)
 
     def close(self) -> None:
-        """Close it, once: waiting senders end CLOSED, and receivers too
-        unless a value in flight may still come back."""
+        """Close it, once: waiting senders and receivers end CLOSED."""
         if self.closed:
             return
         self.closed = True
         self.senders.settle_all(Outcome.CLOSED)
-        if not self.inflight:
-            self.receivers.settle_all(Outcome.CLOSED)
+        self.receivers.settle_all(Outcome.CLOSED)
 
     def buffered(self) -> int:
         """The values buffered, not counting those of senders still waiting."""
@@ -245,7 +225,6 @@ class KeepingState(State[T]):
 
     def give_back(self, value: Any, seq: int) -> None:
         """A receiver left without the value handed to it, which is kept here."""
-        self.inflight -= 1
 
     def close(self) -> None:
         """Ignored: it is never closed, so the value kept stays readable."""

@@ -18,7 +18,7 @@ import itertools
 import queue
 import threading
 from collections.abc import Callable
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from ...log import Logger
 from .codec import LinkCodec
@@ -34,7 +34,6 @@ from .link import (
     Release,
     Result,
     Return,
-    Taken,
     describe,
     pack,
     posted,
@@ -53,9 +52,6 @@ from .waiter import (
     on_io,
     park,
 )
-
-# Queued behind the last frame by close(): the link closes once it is sent
-_END = object()
 
 
 class Controls(Protocol):
@@ -79,26 +75,24 @@ class Endpoint:
         self._io = io
         self._controls = controls
         # Every frame this side sends, the home's Results too, in the order
-        # posted, then _END. Never blocks, and put() is safe from a finalizer
-        # at any point (a proxy's Release)
-        self._outbox: queue.SimpleQueue[Frame | object] = queue.SimpleQueue()
+        # posted, and the Event of each flush() among them. Never blocks, and
+        # put() is safe from a finalizer at any point (a proxy's Release)
+        self._outbox: queue.SimpleQueue[Frame | threading.Event] = queue.SimpleQueue()
         # A drain of the outbox is queued on rt-io, and rt-io is in one; read
         # and set without a lock (_post() takes none): see _post(), _write()
         self._draining = self._sending = False
         self._codec = LinkCodec(self)  # Chans in payloads as references
         self.home = Home(self._lg, io, self._answer, self._codec)
-        # Guards _pending and _closed. Held as a waiter is settled, which may
-        # take a lock of its own (a Latest's, a Relays'), never as one is held
+        # Guards _pending, _flushes and _closed. Held as a waiter is settled,
+        # which may take a lock of its own (a Latest's, a Relays'), never as
+        # one is held
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
         self._pending: dict[int, Pending] = {}
+        self._flushes: set[threading.Event] = set()  # flush() calls waiting
         self._closed = False
-        # Set once the outbox is ended, after the home's last Results: a
-        # frame posted later goes nowhere
+        # Set once this side ended: a frame posted or queued later goes nowhere
         self._ended = False
-        # The link ended: the other side's end read, its frames handled, or
-        # this side's own close done
-        self._link_ended = threading.Event()
         try:
             self._conn = end.open(io, self._on_frame, self._on_close)
         except BaseException:
@@ -205,34 +199,49 @@ class Endpoint:
         """Post a Release of *count* handings over of *object_id*; takes no lock."""
         self._post(Release(object_id, count))
 
-    def finish(self) -> None:
-        """Wait until the other side's end is read, its frames handled; then close."""
-        self._link_ended.wait()
-        self.close()
+    def flush(self) -> bool:
+        """Wait, off rt-io, until the frames this side posted so far are
+        written to the link; False if it closed first."""
+        if self._io.on_thread():
+            raise RuntimeError("flush() would wait on the IO thread")
+        written = threading.Event()
+        with self._lock:
+            if self._closed:
+                return False
+            self._flushes.add(written)
+        self._post(written)
+        written.wait()
+        with self._lock:
+            if written not in self._flushes:  # the close took it
+                return False
+            self._flushes.discard(written)
+        return self._conn.flush()
 
     def close(self) -> None:
-        """End this side: waiting calls raise ClosedError; idempotent."""
+        """End this side now: frames not written are dropped, and waiting
+        calls raise ClosedError; never waits, idempotent."""
         self._end()
-        if not self._io.on_thread():
-            self._conn.closed.wait()
 
     def _end(self) -> None:
-        """Fail the waiting calls, close the home, and queue the link's close."""
+        """Fail the waiting calls, close the home, and close the link now."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             pending = list(self._pending.values())
             self._pending.clear()
+            flushes, self._flushes = self._flushes, set()
             for call in pending:
                 call.answer = Decoded(error=ClosedError("link closed"))
                 if not call.abandoned:
                     stays = call.waiter.stays
                     call.waiter.settle(Outcome.CLOSED if stays else Outcome.DONE)
-        self.home.close()  # its decided Results posted
+        self.home.close()
         self._ended = True
-        self._outbox.put(_END)
-        self._io.call_soon(self._drain)
+        self._conn.close()
+        for written in flushes:
+            written.set()
+        self._io.call_soon(self._drain)  # drops what is still queued
 
     def _start(
         self,
@@ -301,20 +310,13 @@ class Endpoint:
             if waiting:
                 pending.abandoned = True
         if not waiting:  # answered before the caller left
-            self.give_back(pending, pending.answer)
+            self._give_back(pending, pending.answer)
         elif not pending.stopped:  # else a stop's Cancel is on its way
             self._post(Cancel(pending.call_id))
 
-    def taken(self, pending: Pending) -> None:
-        """The value *pending* received was kept, or dropped."""
-        self._post(Taken(pending.call_id))
-
     def _kept(self, pending: Pending) -> Any:
         """The outcome of *pending* for its caller, as _outcome()."""
-        answer = pending.answer
-        if pending.op == "recv" and (answer.received or answer.lost):
-            self.taken(pending)
-        return _outcome(answer)
+        return _outcome(pending.answer)
 
     def _decoded(self, result: Result) -> Decoded:
         """*result* decoded; a payload that cannot be is its caller's error, and
@@ -336,7 +338,7 @@ class Endpoint:
             self._lg.error(
                 "value from another process cannot be decoded", extra={"exception": e}
             )
-            return Decoded(error=e, lost=True)
+            return Decoded(error=e)
         return Decoded(value, received=True, seq=result.seq)
 
     def _settle(self, result: Result) -> None:
@@ -353,13 +355,11 @@ class Endpoint:
                     pending.answer = answer
                     pending.waiter.settle(Outcome.DONE)  # wakes, waits for nothing
                 return
-        self.give_back(pending, answer)
+        self._give_back(pending, answer)
 
     def _feed(self, pending: Pending, answer: Decoded) -> None:
         """Hand the value of *answer* to a follower and receive the next one for
         it, or end it: closed, or with the error; under the lock."""
-        if answer.received or answer.lost:
-            self.taken(pending)
         if not answer.received:
             closed = isinstance(answer.error, ClosedError)
             pending.waiter.value = answer.error
@@ -371,26 +371,23 @@ class Endpoint:
         data = self._codec.encode(())
         self._post(Call(pending.call_id, pending.object_id, "recv", data, None))
 
-    def give_back(self, pending: Pending, answer: Decoded) -> None:
-        """Return the value of *answer*, if it is one *pending* received, to
-        the home; one that cannot be encoded again is logged."""
-        if pending.op != "recv":
-            return
-        if answer.lost:
-            self.taken(pending)
-            return
-        if not answer.received:
-            return
+    def _give_back(self, pending: Pending, answer: Decoded) -> None:
+        """Return the value of *answer*, if *pending* received one, to the home."""
+        if pending.op == "recv" and answer.received:
+            self.give_back(pending.object_id, answer.value, answer.seq)
+
+    def give_back(self, object_id: int, value: Any, seq: int) -> None:
+        """Return *value*, received from *object_id*, to its home at *seq*;
+        one that cannot be encoded again is logged."""
         try:
-            data = self._codec.encode(answer.value)
+            data = self._codec.encode(value)
         except Exception as e:
             self._lg.warning(
                 "given-back value dropped: cannot be encoded again",
-                extra={"object_id": pending.object_id, "exception": e},
+                extra={"object_id": object_id, "exception": e},
             )
-            self.taken(pending)
             return
-        self._post(Return(pending.object_id, data, answer.seq, pending.call_id))
+        self._post(Return(object_id, data, seq))
 
     def _answer(self, result: Result) -> None:
         """Post the home's *result*, unless its call was posted: no one waits
@@ -398,8 +395,9 @@ class Endpoint:
         if not posted(result.call_id):
             self._post(result)
 
-    def _post(self, frame: Frame) -> None:
-        """Queue *frame* for rt-io; never waits, never raises, takes no lock."""
+    def _post(self, frame: Frame | threading.Event) -> None:
+        """Queue *frame*, or a flush()'s Event, for rt-io; never waits, never
+        raises, takes no lock."""
         if self._ended:
             return
         self._outbox.put(frame)
@@ -409,16 +407,17 @@ class Endpoint:
 
     @on_io
     def _drain(self) -> None:
-        """rt-io: send the frames queued so far, up to _END, which closes the link."""
+        """rt-io: send the frames queued so far, and set each flush()'s Event
+        once those before it are; once ended, drop them."""
         self._sending = True  # before _draining is cleared: see _write()
         self._draining = False
         try:
             for _ in range(self._outbox.qsize()):
                 frame = self._outbox.get_nowait()
-                if frame is _END:
-                    self._conn.close()  # once the frames before it are written
-                    return
-                self._send(cast(Frame, frame))
+                if isinstance(frame, threading.Event):
+                    frame.set()  # what it waits for is with the link now
+                elif not self._ended:
+                    self._send(frame)
                 del frame  # not kept, with its payload, until the next one
         except Exception:
             if not self._outbox.empty() and not self._draining:
@@ -454,7 +453,6 @@ class Endpoint:
         """rt-io: the link ended: close this side and tell its controls."""
         self._conn = conn
         self._end()
-        self._link_ended.set()
         self._controls.link_ended()
 
 

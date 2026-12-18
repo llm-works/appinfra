@@ -128,7 +128,7 @@ class TestCalls:
             chan.send(2)
 
     def test_a_value_undecodable_between_fails_at_its_caller(self, path: Path) -> None:
-        """The call alone: the next one runs, and nothing stays in flight."""
+        """The call alone: the next one runs."""
         chan: Chan[Any] = Chan(None)
         proxy = path.proxy(chan)
         with pytest.raises(ImportError):
@@ -138,7 +138,6 @@ class TestCalls:
             proxy.recv(timeout=DUE)
         chan.send(1)
         assert proxy.recv(timeout=DUE) == 1
-        assert wait_until(lambda: chan._state.inflight == 0)  # Private
 
     def test_a_chan_in_a_value_is_relayed_too(self, path: Path) -> None:
         outer: Chan[Chan[int]] = Chan(1)

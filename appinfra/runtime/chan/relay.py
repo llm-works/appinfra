@@ -32,11 +32,8 @@ class Far(Protocol):
     def abandon(self, pending: Pending) -> None:
         """No one takes the answer: cancel the call, or give its value back."""
 
-    def taken(self, pending: Pending) -> None:
-        """The value the call received was kept, or dropped."""
-
-    def give_back(self, pending: Pending, answer: Decoded) -> None:
-        """Return the value the call received to its home."""
+    def give_back(self, object_id: int, value: Any, seq: int) -> None:
+        """Return *value*, received from *object_id*, to its home at *seq*."""
 
 
 class Relayed(Waiter):
@@ -68,9 +65,6 @@ class Relays:
         # call to a far link is made holding it
         self._lock = threading.Lock()
         self._waiting: dict[int, Relayed] = {}  # by near call id: not answered
-        # Receives whose value was posted to the near side: in flight until
-        # its Taken or Return comes, or the near link ends
-        self._handed: dict[int, Relayed] = {}
         self._closed = False
 
     def start(
@@ -97,53 +91,22 @@ class Relays:
         if waiter is not None:
             waiter.far.cancel(waiter.pending)
 
-    def taken(self, call_id: int) -> bool:
-        """The near side kept, or dropped, the value of the relayed receive
-        *call_id*; False if it is none."""
-        waiter = self._pop_handed(call_id)
-        if waiter is None:
-            return False
-        waiter.far.taken(waiter.pending)
-        return True
-
-    def give_back(self, call_id: int) -> bool:
-        """The near side gave the value of the relayed receive *call_id* back;
-        False if it is none."""
-        waiter = self._pop_handed(call_id)
-        if waiter is None:
-            return False
-        waiter.far.give_back(waiter.pending, waiter.pending.answer)
-        return True
-
     def close(self) -> None:
         """The near link is ending: its calls are answered no more, and the
-        values in flight to it are lost."""
+        values on their way to it are lost."""
         with self._lock:
             self._closed = True
             waiting, self._waiting = list(self._waiting.values()), {}
-            handed, self._handed = list(self._handed.values()), {}
         for waiter in waiting:
             waiter.far.abandon(waiter.pending)
-        for waiter in handed:
-            waiter.far.taken(waiter.pending)
-
-    def _pop_handed(self, call_id: int) -> Relayed | None:
-        """Take the relayed receive *call_id* out of flight; None if it is none."""
-        with self._lock:
-            return self._handed.pop(call_id, None)
 
     def _answered(self, waiter: Relayed) -> None:
         """Answer the near call of *waiter*, whose far call was answered. Under
         the far link's lock: posts, and waits for nothing."""
         call_id, answer = waiter.call.call_id, waiter.pending.answer
-        received = waiter.call.op == "recv" and answer.received
         with self._lock:
             self._waiting.pop(call_id, None)
             closed = self._closed
-            if received and not closed:
-                self._handed[call_id] = waiter
-        if answer.lost or (received and closed):
-            waiter.far.taken(waiter.pending)  # no one gets the value
         if not closed:
             self._post(_result(call_id, answer))
 

@@ -779,7 +779,7 @@ never wait there. A call with nothing left to wait for may answer there instead,
 | a process task's starting thread, in the parent (named as a task's) | the start of its child: the pickle methods of its function and arguments | a call that blocks delays the start |
 | the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await, but for `shutdown()`, whose `ashutdown()` is refused on the runtime's own loop. A call that blocks by other means holds every async task |
 | the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
-| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, and any thread that logs through it meanwhile, the I/O thread included |
+| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, the end of every process task ending meanwhile, and any thread that logs through it meanwhile, the I/O thread included |
 
 The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
 task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a
@@ -896,8 +896,8 @@ a depth means: log it, alert, or slow its senders.
 - `timeout=0` means do not wait (`TimeoutError` when the call would have to wait)
 - after `close()`, a receive still gets the buffered values, then raises `ChanClosedError`; a
   send raises `ChanClosedError`. A value handed to a receiver that is cancelled before it resumes
-  comes back to the channel: until it is back, or kept, a receive waits for it instead of
-  raising
+  comes back to the channel, closed or not, and a later receive takes it. A receive does not wait
+  for it: once every receiver of a closed channel has stopped, such a value is lost
 - `send()`, `recv()`, `asend()`, `arecv()`, `call()`, `acall()`, `select()` and `aselect()` take
   `stop=`, a [`StopSignal`](#stopsignal): the wait ends with `StoppedError` once it is set.
   Without it a wait goes on past a stop of the waiting task. One that need not wait completes
@@ -1064,7 +1064,8 @@ result = reply.recv(timeout=5.0)
   local, so that its crossing raises
 - a close on any side closes the channel for all of them; the home exiting fails the calls of
   every proxy with `ChanClosedError`; a proxy's process exiting drops its waiting calls, and the
-  values it already sent stay
+  values it already sent stay. A process task's child that returns or raises writes what it
+  posted before its link closes; one killed may lose it
 - values a proxy sends or posts before its `close()` reach the home before the close, so a
   receiver gets each of them, then `ChanClosedError`. That holds for a `post()` too, which waits
   for nothing, and through a proxy handed on to a third process. It covers calls made on one

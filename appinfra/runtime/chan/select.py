@@ -241,10 +241,7 @@ class _Select:
         chan = entry.chan
         with chan._lock:  # claimed and settled under it: settled now
             outcome = entry.outcome
-            state = chan._state
-            received = outcome is Outcome.DONE and entry.queue is state.receivers
-            if received:
-                state.kept()  # the value handed to this case is kept
+            received = outcome is Outcome.DONE and entry.queue is chan._state.receivers
         if outcome is Outcome.CLOSED:
             error = ClosedError("channel closed")
             error.index = entry.index

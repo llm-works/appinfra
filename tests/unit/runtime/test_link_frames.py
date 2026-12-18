@@ -17,7 +17,6 @@ from appinfra.runtime.chan.link import (
     Release,
     Result,
     Return,
-    Taken,
     pack,
     unpack,
 )
@@ -31,8 +30,7 @@ from appinfra.runtime.chan.link import (
         Result(4, error=b"e"),
         Result(5, cancelled=True),
         Cancel(3),
-        Return(7, b"v", 2, 3),
-        Taken(3),
+        Return(7, b"v", 2),
         Release(7, 2),
         Control({"any": ["picklable", 1]}),
     ],

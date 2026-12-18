@@ -71,6 +71,15 @@ def close_it(chan: Chan[Any]) -> None:
     chan.close()  # posted: the child returns without waiting for it
 
 
+# Posted by post_many(): far more than one write to the link takes
+POSTS, POST_SIZE = 200, 256 << 10
+
+
+def post_many(chan: Chan[bytes]) -> None:
+    for i in range(POSTS):
+        chan.post(bytes([i % 256]) * POST_SIZE)  # the child returns at once
+
+
 def set_and_send(event: Any, out: Chan[int]) -> None:
     event.set()
     out.send(1, timeout=DUE)
@@ -337,6 +346,19 @@ class TestEnds:
         t.wait(timeout=DUE)
         with pytest.raises(ClosedError):
             chan.recv(timeout=0)
+
+    def test_what_a_child_posts_before_it_returns_all_arrives(
+        self, rt: Runtime
+    ) -> None:
+        """Its exit flushes the link: the posts still queued in the child
+        when it returns reach the Chan, in order."""
+        chan: Chan[bytes] = Chan(None)
+        t = rt.spawn(post_many, chan, target=Target.ISOLATED)
+        t.wait(timeout=DUE)
+        got = [chan.recv(timeout=DUE) for _ in range(POSTS)]
+        assert [(v[0], len(v)) for v in got] == [
+            (i % 256, POST_SIZE) for i in range(POSTS)
+        ]
 
     def test_a_child_killed_leaves_the_chan_whole(self, rt: Runtime) -> None:
         """Its waiting receive goes with its link; a value sent after is

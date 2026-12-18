@@ -10,7 +10,6 @@ import asyncio
 import pickle
 import queue
 import threading
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +27,7 @@ from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.link import Control, link, pack
 from appinfra.runtime.chan.waits import watched_by
 from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.wait import wait_until
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -358,26 +358,28 @@ class _SlowToDecode:
 
 
 class TestEnd:
-    def test_what_the_other_side_posted_last_is_handled_before_the_end(
+    def test_what_the_other_side_flushed_is_handled_before_the_end(
         self, pair: Pair
     ) -> None:
-        """The caller posts a close and ends; the home is still on an
-        earlier frame as it finishes its side of the run: the close reaches
-        the Chan all the same. The caller's close waits for rt-io, which the
+        """The caller posts a close, flushes, and closes its side; the home
+        is still on an earlier frame: the close reaches the Chan all the
+        same, before the link's end. The flush waits for rt-io, which the
         home's decoding holds here, as it holds both sides: on a thread."""
         _decoding.clear()
         _go_on.clear()
         pair.caller.post(pair.object_id, "send", (_SlowToDecode(),))
         assert _decoding.wait(DUE)  # rt-io holds the send
         pair.caller.post(pair.object_id, "close", ())
-        closer = threading.Thread(target=pair.caller.close)  # frames, then end
-        ender = threading.Thread(target=pair.home.finish)
+        flushed: list[bool] = []
+        closer = threading.Thread(
+            target=lambda: (flushed.append(pair.caller.flush()), pair.caller.close())
+        )
         closer.start()
-        ender.start()
-        _go_on.set()  # before or after finish() began: it waits either way
-        for thread in (closer, ender):
-            thread.join(DUE)
-            assert not thread.is_alive()
+        _go_on.set()  # before or after the flush began: it waits either way
+        closer.join(DUE)
+        assert not closer.is_alive()
+        assert flushed == [True]  # written before the close
+        assert pair.home._conn.closed.wait(DUE)  # Private: the end read
         assert pair.chan.recv(timeout=0) is None  # the send, then the close
         with pytest.raises(ClosedError):
             pair.chan.recv(timeout=0)
@@ -469,7 +471,7 @@ class TestOpen:
             Endpoint(MagicMock(), stopped, near, NO_CONTROLS)
         with running_io() as io:
             other = Endpoint(MagicMock(), io, far, NO_CONTROLS)
-            other.finish()  # returns: the near end's close is read
+            assert other._conn.closed.wait(DUE)  # Private: the near end's close read
         with pytest.raises(ClosedError):
             other.call(1, "len", (), DUE)
 
@@ -494,31 +496,70 @@ class TestOpen:
 
 
 class TestClose:
-    def test_an_answer_decided_before_the_close_still_goes_out(
-        self, pair: Pair
-    ) -> None:
+    def test_an_answer_not_written_by_the_close_is_dropped(self, pair: Pair) -> None:
         """The home's Result is being encoded as its side closes: the close
-        lets it out first, so the caller gets the value it took."""
+        does not wait for it, and the caller's call raises ClosedError."""
         _encoding.clear()
         _proceed.clear()
         pair.chan.send(_SlowToEncode())
-        receiver = threading.Thread(
-            target=lambda: got.append(pair.caller.call(pair.object_id, "recv", (), DUE))
-        )
+
+        def receive() -> None:
+            try:
+                got.append(pair.caller.call(pair.object_id, "recv", (), DUE))
+            except BaseException as e:
+                got.append(e)
+
         got: list[Any] = []
+        receiver = threading.Thread(target=receive)
         receiver.start()
         assert _encoding.wait(DUE)  # taken at the home, its Result held
-        closer = threading.Thread(target=pair.home.close)
-        closer.start()
-        deadline = time.monotonic() + DUE  # nothing signals the close begun
-        while not pair.home._closed:  # Private
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
+        pair.home.close()  # returns at once: rt-io is held by the encoding
         _proceed.set()
-        closer.join(DUE)
         receiver.join(DUE)
         assert len(got) == 1
-        assert isinstance(got[0], _SlowToEncode)
+        assert isinstance(got[0], ClosedError)
+
+    def test_a_flush_after_the_close_returns_at_once(self, pair: Pair) -> None:
+        pair.caller.close()
+        flushed: list[bool] = []
+        flusher = threading.Thread(target=lambda: flushed.append(pair.caller.flush()))
+        flusher.start()
+        flusher.join(DUE)
+        assert not flusher.is_alive()
+        assert flushed == [False]
+
+    def test_a_flush_on_rt_io_is_refused(self, pair: Pair) -> None:
+        raised: list[BaseException] = []
+        done = threading.Event()
+
+        def flush() -> None:
+            try:
+                pair.caller.flush()
+            except RuntimeError as e:
+                raised.append(e)
+            done.set()
+
+        pair.caller._io.call_soon(flush)  # Private: the rt-io it runs on
+        assert done.wait(DUE)
+        assert len(raised) == 1
+
+    def test_a_flush_the_link_end_cuts_short_returns(self, pair: Pair) -> None:
+        """rt-io is held, so the flush waits on its frames: the link's end,
+        once rt-io goes on, ends that wait too, and the flush is False."""
+        io = pair.caller._io  # Private: the rt-io both endpoints run on
+        held, go = threading.Event(), threading.Event()
+        io.call_soon(lambda: (held.set(), go.wait(DUE)))
+        assert held.wait(DUE)
+        pair.caller.post(pair.object_id, "send", ("unwritten",))
+        flushed: list[bool] = []
+        flusher = threading.Thread(target=lambda: flushed.append(pair.caller.flush()))
+        flusher.start()
+        assert wait_until(lambda: pair.caller._flushes)  # Private: it waits
+        pair.caller.close()
+        go.set()
+        flusher.join(DUE)
+        assert not flusher.is_alive()
+        assert flushed == [False]
 
     def test_a_call_waiting_when_the_link_ends_raises_closed(self, pair: Pair) -> None:
         raised: list[BaseException] = []

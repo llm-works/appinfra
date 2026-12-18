@@ -12,7 +12,6 @@ Frames:
     Cancel   proxy -> home   the caller gave up waiting
     Return   proxy -> home   a value received for a caller that left, given
                              back to be received again in its send order
-    Taken    proxy -> home   a value received was kept, or dropped
     Release  proxy -> home   a proxy is gone, with the times its object was
                              handed to it
     Control  either way      a frame of whoever opened the link, to the other
@@ -57,19 +56,11 @@ class Result:
 
 @dataclass(frozen=True, slots=True)
 class Return:
-    """An encoded *value* that call *call_id* received, given back at *seq*."""
+    """An encoded *value* a receive of *object_id* took, given back at *seq*."""
 
     object_id: int
     value: bytes
     seq: int
-    call_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class Taken:
-    """The value the receive *call_id* carried was kept, or dropped."""
-
-    call_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +86,7 @@ class Control:
 
 
 # The frames a home handles, and every frame of a link
-Homed = Call | Cancel | Return | Taken | Release
+Homed = Call | Cancel | Return | Release
 Frame = Homed | Result | Control
 
 
@@ -111,7 +102,6 @@ _TYPES: tuple[type[Frame], ...] = (
     Result,
     Cancel,
     Return,
-    Taken,
     Release,
     Control,
 )
