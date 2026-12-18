@@ -18,7 +18,6 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Runtime,
     StoppedError,
-    StopSignal,
     Target,
     Task,
     sync_lane,
@@ -257,51 +256,25 @@ def test_a_timeout_around_a_sync_call_raises_timeout_error(rt: Runtime) -> None:
     assert rt.spawn(outer).wait(DUE) == "timed out"
 
 
-def test_a_timeout_before_a_stop_with_no_cancel_is_raised_by_the_call(
-    rt: Runtime,
+@pytest.mark.parametrize(
+    ("stop_only", "order", "seen"),
+    [
+        # A stop's own cancel, the task's: it ends stopped either way
+        (False, ("timeout", "stop"), ["cancelled"]),
+        (False, ("stop", "timeout"), ["cancelled"]),
+        # An @uninterrupted task's stop sends none: the timeout is its own
+        (True, ("timeout", "stop"), ["timed out"]),
+        (True, ("stop", "timeout"), ["timed out"]),
+    ],
+)
+def test_a_timeout_and_a_stop_in_one_call_raise_the_timeout_at_the_call(
+    rt: Runtime, stop_only: bool, order: tuple[str, str], seen: list[str]
 ) -> None:
-    """An @uninterrupted task's stop comes with no cancel of its own: the
-    timeout's cancel, landed before it, is still raised by the call."""
+    """In either order, the timeout's cancel is raised by the call, not
+    after its value; a stop's own cancel leaves the task stopped."""
     handles: list[Task] = []
     spawned = threading.Event()
-
-    @uninterrupted
-    async def outer() -> list[str]:
-        loop = asyncio.get_running_loop()
-        landed = threading.Event()
-        seen: list[str] = []
-        try:
-            async with asyncio.timeout(None) as timeout:
-
-                def expire() -> None:
-                    timeout.reschedule(loop.time())  # its _on_timeout, queued now
-                    # A hop after _on_timeout, which queues the task's wakeup:
-                    # landed is set once the task has seen the cancel
-                    loop.call_soon(loop.call_soon, landed.set)
-
-                def inner() -> None:
-                    loop.call_soon_threadsafe(expire)
-                    assert landed.wait(DUE) and spawned.wait(DUE)
-                    handles[0].cancel()  # sets the stop alone
-
-                await this_task().call(inner)
-                seen.append("returned")
-                await asyncio.sleep(0)
-        except TimeoutError:
-            seen.append("timed out")
-        return seen
-
-    handles.append(rt.spawn(outer))
-    spawned.set()
-    assert handles[0].wait(DUE) == ["timed out"]
-
-
-def test_a_timeout_then_a_stop_in_one_call_is_raised_by_the_call(rt: Runtime) -> None:
-    """Both kinds of cancel reach the call: the timeout's is raised by the
-    call, not after its value; the stop's leaves the task stopped."""
-    handles: list[Task] = []
-    spawned = threading.Event()
-    seen: list[str] = []
+    noted: list[str] = []
 
     async def outer() -> None:
         loop = asyncio.get_running_loop()
@@ -311,27 +284,41 @@ def test_a_timeout_then_a_stop_in_one_call_is_raised_by_the_call(rt: Runtime) ->
 
                 def expire() -> None:
                     timeout.reschedule(loop.time())  # its _on_timeout, queued now
-                    # A hop after the task's wakeup, as in the test above
+                    # A hop after _on_timeout, which queues the task's wakeup
                     loop.call_soon(loop.call_soon, landed.set)
 
+                def step(each: str) -> None:
+                    landed.clear()
+                    if each == "timeout":
+                        loop.call_soon_threadsafe(expire)
+                    else:
+                        handles[0].cancel()  # its cancel, if any, queued now
+                        loop.call_soon_threadsafe(loop.call_soon, landed.set)
+                    # Once the task has woken with the cancel
+                    assert landed.wait(DUE)
+
                 def inner() -> None:
-                    loop.call_soon_threadsafe(expire)
-                    assert landed.wait(DUE) and spawned.wait(DUE)
-                    # Its cancel, queued before this call's outcome
-                    handles[0].cancel()
+                    assert spawned.wait(DUE)
+                    for each in order:
+                        step(each)
 
                 await this_task().call(inner)
-                seen.append("returned")
+                noted.append("returned")
                 await asyncio.sleep(0)
+        except TimeoutError:
+            noted.append("timed out")
         except asyncio.CancelledError:
-            seen.append("cancelled")
+            noted.append("cancelled")
             raise
 
-    handles.append(rt.spawn(outer))
+    handles.append(rt.spawn(uninterrupted(outer) if stop_only else outer))
     spawned.set()
-    with pytest.raises(StoppedError):
+    if stop_only:
         handles[0].wait(DUE)
-    assert seen == ["cancelled"]
+    else:
+        with pytest.raises(StoppedError):
+            handles[0].wait(DUE)
+    assert noted == seen
 
 
 def test_a_kill_loses_the_task_while_its_sync_call_runs(
@@ -387,9 +374,9 @@ def test_a_closing_loop_ends_a_wait_another_cancel_reached_first() -> None:
 
     async def main() -> bool:
         done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        task = asyncio.ensure_future(calls._to_end(lambda: done, StopSignal()))
+        task = asyncio.ensure_future(calls._to_end(lambda: done))
         await asyncio.sleep(0)  # parked in the wait
-        task.cancel()  # a kill's
+        task.cancel(calls.STOP)  # a kill's, sent first
         calls.close(asyncio.get_running_loop())  # as LoopHost does, closing
         task.cancel(calls.CLOSING)
         try:
@@ -409,7 +396,7 @@ def test_a_call_s_error_after_a_closing_loop_ended_its_wait_is_read() -> None:
 
     async def main() -> bool:
         done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        task = asyncio.ensure_future(calls._to_end(lambda: done, StopSignal()))
+        task = asyncio.ensure_future(calls._to_end(lambda: done))
         await asyncio.sleep(0)  # parked in the wait
         calls.close(asyncio.get_running_loop())
         task.cancel(calls.CLOSING)

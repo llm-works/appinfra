@@ -18,13 +18,16 @@ import weakref
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from ..chan.stop import StopSignal
 from .callables import _async_callable, _check_has_result
 from .uninterrupted import is_uninterrupted
 
 # The message of the cancels a closing loop ends its tasks with. Not what a
 # wait reads: a cancel that comes while another is pending loses its message
 CLOSING = "appinfra: the runtime's loop is closing"
+
+# The message of the cancels the runtime stops a task with: a call's wait
+# tells them from the task's own asyncio code's, asyncio.timeout()'s say
+STOP = "appinfra: the runtime stops the task"
 
 # The runtimes' loops that are closing: on one, a call's wait ends at the
 # first cancel, leaving its function to a thread no one waits for
@@ -197,14 +200,9 @@ def _submit(task_id: int, work: Work) -> None:
 
 
 def call(
-    task_id: int,
-    stop: StopSignal,
-    fn: Callable[..., Any],
-    args: tuple[Any, ...],
-    uninterrupted: bool,
+    task_id: int, fn: Callable[..., Any], args: tuple[Any, ...], uninterrupted: bool
 ) -> Coroutine[Any, Any, Any]:
-    """TaskContext.call() for task *task_id*, whose stop is *stop*: what the
-    task awaits for the call."""
+    """TaskContext.call() for task *task_id*: what the task awaits for the call."""
     # No coroutine of the runtime's stays between the task and a call it
     # parks in, but the one a call run to its end needs
     if _async_callable(fn):
@@ -212,8 +210,8 @@ def call(
         if not (uninterrupted or is_uninterrupted(fn)):
             own: Coroutine[Any, Any, Any] = fn(*args)  # the call's own
             return own
-        return _to_end(functools.partial(_begun, fn, args), stop)
-    return _to_end(functools.partial(_handed, task_id, fn, args), stop)
+        return _to_end(functools.partial(_begun, fn, args))
+    return _to_end(functools.partial(_handed, task_id, fn, args))
 
 
 def _begun(fn: Callable[..., Any], args: tuple[Any, ...]) -> asyncio.Future[Any]:
@@ -241,11 +239,11 @@ def _wake(waiter: asyncio.Future[None], _done: asyncio.Future[Any]) -> None:
         waiter.set_result(None)
 
 
-async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) -> Any:
+async def _to_end(begin: Callable[[], asyncio.Future[Any]]) -> Any:
     """Begin a call and wait for its outcome through every cancel of the
-    awaiting task. A cancel that came with *stop* set is asked for again, for
-    the next await, and the outcome returned; any other is raised here once
-    the call has ended."""
+    awaiting task. A runtime stop's cancel alone is asked for again, for the
+    next await, and the outcome returned; any other is raised here once the
+    call has ended."""
     task = asyncio.current_task()
     assert task is not None, "awaited in a task"
     done = begin()
@@ -259,16 +257,15 @@ async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) ->
         done.add_done_callback(functools.partial(_wake, waiter))
         try:
             await waiter
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as e:
             if task.get_loop() in _closing:
                 done.add_done_callback(_read)  # it ends with no one waiting
                 raise
             cancelled = True
-            # Told as the task wakes with it: a stop is set before its cancel
-            # is sent, and an @uninterrupted task's sends none. A cancel that
-            # wakes it after the stop is set, even one sent before, is taken
-            # for the stop's
-            ordinary = ordinary or not stop.is_set()
+            # Told by its message: an @uninterrupted task's stop sends none.
+            # Of two cancels before the task wakes, asyncio keeps the first
+            # one's message: a stop's first, the other is taken for it
+            ordinary = ordinary or e.args != (STOP,)
     return _ended(task, done, cancelled, ordinary)
 
 

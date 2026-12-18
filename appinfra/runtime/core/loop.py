@@ -224,7 +224,7 @@ class _LoopTask(_Task):
     def _check_start(self) -> None:
         """Before the task's first step: cancel it if its stop is set."""
         if self.stop.is_set() and self._aio is not None:
-            self._aio.cancel()
+            self._aio.cancel(calls.STOP)
 
     def _finish(self, aio: asyncio.Task[Any]) -> None:
         """On the loop: record the ended asyncio task's outcome and end the task."""
@@ -283,7 +283,7 @@ class _LoopTask(_Task):
         """On the loop: cancel the asyncio task, once, if it is still running."""
         if self._aio is not None and not self._cancel_sent:
             self._cancel_sent = True
-            self._aio.cancel()
+            self._aio.cancel(calls.STOP)  # a call's wait tells it by it
 
     def hard_stop(self) -> None:
         """Set the task's stop and cancel the asyncio task, @uninterrupted or not."""
@@ -299,7 +299,7 @@ class _LoopTask(_Task):
         """On the loop: cancel the asyncio task, if it is still running."""
         if self._aio is not None:
             self._cancel_sent = True
-            self._aio.cancel()
+            self._aio.cancel(calls.STOP)
 
     def join(self, timeout: float | None = None) -> bool:
         """Block up to *timeout* seconds for the task to end; False if it has not."""

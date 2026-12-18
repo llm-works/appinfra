@@ -187,7 +187,7 @@ class TaskContext:
         Raises:
             TypeError: If *fn* is an async generator function.
         """
-        return calls.call(self.id, self.stop, fn, args, uninterrupted)
+        return calls.call(self.id, fn, args, uninterrupted)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if
