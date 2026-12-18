@@ -26,7 +26,6 @@ import itertools
 import logging
 import pickle
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, get_args
@@ -49,10 +48,6 @@ from .frames import (
     TaskUnspawned,
     unknown,
 )
-
-# Seconds a run's end waits for the child's records to be handled; past it,
-# their handling goes on, on the relay's thread
-_DRAIN_WAIT = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,47 +170,9 @@ class Crossing:
         self.handed()  # a child that never started: its end goes too
         self.endpoint.finish()
 
-    def close(self) -> None:
-        """finish(), then wait up to _DRAIN_WAIT for the child's records."""
-        try:
-            self.finish()
-        finally:
-            drained = threading.Event()
-            self.after_drained(drained.set)
-            drained.wait(_DRAIN_WAIT)
-
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* once the child's records are handled, or after _DRAIN_WAIT."""
-        once = _once(fn)
-        unshut = self._io.at_shut(once)
-
-        def waited() -> None:
-            unshut()
-            once()
-
-        timer = self._io.call_at(time.monotonic() + _DRAIN_WAIT, waited)
-
-        def drained() -> None:
-            timer.cancel()
-            unshut()
-            once()
-
-        self._relay.after_drained(drained)
-
-
-def _once(fn: Callable[[], None]) -> Callable[[], None]:
-    """A callable that runs *fn* on its first call only, from any thread."""
-    lock = threading.Lock()
-    held: Callable[[], None] | None = fn
-
-    def call() -> None:
-        nonlocal held
-        with lock:
-            run, held = held, None
-        if run is not None:
-            run()
-
-    return call
+        """Call *fn* once the child's records delivered so far are handled."""
+        self._relay.after_drained(fn)
 
 
 def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:

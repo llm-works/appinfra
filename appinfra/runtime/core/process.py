@@ -286,7 +286,7 @@ class _ProcessTask(_Task):
                 process.start()
         except BaseException:
             self._child_gone()
-            crossing.close()  # no child: its end goes, and the link ends
+            crossing.finish()  # no child: its end goes, and the link ends
             raise
         crossing.handed()
         self._publish(process)

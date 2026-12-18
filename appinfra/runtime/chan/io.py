@@ -10,7 +10,6 @@ close and set timers. Internal."""
 from __future__ import annotations
 
 import contextlib
-import functools
 import heapq
 import itertools
 import queue
@@ -149,8 +148,6 @@ class IO:
         self._pending: set[Conn] = set()
         self._pending_watches: set[Watch] = set()
         self._watches: set[Watch] = set()  # the thread's only
-        # at_shut() callbacks (under _lock); None once _shut() has taken them
-        self._at_shut: dict[object, Callable[[], None]] | None = {}
         self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
 
     def start(self) -> None:
@@ -193,34 +190,6 @@ class IO:
         timer = Timer(when, next(self._seq), fn)
         self.call_soon(lambda: self._push(timer))
         return timer
-
-    def at_shut(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Run *fn* once the thread ends, or now if it has; returns a function
-        that unregisters *fn*."""
-        key = object()
-        with self._lock:
-            if self._at_shut is not None:
-                self._at_shut[key] = fn
-                return functools.partial(self._drop_at_shut, key)
-        fn()
-        return _nothing
-
-    def _run_at_shut(self) -> None:
-        """Thread, at its end: run the at_shut() callbacks in the order given."""
-        while True:
-            with self._lock:
-                if not self._at_shut:
-                    self._at_shut = None
-                    return
-                key = next(iter(self._at_shut))
-                fn = self._at_shut.pop(key)
-            self._guarded(fn)
-
-    def _drop_at_shut(self, key: object) -> None:
-        """Unregister the at_shut() callback *key*, unless taken to run."""
-        with self._lock:
-            if self._at_shut is not None:
-                self._at_shut.pop(key, None)
 
     def _push(self, timer: Timer) -> None:
         """Thread: put *timer* on the heap, dropping cancelled timers as it grows."""
@@ -408,7 +377,6 @@ class IO:
             self._guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
-        self._run_at_shut()  # after the watches: what they end comes first
         # After every on_close: what they handed in is released with the rest
         self._ended = True
         self._drain_calls()
