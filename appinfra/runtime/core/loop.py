@@ -15,6 +15,8 @@ from typing import Any
 from ...log import Logger
 from ..chan.stop import StopSignal
 from ..errors import StoppedError
+from . import calls
+from .callables import _on_sync_lane
 from .task import TaskKind, _label, _past_own_frames, _running, _Task
 from .uninterrupted import is_uninterrupted
 
@@ -98,7 +100,7 @@ class LoopHost:
             _resumed(loop.run_forever, lambda: self._after_exit(loop))
             tasks = asyncio.all_tasks(loop)
             for task in tasks:
-                task.cancel()
+                task.cancel(calls.CLOSING)  # ends a sync call's wait too
             gathered = asyncio.gather(*tasks, return_exceptions=True)
             # Ends once everything gathered has: resumed until then
             _resumed(lambda: loop.run_until_complete(gathered), lambda: None)
@@ -137,6 +139,8 @@ class _LoopTask(_Task):
         "_finished",
         "_waiters",
         "_stop_only",
+        "_sync_lane",
+        "_home",
         "_cancel_sent",
         "killed",
     )
@@ -162,6 +166,9 @@ class _LoopTask(_Task):
         self._host = host
         # Read here: the function is let go of as it is called
         self._stop_only = is_uninterrupted(fn)
+        self._sync_lane = _on_sync_lane(fn)
+        # A thread held for a @sync_lane task's sync calls while it runs
+        self._home: calls.Home | None = None
         # Set on the loop by the one cancel the asyncio task gets (_cancel())
         self._cancel_sent = False
         self.killed = False  # set by hard_stop(), for was_killed()
@@ -190,6 +197,8 @@ class _LoopTask(_Task):
             self._ended_on_loop()
             return
         loop = asyncio.get_running_loop()
+        if self._sync_lane:  # its sync calls on one thread, as a sync task's
+            self._home = calls.hold(self.id, self._context)
         # Queued before the task's first step, so it runs right before it
         loop.call_soon(self._check_start, context=self._context)
         aio = loop.create_task(
@@ -216,6 +225,9 @@ class _LoopTask(_Task):
     def _finish(self, aio: asyncio.Task[Any]) -> None:
         """On the loop: record the ended asyncio task's outcome and end the task."""
         self._aio = None
+        if self._home is not None:  # its thread goes back to the runtime's
+            self._home.close()
+            self._home = None
         self._record(aio)
         self._ended_on_loop()
 

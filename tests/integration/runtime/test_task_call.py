@@ -14,7 +14,15 @@ from typing import Any
 import pytest
 
 from appinfra.log import LogConfig, LoggerFactory
-from appinfra.runtime import Runtime, StoppedError, Target, this_task
+from appinfra.runtime import (
+    Runtime,
+    StoppedError,
+    Target,
+    sync_lane,
+    this_task,
+    uninterrupted,
+)
+from appinfra.runtime.core import calls
 from tests.helpers.runtime import local_config
 
 DUE = 30.0
@@ -148,33 +156,62 @@ def test_a_cancel_waits_for_the_sync_function_and_lands_at_the_next_await(
     assert seen == ["value", "cancelled at the next await"]
 
 
-def test_a_cancel_asked_again_keeps_the_cancelling_count(rt: Runtime) -> None:
-    """One cancel during the call: one cancel asked for after it, so
-    asyncio.timeout() and TaskGroup still tell whose it was."""
+def test_a_cancel_not_a_stop_is_raised_by_the_call_once_it_ends(rt: Runtime) -> None:
+    """One cancel during the call, of the task's own asyncio code: the
+    function runs to its end, then the call raises it, its count kept."""
 
-    async def outer() -> tuple[str, int, str]:
+    async def outer() -> tuple[list[str], int]:
         task = asyncio.current_task()
         assert task is not None
         loop = asyncio.get_running_loop()
         released = threading.Event()
+        seen: list[str] = []
 
-        def inner() -> str:
+        def inner() -> None:
             # In this order on the loop: the cancel lands in the call's wait
             loop.call_soon_threadsafe(task.cancel)
             loop.call_soon_threadsafe(released.set)
             assert released.wait(DUE)
-            return "value"
+            seen.append("ended")
 
-        value = await this_task().call(inner)
-        count = task.cancelling()
         try:
-            await asyncio.sleep(0)
+            await this_task().call(inner)
         except asyncio.CancelledError:
+            seen.append("raised by the call")
+            count = task.cancelling()
             task.uncancel()
-            return value, count, "cancelled"
-        return value, count, "not cancelled"
+            return seen, count
+        return seen, task.cancelling()
 
-    assert rt.spawn(outer).wait(DUE) == ("value", 1, "cancelled")
+    assert rt.spawn(outer).wait(DUE) == (["ended", "raised by the call"], 1)
+
+
+def test_a_timeout_around_a_sync_call_raises_timeout_error(rt: Runtime) -> None:
+    """The timeout's cancel waits for the function, then is the call's own
+    raise: asyncio.timeout() turns it into TimeoutError, with none left over."""
+
+    async def outer() -> str:
+        loop = asyncio.get_running_loop()
+        released = threading.Event()
+        try:
+            async with asyncio.timeout(None) as timeout:
+
+                def expire() -> None:
+                    timeout.reschedule(loop.time())  # its cancel, queued now
+                    loop.call_soon(released.set)  # after it
+
+                def inner() -> str:
+                    loop.call_soon_threadsafe(expire)
+                    assert released.wait(DUE)
+                    return "value"
+
+                await this_task().call(inner)
+        except TimeoutError:
+            await asyncio.sleep(0)  # no cancel left for the next await
+            return "timed out"
+        return "not timed out"
+
+    assert rt.spawn(outer).wait(DUE) == "timed out"
 
 
 def test_a_kill_loses_the_task_while_its_sync_call_runs(
@@ -199,26 +236,56 @@ def test_a_kill_loses_the_task_while_its_sync_call_runs(
         release.set()
 
 
-def test_a_cancel_asked_for_before_the_call_is_not_lost_in_it(rt: Runtime) -> None:
-    """Delivered at the call's first await, it is asked for again after."""
+def test_a_lost_sync_call_does_not_hold_the_loop_through_shutdown() -> None:
+    """Its task lost, the loop's closing ends the wait: the loop closes."""
+    rt = Runtime(
+        LoggerFactory.create_root(LogConfig.from_params(level="error")),
+        local_config(kill_timeout=0),
+    )
+    rt.start()
+    entered, release = threading.Event(), threading.Event()
 
-    async def outer() -> tuple[str, int, str]:
+    def deaf() -> None:
+        entered.set()
+        release.wait()
+
+    async def outer() -> None:
+        await this_task().call(deaf)
+
+    try:
+        task = rt.spawn(outer)
+        assert entered.wait(DUE)
+        task.kill()
+        assert task.join(DUE) and task.lost
+        rt.shutdown(timeout=DUE)
+        assert rt._host._thread is None  # joined: the loop ended and closed
+    finally:
+        release.set()
+
+
+def test_a_cancel_asked_for_before_the_call_is_not_lost_in_it(rt: Runtime) -> None:
+    """Delivered at the call's first await, it is raised once the call ends."""
+
+    async def outer() -> tuple[str, int]:
         task = asyncio.current_task()
         assert task is not None
         task.cancel()
-        value = await this_task().call(str, "value")
-        count = task.cancelling()
         try:
-            await asyncio.sleep(0)
+            await this_task().call(str, "value")
         except asyncio.CancelledError:
+            count = task.cancelling()
             task.uncancel()
-            return value, count, "cancelled"
-        return value, count, "not cancelled"
+            return "raised by the call", count
+        return "not raised", task.cancelling()
 
-    assert rt.spawn(outer).wait(DUE) == ("value", 1, "cancelled")
+    assert rt.spawn(outer).wait(DUE) == ("raised by the call", 1)
 
 
-def test_uninterrupted_runs_an_async_function_through_a_cancel(rt: Runtime) -> None:
+@pytest.mark.parametrize("marked", [False, True], ids=["argument", "mark"])
+def test_uninterrupted_runs_an_async_function_through_a_cancel(
+    rt: Runtime, marked: bool
+) -> None:
+    """uninterrupted=True, or the function's @uninterrupted mark alone."""
     entered = threading.Event()
     seen: list[str] = []
 
@@ -228,8 +295,11 @@ def test_uninterrupted_runs_an_async_function_through_a_cancel(rt: Runtime) -> N
         await asyncio.sleep(0)  # an await after the stop: not interrupted
         seen.append("ended")
 
+    if marked:
+        uninterrupted(inner)
+
     async def outer() -> None:
-        await this_task().call(inner, uninterrupted=True)
+        await this_task().call(inner, uninterrupted=not marked)
         seen.append("returned")
         await asyncio.sleep(0)
         seen.append("not cancelled")
@@ -251,6 +321,35 @@ def test_an_async_generator_function_is_refused(rt: Runtime) -> None:
 
     with pytest.raises(TypeError, match="async generator"):
         rt.spawn(outer).wait(DUE)
+
+
+def test_a_sync_lane_task_keeps_one_thread_for_its_calls(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between its calls, another task's call takes no thread from it."""
+    monkeypatch.setattr(calls, "_threads", calls._Threads(DUE))  # none idle
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        holding.set()
+        assert release.wait(DUE)
+
+    async def other() -> None:
+        await this_task().call(hold)  # on a thread no task holds
+
+    @sync_lane
+    async def outer() -> bool:
+        me = this_task()
+        first = await me.call(threading.get_ident)
+        peer = me.spawn(other)
+        try:
+            assert await asyncio.to_thread(holding.wait, DUE)
+            return first == await me.call(threading.get_ident)
+        finally:
+            release.set()
+            await peer
+
+    assert rt.spawn(outer).wait(DUE) is True
 
 
 class TestInAProcessOfItsOwn:

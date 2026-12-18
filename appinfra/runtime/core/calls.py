@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """TaskContext.call(): a callable of either kind, called as part of the task
-that awaits it; a sync one on a thread of the runtime's own, or on the main
-thread of a process task's child, for the task its call runs as."""
+that awaits it; a sync one on a call thread, shared by the process, or on
+the main thread of a process task's child, for the task its call runs as."""
 
 from __future__ import annotations
 
@@ -17,7 +17,13 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from ..chan.stop import StopSignal
 from .callables import _async_callable, _check_has_result
+from .uninterrupted import is_uninterrupted
+
+# The message of the cancels a closing loop ends its tasks with: a call's
+# wait ends on it, leaving its function to a thread no one waits for
+CLOSING = "appinfra: the runtime's loop is closing"
 
 # Seconds a thread waits for another call before it retires
 _IDLE = 30.0
@@ -60,15 +66,22 @@ class _Threads:
             with self._lock:
                 self._idle += 1
             hand_over()
+            if (next_work := self._next()) is None:
+                return
+            work = next_work
+
+    def _next(self) -> Work | None:
+        """The next work for this idle thread; None once it retires."""
+        while True:
             try:
-                work = self._work.get(timeout=self._idle_for)
+                return self._work.get(timeout=self._idle_for)
             except queue.Empty:
                 with self._lock:
                     if self._work.empty():  # unclaimed: retire
                         self._idle -= 1
-                        return
-                # Claimed as the wait ended: its work was put under the lock
-                work = self._work.get_nowait()
+                        return None
+                # Claimed as the wait ended, maybe for another idle thread to
+                # take: this one is still counted idle, so it waits again
 
 
 _threads = _Threads(_IDLE)
@@ -85,8 +98,9 @@ os.register_at_fork(after_in_child=_fresh_threads)
 
 class Home:
     """A thread that serves the sync calls of one task while it is free: a
-    process task child's main thread, for the task its async call runs as. A
-    call that finds it busy runs on a thread of the runtime's."""
+    process task child's main thread, for the task its async call runs as, or
+    a call thread held for a @sync_lane task. A call that finds it busy runs
+    on another call thread."""
 
     def __init__(self, task_id: int) -> None:
         self.task_id = task_id
@@ -121,16 +135,40 @@ class Home:
         self._work.put(None)
 
 
-# Set in a process task child's context as its async call's task is made,
-# which copies it; read by that task alone, as the tasks it spawns copy it too
+# Set in a task's context: by a process task child as its async call's task
+# is made, which copies it, or by hold(). Read by that task alone, as the
+# tasks it spawns copy it too
 _home: contextvars.ContextVar[Home | None] = contextvars.ContextVar(
     "appinfra_runtime_call_home", default=None
 )
 
 
+def hold(task_id: int, context: contextvars.Context) -> Home | None:
+    """Hold a call thread for the sync calls of task *task_id*,
+    whose context is *context*: the Home to close as the task ends. None if
+    the task has a home already, a process task child's main thread."""
+    home = context.run(_home.get)
+    if home is not None and home.task_id == task_id:
+        return None
+    home = Home(task_id)
+    context.run(_home.set, home)
+    _threads.submit(functools.partial(_serving, home))
+    return home
+
+
+def _serving(home: Home) -> Callable[[], None]:
+    """A call thread's work while held: serve *home* until it closes."""
+    home.serve()
+    return _nothing
+
+
+def _nothing() -> None:
+    """No outcome to hand over."""
+
+
 def _submit(task_id: int, work: Work) -> None:
     """Run *work*, a call of task *task_id*, at its home if it is free, else
-    on a thread of the runtime's."""
+    on a call thread."""
     home = _home.get()
     # Its own task's alone: the tasks that task spawns copy the home too
     if home is None or home.task_id != task_id or not home.take(work):
@@ -138,25 +176,31 @@ def _submit(task_id: int, work: Work) -> None:
 
 
 async def call(
-    task_id: int, fn: Callable[..., Any], args: tuple[Any, ...], uninterrupted: bool
+    task_id: int,
+    stop: StopSignal,
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    uninterrupted: bool,
 ) -> Any:
-    """TaskContext.call() for task *task_id*, on the awaiting task's loop."""
+    """TaskContext.call() for task *task_id*, whose stop is *stop*, on the
+    awaiting task's loop."""
     if _async_callable(fn):
         _check_has_result(fn)
-        if not uninterrupted:
+        if not (uninterrupted or is_uninterrupted(fn)):
             return await fn(*args)
-        return await _to_end(asyncio.ensure_future(fn(*args)))
+        return await _to_end(asyncio.ensure_future(fn(*args)), stop)
     loop = asyncio.get_running_loop()
     done: asyncio.Future[Any] = loop.create_future()
     # A copy per call: a context runs on one thread at a time
     context = contextvars.copy_context()
     _submit(task_id, functools.partial(_run, loop, done, context, fn, args))
-    return await _to_end(done)
+    return await _to_end(done, stop)
 
 
-async def _to_end(done: asyncio.Future[Any]) -> Any:
-    """Wait for *done* through every cancel of the awaiting task, and return
-    its outcome; a cancel that came is asked for again, for the next await."""
+async def _to_end(done: asyncio.Future[Any], stop: StopSignal) -> Any:
+    """Wait for *done* through every cancel of the awaiting task. A cancel
+    that came with *stop* set is asked for again, for the next await, and the
+    outcome returned; any other is raised here once *done* is."""
     task = asyncio.current_task()
     assert task is not None, "awaited in a task"
     # Seen as it lands, not by the cancelling count: a cancel asked for
@@ -167,11 +211,17 @@ async def _to_end(done: asyncio.Future[Any]) -> Any:
         # into it: a cancel of this task ends the wait alone
         try:
             await asyncio.wait((done,))
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as e:
+            if e.args == (CLOSING,):
+                raise
             cancelled = True
+    if cancelled and not stop.is_set():
+        # Its asyncio code's own, asyncio.timeout()'s say: raised as it would
+        # have been at the wait, so the scope that asked for it can tell it
+        raise asyncio.CancelledError
     if cancelled:
-        # Asked again, its count kept: asyncio.timeout() and TaskGroup tell
-        # their own cancels from others' by it
+        # The runtime's stop: the outcome is the step's, the cancel asked for
+        # again with its count kept, for the next await
         task.uncancel()
         task.cancel()
     return done.result()

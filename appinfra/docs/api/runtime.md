@@ -520,23 +520,33 @@ async def run_hooks(hooks: list[Callable[[Any], Any]], item: Any) -> Any:
     return item
 ```
 
-- an async *fn* is awaited in the task itself. With `uninterrupted=True` it runs to its end
-  through a cancel, as an `@uninterrupted` function does
+- an async *fn* is awaited in the task itself. With `uninterrupted=True`, or marked
+  `@uninterrupted`, it runs to its end through a cancel
 - a plain *fn* runs on a thread, never on the event loop, and `this_task()` there is the calling
-  task's, with its stop. It runs to its end: a cancel sets the stop, which *fn* sees, and the call
-  waits for it to return
-- a cancel that came while *fn* ran to its end is not lost: the call returns *fn*'s outcome, and
+  task's, with its stop. It runs to its end: the task's stop is what *fn* sees, and the call waits
+  for it to return through any cancel
+- a stop that came while *fn* ran to its end is not lost: the call returns *fn*'s outcome, and
   the cancel is raised at the task's next await. A task that returns before one ends stopped
+- any other cancel, of the task's own asyncio code (`asyncio.timeout()`, a `TaskGroup`), is raised
+  by the call once *fn* has ended, its outcome dropped: the scope that asked for it sees its own
+  cancel, and `asyncio.timeout()` raises `TimeoutError`
 - `kill()` interrupts no plain function: its task is declared lost the config's `kill_timeout`
-  later if *fn* has not returned (see [The Task handle](#the-task-handle))
-- the threads are the runtime's own, kept for a while between calls. A plain call costs a hand-over
-  each way, about 15 µs on one desktop machine, against under 1 µs for an async one
+  later if *fn* has not returned (see [The Task handle](#the-task-handle)). The runtime's shutdown
+  does not wait for it: *fn* is left to run on its thread
+- the threads are appinfra's, shared by every runtime in the process: daemon threads kept for a
+  while between calls, one for each plain call running at once, as a thread task has one, and not
+  stopped by `shutdown()`. A plain call costs a hand-over each way, about 15 µs on one desktop
+  machine, against under 1 µs for an async one
+- a task whose function is marked [`@sync_lane`](#policy) holds one of those threads while it
+  runs, and its plain calls run there, one after another, as a plain function's steps do on its
+  thread: state a call leaves bound to its thread is there for the next
 - in a process task's child, the plain calls of the child's own task run on the child's main
   thread, as a plain function given to the process task does: signal handlers, as a server
-  installs them, need it. A call made while the main thread is busy, or by a task spawned in the
-  child, runs on a thread of the runtime's
+  installs them, need it
+- a call made while the task's own thread is busy, or by a task spawned in the child, runs on
+  another of the call threads
 - on a `Scheduler`, a plain call holds no slot of its own: an async function that does its work in
-  plain calls is marked [`@sync_lane`](#policy) to hold a sync slot
+  plain calls is marked `@sync_lane` to hold a sync slot
 - an async generator function raises `TypeError`
 
 ### Promise
@@ -1600,8 +1610,9 @@ A load of async tasks that only wait runs best on a policy of its own with `max_
 `@sync_lane` marks an async function whose work is done in plain calls, through
 [`this_task().call()`](#calling-either-kind): its task takes the sync lane and holds a sync slot
 for its whole run, so such tasks spread over the workers as plain functions do. Its plain calls
-run within that slot. The mark belongs to the function, as `@uninterrupted`'s does: a callable
-made from it is not marked. For any other than an async function it raises `TypeError`.
+run within that slot, on one thread the task holds while it runs, on any runtime. The mark
+belongs to the function, as `@uninterrupted`'s does: a callable made from it is not marked. For
+any other than an async function it raises `TypeError`.
 
 The counts are `int`s and `idle_timeout` is seconds, an `int` or a `float`. `SchedulerPolicy()`
 raises `TypeError` for any other type, a `bool` included, and `ValueError` for a value out of
@@ -1609,8 +1620,10 @@ range. A value of the wrong type read from a config section, a float count say, 
 `ValueError` there, as any invalid entry does.
 
 A policy of an application's own subclasses `SchedulerPolicy` and overrides what it decides
-otherwise. Each method answers from the `SchedulerLoad` it is given, at once, on the
-scheduler's own task: on the runtime's loop thread, with `kind=TaskKind.THREAD` on the
+otherwise. A `lane()` of its own that is to honour `@sync_lane` returns `super().lane(fn)` for
+an async function: the mark is read there. Each method answers from the `SchedulerLoad` it is
+given, at once, on the scheduler's own task: on the runtime's loop thread, with
+`kind=TaskKind.THREAD` on the
 scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
 process. `lane()` runs as the task is spawned, in the main process: on the spawning thread, or
 on the I/O thread for a task a worker or a process task's child asks for. With
@@ -1716,7 +1729,7 @@ turns on the scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Scope` or a `Pool` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
-| `sync_lane` | marks an async function whose work is done in plain calls: on a `Scheduler`, its task holds a sync slot |
+| `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` a sync slot |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
