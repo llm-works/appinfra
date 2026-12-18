@@ -191,14 +191,17 @@ class _LoopTask(_Task):
             return
         try:
             fn, args = call
+            if self._sync_lane:  # its sync calls on one thread, as a sync task's
+                self._home = calls.hold(self.id, self._context)
             coro = fn(*args)
-        except BaseException as e:  # Calling the function made no coroutine
+        except BaseException as e:  # No coroutine, or no thread for its calls
+            if self._home is not None:
+                self._home.close()
+                self._home = None
             self._raised(e)
             self._ended_on_loop()
             return
         loop = asyncio.get_running_loop()
-        if self._sync_lane:  # its sync calls on one thread, as a sync task's
-            self._home = calls.hold(self.id, self._context)
         # Queued before the task's first step, so it runs right before it
         loop.call_soon(self._check_start, context=self._context)
         aio = loop.create_task(

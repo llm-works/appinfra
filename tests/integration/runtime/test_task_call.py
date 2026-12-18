@@ -236,13 +236,11 @@ def test_a_kill_loses_the_task_while_its_sync_call_runs(
         release.set()
 
 
-def test_a_lost_sync_call_does_not_hold_the_loop_through_shutdown() -> None:
+def test_a_lost_sync_call_does_not_hold_the_loop_through_shutdown(
+    rt_quick_kill: Runtime,
+) -> None:
     """Its task lost, the loop's closing ends the wait: the loop closes."""
-    rt = Runtime(
-        LoggerFactory.create_root(LogConfig.from_params(level="error")),
-        local_config(kill_timeout=0),
-    )
-    rt.start()
+    rt = rt_quick_kill
     entered, release = threading.Event(), threading.Event()
 
     def deaf() -> None:
@@ -350,6 +348,24 @@ def test_a_sync_lane_task_keeps_one_thread_for_its_calls(
             await peer
 
     assert rt.spawn(outer).wait(DUE) is True
+
+
+class _NoThreads:
+    def submit(self, work: calls.Work) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+def test_a_sync_lane_task_with_no_thread_to_hold_fails(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(calls, "_threads", _NoThreads())
+
+    @sync_lane
+    async def outer() -> None:
+        pass
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        rt.spawn(outer).wait(DUE)
 
 
 class TestInAProcessOfItsOwn:
