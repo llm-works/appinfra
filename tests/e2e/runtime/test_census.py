@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""What a runtime runs for its units, counted exactly in a process of its own:
+N units run N times what one runs, plus what the runtime runs whatever their
+number. A thread or a coroutine added for each unit fails here, whatever its
+size."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[3]
+
+# Seconds a census may take; reached only if it hangs
+DUE = 120
+
+IO, LOOP, LOG = "appinfra-rt-io", "appinfra-rt-loop", "appinfra-rt-log"
+CALL = "appinfra-rt-call"  # a thread a plain call runs on
+TASK = "task"  # a sync task's own thread
+
+
+@dataclass(frozen=True)
+class Runs:
+    """What units of a kind run in their runtime's process."""
+
+    # Threads whatever the number of units, by name: the main one apart
+    threads: tuple[str, ...]
+    # What each unit adds: threads by name, coroutines by function, and
+    # whether an asyncio task
+    each_thread: tuple[str, ...] = ()
+    each_coroutine: tuple[str, ...] = ()
+    each_task: int = 0
+    # Units run first, then more: few where each is a process
+    sizes: tuple[int, int] = (100, 100)
+    # Processes the units run in, at each size
+    children: tuple[int, int] = (0, 0)
+
+    def at(self, units: int) -> dict[str, Any]:
+        """The snapshot with *units* running."""
+        each = Counter(self.each_thread)
+        return {
+            "threads": Counter(self.threads)
+            + Counter({name: n * units for name, n in each.items()}),
+            "coroutines": dict.fromkeys(self.each_coroutine, units) if units else {},
+            "tasks": self.each_task * units,
+        }
+
+
+# An async unit parks its own coroutines (its function, and the wait it parks
+# in) and no other. A plain call adds the one coroutine that waits for it, and
+# the thread it runs on; a sync service, the lifecycle's two besides
+KINDS = {
+    "async-task": Runs(
+        (IO, LOOP), each_coroutine=("parked_async", "Event.wait"), each_task=1
+    ),
+    "sync-task": Runs((IO,), each_thread=(TASK,)),
+    "async-call": Runs(
+        (IO, LOOP),
+        each_coroutine=("in_async_call", "parked_async", "Event.wait"),
+        each_task=1,
+    ),
+    "plain-call": Runs(
+        (IO, LOOP),
+        each_thread=(CALL,),
+        each_coroutine=("in_plain_call", "_to_end"),
+        each_task=1,
+    ),
+    "held-call": Runs(
+        (IO, LOOP),
+        each_thread=(CALL,),
+        each_coroutine=("in_held_call", "_to_end"),
+        each_task=1,
+    ),
+    "async-service": Runs(
+        (IO, LOOP, "task-services"),
+        each_coroutine=("run", "Logging.run", "Event.wait"),
+        each_task=1,
+    ),
+    "sync-service": Runs(
+        (IO, LOOP, "task-services"),
+        each_thread=(CALL,),
+        each_coroutine=("run_on_sync_lane", "run", "_to_end"),
+        each_task=1,
+    ),
+    # In processes of their own: nothing more in the runtime's, and one log
+    # thread for the records of them all
+    "isolated": Runs((IO, LOG), sizes=(2, 2), children=(2, 4)),
+    # On a Scheduler of two worker processes, whatever the number of tasks
+    "scheduled": Runs((IO, LOG, "task-sched-stub"), sizes=(4, 4), children=(2, 2)),
+}
+
+
+def census(kind: str, first: int, more: int) -> dict[str, Any]:
+    """Run the census of *kind* as a process of its own; what it printed."""
+    command = [sys.executable, "-m", "tests.e2e.runtime.census", kind]
+    # A session of its own: on a hang, its children go with it
+    script = subprocess.Popen(
+        [*command, str(first), str(more)],
+        cwd=REPO,
+        env={**os.environ, "PYTHONPATH": str(REPO)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = script.communicate(timeout=DUE)
+    except subprocess.TimeoutExpired:
+        os.killpg(script.pid, signal.SIGKILL)
+        _, stderr = script.communicate()
+        pytest.fail(f"the census did not end in {DUE} s:\n{stderr}")
+    assert script.returncode == 0, stderr
+    found: dict[str, Any] = json.loads(stdout.splitlines()[-1])
+    return found
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_units_run_what_each_runs_and_no_more(kind: str) -> None:
+    runs = KINDS[kind]
+    first, more = runs.sizes
+    found = census(kind, first, more)
+    _, at_first, at_both, stopped = found["snapshots"]
+    assert at_first == runs.at(first)
+    assert at_both == runs.at(first + more)
+    assert found["children"] == list(runs.children)
+    # Stopped, the units leave nothing but the threads their plain calls ran
+    # on, which stay a while for the next call
+    assert stopped["threads"].pop(CALL, 0) <= first + more
+    assert stopped == runs.at(0)

@@ -260,6 +260,12 @@ services.spawn(Indexer(lg), target=Target.ISOLATED)
 | `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
 | `ISOLATED` | in a child process of its own, which ends with it: a `Service` on its main thread, where it can install signal handlers |
 
+Where it runs, a service adds this to what its runtime runs (see the runtime's
+[What runs](runtime.md#what-runs)), and no more: an `AsyncService` one coroutine, its
+lifecycle's, besides its own, and no thread; a `Service` one thread, and three coroutines on the
+event loop, which call its steps and wait for them. The manager is one thread, whatever the
+number of its services.
+
 On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
 task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an
 `AsyncService` an async slot. With the default policy a worker has one sync slot and 100 async

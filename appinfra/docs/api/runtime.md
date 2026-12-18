@@ -787,6 +787,24 @@ the runtime runs what the caller defined or configured for it: the methods of a 
 [policy](#policy), the pickle methods of a value that crosses between processes, and the logger's
 handlers, on whichever thread logs.
 
+### What runs
+
+In its process a runtime runs a few threads whatever the number of its tasks: the I/O thread,
+the event loop's thread from the first async task on, and the log thread from the first record
+a child process logs. Each task adds this, and no more, for as long as it runs:
+
+| Task | Threads | Coroutines on the event loop |
+|------|---------|------------------------------|
+| an async task | none | its own: its function's, and those of what it awaits |
+| a sync task | one, its own | none |
+| an async task, in a [call](#calling-either-kind) of an async function | none | its own, and the called function's |
+| an async task, in a call of a plain function | one, the call's | its own, and one that waits for the call |
+| a task with `Target.ISOLATED`, or on a `Scheduler`'s process workers | none: it runs in its child | none |
+
+So 100 sync tasks run on 100 threads besides those few, and 100 async tasks on none besides
+them. A `Scheduler` whose own task runs as a thread has that thread, whatever the number of its
+tasks.
+
 ### The I/O thread
 
 One per runtime: started with each runtime in the main process, and with each process task's
