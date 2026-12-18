@@ -171,7 +171,8 @@ class Crossing:
         self.endpoint.close()
 
     def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* once the child's records delivered so far are handled."""
+        """Call *fn* once every record delivered so far, by any child, is handled;
+        dropped once the relay is closed."""
         self._relay.after_drained(fn)
 
 

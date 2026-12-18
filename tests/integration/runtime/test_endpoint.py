@@ -370,13 +370,15 @@ class TestEnd:
         pair.caller.post(pair.object_id, "send", (_SlowToDecode(),))
         assert _decoding.wait(DUE)  # rt-io holds the send
         pair.caller.post(pair.object_id, "close", ())
+        flushed: list[bool] = []
         closer = threading.Thread(
-            target=lambda: (pair.caller.flush(), pair.caller.close())
+            target=lambda: (flushed.append(pair.caller.flush()), pair.caller.close())
         )
         closer.start()
         _go_on.set()  # before or after the flush began: it waits either way
         closer.join(DUE)
         assert not closer.is_alive()
+        assert flushed == [True]  # written before the close
         assert pair.home._conn.closed.wait(DUE)  # Private: the end read
         assert pair.chan.recv(timeout=0) is None  # the send, then the close
         with pytest.raises(ClosedError):
