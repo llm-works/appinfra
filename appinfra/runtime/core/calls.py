@@ -14,7 +14,7 @@ import functools
 import os
 import queue
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..chan.stop import StopSignal
@@ -175,42 +175,69 @@ def _submit(task_id: int, work: Work) -> None:
         _threads.submit(work)
 
 
-async def call(
+def call(
     task_id: int,
     stop: StopSignal,
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     uninterrupted: bool,
-) -> Any:
-    """TaskContext.call() for task *task_id*, whose stop is *stop*, on the
-    awaiting task's loop."""
+) -> Awaitable[Any]:
+    """TaskContext.call() for task *task_id*, whose stop is *stop*: what the
+    task awaits for the call."""
+    # No coroutine of the runtime's stays between the task and a call it
+    # parks in, but the one a call run to its end needs
     if _async_callable(fn):
         _check_has_result(fn)
         if not (uninterrupted or is_uninterrupted(fn)):
-            return await fn(*args)
-        return await _to_end(asyncio.ensure_future(fn(*args)), stop)
+            own: Awaitable[Any] = fn(*args)  # the call's own coroutine
+            return own
+        return _to_end(functools.partial(_begun, fn, args), stop)
+    return _to_end(functools.partial(_handed, task_id, fn, args), stop)
+
+
+def _begun(fn: Callable[..., Any], args: tuple[Any, ...]) -> asyncio.Future[Any]:
+    """Begin async *fn*(*args*) as a task of its own; its outcome."""
+    begun: asyncio.Future[Any] = asyncio.ensure_future(fn(*args))
+    return begun
+
+
+def _handed(
+    task_id: int, fn: Callable[..., Any], args: tuple[Any, ...]
+) -> asyncio.Future[Any]:
+    """Hand plain *fn*(*args*), a call of task *task_id*, to a thread; its
+    outcome."""
     loop = asyncio.get_running_loop()
     done: asyncio.Future[Any] = loop.create_future()
     # A copy per call: a context runs on one thread at a time
     context = contextvars.copy_context()
     _submit(task_id, functools.partial(_run, loop, done, context, fn, args))
-    return await _to_end(done, stop)
+    return done
 
 
-async def _to_end(done: asyncio.Future[Any], stop: StopSignal) -> Any:
-    """Wait for *done* through every cancel of the awaiting task. A cancel
-    that came with *stop* set is asked for again, for the next await, and the
-    outcome returned; any other is raised here once *done* is."""
+def _wake(waiter: asyncio.Future[None], _done: asyncio.Future[Any]) -> None:
+    """End a wait for a call's outcome, unless a cancel has."""
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) -> Any:
+    """Begin a call and wait for its outcome through every cancel of the
+    awaiting task. A cancel that came with *stop* set is asked for again, for
+    the next await, and the outcome returned; any other is raised here once
+    the call has ended."""
     task = asyncio.current_task()
     assert task is not None, "awaited in a task"
+    done = begin()
     # Seen as it lands, not by the cancelling count: a cancel asked for
     # before the call, and delivered in it, leaves the count as it was
     cancelled = False
     while not done.done():
-        # Unlike a shield, wait() raises neither *done*'s error nor a cancel
-        # into it: a cancel of this task ends the wait alone
+        # A future of this wait's own: a cancel of this task ends the wait
+        # alone, and neither *done*'s error nor its cancel is raised here
+        waiter: asyncio.Future[None] = task.get_loop().create_future()
+        done.add_done_callback(functools.partial(_wake, waiter))
         try:
-            await asyncio.wait((done,))
+            await waiter
         except asyncio.CancelledError as e:
             if e.args == (CLOSING,):
                 raise

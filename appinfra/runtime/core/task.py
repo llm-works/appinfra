@@ -158,23 +158,23 @@ class TaskContext:
             )
 
     @overload
-    async def call(
+    def call(
         self,
         fn: Callable[[*Ts], Awaitable[T]],
         *args: *Ts,
         uninterrupted: bool = False,
-    ) -> T: ...
+    ) -> Awaitable[T]: ...
 
     @overload
-    async def call(
+    def call(
         self, fn: Callable[[*Ts], T], *args: *Ts, uninterrupted: bool = False
-    ) -> T: ...
+    ) -> Awaitable[T]: ...
 
-    async def call(
+    def call(
         self, fn: Callable[[*Ts], Any], *args: *Ts, uninterrupted: bool = False
-    ) -> Any:
-        """Call *fn*(*args*) as part of this task, from its loop, and return
-        what it returns.
+    ) -> Awaitable[Any]:
+        """Call *fn*(*args*) as part of this task: awaited from its loop, it
+        gives what *fn* returns.
 
         An async *fn* is awaited here; with *uninterrupted*, or marked
         @uninterrupted, it runs to its end through a cancel. A sync *fn* runs
@@ -187,7 +187,7 @@ class TaskContext:
         Raises:
             TypeError: If *fn* is an async generator function.
         """
-        return await calls.call(self.id, self.stop, fn, args, uninterrupted)
+        return calls.call(self.id, self.stop, fn, args, uninterrupted)
 
     def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Have rt-io call *fn* once the task is stopped or has ended, also if

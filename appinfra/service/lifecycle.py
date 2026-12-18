@@ -28,9 +28,9 @@ Step = Callable[[], Any]
 Steps = Callable[[Step], Step]
 
 
-async def run(service: Service, ready: Handoff, inbox: Chan[Message]) -> Any:
-    """The lifecycle of an AsyncService; returns what run() returned."""
-    return await _lifecycle(service, ready, inbox, _as_is)
+def as_is(step: Step) -> Step:
+    """*step* itself: an AsyncService's steps."""
+    return step
 
 
 @sync_lane
@@ -41,17 +41,14 @@ async def run_on_sync_lane(
     function's; on a Scheduler, it holds a sync slot."""
     context = contextvars.copy_context()
     # Entered by one step at a time: a call waits for its step to end
-    return await _lifecycle(
+    return await run(
         service, ready, inbox, lambda step: functools.partial(context.run, step)
     )
 
 
-def _as_is(step: Step) -> Step:
-    """*step* itself."""
-    return step
-
-
-async def _lifecycle(
+# The task's function itself for an AsyncService: a coroutine between it and
+# the service's own would stay for the service's life
+async def run(
     service: Service, ready: Handoff, inbox: Chan[Message], steps: Steps
 ) -> Any:
     """The lifecycle, each step called as *steps* gives it; returns what
