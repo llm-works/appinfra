@@ -199,17 +199,23 @@ class Endpoint:
         """Post a Release of *count* handings over of *object_id*; takes no lock."""
         self._post(Release(object_id, count))
 
-    def flush(self) -> None:
+    def flush(self) -> bool:
         """Wait, off rt-io, until the frames this side posted so far are
-        written to the link; returns early once the link ends."""
+        written to the link; False if it closed first."""
+        if self._io.on_thread():
+            raise RuntimeError("flush() would wait on the IO thread")
         written = threading.Event()
         with self._lock:
             if self._closed:
-                return
+                return False
             self._flushes.add(written)
         self._post(written)
         written.wait()
-        self._conn.flush()
+        with self._lock:
+            if written not in self._flushes:  # the close took it
+                return False
+            self._flushes.discard(written)
+        return self._conn.flush()
 
     def close(self) -> None:
         """End this side now: frames not written are dropped, and waiting

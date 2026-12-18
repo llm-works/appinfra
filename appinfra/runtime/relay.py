@@ -62,8 +62,10 @@ class ThreadRelay:
 
     def after_drained(self, fn: Callable[[], None]) -> None:
         """Call *fn* after the records queued so far, or now with no thread
-        started; dropped once close() has told the thread to end."""
+        started; dropped once closed."""
         with self._lock:
+            if self._closed:
+                return
             now = self._thread is None
             if not now:
                 self._records.put(fn)

@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import threading
-import time
 from typing import Any
 
 from ...log import Logger
@@ -17,6 +16,7 @@ from ..chan import Chan, ClosedError
 from ..chan.proxy import homed_elsewhere
 from .ends import _asend, _snapshot
 from .loop import LoopHost
+from .shutdown import _left
 from .task import TaskDone, _Task
 
 
@@ -85,7 +85,7 @@ class Delivery:
             return not self._unsent and all(ident == me for ident in self._reporting)
 
         with self._reported:
-            self._reported.wait_for(drained, max(0.0, deadline - time.monotonic()))
+            self._reported.wait_for(drained, _left(deadline))
             left = self._unsent
         if left:
             self._lg.warning("task ends not delivered", extra={"count": left})

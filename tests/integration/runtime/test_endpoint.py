@@ -519,23 +519,45 @@ class TestClose:
 
     def test_a_flush_after_the_close_returns_at_once(self, pair: Pair) -> None:
         pair.caller.close()
-        pair.caller.flush()
+        flushed: list[bool] = []
+        flusher = threading.Thread(target=lambda: flushed.append(pair.caller.flush()))
+        flusher.start()
+        flusher.join(DUE)
+        assert not flusher.is_alive()
+        assert flushed == [False]
+
+    def test_a_flush_on_rt_io_is_refused(self, pair: Pair) -> None:
+        raised: list[BaseException] = []
+        done = threading.Event()
+
+        def flush() -> None:
+            try:
+                pair.caller.flush()
+            except RuntimeError as e:
+                raised.append(e)
+            done.set()
+
+        pair.caller._io.call_soon(flush)  # Private: the rt-io it runs on
+        assert done.wait(DUE)
+        assert len(raised) == 1
 
     def test_a_flush_the_link_end_cuts_short_returns(self, pair: Pair) -> None:
         """rt-io is held, so the flush waits on its frames: the link's end,
-        once rt-io goes on, ends that wait too."""
+        once rt-io goes on, ends that wait too, and the flush is False."""
         io = pair.caller._io  # Private: the rt-io both endpoints run on
         held, go = threading.Event(), threading.Event()
         io.call_soon(lambda: (held.set(), go.wait(DUE)))
         assert held.wait(DUE)
         pair.caller.post(pair.object_id, "send", ("unwritten",))
-        flusher = threading.Thread(target=pair.caller.flush)
+        flushed: list[bool] = []
+        flusher = threading.Thread(target=lambda: flushed.append(pair.caller.flush()))
         flusher.start()
         assert wait_until(lambda: pair.caller._flushes)  # Private: it waits
         pair.caller.close()
         go.set()
         flusher.join(DUE)
         assert not flusher.is_alive()
+        assert flushed == [False]
 
     def test_a_call_waiting_when_the_link_ends_raises_closed(self, pair: Pair) -> None:
         raised: list[BaseException] = []

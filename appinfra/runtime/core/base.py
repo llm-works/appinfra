@@ -500,7 +500,7 @@ class _Runtime:
     def _close(self, deadline: float) -> None:
         """Stop the loop, then rt-io, then the relay, each however the last ended."""
         try:
-            self._host.stop(max(0.0, deadline - time.monotonic()))
+            self._host.stop(_left(deadline))
         finally:
             try:
                 self._stop_io(deadline)

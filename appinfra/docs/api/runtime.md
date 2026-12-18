@@ -779,7 +779,7 @@ never wait there. A call with nothing left to wait for may answer there instead,
 | a process task's starting thread, in the parent (named as a task's) | the start of its child: the pickle methods of its function and arguments | a call that blocks delays the start |
 | the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await, but for `shutdown()`, whose `ashutdown()` is refused on the runtime's own loop. A call that blocks by other means holds every async task |
 | the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
-| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, the end of the process task that logged them, and any thread that logs through it meanwhile, the I/O thread included |
+| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, the end of every process task ending meanwhile, and any thread that logs through it meanwhile, the I/O thread included |
 
 The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
 task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a

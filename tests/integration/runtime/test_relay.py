@@ -50,6 +50,13 @@ class TestAfterDrained:
         relay.close(DUE)
         assert seen == [["r0", "r1"]]
 
+    def test_once_closed_it_is_dropped_though_no_thread_started(self) -> None:
+        relay = ThreadRelay(quiet_lg())
+        relay.close(DUE)
+        ran: list[str] = []
+        relay.after_drained(lambda: ran.append("done"))
+        assert ran == []
+
 
 class ClosesTheRelay(logging.Handler):
     """Closes the relay it handles records for, from its own thread, as a

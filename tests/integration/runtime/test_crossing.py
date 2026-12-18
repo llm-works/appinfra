@@ -45,18 +45,23 @@ def test_the_end_follows_the_records_however_long_they_take() -> None:
     relay = ThreadRelay(lg)
     seen: list[list[str]] = []
     done = threading.Event()
-    with running_io() as io:
-        crossing = Crossing(lg, io, relay, NO_CONTROLS)
-        for i in range(3):  # as rt-io delivers the child's Log frames
-            record = logging.LogRecord(
-                "t", logging.WARNING, "t.py", i, f"r{i}", (), None
+    try:
+        with running_io() as io:
+            crossing = Crossing(lg, io, relay, NO_CONTROLS)
+            for i in range(3):  # as rt-io delivers the child's Log frames
+                record = logging.LogRecord(
+                    "t", logging.WARNING, "t.py", i, f"r{i}", (), None
+                )
+                relay.deliver(pickle.dumps(record))
+            assert slow.entered.wait(DUE)
+            crossing.close()  # the child's end released: the link ends at once
+            crossing.after_drained(
+                lambda: (seen.append(list(slow.handled)), done.set())
             )
-            relay.deliver(pickle.dumps(record))
-        assert slow.entered.wait(DUE)
-        crossing.close()  # the child's end released: the link ends at once
-        crossing.after_drained(lambda: (seen.append(list(slow.handled)), done.set()))
-    assert not done.is_set()  # held behind the records, rt-io stopped or not
-    slow.go.set()
-    assert done.wait(DUE)
-    assert seen == [["r0", "r1", "r2"]]
-    relay.close(DUE)
+        assert not done.is_set()  # held behind the records, rt-io stopped or not
+        slow.go.set()
+        assert done.wait(DUE)
+        assert seen == [["r0", "r1", "r2"]]
+    finally:
+        slow.go.set()
+        relay.close(DUE)
