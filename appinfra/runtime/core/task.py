@@ -179,10 +179,10 @@ class TaskContext:
         An async *fn* is awaited here; with *uninterrupted*, or marked
         @uninterrupted, it runs to its end through a cancel. A sync *fn* runs
         on a thread, where this_task() and its stop are this task's, and runs
-        to its end through a cancel. A stop
-        that came meanwhile is raised at this task's next await, after *fn*'s
-        outcome is returned; any other cancel, asyncio.timeout()'s say, is
-        raised by the call once *fn* has ended.
+        to its end through a cancel. A stop that came meanwhile is raised at
+        this task's next await, after *fn*'s outcome is returned; any other
+        cancel, asyncio.timeout()'s say, is raised by the call once *fn* has
+        ended.
 
         Raises:
             TypeError: If *fn* is an async generator function.

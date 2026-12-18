@@ -1623,14 +1623,13 @@ A policy of an application's own subclasses `SchedulerPolicy` and overrides what
 otherwise. A `lane()` of its own that is to honour `@sync_lane` returns `super().lane(fn)` for
 an async function: the mark is read there. Each method answers from the `SchedulerLoad` it is
 given, at once, on the scheduler's own task: on the runtime's loop thread, with
-`kind=TaskKind.THREAD` on the
-scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the policy in the scheduler's
-process. `lane()` runs as the task is spawned, in the main process: on the spawning thread, or
-on the I/O thread for a task a worker or a process task's child asks for. With
-`kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy does
-not update. In each dispatch the scheduler asks `start()` first, then `place()` for each queued
-task, the sync lane before the async one: the load `place()` is given shows the workers just
-started. A worker a policy retires gets no more tasks, drains what it has, and exits. A
+`kind=TaskKind.THREAD` on the scheduler's thread, with `kind=TaskKind.PROCESS` on a copy of the
+policy in the scheduler's process. `lane()` runs as the task is spawned, in the main process: on
+the spawning thread, or on the I/O thread for a task a worker or a process task's child asks for.
+With `kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy
+does not update. In each dispatch the scheduler asks `start()` first, then `place()` for each
+queued task, the sync lane before the async one: the load `place()` is given shows the workers
+just started. A worker a policy retires gets no more tasks, drains what it has, and exits. A
 `place()` that names a worker without a free slot is a policy's error: the scheduler fails with
 it, as with any error its policy raises, and so do its tasks.
 

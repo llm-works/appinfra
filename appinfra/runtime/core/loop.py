@@ -225,7 +225,7 @@ class _LoopTask(_Task):
     def _finish(self, aio: asyncio.Task[Any]) -> None:
         """On the loop: record the ended asyncio task's outcome and end the task."""
         self._aio = None
-        if self._home is not None:  # its thread goes back to the runtime's
+        if self._home is not None:  # its call thread is free for other calls
             self._home.close()
             self._home = None
         self._record(aio)
