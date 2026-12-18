@@ -251,7 +251,7 @@ async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) ->
     done = begin()
     # Seen as it lands, not by the cancelling count: a cancel asked for
     # before the call, and delivered in it, leaves the count as it was
-    cancelled = False
+    cancelled = stopped = False
     while not done.done():
         # A future of this wait's own: a cancel of this task ends the wait
         # alone, and neither *done*'s error nor its cancel is raised here
@@ -263,7 +263,19 @@ async def _to_end(begin: Callable[[], asyncio.Future[Any]], stop: StopSignal) ->
             if task.get_loop() in _closing:
                 raise
             cancelled = True
-    if cancelled and not stop.is_set():
+            # As it lands: the stop is set before its cancel is sent, and an
+            # @uninterrupted task's comes with none
+            stopped = stopped or stop.is_set()
+    return _ended(task, done, cancelled, stopped)
+
+
+def _ended(
+    task: asyncio.Task[Any], done: asyncio.Future[Any], cancelled: bool, stopped: bool
+) -> Any:
+    """The outcome of an ended call, or the cancel that came in it."""
+    if cancelled and not stopped:
+        if not done.cancelled():  # dropped, read: asyncio reports one never read
+            done.exception()
         # Its asyncio code's own, asyncio.timeout()'s say: raised as it would
         # have been at the wait, so the scope that asked for it can tell it
         raise asyncio.CancelledError

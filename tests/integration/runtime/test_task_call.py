@@ -20,6 +20,7 @@ from appinfra.runtime import (
     StoppedError,
     StopSignal,
     Target,
+    Task,
     sync_lane,
     this_task,
     uninterrupted,
@@ -193,6 +194,41 @@ def test_a_cancel_not_a_stop_is_raised_by_the_call_once_it_ends(rt: Runtime) -> 
     assert rt.spawn(outer).wait(DUE) == (["ended", "raised by the call"], 1)
 
 
+def test_a_call_s_error_under_a_cancel_raised_by_it_is_read(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cancel is raised and the function's error dropped, read all the
+    same: asyncio does not report it as never retrieved."""
+    outcomes: list[asyncio.Future[Any]] = []
+    handed = calls._handed
+
+    def kept(*args: Any) -> asyncio.Future[Any]:
+        outcomes.append(handed(*args))
+        return outcomes[-1]
+
+    monkeypatch.setattr(calls, "_handed", kept)
+
+    async def outer() -> bool:
+        task = asyncio.current_task()
+        assert task is not None
+        loop = asyncio.get_running_loop()
+        released = threading.Event()
+
+        def inner() -> None:
+            loop.call_soon_threadsafe(task.cancel)
+            loop.call_soon_threadsafe(released.set)
+            assert released.wait(DUE)
+            raise ValueError("dropped")
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await this_task().call(inner)
+        task.uncancel()
+        # Private: asyncio's own flag, reported when the future is collected
+        return bool(outcomes[0]._log_traceback)  # type: ignore[attr-defined]
+
+    assert rt.spawn(outer).wait(DUE) is False
+
+
 def test_a_timeout_around_a_sync_call_raises_timeout_error(rt: Runtime) -> None:
     """The timeout's cancel waits for the function, then is the call's own
     raise: asyncio.timeout() turns it into TimeoutError, with none left over."""
@@ -219,6 +255,43 @@ def test_a_timeout_around_a_sync_call_raises_timeout_error(rt: Runtime) -> None:
         return "not timed out"
 
     assert rt.spawn(outer).wait(DUE) == "timed out"
+
+
+def test_a_timeout_before_a_stop_with_no_cancel_is_raised_by_the_call(
+    rt: Runtime,
+) -> None:
+    """An @uninterrupted task's stop comes with no cancel of its own: the
+    timeout's cancel, landed before it, is still raised by the call."""
+    handles: list[Task] = []
+    spawned = threading.Event()
+
+    @uninterrupted
+    async def outer() -> list[str]:
+        loop = asyncio.get_running_loop()
+        landed = threading.Event()
+        seen: list[str] = []
+        try:
+            async with asyncio.timeout(None) as timeout:
+
+                def expire() -> None:
+                    timeout.reschedule(loop.time())  # its cancel, queued now
+                    loop.call_soon(landed.set)  # after it
+
+                def inner() -> None:
+                    loop.call_soon_threadsafe(expire)
+                    assert landed.wait(DUE) and spawned.wait(DUE)
+                    handles[0].cancel()  # sets the stop alone
+
+                await this_task().call(inner)
+                seen.append("returned")
+                await asyncio.sleep(0)
+        except TimeoutError:
+            seen.append("timed out")
+        return seen
+
+    handles.append(rt.spawn(outer))
+    spawned.set()
+    assert handles[0].wait(DUE) == ["timed out"]
 
 
 def test_a_kill_loses_the_task_while_its_sync_call_runs(

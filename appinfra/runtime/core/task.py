@@ -15,7 +15,7 @@ import functools
 import threading
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
 from typing import (
@@ -160,7 +160,7 @@ class TaskContext:
     @overload
     def call(
         self,
-        fn: Callable[[*Ts], Awaitable[T]],
+        fn: Callable[[*Ts], Coroutine[Any, Any, T]],
         *args: *Ts,
         uninterrupted: bool = False,
     ) -> Coroutine[Any, Any, T]: ...
