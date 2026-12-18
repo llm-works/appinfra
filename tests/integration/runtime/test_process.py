@@ -12,6 +12,7 @@ import pickle
 import queue
 import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -582,9 +583,10 @@ class TestStop:
         call, which then never runs. Run in this process: _child() is the
         child's main; the parent's end of the link is the test's."""
         near, far = link()
+        log, child_log = socket.socketpair()  # the run's log socket, unused
         called = threading.Event()
         frames: queue.SimpleQueue[Any] = queue.SimpleQueue()
-        with running_io() as io:
+        with running_io() as io, log, child_log:
             parent = near.open(io, lambda c, p: frames.put(unpack(p)), lambda c: None)
             if before == "stop":
                 # As the task's cancel() does
@@ -598,7 +600,7 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                controls_module.Linked(far, MagicMock()),
+                controls_module.Linked(far, MagicMock(), child_log, 0),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
@@ -685,11 +687,13 @@ class TestAsk:
         """The parent's end closes before it answers. Run in this process: the
         link's parent end is the test's, which never answers."""
         near, far = link()
+        log, child_log = socket.socketpair()  # the run's log socket, unused
         asked = threading.Event()
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
-        with running_io() as io:
+        with running_io() as io, log, child_log:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            controls_module.open_child(controls_module.Linked(far, MagicMock()))
+            linked = controls_module.Linked(far, MagicMock(), child_log, 0)
+            controls_module.open_child(linked)
             try:
                 controls_module.ask("spawn", None, answers.put)
                 assert asked.wait(DUE)
@@ -820,11 +824,12 @@ class TestThreads:
         assert names == ["MainThread", "appinfra-rt-io"]
 
     def test_idle_process_tasks_hold_no_thread_here(self, rt: Runtime) -> None:
-        """32 children running, idle: rt-io waits for every one of them, and
-        the threads that started them are gone. Polled: a starting thread
-        ends once it has handed its child to rt-io, which nothing signals."""
+        """32 children running, idle: rt-io waits for every one of them, the
+        log thread reads all their log sockets, and the threads that started
+        them are gone. Polled: a starting thread ends once it has handed its
+        child to rt-io, which nothing signals."""
         ready: Chan[int] = Chan(IDLE)
-        before = set(thread_names())
+        before = set(thread_names()) | {"appinfra-rt-log"}
         tasks = [
             rt.spawn(idle_until_stopped, ready, target=Target.ISOLATED)
             for _ in range(IDLE)

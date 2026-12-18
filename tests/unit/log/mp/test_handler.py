@@ -67,7 +67,7 @@ class TestSinkHandlerEmit:
 
     def test_emit_handles_exception_gracefully(self, handler, log_record):
         """Test emit handles sink errors without raising."""
-        handler.sink.put_nowait.side_effect = Exception("sink failed")
+        handler.sink.put.side_effect = Exception("sink failed")
 
         # Should not raise
         handler.emit(log_record)
@@ -290,7 +290,7 @@ class Pickled:
     def __init__(self) -> None:
         self.records: list[logging.LogRecord] = []
 
-    def put_nowait(self, record: logging.LogRecord) -> None:
+    def put(self, record: logging.LogRecord) -> None:
         payload = pickle.dumps(record, pickle.HIGHEST_PROTOCOL)
         self.records.append(pickle.loads(payload))
 

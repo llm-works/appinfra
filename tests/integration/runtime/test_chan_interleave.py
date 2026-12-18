@@ -20,7 +20,7 @@ import pytest
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Chan, ChanClosedError, Runtime, Target
 from tests.helpers.interleave import DUE, Round, rounds
-from tests.helpers.runtime import local_config
+from tests.helpers.runtime import local_config, with_log_thread
 
 SENDERS = 3
 PER_SENDER = 20
@@ -139,13 +139,14 @@ def send_tagged(out: Chan[Value], sender: int, seed: int) -> int:
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     """A runtime with a real logger: the runtime carries it into each
-    child, which a mock cannot be."""
+    child, which a mock cannot be. Its log thread started: one that starts in
+    a round would count as left behind by it."""
     runtime = Runtime(
         LoggerFactory.create_root(LogConfig.from_params(level="warning")),
         local_config(),
     )
     runtime.start()
-    yield runtime
+    yield with_log_thread(runtime)
     runtime.shutdown()
 
 

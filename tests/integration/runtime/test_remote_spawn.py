@@ -1292,7 +1292,7 @@ class TestADoneOfAnotherProcess:
             assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) is True
         messages = [r.getMessage() for r in records.records]
         assert "task stopped: its scope cannot hold it" in messages
-        assert "rt-io callback failed" not in messages
+        assert "io callback failed" not in messages
 
     def test_a_task_the_main_process_cannot_hold_tells_its_late_end(
         self, rt: Runtime

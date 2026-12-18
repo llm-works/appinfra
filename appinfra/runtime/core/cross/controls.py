@@ -8,13 +8,16 @@ the link (send_control(), in the link's Control frame).
 Control frames:
     Stop     parent -> child the process task was stopped
     Report   child -> parent how the task ended, the child's last frame
-    Log      child -> parent a record the child logged
     Ask      child -> parent a request to the parent's runtime
     Answer   parent -> child the answer to the Ask of the same seq
 
 and the Task frames (frames.py), each about one task the run's two sides
 share: one the child spawns itself, held by the parent (joined.py), or one
 the child asks the parent to spawn (remote.py).
+
+The records the child logs do not cross the link: they go on a log socket of
+the run's own, in the link's frames (chan/io.py), read by the parent's relay
+(relay.py); those its rt-io logs go on the relay's system Chan.
 
 Crossing is the parent's side of one run; the module functions are the
 child's side."""
@@ -25,6 +28,7 @@ import contextlib
 import itertools
 import logging
 import pickle
+import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,10 +36,11 @@ from typing import Any, get_args
 
 from ....log import Logger
 from ....log.mp.carry import Carried
+from ...chan.chan import Chan
 from ...chan.endpoint import Controls, Endpoint
 from ...chan.errors import ClosedError
 from ...chan.handing import handing
-from ...chan.io import IO
+from ...chan.io import IO, framed
 from ...chan.link import LinkEnd, link
 from ...chan.stop import StopSignal
 from ...relay import Relay
@@ -63,13 +68,6 @@ class Report:
 
 
 @dataclass(frozen=True, slots=True)
-class Log:
-    """Child -> parent: a record the child logged, pickled."""
-
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
 class Ask:
     """Child -> parent: a request *op* to the parent's runtime, numbered *seq*."""
 
@@ -90,7 +88,7 @@ class Answer:
 # The frames each way: the parent sends only ToChild (Crossing.send), the
 # child only ToParent (_to_parent)
 ToChild = Stop | Answer | TaskStop | TaskEnd | TaskAccepted
-ToParent = Report | Log | Ask | TaskStop | TaskEnd | TaskUnspawned
+ToParent = Report | Ask | TaskStop | TaskEnd | TaskUnspawned
 
 
 def _task_frames(frames: Any) -> tuple[type[TaskFrame], ...]:
@@ -100,11 +98,14 @@ def _task_frames(frames: Any) -> tuple[type[TaskFrame], ...]:
 
 @dataclass(frozen=True, slots=True)
 class Linked:
-    """What the child gets of its run: its end of the link, and the logger
-    carried over to it."""
+    """What the child gets of its run: its end of the link, the logger carried
+    over to it, its end of the log socket, and the id at the parent of the
+    relay's system Chan."""
 
     end: LinkEnd
     carried: Carried
+    log: socket.socket
+    system: int
 
     def endpoint(self) -> Endpoint:
         """In the child: its endpoint of the link, opened on the first call."""
@@ -126,16 +127,29 @@ class LinkSide:
 class Crossing:
     """The parent's side of one run: its link, and the endpoint of it here."""
 
-    def __init__(self, lg: Logger, io: IO, relay: Relay, controls: Controls) -> None:
-        """Open the run's link on *io*, its control frames going to *controls*."""
+    def __init__(
+        self, lg: Logger, io: IO, relay: Relay, controls: Controls, log_buffer: int
+    ) -> None:
+        """Open the run's link on *io*, its control frames going to *controls*;
+        and its log socket, of *log_buffer* bytes."""
         self._io = io
         self._relay = relay
         # The logger as the child rebuilds it, its records going to a sink there
         self._carried = Carried.of(lg)
-        self.endpoint, far = _opened(lg, io, controls)
+        # The run's log socket: this end until the relay reads it, and the
+        # child's until it has it
+        log, far_log = _log_socket(log_buffer)
+        try:
+            self.endpoint, far = _opened(lg, io, controls)
+        except BaseException:
+            log.close()
+            far_log.close()
+            raise
+        self._log: socket.socket | None = log
         self._far: LinkEnd | None = far  # the child's end, until it has it
-        # What the child gets: its end of the link, and the logger
-        self.linked = Linked(far, self._carried)
+        self._far_log: socket.socket | None = far_log
+        system = self.endpoint.home.register(relay.system)
+        self.linked = Linked(far, self._carried, far_log, system)
         # The handles here of the child's own tasks, and the tasks it asked
         # for, which its frames reach
         self.receivers = Receivers(_task_frames(ToParent))
@@ -156,10 +170,21 @@ class Crossing:
         return self._carried
 
     def handed(self) -> None:
-        """The child started: release this process's copy of the child's end."""
+        """The child started: release this process's copies of the child's
+        ends, of the link and of the log socket."""
         if self._far is not None:
             far, self._far = self._far, None
             far.release()
+        if self._far_log is not None:
+            far_log, self._far_log = self._far_log, None
+            far_log.close()
+
+    def watch_log(self, on_end: Callable[[], None]) -> None:
+        """Have the relay handle the child's records until its log socket
+        ends, then call *on_end* on the relay's thread; once."""
+        log, self._log = self._log, None
+        if log is not None:
+            self._relay.watch(log, on_end)
 
     def stop_child(self) -> None:
         """Tell the child that the task was stopped; never waits."""
@@ -167,13 +192,25 @@ class Crossing:
 
     def close(self) -> None:
         """Close this side of the link now; never waits."""
-        self.handed()  # a child that never started: its end goes too
+        self.handed()  # a child that never started: its ends go too
+        if self._log is not None:  # never watched: no child writes to it
+            log, self._log = self._log, None
+            log.close()
         self.endpoint.close()
 
-    def after_drained(self, fn: Callable[[], None]) -> None:
-        """Call *fn* once every record delivered so far, by any child, is handled;
-        dropped once the relay is closed."""
-        self._relay.after_drained(fn)
+
+def _log_socket(buffer: int) -> tuple[socket.socket, socket.socket]:
+    """A run's log socket: the end the relay reads, and the child's, each
+    buffering *buffer* bytes as the OS allows."""
+    near, far = socket.socketpair()
+    try:
+        near.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer)
+        far.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buffer)
+    except BaseException:
+        near.close()
+        far.close()
+        raise
+    return near, far
 
 
 def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
@@ -200,32 +237,76 @@ class _Child:
 
 
 class _Sink:
-    """The sink of the child's logger: each record goes out as a Log frame,
-    held until the link opens."""
+    """The sink of the child's logger: each record is written to the run's log
+    socket, waiting while it is full; one logged on rt-io, which must not wait,
+    is posted to the relay's system Chan. Records are held until the link
+    opens, and dropped once the socket is closed or the parent has gone."""
 
     def __init__(self) -> None:
-        # Guards _held and the order of the sends: held records go first
+        # Guards _held, _sock and the order of the writes: held records go first
         self._lock = threading.Lock()
-        self._held: list[bytes] | None = []  # None once the link opened
-        self._endpoint: Endpoint | None = None
+        self._held: list[bytes] | None = []  # None once opened or closed
+        self._sock: socket.socket | None = None  # None again once closed
+        # Set once opened, the system Chan first: put() reads them unlocked
+        self._system: Chan[bytes] | None = None
+        self._io: IO | None = None
 
-    def put_nowait(self, record: logging.LogRecord) -> None:
-        """Send *record*, or hold it until the link opens."""
+    def put(self, record: logging.LogRecord) -> None:
+        """Write *record*, waiting for room; on rt-io, post it; before the
+        link opens, hold it."""
         payload = pickle.dumps(record, pickle.HIGHEST_PROTOCOL)
+        io = self._io
+        if io is not None and io.on_thread():
+            _post(self._system, payload)
+            return
         with self._lock:
-            if self._endpoint is None:
-                assert self._held is not None  # None only with an endpoint
+            if self._held is not None:
                 self._held.append(payload)
             else:
-                _to_parent(self._endpoint, Log(payload))
+                self._write(payload)
 
-    def opened(self, endpoint: Endpoint) -> None:
-        """The link opened: send what was held, then each record as it comes."""
+    def opened(self, sock: socket.socket, system: Chan[bytes], io: IO) -> None:
+        """The link opened: write what was held, then each record as it comes;
+        rt-io's go to *system*."""
+        sock.setblocking(True)
         with self._lock:
-            held, self._held = self._held or [], None
+            if self._held is None:  # closed first
+                sock.close()
+                return
+            held, self._held = self._held, None
+            self._sock, self._system = sock, system
             for payload in held:
-                _to_parent(endpoint, Log(payload))
-            self._endpoint = endpoint
+                self._write(payload)
+        self._io = io
+
+    def close(self) -> None:
+        """Close the log socket: the parent handles what was written, then
+        sees its end. Records logged after are dropped."""
+        with self._lock:
+            sock, self._sock = self._sock, None
+            self._held = None
+        if sock is not None:
+            sock.close()
+
+    def _write(self, payload: bytes) -> None:
+        """Write *payload*, under the lock; the socket is dropped once the
+        parent has gone."""
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            sock.sendall(framed(payload))
+        except OSError:  # the parent's end is closed: nothing reads the records
+            self._sock = None
+            sock.close()
+
+
+def _post(system: Chan[bytes] | None, payload: bytes) -> None:
+    """Post *payload* to the relay's system Chan; dropped once the link has
+    ended."""
+    if system is not None:
+        with contextlib.suppress(ClosedError):
+            system.post(payload)
 
 
 # Called with an Ask's Answer on rt-io, or with None if the link ended first
@@ -336,7 +417,7 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
         _Child.io, _Child.stop, _Child.endpoint = io, stop, endpoint
         _Child.controls = controls
         if _Child.sink is not None:  # the logger carried over: its records
-            _Child.sink.opened(endpoint)
+            _Child.sink.opened(linked.log, endpoint.proxy(linked.system, False), io)
     assert _Child.stop is not None  # set with the endpoint
     return _Child.endpoint, _Child.stop
 
@@ -425,10 +506,12 @@ def read_sent() -> None:
 
 
 def report_child(payload: bytes) -> None:
-    """In the child: send the pickled report, flush the link, and stop rt-io,
-    which closes it."""
+    """In the child: close the log socket, send the pickled report, flush the
+    link, and stop rt-io, which closes it."""
     endpoint, io = _Child.endpoint, _Child.io
     assert endpoint is not None and io is not None  # open_child() made them
+    if _Child.sink is not None:
+        _Child.sink.close()
     _to_parent(endpoint, Report(payload))
     endpoint.flush()
     io.stop()

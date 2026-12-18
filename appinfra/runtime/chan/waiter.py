@@ -227,8 +227,9 @@ def check_off_io(what: str) -> None:
     """Refuse *what*, which waits, on a runtime's I/O thread."""
     if getattr(_thread, "serves_io", False):
         raise RuntimeError(
-            f"{what} on the runtime's I/O thread, which must not wait: it "
-            "delivers what would end the wait. Take the wait out of the caller's "
+            f"{what} on {threading.current_thread().name}, a runtime thread that "
+            "must not wait: what would end the wait may need it. Take the wait "
+            "out of the caller's "
             "code that runs there: a log handler, a type's pickle methods "
             "(__reduce__, __getstate__, __setstate__), or the import of its module"
         )

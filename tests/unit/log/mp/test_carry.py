@@ -30,7 +30,7 @@ class Records:
     def __init__(self) -> None:
         self.records: list[logging.LogRecord] = []
 
-    def put_nowait(self, record: logging.LogRecord) -> None:
+    def put(self, record: logging.LogRecord) -> None:
         self.records.append(record)
 
 

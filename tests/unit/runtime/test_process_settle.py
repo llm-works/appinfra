@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Every order of a started process task's events: its child's Report, its
-link's end, the child's exit, the drain of its records, rt-io's end, and a
+link's end, the child's exit, the end of its log socket, rt-io's end, and a
 cancel() or hard_stop(). In each, the task ends once, at the event that ends
 it, with the outcome the order gives. No thread and no process: each event is
 called as rt-io, or the thread that stops the task, calls it."""
@@ -29,26 +29,27 @@ EXITCODE = 3
 RESULT = 7
 
 # R: the child's Report arrives; L: its link ends, every frame handled; X: its
-# sentinel is readable; A: its records are drained; D: rt-io ends with the
-# child still watched; C: cancel(); K: hard_stop()
-SETTLES, IO_ENDS, IO_ENDS_LINK_ENDS = "LXA", "D", "DL"
+# sentinel is readable; A: its log socket ends, every record on it handled;
+# D: rt-io ends with the child still watched; C: cancel(); K: hard_stop()
+SETTLES = "LXA"
+IO_ENDS = ("D", "DL", "DA", "DLA")
 STOPS = ("", "C", "K")
 
 
 def possible(order: str) -> bool:
     """Whether rt-io can deliver *order*: the Report comes on the link, before
-    its end; the drain is asked for once both the exit and the link's end are
-    in; the sentinel's watch runs on_ready or on_shut, never both."""
+    its end; the log socket's end comes on rt-io, so not after rt-io's end;
+    the sentinel's watch runs on_ready or on_shut, never both."""
     at = order.index
     if "R" in order and "L" in order and at("R") > at("L"):
         return False
-    if "A" in order and at("A") < max(at("L"), at("X")):
+    if "A" in order and "D" in order and at("A") > at("D"):
         return False
     return not ("D" in order and "X" in order)
 
 
 # Each possible order, with and without a Report and a stop
-ORDERS = orders(((SETTLES, IO_ENDS, IO_ENDS_LINK_ENDS), ("", "R"), STOPS), possible)
+ORDERS = orders(((SETTLES, *IO_ENDS), ("", "R"), STOPS), possible)
 
 
 def cases() -> list[Any]:
@@ -77,7 +78,7 @@ def expected(order: str, alive_at_io_end: bool) -> Expected:
     at = order.index
     # The outcome is recorded, and the child is gone for the task, here
     recorded = at("D") if "D" in order else max(at("L"), at("X"))
-    ends_at = at("D") if "D" in order else at("A")
+    ends_at = at("D") if "D" in order else max(recorded, at("A"))
     reaped = "D" not in order or not alive_at_io_end
     stop = next((e for e in order if e in "CK"), None)
     stopped_first = stop is not None and at(stop) < recorded
@@ -98,12 +99,10 @@ class Run:
 
     def __init__(self, alive_at_io_end: bool) -> None:
         self.ends: list[Any] = []
-        self.drained: list[Callable[[], None]] = []
         self.child = MagicMock()
         self.child.exitcode = None if alive_at_io_end else EXITCODE
         self.child.join.side_effect = self._joined
         self.crossing = MagicMock()
-        self.crossing.after_drained.side_effect = self.drained.append
         self.crossing.receivers = Receivers((TaskEnd, TaskUnspawned))  # as made
         self.task = process_module._ProcessTask(
             lg=MagicMock(),
@@ -126,7 +125,7 @@ class Run:
             "R": self._report,
             "L": functools.partial(run_as_rt_io, self.task.link_ended),
             "X": self._exited,
-            "A": self._drain,
+            "A": functools.partial(run_as_rt_io, self.task._log_end),
             "D": functools.partial(run_as_rt_io, self.task._io_ended),
             "C": self.task.cancel,
             "K": self.task.hard_stop,
@@ -145,10 +144,6 @@ class Run:
         self.child.exitcode = EXITCODE
         with as_rt_io():
             self.task._child_exited()
-
-    def _drain(self) -> None:
-        (fn,) = self.drained
-        run_as_rt_io(fn)
 
 
 @pytest.mark.parametrize(("order", "alive_at_io_end"), cases())
@@ -182,6 +177,7 @@ def test_every_kind_of_order_is_played() -> None:
     """Both ends of the task, a Report and a stop on either side of each event,
     and none that rt-io cannot deliver."""
     played = set(ORDERS)
-    assert {"LXA", "XLA", "RLXA", "D", "DL", "LD", "RDL", "DRL"} <= played
+    assert {"LXA", "XLA", "ALX", "XAL", "RLXA", "ARLX"} <= played
+    assert {"D", "DL", "LD", "RDL", "DRL", "AD", "ADL", "LAD"} <= played
     assert {"CLXA", "LCXA", "LXCA", "LXAC", "KD", "DK"} <= played
-    assert not {"LRXA", "XAL", "XD", "DX"} & played
+    assert not {"LRXA", "XD", "DX", "DA", "LDA"} & played

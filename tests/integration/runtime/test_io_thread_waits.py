@@ -19,7 +19,7 @@ from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 
 DUE = 30.0
-REFUSED = "on the runtime's I/O thread"
+REFUSED = "on appinfra-rt-io, a runtime thread that must not wait"
 
 
 def pid() -> int:

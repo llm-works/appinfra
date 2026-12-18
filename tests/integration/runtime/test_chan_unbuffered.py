@@ -41,7 +41,7 @@ from appinfra.runtime import (
 )
 from tests.helpers.interleave import DUE, Round, rounds
 from tests.helpers.lg import quiet_lg
-from tests.helpers.runtime import local_config
+from tests.helpers.runtime import local_config, with_log_thread
 
 # Rounds per variant: raise them for a soak run
 ROUNDS = 30
@@ -71,7 +71,7 @@ def prt() -> Iterator[Runtime]:
     """A runtime with a real logger: the runtime carries it into each
     child, which a mock cannot be."""
     lg = LoggerFactory.create_root(LogConfig.from_params(level="warning"))
-    runtime = _started(Runtime(lg, local_config()))
+    runtime = with_log_thread(_started(Runtime(lg, local_config())))
     yield runtime
     runtime.shutdown()
 

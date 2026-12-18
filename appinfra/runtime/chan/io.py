@@ -30,6 +30,13 @@ THREAD_NAME = "appinfra-rt-io"
 
 # A frame's length, before its payload
 _HEADER = struct.Struct("!I")
+
+
+def framed(payload: bytes) -> bytes:
+    """*payload* as a frame on the wire: its length, then itself."""
+    return _HEADER.pack(len(payload)) + payload
+
+
 # The largest payload a frame carries: a longer length read is taken for a
 # corrupt stream, and the connection is closed
 MAX_FRAME = 1 << 30
@@ -119,9 +126,11 @@ class IO:
     """The rt-io thread: its connections, watches, timers and handed-in
     callbacks. start() it before use."""
 
-    def __init__(self, lg: Logger) -> None:
-        """A thread not yet started, logging a callback's failure on *lg*."""
+    def __init__(self, lg: Logger, *, name: str = THREAD_NAME) -> None:
+        """A thread named *name*, not yet started, logging a callback's failure
+        on *lg*."""
         self._lg = lg
+        self.name = name
         self._selector = selectors.DefaultSelector()
         self._wake_r, self._wake_w = _wake_pair()
         # The buffer every read on the thread goes into: one made per read is slow
@@ -148,7 +157,7 @@ class IO:
         self._pending: set[Conn] = set()
         self._pending_watches: set[Watch] = set()
         self._watches: set[Watch] = set()  # the thread's only
-        self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
         """Start the thread."""
@@ -206,7 +215,7 @@ class IO:
         *on_close*; ClosedError if stop() was called."""
         with self._lock:
             if self._stopped:
-                raise ClosedError("rt-io stopped")
+                raise ClosedError(f"{self.name} stopped")
             conn = Conn(self, self._lg, sock, on_frame, on_close)
             self._pending.add(conn)
             self.call_soon(lambda: self._register(conn))
@@ -221,7 +230,7 @@ class IO:
         try:
             self._selector.register(conn._sock, selectors.EVENT_READ, conn)
         except OSError as e:
-            self._lg.warning("rt-io register failed", extra={"exception": e})
+            self._lg.warning("io register failed", extra={"exception": e})
             conn._lost()
             return
         self._conns.add(conn)
@@ -233,7 +242,7 @@ class IO:
         thread ends first; ClosedError if stop() was called."""
         with self._lock:
             if self._stopped:
-                raise ClosedError("rt-io stopped")
+                raise ClosedError(f"{self.name} stopped")
             watch = Watch(fd, on_ready, on_shut)
             self._pending_watches.add(watch)
             self.call_soon(lambda: self._register_watch(watch))
@@ -245,7 +254,7 @@ class IO:
         try:
             self._selector.register(watch.fd, selectors.EVENT_READ, watch)
         except (OSError, ValueError, KeyError) as e:
-            self._lg.warning("rt-io watch failed", extra={"exception": e})
+            self._lg.warning("io watch failed", extra={"exception": e})
             self._guarded(watch.on_shut)
             return
         self._watches.add(watch)
@@ -352,7 +361,7 @@ class IO:
         try:
             fn()
         except Exception as e:
-            self._lg.warning("rt-io callback failed", extra={"exception": e})
+            self._lg.warning("io callback failed", extra={"exception": e})
 
     def _drain_calls(self) -> None:
         """Release the queued calls that will not run, once the thread has ended."""
@@ -449,7 +458,7 @@ class Conn:
         open, no bytes wait ahead of the frame and it is at most _DIRECT long."""
         if len(payload) > _DIRECT:
             return False
-        data = _HEADER.pack(len(payload)) + payload
+        data = framed(payload)
         # Under the lock: the thread writes only while _writing, and closes
         # the socket only after it set _state under it
         with self._cond:
@@ -519,7 +528,7 @@ class Conn:
         while len(buf) - start >= _HEADER.size:
             (size,) = _HEADER.unpack_from(buf, start)
             if size > MAX_FRAME:
-                self._lg.warning("rt-io frame too long", extra={"size": size})
+                self._lg.warning("io frame too long", extra={"size": size})
                 self._lost()
                 return
             end = start + _HEADER.size + size

@@ -8,6 +8,7 @@ runtime:
   default:
     process:
       method: forkserver       # start method of a process task's child: forkserver or spawn
+      log_buffer: 262144       # bytes a child may log ahead of the handlers before its log calls wait
     stop_timeout: 5s           # how long Runtime.shutdown() and flush() wait for the tasks when given no timeout
     kill_timeout: 1s           # how long a task has to end after its hard stop, before it is lost
     default_target: sched      # where a task spawned with no target runs: local, sched or isolated

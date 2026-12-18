@@ -57,7 +57,7 @@ class _Runtime:
         # stops it, a child's is the child's
         self._io: IO | None = None
         # Where the records the children log are handled; its thread, if it
-        # has one, starts with the first record. Closed after rt-io
+        # has one, starts with the first process task. Closed after rt-io
         self._relay = ThreadRelay(lg)
         # Set as shutdown() begins; in a process task's child, that task's
         # stop: a task spawned once it is set starts stopped

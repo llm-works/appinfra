@@ -997,7 +997,7 @@ class TestStopReaction:
         t.cancel()
         assert t.wait(5.0) is None
         rt.shutdown()  # joins rt-io: the call has run
-        assert "rt-io callback failed" in [c.args[0] for c in lg.warning.call_args_list]
+        assert "io callback failed" in [c.args[0] for c in lg.warning.call_args_list]
 
     def test_taken_back_it_is_not_called(self, rt):
         entered, release = threading.Event(), threading.Event()

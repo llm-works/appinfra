@@ -1023,9 +1023,9 @@ class TestThreads:
     def test_the_scheduling_process_holds_io_the_loop_and_then_the_log_thread(
         self,
     ) -> None:
-        """A runtime with a scheduler adds rt-io and the loop to its process,
-        whatever its workers run; the log thread once a worker has logged;
-        and a thread for each thread task spawned on it."""
+        """A runtime with a scheduler adds rt-io, the loop and the log thread,
+        which reads its workers' log sockets, to its process, whatever its
+        workers run or log; and a thread for each thread task spawned on it."""
         before = set(threading.enumerate())
 
         def added() -> list[str]:
@@ -1037,10 +1037,10 @@ class TestThreads:
         with Runtime(lg, local_config()) as rt:
             sched = scheduler(rt, max_workers=1)
             sched.spawn(pid).wait(DUE)
-            assert added() == ["appinfra-rt-io", "appinfra-rt-loop"]
-            sched.spawn(logs_a_warning).wait(DUE)
             with_log = ["appinfra-rt-io", "appinfra-rt-log", "appinfra-rt-loop"]
-            until(lambda: added() == with_log)
+            assert added() == with_log
+            sched.spawn(logs_a_warning).wait(DUE)
+            assert added() == with_log
             release = threading.Event()
             task = rt.spawn(release.wait, DUE)
             assert len(added()) == len(with_log) + 1
