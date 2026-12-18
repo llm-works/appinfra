@@ -2087,23 +2087,31 @@ class TestStop:
 
     @pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["spent", "left"])
     def test_rt_io_gets_what_is_left_of_the_budget(self, monkeypatch, timeout):
-        """rt-io's stop waits for what is left of stop()'s budget, nothing once
-        it is spent; not IO.stop()'s own default."""
+        """rt-io's stop waits for what is left of stop()'s budget once the
+        loop's stop took its share, nothing once it is spent; not IO.stop()'s
+        own default."""
         rt = Runtime(MagicMock(), local_config())
         rt.start()
         given: list[float] = []
         io_stop = rt._io.stop  # Private: rt-io's stop, wrapped to see its wait
+        real_host_stop = LoopHost.stop
+        with FakeClock(modules=STOP_CLOCKS) as clock:
 
-        def recorded(wait: float = 5.0) -> None:
-            given.append(wait)
-            io_stop(wait)
+            def slow_host_stop(host: LoopHost, wait: float = 5.0) -> None:
+                clock.sleep(0.4)  # the loop's stop takes time before rt-io's
+                real_host_stop(host, 5.0)  # the real loop gets real time to end
 
-        monkeypatch.setattr(rt._io, "stop", recorded)
-        rt.shutdown(timeout=timeout)
-        if timeout == 0.0:
-            assert given == [0.0]
-        else:
-            assert given[0] > 1.0  # what is left: most of the 5 s
+            def recorded(wait: float = 5.0) -> None:
+                given.append(wait)
+                io_stop(5.0)  # the real thread gets real time to end
+
+            monkeypatch.setattr(LoopHost, "stop", slow_host_stop)
+            monkeypatch.setattr(rt._io, "stop", recorded)
+            try:
+                rt.shutdown(timeout=timeout)
+            finally:
+                monkeypatch.undo()
+        assert given == [pytest.approx(max(0.0, timeout - 0.4))]
 
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()

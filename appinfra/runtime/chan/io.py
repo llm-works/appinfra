@@ -472,6 +472,8 @@ class Conn:
         if self._io.on_thread():
             raise RuntimeError("flush() would wait on the IO thread")
         with self._cond:
+            if self._state is not _OPEN:  # what was queued is dropped
+                return False
             target = self._written + self._buffered
             self._flushing += 1
             try:

@@ -503,6 +503,14 @@ class TestEnds:
         flusher.join(DUE)
         assert flushed == [False]
 
+    def test_a_flush_after_the_close_is_false(self, io: IO, pair: Pair) -> None:
+        """What was queued was dropped by the close, not written."""
+        conn, _ = opened(io, pair[0])
+        conn.send(os.urandom(HIGH_WATER - (1 << 20)))  # the peer reads none
+        conn.close()
+        assert conn.closed.wait(DUE)
+        assert conn.flush() is False
+
     def test_a_flush_on_the_thread_is_refused(self, io: IO, pair: Pair) -> None:
         conn, _ = opened(io, pair[0])
         raised: list[BaseException] = []
