@@ -5,7 +5,7 @@
 
 import asyncio
 import sys
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 
@@ -291,7 +291,9 @@ class TestServerSubprocessMode:
         with pytest.raises(raised):
             server.start_subprocess()
 
-        runtime_deps["services"].remove.assert_called_once_with("uvicorn-test")
+        runtime_deps["services"].remove.assert_called_once_with(
+            "uvicorn-test", timeout=ANY
+        )
         runtime_deps["services"].cancel.assert_called_once()
         runtime_deps["runtime"].shutdown.assert_called_once()
         assert server._own_runtime is None
@@ -345,16 +347,28 @@ class TestServerSubprocessMode:
         server.start_subprocess()
         now = [100.0]
         services = runtime_deps["services"]
-        services.remove.side_effect = lambda _name: now.__setitem__(0, 102.0)
+        services.remove.side_effect = lambda _name, timeout: now.__setitem__(0, 102.0)
 
         with patch("appinfra.app.fastapi.runtime.server.time") as clock:
             clock.monotonic.side_effect = lambda: now[0]
             server.stop(timeout=3.0)
 
-        services.remove.assert_called_once_with("uvicorn-test")
+        services.remove.assert_called_once_with("uvicorn-test", timeout=3.0)
         services.cancel.assert_called_once()
         runtime_deps["runtime"].shutdown.assert_called_once_with(timeout=1.0)
         assert server._own_runtime is None
+
+    def test_stop_gives_the_removal_the_time_left_of_its_timeout(self, runtime_deps):
+        """The run is killed past stop()'s timeout, not the Services' stop_timeout."""
+        server = _subprocess_server()
+        server.start_subprocess()
+        services = runtime_deps["services"]
+
+        with patch("appinfra.app.fastapi.runtime.server.time") as clock:
+            clock.monotonic.return_value = 100.0
+            server.stop(timeout=60.0)
+
+        services.remove.assert_called_once_with("uvicorn-test", timeout=60.0)
 
     def test_stop_leaves_a_given_runtime_running(self, runtime_deps):
         given = MagicMock()

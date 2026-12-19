@@ -95,7 +95,7 @@ def _take_message(book: Book, msg: Message, now: float) -> None:
     elif isinstance(msg, Forget):
         book.forget(msg)
     elif isinstance(msg, Remove):
-        book.remove(msg)
+        book.remove(msg, now)
     elif isinstance(msg, Stopped):
         book.stopped(msg)
     else:

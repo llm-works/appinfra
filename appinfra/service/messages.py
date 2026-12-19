@@ -85,9 +85,11 @@ class Current:
 
 @dataclass(frozen=True)
 class Remove:
-    """Ends service *name* for good; answered with the run cancelled, if any."""
+    """Ends service *name* for good, its run killed past *timeout* seconds;
+    answered with the run cancelled, if any."""
 
     name: str
+    timeout: float
     reply: ChanReply[Task | None]
 
 

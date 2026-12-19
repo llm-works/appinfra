@@ -3,6 +3,7 @@
 
 """Service.ready(), ScheduledService's tick loop, and Config."""
 
+import math
 from unittest.mock import MagicMock
 
 import pytest
@@ -96,6 +97,15 @@ class TestConfig:
         for bad in (0, -1.0):
             with pytest.raises(ValueError, match="start_timeout"):
                 Config(start_timeout=bad)
+
+    @pytest.mark.parametrize("field", ["start_timeout", "stop_timeout"])
+    @pytest.mark.parametrize("bad", [math.inf, math.nan, 1e10])
+    def test_a_timeout_must_be_at_most_the_longest_wait(
+        self, field: str, bad: float
+    ) -> None:
+        # A longer one would crash the manager's wait on it: OverflowError
+        with pytest.raises(ValueError, match=f"{field} must be > 0 and at most"):
+            Config(**{field: bad})
 
     def test_the_default_start_timeout(self) -> None:
         assert Config().start_timeout == 30.0

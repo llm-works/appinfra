@@ -415,7 +415,7 @@ class Server:
 
     def _stop_runs(self, services: Services, start: int, deadline: float) -> None:
         """End the current run by *deadline*, killed past it, then *services*."""
-        run = services.remove(self.subprocess_name)
+        run = services.remove(self.subprocess_name, timeout=_left(deadline))
         try:
             if run is not None:
                 _end(run, _left(deadline))

@@ -60,6 +60,7 @@ class _Run:
     late: bool = False  # stopped for not being ready in time: a failure
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
+    kill_at: float | None = None  # removed: when it is killed unless ended
     stopped: bool = False  # it ended with its stop set: never restarted
     # The restarts counted before it, passed on from run to run of one spawn
     counted: deque[float] | None = None
@@ -90,6 +91,9 @@ class Book:
         # A heap of (time, task id): when each held run is checked for services
         # not started; an entry of one let go or ended is skipped there
         self._missing_due: list[tuple[float, int]] = []
+        # A heap of (time, task id): when each removed run is killed; an entry
+        # of one ended, or of a kill time since brought forward, is skipped there
+        self._kills: list[tuple[float, int]] = []
 
     def spawned(self, msg: Spawned, now: float) -> bool:
         """Take *msg*'s task under its name, held for its dependencies; or
@@ -173,17 +177,28 @@ class Book:
     def expire(self, now: float) -> float | None:
         """Act on the restarts, deadlines and holds due by *now*; the next due, if any."""
         # Restarts first: the deadlines of a run they spawn count here too
-        dues = (self._restart(now), self._stop_late(now), self._log_missing(now))
+        dues = (
+            self._restart(now),
+            self._stop_late(now),
+            self._log_missing(now),
+            self._kill_removed(now),
+        )
         return min((due for due in dues if due is not None), default=None)
 
-    def remove(self, msg: Remove) -> None:
-        """End service *msg.name* for good: cancel its run, or drop its restart."""
+    def remove(self, msg: Remove, now: float) -> None:
+        """End service *msg.name* for good: cancel its run, killed past
+        *msg.timeout* from *now*, or drop its restart."""
         holder = self._names.get(msg.name)
         if holder is not None:  # its task may have ended, its end yet to come
-            self._runs[holder].removed = True
+            run = self._runs[holder]
+            run.removed = True
             task = self._scope.task(holder)
             if task is not None:
                 task.cancel()
+                at = now + msg.timeout
+                if run.kill_at is None or at < run.kill_at:  # the earlier holds
+                    run.kill_at = at
+                    heapq.heappush(self._kills, (at, holder))
             msg.reply.answer(task)
             return
         dropped = self._restarts.drop(msg.name)
@@ -331,11 +346,20 @@ class Book:
         for task_id, run in self._runs.items():
             for name in run.depends_on:
                 used = self._names.get(name)
-                if used is not None:
+                # One removed was cancelled already: it waits for none of its users
+                if used is not None and not self._runs[used].removed:
                     users[used].add(task_id)
         order = graphlib.TopologicalSorter(users)
         order.prepare()  # no cycle: a spawn closing one is refused
         return order
+
+    def kill_times(self) -> dict[int, float]:
+        """Per removed run not ended, by task id, when it is killed."""
+        return {
+            task_id: run.kill_at
+            for task_id, run in self._runs.items()
+            if run.kill_at is not None
+        }
 
     def heights(self) -> dict[int, int]:
         """Per run taken, by task id, the levels of runs it depends on: 0 for none."""
@@ -395,6 +419,22 @@ class Book:
                         "service waiting on services not started",
                         extra={"service": run.name, "waiting_on": missing},
                     )
+        return None
+
+    def _kill_removed(self, now: float) -> float | None:
+        """Kill each removed run not ended by its kill time; the next one, if any."""
+        while self._kills:
+            at, task_id = self._kills[0]
+            run = self._runs.get(task_id)
+            if run is None or run.kill_at != at:
+                heapq.heappop(self._kills)  # ended, or due earlier
+            elif at > now:
+                return at
+            else:
+                heapq.heappop(self._kills)
+                task = self._scope.task(task_id)
+                if task is not None:
+                    task.kill()
         return None
 
     def _not_started(self, name: str) -> bool:

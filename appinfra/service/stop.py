@@ -45,12 +45,12 @@ def stop_in_order(
 ) -> None:
     """Cancel each run after those depending on it; kill it past its share."""
     order = book.stop_order()
-    heights = book.heights()
+    shares = _Shares(book.heights(), book.kill_times())
     due = _Due()
     while order.is_active():
         now = clock()
         left = max(0.0, deadline - now)
-        if _cancel_ready(order, scope, due, heights, left, now) or _kill_due(
+        if _cancel_ready(order, scope, due, shares, left, now) or _kill_due(
             order, scope, due, now
         ):
             continue  # one is done: what it used may be next
@@ -100,11 +100,25 @@ class _Due:
         return over
 
 
+class _Shares:
+    """When each run is killed, cancelled as the stop has *left* seconds."""
+
+    def __init__(self, heights: dict[int, int], kill_times: dict[int, float]) -> None:
+        self._heights = heights
+        self._kill_times = kill_times  # of the runs removed before the stop
+
+    def kill_at(self, task_id: int, left: float, now: float) -> float:
+        """The end of its share: the time left, split equally with each level
+        below it; a removal's kill time if earlier."""
+        at = now + left / (self._heights[task_id] + 1)
+        return min(at, self._kill_times.get(task_id, at))
+
+
 def _cancel_ready(
     order: graphlib.TopologicalSorter[int],
     scope: Scope[Any],
     due: _Due,
-    heights: dict[int, int],
+    shares: _Shares,
     left: float,
     now: float,
 ) -> bool:
@@ -116,8 +130,7 @@ def _cancel_ready(
             order.done(task_id)
             freed = True
         else:
-            # Its share: the time left, split equally with each level below it
-            due.add(task_id, now + left / (heights[task_id] + 1))
+            due.add(task_id, shares.kill_at(task_id, left, now))
             task.cancel()
     return freed
 
