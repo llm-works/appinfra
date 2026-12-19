@@ -164,7 +164,7 @@ A password left plain stays plain everywhere. See
 | `url` | string \| Envelope | required | PostgreSQL connection URL; an `Envelope` when built from a secret |
 | `pool_size` | int | 5 | Connection pool size |
 | `max_overflow` | int | 10 | Max overflow connections |
-| `pool_timeout` | int | 30 | Pool timeout in seconds |
+| `pool_timeout` | float | 30 | Pool timeout in seconds |
 | `pool_recycle` | int | 3600 | Connection recycle time in seconds |
 | `pool_pre_ping` | bool | true | Enable connection health checks |
 | `readonly` | bool | false | Read-only mode |

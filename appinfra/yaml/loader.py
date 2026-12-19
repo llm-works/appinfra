@@ -222,6 +222,7 @@ class Loader(yaml.SafeLoader):
         max_include_depth: int = 10,
         env_overrides: dict[str, str] | None = None,
         allowed_paths: list[Path | str] | None = None,
+        keep_quantities: bool = False,
     ) -> None:
         """
         Initialize the loader with include support.
@@ -250,6 +251,8 @@ class Loader(yaml.SafeLoader):
                 this list nor inside `origin` are denied. `!path` is
                 untouched — it remains a value-marshalling tag, not a load-
                 time resource read.
+            keep_quantities: If True, a `!duration` or `!size` value loads as a
+                `Quantity` that keeps its kind, not as its number.
         """
         super().__init__(stream)
         self.current_file = current_file
@@ -260,6 +263,7 @@ class Loader(yaml.SafeLoader):
         self.max_include_depth = max_include_depth
         self.env_overrides = env_overrides
         self.allowed_paths = _normalize_allowed_paths(allowed_paths)
+        self.keep_quantities = keep_quantities
         self.source_map: dict[str, Path | None] = {}
         # Stack to track current config path during construction
         self._path_stack: list[Any] = []
@@ -623,14 +627,7 @@ class Loader(yaml.SafeLoader):
             yaml.YAMLError: If include depth exceeds max_include_depth
         """
         new_chain = ctx.include_chain | {include_path}
-
-        if len(new_chain) > ctx.max_include_depth:
-            chain_str = " -> ".join(str(p) for p in new_chain)
-            raise yaml.YAMLError(
-                f"Include depth exceeds maximum of {ctx.max_include_depth}. "
-                f"This could indicate deeply nested or recursive includes. "
-                f"Include chain: {chain_str} ({ctx.format_location()})"
-            )
+        self._check_include_depth(new_chain, ctx)
 
         with open(include_path, encoding="utf-8") as f:
             content = preprocess_deep_tags(f.read())
@@ -644,6 +641,7 @@ class Loader(yaml.SafeLoader):
                 max_include_depth=ctx.max_include_depth,
                 env_overrides=self.env_overrides,
                 allowed_paths=list(ctx.allowed_paths),
+                keep_quantities=self.keep_quantities,
             )
             try:
                 included_data = included_loader.get_single_data()
@@ -652,6 +650,16 @@ class Loader(yaml.SafeLoader):
                 included_loader.dispose()
 
         return included_data
+
+    def _check_include_depth(self, chain: frozenset[Path], ctx: IncludeContext) -> None:
+        """Raise yaml.YAMLError if *chain* is longer than max_include_depth."""
+        if len(chain) > ctx.max_include_depth:
+            chain_str = " -> ".join(str(p) for p in chain)
+            raise yaml.YAMLError(
+                f"Include depth exceeds maximum of {ctx.max_include_depth}. "
+                f"This could indicate deeply nested or recursive includes. "
+                f"Include chain: {chain_str} ({ctx.format_location()})"
+            )
 
     def _extract_section_from_data(
         self, data: Any, section_path: str, ctx: IncludeContext
@@ -920,21 +928,23 @@ class Loader(yaml.SafeLoader):
 
         return str(path)
 
-    def duration_constructor(self, node: Any) -> Quantity:
+    def duration_constructor(self, node: Any) -> Quantity | float | int:
         """``!duration 1.5h``: float seconds; a number is seconds already."""
         return self._quantity("duration", self.construct_scalar(node), node)
 
-    def size_constructor(self, node: Any) -> Quantity:
+    def size_constructor(self, node: Any) -> Quantity | float | int:
         """``!size 256KB``: int bytes, KB being 1024; a number is bytes already."""
         return self._quantity("size", self.construct_scalar(node), node)
 
-    def _quantity(self, kind: Kind, text: str, node: Any) -> Quantity:
-        """The *kind* of quantity *text* gives; YAMLError at *node* if none."""
+    def _quantity(self, kind: Kind, text: str, node: Any) -> Quantity | float | int:
+        """The *kind* of quantity *text* gives, as its number unless the loader
+        keeps quantities; YAMLError at *node* if none."""
         try:
-            return Quantity.parse(kind, text)
+            quantity = Quantity.parse(kind, text)
         except ValueError as e:
             ctx = self._create_error_context(node)
             raise yaml.YAMLError(f"!{kind}: {e} ({ctx.format_location()})") from None
+        return quantity if self.keep_quantities else quantity.value
 
     def reset_constructor(self, node: Any) -> Any:
         """
@@ -1568,13 +1578,13 @@ def _register_env_quantity(kind: Kind) -> None:
     """Register ``!env VAR !<kind>`` and ``!env? VAR !<kind>`` (either order)."""
 
     @register_chain("env", kind)
-    def _required(loader: Loader, node: yaml.Node) -> Quantity:
+    def _required(loader: Loader, node: yaml.Node) -> Quantity | float | int:
         text = loader._construct_env(node, optional=False)
         assert text is not None  # non-optional path raises otherwise
         return loader._quantity(kind, text, node)
 
     @register_chain("env?", kind)
-    def _optional(loader: Loader, node: yaml.Node) -> Quantity | None:
+    def _optional(loader: Loader, node: yaml.Node) -> Quantity | float | int | None:
         text = loader._construct_env(node, optional=True)
         return None if text is None else loader._quantity(kind, text, node)
 

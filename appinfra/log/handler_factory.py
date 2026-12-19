@@ -29,6 +29,15 @@ from .builder.file import (
 from .builder.interface import HandlerConfig
 from .errors import LogConfigError
 
+# The handlers that write a file, by config type and by class: each names it with
+# 'file' as well as 'filename'
+_FILE_TYPES = frozenset({"file", "rotating_file", "timed_rotating_file"})
+_FILE_CLASSES = (
+    FileHandlerConfigClass,
+    RotatingFileHandlerConfigClass,
+    TimedRotatingFileHandlerConfigClass,
+)
+
 # Helper functions for HandlerRegistry.add_handler_from_config()
 
 
@@ -79,7 +88,7 @@ def _preserve_special_fields(
     handler_type: str, handler_config: dict[str, Any], filtered_config: dict[str, Any]
 ) -> None:
     """Preserve special positional argument fields for specific handler types."""
-    if handler_type == "file" and "file" in handler_config:
+    if handler_type in _FILE_TYPES and "file" in handler_config:
         filtered_config["file"] = handler_config["file"]
 
     if handler_type == "database" and "table" in handler_config:
@@ -280,9 +289,9 @@ class HandlerFactory:
 
         valid_params = set(params) - {"self"}
 
-        # Special handling for file handlers - they accept 'file' as a parameter
-        # even though their constructor signature shows 'filename'
-        if handler_class == FileHandlerConfigClass and "file" in config:
+        # File handlers, rotating ones too, accept 'file' as a parameter even
+        # though their constructor signature shows 'filename'
+        if handler_class in _FILE_CLASSES and "file" in config:
             valid_params.add("file")
 
         # Filter config to only include valid parameters

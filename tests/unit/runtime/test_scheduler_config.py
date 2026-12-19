@@ -52,7 +52,7 @@ class TestFromConfig:
         assert SchedulerConfig.from_config({"kind": kind}).kind is kind
 
     def test_the_policys_fields_are_read(self) -> None:
-        section = {"max_workers": 4, "min_workers": 0, "idle_timeout": 90}
+        section = {"max_workers": 4, "min_workers": 0, "idle_timeout": "1m30s"}
         policy = SchedulerConfig.from_config(section).policy
         assert (policy.max_workers, policy.min_workers) == (4, 0)
         assert policy.idle_timeout == 90.0

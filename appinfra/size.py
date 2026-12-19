@@ -63,7 +63,7 @@ _SI_UNITS = [
 ]
 
 
-class InvalidSizeError(Exception):
+class InvalidSizeError(ValueError):
     """Raised when an invalid size value or string is provided."""
 
 
@@ -213,36 +213,41 @@ def _parse_unit_to_bytes(value: float, unit: str) -> int:
     return int(value * unit_map[unit_upper])
 
 
-def size_to_bytes(size_str_input: str) -> int:
+def size_to_bytes(value: str | int, strict: bool = False) -> int:
     """
-    Parse a size string back to bytes.
-
-    Supports formats produced by size_str():
-    - "1KB" -> 1024
-    - "1.5MB" -> 1572864
-    - "500B" -> 500
+    Parse a size, as size_str() writes it, to bytes (KB is 1024).
 
     Args:
-        size_str_input: Size string to parse
-
-    Returns:
-        Size in bytes as integer
+        value: A size string such as "1.5MB", or bytes: a whole number or a
+            string of digits.
+        strict: Take only a string with a unit: refuse 4096 and "4096".
 
     Raises:
-        InvalidSizeError: If the string cannot be parsed
+        InvalidSizeError: If *value* is not a size, or fails validate_size()
 
     Examples:
-        >>> size_to_bytes('1KB')
-        1024
         >>> size_to_bytes('1.5MB')
         1572864
-        >>> size_to_bytes('500B')
-        500
+        >>> size_to_bytes('4096')
+        4096
     """
-    if not size_str_input or not isinstance(size_str_input, str):
-        raise InvalidSizeError("Size string cannot be empty")
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        raise InvalidSizeError(f"Not a size: {value!r}")
+    if isinstance(value, int):
+        if strict:
+            raise InvalidSizeError(f"Not a size string: {value!r}")
+        nbytes = value
+    else:
+        text = value.strip()
+        whole = text.isascii() and text.isdigit()
+        nbytes = int(text) if whole and not strict else _parse_size_string(text)
+    if not validate_size(nbytes):
+        raise InvalidSizeError(f"Size must be 0 to 1 EiB, not {value!r}")
+    return nbytes
 
-    size_str_input = size_str_input.strip()
+
+def _parse_size_string(size_str_input: str) -> int:
+    """Parse a number with a unit, such as "1.5MB", to bytes."""
     if not size_str_input:
         raise InvalidSizeError("Size string cannot be empty")
 

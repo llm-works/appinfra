@@ -418,7 +418,15 @@ size_str(1536, space=True)  # "1.5 KB"
 size_to_bytes("1.5MB")  # 1572864
 size_to_bytes("500B")  # 500
 size_to_bytes("1GiB")  # 1073741824 (IEC suffixes supported)
+
+# A whole number, or a string of digits, is bytes, since a config value may be either
+size_to_bytes(4096)  # 4096
+size_to_bytes("4096")  # 4096
+size_to_bytes("4096", strict=True)  # raises InvalidSizeError: strict wants a unit
 ```
+
+`InvalidSizeError` is a `ValueError`; a size `validate_size()` refuses (negative, over 1 EiB)
+raises it too.
 
 **Options:**
 

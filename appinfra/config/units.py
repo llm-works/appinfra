@@ -13,7 +13,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from ..yaml.units import as_bytes, as_seconds
+from ..size import size_to_bytes
+from ..time.delta import delta_to_secs
 
 
 class _Parsed:
@@ -31,5 +32,5 @@ class _Parsed:
         )
 
 
-Duration = Annotated[float, _Parsed(as_seconds)]
-Size = Annotated[int, _Parsed(as_bytes)]
+Duration = Annotated[float, _Parsed(delta_to_secs)]
+Size = Annotated[int, _Parsed(size_to_bytes)]

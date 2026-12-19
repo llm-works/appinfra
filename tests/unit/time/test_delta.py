@@ -8,6 +8,8 @@ Comprehensive tests for duration string formatting and parsing,
 including edge cases, round-trip conversion, and error handling.
 """
 
+import math
+
 import pytest
 
 from appinfra.time.delta import (
@@ -672,3 +674,59 @@ class TestInvalidDurationError:
         msg = "Duration must be positive"
         exc = InvalidDurationError(msg)
         assert str(exc) == msg
+
+
+class TestDeltaToSecsNumbers:
+    """delta_to_secs(): a number, or a duration string, in seconds."""
+
+    @pytest.mark.parametrize(
+        ("value", "seconds"),
+        [
+            ("1.5h", 5400.0),
+            ("500ms", 0.5),
+            ("1m30s", 90.0),
+            ("30", 30.0),
+            ("0.25", 0.25),
+            (2, 2.0),
+            (0, 0.0),
+            (1.5, 1.5),
+        ],
+    )
+    def test_a_duration_or_a_number_is_seconds(
+        self, value: str | float, seconds: float
+    ) -> None:
+        result = delta_to_secs(value)
+        assert result == seconds
+        assert type(result) is float
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "soon",
+            "5x",
+            "",
+            "-1",
+            -1,
+            "inf",
+            math.inf,
+            math.nan,
+            "1e12",
+            True,
+            None,
+            [1],
+        ],
+    )
+    def test_anything_else_is_refused(self, value: object) -> None:
+        with pytest.raises(InvalidDurationError):
+            delta_to_secs(value)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("value", ["30", "0.25", 30, 1.5])
+    def test_strict_wants_a_unit(self, value: str | float) -> None:
+        with pytest.raises(InvalidDurationError):
+            delta_to_secs(value, strict=True)
+
+    def test_strict_reads_a_duration(self) -> None:
+        assert delta_to_secs("1m30s", strict=True) == 90.0
+
+    def test_the_error_is_a_value_error(self) -> None:
+        assert issubclass(InvalidDurationError, ValueError)

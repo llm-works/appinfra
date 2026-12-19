@@ -382,6 +382,16 @@ seconds = delta_to_secs("1h 30m")  # 5400
 seconds = delta_to_secs("2d")  # 172800
 ```
 
+`delta_to_secs()` also takes a number, or a string holding one, as seconds, since a config value may
+be either. `strict=True` wants a unit. A value `validate_duration()` refuses raises
+`InvalidDurationError`, a `ValueError`:
+
+```python
+delta_to_secs(30)  # 30.0
+delta_to_secs("30")  # 30.0
+delta_to_secs("30", strict=True)  # raises InvalidDurationError
+```
+
 ## Date Iteration
 
 ```python

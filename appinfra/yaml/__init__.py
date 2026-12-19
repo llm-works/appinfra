@@ -40,7 +40,6 @@ from .types import (
     IncludeContext,
     ResetValue,
 )
-from .units import plain
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +60,7 @@ class _LoadContext:
     max_include_depth: int
     env_overrides: dict[str, str] | None
     allowed_paths: frozenset[Path]
+    keep_quantities: bool
 
 
 # Public API exports
@@ -238,6 +238,7 @@ def _parse_yaml_content(
         max_include_depth=ctx.max_include_depth,
         env_overrides=ctx.env_overrides,
         allowed_paths=list(ctx.allowed_paths),
+        keep_quantities=ctx.keep_quantities,
     )
     try:
         data = loader.get_single_data()
@@ -337,14 +338,10 @@ def load(
         max_include_depth=max_include_depth,
         env_overrides=env_overrides,
         allowed_paths=_normalize_allowed_paths(allowed_paths),
-    )
-    result = _load_with_context(ctx, stream)
-    if _keep_quantities:
         # Config converts its env overrides of !duration and !size values by kind
-        return result
-    if track_sources:
-        return plain(result[0]), result[1]
-    return plain(result)
+        keep_quantities=_keep_quantities,
+    )
+    return _load_with_context(ctx, stream)
 
 
 def _load_with_context(

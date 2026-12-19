@@ -34,7 +34,15 @@ def test_a_field_takes_a_number_or_a_string_of_its_kind(
 
 
 @pytest.mark.parametrize(
-    "given", [{"timeout": "soon"}, {"timeout": -1}, {"buffer": 1.5}, {"buffer": "big"}]
+    "given",
+    [
+        {"timeout": "soon"},
+        {"timeout": -1},
+        {"timeout": None},
+        {"buffer": 1.5},
+        {"buffer": "big"},
+        {"buffer": None},
+    ],
 )
 def test_a_value_not_of_its_kind_is_refused(given: dict) -> None:
     with pytest.raises(pydantic.ValidationError):
@@ -45,6 +53,10 @@ def test_size_reads_kb_as_1024_unlike_bytesize() -> None:
     assert Settings(buffer="1KB").buffer == 1024
 
 
-def test_the_database_pool_timeout_is_a_duration() -> None:
-    config = DatabaseConfig(url="postgresql://h/db", pool_timeout="500ms")
-    assert config.pool_timeout == 0.5
+def test_the_database_schema_takes_only_what_its_code_reads() -> None:
+    """The DB code reads the raw value: a number passes, "500ms" (which only a
+    !duration tag turns into one) does not."""
+    assert DatabaseConfig(url="postgresql://h/db", pool_timeout=0.5).pool_timeout == 0.5
+    for field in ("pool_timeout", "retry_delay"):
+        with pytest.raises(pydantic.ValidationError):
+            DatabaseConfig(url="postgresql://h/db", **{field: "500ms"})

@@ -1,74 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The !duration and !size tags, their chains with !env, and their parsers."""
+"""The !duration and !size tags and their chains with !env."""
 
 from __future__ import annotations
-
-import math
 
 import pytest
 import yaml
 
-from appinfra.yaml import load
+from appinfra.yaml import Loader, load
 from appinfra.yaml.types import DeepMergeDict
-from appinfra.yaml.units import Quantity, as_bytes, as_seconds, plain
-
-
-class TestAsSeconds:
-    @pytest.mark.parametrize(
-        ("value", "seconds"),
-        [
-            ("1.5h", 5400.0),
-            ("500ms", 0.5),
-            ("1m30s", 90.0),
-            ("30", 30.0),
-            ("0.25", 0.25),
-            (2, 2.0),
-            (0, 0.0),
-            (1.5, 1.5),
-        ],
-    )
-    def test_a_duration_or_a_number_is_seconds(
-        self, value: str | float, seconds: float
-    ) -> None:
-        result = as_seconds(value)
-        assert result == seconds
-        assert type(result) is float
-
-    @pytest.mark.parametrize(
-        "value", ["soon", "5x", "", "-1", -1, "inf", math.inf, math.nan, True]
-    )
-    def test_anything_else_is_refused(self, value: object) -> None:
-        with pytest.raises(ValueError):
-            as_seconds(value)  # type: ignore[arg-type]
-
-
-class TestAsBytes:
-    @pytest.mark.parametrize(
-        ("value", "nbytes"),
-        [
-            ("256KB", 256 * 1024),
-            ("256KiB", 256 * 1024),
-            ("1.5MB", 3 << 19),
-            ("500B", 500),
-            ("4096", 4096),
-            (" 64 ", 64),
-            (0, 0),
-            (65536, 65536),
-        ],
-    )
-    def test_a_size_or_a_whole_number_is_bytes(
-        self, value: str | int, nbytes: int
-    ) -> None:
-        result = as_bytes(value)
-        assert result == nbytes
-        assert type(result) is int
-
-    @pytest.mark.parametrize("value", ["big", "1.5", "-1", -1, 1.5, "", False])
-    def test_anything_else_is_refused(self, value: object) -> None:
-        with pytest.raises(ValueError):
-            as_bytes(value)  # type: ignore[arg-type]
+from appinfra.yaml.units import Quantity, plain
 
 
 class TestTags:
@@ -91,6 +33,16 @@ class TestTags:
     def test_a_negative_size_is_refused(self) -> None:
         with pytest.raises(yaml.YAMLError, match="!size"):
             load("a: !size -1\n")
+
+    def test_the_loader_on_its_own_gives_plain_numbers(self) -> None:
+        data = yaml.load("a: !duration 5s\nb: !size 1MB\n", Loader=Loader)  # noqa: S506
+        assert data == {"a": 5.0, "b": 1048576}
+        assert [type(v) for v in data.values()] == [float, int]
+
+    def test_tracking_sources_still_gives_plain_numbers(self) -> None:
+        data, sources = load("a: !duration 2s\nb: !size 1KB\n", track_sources=True)
+        assert data == {"a": 2.0, "b": 1024}
+        assert set(sources) == {"a", "b"}
 
     def test_config_keeps_the_kind_until_its_overrides_are_applied(self) -> None:
         data = load("a: !duration 2s\n", _keep_quantities=True)

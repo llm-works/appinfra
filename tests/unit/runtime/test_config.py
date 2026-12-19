@@ -78,10 +78,17 @@ class TestFromConfig:
         assert config == Config(process=ProcessConfig(method="spawn"), stop_timeout=0.5)
         assert Config.from_config({"stop_timeout": 12}).stop_timeout == 12.0
 
-    def test_a_duration_string_is_refused(self) -> None:
-        """YAML gives seconds with !duration; a bare "5s" is a string."""
-        with pytest.raises(ValueError, match="stop_timeout.*!duration"):
-            Config.from_config({"stop_timeout": "5s"})
+    def test_a_timeout_is_a_duration_string_too(self) -> None:
+        """The key is a duration: "500ms" needs no !duration tag."""
+        config = Config.from_config({"stop_timeout": "500ms", "kill_timeout": "1m"})
+        assert config == Config(stop_timeout=0.5, kill_timeout=60.0)
+
+    @pytest.mark.parametrize("value", ["soon", None, True, [1]])
+    def test_neither_seconds_nor_a_duration_is_refused(self, value: object) -> None:
+        with pytest.raises(
+            ValueError, match="stop_timeout must be seconds or a duration"
+        ):
+            Config.from_config({"stop_timeout": value})
 
     def test_the_kill_timeout_is_read_from_the_section(self) -> None:
         config = Config.from_config({"kill_timeout": 0.25, "stop_timeout": 2})

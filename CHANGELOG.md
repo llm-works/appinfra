@@ -113,8 +113,9 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
-- **Breaking:** a runtime or scheduler section takes its timeouts as numbers of seconds; a
-  duration string such as `5s` is refused, and `!duration 5s` gives the number.
+- `delta_to_secs()` and `size_to_bytes()` also take a number, or a string of one, as seconds or
+  bytes (`strict=True` wants a unit), and refuse what `validate_duration()` / `validate_size()`
+  refuse. `InvalidDurationError` and `InvalidSizeError` are now `ValueError`s.
 - `etc/lg.yaml`'s file handler rotates by size (`rotating_file`, `max_bytes: !size 50MB`); its
   former `max_size` key was never read.
 - **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
@@ -222,6 +223,8 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
+  as a `file` handler does; it raised `LogConfigError` before.
 - A process task's child logging faster than the parent's handlers waits for them, as a log call
   does in one process; its records no longer pile up in memory without bound. How far it may run
   ahead is `ProcessConfig.log_buffer` (`process.log_buffer`, 256 KiB by default).

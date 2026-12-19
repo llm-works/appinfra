@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Any
 
+from ..time.delta import delta_to_secs
 from .core.task import Target
 
 # The start methods a process task's child may use. Not fork: a running
@@ -91,7 +92,7 @@ class Config:
     def from_config(cls, section: Mapping[str, Any]) -> Config:
         """The config a section gives, a key left out keeping its default.
 
-        A timeout is a number of seconds (in YAML, ``!duration 500ms`` gives one);
+        A timeout is seconds, or a duration string such as "500ms" or "1m30s";
         default_target is a Target's value: local, sched or isolated.
 
         Raises:
@@ -151,12 +152,17 @@ def _target(value: Any) -> Target:
 
 
 def _seconds(name: str, value: Any) -> float:
-    """*value*, a number of seconds, as a float."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    """*value* in seconds: a number, or a duration string such as "2s"."""
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise ValueError(f"{name} must be seconds or a duration, not {value!r}")
+    if not isinstance(value, str):
+        return float(value)
+    try:
+        return delta_to_secs(value)
+    except ValueError:
         raise ValueError(
-            f"{name} must be a number of seconds (in YAML, !duration 5s), not {value!r}"
-        )
-    return float(value)
+            f"{name} must be seconds or a duration, not {value!r}"
+        ) from None
 
 
 # The config of a runtime given none; frozen, so one instance serves every one

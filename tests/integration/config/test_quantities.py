@@ -72,6 +72,15 @@ class TestOverrides:
         overrides = Config.from_path(config_file).get_env_overrides()
         assert overrides == {"svc.timeout": 60.0, "svc.name": "api"}
 
+    def test_get_env_overrides_reports_what_the_config_holds(
+        self, config_file: Path, monkeypatch
+    ) -> None:
+        """An override changed after the load, with no reload, is not applied."""
+        monkeypatch.setenv("INFRA_SVC_TIMEOUT", "1m")
+        config = Config.from_path(config_file)
+        monkeypatch.setenv("INFRA_SVC_TIMEOUT", "2m")
+        assert config.svc.timeout == config.get_env_overrides()["svc.timeout"] == 60.0
+
     def test_a_value_from_an_include_keeps_its_kind(
         self, tmp_path: Path, monkeypatch
     ) -> None:
@@ -90,6 +99,19 @@ class TestOverrides:
         config = Config.from_path(main)
         assert (config.svc.timeout, config.pool.wait) == (2.0, 0.25)
         assert config.merged.timeout == 3.0
+
+    def test_a_deep_merged_include_keeps_the_kind(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        (tmp_path / "child.yaml").write_text(
+            "timeout: !duration 5s\nnested: {buf: !size 1KB}\n"
+        )
+        main = tmp_path / "config.yaml"
+        main.write_text('svc:\n  <<: !deep !include "./child.yaml"\n  extra: 1\n')
+        monkeypatch.setenv("INFRA_SVC_TIMEOUT", "9s")
+        svc = Config.from_path(main).svc
+        assert (svc.timeout, svc.nested.buf, svc.extra) == (9.0, 1024, 1)
+        assert (type(svc.timeout), type(svc.nested.buf)) == (float, int)
 
 
 @pytest.mark.usefixtures("clean_env")
