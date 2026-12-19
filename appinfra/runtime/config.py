@@ -25,13 +25,18 @@ _NO_SECTION: Mapping[str, Any] = MappingProxyType({})
 
 @dataclass(frozen=True)
 class ProcessConfig:
-    """How a runtime's process tasks start.
+    """How a runtime's process tasks start, and how far a child's logging may
+    run ahead of the handlers.
 
     Attributes:
         method: The multiprocessing start method of each child.
+        log_buffer: Bytes of records a child may have on their way to the
+            handlers before its log calls wait: the buffer of its log socket,
+            below 2 GiB, which the OS may round or cap.
     """
 
     method: str = "forkserver"
+    log_buffer: int = 256 << 10
 
     def __post_init__(self) -> None:
         """Validate the fields; ValueError if any is invalid."""
@@ -42,6 +47,13 @@ class ProcessConfig:
             )
         if self.method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, not {self.method!r}")
+        log_buffer = self.log_buffer
+        if isinstance(log_buffer, bool) or not isinstance(log_buffer, int):
+            raise ValueError(f"log_buffer must be an int, not {log_buffer!r}")
+        if not 0 < log_buffer < 1 << 31:  # a C int, as a socket option takes
+            raise ValueError(
+                f"log_buffer must be between 1 and {(1 << 31) - 1}, not {log_buffer}"
+            )
 
 
 @dataclass(frozen=True)

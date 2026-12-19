@@ -110,6 +110,8 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
+  records, refuses the runtime's blocking calls with `RuntimeError`, as on the I/O thread.
 - A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
   process keeps what its route has not read.
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their
@@ -213,6 +215,10 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- A process task's child logging faster than the parent's handlers waits for them, as a log call
+  does in one process; its records no longer pile up in memory without bound. How far it may run
+  ahead is `ProcessConfig.log_buffer` (`process.log_buffer`, 256 KiB by default).
+- `make clean` removes coverage's per-process data files (`.coverage.<host>.pid<N>.<random>`).
 - `make deps`: the available column shows the newest release whenever it is newer than the
   installed one, within the range or not. It showed only releases outside the range, so a package
   behind that CI does not install showed the release it is behind in no column.

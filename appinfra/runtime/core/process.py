@@ -36,7 +36,6 @@ from .cross import (
     Ask,
     Crossing,
     Linked,
-    Log,
     Report,
     at_child_stop,
     child_io,
@@ -116,6 +115,8 @@ class _ProcessTask(_Task):
         "_told",
         "_link_ended",
         "_exited",
+        "_settled",
+        "_log_ended",
         "nested",
     )
 
@@ -165,9 +166,10 @@ class _ProcessTask(_Task):
         # has been sent its Stop, or has ended and gets none
         self._crossing: Crossing | None = None
         self._told = False
-        # rt-io's: the link has ended; the child has exited; and one of a
-        # Scheduler's jobs asked for it, itself or through another process task
-        self._link_ended = self._exited = self.nested = False
+        # rt-io's: the link ended; the child exited; reaped, outcome recorded; log
+        # read to the end; nested: a Scheduler's job asked for it, maybe indirectly
+        self._link_ended = self._exited = self._settled = False
+        self._log_ended = self.nested = False
 
     def launch(self) -> None:
         """Start the thread that starts the child."""
@@ -226,13 +228,10 @@ class _ProcessTask(_Task):
 
     @on_io
     def control(self, frame: object) -> None:
-        """rt-io: handle the child's control frame: a Log, its Report, an Ask,
-        or a Task frame, for its task's handle here (a task of the child's own)
-        or runner (one it asked for); TypeError, which rt-io logs, for any
-        other."""
-        if isinstance(frame, Log):
-            self._relay.deliver(frame.payload)
-        elif isinstance(frame, Report):
+        """rt-io: handle the child's control frame: its Report, an Ask, or a
+        Task frame, for its task's handle here (a task of the child's own) or
+        runner (one it asked for); TypeError, which rt-io logs, for any other."""
+        if isinstance(frame, Report):
             self._reported = frame.payload
         elif isinstance(frame, Ask):
             self.crossing.send(self._answer(self, frame))
@@ -277,11 +276,16 @@ class _ProcessTask(_Task):
 
     def _start_child(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         """Start the child calling *fn*(*args*) and have rt-io watch it."""
-        crossing = self._crossing = Crossing(self._lg, self._io, self._relay, self)
+        crossing = self._crossing = Crossing(
+            self._lg, self._io, self._relay, self, self._config.log_buffer
+        )
         if self.stop.is_set():  # set since _start() looked: cancel() saw no crossing
             self._tell_child()
         process = self._process_for(crossing, fn, args)
         try:
+            # Before the child starts: a relay that cannot read its log fails
+            # the start, with no child left running
+            crossing.watch_log(functools.partial(self._io.call_soon, self._log_end))
             with crossing.starting():  # the arguments are pickled here
                 process.start()
         except BaseException:
@@ -323,6 +327,12 @@ class _ProcessTask(_Task):
         self._maybe_settle()
 
     @on_io
+    def _log_end(self) -> None:
+        """rt-io: the child's log socket has ended, every record on it handled."""
+        self._log_ended = True
+        self._maybe_complete()
+
+    @on_io
     def _maybe_settle(self) -> None:
         """rt-io: once the child has exited and its link has ended, reap it and
         record its outcome."""
@@ -337,7 +347,15 @@ class _ProcessTask(_Task):
         exitcode = process.exitcode
         self._release(process)
         self._record(exitcode)
-        crossing.after_drained(self._complete)
+        self._settled = True
+        self._maybe_complete()
+
+    @on_io
+    def _maybe_complete(self) -> None:
+        """rt-io: end the task once its child is reaped, its outcome recorded,
+        and its records handled; unless rt-io's end has ended it."""
+        if self._settled and self._log_ended and not self._done.is_set():
+            self._complete()
 
     def _io_ended(self) -> None:
         """rt-io ended with the child still watched: end the task as it stands."""

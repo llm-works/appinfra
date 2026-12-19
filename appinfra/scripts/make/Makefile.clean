@@ -18,8 +18,8 @@ endif
 
 clean:: areyousure ## restores project to original post-clone state (preserves .data/, .logs/, .GRADING.md)
 	@echo "* restoring project to original state..."
-	@echo "  - Removing coverage files (.coverage, .cover/, .htmlcov/, .coverage.json, .cicd-coverage/)..."
-	@rm -rf .coverage .cover .htmlcov .cicd-coverage .coverage.json
+	@echo "  - Removing coverage files (.coverage, .coverage.*, .cover/, .htmlcov/, .cicd-coverage/)..."
+	@rm -rf .coverage .coverage.* .cover .htmlcov .cicd-coverage
 	@echo "  - Removing build artifacts (*.egg-info, .dist/, .build/, dist/, build/)..."
 	@rm -rf *.egg-info .dist .build dist build
 	@echo "  - Removing tool caches (.mypy_cache/, .pytest_cache/, .ruff_cache/, .hypothesis/)..."

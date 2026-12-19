@@ -13,9 +13,10 @@ from typing import Any, Protocol
 
 
 class Sink(Protocol):
-    """Where a child's records go: put_nowait() never waits."""
+    """Where a child's records go: put() may wait for room, and orders the
+    records of several threads itself."""
 
-    def put_nowait(self, record: logging.LogRecord) -> None:
+    def put(self, record: logging.LogRecord) -> None:
         """Take *record*, prepared for pickling."""
 
 
@@ -34,11 +35,21 @@ class SinkHandler(logging.Handler):
         super().__init__()
         self.sink = sink
 
+    def handle(self, record: logging.LogRecord) -> bool:
+        """Handler.handle() without the handler's lock: the sink may wait for
+        room, and a thread logging meanwhile must not wait on the lock."""
+        rv = self.filter(record)
+        if isinstance(rv, logging.LogRecord):
+            record = rv
+        if rv:
+            self.emit(record)
+        return bool(rv)
+
     def emit(self, record: logging.LogRecord) -> None:
         """Put *record* on the sink, prepared for pickling."""
         try:
             prepared = self._prepare(record)
-            self.sink.put_nowait(prepared)
+            self.sink.put(prepared)
         except Exception:
             self.handleError(record)
 

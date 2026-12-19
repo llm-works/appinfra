@@ -609,3 +609,32 @@ def _rebuilt(chan: Chan[tuple[Any, BaseException | None]]) -> Reply[Any]:
     reply._answered = False
     reply._outcome = _UNSET
     return reply
+
+
+def follow(chan: Chan[T], on_value: Callable[[T], None]) -> Callable[[], None]:
+    """Call *on_value* with every value *chan* receives from here on, under its
+    lock: quick, taking no lock and never raising. Returns what ends that."""
+    return chan._feed(_Following(on_value))
+
+
+class _Following(Waiter):
+    """follow()'s receiver: it stays, handing on each value."""
+
+    __slots__ = ("_on_value",)
+
+    stays = True
+
+    def __init__(self, on_value: Callable[[Any], None]) -> None:
+        """The receiver handing each value to *on_value*."""
+        super().__init__()
+        self._on_value = on_value
+
+    def settle(self, outcome: Outcome) -> None:
+        """Hand a value on and stay pending, for the next one; or end."""
+        if outcome is Outcome.DONE:
+            self._on_value(self.value)
+            return
+        self.outcome = outcome
+
+    def wake(self) -> None:
+        """Nothing waits on it."""

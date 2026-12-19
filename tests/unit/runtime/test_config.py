@@ -56,6 +56,11 @@ class TestConfig:
         with pytest.raises(ValueError, match="'thread'"):
             ProcessConfig(method="thread")
 
+    @pytest.mark.parametrize("bad", [0, -1, 1 << 31, 1.5, True, "64k"])
+    def test_a_log_buffer_must_be_an_int_a_socket_takes(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="log_buffer"):
+            ProcessConfig(log_buffer=bad)  # type: ignore[arg-type]
+
     @pytest.mark.parametrize("bad", [0, -1.0, float("inf")])
     def test_seconds_must_be_positive_and_finite(self, bad: float) -> None:
         with pytest.raises(ValueError, match="stop_timeout"):
@@ -85,6 +90,10 @@ class TestFromConfig:
         and then left at its default."""
         config = Config.from_config({"process": {"method": "spawn"}})
         assert config.process.method == "spawn"
+
+    def test_the_log_buffer_is_read_from_the_section(self) -> None:
+        config = Config.from_config({"process": {"log_buffer": 65536}})
+        assert config.process.log_buffer == 65536
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
         section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})

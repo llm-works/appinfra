@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""rt-io: one thread that serves a process's runtime communication.
+"""An I/O thread of the runtime: framed connections (Conn), descriptors
+watched until readable, and timers, served on one thread.
 
-It serves framed connections (Conn), descriptors watched until readable, and
-timers. Callbacks run on the thread and must not block; any thread may send,
-close and set timers. Internal."""
+A process has two: rt-io, which serves its runtime's links, and the log
+thread, which reads its children's log sockets. Callbacks run on the thread
+and must not block; any thread may send, close and set timers. Internal."""
 
 from __future__ import annotations
 
@@ -30,6 +31,13 @@ THREAD_NAME = "appinfra-rt-io"
 
 # A frame's length, before its payload
 _HEADER = struct.Struct("!I")
+
+
+def framed(payload: bytes) -> bytes:
+    """*payload* as a frame on the wire: its length, then itself."""
+    return _HEADER.pack(len(payload)) + payload
+
+
 # The largest payload a frame carries: a longer length read is taken for a
 # corrupt stream, and the connection is closed
 MAX_FRAME = 1 << 30
@@ -116,12 +124,14 @@ class Watch:
 
 
 class IO:
-    """The rt-io thread: its connections, watches, timers and handed-in
+    """An I/O thread: its connections, watches, timers and handed-in
     callbacks. start() it before use."""
 
-    def __init__(self, lg: Logger) -> None:
-        """A thread not yet started, logging a callback's failure on *lg*."""
+    def __init__(self, lg: Logger, *, name: str = THREAD_NAME) -> None:
+        """A thread named *name*, not yet started, logging a callback's failure
+        on *lg*."""
         self._lg = lg
+        self.name = name
         self._selector = selectors.DefaultSelector()
         self._wake_r, self._wake_w = _wake_pair()
         # The buffer every read on the thread goes into: one made per read is slow
@@ -148,11 +158,18 @@ class IO:
         self._pending: set[Conn] = set()
         self._pending_watches: set[Watch] = set()
         self._watches: set[Watch] = set()  # the thread's only
-        self._thread = threading.Thread(target=self._run, name=THREAD_NAME, daemon=True)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
-        """Start the thread."""
-        self._thread.start()
+        """Start the thread; one that cannot start leaves nothing open."""
+        try:
+            self._thread.start()
+        except BaseException:
+            self._ended = True  # call_soon() drops
+            self._selector.close()
+            for end in (self._wake_r, self._wake_w):
+                end.close()
+            raise
 
     def stop(self, timeout: float = 5.0) -> None:
         """End the thread, closing every connection; wait *timeout* seconds at most."""
@@ -201,13 +218,21 @@ class IO:
             heapq.heapify(self._timers)
             self._compact_at = max(_COMPACT_MIN, 2 * len(self._timers))
 
-    def open(self, sock: socket.socket, on_frame: OnFrame, on_close: OnClose) -> Conn:
-        """Serve *sock*: each frame goes to *on_frame* and its end, once, to
-        *on_close*; ClosedError if stop() was called."""
+    def open(
+        self,
+        sock: socket.socket,
+        on_frame: OnFrame,
+        on_close: OnClose,
+        *,
+        buffer: int = _BUFFER,
+    ) -> Conn:
+        """Serve *sock*, asking for socket buffers of *buffer* bytes: each
+        frame goes to *on_frame* and its end, once, to *on_close*; ClosedError
+        if stop() was called."""
         with self._lock:
             if self._stopped:
-                raise ClosedError("rt-io stopped")
-            conn = Conn(self, self._lg, sock, on_frame, on_close)
+                raise ClosedError(f"{self.name} stopped")
+            conn = Conn(self, self._lg, sock, on_frame, on_close, buffer)
             self._pending.add(conn)
             self.call_soon(lambda: self._register(conn))
         return conn
@@ -221,7 +246,7 @@ class IO:
         try:
             self._selector.register(conn._sock, selectors.EVENT_READ, conn)
         except OSError as e:
-            self._lg.warning("rt-io register failed", extra={"exception": e})
+            self._lg.warning("io register failed", extra={"exception": e})
             conn._lost()
             return
         self._conns.add(conn)
@@ -233,7 +258,7 @@ class IO:
         thread ends first; ClosedError if stop() was called."""
         with self._lock:
             if self._stopped:
-                raise ClosedError("rt-io stopped")
+                raise ClosedError(f"{self.name} stopped")
             watch = Watch(fd, on_ready, on_shut)
             self._pending_watches.add(watch)
             self.call_soon(lambda: self._register_watch(watch))
@@ -245,7 +270,7 @@ class IO:
         try:
             self._selector.register(watch.fd, selectors.EVENT_READ, watch)
         except (OSError, ValueError, KeyError) as e:
-            self._lg.warning("rt-io watch failed", extra={"exception": e})
+            self._lg.warning("io watch failed", extra={"exception": e})
             self._guarded(watch.on_shut)
             return
         self._watches.add(watch)
@@ -272,7 +297,7 @@ class IO:
 
     def _run(self) -> None:
         """Thread: serve ready sockets, calls and due timers until stopped."""
-        serves_io()
+        serves_io(rt_io=self.name == THREAD_NAME)
         try:
             while not self._stopping:
                 ready = self._selector.select(self._timeout())
@@ -352,7 +377,7 @@ class IO:
         try:
             fn()
         except Exception as e:
-            self._lg.warning("rt-io callback failed", extra={"exception": e})
+            self._lg.warning("io callback failed", extra={"exception": e})
 
     def _drain_calls(self) -> None:
         """Release the queued calls that will not run, once the thread has ended."""
@@ -397,10 +422,12 @@ class Conn:
         sock: socket.socket,
         on_frame: OnFrame,
         on_close: OnClose,
+        buffer: int,
     ) -> None:
-        """*sock* made non-blocking, its buffers asked for; for IO.open()."""
+        """*sock* made non-blocking, its buffers of *buffer* bytes asked for;
+        for IO.open()."""
         sock.setblocking(False)
-        _tune(sock)
+        tune(sock, buffer)
         self._io, self._lg, self._sock = io, lg, sock
         self._on_frame, self._on_close = on_frame, on_close
         # Guards _state, _buffered, _written, _flushing and _writing; senders
@@ -449,7 +476,7 @@ class Conn:
         open, no bytes wait ahead of the frame and it is at most _DIRECT long."""
         if len(payload) > _DIRECT:
             return False
-        data = _HEADER.pack(len(payload)) + payload
+        data = framed(payload)
         # Under the lock: the thread writes only while _writing, and closes
         # the socket only after it set _state under it
         with self._cond:
@@ -519,7 +546,7 @@ class Conn:
         while len(buf) - start >= _HEADER.size:
             (size,) = _HEADER.unpack_from(buf, start)
             if size > MAX_FRAME:
-                self._lg.warning("rt-io frame too long", extra={"size": size})
+                self._lg.warning("io frame too long", extra={"size": size})
                 self._lost()
                 return
             end = start + _HEADER.size + size
@@ -617,8 +644,8 @@ def _wake_pair() -> tuple[socket.socket, socket.socket]:
     return ends
 
 
-def _tune(sock: socket.socket) -> None:
-    """Ask for socket buffers of _BUFFER bytes; the kernel may give less."""
+def tune(sock: socket.socket, buffer: int) -> None:
+    """Ask for socket buffers of *buffer* bytes; the kernel may give less."""
     for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
         with contextlib.suppress(OSError):  # kept at the kernel's default
-            sock.setsockopt(socket.SOL_SOCKET, option, _BUFFER)
+            sock.setsockopt(socket.SOL_SOCKET, option, buffer)

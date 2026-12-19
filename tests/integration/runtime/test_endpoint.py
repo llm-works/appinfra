@@ -636,7 +636,7 @@ class TestControls:
         finally:
             io.stop()
         (warned,) = [
-            c for c in lg.warning.mock_calls if c.args[0] == "rt-io callback failed"
+            c for c in lg.warning.mock_calls if c.args[0] == "io callback failed"
         ]
         error = warned.kwargs["extra"]["exception"]
         assert str(error) == "unknown link frame: tuple"

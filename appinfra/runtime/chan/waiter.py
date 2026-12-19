@@ -202,40 +202,44 @@ class Waiters(deque[Waiter]):
 Leave = Callable[[Outcome], None]
 
 
-# Marked on a runtime's I/O thread, which delivers what ends the waits of its
-# process: one made there would never end
+# Marks a runtime's I/O threads (serves_io), which must not wait: rt-io
+# delivers what ends the waits of its process, and the log thread what ends a
+# child's log calls. rt_io marks rt-io alone, for on_io
 _thread = threading.local()
 
 
-def serves_io() -> None:
-    """Mark the calling thread as a runtime's I/O thread, for its life."""
+def serves_io(rt_io: bool) -> None:
+    """Mark the calling thread, for its life, as an I/O thread of the runtime,
+    which must not wait; and as rt-io itself if *rt_io*."""
     _thread.serves_io = True
+    _thread.rt_io = rt_io
 
 
 @contextlib.contextmanager
 def serving_io() -> Iterator[None]:
-    """Mark the calling thread as a runtime's I/O thread for the block, as it was after."""
-    was = getattr(_thread, "serves_io", False)
-    _thread.serves_io = True
+    """Mark the calling thread as rt-io for the block, as it was after."""
+    was = getattr(_thread, "serves_io", False), getattr(_thread, "rt_io", False)
+    _thread.serves_io = _thread.rt_io = True
     try:
         yield
     finally:
-        _thread.serves_io = was
+        _thread.serves_io, _thread.rt_io = was
 
 
 def check_off_io(what: str) -> None:
     """Refuse *what*, which waits, on a runtime's I/O thread."""
     if getattr(_thread, "serves_io", False):
         raise RuntimeError(
-            f"{what} on the runtime's I/O thread, which must not wait: it "
-            "delivers what would end the wait. Take the wait out of the caller's "
+            f"{what} on {threading.current_thread().name}, a runtime thread that "
+            "must not wait: what would end the wait may need it. Take the wait "
+            "out of the caller's "
             "code that runs there: a log handler, a type's pickle methods "
             "(__reduce__, __getstate__, __setstate__), or the import of its module"
         )
 
 
 # Set to 1 by the tests, before the runtime is imported: each function marked
-# on_io records a call off a runtime's I/O thread in OFF_IO. Unset, on_io
+# on_io records a call off rt-io in OFF_IO. Unset, on_io
 # returns the function as it is. OFF_IO is this process's: a child inherits the
 # variable and records its own calls, which nothing reads
 CHECKS_ON_IO = os.environ.get("_APPINFRA_RT_CHECK_ON_IO") == "1"
@@ -245,13 +249,13 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def on_io(fn: _F) -> _F:
-    """Mark *fn* as running only on a runtime's I/O thread; see CHECKS_ON_IO."""
+    """Mark *fn* as running only on rt-io; see CHECKS_ON_IO."""
     if not CHECKS_ON_IO:
         return fn
 
     @functools.wraps(fn)
     def checked(*args: Any, **kwargs: Any) -> Any:
-        if not getattr(_thread, "serves_io", False):
+        if not getattr(_thread, "rt_io", False):
             OFF_IO.append(f"{fn.__qualname__} on {threading.current_thread().name}")
         return fn(*args, **kwargs)
 

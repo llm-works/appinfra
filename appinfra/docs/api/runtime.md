@@ -129,10 +129,16 @@ if __name__ == "__main__":
   async one on the child's event loop, its plain [calls](#calling-either-kind) on the main thread
 - inside the child, `this_task()` works as in any task, with the parent's task id and name. Its
   logger has the runtime logger's name, or the derived one with `derive_lg`, and the runtime's
-  handlers in the parent emit its records: they come back over the child's link, ahead of its
-  outcome, and are handled on one thread the runtime shares among its children, started once a
-  child logs. A record the child logs after its task has ended, from an `atexit` handler say, is
-  dropped
+  handlers in the parent emit its records: the child writes them to a log socket of its own,
+  which the parent reads on one thread it shares among its children, the log thread. A log call
+  in the child returns once its record is written: a handler slower than the child's logging
+  fills the socket (`process.log_buffer`, 256 KiB by default) and the child's log calls wait for
+  room, as a log call waits for a slow handler in one process. Nothing is dropped or queued
+  without bound. The task ends once the child's records are handled, those it wrote before a
+  kill too. A record the child logs after its task has ended, from an `atexit` handler say, is
+  dropped. One the child's I/O thread logs, which must not wait, goes to the log thread over the
+  child's link instead: it may be handled after the task's end. At shutdown, the records of a
+  child whose task has not ended by then, which the log thread has not read, are dropped
 - `this_task().spawn()` in the child runs a `LOCAL` task there, as a thread or async task, on a
   runtime of the child's own, made on the first spawn. One with no target is the runtime's
   `default_target`, in the child as in the main process. Each child process numbers its tasks in a
@@ -733,6 +739,7 @@ runtime:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
+| `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
 | `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
@@ -779,7 +786,7 @@ never wait there. A call with nothing left to wait for may answer there instead,
 | a process task's starting thread, in the parent (named as a task's) | the start of its child: the pickle methods of its function and arguments | a call that blocks delays the start |
 | the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await, but for `shutdown()`, whose `ashutdown()` is refused on the runtime's own loop. A call that blocks by other means holds every async task |
 | the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
-| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | a slow handler delays those records, the end of every process task ending meanwhile, and any thread that logs through it meanwhile, the I/O thread included |
+| the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | the runtime's blocking calls raise: a handler waiting on a child could wait for the child's own log call. A slow handler delays those records, the end of every process task whose records wait behind them, and, once a child's log socket is full, that child's log calls. A thread of this process that logs meanwhile waits for the handler's lock, the I/O thread included |
 
 The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
 task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a
@@ -791,8 +798,8 @@ handlers, on whichever thread logs.
 ### What runs
 
 In its process a runtime runs a few threads whatever the number of its tasks: the I/O thread,
-the event loop's thread from the first async task on, and the log thread from the first record
-a child process logs. Each task adds this, and no more, for as long as it runs:
+the event loop's thread from the first async task on, and the log thread from the first process
+task on. Each task adds this, and no more, for as long as it runs:
 
 | Task | Threads | Coroutines on the event loop |
 |------|---------|------------------------------|
