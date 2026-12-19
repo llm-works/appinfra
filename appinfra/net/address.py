@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import socket
 from ipaddress import ip_address
+from typing import Any
 
 # Wildcard bind -> whether it answers on IPv6 addresses (else IPv4); "" binds both
 _WILDCARD_V6 = {"0.0.0.0": False, "::": True}
@@ -14,22 +15,31 @@ _WILDCARD_V6 = {"0.0.0.0": False, "::": True}
 _LOOPBACK = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
+def ip_of(sockaddr: tuple[Any, ...]) -> str:
+    """Return the IP of a socket address; a scoped IPv6 one as ip%scope."""
+    scope = sockaddr[3] if len(sockaddr) > 3 else 0
+    return f"{sockaddr[0]}%{scope}" if scope else str(sockaddr[0])
+
+
 def resolve_ips(host: str) -> set[str]:
-    """Return the IP addresses *host* resolves to; empty if it does not resolve."""
+    """Return the IP addresses *host* resolves to, scoped ones as ip%scope;
+    empty if it does not resolve."""
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
         return set()
-    return {str(info[4][0]) for info in infos}
+    return {ip_of(info[4]) for info in infos}
 
 
 def is_local_ip(ip: str) -> bool:
     """Return whether *ip* is an address of this machine, probed by binding a
     socket to it; wrong where ip_nonlocal_bind lets any address be bound."""
-    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
     try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.bind((ip, 0))
+        # getaddrinfo gives a scoped address its (ip, port, flow, scope) form: a
+        # bind to ("ip%scope", 0) would drop the scope
+        info = socket.getaddrinfo(ip, 0, flags=socket.AI_NUMERICHOST)[0]
+        with socket.socket(info[0], socket.SOCK_STREAM) as sock:
+            sock.bind(info[4])
     except OSError:
         return False
     return True
@@ -39,6 +49,14 @@ def _plain(ip: str) -> str:
     """Return *ip*, an IPv4-mapped IPv6 address (::ffff:a.b.c.d) as IPv4."""
     mapped = getattr(ip_address(ip), "ipv4_mapped", None)
     return ip if mapped is None else str(mapped)
+
+
+def _canonical(host: str) -> str:
+    """Return *host*, a numeric one in its canonical spelling (0:0::0 as ::)."""
+    try:
+        return str(ip_address(host))
+    except ValueError:  # a name, or ""
+        return host
 
 
 def reaches_listener(
@@ -56,6 +74,7 @@ def reaches_listener(
     """
     if port != bind_port:
         return False
+    bind_host = _canonical(bind_host)
     ips = {_plain(_LOOPBACK.get(ip, ip)) for ip in resolve_ips(host)}
     if bind_host == "" or (bind_host == "::" and dual_stack):
         return any(is_local_ip(ip) for ip in ips)

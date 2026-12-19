@@ -66,6 +66,30 @@ def test_reaches_with_real_resolution(host: str, bind_host: str, reached: bool) 
     assert reaches_listener(host, 8000, bind_host=bind_host, bind_port=8000) is reached
 
 
+def _link_local() -> str | None:
+    """Return one of this host's link-local IPv6 addresses as ip%index, or None."""
+    try:
+        lines = Path("/proc/net/if_inet6").read_text().splitlines()
+    except OSError:  # not Linux
+        return None
+    for line in lines:
+        hexip, index, _, scope, *_ = line.split()
+        if scope == "20":  # link scope
+            ip = ":".join(hexip[i : i + 4] for i in range(0, 32, 4))
+            return f"{ip}%{int(index, 16)}"
+    return None
+
+
+_LINK_LOCAL = _link_local()
+
+
+@pytest.mark.skipif(_LINK_LOCAL is None, reason="no link-local IPv6 address")
+def test_a_scoped_link_local_address_of_this_host_is_local() -> None:
+    assert _LINK_LOCAL is not None
+    assert is_local_ip(_LINK_LOCAL)
+    assert reaches_listener(_LINK_LOCAL, 8000, bind_host="::", bind_port=8000)
+
+
 @pytest.mark.skipif(not socket.has_dualstack_ipv6(), reason="no dual-stack IPv6")
 def test_a_dual_stack_listener_is_reached_over_ipv4() -> None:
     """What a real IPv4 connect reaches, reaches_listener() says it reaches."""

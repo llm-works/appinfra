@@ -11,12 +11,14 @@ from typing import Any
 
 import uvicorn
 
+from ....net.address import ip_of
 from ....runtime import StopSignal
+from .ipc import Bound
 
 
 class WatchedServer(uvicorn.Server):
     """A uvicorn Server that shuts down once *stopping* is set, checked each tick;
-    *serving* is awaited with the port it bound once it has started."""
+    *serving* is awaited with the addresses it bound once it has started."""
 
     should_exit: bool  # inherited from uvicorn.Server, declared for mypy
     started: bool  # inherited from uvicorn.Server, declared for mypy
@@ -26,17 +28,18 @@ class WatchedServer(uvicorn.Server):
         self,
         config: uvicorn.Config,
         stopping: StopSignal,
-        serving: Callable[[int], Awaitable[None]],
+        serving: Callable[[Bound], Awaitable[None]],
     ) -> None:
         super().__init__(config)
         self._stopping = stopping
         self._serving = serving
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        """Start uvicorn, then report the port it bound."""
+        """Start uvicorn, then report the address and port of each socket."""
         await super().startup(sockets=sockets)
         if self.started:
-            await self._serving(self.servers[0].sockets[0].getsockname()[1])
+            names = (s.getsockname() for srv in self.servers for s in srv.sockets)
+            await self._serving(tuple((ip_of(n), int(n[1])) for n in names))
 
     async def on_tick(self, counter: int) -> bool:
         """Start shutdown once the task is stopping."""

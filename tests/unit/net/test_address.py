@@ -72,6 +72,20 @@ def test_a_wildcard_does_not_answer_on_the_other_ip_version(
 
 
 @pytest.mark.parametrize(
+    ("bind_host", "host"),
+    [
+        ("0:0:0:0:0:0:0:0", "::1"),  # :: written out: still the IPv6 wildcard
+        ("0000::0000", "::1"),
+        ("0:0:0:0:0:0:0:1", "::1"),  # ::1 written out: still that address only
+    ],
+)
+def test_a_bind_address_is_read_by_value_not_spelling(
+    bind_host: str, host: str
+) -> None:
+    assert reaches_listener(host, 8000, bind_host=bind_host, bind_port=8000)
+
+
+@pytest.mark.parametrize(
     ("host", "port"),
     [
         ("localhost", 8100),  # another port
