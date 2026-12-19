@@ -31,7 +31,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
-from appinfra.runtime.core.shutdown import STAGE_TIMEOUT, TASKS_SHARE
+from appinfra.runtime.core.shutdown import STAGE_TIMEOUT
 from appinfra.runtime.core.task import _STARTING, _Task
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
@@ -2037,11 +2037,11 @@ class TestShutdown:
             "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
         )
 
-    def test_the_ends_get_a_tenth_of_the_timeout_after_the_tasks(
+    def test_the_ends_get_a_stage_of_their_own_after_the_tasks(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock
     ) -> None:
-        """The tasks get 90% of the timeout; the ends still on their way get
-        10% from the tasks' end, though the tasks overran their share."""
+        """The tasks get the timeout; the ends still on their way get
+        STAGE_TIMEOUT from the tasks' end, though the tasks overran it."""
         fake_clock.patch("appinfra.runtime.core.base")
         left: dict[str, float] = {}
 
@@ -2055,12 +2055,18 @@ class TestShutdown:
         monkeypatch.setattr(rt, "_flush", flush)
         monkeypatch.setattr(rt._delivery, "drain", drain)  # Private
         rt.shutdown(0.1)
-        assert 0.08 < left["tasks"] <= 0.09 + 1e-9  # float rounding
-        assert 0 < left["ends"] <= 0.01 + 1e-9
+        assert left == {
+            "tasks": pytest.approx(0.1),
+            "ends": pytest.approx(STAGE_TIMEOUT),
+        }
 
-    def test_the_loop_and_rt_io_have_ended_once_it_returns(self, rt: Runtime) -> None:
+    def test_the_loop_and_rt_io_have_ended_once_it_returns(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A task outlives the timeout and is lost: the runtime's own stages
         are still each waited for, in order."""
+        # Ample, so a loaded machine's slow join is not taken for an overrun
+        monkeypatch.setattr("appinfra.runtime.core.base.STAGE_TIMEOUT", 5.0)
         release, entered = threading.Event(), threading.Event()
         rt.spawn(_aignores_its_stop, entered)  # the loop runs
         assert entered.wait(5.0)
@@ -2090,21 +2096,23 @@ class TestShutdown:
         for past its stage."""
         swallows = Swallows()
         lg = MagicMock()
-        with (
-            pytest.raises(ValueError, match="the block's"),
-            Runtime(lg, _SHORT_STOP) as rt,
-        ):
-            t = rt.spawn(swallows.run, name="deaf")
-            assert swallows.entered.wait(5.0)
-            raise ValueError("the block's")
-        assert lg.warning.mock_calls == [
-            call("task lost", extra={"task_id": t.id, "task_name": "deaf"}),
-            call(
-                "shutdown stage not ended in time",
-                extra={"stage": "loop", "after": ANY, "timeout": STAGE_TIMEOUT},
-            ),
-        ]
-        swallows.release = True  # the loop's thread may end now
+        try:
+            with (
+                pytest.raises(ValueError, match="the block's"),
+                Runtime(lg, _SHORT_STOP) as rt,
+            ):
+                t = rt.spawn(swallows.run, name="deaf")
+                assert swallows.entered.wait(5.0)
+                raise ValueError("the block's")
+            assert lg.warning.mock_calls == [
+                call("task lost", extra={"task_id": t.id, "task_name": "deaf"}),
+                call(
+                    "shutdown stage not ended in time",
+                    extra={"stage": "loop", "after": ANY, "timeout": STAGE_TIMEOUT},
+                ),
+            ]
+        finally:
+            swallows.release = True  # the loop's thread may end now
 
 
 class TestStop:
@@ -2302,8 +2310,7 @@ class TestStop:
                 monkeypatch.undo()
                 for fn in fns:
                     fn.release.set()
-        # The tasks' share of the timeout; lost then: no wait past it
-        assert thread_waits == [pytest.approx(TASKS_SHARE), 0.0, 0.0]
+        assert thread_waits == [1.0, 0.0, 0.0]  # lost then: no wait past it
         assert loop_waits == [0.0]
         for t in hung:
             assert t.lost and t.join(5.0)

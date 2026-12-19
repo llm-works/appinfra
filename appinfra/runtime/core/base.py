@@ -30,7 +30,7 @@ from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
-from .shutdown import STAGE_TIMEOUT, TASKS_SHARE, _unjoined
+from .shutdown import STAGE_TIMEOUT, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
 
@@ -46,8 +46,8 @@ def _check_may_wait(call: str) -> None:
 
 
 class _Runtime:
-    """A runtime, as the root's and a child's share it; they differ in the
-    overrides: _task_for(), _on_close() and _stop_io()."""
+    """A runtime, as the root's and a child's share it; they differ in _ROOT
+    and the overrides: _task_for(), _on_close() and _stop_io()."""
 
     # The root's: its shutdown is logged at debug, a child's at trace
     _ROOT = False
@@ -458,7 +458,10 @@ class _Runtime:
         """Tell every task to stop, flush(*timeout*), and close the runtime.
 
         The runtime is closed whatever the tasks did, and one a hard stop did
-        not end is lost: see Task.lost. A second call returns at once.
+        not end is lost: see Task.lost. Closing it then gives the ends still on
+        their way, the loop, rt-io and the log relay a quarter of a second
+        each, in that order; one still running then is logged. A second call
+        returns at once.
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
@@ -503,16 +506,16 @@ class _Runtime:
     def _end_tasks(
         self, running: list[_Task], timeout: float, took: dict[str, float]
     ) -> BaseException | None:
-        """Stop *running*, waiting TASKS_SHARE of *timeout* for them, then the
-        rest for their ends still on their way; returns the first interrupt
-        that came meanwhile, None if none did."""
+        """Stop *running*, waiting *timeout* for them, then STAGE_TIMEOUT for
+        their ends still on their way; returns the first interrupt that came
+        meanwhile, None if none did."""
         began = start()
         interrupt = self._cancel_all(running)
-        losing = self._flush(running, time.monotonic() + timeout * TASKS_SHARE)
+        losing = self._flush(running, time.monotonic() + timeout)
         self._stage_ended("tasks", began, took)
         began = start()
-        # Its own share, however long the tasks took
-        self._delivery.drain(time.monotonic() + timeout * (1 - TASKS_SHARE))
+        # A stage of its own, however long the tasks took
+        self._delivery.drain(time.monotonic() + STAGE_TIMEOUT)
         self._stage_ended("drain", began, took)
         return interrupt or losing
 
@@ -528,7 +531,8 @@ class _Runtime:
                 self._stage("rt-io", self._stop_io, self._lg.error, took)
             finally:
                 fork.ended(self)
-                self._stage("relay", self._relay.close, self._lg.error, took)
+                # A slow log handler may keep it running
+                self._stage("relay", self._relay.close, self._lg.warning, took)
 
     def _stage(
         self,

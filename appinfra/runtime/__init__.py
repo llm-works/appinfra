@@ -24,27 +24,25 @@ spawn(), Chan and Scope."""
 # definite error at once. Nothing is retried; a caller that wants to try
 # again does.
 #
-# A value or a call is dropped only where no one waits for it: its waiter's
-# process, link, thread or loop has ended, and that end answered or
-# released all it waited on. Each such drop says so where it happens.
-#
-# A wait with no timeout of its caller's ends on a definite event: its
-# answer, an error, or the end of something whose end answers it; never
-# only once another side does the right thing later.
+# A wait with no timeout of its caller's ends on its answer or an error.
+# Whoever owes the answer keeps that debt until it pays it, with the answer
+# or with an error; the end of a process, link or thread pays all it owes.
+# A debt is never dropped while its waiter lives. A value or a call dropped
+# once no one waits for it any more says so where it is dropped.
 #
 # Shutdown runs in stages, each once the one before has gone:
 #
-#   1. tasks       nine tenths of the caller's timeout, then kill_timeout; a
-#                  task still running then is lost, and not waited for
-#   2. task ends   the TaskDones still on their way: the last tenth
-#   3. loop        then a flat time each, whatever the caller's timeout and
-#   4. rt-io       however long the stages before took (core/shutdown.py);
-#   5. relay       with the tasks gone, they take milliseconds
+#   1. tasks       the caller's timeout, then kill_timeout; a task still
+#                  running then is lost, and not waited for
+#   2. drain       the TaskDones still on their way
+#   3. loop        2 to 5: a flat time each, whatever the caller's timeout
+#   4. rt-io       and however long the stages before took
+#   5. relay       (core/shutdown.py); with the tasks gone, they take ms
 #
 # Each stage has a time of its own, never what the one before left. One
 # still running at its end is logged, and not waited for further: as an
-# error where only runtime/ code runs in it. A call into a stage that has
-# gone raises at once.
+# error for rt-io, where only runtime/ code runs. A call into a stage that
+# has gone raises at once.
 
 from .after import After
 from .chan import Chan, Correlator, Latest, Promise, aselect, select

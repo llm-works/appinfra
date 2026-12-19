@@ -74,6 +74,9 @@ class Side(Protocol):
     def send_linking(self, frame: Frame) -> None:
         """Post *frame*, a Linking frame or a Departed."""
 
+    def release(self, object_id: int, count: int) -> None:
+        """Release *count* handings over of *object_id*, homed on the other side."""
+
     def send_end(self, frame: PeerEnd, end: socket.socket) -> None:
         """Post *frame* with *end*'s descriptor attached."""
 
@@ -141,6 +144,7 @@ class Peers:
         self._after_ended: dict[int, list[Callable[[], None]]] = {}
         # Links that ended with frames held, until they resume or rt-io ends
         self._held_ends: set[Side] = set()
+        self._unlinked: dict[int, int] = {}  # main could not link: errno, till linked
         self._io_gone = not io.at_end(self._io_ended)  # rt-io has ended
 
     def add(self, link: Side) -> None:
@@ -148,6 +152,7 @@ class Peers:
         with self._cond:
             self._links[link.peer] = link
             self._departed.discard(link.peer)  # its Hands may come on this one
+            self._unlinked.pop(link.peer, None)
 
     def link(self, peer: int) -> Side | None:
         """The link to process *peer*, or None if there is none."""
@@ -229,7 +234,12 @@ class Peers:
         failed; have the links they come on."""
         self._awaiting.append(_Awaiting(homes, resume))
         for home in set(homes.values()):
-            self.with_link(home, _fail_if_none(self, home))
+            with self._cond:
+                code = self._unlinked.get(home)
+            if code is not None:  # its naming here was dropped as main failed
+                self.fail(home, code)
+            else:
+                self.with_link(home, _fail_if_none(self, home))
         self._resume_ready()  # named meanwhile, or failed at once
 
     def with_link(self, peer: int, then: OnLink) -> None:
@@ -305,6 +315,8 @@ class Peers:
         """A Chan handed here is named on *link*: resume what waits for it."""
         with self._cond:
             if frame.token in self._handed:  # the first answer stands
+                if frame.error is None:  # no proxy takes this handing over
+                    link.release(frame.object_id, 1)
                 return
             if frame.error == GONE and not self._awaited(frame.token):
                 return  # named before the answer to its Expect, and taken
@@ -362,6 +374,9 @@ class Peers:
 
     def _no_peer(self, frame: NoPeer) -> None:
         """In a child: there is no link to process *frame.peer*."""
+        if frame.errno:  # the other's namings to here are dropped
+            with self._cond:
+                self._unlinked[frame.peer] = frame.errno
         # First: the waits below would fail its tokens as gone, not with why
         self.fail(frame.peer, frame.errno)
         for then in self._wanting.pop(frame.peer, []):
@@ -406,11 +421,11 @@ class Peers:
     def _io_ended(self) -> None:
         """rt-io, as it ends: each link that ended with frames held ends now,
         and a take() waiting returns."""
-        for link in list(self._held_ends):
-            link.end_held()
-        with self._cond:
+        with self._cond:  # first: an end below that raises skips nothing else
             self._io_gone = True
             self._cond.notify_all()
+        for link in list(self._held_ends):
+            self._io.guarded(link.end_held)
 
     def _forget_asker(self, link: Side) -> None:
         """rt-io: *link* has ended: the Expects it asked are answered no more."""

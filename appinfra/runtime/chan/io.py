@@ -521,7 +521,8 @@ class Conn:
 
     def send(self, payload: bytes, fd: int | None = None) -> None:
         """Queue a frame of *payload*, never waiting; ClosedError if the
-        connection is closing or closed.
+        connection is closing or closed. Called on the thread in production:
+        a sender off it, as tests are, has its frames queued without bound.
         *fd* goes with it, to the reader's take_fd(): the caller keeps it
         open until the reader has it."""
         size = len(payload)
