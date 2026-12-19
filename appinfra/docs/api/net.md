@@ -188,17 +188,23 @@ that is itself.
 from appinfra.net import is_local_ip, reaches_listener, resolve_ips
 
 resolve_ips("localhost")  # {"127.0.0.1", "::1"}; empty if it does not resolve
-is_local_ip("10.0.0.5")  # True if an address of this machine
-reaches_listener("gpu-box", 8000, "0.0.0.0", 8000)  # True if gpu-box is this machine
+is_local_ip("10.0.0.5")  # True if it can be bound: an address of this machine
+# True if gpu-box is this machine
+reaches_listener("gpu-box", 8000, bind_host="0.0.0.0", bind_port=8000)
 ```
 
-`reaches_listener(host, port, bind_host, bind_port)` takes the port actually bound, not 0. A
-wildcard bind (`0.0.0.0`, `::`, `""`) answers on every local address of either family; any other
-bind host only on the addresses it resolves to. A connect to `0.0.0.0` or `::` is taken as
-loopback.
+`is_local_ip()` probes by binding a socket, so on a host with `ip_nonlocal_bind` set it takes
+any address for local.
+
+`reaches_listener(host, port, *, bind_host, bind_port)` takes the port actually bound, not 0. A
+bind to `0.0.0.0` answers on every local IPv4 address, `::` on every local IPv6 address, `""` on
+both; any other bind host only on the addresses it resolves to. A connect to `0.0.0.0` or `::`
+reaches the loopback of its IP version (`127.0.0.1`, `::1`).
 
 The FastAPI `Server` applies it to its own bind host and port: `server.is_own_address(host, port)`.
-With port 0 configured, the answer is meaningful once the server serves.
+With port 0 configured, it raises `RuntimeError` until the server serves. Both block on name
+resolution; in a coroutine, `Server.is_own_address` is refused (use `asyncio.to_thread`). A host
+that does not resolve reaches nothing.
 
 ## Exception Classes
 

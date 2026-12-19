@@ -30,24 +30,33 @@ def _network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(address, "is_local_ip", lambda ip: ip in _LOCAL)
 
 
-@pytest.mark.parametrize("bind_host", ["0.0.0.0", "::", ""])
+_LOCAL_V4 = ["127.0.0.1", "127.0.1.1", "0.0.0.0", "10.0.0.5", "gpu-box"]
+_LOCAL_V6 = ["::1", "::"]
+
+
+@pytest.mark.parametrize("host", ["localhost", *_LOCAL_V4, *_LOCAL_V6])
+def test_an_empty_bind_answers_on_every_local_address(host: str) -> None:
+    assert reaches_listener(host, 8000, bind_host="", bind_port=8000)
+
+
+@pytest.mark.parametrize("host", ["localhost", *_LOCAL_V4])
+def test_an_ipv4_wildcard_answers_on_local_ipv4_addresses(host: str) -> None:
+    assert reaches_listener(host, 8000, bind_host="0.0.0.0", bind_port=8000)
+
+
+@pytest.mark.parametrize("host", ["localhost", *_LOCAL_V6])
+def test_an_ipv6_wildcard_answers_on_local_ipv6_addresses(host: str) -> None:
+    assert reaches_listener(host, 8000, bind_host="::", bind_port=8000)
+
+
 @pytest.mark.parametrize(
-    "host",
-    [
-        "localhost",
-        "127.0.0.1",
-        "127.0.1.1",
-        "::1",
-        "0.0.0.0",
-        "::",
-        "10.0.0.5",
-        "gpu-box",
-    ],
+    ("host", "bind_host"),
+    [*((h, "0.0.0.0") for h in _LOCAL_V6), *((h, "::") for h in _LOCAL_V4)],
 )
-def test_a_wildcard_bind_answers_on_every_local_address(
+def test_a_wildcard_does_not_answer_on_the_other_ip_version(
     host: str, bind_host: str
 ) -> None:
-    assert reaches_listener(host, 8000, bind_host, 8000)
+    assert not reaches_listener(host, 8000, bind_host=bind_host, bind_port=8000)
 
 
 @pytest.mark.parametrize(
@@ -59,7 +68,7 @@ def test_a_wildcard_bind_answers_on_every_local_address(
     ],
 )
 def test_other_addresses_do_not_reach_a_wildcard_bind(host: str, port: int) -> None:
-    assert not reaches_listener(host, port, "0.0.0.0", 8000)
+    assert not reaches_listener(host, port, bind_host="0.0.0.0", bind_port=8000)
 
 
 @pytest.mark.parametrize(
@@ -69,6 +78,8 @@ def test_other_addresses_do_not_reach_a_wildcard_bind(host: str, port: int) -> N
         ("127.0.0.1", "localhost", True),
         ("0.0.0.0", "127.0.0.1", True),  # connecting to 0.0.0.0 reaches loopback
         ("::", "::1", True),
+        ("0.0.0.0", "::1", False),  # connecting to 0.0.0.0 reaches IPv4 loopback only
+        ("::", "127.0.0.1", False),  # connecting to :: reaches IPv6 loopback only
         ("127.0.1.1", "127.0.0.1", False),  # another loopback address
         ("10.0.0.5", "127.0.0.1", False),
         ("gpu-box", "10.0.0.5", True),
@@ -79,4 +90,4 @@ def test_other_addresses_do_not_reach_a_wildcard_bind(host: str, port: int) -> N
 def test_a_specific_bind_answers_on_its_own_addresses(
     host: str, bind_host: str, reached: bool
 ) -> None:
-    assert reaches_listener(host, 8000, bind_host, 8000) is reached
+    assert reaches_listener(host, 8000, bind_host=bind_host, bind_port=8000) is reached

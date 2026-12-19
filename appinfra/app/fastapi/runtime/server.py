@@ -146,9 +146,21 @@ class Server:
         return self._config.port
 
     def is_own_address(self, host: str, port: int) -> bool:
-        """Return whether connecting to *host*:*port* reaches this server; with
-        port 0 configured, meaningful only once it serves (see port)."""
-        return reaches_listener(host, port, self._config.host, self.port)
+        """Return whether connecting to *host*:*port* reaches this server.
+
+        Raises RuntimeError with port 0 configured until the server serves (see
+        port), and in a coroutine: it blocks on name resolution.
+        """
+        _refuse_on_a_loop("is_own_address")
+        bound = self.port
+        if bound == 0:
+            raise RuntimeError(
+                "Server.is_own_address(): port 0 is picked by the OS once the "
+                "server serves; call it after start"
+            )
+        return reaches_listener(
+            host, port, bind_host=self._config.host, bind_port=bound
+        )
 
     @property
     def app(self) -> FastAPI:

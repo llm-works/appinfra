@@ -11,9 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
-- `appinfra.net.reaches_listener(host, port, bind_host, bind_port)`: whether an address reaches
-  a given listener, compared by resolved IP (with `resolve_ips()` and `is_local_ip()`); the
-  FastAPI `Server` offers it for itself as `is_own_address(host, port)`.
+- `appinfra.net.reaches_listener(host, port, *, bind_host, bind_port)`: whether an address
+  reaches a given listener, compared by resolved IP (with `resolve_ips()` and `is_local_ip()`);
+  the FastAPI `Server` offers it for itself as `is_own_address(host, port)`.
 - YAML tags `!duration` (float seconds) and `!size` (int bytes, KB = 1024), chainable with `!env`
   (`!env VAR !duration`); an `INFRA_*` override of a tagged value is read as its kind. The
   pydantic field types `appinfra.config.Duration` and `Size` take a number or such a string.

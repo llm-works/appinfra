@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import socket
 
-# Addresses that mean "every local address": as a bind, all of them; as a
-# connect target, this machine
-_WILDCARDS = frozenset({"0.0.0.0", "::", ""})
-_LOOPBACK = frozenset({"127.0.0.1", "::1"})
+# Wildcard bind -> whether it answers on IPv6 addresses (else IPv4); "" binds both
+_WILDCARD_V6 = {"0.0.0.0": False, "::": True}
+# A connect to a wildcard reaches the loopback of its own IP version
+_LOOPBACK = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
 def resolve_ips(host: str) -> set[str]:
@@ -23,9 +23,9 @@ def resolve_ips(host: str) -> set[str]:
 
 
 def is_local_ip(ip: str) -> bool:
-    """Return whether *ip* is an address of this machine."""
+    """Return whether *ip* is an address of this machine, probed by binding a
+    socket to it; wrong where ip_nonlocal_bind lets any address be bound."""
     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-    # Only a local address can be bound (unless ip_nonlocal_bind is set)
     try:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.bind((ip, 0))
@@ -34,19 +34,21 @@ def is_local_ip(ip: str) -> bool:
     return True
 
 
-def reaches_listener(host: str, port: int, bind_host: str, bind_port: int) -> bool:
+def reaches_listener(host: str, port: int, *, bind_host: str, bind_port: int) -> bool:
     """Return whether connecting to *host*:*port* reaches a listener bound to
     *bind_host*:*bind_port*.
 
-    *bind_port* is the port actually bound, not 0. A wildcard bind (0.0.0.0,
-    ::, "") answers on every local address, of either family; a connect to
-    0.0.0.0 or :: is taken as loopback.
+    A *host* that does not resolve reaches nothing. *bind_port* is the port
+    actually bound, not 0. A bind to 0.0.0.0 answers on every local IPv4
+    address, :: on every local IPv6 one, "" on both; a connect to 0.0.0.0 or
+    :: reaches the loopback of its IP version.
     """
     if port != bind_port:
         return False
-    ips = resolve_ips(host)
-    if ips & _WILDCARDS:
-        ips = (ips - _WILDCARDS) | _LOOPBACK
-    if bind_host in _WILDCARDS:
+    ips = {_LOOPBACK.get(ip, ip) for ip in resolve_ips(host)}
+    if bind_host == "":
         return any(is_local_ip(ip) for ip in ips)
+    if bind_host in _WILDCARD_V6:
+        v6 = _WILDCARD_V6[bind_host]
+        return any((":" in ip) == v6 and is_local_ip(ip) for ip in ips)
     return bool(ips & resolve_ips(bind_host))

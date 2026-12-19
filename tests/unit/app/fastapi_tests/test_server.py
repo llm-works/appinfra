@@ -47,18 +47,6 @@ class TestServer:
         assert server.config is config
         assert server.inbox is None
 
-    def test_is_own_address_checks_bind_host_and_port(self, mock_dependencies, mock_lg):
-        """is_own_address() compares against the bind host and the port."""
-        from appinfra.app.fastapi.runtime.server import Server
-
-        config = ApiConfig(host="::", port=8000)
-        server = Server(mock_lg, name="test", config=config, steps=[])
-        with patch(
-            "appinfra.app.fastapi.runtime.server.reaches_listener", return_value=True
-        ) as fake:
-            assert server.is_own_address("gpu-box", 8000)
-        fake.assert_called_once_with("gpu-box", 8000, "::", 8000)
-
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without a requests Chan."""
         from appinfra.app.fastapi.runtime.server import Server
@@ -589,6 +577,38 @@ class TestServerRun:
             server._ports.send(item)
 
         assert server.port == port
+
+    def test_own_address_is_checked_against_the_bound_port(self, server):
+        """The bind host and the port the run bound, not the configured one."""
+        server._ports.send(((1, 7), 8123))
+        with patch(
+            "appinfra.app.fastapi.runtime.server.reaches_listener", return_value=True
+        ) as fake:
+            assert server.is_own_address("gpu-box", 8123)
+
+        fake.assert_called_once_with(
+            "gpu-box", 8123, bind_host="0.0.0.0", bind_port=8123
+        )
+
+    def test_own_address_before_a_port_0_server_serves_is_refused(self, server):
+        """No port to compare against yet: an error, not a silent "not me"."""
+        server._config.port = 0  # no run reported a port yet
+
+        with pytest.raises(RuntimeError, match="port 0"):
+            server.is_own_address("localhost", 8123)
+
+    def test_own_address_in_a_coroutine_is_refused(self, server):
+        """Name resolution would block the event loop: refused before any lookup."""
+
+        async def checks() -> None:
+            server.is_own_address("localhost", 8000)
+
+        with (
+            patch("appinfra.app.fastapi.runtime.server.reaches_listener") as fake,
+            pytest.raises(RuntimeError, match="to_thread"),
+        ):
+            asyncio.run(checks())
+        fake.assert_not_called()
 
     def test_an_earlier_starts_port_is_not_the_current_runs(self, server):
         """A start on a runtime of its own anew: its run may have the task id
