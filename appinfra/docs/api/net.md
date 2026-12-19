@@ -178,6 +178,28 @@ class ApiHandler(HTTPRequestHandler):
         instance.wfile.write(b'{"status": "processed"}')
 ```
 
+## Addresses
+
+Whether a `host:port` reaches a given listener, compared by resolved IP rather than by host
+spelling. A service that is also a client of a configured upstream uses it to refuse an upstream
+that is itself.
+
+```python
+from appinfra.net import is_local_ip, reaches_listener, resolve_ips
+
+resolve_ips("localhost")  # {"127.0.0.1", "::1"}; empty if it does not resolve
+is_local_ip("10.0.0.5")  # True if an address of this machine
+reaches_listener("gpu-box", 8000, "0.0.0.0", 8000)  # True if gpu-box is this machine
+```
+
+`reaches_listener(host, port, bind_host, bind_port)` takes the port actually bound, not 0. A
+wildcard bind (`0.0.0.0`, `::`, `""`) answers on every local address of either family; any other
+bind host only on the addresses it resolves to. A connect to `0.0.0.0` or `::` is taken as
+loopback.
+
+The FastAPI `Server` applies it to its own bind host and port: `server.is_own_address(host, port)`.
+With port 0 configured, the answer is meaningful once the server serves.
+
 ## Exception Classes
 
 ```python

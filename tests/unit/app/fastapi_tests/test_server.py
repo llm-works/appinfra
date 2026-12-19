@@ -47,6 +47,18 @@ class TestServer:
         assert server.config is config
         assert server.inbox is None
 
+    def test_is_own_address_checks_bind_host_and_port(self, mock_dependencies, mock_lg):
+        """is_own_address() compares against the bind host and the port."""
+        from appinfra.app.fastapi.runtime.server import Server
+
+        config = ApiConfig(host="::", port=8000)
+        server = Server(mock_lg, name="test", config=config, steps=[])
+        with patch(
+            "appinfra.app.fastapi.runtime.server.reaches_listener", return_value=True
+        ) as fake:
+            assert server.is_own_address("gpu-box", 8000)
+        fake.assert_called_once_with("gpu-box", 8000, "::", 8000)
+
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without a requests Chan."""
         from appinfra.app.fastapi.runtime.server import Server

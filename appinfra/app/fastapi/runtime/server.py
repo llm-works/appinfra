@@ -12,6 +12,7 @@ import time
 from typing import Any, NoReturn
 
 from ....log import Logger
+from ....net.address import reaches_listener
 from ....runtime import (
     Chan,
     Config,
@@ -143,6 +144,11 @@ class Server:
         if run is not None and reported == (self._starts, run.id):
             return port
         return self._config.port
+
+    def is_own_address(self, host: str, port: int) -> bool:
+        """Return whether connecting to *host*:*port* reaches this server; with
+        port 0 configured, meaningful only once it serves (see port)."""
+        return reaches_listener(host, port, self._config.host, self.port)
 
     @property
     def app(self) -> FastAPI:
