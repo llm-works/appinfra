@@ -151,7 +151,7 @@ class Server:
         Raises RuntimeError in a coroutine, as it blocks on name resolution, and
         with port 0 configured while no run has reported the port the OS picked
         (see port): before a run serves, between a crash and its restart, and
-        always in in-process mode, where port 0 is not supported.
+        always in in-process mode, where this check does not support port 0.
         """
         _refuse_on_a_loop("is_own_address")
         bound = self.port

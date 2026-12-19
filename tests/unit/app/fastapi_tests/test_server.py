@@ -47,10 +47,8 @@ class TestServer:
         assert server.config is config
         assert server.inbox is None
 
-    def test_own_address_in_process_on_port_0_is_refused(
-        self, mock_dependencies, mock_lg
-    ):
-        """In-process, no run reports the port the OS picked: never a port to compare."""
+    def test_the_port_0_error_names_in_process_mode(self, mock_dependencies, mock_lg):
+        """The refusal says in-process mode never reports the port the OS picked."""
         from appinfra.app.fastapi.runtime.server import Server
 
         server = Server(mock_lg, name="test", config=ApiConfig(port=0), steps=[])
