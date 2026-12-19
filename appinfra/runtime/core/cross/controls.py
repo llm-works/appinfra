@@ -36,13 +36,14 @@ from typing import Any, get_args
 
 from ....log import Logger
 from ....log.mp.carry import Carried
+from ...chan.broker import MAIN
 from ...chan.chan import Chan
 from ...chan.endpoint import Controls, Endpoint
 from ...chan.errors import ClosedError
 from ...chan.handing import handing
 from ...chan.io import IO, MAX_FRAME, framed, tune
 from ...chan.link import LinkEnd, link
-from ...chan.peers import MAIN, Peers
+from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
 from .frames import (
@@ -137,10 +138,11 @@ class Crossing:
         controls: Controls,
         log_buffer: int,
         peers: Peers,
+        me: int,
     ) -> None:
         """Open the run's link on *io*, its control frames going to *controls*,
-        a link of *peers* to a new child; and its log socket, of *log_buffer*
-        bytes."""
+        a link of *peers* to a new child numbered *me*; and its log socket, of
+        *log_buffer* bytes."""
         self._io = io
         self._relay = relay
         # The logger as the child rebuilds it, its records going to a sink there
@@ -148,7 +150,6 @@ class Crossing:
         # The run's log socket: this end until the relay reads it, and the
         # child's until it has it
         log, far_log = _log_socket(log_buffer)
-        me = peers.new_id()
         try:
             self.endpoint, far = _opened(lg, io, controls, peers, me)
         except BaseException:

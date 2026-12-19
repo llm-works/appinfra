@@ -68,8 +68,8 @@ def use(requests: Chan[Request], out: Chan[tuple[list[int], bool]], count: int) 
 def _links(rt: Runtime) -> set[frozenset[int]]:
     """The links main records between its children."""
     peers = rt._peers  # Private
-    assert peers is not None  # started
-    return peers.links()
+    assert peers is not None and peers.broker is not None  # started, main's
+    return peers.broker.links()
 
 
 def _served(rt: Runtime) -> tuple[Chan[Request], object]:

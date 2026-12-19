@@ -825,6 +825,30 @@ class TestLocalRuntime:
         assert all(len(block) == 1 for block in blocks) and blocks[0] != blocks[1]
         assert all(t.id < BLOCK_SIZE for t in [*children, *here])
 
+    def test_a_childs_id_on_its_links_is_its_block(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One number per child, though a task stopped before its child starts
+        takes a block and makes no link."""
+        start, held = process_module._ProcessTask._start, threading.Event()
+        started: list[Any] = []
+
+        def held_start(t: Any) -> None:
+            if t.name == "never":
+                assert held.wait(DUE)
+            started.append(t)
+            start(t)
+
+        monkeypatch.setattr(process_module._ProcessTask, "_start", held_start)
+        never = rt.spawn(double, 1, name="never", target=Target.ISOLATED)
+        never.cancel()
+        held.set()
+        with pytest.raises(StoppedError):
+            never.wait(timeout=DUE)
+        assert rt.spawn(double, 2, target=Target.ISOLATED).wait(timeout=DUE) == 4
+        task = started[-1]  # Private: the second's, made into a link
+        assert task._crossing.linked.me == task._spawner._block
+
     def test_a_child_that_spawns_nothing_runs_no_runtime(self, rt: Runtime) -> None:
         """Its main runs the call; rt-io serves the link, nothing more."""
         t = rt.spawn(thread_names, target=Target.ISOLATED)

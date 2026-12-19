@@ -280,7 +280,7 @@ class IO:
             self._selector.register(watch.fd, selectors.EVENT_READ, watch)
         except (OSError, ValueError, KeyError) as e:
             self._lg.warning("io watch failed", extra={"exception": e})
-            self._guarded(watch.on_shut)
+            self.guarded(watch.on_shut)
             return
         self._watches.add(watch)
 
@@ -288,7 +288,7 @@ class IO:
         """Thread: stop watching *watch*'s readable descriptor, and run on_ready."""
         self._watches.discard(watch)
         self._selector.unregister(watch.fd)
-        self._guarded(watch.on_ready)
+        self.guarded(watch.on_ready)
 
     def _interest(self, conn: Conn, writing: bool) -> None:
         """Thread: wait for *conn* to be readable, and writable if *writing*."""
@@ -356,7 +356,7 @@ class IO:
         """Thread: run the callbacks handed in so far; returns how many."""
         count = self._calls.qsize()
         for _ in range(count):
-            self._guarded(self._calls.get_nowait())
+            self.guarded(self._calls.get_nowait())
         return count
 
     def _write_unwritten(self) -> None:
@@ -379,9 +379,9 @@ class IO:
                     return
                 claimed = timer._claim()
             if claimed:
-                self._guarded(timer.fn)
+                self.guarded(timer.fn)
 
-    def _guarded(self, fn: Callable[[], None]) -> None:
+    def guarded(self, fn: Callable[[], None]) -> None:
         """Thread: run *fn*; one that raises is logged, not the thread's end."""
         try:
             fn()
@@ -408,7 +408,7 @@ class IO:
             conn._lost()
         # After the connections: a watch's owner sees its link end first
         for watch in [*self._watches, *watches]:
-            self._guarded(watch.on_shut)
+            self.guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
         # After every on_close: what they handed in is released with the rest
@@ -595,7 +595,7 @@ class Conn:
                 break
             frame = bytes(buf[start + _HEADER.size : end])
             start = end
-            self._io._guarded(lambda: self._on_frame(self, frame))
+            self._io.guarded(lambda: self._on_frame(self, frame))
             if self._state is _CLOSED:  # the callback closed it, or lost it
                 return
         del buf[:start]
@@ -696,7 +696,7 @@ class Conn:
             os.close(self._fds_in.popleft())
         self._sock.close()
         self.closed.set()
-        self._io._guarded(lambda: self._on_close(self))
+        self._io.guarded(lambda: self._on_close(self))
 
 
 def _wake_pair() -> tuple[socket.socket, socket.socket]:

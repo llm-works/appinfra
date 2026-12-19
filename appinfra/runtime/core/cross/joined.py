@@ -134,10 +134,13 @@ class Joined:
         # Before the runner is registered: one past a frame raises, keeping none
         data, handed = side.endpoint.encode_handed(request)
         self._runner.register()  # once the link has ended, nothing comes
+        side.endpoint.ahead(handed)  # dropped with the link, if it ended
         try:
             ask(JOIN, data, self._answered)
         except ClosedError:  # the link ended: the task stops with the child
             side.endpoint.unsent(handed)
+            return
+        side.endpoint.hand_on(handed)
 
     @on_io
     def _answered(self, answer: Answer | None) -> None:

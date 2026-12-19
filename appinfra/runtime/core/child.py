@@ -293,6 +293,12 @@ class _ChildRuntime:
         """Pickled as what it was made with alone."""
         return (_ChildRuntime, (self._config, self._block, self._sched))
 
+    @property
+    def block(self) -> int:
+        """The child's number among its runtime's processes: its tasks' ids
+        are of that block, and its links name it so."""
+        return self._block
+
     def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
         """In the child, before its call: set its logger, rt-io and stop, and
         the Scope the process task is in."""

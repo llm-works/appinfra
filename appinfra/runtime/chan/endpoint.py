@@ -29,15 +29,17 @@ from .errors import ClosedError, StoppedError
 from .home import Home
 from .io import IO, Conn
 from .link import (
-    LINKING,
     Await,
     Call,
     Cancel,
     Control,
+    Departed,
     Frame,
     Hand,
+    Handing,
     Homed,
     LinkEnd,
+    Linking,
     PeerEnd,
     Release,
     Result,
@@ -48,7 +50,7 @@ from .link import (
     posted,
     unpack,
 )
-from .peers import Link, Peers
+from .peers import Peers, Side
 from .pending import Decoded, Pending
 from .waiter import (
     LoopWaiter,
@@ -124,10 +126,9 @@ class Endpoint:
         # put() is safe from a finalizer at any point (a proxy's Release)
         self._outbox: queue.SimpleQueue[_Out] = queue.SimpleQueue()
         # rt-io's: the frames held behind an Await, until its tokens are named;
-        # None while none are. The link's end, once it came while held; and
-        # _send() encoding a Result
+        # None while none are. The link's end, once it came while held
         self._held: deque[Frame] | None = None
-        self._ended_held = self._in_send = False
+        self._ended_held = False
         # A drain of the outbox is queued on rt-io, and rt-io is in one; read
         # and set without a lock (_post() takes none): see _post(), _write()
         self._draining = self._sending = False
@@ -159,15 +160,11 @@ class Endpoint:
         self._post(Hand(object_id, to, token))
 
     def awaiting(self, tokens: tuple[tuple[int, Token], ...]) -> None:
-        """The frame about to go out carries *tokens*: an Await ahead of it."""
-        if self._in_send:  # on rt-io, the Result encoded is sent next
-            with contextlib.suppress(ClosedError):
-                self._conn.send(pack(Await(tokens)))
-        else:
-            self._post(Await(tokens))
+        """The frame about to be posted carries *tokens*: an Await ahead of it."""
+        self._post(Await(tokens))
 
     def send_linking(self, frame: Frame) -> None:
-        """Post *frame*, of link.LINKING; never waits."""
+        """Post *frame*, a Linking frame or a Departed; never waits."""
         self._post(frame)
 
     def send_end(self, frame: PeerEnd, end: socket.socket) -> None:
@@ -176,7 +173,7 @@ class Endpoint:
         self._post(_WithEnd(frame, end))
 
     @on_io
-    def open_peer(self, peer: int) -> Link:
+    def open_peer(self, peer: int) -> Side:
         """rt-io: the link to *peer* whose end came with the PeerEnd just read."""
         end = LinkEnd.of(socket.socket(fileno=self._conn.take_fd()))
         return Endpoint(self._lg, self._io, end, _PeerControls(), self.peers, peer)
@@ -196,14 +193,23 @@ class Endpoint:
         as pickle.dumps(), and TypeError for a Chan that cannot cross."""
         return self._codec.encode(value)
 
-    def encode_handed(self, value: Any) -> tuple[bytes, tuple[int, ...]]:
-        """encode(), and the ids of the Chans it handed over, for unsent()."""
+    def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
+        """encode(), and what it handed over: for ahead() and hand_on() once
+        the bytes are sent in a frame of this link, for unsent() if not."""
         return self._codec.encode_handed(value)
 
-    def unsent(self, handed: tuple[int, ...]) -> None:
+    def ahead(self, handing: Handing) -> None:
+        """Post what must go ahead of the frame that carries *handing*."""
+        self._codec.ahead(handing)
+
+    def hand_on(self, handing: Handing) -> None:
+        """The frame that carries *handing* is posted: hand its Chans of other
+        links on."""
+        self._codec.hand_on(handing)
+
+    def unsent(self, handing: Handing) -> None:
         """What encode_handed() made was never sent: release what it handed."""
-        for object_id in handed:
-            self.home.release(object_id, 1)
+        self._codec.unsent(handing)
 
     def decode(self, data: bytes) -> Any:
         """The value the other side's encode() made *data* of; from any thread."""
@@ -274,7 +280,9 @@ class Endpoint:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             return False
         call_id = -next(self._ids)  # below zero: posted(), it has no Result
+        self.ahead(handed)
         self._post(Call(call_id, object_id, op, data, None))
+        self.hand_on(handed)
         return True
 
     def send_control(self, frame: object) -> None:
@@ -358,8 +366,10 @@ class Endpoint:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             raise ClosedError("link closed")
         call = Call(pending.call_id, pending.object_id, pending.op, data, timeout)
+        self.ahead(handed)  # posted: the call is then posted behind it
         if not self._write(call):
             self._post(call)
+        self.hand_on(handed)
 
     def _write(self, call: Call) -> bool:
         """Write *call* from this thread, if no frame of this side waits to be
@@ -521,14 +531,17 @@ class Endpoint:
             with contextlib.suppress(ClosedError):
                 self._conn.send(pack(frame.frame), fd=frame.end.fileno())
             return
+        handing = Handing()
         if isinstance(frame, Result):
-            self._in_send = True  # an Await its encoding needs goes first
-            try:
-                frame = self.home.ready(frame)
-            finally:
-                self._in_send = False
-        with contextlib.suppress(ClosedError):
+            frame, handing = self.home.ready(frame)
+        try:
+            if handing.hands:  # ahead of the Result that carries its tokens
+                self._conn.send(pack(Await(handing.tokens())))
             self._conn.send(pack(frame))
+        except ClosedError:  # dropped: what it handed was never sent
+            self.unsent(handing)
+            return
+        self.hand_on(handing)
 
     @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
@@ -537,7 +550,7 @@ class Endpoint:
         which rt-io logs, for one of no link frame type."""
         self._conn = conn
         frame = unpack(payload)
-        if isinstance(frame, LINKING):  # never held: a held link may wait on it
+        if isinstance(frame, Linking):  # never held: a held link may wait on it
             self.peers.handle(self, frame)
         elif self._held is not None:
             self._held.append(frame)
@@ -554,7 +567,12 @@ class Endpoint:
         elif isinstance(frame, Await):
             if not self.peers.ready(self, frame):
                 self._held = deque()
-        else:  # _on_frame() took those of LINKING
+                if self._ended_held:  # reached after the end: ask about these too
+                    self.peers.sender_gone(self.peer)
+        elif isinstance(frame, Departed):  # what it sent comes first
+            if self.peers.after_ended(frame.peer, self.resume):
+                self._held = deque()
+        else:  # _on_frame() took the Linking frames
             self.home.handle(cast(Homed, frame))
 
     @on_io
@@ -564,7 +582,7 @@ class Endpoint:
         held, self._held = self._held, None
         while held:
             frame = held.popleft()
-            self._io._guarded(functools.partial(self._handle, frame))
+            self._io.guarded(functools.partial(self._handle, frame))
             if self._held is not None:  # another Await
                 self._held.extend(held)
                 return

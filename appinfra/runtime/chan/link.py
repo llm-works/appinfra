@@ -27,7 +27,7 @@ import pickle
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import Any, Self
+from typing import Any, Protocol, Self
 
 from .io import IO, Conn, OnClose, OnFrame
 
@@ -133,6 +133,15 @@ GONE = "the process that handed it has gone"
 
 
 @dataclass(frozen=True, slots=True)
+class Departed:
+    """Main -> a child linked to *peer*: *peer*'s link to main has ended. The
+    frames after this one wait until the child's link from *peer* has too:
+    what *peer* sent comes before what main sends of its end."""
+
+    peer: int
+
+
+@dataclass(frozen=True, slots=True)
 class Want:
     """Child -> main: a link to process *peer*, please."""
 
@@ -165,7 +174,7 @@ class Joined:
 # third process (handled as they come, never held), and every frame of a link
 Homed = Call | Cancel | Return | Release
 Linking = Hand | Handed | Expect | Want | PeerEnd | NoPeer | Joined
-Frame = Homed | Result | Control | Await | Linking
+Frame = Homed | Result | Control | Await | Departed | Linking
 
 
 def posted(call_id: int) -> bool:
@@ -190,8 +199,8 @@ _TYPES: tuple[type[Frame], ...] = (
     NoPeer,
     Joined,
     Expect,
+    Departed,
 )
-LINKING = (Hand, Handed, Expect, Want, PeerEnd, NoPeer, Joined)
 _TAGS = {kind: tag for tag, kind in enumerate(_TYPES)}
 
 
@@ -224,12 +233,44 @@ def unpack(payload: bytes) -> Frame:
         raise TypeError(f"unknown link frame: {type(packed).__name__}") from e
 
 
+class Far(Protocol):
+    """The link to the home of a Chan handed on: this process's end of it."""
+
+    @property
+    def peer(self) -> int:
+        """The process at the other end: the Chan's home."""
+
+    def hand(self, object_id: int, to: int, token: Token) -> None:
+        """Tell the home *object_id* was handed to process *to* as *token*."""
+
+
+@dataclass(frozen=True, slots=True)
+class Handing:
+    """What an encoding handed over: *ids*, of Chans of the encoding side;
+    *hands*, the Chans of other links, by their link, id there and token."""
+
+    ids: tuple[int, ...] = ()
+    hands: tuple[tuple[Far, int, Token], ...] = ()
+
+    def __add__(self, other: Handing) -> Handing:
+        """What both handed over."""
+        return Handing(self.ids + other.ids, self.hands + other.hands)
+
+    def tokens(self) -> tuple[tuple[int, Token], ...]:
+        """The tokens of *hands*, with their homes: an Await's."""
+        return tuple((far.peer, token) for far, _, token in self.hands)
+
+
 class Codec:
     """Encodes and decodes frame payloads: plain pickle, which refuses a Chan."""
 
     def encode(self, value: Any) -> bytes:
         """*value* as bytes for a frame; raises as pickle.dumps()."""
         return pickle.dumps(value, pickle.HIGHEST_PROTOCOL)
+
+    def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
+        """encode(), and what it handed over: nothing."""
+        return self.encode(value), Handing()
 
     def decode(self, data: bytes) -> Any:
         """The value *data* encodes; raises as pickle.loads()."""

@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from typing import Any, Protocol
 
 from .chan import Chan, _starting
-from .codec import arrived
+from .codec import arrived, far_token
 from .endpoint import Endpoint
 from .link import Token
 from .proxy import _ChanProxy
@@ -43,7 +43,7 @@ def _reference(endpoint: Endpoint, opener: Opener, chan: Chan[Any]) -> tuple[Any
     handed to the child by its home, over a link of the two (peers.py)."""
     if isinstance(chan, _ChanProxy):
         far = chan._endpoint
-        token = endpoint.peers.token()
+        token = far_token(endpoint, chan)
         far.hand(chan._object_id, endpoint.peer, token)
         return (_arrived_far, (far.peer, token, opener))
     return (_arrived, (endpoint.home.register(chan), chan._bounded(), opener))

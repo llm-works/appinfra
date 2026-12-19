@@ -701,7 +701,7 @@ class TestTimers:
             opened_.append(
                 rt_io.open(pair[0], lambda c, p: None, lambda c: ended.set())
             )
-            raise SystemExit  # past _guarded: ends the thread
+            raise SystemExit  # past guarded(): ends the thread
 
         rt_io.call_soon(open_then_exit)
         rt_io._thread.join(DUE)

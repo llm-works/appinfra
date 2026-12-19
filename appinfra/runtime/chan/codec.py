@@ -22,7 +22,7 @@ from .chan import _LOCAL_ONLY, Chan
 from .errors import ClosedError
 from .home import Home
 from .io import MAX_FRAME
-from .link import Codec, Token
+from .link import Codec, Handing, Token
 from .peers import Peers
 from .proxy import Caller, _ChanProxy
 
@@ -78,18 +78,21 @@ class LinkCodec(Codec):
         )
 
     def encode(self, value: Any) -> bytes:
-        """*value* as bytes, its Chans as references.
+        """*value* as bytes, its Chans as references, for a frame sent next.
 
         Raises:
             TypeError: If *value* holds a Chan made with process=False.
             ValueError: If the encoding is longer than MAX_PAYLOAD.
             Exception: As pickle.dumps().
         """
-        return self.encode_handed(value)[0]
+        data, handing = self.encode_handed(value)
+        self.ahead(handing)
+        self.hand_on(handing)
+        return data
 
-    def encode_handed(self, value: Any) -> tuple[bytes, tuple[int, ...]]:
-        """encode(), and the ids of the Chans of this side it handed over:
-        each released here if the bytes are never sent."""
+    def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
+        """encode(), and what it handed over; nothing is posted: the caller
+        posts ahead() and hand_on() if the bytes are sent, unsent() if not."""
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, self)
         try:
@@ -100,12 +103,25 @@ class LinkCodec(Codec):
             for object_id in pickler.handed:
                 self._side.home.release(object_id, 1)
             raise
-        if pickler.hands:  # the homes first: told before the payload can arrive
-            for far, object_id, token in pickler.hands:
-                far.hand(object_id, self._side.peer, token)
-            tokens = tuple((far.peer, token) for far, _, token in pickler.hands)
-            self._side.awaiting(tokens)
-        return buffer.getvalue(), tuple(pickler.handed)
+        return buffer.getvalue(), Handing(tuple(pickler.handed), tuple(pickler.hands))
+
+    def ahead(self, handing: Handing) -> None:
+        """Post the Await of the Chans of other links *handing* carries: ahead
+        of the frame that carries them."""
+        if handing.hands:
+            self._side.awaiting(handing.tokens())
+
+    def hand_on(self, handing: Handing) -> None:
+        """Tell the homes of the Chans of other links *handing* carries that
+        they were handed: once the frame that carries them is posted."""
+        for far, object_id, token in handing.hands:
+            far.hand(object_id, self._side.peer, token)
+
+    def unsent(self, handing: Handing) -> None:
+        """The bytes of *handing* are never sent: release the Chans of this
+        side it handed over; its Chans of other links were never handed."""
+        for object_id in handing.ids:
+            self._side.home.release(object_id, 1)
 
     def decode(self, data: bytes) -> Any:
         """The value *data*, from the other side, encodes.
@@ -162,9 +178,7 @@ class _Pickler(pickle.Pickler):
             far = obj._endpoint
             if far is side:
                 return (_BACK, obj._object_id, obj._bounded())
-            if far.peers is not side.peers:
-                raise TypeError("a Chan of another runtime's process cannot cross here")
-            token = side.peers.token()
+            token = far_token(side, obj)
             self.hands.append((far, obj._object_id, token))
             return (_FAR, far.peer, token, obj._bounded())
         if not obj._process:
@@ -192,6 +206,17 @@ class _Unpickler(pickle.Unpickler):
         if kind == _FAR:
             return arrived(self._codec._side.peers, pid[1], pid[2])
         raise pickle.UnpicklingError(f"unknown Chan reference {pid!r}")
+
+
+def far_token(side: Caller, proxy: _ChanProxy[Any]) -> Token:
+    """The token *proxy*, of another link, crosses *side*'s link as.
+
+    Raises:
+        TypeError: If the proxy is of another runtime's process.
+    """
+    if proxy._endpoint.peers is not side.peers:
+        raise TypeError("a Chan of another runtime's process cannot cross here")
+    return side.peers.token()
 
 
 def arrived(peers: Peers, home: int, token: Token) -> Chan[Any]:

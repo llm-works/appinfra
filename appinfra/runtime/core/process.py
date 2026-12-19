@@ -63,6 +63,11 @@ from .thread import _ThreadTask
 class _ChildSpawner(Spawner, Protocol):
     """What a process task's child spawns on, pickled to it."""
 
+    @property
+    def block(self) -> int:
+        """The child's number among its runtime's processes (Peers')."""
+        ...
+
     def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
         """In the child, before the call: its logger, rt-io and stop; and the
         Scope the process task is in."""
@@ -279,7 +284,13 @@ class _ProcessTask(_Task):
     def _start_child(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         """Start the child calling *fn*(*args*) and have rt-io watch it."""
         crossing = self._crossing = Crossing(
-            self._lg, self._io, self._relay, self, self._config.log_buffer, self._peers
+            self._lg,
+            self._io,
+            self._relay,
+            self,
+            self._config.log_buffer,
+            self._peers,
+            self._spawner.block,
         )
         if self.stop.is_set():  # set since _start() looked: cancel() saw no crossing
             self._tell_child()

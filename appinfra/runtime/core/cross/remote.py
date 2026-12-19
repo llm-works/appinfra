@@ -22,6 +22,7 @@ from typing import Any, Protocol
 from ....log import Logger
 from ...chan import Chan, ClosedError
 from ...chan.codec import MAX_CALL
+from ...chan.link import Handing
 from ...chan.stop import StopSignal
 from ...chan.waiter import on_io
 from ..callables import _makes_coroutine
@@ -84,7 +85,7 @@ class Packed:
     asker: int | None
     view: InScope | None
     done: Chan[TaskDone] | None
-    handed: tuple[int, ...]
+    handed: Handing
     # Set once unsent() has released *handed*: the launch and the spawn that
     # fails with it may both call it
     _released: list[bool] = dataclasses.field(
@@ -191,7 +192,7 @@ class RemoteTask(Handle):
         # Sent or not, the handle keeps none of the call, as _take_call()
         self._request, self._call = dataclasses.replace(request, call=b""), None
         if self.stop.is_set():
-            self._unsent(call, ())
+            self._unsent(call, Handing())
             return
         # Before anything is kept for it: one past a frame raises, the call
         # released here, as a gate's launch raises to no spawn()
@@ -206,14 +207,23 @@ class RemoteTask(Handle):
             return
         # Before the ask: its end, on rt-io, may come before this returns
         self._hand_done(request.done is not None)
+        self._ask(data, call, handed)
+
+    def _ask(self, data: bytes, call: Packed, handed: Handing) -> None:
+        """Ask the main runtime to spawn the task of *data*: the Chans *call*
+        and the request hand over go with it, or are released."""
+        handing = call.handed + handed
+        child_endpoint().ahead(handing)  # dropped with the link, if it ended
         try:
             ask(SPAWN, data, self._answered)
         except ClosedError:  # the link ended: what was handed for it may be
             # held again since its home dropped what it held
             self._hand_done(False)
             self._unsent(call, handed)
+            return
+        child_endpoint().hand_on(handing)
 
-    def _unsent(self, call: Packed, handed: tuple[int, ...]) -> None:
+    def _unsent(self, call: Packed, handed: Handing) -> None:
         """The request is never sent: release what it and *call* handed over,
         and let the handle go."""
         child_endpoint().unsent(handed)

@@ -20,11 +20,13 @@ import pytest
 
 from appinfra.runtime import Chan, ChanClosedError, ChanReply, Promise
 from appinfra.runtime.chan import chan as chan_module
+from appinfra.runtime.chan import handing as handing_module
 from appinfra.runtime.chan import promise as promise_module
+from appinfra.runtime.chan.broker import MAIN, Broker
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.link import link
-from appinfra.runtime.chan.peers import MAIN, Peers
+from appinfra.runtime.chan.link import GONE, Handed, Want, link
+from appinfra.runtime.chan.peers import Peers
 from appinfra.runtime.chan.proxy import _ChanProxy
 from appinfra.runtime.chan.waiter import ThreadWaiter
 from tests.helpers.rt_io import NO_CONTROLS, running_io
@@ -32,7 +34,7 @@ from tests.helpers.wait import wait_until
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
-A, B = 1, 2  # the children's ids, as main's Peers numbers them
+A, B = 1, 2  # the children's ids, their blocks as main's runtime numbers them
 
 
 @dataclass
@@ -58,10 +60,19 @@ class Three:
         """The link of *peers* to *peer*."""
         return cast(Endpoint, peers._links[peer])  # Private
 
+    @property
+    def broker(self) -> Broker:
+        """Main's making of the links between A and B."""
+        return _broker(self.main)
 
-def _child(io: IO, main: Peers, lg: Any) -> tuple[Peers, Endpoint]:
-    """A child's Peers and its link to main, main's end made too."""
-    child = main.new_id()
+
+def _broker(main: Peers) -> Broker:
+    assert main.broker is not None  # main's Peers
+    return main.broker
+
+
+def _child(io: IO, main: Peers, child: int, lg: Any) -> tuple[Peers, Endpoint]:
+    """Child *child*'s Peers and its link to main, main's end made too."""
     near, far = link()
     Endpoint(MagicMock(), io, near, NO_CONTROLS, main, child)
     peers = Peers(io, child)
@@ -72,8 +83,8 @@ def _child(io: IO, main: Peers, lg: Any) -> tuple[Peers, Endpoint]:
 def three() -> Iterator[Three]:
     with running_io() as io:
         main = Peers(io, MAIN)
-        a, a_main = _child(io, main, MagicMock())
-        b, b_main = _child(io, main, MagicMock())
+        a, a_main = _child(io, main, A, MagicMock())
+        b, b_main = _child(io, main, B, MagicMock())
         yield Three(io, main, a, b, a_main, b_main)
 
 
@@ -92,7 +103,7 @@ class TestLinks:
     def test_the_user_calls_the_home_over_their_own_link(self, three: Three) -> None:
         proxy = three.proxy(Chan(1))
         assert proxy._endpoint is three.link(three.b, A)  # Private
-        assert wait_until(lambda: three.main.links() == {frozenset((A, B))})
+        assert wait_until(lambda: three.broker.links() == {frozenset((A, B))})
 
     def test_a_chan_handed_twice_is_one_proxy(self, three: Three) -> None:
         chan: Chan[int] = Chan(1)
@@ -104,12 +115,79 @@ class TestLinks:
         three.io.call_soon(lambda: three.b.with_link(A, got.put))
         ends = {got.get(timeout=DUE).peer, got.get(timeout=DUE).peer}
         assert ends == {A, B}
-        assert wait_until(lambda: three.main.links() == {frozenset((A, B))})
+        assert wait_until(lambda: three.broker.links() == {frozenset((A, B))})
 
     def test_a_link_to_no_process_is_none(self, three: Three) -> None:
         got: queue.SimpleQueue[Any] = queue.SimpleQueue()
         three.io.call_soon(lambda: three.b.with_link(99, got.put))
         assert got.get(timeout=DUE) is None
+
+    def test_an_end_sent_as_its_pair_ends_keeps_the_link(self, three: Three) -> None:
+        """B's link ends in the round A's Want is handled: A's end still goes out."""
+        to_a, to_b = three.link(three.main, A), three.link(three.main, B)
+        got: queue.SimpleQueue[Any] = queue.SimpleQueue()
+
+        def want_then_end() -> None:
+            three.a._wanting[B] = [got.put]  # Private: as A's Want left it
+            three.main.handle(to_a, Want(B))
+            three.main.ended(to_b)
+
+        three.io.call_soon(want_then_end)
+        assert got.get(timeout=DUE).peer == B  # the end of a link to a process gone
+        assert not three.a_main._closed  # Private
+        assert wait_until(lambda: not three.broker._pairs)  # Private: A joined
+        assert three.broker.links() == set()  # B has gone
+
+    def test_a_chan_named_on_a_replaced_link_is_taken_on_it(self, three: Three) -> None:
+        """Its id is one of that link's home: a link replacing it is not used."""
+        three.proxy(Chan(1))  # the link of A and B made
+        first, token = three.link(three.b, A), (MAIN, 55)
+        named = threading.Event()
+
+        def name() -> None:
+            three.b.handle(first, Handed(token, object_id=7, bounded=True))
+            named.set()
+
+        three.io.call_soon(name)
+        assert named.wait(DUE)
+        near, far = link()
+        Endpoint(MagicMock(), three.io, near, NO_CONTROLS, Peers(three.io, A), B)
+        second = Endpoint(MagicMock(), three.io, far, NO_CONTROLS, three.b, A)
+        assert three.link(three.b, A) is second  # replaced
+        assert three.b.take(A, token)[0] is first
+
+    def test_a_token_named_before_take_registers_leaves_no_wait(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """take() queues its registration; the naming comes first and take()
+        returns: the registration, run after, waits for nothing."""
+        three.proxy(Chan(1))  # the link of A and B made
+        first, token = three.link(three.b, A), (MAIN, 66)
+        gate, queued = threading.Event(), threading.Event()
+
+        def name_at_the_gate() -> None:
+            assert gate.wait(DUE)
+            three.b.handle(first, Handed(token, object_id=7, bounded=True))
+
+        three.io.call_soon(name_at_the_gate)
+        call_soon = three.io.call_soon
+
+        def spied(fn: Any) -> None:
+            call_soon(fn)
+            queued.set()
+
+        monkeypatch.setattr(three.io, "call_soon", spied)
+        taken: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        thread = threading.Thread(target=lambda: taken.put(three.b.take(A, token)))
+        thread.start()
+        assert queued.wait(DUE)  # take() queued its registration
+        gate.set()
+        assert taken.get(timeout=DUE)[0] is first
+        thread.join(DUE)
+        synced = threading.Event()
+        call_soon(synced.set)  # after the registration
+        assert synced.wait(DUE)
+        assert not three.b._awaiting  # Private
 
     def test_a_link_that_ended_is_made_again(self, three: Three) -> None:
         first = three.proxy(Chan(1))
@@ -127,12 +205,18 @@ class TestSenderGone:
     to B ends with B's frames held behind the Await."""
 
     TOKEN = (MAIN, 999)
+    LATER = (MAIN, 1000)  # of a second Await, held behind the first
 
-    def _held_then_cut(self, three: Three) -> Endpoint:
-        """B's link to main, held on TOKEN and ended; A's question parked."""
+    def _held_then_cut(self, three: Three, later: bool = False) -> Endpoint:
+        """B's link to main, held on TOKEN (and LATER behind it) and ended;
+        A's question parked."""
         three.proxy(Chan(1))  # the link of A and B made
         three.link(three.main, B).awaiting(((A, self.TOKEN),))
-        assert wait_until(lambda: three.b_main._held is not None)  # Private
+        if later:
+            three.link(three.main, B).awaiting(((A, self.LATER),))
+        # Private: held, LATER too, before close() drops what is unwritten
+        held = three.b_main
+        assert wait_until(lambda: held._held is not None and len(held._held) >= later)
         three.link(three.main, B).close()
         expected = three.a._expected  # Private
         assert wait_until(lambda: self.TOKEN in expected.get(MAIN, {}))
@@ -153,6 +237,124 @@ class TestSenderGone:
         assert wait_until(lambda: held._held is None and held._closed)  # Private
         assert three.b._handed[self.TOKEN].error is None  # Private
         assert not three.a._expected.get(MAIN)  # Private
+
+    def test_an_await_reached_after_the_end_is_asked_about(self, three: Three) -> None:
+        """TOKEN named once the link ended; LATER, held behind it, never handed."""
+        held = self._held_then_cut(three, later=True)
+        to_a = three.link(three.main, A)
+        object_id = three.a_main.home.register(Chan(1))
+        to_a.hand(object_id, B, self.TOKEN)
+        expected = three.a._expected  # Private
+        assert wait_until(lambda: self.LATER in expected.get(MAIN, {}))
+        to_a.close()
+        assert wait_until(lambda: held._closed)  # Private
+        assert three.b._handed[self.LATER].error == GONE  # Private
+
+    def test_two_held_on_each_other_both_end(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A and B each hold main's link on a token homed at the other, and
+        main dies: it tells neither of the other's end (Departed)."""
+        monkeypatch.setattr(three.broker, "departed", lambda peer: None)
+        three.proxy(Chan(1))  # the link of A and B made
+        to_a, to_b = three.link(three.main, A), three.link(three.main, B)
+        to_a.awaiting(((B, (MAIN, 998)),))
+        to_b.awaiting(((A, (MAIN, 999)),))
+        held = (three.a_main, three.b_main)
+        assert wait_until(lambda: all(e._held is not None for e in held))  # Private
+        to_a.close()
+        to_b.close()
+        assert wait_until(lambda: three.a_main._closed and three.b_main._closed)
+
+
+class TestDeparted:
+    def test_what_main_sends_after_a_child_ends_comes_after_its_values(
+        self, three: Three
+    ) -> None:
+        """A's post to B's Chan is held as A ends; main posts to it once A has
+        ended: B gets A's value first."""
+        three.proxy(Chan(1))  # the link of A and B made
+        inbox: Chan[int] = Chan(None)
+        a_to_b, b_from_a = three.link(three.a, B), three.link(three.b, A)
+        at_a = a_to_b.decode(b_from_a.encode(inbox))
+        at_main = three.link(three.main, B).decode(three.b_main.encode(inbox))
+        late = (MAIN, 77)  # named only when the test says
+        a_to_b.awaiting(((MAIN, late),))
+        at_a.post(1)
+        assert wait_until(lambda: bool(b_from_a._held))  # Private: the post held
+        a_to_b.close()  # A's links to children close before its link to main
+        assert wait_until(lambda: b_from_a._ended_held)  # Private
+        three.link(three.main, A).close()
+        assert wait_until(lambda: A not in three.main._links)  # Private
+        at_main.post(2)  # as main posts a TaskDone of A
+        assert wait_until(lambda: len(inbox) or three.b_main._held is not None)
+        three.link(three.main, B).send_linking(Handed(late, error="named late"))
+        assert [inbox.recv(timeout=DUE), inbox.recv(timeout=DUE)] == [1, 2]
+
+
+class TestUnsent:
+    def test_a_post_on_a_closed_link_hands_nothing_on(self, three: Three) -> None:
+        """B posts A's Chan to main on a link that has closed: A names it to
+        no one."""
+        chan: Chan[int] = Chan(1)
+        proxy = three.proxy(chan)  # B's, on its link to A
+        three.b_main.close()
+        assert not three.b_main.post(1, "send", (proxy,))
+        proxy.send(1, timeout=DUE)  # A has read what B sent it before
+        assert chan.recv(0) == 1
+        # Main's link to A holds behind B's Departed: A posts to main, unanswered
+        box: Chan[int] = Chan(None)
+        at_a = three.a_main.decode(three.link(three.main, A).encode(box))
+        at_a.post(2)
+        assert box.recv(timeout=DUE) == 2  # main has read what A sent it before
+        assert not three.main._handed  # Private
+
+
+class TestOtherRuntime:
+    @pytest.fixture
+    def foreign(self, three: Three) -> Iterator[_ChanProxy[int]]:
+        """A proxy main holds on a link of another runtime, its home there."""
+        near, far = link()
+        home = Endpoint(
+            MagicMock(), three.io, near, NO_CONTROLS, Peers(three.io, MAIN), A
+        )
+        user = Endpoint(
+            MagicMock(), three.io, far, NO_CONTROLS, Peers(three.io, A), MAIN
+        )
+        try:
+            yield _ChanProxy(user, home.home.register(Chan(1)), True)
+        finally:
+            user.close()
+            home.close()
+
+    def test_a_chan_of_another_runtime_in_start_args_is_refused(
+        self, three: Three, foreign: _ChanProxy[int]
+    ) -> None:
+        """Handed to a child as it starts, as the codec refuses it in a value."""
+        to_b = three.link(three.main, B)  # a link of this runtime
+        with pytest.raises(TypeError, match="another runtime"):
+            handing_module._reference(to_b, MagicMock(), foreign)
+
+    def test_a_chan_of_another_runtime_in_a_value_is_refused(
+        self, three: Three, foreign: _ChanProxy[int]
+    ) -> None:
+        """Sent in a value on a link of this runtime: refused where it is sent."""
+        to_b = three.link(three.main, B)
+        with pytest.raises(TypeError, match="another runtime"):
+            to_b.encode([1, foreign])
+
+
+class TestBrokerGone:
+    def test_a_link_held_on_a_want_ends_with_main(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Main ends with B's Want for A not answered: B's link to it ends."""
+        monkeypatch.setattr(three.broker, "want", lambda link, peer: None)
+        three.link(three.main, B).awaiting(((A, (MAIN, 999)),))
+        assert wait_until(lambda: A in three.b._wanting)  # Private: B wants A
+        three.link(three.main, B).close()
+        assert wait_until(lambda: three.b_main._closed)  # Private
+        assert three.b._handed[(MAIN, 999)].error is not None  # Private
 
 
 class TestCalls:

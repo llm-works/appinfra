@@ -26,9 +26,10 @@ from typing import TYPE_CHECKING, Any, TypeGuard, final
 
 from ...log import Logger
 from ..chan import Chan, fork
+from ..chan.broker import MAIN
 from ..chan.io import IO
 from ..chan.link import describe
-from ..chan.peers import MAIN, Peers
+from ..chan.peers import Peers
 from ..chan.stop import StopSignal
 from ..chan.waiter import check_off_io, on_io
 from ..config import DEFAULT_CONFIG, Config

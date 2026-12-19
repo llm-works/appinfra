@@ -9,8 +9,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
+from appinfra.runtime.chan.broker import MAIN
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.peers import MAIN, Peers
+from appinfra.runtime.chan.peers import Peers
 from appinfra.runtime.chan.waiter import serving_io
 
 # The peer an endpoint a test opens is linked to: no process of the test's

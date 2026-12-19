@@ -28,6 +28,7 @@ from .link import (
     Call,
     Cancel,
     Codec,
+    Handing,
     Homed,
     Release,
     Result,
@@ -265,36 +266,45 @@ class Home:
         """Post *result* as it is; never waits and never raises."""
         self._post_frame(result)
 
-    def ready(self, result: Result) -> Result:
-        """*result* with its payload encoded; a failure becomes its call's error."""
+    def ready(self, result: Result) -> tuple[Result, Handing]:
+        """*result* with its payload encoded, and what that handed over: the
+        sender posts its Await ahead of the Result and its Hands after. A
+        failure becomes its call's error."""
         try:
             return self._encoded(result)
         except Exception as e:  # a value it held is lost
             error = RuntimeError(f"result could not be sent: {describe(e)}")
-            return Result(result.call_id, error=self._codec.encode(error))
+            return self._failed(result, error)
 
-    def _encoded(self, result: Result) -> Result:
+    def _encoded(self, result: Result) -> tuple[Result, Handing]:
         """*result* with its value or error encoded, or an error naming what failed."""
         if result.error is not None:
             try:
-                return replace(result, error=self._codec.encode(result.error))
+                data, handing = self._codec.encode_handed(result.error)
+                return replace(result, error=data), handing
             except Exception as e:  # pickle.dumps() raises what a reduce does
                 name = type(result.error).__qualname__
                 error: BaseException = RuntimeError(
                     f"error not picklable: {name}: {describe(e)}"
                 )
         elif result.cancelled:
-            return result
+            return result, Handing()
         else:
             try:
-                return replace(result, value=self._codec.encode(result.value))
+                data, handing = self._codec.encode_handed(result.value)
+                return replace(result, value=data), handing
             except Exception as e:  # the value is lost
                 self._lg.error(
                     "value for another process cannot be encoded",
                     extra={"exception": e},
                 )
                 error = pickle.PicklingError(f"result not picklable: {describe(e)}")
-        return Result(result.call_id, error=self._codec.encode(error))
+        return self._failed(result, error)
+
+    def _failed(self, result: Result, error: BaseException) -> tuple[Result, Handing]:
+        """The Result of *result*'s call that carries *error* in its place."""
+        data, handing = self._codec.encode_handed(error)
+        return Result(result.call_id, error=data), handing
 
 
 def _result(waiter: _CallWaiter) -> Result:

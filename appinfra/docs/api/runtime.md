@@ -1090,6 +1090,10 @@ result = reply.recv(timeout=5.0)
   for nothing, and through a proxy handed on to a third process. It covers calls made on one
   thread, or ordered before the close; a send racing the close from another thread may come
   after it, and is refused
+- order is kept per sending process: what one process sends a home arrives in the order sent,
+  while what two processes send it may interleave. One order holds across processes: a task's
+  end, as the main process sends it (a `TaskDone` on a `done` Chan), reaches a home after
+  everything that task's process sent there
 - on an event loop's thread a proxy refuses `send()`, `recv()` and `len()`, `timeout=0`
   included: coroutines `await asend()` and `arecv()`. Its `close()` only posts, and is taken there
 - `post(v)` on a proxy of an unbounded channel sends without waiting, from any thread or event
