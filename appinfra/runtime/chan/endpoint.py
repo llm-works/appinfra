@@ -197,15 +197,11 @@ class Endpoint:
         a Chan with a capacity if *bounded*."""
         return self._codec._proxy(object_id, bounded)
 
-    def encode(self, value: Any) -> bytes:
-        """*value* as bytes for the other side, its Chans as references, for
-        a frame of this link posted next; raises as pickle.dumps(), and
-        TypeError for a Chan that cannot cross."""
-        return self._codec.encode(value)
-
     def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
-        """encode(), and what it handed over: for the frame that carries the
-        bytes (send_control()), or for unsent() if they are never sent."""
+        """*value* as bytes for the other side, its Chans as references, and
+        what it handed over: for the frame that carries the bytes
+        (send_control()), or for unsent() if they are never sent; raises as
+        pickle.dumps(), and TypeError for a Chan that cannot cross."""
         return self._codec.encode_handed(value)
 
     def unsent(self, handing: Handing) -> None:
@@ -213,7 +209,8 @@ class Endpoint:
         self._codec.unsent(handing)
 
     def decode(self, data: bytes) -> Any:
-        """The value the other side's encode() made *data* of; from any thread."""
+        """The value the other side's encode_handed() made *data* of; from any
+        thread."""
         return self._codec.decode(data)
 
     def call(

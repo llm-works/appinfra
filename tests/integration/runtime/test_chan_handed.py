@@ -50,9 +50,9 @@ class Three:
 
     def proxy(self, chan: Chan[Any]) -> _ChanProxy[Any]:
         """*chan*, homed at A, as B has it once main handed it on."""
-        at_main = self.link(self.main, A).decode(self.a_main.encode(chan))
+        at_main = self.link(self.main, A).decode(_encoded(self.a_main, chan))
         user: _ChanProxy[Any] = self.b_main.decode(
-            self.link(self.main, B).encode(at_main)
+            _encoded(self.link(self.main, B), at_main)
         )
         # Private: taken, and its Await no longer holds B's link to main
         assert wait_until(lambda: self.b_main._held is None)
@@ -71,6 +71,12 @@ class Three:
 def _broker(main: Peers) -> Broker:
     assert main.broker is not None  # main's Peers
     return main.broker
+
+
+def _encoded(endpoint: Endpoint, value: Any) -> bytes:
+    """*value* as a frame of *endpoint* posted next carries it: what it hands
+    over is handed on at once."""
+    return endpoint._codec.encode(value)  # Private
 
 
 def _child(io: IO, main: Peers, child: int, lg: Any) -> tuple[Peers, Endpoint]:
@@ -108,7 +114,7 @@ class _Gated:
     def __init__(self, peers: Peers, taken: threading.Event) -> None:
         self._cond, self._peers, self._taken = peers._cond, peers, taken  # Private
         self._depth = threading.local()
-        self.armed = True
+        self.armed, self.won = True, False
 
     def __enter__(self) -> _Gated:
         self._cond.__enter__()
@@ -127,7 +133,7 @@ class _Gated:
         self.armed = self.armed and not fire
         self._cond.__exit__(*exc)
         if fire:
-            self._taken.wait(DUE)
+            self.won = self._taken.wait(DUE)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cond, name)
@@ -152,7 +158,7 @@ class TestLinks:
         gated = _Gated(three.b, taken)
         monkeypatch.setattr(three.b, "_cond", gated)
         three.proxy(Chan(1))  # waits for B's link to main to resume
-        assert not gated.armed  # the take() did wait, and won the race
+        assert not gated.armed and gated.won  # the take() waited, and returned first
 
     def test_the_user_calls_the_home_over_their_own_link(self, three: Three) -> None:
         proxy = three.proxy(Chan(1))
@@ -370,8 +376,8 @@ class TestDeparted:
         three.proxy(Chan(1))  # the link of A and B made
         inbox: Chan[int] = Chan(None)
         a_to_b, b_from_a = three.link(three.a, B), three.link(three.b, A)
-        at_a = a_to_b.decode(b_from_a.encode(inbox))
-        at_main = three.link(three.main, B).decode(three.b_main.encode(inbox))
+        at_a = a_to_b.decode(_encoded(b_from_a, inbox))
+        at_main = three.link(three.main, B).decode(_encoded(three.b_main, inbox))
         late = (MAIN, 77)  # named only when the test says
         a_to_b.awaiting(((MAIN, late),))
         at_a.post(1)
@@ -398,7 +404,7 @@ class TestUnsent:
         assert chan.recv(0) == 1
         # Main's link to A holds behind B's Departed: A posts to main, unanswered
         box: Chan[int] = Chan(None)
-        at_a = three.a_main.decode(three.link(three.main, A).encode(box))
+        at_a = three.a_main.decode(_encoded(three.link(three.main, A), box))
         at_a.post(2)
         assert box.recv(timeout=DUE) == 2  # main has read what A sent it before
         assert not three.main._handed  # Private
@@ -423,13 +429,23 @@ class TestUnsent:
                 to_main.send_control(data, handing)
             to_main.close()
 
-        sync: queue.SimpleQueue[None] = queue.SimpleQueue()
-        three.io.call_soon(lambda: [send(), sync.put(None)])
-        sync.get(timeout=DUE)
+        done: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
+
+        def sending() -> None:
+            try:
+                send()
+            except BaseException as e:  # raised here, on the test's thread
+                done.put(e)
+            else:
+                done.put(None)
+
+        three.io.call_soon(sending)
+        if (error := done.get(timeout=DUE)) is not None:
+            raise error
         proxy.send(1, timeout=DUE)  # A has read what B sent it before
         assert chan.recv(0) == 1
         box: Chan[int] = Chan(None)
-        at_a = three.a_main.decode(three.link(three.main, A).encode(box))
+        at_a = three.a_main.decode(_encoded(three.link(three.main, A), box))
         at_a.post(2)
         assert box.recv(timeout=DUE) == 2  # main has read what A sent it before
         assert not three.main._handed  # Private
@@ -466,7 +482,7 @@ class TestOtherRuntime:
         """Sent in a value on a link of this runtime: refused where it is sent."""
         to_b = three.link(three.main, B)
         with pytest.raises(TypeError, match="another runtime"):
-            to_b.encode([1, foreign])
+            to_b.encode_handed([1, foreign])
 
 
 class TestBrokerGone:
