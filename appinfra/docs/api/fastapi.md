@@ -239,10 +239,11 @@ lifecycle callback, must come from that context too: one from another context fa
 with `RuntimeError: A SemLock created in a fork context is being shared with a process in a spawn
 context`.
 
-The current run is read live: `server.port` (with port 0, the one the OS picked), `server.pid`,
-`server.is_running`, and `server.process`, the run's `TaskProcess` (see [runtime](runtime.md)). A
-restart runs a new process, so read them when needed. An interrupt (SIGINT) reaching the server's
-process ends it cleanly, without a restart.
+The current run is read live: `server.port` (with port 0, the one the OS picked; the first
+socket's where the host resolves to several addresses, each bound on a port of its own),
+`server.pid`, `server.is_running`, and `server.process`, the run's `TaskProcess` (see
+[runtime](runtime.md)). A restart runs a new process, so read them when needed. An interrupt
+(SIGINT) reaching the server's process ends it cleanly, without a restart.
 
 ### Rate Limiting
 
@@ -578,7 +579,7 @@ server.config  # ApiConfig
 server.app  # FastAPI instance (built on first access)
 server.is_subprocess_mode  # True if IPC is configured
 server.inbox  # Inbox: requests by key, replied to from any thread (subprocess mode)
-server.port  # Port served on; in subprocess mode, the one the current run bound
+server.port  # Port served on; in subprocess mode, the current run's (its first socket's)
 server.process  # Current run's TaskProcess, or None (subprocess mode)
 server.pid  # Current run's pid, or None (subprocess mode)
 server.is_running  # True while the current run's subprocess is alive

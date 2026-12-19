@@ -73,8 +73,9 @@ def _link_local() -> str | None:
     except OSError:  # not Linux
         return None
     for line in lines:
-        hexip, index, _, scope, *_ = line.split()
-        if scope == "20":  # link scope
+        hexip, index, _, scope, flags, *_ = line.split()
+        # link scope, and not tentative (0x40) or failed (0x08) address detection
+        if scope == "20" and not int(flags, 16) & 0x48:
             ip = ":".join(hexip[i : i + 4] for i in range(0, 32, 4))
             return f"{ip}%{int(index, 16)}"
     return None

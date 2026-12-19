@@ -136,7 +136,8 @@ class Server:
 
     @property
     def port(self) -> int:
-        """The port the current run bound; the configured one while none serves."""
+        """The port the current run bound, its first socket's where a port-0 host
+        binds several addresses; the configured one while none serves."""
         bound = self._addresses()
         return bound[0][1] if bound else self._config.port
 
