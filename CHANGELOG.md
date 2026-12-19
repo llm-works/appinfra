@@ -113,9 +113,10 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
-- `delta_to_secs()` and `size_to_bytes()` also take a number, or a string of one, as seconds or
-  bytes (`strict=True` wants a unit), and refuse what `validate_duration()` / `validate_size()`
-  refuse. `InvalidDurationError` and `InvalidSizeError` are now `ValueError`s.
+- **Breaking:** `delta_to_secs()` and `size_to_bytes()` also take a number, or a string of one,
+  as seconds or bytes (`strict=True` wants a unit), and refuse what `validate_duration()` /
+  `validate_size()` refuse. Their first argument is positional-only (it was `duration_str` /
+  `size_str_input`). `InvalidDurationError` and `InvalidSizeError` are now `ValueError`s.
 - `etc/lg.yaml`'s file handler rotates by size (`rotating_file`, `max_bytes: !size 50MB`); its
   former `max_size` key was never read.
 - **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's

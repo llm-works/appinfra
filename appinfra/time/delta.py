@@ -429,7 +429,7 @@ def _validate_parsed_matches(matches: list[tuple[str, str]], duration_str: str) 
         )
 
 
-def delta_to_secs(value: str | int | float, strict: bool = False) -> float:
+def delta_to_secs(value: str | int | float, /, strict: bool = False) -> float:
     """
     Parse a duration, as delta_str() writes it with or without spaces, to seconds.
 

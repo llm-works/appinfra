@@ -213,7 +213,7 @@ def _parse_unit_to_bytes(value: float, unit: str) -> int:
     return int(value * unit_map[unit_upper])
 
 
-def size_to_bytes(value: str | int, strict: bool = False) -> int:
+def size_to_bytes(value: str | int, /, strict: bool = False) -> int:
     """
     Parse a size, as size_str() writes it, to bytes (KB is 1024).
 
