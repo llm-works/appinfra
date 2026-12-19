@@ -122,17 +122,17 @@ class Peers:
         self.me = me
         # Main's: the making of the links between its children
         self.broker = Broker(lg, self) if me == MAIN else None
-        # Guards _links, _departed, _handed, _named_on, _taking and _io_gone;
-        # take() waits on it. Reentrant: _resume_ready() runs under it too
+        # Guards _links, _departed, _handed, _named_on, _taking, _spent and
+        # _io_gone; take() waits on it. Reentrant: _resume_ready() runs under it
         self._cond = threading.Condition(threading.RLock())
         self._links: dict[int, Side] = {}
-        # Processes whose current link here closed with frames held: each
-        # Hand they sent here read, though the link has not ended yet
+        # Link closed with frames held, not ended: each Hand they sent is read
         self._departed: set[int] = set()
         self._handed: dict[Token, Handed] = {}  # named, not yet decoded
         # The link each was named on: its id is one of that link's home
         self._named_on: dict[Token, Side] = {}
         self._taking: set[Token] = set()  # take() waits for each
+        self._spent: dict[Token, int] = {}  # taken failures: home may name yet
         self._counts = itertools.count(1)  # of tokens
         # rt-io's alone
         self._wanting: dict[int, list[OnLink]] = {}
@@ -147,7 +147,14 @@ class Peers:
         # Links that ended with frames held, until they resume or rt-io ends
         self._held_ends: set[Side] = set()
         self._naming: dict[Token, int] = {}  # Hands not answered yet: to whom
-        self._io_gone = not io.at_end(self._io_ended)  # rt-io has ended
+        self._watch_io_end()
+
+    def _watch_io_end(self) -> None:
+        """Have _io_gone set as rt-io ends, or now if it has."""
+        # False first: an end as this registers is not overwritten
+        self._io_gone = False  # rt-io has ended
+        if not self._io.at_end(self._io_ended):
+            self._io_gone = True
 
     def add(self, link: Side) -> None:
         """*link* is this process's end of its link to *link.peer*."""
@@ -183,6 +190,8 @@ class Peers:
                     self._taking.discard(token)
             named = self._handed.pop(token, None)
             link = self._named_on.pop(token, None)
+            if named is not None and named.errno:  # its home lives: it may name it yet
+                self._spent[token] = home
         if named is None or named.error is not None or link is None:
             why = "never named" if named is None else named.error
             message = f"channel of process {home} not handed: {why}"
@@ -315,7 +324,8 @@ class Peers:
     def _named(self, link: Side, frame: Handed) -> None:
         """A Chan handed here is named on *link*: resume what waits for it."""
         with self._cond:
-            if frame.token in self._handed:  # the first answer stands
+            spent = self._spent.pop(frame.token, None) is not None  # taken already
+            if spent or frame.token in self._handed:  # the first answer stands
                 if frame.error is None:  # no proxy takes this handing over
                     link.release(frame.object_id, 1)
                 return
@@ -414,6 +424,8 @@ class Peers:
             self.broker.departed(peer)  # ahead of all main sends of its end
         with self._cond:
             del self._links[peer]
+            for token in [t for t, home in self._spent.items() if home == peer]:
+                del self._spent[token]  # gone: it names nothing more
         for resume in self._after_ended.pop(peer, []):
             self._io.call_soon(resume)
         if self.broker is not None:

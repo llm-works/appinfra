@@ -592,13 +592,33 @@ class TestWaitedCalls:
         assert not rt_io.call_and_wait(lambda: ran.append(True))
         assert not ran
 
+    def test_an_at_end_from_an_end_callback_is_run_or_refused(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        ran: list[str] = []
+        taken: list[bool] = []
+        assert rt_io.at_end(
+            lambda: taken.append(rt_io.at_end(lambda: ran.append("2nd")))
+        )
+        assert rt_io.stop()
+        assert taken == [False] or ran == ["2nd"]
+
     @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-    def test_a_waited_call_the_thread_ends_ahead_of_is_false(self) -> None:
+    @pytest.mark.parametrize("end_raises", [False, True], ids=["ends", "end raises"])
+    def test_a_waited_call_the_thread_ends_ahead_of_is_false(
+        self, end_raises: bool
+    ) -> None:
         """Queued behind a call that ends the thread: it never runs, and its
-        wait ends with the thread."""
+        wait ends with the thread, though an end callback raises SystemExit."""
         rt_io = IO(MagicMock())
         rt_io.start()
         go = threading.Event()
+        if end_raises:
+
+            def end_exits() -> None:
+                raise SystemExit
+
+            rt_io.at_end(end_exits)
 
         def end_thread() -> None:
             go.wait(DUE)

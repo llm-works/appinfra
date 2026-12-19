@@ -647,11 +647,12 @@ while left:
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `shutdown()` waits for the ends still
 on their way, once its tasks have ended, for a quarter of a second; one still waiting then is
-dropped, with a warning. A Chan in the runtime's own process gets the end as is, its result the
-object the task returned. A Chan homed in another process, through a child's proxy of it, gets the
-end as it was when the task ended; an end that does not survive a pickle round trip arrives with a
-`RuntimeError` naming why, in place of its result and error. A child's own runtime can report its
-tasks' ends this way on a Chan of the parent.
+dropped, with a warning, unless the event loop is still running past its own stage (also logged),
+when that end may still arrive. A Chan in the runtime's own process gets the end as is, its result
+the object the task returned. A Chan homed in another process, through a child's proxy of it, gets
+the end as it was when the task ended; an end that does not survive a pickle round trip arrives
+with a `RuntimeError` naming why, in place of its result and error. A child's own runtime can
+report its tasks' ends this way on a Chan of the parent.
 
 In a process task's child or a worker, the main process sends the end of a task spawned with a
 `done` Chan homed in another process, so the end is told even if the spawning process dies: a task
@@ -1076,7 +1077,9 @@ result = reply.recv(timeout=5.0)
   another child's Chan has none. If the main process cannot set the link up, out of
   descriptors, each value carrying such a Chan between the two is lost the same way, with that
   `OSError`; nothing is retried, and the next value that needs the link asks for it again. A
-  `send()` of such a value raises the error at its sender, which may send it again
+  `send()` or `asend()` of such a value to a Chan homed in another process raises the error at
+  its sender, which may send it again; into a Chan of the sender's own process the value is lost
+  at its receiver, as above
 - a Chan's traffic goes through its home's process: one homed in the main process is served by
   that process's I/O thread for every child that uses it. For heavy traffic between children,
   home the Chan in one of them

@@ -289,15 +289,14 @@ class TestLinks:
         self, three: Three, monkeypatch: pytest.MonkeyPatch, a_first: bool
     ) -> None:
         """Whichever of A's and B's asks main fails, B's use of the Chan A
-        names to B raises main's error, for the user to retry. A failed:
-        A's naming is dropped, and B's own ask, after, makes the link."""
+        names to B raises main's error, for the user to retry. A failed: A
+        tells B through main, and B's own ask, after, makes the link."""
+        # The other's ask waits until main has failed the first
         if a_first:
             held = _HeldAsk(monkeypatch, three.b, A)
-            _out_of_descriptors(
-                monkeypatch, 1, lambda: three.io.call_soon(held.release)
-            )
         else:
-            _out_of_descriptors(monkeypatch, 1)
+            held = _HeldAsk(monkeypatch, three.a, B)
+        _out_of_descriptors(monkeypatch, 1, lambda: three.io.call_soon(held.release))
         at_main = three.link(three.main, A).decode(_encoded(three.a_main, Chan(1)))
         raised: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
 
@@ -376,29 +375,40 @@ class TestLinks:
         assert isinstance(error, OSError) and error.errno == errno.EMFILE
         assert len(at_b) == 0
 
+    @pytest.mark.parametrize("taken", [False, True], ids=["named", "taken first"])
     def test_a_naming_after_a_token_failed_does_not_replace_the_failure(
-        self, three: Three
+        self, three: Three, taken: bool
     ) -> None:
         """A token failed, as when main could not link B to A: a naming of
         it that comes after, over a link made since, is not taken, and its
-        handing over is released at its home."""
+        handing over is released at its home, though the failure was taken."""
         token = (MAIN, 999)
         to_b = three.link(three.main, B)
         object_id = to_b.home.register(Chan(1))
-        failed = threading.Event()
 
-        def fail_then_name() -> None:  # on rt-io
-            three.b._await({token: A}, lambda: None)  # Private
-            three.b.fail(A, errno.EMFILE)
+        def on_io(fn: Callable[[], None]) -> None:
+            done = threading.Event()
+            three.io.call_soon(lambda: (fn(), done.set()))
+            assert done.wait(DUE)
+
+        def name() -> None:
             three.b._named(three.b_main, Handed(token, object_id))  # Private
-            failed.set()
 
-        three.io.call_soon(fail_then_name)
-        assert failed.wait(DUE)
-        with pytest.raises(OSError) as raised:
-            three.b.take(A, token)
-        assert raised.value.errno == errno.EMFILE
+        def take() -> None:
+            with pytest.raises(OSError) as raised:
+                three.b.take(A, token)
+            assert raised.value.errno == errno.EMFILE
+
+        on_io(lambda: three.b._await({token: A}, lambda: None))  # Private
+        on_io(lambda: three.b.fail(A, errno.EMFILE))
+        if taken:
+            take()
+            on_io(name)
+        else:
+            on_io(name)
+            take()
         assert wait_until(lambda: to_b.home.exported(object_id) is None)
+        assert token not in three.b._handed  # Private
 
     def test_a_take_once_rt_io_has_ended_raises(self, three: Three) -> None:
         three.io.stop()

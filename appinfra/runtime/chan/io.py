@@ -445,7 +445,15 @@ class IO:
                 return
 
     def _shut(self) -> None:
-        """Thread, at its end: close every connection and shut every watch."""
+        """Thread, at its end: close every connection and shut every watch;
+        release what waits on it, though a callback raises SystemExit."""
+        try:
+            self._end_all()
+        finally:
+            self._release()
+
+    def _end_all(self) -> None:
+        """Thread, at its end: run every on_close, on_shut and at_end."""
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
@@ -459,16 +467,21 @@ class IO:
             self.guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
+        # After every on_close: what they handed in is released with the rest.
+        # With the list taken: an at_end() after it is refused, not left unrun
         with self._lock:
             at_end, self._at_end = self._at_end, []
+            self._ended = True
         for fn in at_end:
             self.guarded(fn)
-        # After every on_close: what they handed in is released with the rest
-        self._ended = True
-        self._drain_calls()
+
+    def _release(self) -> None:
+        """Thread, at its very end: drop the calls and waits left, close the rest."""
         # A call_and_wait() reads _ended under the lock: none is added after
         with self._lock:
+            self._ended = True  # if a callback raised before it was set
             waited, self._waited = self._waited, set()
+        self._drain_calls()
         for call in waited:  # never run: dropped with the rest
             call.done.set()
         self._selector.close()
