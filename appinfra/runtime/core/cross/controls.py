@@ -42,6 +42,7 @@ from ...chan.errors import ClosedError
 from ...chan.handing import handing
 from ...chan.io import IO, MAX_FRAME, framed, tune
 from ...chan.link import LinkEnd, link
+from ...chan.peers import MAIN, Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
 from .frames import (
@@ -106,6 +107,7 @@ class Linked:
     carried: Carried
     log: socket.socket
     system_id: int
+    me: int  # the child's id among its runtime's processes (Peers)
 
     def endpoint(self) -> Endpoint:
         """In the child: its endpoint of the link, opened on the first call."""
@@ -128,10 +130,17 @@ class Crossing:
     """The parent's side of one run: its link, and the endpoint of it here."""
 
     def __init__(
-        self, lg: Logger, io: IO, relay: Relay, controls: Controls, log_buffer: int
+        self,
+        lg: Logger,
+        io: IO,
+        relay: Relay,
+        controls: Controls,
+        log_buffer: int,
+        peers: Peers,
     ) -> None:
-        """Open the run's link on *io*, its control frames going to *controls*;
-        and its log socket, of *log_buffer* bytes."""
+        """Open the run's link on *io*, its control frames going to *controls*,
+        a link of *peers* to a new child; and its log socket, of *log_buffer*
+        bytes."""
         self._io = io
         self._relay = relay
         # The logger as the child rebuilds it, its records going to a sink there
@@ -139,8 +148,9 @@ class Crossing:
         # The run's log socket: this end until the relay reads it, and the
         # child's until it has it
         log, far_log = _log_socket(log_buffer)
+        me = peers.new_id()
         try:
-            self.endpoint, far = _opened(lg, io, controls)
+            self.endpoint, far = _opened(lg, io, controls, peers, me)
         except BaseException:
             log.close()
             far_log.close()
@@ -150,7 +160,7 @@ class Crossing:
         self._far: LinkEnd | None = far  # the child's end, until it has it
         self._far_log: socket.socket | None = far_log
         system_id = self.endpoint.home.register(relay.system)
-        self.linked = Linked(far, self._carried, far_log, system_id)
+        self.linked = Linked(far, self._carried, far_log, system_id, me)
         # The handles here of the child's own tasks, and the tasks it asked
         # for, which its frames reach
         self.receivers = Receivers(_task_frames(ToParent))
@@ -208,11 +218,14 @@ def _log_socket(buffer: int) -> tuple[socket.socket, socket.socket]:
     return near, far
 
 
-def _opened(lg: Logger, io: IO, controls: Controls) -> tuple[Endpoint, LinkEnd]:
-    """A new link: the endpoint of its near end on *io*, and its far end."""
+def _opened(
+    lg: Logger, io: IO, controls: Controls, peers: Peers, child: int
+) -> tuple[Endpoint, LinkEnd]:
+    """A new link to *child*: the endpoint of its near end on *io*, and its
+    far end."""
     near, far = link()
     try:
-        return Endpoint(lg, io, near, controls), far
+        return Endpoint(lg, io, near, controls, peers, child), far
     except BaseException:
         far.release()
         with contextlib.suppress(RuntimeError):  # the endpoint closed it already
@@ -227,6 +240,7 @@ class _Child:
     sink: _Sink | None = None
     io: IO | None = None
     endpoint: Endpoint | None = None
+    peers: Peers | None = None
     stop: StopSignal | None = None
     controls: _ChildControls | None = None
 
@@ -408,12 +422,14 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
         controls = _ChildControls(stop)
         io = IO(lg)
         io.start()
+        peers = Peers(io, linked.me)
         try:
-            endpoint = Endpoint(lg, io, end, controls)
+            endpoint = Endpoint(lg, io, end, controls, peers, MAIN, fds=True)
         except BaseException:
             io.stop()
             raise
         _Child.io, _Child.stop, _Child.endpoint = io, stop, endpoint
+        _Child.peers = peers
         _Child.controls = controls
         if _Child.sink is not None:  # the logger carried over: its records
             system = endpoint.proxy(linked.system_id, False)
@@ -506,10 +522,13 @@ def read_sent() -> None:
 
 
 def report_child(payload: bytes) -> None:
-    """In the child: close the log socket, send the pickled report, flush the
+    """In the child: close its links to other children once what was sent on
+    them is written, close the log socket, send the pickled report, flush the
     link, and stop rt-io, which closes it."""
-    endpoint, io = _Child.endpoint, _Child.io
+    endpoint, io, peers = _Child.endpoint, _Child.io, _Child.peers
     assert endpoint is not None and io is not None  # open_child() made them
+    assert peers is not None  # made with the endpoint
+    peers.close_links()
     if _Child.sink is not None:
         _Child.sink.close()
     _to_parent(endpoint, Report(payload))

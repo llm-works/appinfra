@@ -23,7 +23,7 @@ from appinfra.runtime.chan import ClosedError, Recv, Send
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
 from appinfra.runtime.chan.proxy import _ChanProxy
-from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.rt_io import NO_CONTROLS, PEER, own_peers, running_io
 from tests.helpers.runtime import local_config
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -49,8 +49,8 @@ def homed() -> Iterator[Callable[[int | None], Homed]]:
 
         def make(capacity: int | None) -> Homed:
             near, far = link()
-            home = Endpoint(MagicMock(), io, near, NO_CONTROLS)
-            caller = Endpoint(MagicMock(), io, far, NO_CONTROLS)
+            home = Endpoint(MagicMock(), io, near, NO_CONTROLS, own_peers(io), PEER)
+            caller = Endpoint(MagicMock(), io, far, NO_CONTROLS, own_peers(io), PEER)
             chan: Chan[Any] = Chan(capacity)
             object_id = home.home.register(chan)
             proxy: _ChanProxy[Any] = _ChanProxy(caller, object_id, chan._bounded())

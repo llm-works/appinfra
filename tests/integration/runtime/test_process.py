@@ -339,6 +339,7 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
         lg=MagicMock(),
         io=MagicMock(),  # no link is made
         relay=MagicMock(),  # no record comes
+        peers=MagicMock(),  # no link is made
         answer=MagicMock(),  # no ask comes
         spawner=MagicMock(),  # no child starts
         config=ProcessConfig(),
@@ -622,7 +623,7 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                controls_module.Linked(far, MagicMock(), child_log, 0),
+                controls_module.Linked(far, MagicMock(), child_log, 0, 1),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
@@ -714,7 +715,7 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io, log, child_log:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            linked = controls_module.Linked(far, MagicMock(), child_log, 0)
+            linked = controls_module.Linked(far, MagicMock(), child_log, 0, 1)
             controls_module.open_child(linked)
             try:
                 controls_module.ask("spawn", None, answers.put)

@@ -10,7 +10,16 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 from appinfra.runtime.chan.io import IO
+from appinfra.runtime.chan.peers import MAIN, Peers
 from appinfra.runtime.chan.waiter import serving_io
+
+# The peer an endpoint a test opens is linked to: no process of the test's
+PEER = 1
+
+
+def own_peers(io: IO) -> Peers:
+    """The links of a process of its own, for one endpoint a test opens."""
+    return Peers(io, MAIN)
 
 
 class NoControls:

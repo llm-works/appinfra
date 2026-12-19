@@ -1062,8 +1062,20 @@ result = reply.recv(timeout=5.0)
 - a value sent from another process that does not unpickle in the home raises at its sender, and
   is logged as an error in the home
 - a proxy can be handed on to a third process: a `Chan` made in one child and used in another.
-  Its calls go through the main process, which unpickles each value and pickles it again, so
-  the value's classes must be importable there too
+  Its calls go to its home over a link of the two children, which the main process sets up the
+  first time one of them needs it and records; it carries none of their traffic. A value
+  carrying such a Chan is handled where it arrives once the Chan's home has named it there, and
+  what follows it on the same link waits meanwhile. If the process that handed it on ends before
+  its home learns of it, the value is lost where it arrives, as one that does not unpickle there,
+  with `ChanClosedError`. A link ends with either of its processes, and is set up again for a
+  process started anew. It costs a descriptor in each of the two; a child that never uses
+  another child's Chan has none
+- a Chan's traffic goes through its home's process: one homed in the main process is served by
+  that process's I/O thread for every child that uses it. For heavy traffic between children,
+  home the Chan in one of them
+- handing on works between the processes of one runtime, the main process and the children it
+  started. A Chan of a process of another runtime, a second `Runtime` in the main process or
+  one made in a child, raises `TypeError` where it is sent
 - `Chan(n, process=False)` stays in its home: handed to a process task, the task fails with a
   `TypeError` naming `process=False`; inside a value sent to another process, it is a value
   that cannot cross, as above: a proxy's send raises that `TypeError` at the sender, and a value
@@ -1091,11 +1103,10 @@ result = reply.recv(timeout=5.0)
   | `send(v, timeout=0)` | no | yes | yes |
   | `post(v)` | no: unbounded only | no | no: the value is dropped there |
 
-  A value that does not unpickle where it arrives, in the home or in a process relaying to it, is
-  logged there as an error; one sent after the home closed is dropped without a log. A value
-  that does not pickle raises at the call, and once the link to the home has ended `post()`
-  raises `ChanClosedError`; a post racing that end is dropped instead. For a sender that must
-  know its value arrived, `send()` or `asend()`
+  A value that does not unpickle in the home is logged there as an error; one sent after the
+  home closed is dropped without a log. A value that does not pickle raises at the call, and
+  once the link to the home has ended `post()` raises `ChanClosedError`; a post racing that end
+  is dropped instead. For a sender that must know its value arrived, `send()` or `asend()`
 - limits of `post()`: as any send on an unbounded channel it has no back-pressure, so values a
   receiver does not keep up with pile up in the home's memory. A bounded channel of another
   process has no send that never waits: `send(v, timeout=0)` still waits for the home's answer,
@@ -1596,7 +1607,7 @@ to the arguments after `spawn()` is not what the task gets. The call is restored
 the task starts: one that does not restore there fails that task, and the worker serves on. The
 call goes through the scheduling process: keep it small. On a scheduler with
 `kind=TaskKind.PROCESS` they cross twice more: into the scheduler's process, and from it to the
-worker through the main process; each task is handed to it with one local round trip, so very
+worker over a link of the two; each task is handed to it with one local round trip, so very
 short tasks run at a lower rate there than on the other kinds. A task given a path, a key or a
 [`Lazy`](#lazy) loads its data in the worker; a task given the data has it copied through the one
 process every worker shares.

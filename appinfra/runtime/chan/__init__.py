@@ -10,23 +10,22 @@ both, the latest value of a state, and the stop signal their waits take."""
 #
 #   1. Correlator._lock       under it: a route's Chan
 #   2. Endpoint._lock         under it: a waiter is settled, which may take a
-#                             Latest's or a Relays' lock, and a frame posted
-#   3. Relays._lock           never held across a call to a far link
-#   4. Chan._lock, Latest._lock
+#                             Latest's lock, and a frame posted
+#   3. Chan._lock, Latest._lock
 #                             under a Chan's: its waiters are woken, which may
-#                             take 5 to 7. Several Chans' at once only in
+#                             take 4 to 6. Several Chans' at once only in
 #                             select, sorted by id()
-#   5. _Select._lock          under a Chan's, or alone
-#   6. Home._lock             after a Chan's, never before: dropped before a
+#   4. _Select._lock          under a Chan's, or alone
+#   5. Home._lock             after a Chan's, never before: dropped before a
 #                             Chan's is taken (Home._cancel(), close())
-#   7. Conn._cond             IO._lock under it
-#   8. IO._lock               last: nothing is called while it is held
+#   6. Conn._cond             IO._lock under it
+#   7. IO._lock               last: nothing is called while it is held
 #
 # Posting a frame (Endpoint._post()) takes no lock but IO's: it is safe under
 # any of the others.
 #
 # Leaves, under which no other lock is taken but IO's through a post:
-# LinkCodec._lock and _ANSWERING. A lock of chan's user that rt-io takes, in
+# LinkCodec._lock, Peers._cond and _ANSWERING. A lock of chan's user that rt-io takes, in
 # a control, a watcher or a post, must be a leaf too.
 # ThreadWaiter._lock is not a mutex: it parks its thread, and wake() releases it.
 

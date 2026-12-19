@@ -65,6 +65,7 @@ def process_task() -> Any:
         MagicMock(),
         MagicMock(),  # its rt-io: no link is made
         MagicMock(),  # its relay: no record comes
+        MagicMock(),  # its peers: no link is made
         MagicMock(),  # its asks' answer: no ask comes
         MagicMock(),  # its child's spawner: no child starts
         ProcessConfig(),

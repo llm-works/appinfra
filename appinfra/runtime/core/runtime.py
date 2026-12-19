@@ -28,6 +28,7 @@ from ...log import Logger
 from ..chan import Chan, fork
 from ..chan.io import IO
 from ..chan.link import describe
+from ..chan.peers import MAIN, Peers
 from ..chan.stop import StopSignal
 from ..chan.waiter import check_off_io, on_io
 from ..config import DEFAULT_CONFIG, Config
@@ -97,6 +98,9 @@ class Runtime(_Runtime):
             JOIN: self._ask_join,
         }
         self._handles: Handles | None = None  # set by start()
+        # The links of its processes, the children's to each other brokered
+        # here; set by start()
+        self._peers: Peers | None = None
         # Numbers each child process, for the block of its tasks' ids (ids.py)
         self._blocks = itertools.count(1)
 
@@ -127,6 +131,7 @@ class Runtime(_Runtime):
         io = IO(self._lg)
         io.start()
         self._io = io
+        self._peers = Peers(io, MAIN)
         self._handles = Handles(self._lg, io, self._end_hook, self._lose)
         # Before spawns are taken: one with SCHED is refused until the spawner is set
         self._making = self._make_spawner is not None
@@ -231,10 +236,12 @@ class Runtime(_Runtime):
             return super()._task_for(*call, spawner)
         assert self._io is not None  # started: spawn() checked it
         child = _ChildRuntime(self._config, next(self._blocks), self._sched(spawner))
+        assert self._peers is not None  # made with rt-io
         return _ProcessTask(
             self._lg,
             self._io,
             self._relay,
+            self._peers,
             self._answer_ask,
             child,
             self._config.process,

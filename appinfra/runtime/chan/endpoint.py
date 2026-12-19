@@ -16,9 +16,12 @@ import contextlib
 import functools
 import itertools
 import queue
+import socket
 import threading
+from collections import deque
 from collections.abc import Callable
-from typing import Any, Protocol
+from dataclasses import dataclass
+from typing import Any, Protocol, cast
 
 from ...log import Logger
 from .codec import LinkCodec
@@ -26,19 +29,26 @@ from .errors import ClosedError, StoppedError
 from .home import Home
 from .io import IO, Conn
 from .link import (
+    LINKING,
+    Await,
     Call,
     Cancel,
     Control,
     Frame,
+    Hand,
+    Homed,
     LinkEnd,
+    PeerEnd,
     Release,
     Result,
     Return,
+    Token,
     describe,
     pack,
     posted,
     unpack,
 )
+from .peers import Link, Peers
 from .pending import Decoded, Pending
 from .waiter import (
     LoopWaiter,
@@ -65,39 +75,116 @@ class Controls(Protocol):
         """The link ended: the other side's frames handled, or this side closed."""
 
 
+@dataclass(frozen=True, slots=True)
+class _WithEnd:
+    """A PeerEnd to post, the descriptor of *end* attached."""
+
+    frame: PeerEnd
+    end: socket.socket
+
+
+# What an endpoint's outbox holds: a frame, a frame with a descriptor, or the
+# Event of a flush()
+_Out = Frame | _WithEnd | threading.Event
+
+
+class _PeerControls:
+    """The controls of a link between two children: no frame of its own."""
+
+    def control(self, frame: object) -> None:
+        """Refuse *frame*: a link between children carries no control frame."""
+        raise TypeError(f"no control frame on a peer link: {type(frame).__name__}")
+
+    def link_ended(self) -> None:
+        """Nothing: Peers forgets the link as its endpoint ends."""
+
+
 class Endpoint:
     """This process's end of one link: the Home of the objects it hands
     across, and the calls on objects homed on the other side."""
 
-    def __init__(self, lg: Logger, io: IO, end: LinkEnd, controls: Controls) -> None:
-        """Open *end* on *io*; ClosedError, and *end* closed, if *io* is stopped."""
-        self._lg = lg
-        self._io = io
-        self._controls = controls
+    def __init__(
+        self,
+        lg: Logger,
+        io: IO,
+        end: LinkEnd,
+        controls: Controls,
+        peers: Peers,
+        peer: int,
+        *,
+        fds: bool = False,
+    ) -> None:
+        """Open *end* on *io*, the link of this process (of *peers*) to process
+        *peer*; ClosedError, and *end* closed, if *io* is stopped. With *fds*,
+        it takes the descriptors main attaches (PeerEnd): a child's link to it."""
+        self._lg, self._io, self._controls = lg, io, controls
+        self.peers, self.peer = peers, peer
         # Every frame this side sends, the home's Results too, in the order
         # posted, and the Event of each flush() among them. Never blocks, and
         # put() is safe from a finalizer at any point (a proxy's Release)
-        self._outbox: queue.SimpleQueue[Frame | threading.Event] = queue.SimpleQueue()
+        self._outbox: queue.SimpleQueue[_Out] = queue.SimpleQueue()
+        # rt-io's: the frames held behind an Await, until its tokens are named;
+        # None while none are. The link's end, once it came while held; and
+        # _send() encoding a Result
+        self._held: deque[Frame] | None = None
+        self._ended_held = self._in_send = False
         # A drain of the outbox is queued on rt-io, and rt-io is in one; read
         # and set without a lock (_post() takes none): see _post(), _write()
         self._draining = self._sending = False
         self._codec = LinkCodec(self)  # Chans in payloads as references
         self.home = Home(self._lg, io, self._answer, self._codec)
         # Guards _pending, _flushes and _closed. Held as a waiter is settled,
-        # which may take a lock of its own (a Latest's, a Relays'), never as
+        # which may take a lock of its own (a Latest's), never as
         # one is held
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
         self._pending: dict[int, Pending] = {}
         self._flushes: set[threading.Event] = set()  # flush() calls waiting
-        self._closed = False
-        # Set once this side ended: a frame posted or queued later goes nowhere
-        self._ended = False
+        # Closed; and ended, set once this side ended: a frame posted or
+        # queued later goes nowhere
+        self._closed = self._ended = False
+        self._conn = self._open(end, fds)
+        peers.add(self)
+
+    def _open(self, end: LinkEnd, fds: bool) -> Conn:
+        """Serve *end* on rt-io; the home closed if it cannot be."""
         try:
-            self._conn = end.open(io, self._on_frame, self._on_close)
+            return end.open(self._io, self._on_frame, self._on_close, fds=fds)
         except BaseException:
             self.home.close()
             raise
+
+    def hand(self, object_id: int, to: int, token: Token) -> None:
+        """Tell the home of *object_id* it was handed to process *to* as *token*."""
+        self._post(Hand(object_id, to, token))
+
+    def awaiting(self, tokens: tuple[tuple[int, Token], ...]) -> None:
+        """The frame about to go out carries *tokens*: an Await ahead of it."""
+        if self._in_send:  # on rt-io, the Result encoded is sent next
+            with contextlib.suppress(ClosedError):
+                self._conn.send(pack(Await(tokens)))
+        else:
+            self._post(Await(tokens))
+
+    def send_linking(self, frame: Frame) -> None:
+        """Post *frame*, of link.LINKING; never waits."""
+        self._post(frame)
+
+    def send_end(self, frame: PeerEnd, end: socket.socket) -> None:
+        """Post *frame* with *end*'s descriptor; *end* stays open until the
+        other side has it (Joined)."""
+        self._post(_WithEnd(frame, end))
+
+    @on_io
+    def open_peer(self, peer: int) -> Link:
+        """rt-io: the link to *peer* whose end came with the PeerEnd just read."""
+        end = LinkEnd.of(socket.socket(fileno=self._conn.take_fd()))
+        return Endpoint(self._lg, self._io, end, _PeerControls(), self.peers, peer)
+
+    @on_io
+    def drop_fd(self) -> None:
+        """rt-io: close the descriptor that came with the PeerEnd just read."""
+        socket.socket(fileno=self._conn.take_fd()).close()
 
     def proxy(self, object_id: int, bounded: bool) -> Any:
         """The proxy of *object_id*, homed on the other side: one per object,
@@ -395,7 +482,7 @@ class Endpoint:
         if not posted(result.call_id):
             self._post(result)
 
-    def _post(self, frame: Frame | threading.Event) -> None:
+    def _post(self, frame: _Out) -> None:
         """Queue *frame*, or a flush()'s Event, for rt-io; never waits, never
         raises, takes no lock."""
         if self._ended:
@@ -428,31 +515,79 @@ class Endpoint:
             self._sending = False
 
     @on_io
-    def _send(self, frame: Frame) -> None:
+    def _send(self, frame: Frame | _WithEnd) -> None:
         """rt-io: put *frame* on the link; dropped if the link is gone."""
+        if isinstance(frame, _WithEnd):
+            with contextlib.suppress(ClosedError):
+                self._conn.send(pack(frame.frame), fd=frame.end.fileno())
+            return
         if isinstance(frame, Result):
-            frame = self.home.ready(frame)
+            self._in_send = True  # an Await its encoding needs goes first
+            try:
+                frame = self.home.ready(frame)
+            finally:
+                self._in_send = False
         with contextlib.suppress(ClosedError):
             self._conn.send(pack(frame))
 
     @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
-        """rt-io: route a frame to its caller, the controls, or the home;
-        TypeError, which rt-io logs, for one of no link frame type."""
+        """rt-io: route a frame to Peers, its caller, the controls, or the
+        home; held behind an Await until its tokens are named. TypeError,
+        which rt-io logs, for one of no link frame type."""
         self._conn = conn
         frame = unpack(payload)
+        if isinstance(frame, LINKING):  # never held: a held link may wait on it
+            self.peers.handle(self, frame)
+        elif self._held is not None:
+            self._held.append(frame)
+        else:
+            self._handle(frame)
+
+    @on_io
+    def _handle(self, frame: Frame) -> None:
+        """rt-io: act on *frame*, in its order on the link."""
         if isinstance(frame, Result):
             self._settle(frame)
         elif isinstance(frame, Control):
             self._controls.control(frame.frame)
-        else:
-            self.home.handle(frame)
+        elif isinstance(frame, Await):
+            if not self.peers.ready(self, frame):
+                self._held = deque()
+        else:  # _on_frame() took those of LINKING
+            self.home.handle(cast(Homed, frame))
+
+    @on_io
+    def resume(self) -> None:
+        """rt-io: the tokens of the Await held at are named: handle the frames
+        held behind it, until another Await holds the rest."""
+        held, self._held = self._held, None
+        while held:
+            frame = held.popleft()
+            self._io._guarded(functools.partial(self._handle, frame))
+            if self._held is not None:  # another Await
+                self._held.extend(held)
+                return
+        if self._ended_held:
+            self._ended_held = False
+            self._link_end()
 
     @on_io
     def _on_close(self, conn: Conn) -> None:
-        """rt-io: the link ended: close this side and tell its controls."""
+        """rt-io: the link ended: once the frames held are handled, close
+        this side and tell its controls."""
         self._conn = conn
+        if self._held is not None:
+            self._ended_held = True
+            # What it handed may never be named: its homes say once they know
+            self.peers.sender_gone(self.peer)
+        else:
+            self._link_end()
+
+    def _link_end(self) -> None:
+        """rt-io: close this side, and tell Peers and the controls."""
         self._end()
+        self.peers.ended(self)
         self._controls.link_ended()
 
 

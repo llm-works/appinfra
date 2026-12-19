@@ -108,6 +108,7 @@ class Run:
             lg=MagicMock(),
             io=MagicMock(),
             relay=MagicMock(),
+            peers=MagicMock(),
             answer=MagicMock(),
             spawner=MagicMock(),
             config=ProcessConfig(),

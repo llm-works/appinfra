@@ -153,7 +153,7 @@ class Run:
         end = MagicMock()
         end.open.return_value = self.conn
         self.controls = MagicMock(wraps=NO_CONTROLS)
-        self.endpoint = Endpoint(MagicMock(), io, end, self.controls)
+        self.endpoint = Endpoint(MagicMock(), io, end, self.controls, MagicMock(), 1)
         self.waiter = Counted()
         self.pending = self.endpoint._start(5, "recv", (), None, self.waiter)
         self.outcome: object = None

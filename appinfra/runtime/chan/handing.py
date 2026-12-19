@@ -12,7 +12,9 @@ from collections.abc import Iterator
 from typing import Any, Protocol
 
 from .chan import Chan, _starting
+from .codec import arrived
 from .endpoint import Endpoint
+from .link import Token
 from .proxy import _ChanProxy
 
 
@@ -37,8 +39,13 @@ def handing(endpoint: Endpoint, opener: Opener) -> Iterator[None]:
 
 
 def _reference(endpoint: Endpoint, opener: Opener, chan: Chan[Any]) -> tuple[Any, ...]:
-    """The reduction of *chan* for the child. A proxy, of another link,
-    crosses as a Chan homed here, its calls relayed (relay.py)."""
+    """The reduction of *chan* for the child. A proxy, of another link, is
+    handed to the child by its home, over a link of the two (peers.py)."""
+    if isinstance(chan, _ChanProxy):
+        far = chan._endpoint
+        token = endpoint.peers.token()
+        far.hand(chan._object_id, endpoint.peer, token)
+        return (_arrived_far, (far.peer, token, opener))
     return (_arrived, (endpoint.home.register(chan), chan._bounded(), opener))
 
 
@@ -47,3 +54,9 @@ def _arrived(object_id: int, bounded: bool, opener: Opener) -> _ChanProxy[Any]:
     a Chan with a capacity if *bounded*."""
     proxy: _ChanProxy[Any] = opener.endpoint().proxy(object_id, bounded)
     return proxy
+
+
+def _arrived_far(home: int, token: Token, opener: Opener) -> Chan[Any]:
+    """In the child: the proxy of the Chan *home* names as *token*, on the
+    child's link to it; waits for the naming."""
+    return arrived(opener.endpoint().peers, home, token)

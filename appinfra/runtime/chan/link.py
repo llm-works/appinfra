@@ -85,9 +85,87 @@ class Control:
     frame: object
 
 
-# The frames a home handles, and every frame of a link
+# A Chan handed to a third process, until its home names it on a link to that
+# process: the process that handed it, and its count there
+Token = tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class Hand:
+    """Handing side -> home: hand *object_id* of this link to process *to*,
+    named *token* there."""
+
+    object_id: int
+    to: int
+    token: Token
+
+
+@dataclass(frozen=True, slots=True)
+class Handed:
+    """Home -> the process a Chan was handed to: *token* is *object_id* on
+    this link; or *error* says why there is none."""
+
+    token: Token
+    object_id: int = 0
+    bounded: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Await:
+    """Handing side -> the process it hands to: the frames after this one
+    carry *tokens*, (home, token) each: hold them until each is Handed."""
+
+    tokens: tuple[tuple[int, Token], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Expect:
+    """Receiver -> home: the link from the process that handed *tokens* has
+    ended with them not named here. Answered with a Handed of each: named,
+    or GONE once the home has read the last frame of that process."""
+
+    tokens: tuple[Token, ...]
+
+
+# The error of a Handed whose Hand never came: its sender ended first
+GONE = "the process that handed it has gone"
+
+
+@dataclass(frozen=True, slots=True)
+class Want:
+    """Child -> main: a link to process *peer*, please."""
+
+    peer: int
+
+
+@dataclass(frozen=True, slots=True)
+class PeerEnd:
+    """Main -> child: an end of a link to process *peer*, the descriptor
+    attached to the frame."""
+
+    peer: int
+
+
+@dataclass(frozen=True, slots=True)
+class NoPeer:
+    """Main -> child: there is no process *peer* to link to."""
+
+    peer: int
+
+
+@dataclass(frozen=True, slots=True)
+class Joined:
+    """Child -> main: the end of the link to *peer* is open here."""
+
+    peer: int
+
+
+# The frames a home handles, the frames that set links up and hand Chans to a
+# third process (handled as they come, never held), and every frame of a link
 Homed = Call | Cancel | Return | Release
-Frame = Homed | Result | Control
+Linking = Hand | Handed | Expect | Want | PeerEnd | NoPeer | Joined
+Frame = Homed | Result | Control | Await | Linking
 
 
 def posted(call_id: int) -> bool:
@@ -104,7 +182,16 @@ _TYPES: tuple[type[Frame], ...] = (
     Return,
     Release,
     Control,
+    Hand,
+    Handed,
+    Await,
+    Want,
+    PeerEnd,
+    NoPeer,
+    Joined,
+    Expect,
 )
+LINKING = (Hand, Handed, Expect, Want, PeerEnd, NoPeer, Joined)
 _TAGS = {kind: tag for tag, kind in enumerate(_TYPES)}
 
 
@@ -182,11 +269,20 @@ class LinkEnd:
         end._sock = sock
         return end
 
-    def open(self, io: IO, on_frame: OnFrame, on_close: OnClose) -> Conn:
-        """Serve this end on *io*: frames to *on_frame*, its end to *on_close*."""
+    @classmethod
+    def of(cls, sock: socket.socket) -> Self:
+        """The end over *sock*, an end of a socket pair another process holds
+        the other end of: handed over a link (PeerEnd)."""
+        return cls._of(sock)
+
+    def open(
+        self, io: IO, on_frame: OnFrame, on_close: OnClose, *, fds: bool = False
+    ) -> Conn:
+        """Serve this end on *io*: frames to *on_frame*, its end to *on_close*;
+        with *fds*, the descriptors attached to frames kept for take_fd()."""
         sock = self._claim()
         try:
-            return io.open(sock, on_frame, on_close)
+            return io.open(sock, on_frame, on_close, fds=fds)
         except BaseException:
             sock.close()  # the other side sees the link end
             raise
