@@ -600,6 +600,13 @@ class Endpoint:
         else:
             self._link_end()
 
+    @on_io
+    def end_held(self) -> None:
+        """rt-io, as it ends: the link ended with frames held, which never
+        resume now: drop them, and end the link."""
+        self._held, self._ended_held = None, False
+        self._link_end()
+
     def _link_end(self) -> None:
         """rt-io: close this side, and tell Peers and the controls."""
         self._end()

@@ -43,10 +43,6 @@ def framed(payload: bytes) -> bytes:
 # The largest payload a frame carries: a longer length read is taken for a
 # corrupt stream, and the connection is closed
 MAX_FRAME = 1 << 30
-# Bytes queued on a connection past which a sender off the thread waits, and
-# the level they must fall to before it goes on
-HIGH_WATER = 4 << 20
-LOW_WATER = HIGH_WATER // 2
 # Socket buffers asked of the kernel, which may cap them: macOS gives an
 # AF_UNIX stream 8 KiB by default
 _BUFFER = 1 << 20
@@ -133,6 +129,24 @@ class Watch:
     on_shut: Callable[[], None]
 
 
+@dataclass(eq=False)
+class _Waited:
+    """A call another thread waits for, from call_and_wait(): *done* is set
+    once it has run (*ran*), or as the thread ends with it never run."""
+
+    fn: Callable[[], None]
+    done: threading.Event = field(default_factory=threading.Event)
+    ran: bool = False
+
+    def run(self) -> None:
+        """Thread: run the call, and end its wait."""
+        try:
+            self.fn()
+        finally:
+            self.ran = True
+            self.done.set()
+
+
 class IO:
     """An I/O thread: its connections, watches, timers and handed-in
     callbacks. start() it before use."""
@@ -142,11 +156,9 @@ class IO:
         on *lg*."""
         self._lg = lg
         self.name = name
-        self._selector = selectors.DefaultSelector()
-        self._wake_r, self._wake_w = _wake_pair()
+        self._selector, self._wake_r, self._wake_w = _woken_selector()
         # The buffer every read on the thread goes into: one made per read is slow
         self._read_buffer = memoryview(bytearray(_CHUNK))
-        self._selector.register(self._wake_r, selectors.EVENT_READ, None)
         self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._timers: list[Timer] = []  # a heap; the thread's only
         self._compact_at = _COMPACT_MIN  # the heap's size to rebuild it at
@@ -157,7 +169,7 @@ class IO:
         self._unwritten: list[Conn] = []
         self._stopping = False  # the thread's: leave the loop this round
         self._hot, self._hot_until = False, 0.0  # polling, and until when: _HOT
-        self._ended = False  # the thread has ended: call_soon() drops
+        self._ended = False  # ending or ended: call_soon() drops, at_end() refuses
         # Set by stop() under _lock, which open() takes too: a connection
         # opened before it queues its registration ahead of _stop, so the
         # thread serves it and _shut() closes it; one after it is refused
@@ -168,6 +180,9 @@ class IO:
         self._pending: set[Conn] = set()
         self._pending_watches: set[Watch] = set()
         self._watches: set[Watch] = set()  # the thread's only
+        # Under _lock: the calls waited for, whose waits end with the thread
+        self._waited: set[_Waited] = set()
+        self._at_end: list[Callable[[], None]] = []  # under _lock: at_end()'s
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
@@ -181,13 +196,16 @@ class IO:
                 end.close()
             raise
 
-    def stop(self, timeout: float = 5.0) -> None:
-        """End the thread, closing every connection; wait *timeout* seconds at most."""
+    def stop(self, timeout: float = 5.0) -> bool:
+        """End the thread, closing every connection; wait *timeout* seconds at
+        most. True if it has ended; False if it still runs, or on the thread."""
         with self._lock:
             self._stopped = True
             self.call_soon(self._stop)
-        if not self.on_thread():
-            self._thread.join(timeout)
+        if self.on_thread():
+            return False
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     def on_thread(self) -> bool:
         """True if the caller runs on the thread."""
@@ -211,6 +229,33 @@ class IO:
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
             self._wake_w.send(b"\0")
+
+    def at_end(self, fn: Callable[[], None]) -> bool:
+        """Run *fn* on the thread as it ends, once every connection's on_close
+        and every watch's on_shut has run; False, never run, once its at_end
+        callbacks have begun."""
+        with self._lock:
+            if self._ended:
+                return False
+            self._at_end.append(fn)
+            return True
+
+    def call_and_wait(self, fn: Callable[[], None]) -> bool:
+        """Run *fn* on the thread, from another, and wait until it has run;
+        False, *fn* never run, if the thread ends first. RuntimeError on the
+        thread."""
+        if self.on_thread():
+            raise RuntimeError("call_and_wait() would wait on the IO thread")
+        waited = _Waited(fn)
+        with self._lock:
+            if self._ended:
+                return False
+            self._waited.add(waited)
+        self.call_soon(waited.run)
+        waited.done.wait()
+        with self._lock:
+            self._waited.discard(waited)
+        return waited.ran
 
     def call_at(self, when: float, fn: Callable[[], None]) -> Timer:
         """Run *fn* on the thread once time.monotonic() reaches *when*."""
@@ -400,23 +445,57 @@ class IO:
                 return
 
     def _shut(self) -> None:
-        """Thread, at its end: close every connection and shut every watch."""
+        """Thread, at its end: close every connection and shut every watch;
+        release what waits on it, though a callback raises SystemExit."""
+        try:
+            self._end_all()
+        finally:
+            self._release()
+
+    def _end_all(self) -> None:
+        """Thread, at its end: run every on_close, on_shut and at_end; the
+        first SystemExit among them is raised once all have run."""
+        raised: list[BaseException] = []
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
             watches, self._pending_watches = self._pending_watches, set()
         # Outside the lock: on_close runs here. A pending one is not in _conns,
         # so _finish() does not unregister it
-        for conn in [*self._conns, *pending]:
-            conn._lost()
+        self._run_each([c._lost for c in [*self._conns, *pending]], raised)
         # After the connections: a watch's owner sees its link end first
-        for watch in [*self._watches, *watches]:
-            self.guarded(watch.on_shut)
+        self._run_each([w.on_shut for w in [*self._watches, *watches]], raised)
         self._watches.clear()
         self._timers.clear()
-        # After every on_close: what they handed in is released with the rest
-        self._ended = True
+        # After every on_close: what they handed in is released with the rest.
+        # With the list taken: an at_end() after it is refused, not left unrun
+        with self._lock:
+            at_end, self._at_end = self._at_end, []
+            self._ended = True
+        self._run_each(at_end, raised)
+        if raised:
+            raise raised[0]
+
+    def _run_each(
+        self, fns: list[Callable[[], None]], raised: list[BaseException]
+    ) -> None:
+        """Thread: run each of *fns*, guarded; one past guarded(), as a
+        SystemExit, is kept in *raised*, and the rest still run."""
+        for fn in fns:
+            try:
+                self.guarded(fn)
+            except BaseException as e:
+                raised.append(e)
+
+    def _release(self) -> None:
+        """Thread, at its very end: drop the calls and waits left, close the rest."""
+        # A call_and_wait() reads _ended under the lock: none is added after
+        with self._lock:
+            self._ended = True  # if a callback raised before it was set
+            waited, self._waited = self._waited, set()
         self._drain_calls()
+        for call in waited:  # never run: dropped with the rest
+            call.done.set()
         self._selector.close()
         for end in (self._wake_r, self._wake_w):
             end.close()
@@ -443,8 +522,8 @@ class Conn:
         tune(sock, buffer)
         self._io, self._lg, self._sock = io, lg, sock
         self._on_frame, self._on_close = on_frame, on_close
-        # Guards _state, _buffered, _written, _flushing and _writing; senders
-        # wait on it for room, flush() for its bytes
+        # Guards _state, _buffered, _written, _flushing and _writing; flush()
+        # waits on it for its bytes
         self._cond = threading.Condition()
         self._state = _OPEN
         self._out: deque[memoryview] = (
@@ -466,8 +545,9 @@ class Conn:
         self._fds_out: deque[tuple[memoryview, int]] = deque()
 
     def send(self, payload: bytes, fd: int | None = None) -> None:
-        """Queue a frame of *payload*, waiting off the thread while HIGH_WATER
-        bytes are queued; ClosedError if the connection is closing or closed.
+        """Queue a frame of *payload*, never waiting; ClosedError if the
+        connection is closing or closed. Called on the thread in production:
+        a sender off it, as tests are, has its frames queued without bound.
         *fd* goes with it, to the reader's take_fd(): the caller keeps it
         open until the reader has it."""
         size = len(payload)
@@ -490,9 +570,6 @@ class Conn:
                     self._io._unwritten.append(self)
                 else:
                     self._io.call_soon(self._want_write)
-            if not on_thread and self._buffered > HIGH_WATER:
-                while self._buffered > LOW_WATER and self._state is _OPEN:
-                    self._cond.wait()
 
     def send_now(self, payload: bytes) -> bool:
         """Write a frame of *payload* from the caller's thread, with no hand
@@ -661,7 +738,7 @@ class Conn:
         with self._cond:
             self._buffered -= written
             self._written += written
-            if self._buffered <= LOW_WATER or (written and self._flushing):
+            if written and self._flushing:
                 self._cond.notify_all()
             idle = not self._out
             if idle:
@@ -705,12 +782,15 @@ class Conn:
         self._io.guarded(lambda: self._on_close(self))
 
 
-def _wake_pair() -> tuple[socket.socket, socket.socket]:
-    """The sockets a thread is woken by, read and write end, non-blocking."""
-    ends = socket.socketpair()
-    for end in ends:
+def _woken_selector() -> tuple[selectors.BaseSelector, socket.socket, socket.socket]:
+    """A thread's selector, and the sockets it is woken by, read and write
+    end, non-blocking: the read end registered with no data."""
+    selector = selectors.DefaultSelector()
+    wake_r, wake_w = socket.socketpair()
+    for end in (wake_r, wake_w):
         end.setblocking(False)
-    return ends
+    selector.register(wake_r, selectors.EVENT_READ, None)
+    return selector, wake_r, wake_w
 
 
 def tune(sock: socket.socket, buffer: int) -> None:

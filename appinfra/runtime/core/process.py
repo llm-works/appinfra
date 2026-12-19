@@ -307,6 +307,8 @@ class _ProcessTask(_Task):
             raise
         crossing.handed()
         self._publish(process)
+        extra = {"pid": process.pid, "task_id": self.id, "task_name": self.name}
+        self._lg.debug("child started", extra=extra)
         try:
             self._io.watch(process.sentinel, self._child_exited, self._io_ended)
         except ClosedError:  # the runtime's stop has ended rt-io

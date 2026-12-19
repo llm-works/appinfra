@@ -10,8 +10,9 @@ Main is process 0. A child that needs a link to another asks main for it
 A Chan a process holds the proxy of, handed to a third process, crosses as a
 token: the home is told (Hand) and names it on its link to that process
 (Handed); the frames that carry the token wait behind an Await until it is
-named. No call is relayed: each goes to the Chan's home over a link of its
-caller's process.
+named. A home main could not link to that process tells it so through main
+(Unnamed). No call is relayed: each goes to the Chan's home over a link of
+its caller's process.
 
 Everything but add(), link(), token(), take() and close_links() runs on
 rt-io."""
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import os
 import socket
 import threading
 from collections.abc import Callable
@@ -42,6 +44,7 @@ from .link import (
     NoPeer,
     PeerEnd,
     Token,
+    Unnamed,
     Want,
 )
 
@@ -73,6 +76,9 @@ class Side(Protocol):
     def send_linking(self, frame: Frame) -> None:
         """Post *frame*, a Linking frame or a Departed."""
 
+    def release(self, object_id: int, count: int) -> None:
+        """Release *count* handings over of *object_id*, homed on the other side."""
+
     def send_end(self, frame: PeerEnd, end: socket.socket) -> None:
         """Post *frame* with *end*'s descriptor attached."""
 
@@ -84,6 +90,9 @@ class Side(Protocol):
 
     def resume(self) -> None:
         """Handle the frames held behind an Await."""
+
+    def end_held(self) -> None:
+        """End now a link that ended with frames held: they never resume."""
 
     def flush(self) -> bool:
         """Wait until the frames posted so far are written."""
@@ -112,18 +121,18 @@ class Peers:
         self._io = io
         self.me = me
         # Main's: the making of the links between its children
-        self.broker = Broker(lg, io, self) if me == MAIN else None
-        # Guards _links, _departed, _handed, _named_on and _taking; take()
-        # waits on it. Reentrant: _resume_ready() runs under it too
+        self.broker = Broker(lg, self) if me == MAIN else None
+        # Guards _links, _departed, _handed, _named_on, _taking, _owed and
+        # _io_gone; take() waits on it. Reentrant: _resume_ready() runs under it
         self._cond = threading.Condition(threading.RLock())
         self._links: dict[int, Side] = {}
-        # Processes whose current link here closed with frames held: each
-        # Hand they sent here read, though the link has not ended yet
+        # Link closed with frames held, not ended: each Hand they sent is read
         self._departed: set[int] = set()
         self._handed: dict[Token, Handed] = {}  # named, not yet decoded
         # The link each was named on: its id is one of that link's home
         self._named_on: dict[Token, Side] = {}
         self._taking: set[Token] = set()  # take() waits for each
+        self._owed: dict[Token, int] = {}  # failed here: its home's answer may come
         self._counts = itertools.count(1)  # of tokens
         # rt-io's alone
         self._wanting: dict[int, list[OnLink]] = {}
@@ -135,6 +144,17 @@ class Peers:
         self._broker_gone = False  # a child's: its link to main has ended
         # What resumes once the link to a process has ended (Departed)
         self._after_ended: dict[int, list[Callable[[], None]]] = {}
+        # Links that ended with frames held, until they resume or rt-io ends
+        self._held_ends: set[Side] = set()
+        self._naming: dict[Token, int] = {}  # Hands not answered yet: to whom
+        self._watch_io_end()
+
+    def _watch_io_end(self) -> None:
+        """Have _io_gone set as rt-io ends, or now if it has."""
+        # False first: an end as this registers is not overwritten
+        self._io_gone = False  # rt-io has ended
+        if not self._io.at_end(self._io_ended):
+            self._io_gone = True
 
     def add(self, link: Side) -> None:
         """*link* is this process's end of its link to *link.peer*."""
@@ -157,20 +177,25 @@ class Peers:
 
         Raises:
             ClosedError: If its home has gone, or never named it.
+            OSError: If main could not link this process to its home.
         """
         with self._cond:
             if token not in self._handed and not self._io.on_thread():
                 self._taking.add(token)
                 try:
                     self._io.call_soon(lambda: self._await_taken(token, home))
-                    self._cond.wait_for(lambda: token in self._handed)
+                    # rt-io's end: the call may never have run
+                    self._cond.wait_for(lambda: token in self._handed or self._io_gone)
                 finally:
                     self._taking.discard(token)
             named = self._handed.pop(token, None)
             link = self._named_on.pop(token, None)
         if named is None or named.error is not None or link is None:
             why = "never named" if named is None else named.error
-            raise ClosedError(f"channel of process {home} not handed: {why}")
+            message = f"channel of process {home} not handed: {why}"
+            if named is not None and named.errno:  # retrying may succeed
+                raise OSError(named.errno, message)
+            raise ClosedError(message)
         return link, named
 
     def _await_taken(self, token: Token, home: int) -> None:
@@ -192,13 +217,15 @@ class Peers:
         elif isinstance(frame, PeerEnd):
             self._peer_end(link, frame.peer)
         elif isinstance(frame, NoPeer):
-            self._no_peer(frame.peer)
+            self._no_peer(frame)
         elif self.broker is None:  # a child: no frame for main's part comes
             raise TypeError(f"{type(frame).__name__} is main's: none comes to a child")
         elif isinstance(frame, Want):
             self.broker.want(link, frame.peer)
         elif isinstance(frame, Joined):
             self.broker.joined(link.peer, frame.peer)
+        elif isinstance(frame, Unnamed):
+            self.broker.unnamed(link, frame)
         else:
             assert_never(frame)  # a Linking type with no branch: mypy says which
 
@@ -241,8 +268,11 @@ class Peers:
         """At a Chan's home: name it to the process it was handed to."""
         self._expected.get(link.peer, {}).pop(frame.token, None)  # named now
         chan = link.home.exported(frame.object_id)  # kept until named
+        self._naming[frame.token] = frame.to
 
         def name(to: Side | None) -> None:
+            if self._naming.pop(frame.token, None) is None:  # answered: Unnamed
+                return
             if to is None:  # gone: nothing waits for it
                 return
             if chan is None:
@@ -258,6 +288,7 @@ class Peers:
         """rt-io: *link* ended with frames held behind its sender's Awaits:
         ask each home of the tokens it handed and are not named whether their
         Hands came (Expect)."""
+        self._held_ends.add(link)  # until ended(), or rt-io's end
         sender = link.peer
         with self._cond:
             current = self._links.get(sender) is link
@@ -291,10 +322,13 @@ class Peers:
     def _named(self, link: Side, frame: Handed) -> None:
         """A Chan handed here is named on *link*: resume what waits for it."""
         with self._cond:
-            if frame.error == GONE and (
-                frame.token in self._handed or not self._awaited(frame.token)
-            ):
-                return  # named before the answer to its Expect: kept, or taken
+            owed = self._owed.pop(frame.token, None) is not None  # failed here
+            if owed or frame.token in self._handed:  # the first answer stands
+                if frame.error is None:  # no proxy takes this handing over
+                    link.release(frame.object_id, 1)
+                return
+            if frame.error == GONE and not self._awaited(frame.token):
+                return  # named before the answer to its Expect, and taken
             self._handed[frame.token] = frame
             if frame.error is None:
                 self._named_on[frame.token] = link
@@ -302,14 +336,20 @@ class Peers:
             # Under the lock: a take() woken by it pops the token once it is free
             self._resume_ready()
 
-    def fail(self, home: int) -> None:
-        """rt-io: there is no link to *home*: its tokens not named fail."""
-        error = f"process {home} has gone"
+    def fail(self, home: int, code: int = 0) -> None:
+        """rt-io: there is no link to *home*: its tokens not named fail; with
+        errno *code* if main could not make one, as gone if not."""
+        if code:
+            error = f"main could not link to process {home}: {os.strerror(code)}"
+        else:
+            error = f"process {home} has gone"
         with self._cond:
             for waiting in self._awaiting:
                 for t, h in waiting.homes.items():
                     if h == home and t not in self._handed:
-                        self._handed[t] = Handed(t, error=error)
+                        self._handed[t] = Handed(t, error=error, errno=code)
+                        if code:  # its home lives: its answer may come yet
+                            self._owed[t] = home
             self._cond.notify_all()
             self._resume_ready()  # under the lock, as _named()'s
 
@@ -343,11 +383,24 @@ class Peers:
         if failed is not None:
             raise failed  # rt-io logs it
 
-    def _no_peer(self, peer: int) -> None:
-        """In a child: there is no process *peer*."""
-        for then in self._wanting.pop(peer, []):
+    def _no_peer(self, frame: NoPeer) -> None:
+        """In a child: there is no link to process *frame.peer*."""
+        # First: the waits below would fail its tokens as gone, not with why
+        self.fail(frame.peer, frame.errno)
+        if frame.errno:  # it lives on: its tokens named here are owed an answer
+            self._unnamed(frame.peer, frame.errno)
+        for then in self._wanting.pop(frame.peer, []):
             then(None)
-        self.fail(peer)
+
+    def _unnamed(self, to: int, code: int) -> None:
+        """rt-io: main could not link this process to *to*, errno *code*: tell
+        *to*, through main, of each Chan not named to it for that."""
+        with self._cond:
+            main = self._links.get(MAIN)
+        for token in [t for t, at in self._naming.items() if at == to]:
+            del self._naming[token]
+            if main is not None:
+                main.send_linking(Unnamed(to, token, code))
 
     def after_ended(self, peer: int, then: Callable[[], None]) -> bool:
         """rt-io: call *then* soon once the link to *peer* has ended; False,
@@ -360,6 +413,7 @@ class Peers:
 
     def ended(self, link: Side) -> None:
         """rt-io: *link* has ended."""
+        self._held_ends.discard(link)
         peer = link.peer
         with self._cond:
             replaced = self._links.get(peer) is not link
@@ -370,6 +424,8 @@ class Peers:
             self.broker.departed(peer)  # ahead of all main sends of its end
         with self._cond:
             del self._links[peer]
+            for token in [t for t, home in self._owed.items() if home == peer]:
+                del self._owed[token]  # gone: it names nothing more
         for resume in self._after_ended.pop(peer, []):
             self._io.call_soon(resume)
         if self.broker is not None:
@@ -383,6 +439,15 @@ class Peers:
         self._answer_gone(peer)
         self._forget_asker(link)
         self.fail(peer)
+
+    def _io_ended(self) -> None:
+        """rt-io, as it ends: each link that ended with frames held ends now,
+        and a take() waiting returns."""
+        with self._cond:  # first: an end below that raises skips nothing else
+            self._io_gone = True
+            self._cond.notify_all()
+        for link in list(self._held_ends):
+            self._io.guarded(link.end_held)
 
     def _forget_asker(self, link: Side) -> None:
         """rt-io: *link* has ended: the Expects it asked are answered no more."""
@@ -408,14 +473,12 @@ class Peers:
     def close_links(self) -> None:
         """In a child, off rt-io, as it exits: close each link to another
         child once the frames posted on it so far are written."""
-        closing = threading.Event()
 
         def close() -> None:
             self._closing = True
-            closing.set()
 
-        self._io.call_soon(close)
-        closing.wait()
+        # Not run: rt-io has ended, closing every link
+        self._io.call_and_wait(close)
         with self._cond:
             links = [link for peer, link in self._links.items() if peer != MAIN]
         for link in links:

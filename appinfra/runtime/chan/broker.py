@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Main's part in the links between its children: it makes the link a child
-asks for (Want).
+asks for (Want), and tells a child of a naming another could not send it for
+want of one (Unnamed).
 
 Main makes a socket pair and hands each child its end over the link it has
 to it (PeerEnd, the descriptor attached), and closes its copy of an end once
@@ -14,21 +15,17 @@ Everything but links() runs on rt-io."""
 
 from __future__ import annotations
 
-import functools
+import errno
+import os
 import socket
 import threading
-import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from ...log import Logger
-from .io import IO
-from .link import Departed, Frame, NoPeer, PeerEnd
+from .link import Departed, Frame, Handed, NoPeer, PeerEnd, Unnamed
 
 MAIN = 0  # the id of the main process, the broker
-# A pair main could not make (out of descriptors) is asked for again, first
-# after this many seconds, then twice as long each time, to the most
-_RETRY_FIRST, _RETRY_MAX = 0.01, 1.0
 
 
 class Child(Protocol):
@@ -62,16 +59,13 @@ class _Pair:
 class Broker:
     """Main's making of the links between its children."""
 
-    def __init__(self, lg: Logger, io: IO, children: Children) -> None:
-        """The broker of the links between *children*, on *io*."""
-        self._lg, self._io = lg, io
+    def __init__(self, lg: Logger, children: Children) -> None:
+        """The broker of the links between *children*."""
+        self._lg = lg
         self._children = children
         self._lock = threading.Lock()  # guards _linked, which links() reads
         self._linked: set[frozenset[int]] = set()  # both ends taken
         self._pairs: dict[frozenset[int], _Pair] = {}  # being made
-        # Asks no pair could be made for, by asker and peer: how often, each
-        # asked again later
-        self._retrying: dict[tuple[int, int], int] = {}
 
     def links(self) -> set[frozenset[int]]:
         """The pairs of children linked to each other."""
@@ -83,7 +77,6 @@ class Broker:
         asker = link.peer
         target = self._children.link(peer)
         if target is None or peer in (asker, MAIN):
-            self._retrying.pop((asker, peer), None)
             link.send_linking(NoPeer(peer))
             return
         key = frozenset((asker, peer))
@@ -93,42 +86,27 @@ class Broker:
         # None yet, or one that ended at the asker: a new one
         try:
             near, far = socket.socketpair()
-        except OSError as e:  # out of descriptors: NoPeer would say it has gone
-            self._retry_later(link, peer, e)
+        except OSError as e:  # out of descriptors: no link, and no retry
+            self._lg.warning(
+                "link not made", extra={"exception": e, "asker": asker, "peer": peer}
+            )
+            # The asker tells the other of each naming it drops (Unnamed)
+            link.send_linking(NoPeer(peer, e.errno or errno.EIO))
             return
-        self._retrying.pop((asker, peer), None)
         self._pairs[key] = _Pair({asker: near, peer: far})
         with self._lock:
             self._linked.discard(key)
         link.send_end(PeerEnd(peer), near)
         target.send_end(PeerEnd(asker), far)
 
-    def _retry_later(self, link: Child, peer: int, e: OSError) -> None:
-        """rt-io: no pair could be made for *link*'s ask: ask again, later
-        each time, while it waits."""
-        key = (link.peer, peer)
-        failed = self._retrying.get(key, 0)
-        if not failed:
-            self._lg.warning(
-                "link not made: asked again",
-                extra={"exception": e, "asker": link.peer, "peer": peer},
-            )
-        self._retrying[key] = failed + 1
-        delay = min(_RETRY_FIRST * 2 ** min(failed, 32), _RETRY_MAX)
-        self._io.call_at(
-            time.monotonic() + delay, functools.partial(self._retry, link, peer)
-        )
-
-    def _retry(self, link: Child, peer: int) -> None:
-        """rt-io: *link*'s ask again, unless its link ended or the pair was
-        made meanwhile (by the other's ask)."""
-        key = frozenset((link.peer, peer))
-        with self._lock:
-            made = key in self._linked or key in self._pairs
-        if made or self._children.link(link.peer) is not link:
-            self._retrying.pop((link.peer, peer), None)
+    def unnamed(self, link: Child, frame: Unnamed) -> None:
+        """rt-io: child *link.peer* could not name *frame.token* to *frame.to*:
+        tell *frame.to*, unless it has gone."""
+        target = self._children.link(frame.to)
+        if target is None:  # gone: nothing waits for it
             return
-        self.want(link, peer)
+        why = f"main could not link to process {link.peer}: {os.strerror(frame.errno)}"
+        target.send_linking(Handed(frame.token, error=why, errno=frame.errno))
 
     def joined(self, child: int, peer: int) -> None:
         """rt-io: *child* has its end of the link to *peer*: close main's copy."""

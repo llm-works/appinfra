@@ -83,7 +83,7 @@ class FanOutApp(App):
         elapsed = time.monotonic() - start
         cpu = args.tasks * args.seconds
         self.lg.info(
-            "done",
+            "tasks finished",
             extra={
                 "here": os.getpid(),
                 "spawner": spawner,

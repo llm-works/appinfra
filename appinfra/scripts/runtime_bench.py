@@ -230,7 +230,7 @@ class Bench(App):
         results = _run_jobs(self.lg, jobs, a.cores)
         if results is None:
             return 1
-        self.lg.info("done")
+        self.lg.info("jobs finished")
         columns = {kind: _column(kind, sizes, results) for kind in _KINDS}
         paint = _Paint(_use_color(a.no_color))
         _report(a.count, columns, paint)

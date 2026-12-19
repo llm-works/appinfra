@@ -42,8 +42,9 @@ class Relay(Protocol):
         which must not raise, on the relay's thread. A socket watched once the
         relay is closed is closed unread, and *on_end* is not called."""
 
-    def close(self, timeout: float) -> None:
-        """Stop, dropping the records not yet read; wait *timeout* seconds at most."""
+    def close(self, timeout: float) -> bool:
+        """Stop, dropping the records not yet read; wait *timeout* seconds at
+        most. False if it still runs then."""
 
 
 class ThreadRelay:
@@ -82,14 +83,14 @@ class ThreadRelay:
         except ClosedError:  # closed since: never read
             sock.close()
 
-    def close(self, timeout: float) -> None:
-        """Close the system Chan and stop the thread; no more is watched."""
+    def close(self, timeout: float) -> bool:
+        """Close the system Chan and stop the thread; no more is watched.
+        False if the thread still runs *timeout* seconds on."""
         with self._lock:
             self._closed = True
             io = self._io
         self._system.close()
-        if io is not None:
-            io.stop(timeout)
+        return io is None or io.stop(timeout)
 
     def _start(self) -> IO:
         """Start the thread, which takes what the system Chan receives; under

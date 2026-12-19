@@ -113,6 +113,9 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- `Runtime.shutdown(timeout)` gives the tasks `timeout`; then their ends still on their way, the
+  event loop, the I/O thread and the log thread each get 250 ms, in order, and one still running
+  then is logged.
 - A `Chan` made in one child process and used in another goes over a link of the two, which the
   main process sets up and records; it no longer carries their calls, so traffic between
   children grows with their number (16 pairs: ~24k round trips/s before, ~120k now).

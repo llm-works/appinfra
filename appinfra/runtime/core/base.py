@@ -15,6 +15,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from ...log import Logger, LoggerFactory
+from ...time import delta_str, since, start
 from ..chan import Chan, fork
 from ..chan.io import IO
 from ..chan.stop import StopSignal
@@ -29,7 +30,7 @@ from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
-from .shutdown import _left, _unjoined
+from .shutdown import STAGE_TIMEOUT, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
 
@@ -45,8 +46,11 @@ def _check_may_wait(call: str) -> None:
 
 
 class _Runtime:
-    """A runtime, as the root's and a child's share it; they differ in the
-    overrides: _task_for(), _on_close() and _stop_io()."""
+    """A runtime, as the root's and a child's share it; they differ in _ROOT
+    and the overrides: _task_for(), _on_close() and _stop_io()."""
+
+    # The root's: its shutdown is logged at debug, a child's at trace
+    _ROOT = False
 
     def __init__(self, lg: Logger, config: Config) -> None:
         """A runtime not yet running, configured by *config*."""
@@ -454,7 +458,10 @@ class _Runtime:
         """Tell every task to stop, flush(*timeout*), and close the runtime.
 
         The runtime is closed whatever the tasks did, and one a hard stop did
-        not end is lost: see Task.lost. A second call returns at once.
+        not end is lost: see Task.lost. Closing it then gives the ends still on
+        their way, the loop, rt-io and the log relay a quarter of a second
+        each, in that order; one still running then is logged. A second call
+        returns at once.
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
@@ -464,23 +471,22 @@ class _Runtime:
             timeout = self._config.stop_timeout
         if timeout < 0:
             raise ValueError(f"timeout must not be negative: {timeout}")
-        deadline = time.monotonic() + timeout
         with self._lock:
             if not self._started_runtime or self._closing:
                 return
             self._closing = True
             running = list(self._tasks.values())
         self._on_close()
+        self._lg.trace("shutting down runtime...")
+        began, took = start(), dict[str, float]()  # took: each stage's time
         interrupt: BaseException | None = None
         try:
-            interrupt = self._cancel_all(running)
-            losing = self._flush(running, deadline)
-            interrupt = interrupt or losing
-            self._delivery.drain(deadline)
+            interrupt = self._end_tasks(running, timeout, took)
         finally:
             # A second shutdown() returns at once: the runtime is closed
             # whatever the stops and the flush raised
-            self._close(deadline)
+            self._close(took)
+        self._log_shutdown(began, took)
         if interrupt is not None:
             try:
                 raise interrupt
@@ -497,16 +503,69 @@ class _Runtime:
             raise RuntimeError("a task cannot await the shutdown of its own loop")
         await asyncio.to_thread(self.shutdown, timeout)
 
-    def _close(self, deadline: float) -> None:
-        """Stop the loop, then rt-io, then the relay, each however the last ended."""
+    def _end_tasks(
+        self, running: list[_Task], timeout: float, took: dict[str, float]
+    ) -> BaseException | None:
+        """Stop *running*, waiting *timeout* for them, then STAGE_TIMEOUT for
+        their ends still on their way; returns the first interrupt that came
+        meanwhile, None if none did."""
+        began = start()
+        interrupt = self._cancel_all(running)
+        losing = self._flush(running, time.monotonic() + timeout)
+        self._stage_ended("tasks", began, took)
+        began = start()
+        # A stage of its own, however long the tasks took
+        self._delivery.drain(time.monotonic() + STAGE_TIMEOUT)
+        self._stage_ended("drain", began, took)
+        return interrupt or losing
+
+    def _close(self, took: dict[str, float]) -> None:
+        """Stop the loop, then rt-io, then the relay, each however the last
+        ended, waiting STAGE_TIMEOUT for each: one still running then is
+        logged, and not waited for further."""
         try:
-            self._host.stop(_left(deadline))
+            # A lost coroutine on it may keep it running
+            self._stage("loop", self._host.stop, self._lg.warning, took)
         finally:
             try:
-                self._stop_io(deadline)
+                self._stage("rt-io", self._stop_io, self._lg.error, took)
             finally:
                 fork.ended(self)
-                self._relay.close(_left(deadline))
+                # A slow log handler may keep it running
+                self._stage("relay", self._relay.close, self._lg.warning, took)
+
+    def _stage(
+        self,
+        stage: str,
+        stop: Callable[[float], bool],
+        overran: Callable[..., None],
+        took: dict[str, float],
+    ) -> None:
+        """Run *stop*, given STAGE_TIMEOUT; log its end, or with *overran* if
+        it still runs then."""
+        began = start()
+        if stop(STAGE_TIMEOUT):
+            self._stage_ended(stage, began, took)
+            return
+        took[stage] = since(began)
+        overran(
+            "shutdown stage not ended in time",
+            extra={"stage": stage, "after": took[stage], "timeout": STAGE_TIMEOUT},
+        )
+
+    def _stage_ended(self, stage: str, began: float, took: dict[str, float]) -> None:
+        """Note in *took*, and log at trace, that *stage* of the shutdown,
+        begun at *began*, has ended."""
+        took[stage] = since(began)
+        self._lg.trace(
+            "shutdown stage ended", extra={"stage": stage, "after": took[stage]}
+        )
+
+    def _log_shutdown(self, began: float, took: dict[str, float]) -> None:
+        """Log the shutdown, begun at *began*, with each stage's time *took*."""
+        log = self._lg.debug if self._ROOT else self._lg.trace
+        stages = {stage: delta_str(secs) for stage, secs in took.items()}
+        log("runtime shutdown", extra={"after": since(began)} | stages)
 
     def _on_close(self) -> None:
         """Called once as shutdown() begins. Nothing here."""
@@ -526,5 +585,7 @@ class _Runtime:
                 interrupt = interrupt or e
         return interrupt
 
-    def _stop_io(self, deadline: float) -> None:
-        """Stop rt-io by *deadline*, if this runtime owns it. Nothing here."""
+    def _stop_io(self, timeout: float) -> bool:
+        """Stop rt-io, if this runtime owns it, waiting *timeout* seconds at
+        most; False if it is still running. Nothing here."""
+        return True

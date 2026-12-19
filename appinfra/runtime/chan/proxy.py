@@ -78,7 +78,14 @@ class _ChanProxy(Chan[T]):
     def send(
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> None:
-        """As Chan.send(); also raises as pickle.dumps() for *value*."""
+        """As Chan.send(); also raises as pickle.dumps() for *value*.
+
+        Raises:
+            OSError: If *value* carries a Chan homed in a third process and main
+                could not link its home to the receiver (out of descriptors;
+                *errno* says why); sending again may succeed. TimeoutError is
+                an OSError too: catch it first.
+        """
         _check_may_wait(timeout, "send", "await asend()")
         self._endpoint.call(self._object_id, "send", (value,), timeout, stop)
 
@@ -91,7 +98,8 @@ class _ChanProxy(Chan[T]):
     async def asend(
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> None:
-        """As Chan.asend(); also raises as pickle.dumps() for *value*."""
+        """As Chan.asend(); also raises as pickle.dumps() for *value*, and
+        OSError as send() does."""
         check_valid(timeout)
         await self._endpoint.acall(self._object_id, "send", (value,), timeout, stop)
 

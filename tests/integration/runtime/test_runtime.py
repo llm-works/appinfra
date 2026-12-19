@@ -31,6 +31,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
+from appinfra.runtime.core.shutdown import STAGE_TIMEOUT
 from appinfra.runtime.core.task import _STARTING, _Task
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
@@ -170,8 +171,8 @@ class _HeldReport:
             self.release.set()
             return wait_for(*args)
 
-        def closing(deadline: float) -> None:
-            close(deadline)
+        def closing(took: dict[str, float]) -> None:
+            close(took)
             self.release.set()  # the failure path: too late for its end
 
         monkeypatch.setattr(rt._delivery._reported, "wait_for", waiting)
@@ -2036,6 +2037,47 @@ class TestShutdown:
             "task ended by its hard stop", extra={"task_id": t.id, "task_name": "busy"}
         )
 
+    def test_the_ends_get_a_stage_of_their_own_after_the_tasks(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock
+    ) -> None:
+        """The tasks get the timeout; the ends still on their way get
+        STAGE_TIMEOUT from the tasks' end, though the tasks overran it."""
+        fake_clock.patch("appinfra.runtime.core.base")
+        left: dict[str, float] = {}
+
+        def flush(running: list[_Task], deadline: float) -> None:
+            left["tasks"] = deadline - fake_clock.monotonic()
+            fake_clock.sleep(0.2)  # past the whole timeout
+
+        def drain(deadline: float) -> None:
+            left["ends"] = deadline - fake_clock.monotonic()
+
+        monkeypatch.setattr(rt, "_flush", flush)
+        monkeypatch.setattr(rt._delivery, "drain", drain)  # Private
+        rt.shutdown(0.1)
+        assert left == {
+            "tasks": pytest.approx(0.1),
+            "ends": pytest.approx(STAGE_TIMEOUT),
+        }
+
+    def test_the_loop_and_rt_io_have_ended_once_it_returns(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A task outlives the timeout and is lost: the runtime's own stages
+        are still each waited for, in order."""
+        # Ample, so a loaded machine's slow join is not taken for an overrun
+        monkeypatch.setattr("appinfra.runtime.core.base.STAGE_TIMEOUT", 5.0)
+        release, entered = threading.Event(), threading.Event()
+        rt.spawn(_aignores_its_stop, entered)  # the loop runs
+        assert entered.wait(5.0)
+        rt.spawn(release.wait, 30.0)  # a thread that ignores its stop
+        try:
+            rt.shutdown(0)
+            assert rt._host._thread is None  # Private: joined
+            assert not rt._io._thread.is_alive()  # Private
+        finally:
+            release.set()
+
     def test_a_second_one_returns_at_once(self, rt: Runtime) -> None:
         rt.shutdown(0)
         rt.shutdown(0)
@@ -2050,19 +2092,27 @@ class TestShutdown:
 
     def test_an_error_leaving_the_with_block_goes_through(self) -> None:
         """The block's own error is the one raised: a task that did not stop
-        is lost all the same."""
+        is lost all the same, and the loop it keeps running is not waited
+        for past its stage."""
         swallows = Swallows()
         lg = MagicMock()
-        with (
-            pytest.raises(ValueError, match="the block's"),
-            Runtime(lg, _SHORT_STOP) as rt,
-        ):
-            t = rt.spawn(swallows.run, name="deaf")
-            assert swallows.entered.wait(5.0)
-            raise ValueError("the block's")
-        lg.warning.assert_called_once_with(
-            "task lost", extra={"task_id": t.id, "task_name": "deaf"}
-        )
+        try:
+            with (
+                pytest.raises(ValueError, match="the block's"),
+                Runtime(lg, _SHORT_STOP) as rt,
+            ):
+                t = rt.spawn(swallows.run, name="deaf")
+                assert swallows.entered.wait(5.0)
+                raise ValueError("the block's")
+            assert lg.warning.mock_calls == [
+                call("task lost", extra={"task_id": t.id, "task_name": "deaf"}),
+                call(
+                    "shutdown stage not ended in time",
+                    extra={"stage": "loop", "after": ANY, "timeout": STAGE_TIMEOUT},
+                ),
+            ]
+        finally:
+            swallows.release = True  # the loop's thread may end now
 
 
 class TestStop:
@@ -2086,10 +2136,9 @@ class TestStop:
         assert not io_thread.is_alive()
 
     @pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["spent", "left"])
-    def test_rt_io_gets_what_is_left_of_the_budget(self, monkeypatch, timeout):
-        """rt-io's stop waits for what is left of stop()'s budget once the
-        loop's stop took its share, nothing once it is spent; not IO.stop()'s
-        own default."""
+    def test_rt_io_gets_a_stage_of_its_own(self, monkeypatch, timeout):
+        """rt-io's stop waits STAGE_TIMEOUT, however long the loop's stop took
+        and whatever is left of the timeout; not IO.stop()'s own default."""
         rt = Runtime(MagicMock(), local_config())
         rt.start()
         given: list[float] = []
@@ -2097,13 +2146,13 @@ class TestStop:
         real_host_stop = LoopHost.stop
         with FakeClock(modules=STOP_CLOCKS) as clock:
 
-            def slow_host_stop(host: LoopHost, wait: float = 5.0) -> None:
+            def slow_host_stop(host: LoopHost, wait: float = 5.0) -> bool:
                 clock.sleep(0.4)  # the loop's stop takes time before rt-io's
-                real_host_stop(host, 5.0)  # the real loop gets real time to end
+                return real_host_stop(host, 5.0)  # real time for the real loop
 
-            def recorded(wait: float = 5.0) -> None:
+            def recorded(wait: float = 5.0) -> bool:
                 given.append(wait)
-                io_stop(5.0)  # the real thread gets real time to end
+                return io_stop(5.0)  # the real thread gets real time to end
 
             monkeypatch.setattr(LoopHost, "stop", slow_host_stop)
             monkeypatch.setattr(rt._io, "stop", recorded)
@@ -2111,7 +2160,7 @@ class TestStop:
                 rt.shutdown(timeout=timeout)
             finally:
                 monkeypatch.undo()
-        assert given == [pytest.approx(max(0.0, timeout - 0.4))]
+        assert given == [STAGE_TIMEOUT]
 
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()

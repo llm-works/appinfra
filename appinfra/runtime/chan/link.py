@@ -103,12 +103,14 @@ class Hand:
 @dataclass(frozen=True, slots=True)
 class Handed:
     """Home -> the process a Chan was handed to: *token* is *object_id* on
-    this link; or *error* says why there is none."""
+    this link; or *error* says why there is none, with an *errno* if it is an
+    OSError's."""
 
     token: Token
     object_id: int = 0
     bounded: bool = False
     error: str | None = None
+    errno: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,9 +160,11 @@ class PeerEnd:
 
 @dataclass(frozen=True, slots=True)
 class NoPeer:
-    """Main -> child: there is no process *peer* to link to."""
+    """Main -> child: there is no process *peer* to link to; or, with an
+    *errno*, main could not make the link, and is not asked again."""
 
     peer: int
+    errno: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,10 +174,20 @@ class Joined:
     peer: int
 
 
+@dataclass(frozen=True, slots=True)
+class Unnamed:
+    """Child -> main, for process *to*: *token* is not named to it, as main
+    could not link the two (*errno*). Main tells *to* (Handed)."""
+
+    to: int
+    token: Token
+    errno: int
+
+
 # The frames a home handles, the frames that set links up and hand Chans to a
 # third process (handled as they come, never held), and every frame of a link
 Homed = Call | Cancel | Return | Release
-Linking = Hand | Handed | Expect | Want | PeerEnd | NoPeer | Joined
+Linking = Hand | Handed | Expect | Want | PeerEnd | NoPeer | Joined | Unnamed
 Frame = Homed | Result | Control | Await | Departed | Linking
 
 
@@ -200,6 +214,7 @@ _TYPES: tuple[type[Frame], ...] = (
     Joined,
     Expect,
     Departed,
+    Unnamed,
 )
 _TAGS = {kind: tag for tag, kind in enumerate(_TYPES)}
 

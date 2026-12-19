@@ -83,7 +83,7 @@ class SchedulerApp(App):
         elapsed = time.monotonic() - start
         cpu = args.tasks * args.seconds
         self.lg.info(
-            "done",
+            "tasks finished",
             extra={
                 "tasks": args.tasks,
                 "workers": len(Counter(pid for pid, _ in ends)),
