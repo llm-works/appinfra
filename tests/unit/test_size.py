@@ -13,12 +13,7 @@ Tests key functionality including:
 
 import pytest
 
-from appinfra.size import (
-    InvalidSizeError,
-    size_str,
-    size_to_bytes,
-    validate_size,
-)
+from appinfra.size import InvalidSizeError, size_str, size_to_bytes, validate_size
 
 # =============================================================================
 # Test size_str Basic Formatting

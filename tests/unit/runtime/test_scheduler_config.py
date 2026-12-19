@@ -58,7 +58,7 @@ class TestFromConfig:
         assert policy.idle_timeout == 90.0
 
     def test_a_policy_of_the_apps_own_class_keeps_it(self) -> None:
-        section = {"burst": 3, "grace": 0.5, "sync_slots": 2}
+        section = {"burst": 3, "grace": "500ms", "sync_slots": 2}
         policy = SchedulerConfig.from_config(section, OwnPolicy()).policy
         assert policy == OwnPolicy(burst=3, grace=0.5, sync_slots=2)
 
@@ -73,7 +73,7 @@ class TestFromConfig:
         class LocalPolicy(SchedulerPolicy):
             tag: Local | None = None
 
-        section = {"idle_timeout": 2}
+        section = {"idle_timeout": "2s"}
         policy = SchedulerConfig.from_config(section, LocalPolicy()).policy
         assert policy == LocalPolicy(idle_timeout=2.0)
 
@@ -95,9 +95,9 @@ class TestFromConfig:
             typing.Union[float, None],  # noqa: UP007
         ],
     )
-    @pytest.mark.parametrize(("value", "seconds"), [(2, 2.0), (None, None)])
-    def test_a_field_of_float_or_none_takes_seconds(
-        self, annotation: object, value: int | None, seconds: float | None
+    @pytest.mark.parametrize(("value", "seconds"), [("2s", 2.0), (None, None)])
+    def test_a_field_of_float_or_none_takes_a_duration(
+        self, annotation: object, value: str | None, seconds: float | None
     ) -> None:
         """Its annotation the string a postponed one is, or the union itself."""
         policy_class = dataclasses.make_dataclass(

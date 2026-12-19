@@ -71,17 +71,12 @@ class TestFromConfig:
     def test_an_empty_section_is_the_defaults(self) -> None:
         assert Config.from_config({}) == Config()
 
-    def test_timeouts_are_seconds(self) -> None:
+    def test_durations_as_strings_or_seconds(self) -> None:
         config = Config.from_config(
-            {"process": {"method": "spawn"}, "stop_timeout": 0.5}
+            {"process": {"method": "spawn"}, "stop_timeout": "500ms"}
         )
         assert config == Config(process=ProcessConfig(method="spawn"), stop_timeout=0.5)
         assert Config.from_config({"stop_timeout": 12}).stop_timeout == 12.0
-
-    def test_a_timeout_is_a_duration_string_too(self) -> None:
-        """The key is a duration: "500ms" needs no !duration tag."""
-        config = Config.from_config({"stop_timeout": "500ms", "kill_timeout": "1m"})
-        assert config == Config(stop_timeout=0.5, kill_timeout=60.0)
 
     @pytest.mark.parametrize("value", ["soon", None, True, [1]])
     def test_neither_seconds_nor_a_duration_is_refused(self, value: object) -> None:
@@ -91,7 +86,7 @@ class TestFromConfig:
             Config.from_config({"stop_timeout": value})
 
     def test_the_kill_timeout_is_read_from_the_section(self) -> None:
-        config = Config.from_config({"kill_timeout": 0.25, "stop_timeout": 2})
+        config = Config.from_config({"kill_timeout": "250ms", "stop_timeout": 2})
         assert config == Config(stop_timeout=2.0, kill_timeout=0.25)
         assert Config.from_config({"kill_timeout": 0}).kill_timeout == 0.0
         with pytest.raises(ValueError, match="kill_timeout"):
@@ -108,7 +103,7 @@ class TestFromConfig:
         assert config.process.log_buffer == 65536
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
-        section = DotDict({"process": {"method": "spawn"}, "stop_timeout": 60})
+        section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})
         config = Config.from_config(section)
         assert (config.process.method, config.stop_timeout) == ("spawn", 60.0)
 
