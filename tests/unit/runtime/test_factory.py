@@ -30,7 +30,7 @@ RUNTIMES = DotDict(
             "default": {"process": {"method": "forkserver"}},
             "compute": {
                 "process": {"method": "spawn"},
-                "stop_timeout": "30s",
+                "stop_timeout": 30,
                 "scheduler": {"kind": "thread", "max_workers": 3},
                 "pool": {"limit": 4},
             },
@@ -59,7 +59,7 @@ class TestRuntimeConfig:
         assert factory.runtime_config("io").default_target is Target.LOCAL
 
     def test_a_plain_dict_is_a_section(self) -> None:
-        factory = Factory(MagicMock(), {"compute": {"stop_timeout": "30s"}})
+        factory = Factory(MagicMock(), {"compute": {"stop_timeout": 30}})
         assert factory.runtime_config("compute").stop_timeout == 30.0
 
     def test_the_name_defaults_to_default(self) -> None:

@@ -18,8 +18,9 @@ import yaml
 
 from ..dot_dict import DotDict
 from ..envelope import Envelope
-from ..errors import UndeclaredConfigPathError
+from ..errors import ConfigError, UndeclaredConfigPathError
 from ..yaml._utils import substitute_references
+from ..yaml.units import Quantity, plain
 from .constants import MAX_CONFIG_SIZE_BYTES
 from .spec import AUTO, Auto, ConfigFile, ConfigSpec, _resolve_origin
 
@@ -41,6 +42,14 @@ def _check_env_prefix(env_prefix: str) -> str:
 
 
 # Helper functions for Config._load()
+
+
+def _quantities(data: Any) -> Any:
+    """The Quantity values in *data*'s mappings, in mappings of the same shape."""
+    if isinstance(data, dict):
+        found = {k: _quantities(v) for k, v in data.items()}
+        return {k: v for k, v in found.items() if v is not None}
+    return data if isinstance(data, Quantity) else None
 
 
 def _preserve_config_attributes(config_instance: Any) -> dict[str, Any]:
@@ -154,6 +163,7 @@ def _load_yaml_with_includes(
                 origin=origin,
                 env_overrides=env_overrides,
                 allowed_paths=allowed_paths,
+                _keep_quantities=True,
             )
         except yaml.YAMLError as e:
             raise e
@@ -378,7 +388,9 @@ class Config(DotDict):
         if self._enable_env_overrides:
             config_data = self._apply_env_overrides(config_data)
 
-        self.set(**config_data)
+        # The kind of each !duration and !size value, for get_env_overrides()
+        self._quantities = _quantities(config_data)
+        self.set(**plain(config_data))
         self.set(**self._resolve(self.dict()))
 
     def _read_yaml(self, fname_path: Path) -> tuple[Any, dict[str, Path | None]]:
@@ -485,8 +497,14 @@ class Config(DotDict):
             # Convert INFRA_LOGGING_LEVEL -> ['logging', 'level']
             config_path = self._env_key_to_path(env_key)
 
-            # Apply the override
-            self._set_nested_value(config_data, config_path, env_value)
+            # Apply the override; one a !duration or !size value cannot read raises
+            # ValueError
+            try:
+                self._set_nested_value(config_data, config_path, env_value)
+            except ValueError as e:
+                raise ConfigError(
+                    f"env override {env_key}: {e}", env_name=env_key
+                ) from None
 
         return config_data
 
@@ -608,18 +626,32 @@ class Config(DotDict):
 
         An override of a secret replaces its value, not its Envelope, and is
         taken verbatim: a password like ``1234`` or ``a,b`` is not a number or
-        a list.
+        a list. An override of a ``!duration`` or ``!size`` value is read as
+        one (``10s``, ``1MB``); null clears it.
         """
         if isinstance(existing, Envelope):
             return Envelope(raw)
-        return self._convert_env_value(raw)
+        value = self._convert_env_value(raw)
+        if isinstance(existing, Quantity) and value is not None:
+            return Quantity.parse(existing.kind, raw)
+        return value
 
     def _loaded_value(self, path: list[str]) -> Any:
         """Return the loaded value an env path names, or None if it names none.
 
+        A ``!duration`` or ``!size`` value is its Quantity.
+        """
+        quantity = self._value_at(self._quantities, path)
+        if isinstance(quantity, Quantity):
+            return quantity
+        return self._value_at(self.dict(), path)
+
+    def _value_at(self, root: dict[str, Any], path: list[str]) -> Any:
+        """The value in *root* an env path names, or None if it names none.
+
         Keys are matched like `_set_nested_value` matches them.
         """
-        current: Any = self.dict()
+        current: Any = root
         i = 0
         while i < len(path):
             key, consumed = self._match_key_greedy(current, path, i)
@@ -745,7 +777,7 @@ class Config(DotDict):
             config_path = self._env_key_to_path(env_key)
             path_str = ".".join(config_path)
             existing = self._loaded_value(config_path)
-            overrides[path_str] = self._override_value(existing, env_value)
+            overrides[path_str] = plain(self._override_value(existing, env_value))
 
         return overrides
 

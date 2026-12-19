@@ -179,6 +179,21 @@ models:
 
 See [YAML Tags](utilities.md#custom-tags) for more details on `!path` and other custom tags.
 
+## Durations and Sizes
+
+`!duration` reads a duration as float seconds and `!size` a size as int bytes; an `INFRA_*`
+override of such a value is read as the same kind:
+
+```yaml
+svc:
+  timeout: !duration 5s    # 5.0; INFRA_SVC_TIMEOUT=10s overrides it with 10.0
+  buffer: !size 256KB      # 262144; INFRA_SVC_BUFFER=1MB overrides it with 1048576
+```
+
+Without a tag, `5s` is the string `"5s"`. In a pydantic model the field types `Duration` and
+`Size` (from `appinfra.config`) take either form. See
+[YAML Tags](utilities.md#custom-tags) for the units and the chains with `!env`.
+
 ## Config Spec
 
 `ConfigSpec` names where a config's packaged base lives and resolves, against user

@@ -71,15 +71,20 @@ class TestFromConfig:
     def test_an_empty_section_is_the_defaults(self) -> None:
         assert Config.from_config({}) == Config()
 
-    def test_durations_as_strings_or_seconds(self) -> None:
+    def test_timeouts_are_seconds(self) -> None:
         config = Config.from_config(
-            {"process": {"method": "spawn"}, "stop_timeout": "500ms"}
+            {"process": {"method": "spawn"}, "stop_timeout": 0.5}
         )
         assert config == Config(process=ProcessConfig(method="spawn"), stop_timeout=0.5)
         assert Config.from_config({"stop_timeout": 12}).stop_timeout == 12.0
 
+    def test_a_duration_string_is_refused(self) -> None:
+        """YAML gives seconds with !duration; a bare "5s" is a string."""
+        with pytest.raises(ValueError, match="stop_timeout.*!duration"):
+            Config.from_config({"stop_timeout": "5s"})
+
     def test_the_kill_timeout_is_read_from_the_section(self) -> None:
-        config = Config.from_config({"kill_timeout": "250ms", "stop_timeout": 2})
+        config = Config.from_config({"kill_timeout": 0.25, "stop_timeout": 2})
         assert config == Config(stop_timeout=2.0, kill_timeout=0.25)
         assert Config.from_config({"kill_timeout": 0}).kill_timeout == 0.0
         with pytest.raises(ValueError, match="kill_timeout"):
@@ -96,7 +101,7 @@ class TestFromConfig:
         assert config.process.log_buffer == 65536
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
-        section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})
+        section = DotDict({"process": {"method": "spawn"}, "stop_timeout": 60})
         config = Config.from_config(section)
         assert (config.process.method, config.stop_timeout) == ("spawn", 60.0)
 

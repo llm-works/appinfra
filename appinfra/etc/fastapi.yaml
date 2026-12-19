@@ -14,7 +14,7 @@ api:
   title: "API Server"          # OpenAPI documentation title
   description: ""              # OpenAPI documentation description
   version: "0.1.0"             # API version shown in docs
-  response_timeout: 60.0       # Default response timeout in seconds
+  response_timeout: !duration 60s  # Default response timeout
 
   # FastAPI's native OpenTelemetry options (tracing, metrics, logs, operation_spans),
   # over appinfra's default (logs off); an option neither names keeps FastAPI's default.
@@ -26,7 +26,7 @@ api:
   # Controls behavior when running API server in a separate process
   log_file: null               # Path for subprocess log isolation (null = no file logging)
   auto_restart: true           # Automatically restart subprocess on crash
-  restart_delay: 1.0           # Seconds to wait before restarting
+  restart_delay: !duration 1s  # How long to wait before restarting
   max_restarts: 5              # Maximum restart attempts (0 = unlimited)
 
 # Uvicorn Settings
@@ -49,7 +49,7 @@ uvicorn:
 # Inter-process communication settings for subprocess mode: the main process
 # takes each request from server.inbox under a key, and replies by that key
 ipc:
-  response_timeout: 60.0       # Default timeout waiting for response from main process
+  response_timeout: !duration 60s  # Default timeout waiting for response from main process
   max_pending: 100             # Max requests in flight before rejection
   enable_health_reporting: true  # Include IPC status in /_health endpoint
   reply_capacity: 64           # Unread values each stream's reply Chan holds; null = unbounded; server.inbox keeps what does not fit

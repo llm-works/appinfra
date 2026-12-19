@@ -639,6 +639,27 @@ cache: !path ./cache               # Relative to config file
 home_cache: !path ~/.cache/myapp   # Expands ~ to home directory
 ```
 
+**`!duration`** and **`!size`** - Read a duration as float seconds and a size as int bytes:
+
+```yaml
+stop_timeout: !duration 5s         # 5.0
+idle_timeout: !duration 1h30m      # 5400.0; units d, h, m, s, ms, μs
+retry_delay: !duration 0.25        # 0.25: a number is seconds already
+log_buffer: !size 256KB            # 262144: KB is 1024, as KiB is
+max_bytes: !size 4096              # 4096: a whole number is bytes already
+timeout: !env TIMEOUT !duration    # From the environment; !duration !env TIMEOUT too
+limit: !env? LIMIT:1MB !size       # Optional, with a default; None if unset with none
+```
+
+A value that is not a duration or a size (`!duration soon`, `!size -1`) raises `yaml.YAMLError`
+with its location. Without a tag, `5s` is the string `"5s"`. A `Config` reads an `INFRA_*`
+override of a tagged value as the same kind: `INFRA_SVC_TIMEOUT=10s` gives `10.0`, and `null`
+clears it.
+
+For a pydantic model, the field types `appinfra.config.Duration` and `appinfra.config.Size`
+take a number or a string of their kind, so `"5s"` needs no tag there. `Size` reads `KB` as
+1024; pydantic's own `ByteSize` reads it as 1000.
+
 **`!deep`** - Deep merge with YAML merge keys (recursive instead of shallow):
 
 ```yaml

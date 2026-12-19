@@ -15,6 +15,7 @@ from typing import Any, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..envelope import Envelope
+from .units import Duration
 
 
 class HandlerConfig(BaseModel):
@@ -113,7 +114,9 @@ class DatabaseConfig(BaseModel):
     )
     pool_size: int = Field(default=5, ge=1, description="Connection pool size")
     max_overflow: int = Field(default=10, ge=0, description="Max overflow connections")
-    pool_timeout: int = Field(default=30, ge=1, description="Pool timeout seconds")
+    pool_timeout: Duration = Field(
+        default=30.0, gt=0, description="Pool timeout seconds"
+    )
     pool_recycle: int = Field(default=3600, ge=-1, description="Pool recycle seconds")
     pool_pre_ping: bool = Field(
         default=True, description="Enable connection health checks"
@@ -128,8 +131,8 @@ class DatabaseConfig(BaseModel):
         default=True, description="Enable automatic reconnection"
     )
     max_retries: int = Field(default=3, ge=0, description="Max reconnection retries")
-    retry_delay: float = Field(
-        default=1.0, ge=0.0, description="Initial retry delay in seconds"
+    retry_delay: Duration = Field(
+        default=1.0, description="Initial retry delay in seconds"
     )
     extensions: list[str] = Field(
         default_factory=list,

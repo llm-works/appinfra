@@ -46,7 +46,7 @@ class Config:
         *policy* with the section's values of its fields set on it. A policy of
         an application's own class keeps its class, its own fields read too; a
         field annotated float, or float | None (Optional[float] too), takes
-        seconds or a duration such as "2s".
+        a number of seconds (in YAML, ``!duration 2s`` gives one).
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.

@@ -11,6 +11,7 @@ This module provides the Loader class that extends yaml.SafeLoader to:
 4. Support configurable merge strategies (replace or merge)
 5. Validate secrets via !secret tag
 6. Resolve paths via !path tag
+7. Read durations and sizes via !duration and !size tags
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from .types import (
     IncludeContext,
     ResetValue,
 )
+from .units import Kind, Quantity
 
 # Pattern to match !deep *anchor and transform to !deep anchor
 # YAML anchors allow alphanumeric, underscore, and hyphen (e.g., &my-defaults)
@@ -918,6 +920,22 @@ class Loader(yaml.SafeLoader):
 
         return str(path)
 
+    def duration_constructor(self, node: Any) -> Quantity:
+        """``!duration 1.5h``: float seconds; a number is seconds already."""
+        return self._quantity("duration", self.construct_scalar(node), node)
+
+    def size_constructor(self, node: Any) -> Quantity:
+        """``!size 256KB``: int bytes, KB being 1024; a number is bytes already."""
+        return self._quantity("size", self.construct_scalar(node), node)
+
+    def _quantity(self, kind: Kind, text: str, node: Any) -> Quantity:
+        """The *kind* of quantity *text* gives; YAMLError at *node* if none."""
+        try:
+            return Quantity.parse(kind, text)
+        except ValueError as e:
+            ctx = self._create_error_context(node)
+            raise yaml.YAMLError(f"!{kind}: {e} ({ctx.format_location()})") from None
+
     def reset_constructor(self, node: Any) -> Any:
         """
         Construct value from !reset tag to bypass deep merging.
@@ -1464,8 +1482,9 @@ class Loader(yaml.SafeLoader):
             return yaml.ScalarNode(tag="tag:yaml.org,2002:float", value=str(value))
         if value is None:
             return yaml.ScalarNode(tag="tag:yaml.org,2002:null", value="null")
-        if isinstance(value, Envelope):
-            # Intern Envelope (str() masks to "***") and emit !__literal__ placeholder.
+        if isinstance(value, Envelope | Quantity):
+            # Intern what str() loses (an Envelope masks to "***", a Quantity drops
+            # its kind) and emit a !__literal__ placeholder.
             token = f"lit-{len(self._literal_values)}"
             self._literal_values[token] = value
             node = yaml.ScalarNode(tag="!__literal__", value=token)
@@ -1496,6 +1515,8 @@ Loader.add_constructor("!include", Loader.include_constructor)
 Loader.add_constructor("!include?", Loader.include_optional_constructor)
 Loader.add_constructor("!secret", Loader.secret_constructor)
 Loader.add_constructor("!path", Loader.path_constructor)
+Loader.add_constructor("!duration", Loader.duration_constructor)
+Loader.add_constructor("!size", Loader.size_constructor)
 Loader.add_constructor("!reset", Loader.reset_constructor)
 Loader.add_constructor("!deep", Loader.deep_constructor)
 Loader.add_constructor("!env", Loader.env_constructor)
@@ -1541,3 +1562,22 @@ def _compose_env_optional_secret(  # cq: keep registered by @register_chain
     """!secret !env? VAR or !env? VAR !secret — resolve VAR, wrap masked, None if missing."""
     value = loader._construct_env(node, optional=True)
     return Envelope(value) if value is not None else None
+
+
+def _register_env_quantity(kind: Kind) -> None:
+    """Register ``!env VAR !<kind>`` and ``!env? VAR !<kind>`` (either order)."""
+
+    @register_chain("env", kind)
+    def _required(loader: Loader, node: yaml.Node) -> Quantity:
+        text = loader._construct_env(node, optional=False)
+        assert text is not None  # non-optional path raises otherwise
+        return loader._quantity(kind, text, node)
+
+    @register_chain("env?", kind)
+    def _optional(loader: Loader, node: yaml.Node) -> Quantity | None:
+        text = loader._construct_env(node, optional=True)
+        return None if text is None else loader._quantity(kind, text, node)
+
+
+_register_env_quantity("duration")
+_register_env_quantity("size")

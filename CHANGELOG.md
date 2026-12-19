@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- YAML tags `!duration` (float seconds) and `!size` (int bytes, KB = 1024), chainable with `!env`
+  (`!env VAR !duration`); an `INFRA_*` override of a tagged value is read as its kind. The
+  pydantic field types `appinfra.config.Duration` and `Size` take a number or such a string.
 - `delta_str(..., space=True)` and `size_str(..., space=True)`: a space between each number and
   its unit (`"1 h 1 m 1 s"`, `"27 μs"`, `"1.5 KB"`); `delta_to_secs()` reads that form too, as
   `size_to_bytes()` already did.
@@ -110,6 +113,10 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- **Breaking:** a runtime or scheduler section takes its timeouts as numbers of seconds; a
+  duration string such as `5s` is refused, and `!duration 5s` gives the number.
+- `etc/lg.yaml`'s file handler rotates by size (`rotating_file`, `max_bytes: !size 50MB`); its
+  former `max_size` key was never read.
 - **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
   records, refuses the runtime's blocking calls with `RuntimeError`, as on the I/O thread.
 - A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
