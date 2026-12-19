@@ -84,18 +84,23 @@ def _encoded(endpoint: Endpoint, value: Any) -> bytes:
     return endpoint._codec.encode(value)  # Private
 
 
+def _peers(io: IO, me: int) -> Peers:
+    """The links of process *me*, its log a mock."""
+    return Peers(MagicMock(), io, me)
+
+
 def _child(io: IO, main: Peers, child: int, lg: Any) -> tuple[Peers, Endpoint]:
     """Child *child*'s Peers and its link to main, main's end made too."""
     near, far = link()
     Endpoint(MagicMock(), io, near, NO_CONTROLS, main, child)
-    peers = Peers(io, child)
+    peers = Peers(lg, io, child)
     return peers, Endpoint(lg, io, far, NO_CONTROLS, peers, MAIN, fds=True)
 
 
 @pytest.fixture
 def three() -> Iterator[Three]:
     with running_io() as io:
-        main = Peers(io, MAIN)
+        main = _peers(io, MAIN)
         a, a_main = _child(io, main, A, MagicMock())
         b, b_main = _child(io, main, B, MagicMock())
         yield Three(io, main, a, b, a_main, b_main)
@@ -242,6 +247,30 @@ class TestLinks:
         assert to_a is not None and to_b is not None  # both linked
         assert (to_a, to_b) == (three.link(three.b, A), three.link(three.a, B))
 
+    def test_a_pair_main_cannot_make_for_either_ask_is_made_later(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Main is out of descriptors as both ends ask: it makes the pair once
+        it can, and neither asks again."""
+        pair = socket.socketpair
+        failed: list[bool] = []
+
+        def socketpair() -> tuple[socket.socket, socket.socket]:
+            if len(failed) < 2:
+                failed.append(True)
+                raise OSError(errno.EMFILE, "too many open files")
+            return pair()
+
+        monkeypatch.setattr(broker_module.socket, "socketpair", socketpair)
+        monkeypatch.setattr(broker_module, "_RETRY_FIRST", 1e-6)  # no wait
+        at_b: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        at_a: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        three.io.call_soon(lambda: three.b.with_link(A, at_b.put))
+        assert wait_until(lambda: bool(failed))
+        three.io.call_soon(lambda: three.a.with_link(B, at_a.put))
+        to_a, to_b = at_b.get(timeout=DUE), at_a.get(timeout=DUE)
+        assert (to_a, to_b) == (three.link(three.b, A), three.link(three.a, B))
+
     def test_an_end_whose_descriptor_never_came_is_none(
         self, three: Three, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -294,7 +323,7 @@ class TestLinks:
         three.io.call_soon(name)
         assert named.wait(DUE)
         near, far = link()
-        Endpoint(MagicMock(), three.io, near, NO_CONTROLS, Peers(three.io, A), B)
+        Endpoint(MagicMock(), three.io, near, NO_CONTROLS, _peers(three.io, A), B)
         second = Endpoint(MagicMock(), three.io, far, NO_CONTROLS, three.b, A)
         assert three.link(three.b, A) is second  # replaced
         assert three.b.take(A, token)[0] is first
@@ -423,7 +452,7 @@ class TestSenderGone:
         a_to_b.close()
         assert wait_until(lambda: A in three.b._departed)  # Private
         near, far = link()
-        Endpoint(MagicMock(), three.io, near, NO_CONTROLS, Peers(three.io, A), B)
+        Endpoint(MagicMock(), three.io, near, NO_CONTROLS, _peers(three.io, A), B)
         Endpoint(MagicMock(), three.io, far, NO_CONTROLS, three.b, A)
         sent: list[Any] = []
         send = three.b_main.send_linking
@@ -569,10 +598,10 @@ class TestOtherRuntime:
         """A proxy main holds on a link of another runtime, its home there."""
         near, far = link()
         home = Endpoint(
-            MagicMock(), three.io, near, NO_CONTROLS, Peers(three.io, MAIN), A
+            MagicMock(), three.io, near, NO_CONTROLS, _peers(three.io, MAIN), A
         )
         user = Endpoint(
-            MagicMock(), three.io, far, NO_CONTROLS, Peers(three.io, A), MAIN
+            MagicMock(), three.io, far, NO_CONTROLS, _peers(three.io, A), MAIN
         )
         try:
             yield _ChanProxy(user, home.home.register(Chan(1)), True)

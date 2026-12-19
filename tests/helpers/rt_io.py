@@ -20,7 +20,7 @@ PEER = 1
 
 def own_peers(io: IO) -> Peers:
     """The links of a process of its own, for one endpoint a test opens."""
-    return Peers(io, MAIN)
+    return Peers(MagicMock(), io, MAIN)
 
 
 class NoControls:

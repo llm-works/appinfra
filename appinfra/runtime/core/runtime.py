@@ -132,7 +132,7 @@ class Runtime(_Runtime):
         io = IO(self._lg)
         io.start()
         self._io = io
-        self._peers = Peers(io, MAIN)
+        self._peers = Peers(self._lg, io, MAIN)
         self._handles = Handles(self._lg, io, self._end_hook, self._lose)
         # Before spawns are taken: one with SCHED is refused until the spawner is set
         self._making = self._make_spawner is not None

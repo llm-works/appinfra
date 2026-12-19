@@ -14,14 +14,21 @@ Everything but links() runs on rt-io."""
 
 from __future__ import annotations
 
+import functools
 import socket
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from ...log import Logger
+from .io import IO
 from .link import Departed, Frame, NoPeer, PeerEnd
 
 MAIN = 0  # the id of the main process, the broker
+# A pair main could not make (out of descriptors) is asked for again, first
+# after this many seconds, then twice as long each time, to the most
+_RETRY_FIRST, _RETRY_MAX = 0.01, 1.0
 
 
 class Child(Protocol):
@@ -55,12 +62,16 @@ class _Pair:
 class Broker:
     """Main's making of the links between its children."""
 
-    def __init__(self, children: Children) -> None:
-        """The broker of the links between *children*."""
+    def __init__(self, lg: Logger, io: IO, children: Children) -> None:
+        """The broker of the links between *children*, on *io*."""
+        self._lg, self._io = lg, io
         self._children = children
         self._lock = threading.Lock()  # guards _linked, which links() reads
         self._linked: set[frozenset[int]] = set()  # both ends taken
         self._pairs: dict[frozenset[int], _Pair] = {}  # being made
+        # Asks no pair could be made for, by asker and peer: how often, each
+        # asked again later
+        self._retrying: dict[tuple[int, int], int] = {}
 
     def links(self) -> set[frozenset[int]]:
         """The pairs of children linked to each other."""
@@ -72,6 +83,7 @@ class Broker:
         asker = link.peer
         target = self._children.link(peer)
         if target is None or peer in (asker, MAIN):
+            self._retrying.pop((asker, peer), None)
             link.send_linking(NoPeer(peer))
             return
         key = frozenset((asker, peer))
@@ -79,15 +91,44 @@ class Broker:
         if pair is not None and pair.ends:  # being made: its ends are on their way
             return
         # None yet, or one that ended at the asker: a new one
-        # Out of descriptors: raised to the log, and no answer. The asker waits
-        # on: each link Chans are handed over is asked for by both its ends,
-        # and the other's ask makes it for both. NoPeer would say it has gone
-        near, far = socket.socketpair()
+        try:
+            near, far = socket.socketpair()
+        except OSError as e:  # out of descriptors: NoPeer would say it has gone
+            self._retry_later(link, peer, e)
+            return
+        self._retrying.pop((asker, peer), None)
         self._pairs[key] = _Pair({asker: near, peer: far})
         with self._lock:
             self._linked.discard(key)
         link.send_end(PeerEnd(peer), near)
         target.send_end(PeerEnd(asker), far)
+
+    def _retry_later(self, link: Child, peer: int, e: OSError) -> None:
+        """rt-io: no pair could be made for *link*'s ask: ask again, later
+        each time, while it waits."""
+        key = (link.peer, peer)
+        failed = self._retrying.get(key, 0)
+        if not failed:
+            self._lg.warning(
+                "link not made: asked again",
+                extra={"exception": e, "asker": link.peer, "peer": peer},
+            )
+        self._retrying[key] = failed + 1
+        delay = min(_RETRY_FIRST * 2 ** min(failed, 32), _RETRY_MAX)
+        self._io.call_at(
+            time.monotonic() + delay, functools.partial(self._retry, link, peer)
+        )
+
+    def _retry(self, link: Child, peer: int) -> None:
+        """rt-io: *link*'s ask again, unless its link ended or the pair was
+        made meanwhile (by the other's ask)."""
+        key = frozenset((link.peer, peer))
+        with self._lock:
+            made = key in self._linked or key in self._pairs
+        if made or self._children.link(link.peer) is not link:
+            self._retrying.pop((link.peer, peer), None)
+            return
+        self.want(link, peer)
 
     def joined(self, child: int, peer: int) -> None:
         """rt-io: *child* has its end of the link to *peer*: close main's copy."""

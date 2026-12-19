@@ -26,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, assert_never
 
+from ...log import Logger
 from .broker import MAIN, Broker
 from .errors import ClosedError
 from .io import IO
@@ -106,12 +107,12 @@ class _Awaiting:
 class Peers:
     """This process's links, keyed by the process at the other end."""
 
-    def __init__(self, io: IO, me: int) -> None:
+    def __init__(self, lg: Logger, io: IO, me: int) -> None:
         """The links of process *me*, served on *io*."""
         self._io = io
         self.me = me
         # Main's: the making of the links between its children
-        self.broker = Broker(self) if me == MAIN else None
+        self.broker = Broker(lg, io, self) if me == MAIN else None
         # Guards _links, _departed, _handed, _named_on and _taking; take()
         # waits on it. Reentrant: _resume_ready() runs under it too
         self._cond = threading.Condition(threading.RLock())

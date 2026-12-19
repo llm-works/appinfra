@@ -430,7 +430,7 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
         controls = _ChildControls(stop)
         io = IO(lg)
         io.start()
-        peers = Peers(io, linked.me)
+        peers = Peers(lg, io, linked.me)
         try:
             endpoint = Endpoint(lg, io, end, controls, peers, MAIN, fds=True)
         except BaseException:

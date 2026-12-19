@@ -1344,9 +1344,10 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
 
 - `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
   spawner and returns its `Task`; it raises `RuntimeError` once the scope is closing, and
-  `StoppedError` once its owner was stopped or has ended. It never waits, so a spawn racing a
-  close is either refused or its task is waited for by the close, and one racing the owner's stop
-  is refused or its task is cancelled. In one of its tasks, `this_task().spawn()` is refused the
+  `StoppedError` once its owner was stopped or has ended. It waits for nothing but, in a worker or
+  a process task's child, the main process's answer (below), so a spawn racing a close is either
+  refused or its task is waited for by the close, and one racing the owner's stop is refused or
+  its task is cancelled. In one of its tasks, `this_task().spawn()` is refused the
   same way
 - `name` is the name of each task spawned without one, also by the scope's tasks
 - in whichever process a task of the scope runs, what it spawns is in the scope, with any target. A
@@ -1382,7 +1383,8 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   thread owner is declared lost, as any thread is, and its tasks, cancelled by the close, are
   not killed
 - a close first waits for a spawn under way to return, and `timeout` does not cut that wait
-  short. It is the spawner's own `spawn()`, which returns at once
+  short. It is the spawner's own `spawn()`, which returns at once, or, in a worker or a process
+  task's child, once the main process holds the task
 - leaving the `with` block closes with the scope's `timeout`, for ever when `None`, then kills
   each task still running: a process is sent SIGKILL, an async function is interrupted, and a
   thread is declared lost. A lost task has ended, and is dropped from `tasks`
