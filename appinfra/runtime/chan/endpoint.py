@@ -87,10 +87,10 @@ class _WithEnd:
 
 @dataclass(frozen=True, slots=True)
 class _Carrying:
-    """A Call that hands on Chans of other links: rt-io writes their Await
+    """A frame that hands on Chans of other links: rt-io writes their Await
     ahead of it and hands them on after; dropped unwritten, it hands nothing."""
 
-    call: Call
+    frame: Frame
     handing: Handing
 
 
@@ -198,23 +198,15 @@ class Endpoint:
         return self._codec._proxy(object_id, bounded)
 
     def encode(self, value: Any) -> bytes:
-        """*value* as bytes for the other side, its Chans as references; raises
-        as pickle.dumps(), and TypeError for a Chan that cannot cross."""
+        """*value* as bytes for the other side, its Chans as references, for
+        a frame of this link posted next; raises as pickle.dumps(), and
+        TypeError for a Chan that cannot cross."""
         return self._codec.encode(value)
 
     def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
-        """encode(), and what it handed over: for ahead() and hand_on() once
-        the bytes are sent in a frame of this link, for unsent() if not."""
+        """encode(), and what it handed over: for the frame that carries the
+        bytes (send_control()), or for unsent() if they are never sent."""
         return self._codec.encode_handed(value)
-
-    def ahead(self, handing: Handing) -> None:
-        """Post what must go ahead of the frame that carries *handing*."""
-        self._codec.ahead(handing)
-
-    def hand_on(self, handing: Handing) -> None:
-        """The frame that carries *handing* is posted: hand its Chans of other
-        links on."""
-        self._codec.hand_on(handing)
 
     def unsent(self, handing: Handing) -> None:
         """What encode_handed() made was never sent: release what it handed."""
@@ -292,10 +284,11 @@ class Endpoint:
         self._post(_carried(Call(call_id, object_id, op, data, None), handed))
         return True
 
-    def send_control(self, frame: object) -> None:
+    def send_control(self, frame: object, handing: Handing = Handing()) -> None:
         """Post *frame*, picklable, to the other side's controls, in order;
-        never waits, takes no lock."""
-        self._post(Control(frame))
+        never waits, takes no lock. *handing*: what the encodings it carries
+        handed over (encode_handed())."""
+        self._post(_carried(Control(frame), handing))
 
     def release(self, object_id: int, count: int) -> None:
         """Post a Release of *count* handings over of *object_id*; takes no lock."""
@@ -482,14 +475,14 @@ class Endpoint:
         """Return *value*, received from *object_id*, to its home at *seq*;
         one that cannot be encoded again is logged."""
         try:
-            data = self._codec.encode(value)
+            data, handing = self._codec.encode_handed(value)
         except Exception as e:
             self._lg.warning(
                 "given-back value dropped: cannot be encoded again",
                 extra={"object_id": object_id, "exception": e},
             )
             return
-        self._post(Return(object_id, data, seq))
+        self._post(_carried(Return(object_id, data, seq), handing))
 
     def _answer(self, result: Result) -> None:
         """Post the home's *result*, unless its call was posted: no one waits
@@ -539,7 +532,7 @@ class Endpoint:
         handing = Handing()
         if isinstance(frame, _Carrying):
             handing = frame.handing
-            frame = frame.call
+            frame = frame.frame
         elif isinstance(frame, Result):
             frame, handing = self.home.ready(frame)
         try:
@@ -549,7 +542,7 @@ class Endpoint:
         except ClosedError:  # dropped: what it handed was never sent
             self.unsent(handing)
             return
-        self.hand_on(handing)
+        self._codec.hand_on(handing)
 
     @on_io
     def _on_frame(self, conn: Conn, payload: bytes) -> None:
@@ -617,9 +610,9 @@ class Endpoint:
         self._controls.link_ended()
 
 
-def _carried(call: Call, handing: Handing) -> Call | _Carrying:
-    """*call* for the outbox: with *handing*, if it hands Chans of other links on."""
-    return _Carrying(call, handing) if handing.hands else call
+def _carried(frame: Frame, handing: Handing) -> Frame | _Carrying:
+    """*frame* for the outbox: with *handing*, if it hands Chans of other links on."""
+    return _Carrying(frame, handing) if handing.hands else frame
 
 
 def _answered_soon(op: str, timeout: float | None) -> bool:

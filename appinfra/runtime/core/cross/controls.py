@@ -42,7 +42,7 @@ from ...chan.endpoint import Controls, Endpoint
 from ...chan.errors import ClosedError
 from ...chan.handing import handing
 from ...chan.io import IO, MAX_FRAME, framed, tune
-from ...chan.link import LinkEnd, link
+from ...chan.link import Handing, LinkEnd, link
 from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
@@ -123,7 +123,7 @@ class LinkSide:
 
     io: IO
     endpoint: Endpoint
-    send: Callable[[TaskEnd], None]
+    send: Callable[[TaskEnd, Handing], None]
     receivers: Receivers
 
 
@@ -168,10 +168,10 @@ class Crossing:
         # Sends drop frames once the link has ended, never raising
         self.side = LinkSide(io, self.endpoint, self.send, self.receivers)
 
-    def send(self, frame: ToChild) -> None:
-        """Send the child *frame*, never waiting; dropped once the link has
-        ended."""
-        self.endpoint.send_control(frame)
+    def send(self, frame: ToChild, handing: Handing = Handing()) -> None:
+        """Send the child *frame*, never waiting; dropped, handing nothing on,
+        once the link has ended."""
+        self.endpoint.send_control(frame, handing)
 
     def starting(self) -> contextlib.AbstractContextManager[None]:
         """Context of the child's start: a Chan pickled in it crosses here."""
@@ -383,27 +383,34 @@ class _ChildControls:
         if on_stop is not None:
             on_stop()
 
-    def ask(self, endpoint: Endpoint, op: str, value: Any, then: Then) -> None:
-        """Send an Ask of *op* with *value*, answered to *then*; ClosedError
-        if the link has ended."""
+    def ask(
+        self, endpoint: Endpoint, op: str, value: Any, then: Then, handing: Handing
+    ) -> None:
+        """Send an Ask of *op* with *value*, answered to *then*, and what its
+        encodings handed over; ClosedError if the link has ended."""
         with self._lock:
             if self._ended:
                 raise ClosedError("link to the parent ended")
             seq = next(self._seqs)
             self._asks[seq] = then
-        _to_parent(endpoint, Ask(seq, op, pickle.dumps(value, pickle.HIGHEST_PROTOCOL)))
+        asked = Ask(seq, op, pickle.dumps(value, pickle.HIGHEST_PROTOCOL))
+        _to_parent(endpoint, asked, handing)
 
-    def tell(self, endpoint: Endpoint, frame: ToParent) -> None:
-        """Send *frame*, which asks no answer; ClosedError if the link has ended."""
+    def tell(self, endpoint: Endpoint, frame: ToParent, handing: Handing) -> None:
+        """Send *frame*, which asks no answer, and what its encodings handed
+        over; ClosedError if the link has ended."""
         with self._lock:
             if self._ended:
                 raise ClosedError("link to the parent ended")
-        _to_parent(endpoint, frame)
+        _to_parent(endpoint, frame, handing)
 
 
-def _to_parent(endpoint: Endpoint, frame: ToParent) -> None:
-    """In the child: send the parent *frame*, never waiting."""
-    endpoint.send_control(frame)
+def _to_parent(
+    endpoint: Endpoint, frame: ToParent, handing: Handing = Handing()
+) -> None:
+    """In the child: send the parent *frame*, never waiting; what *handing*
+    hands on goes once the frame is written."""
+    endpoint.send_control(frame, handing)
 
 
 def child_lg(carried: Carried) -> Logger:
@@ -447,10 +454,11 @@ def at_child_stop(fn: Callable[[], None]) -> None:
     controls.on_stop = fn
 
 
-def ask(op: str, value: Any, then: Then) -> None:
+def ask(op: str, value: Any, then: Then, handing: Handing = Handing()) -> None:
     """In the child: ask the parent's runtime *op* with *value*, without
     waiting: *then* is called with the Answer on rt-io, with None if the link
-    ends first.
+    ends first. *handing*: what the encodings in *value* handed over
+    (encode_handed()), handed on once the Ask is written.
 
     Raises:
         RuntimeError: Before the link opens.
@@ -459,19 +467,19 @@ def ask(op: str, value: Any, then: Then) -> None:
     endpoint, controls = _Child.endpoint, _Child.controls
     if endpoint is None or controls is None:
         raise RuntimeError("no link to a parent runtime: not in a process task's child")
-    controls.ask(endpoint, op, value, then)
+    controls.ask(endpoint, op, value, then, handing)
 
 
-def tell(frame: ToParent) -> None:
+def tell(frame: ToParent, handing: Handing = Handing()) -> None:
     """In the child, its link open: send the parent's runtime *frame*, which
-    asks no answer.
+    asks no answer; *handing*, as ask()'s.
 
     Raises:
         ClosedError: If the link has ended.
     """
     endpoint, controls = _Child.endpoint, _Child.controls
     assert endpoint is not None and controls is not None  # open_child() made them
-    controls.tell(endpoint, frame)
+    controls.tell(endpoint, frame, handing)
 
 
 def child_receivers() -> Receivers:
@@ -486,10 +494,13 @@ def child_side() -> LinkSide:
     return LinkSide(child_io(), child_endpoint(), _tell_end, child_receivers())
 
 
-def _tell_end(end: TaskEnd) -> None:
-    """In the child: tell the parent *end*; dropped once the link has ended."""
-    with contextlib.suppress(ClosedError):
-        tell(end)
+def _tell_end(end: TaskEnd, handing: Handing) -> None:
+    """In the child: tell the parent *end*; dropped, handing nothing on, once
+    the link has ended."""
+    try:
+        tell(end, handing)
+    except ClosedError:
+        child_endpoint().unsent(handing)
 
 
 def child_endpoint() -> Endpoint:

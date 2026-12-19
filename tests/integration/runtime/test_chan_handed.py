@@ -101,7 +101,59 @@ class Undecodable:
         return (_fails, ())
 
 
+class _Gated:
+    """*peers*' condition: once armed, rt-io's release of it after naming a
+    token a take() waits for holds rt-io until that take() has returned."""
+
+    def __init__(self, peers: Peers, taken: threading.Event) -> None:
+        self._cond, self._peers, self._taken = peers._cond, peers, taken  # Private
+        self._depth = threading.local()
+        self.armed = True
+
+    def __enter__(self) -> _Gated:
+        self._cond.__enter__()
+        self._depth.n = getattr(self._depth, "n", 0) + 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._depth.n -= 1
+        peers = self._peers
+        fire = (
+            self.armed
+            and self._depth.n == 0
+            and peers._io.on_thread()  # Private
+            and any(t in peers._handed for t in peers._taking)  # Private
+        )
+        self.armed = self.armed and not fire
+        self._cond.__exit__(*exc)
+        if fire:
+            self._taken.wait(DUE)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cond, name)
+
+
 class TestLinks:
+    def test_a_wait_named_as_a_take_returns_is_resumed(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B's take() pops the token as soon as rt-io lets go of the lock it
+        named it under: the Await that holds B's link to main still resumes."""
+        taken = threading.Event()
+        take = three.b.take
+
+        def taking(home: int, token: Any) -> Any:
+            try:
+                return take(home, token)
+            finally:
+                taken.set()
+
+        monkeypatch.setattr(three.b, "take", taking)
+        gated = _Gated(three.b, taken)
+        monkeypatch.setattr(three.b, "_cond", gated)
+        three.proxy(Chan(1))  # waits for B's link to main to resume
+        assert not gated.armed  # the take() did wait, and won the race
+
     def test_the_user_calls_the_home_over_their_own_link(self, three: Three) -> None:
         proxy = three.proxy(Chan(1))
         assert proxy._endpoint is three.link(three.b, A)  # Private
@@ -351,21 +403,29 @@ class TestUnsent:
         assert box.recv(timeout=DUE) == 2  # main has read what A sent it before
         assert not three.main._handed  # Private
 
-    def test_a_post_queued_as_its_link_closes_hands_nothing_on(
-        self, three: Three
+    @pytest.mark.parametrize("sent", ["post", "give_back", "control"])
+    def test_a_frame_queued_as_its_link_closes_hands_nothing_on(
+        self, three: Three, sent: str
     ) -> None:
         """Queued, then dropped by the close before rt-io writes it: A names
-        it to no one."""
+        the Chan it carries to no one."""
         chan: Chan[int] = Chan(1)
         proxy = three.proxy(chan)  # B's, on its link to A
-        posted: queue.SimpleQueue[bool] = queue.SimpleQueue()
+        to_main = three.b_main
 
-        def post_then_close() -> None:  # on rt-io: the drain runs after
-            posted.put(three.b_main.post(1, "send", (proxy,)))
-            three.b_main.close()
+        def send() -> None:  # on rt-io: the drain runs after
+            if sent == "post":
+                assert to_main.post(1, "send", (proxy,))
+            elif sent == "give_back":
+                to_main.give_back(1, proxy, 1)
+            else:
+                data, handing = to_main.encode_handed(proxy)
+                to_main.send_control(data, handing)
+            to_main.close()
 
-        three.io.call_soon(post_then_close)
-        assert posted.get(timeout=DUE)  # queued
+        sync: queue.SimpleQueue[None] = queue.SimpleQueue()
+        three.io.call_soon(lambda: [send(), sync.put(None)])
+        sync.get(timeout=DUE)
         proxy.send(1, timeout=DUE)  # A has read what B sent it before
         assert chan.recv(0) == 1
         box: Chan[int] = Chan(None)

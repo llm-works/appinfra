@@ -212,16 +212,12 @@ class RemoteTask(Handle):
     def _ask(self, data: bytes, call: Packed, handed: Handing) -> None:
         """Ask the main runtime to spawn the task of *data*: the Chans *call*
         and the request hand over go with it, or are released."""
-        handing = call.handed + handed
-        child_endpoint().ahead(handing)  # dropped with the link, if it ended
         try:
-            ask(SPAWN, data, self._answered)
+            ask(SPAWN, data, self._answered, call.handed + handed)
         except ClosedError:  # the link ended: what was handed for it may be
             # held again since its home dropped what it held
             self._hand_done(False)
             self._unsent(call, handed)
-            return
-        child_endpoint().hand_on(handing)
 
     def _unsent(self, call: Packed, handed: Handing) -> None:
         """The request is never sent: release what it and *call* handed over,

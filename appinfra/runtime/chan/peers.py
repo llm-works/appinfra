@@ -113,8 +113,8 @@ class Peers:
         # Main's: the making of the links between its children
         self.broker = Broker(self) if me == MAIN else None
         # Guards _links, _departed, _handed, _named_on and _taking; take()
-        # waits on it
-        self._cond = threading.Condition()
+        # waits on it. Reentrant: _resume_ready() runs under it too
+        self._cond = threading.Condition(threading.RLock())
         self._links: dict[int, Side] = {}
         # Processes whose current link here closed with frames held: each
         # Hand they sent here read, though the link has not ended yet
@@ -296,7 +296,8 @@ class Peers:
             if frame.error is None:
                 self._named_on[frame.token] = link
             self._cond.notify_all()
-        self._resume_ready()
+            # Under the lock: a take() woken by it pops the token once it is free
+            self._resume_ready()
 
     def fail(self, home: int) -> None:
         """rt-io: there is no link to *home*: its tokens not named fail."""
@@ -307,7 +308,7 @@ class Peers:
                     if h == home and t not in self._handed:
                         self._handed[t] = Handed(t, error=error)
             self._cond.notify_all()
-        self._resume_ready()
+            self._resume_ready()  # under the lock, as _named()'s
 
     def _awaited(self, token: Token) -> bool:
         """Under the condition: whether something waits for *token*."""

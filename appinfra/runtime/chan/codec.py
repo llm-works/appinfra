@@ -91,8 +91,9 @@ class LinkCodec(Codec):
         return data
 
     def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
-        """encode(), and what it handed over; nothing is posted: the caller
-        posts ahead() and hand_on() if the bytes are sent, unsent() if not."""
+        """encode(), and what it handed over; nothing is posted: the frame
+        that carries the bytes is posted with it (Endpoint.send_control()),
+        or unsent() releases it."""
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, self)
         try:
@@ -113,7 +114,8 @@ class LinkCodec(Codec):
 
     def hand_on(self, handing: Handing) -> None:
         """Tell the homes of the Chans of other links *handing* carries that
-        they were handed: once the frame that carries them is posted."""
+        they were handed: once the frame that carries them is written, or for
+        encode(), is to be posted next."""
         for far, object_id, token in handing.hands:
             far.hand(object_id, self._side.peer, token)
 
