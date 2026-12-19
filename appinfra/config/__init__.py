@@ -13,6 +13,7 @@ This module provides:
 from .config import Config
 from .constants import MAX_CONFIG_SIZE_BYTES
 from .spec import AUTO, Auto, ConfigFile, ConfigSpec
+from .units import Duration, Size
 from .watcher import ConfigWatcher
 
 # The schema models need pydantic (the validation extra); without it they are not exported
@@ -34,6 +35,9 @@ __all__ = [
     "ConfigFile",
     "AUTO",
     "Auto",
+    # Pydantic field types for durations and sizes
+    "Duration",
+    "Size",
     # Constants
     "MAX_CONFIG_SIZE_BYTES",
     # Validation (optional)

@@ -18,8 +18,9 @@ import yaml
 
 from ..dot_dict import DotDict
 from ..envelope import Envelope
-from ..errors import UndeclaredConfigPathError
+from ..errors import ConfigError, UndeclaredConfigPathError
 from ..yaml._utils import substitute_references
+from ..yaml.units import Quantity, plain
 from .constants import MAX_CONFIG_SIZE_BYTES
 from .spec import AUTO, Auto, ConfigFile, ConfigSpec, _resolve_origin
 
@@ -154,6 +155,7 @@ def _load_yaml_with_includes(
                 origin=origin,
                 env_overrides=env_overrides,
                 allowed_paths=allowed_paths,
+                _keep_quantities=True,
             )
         except yaml.YAMLError as e:
             raise e
@@ -375,10 +377,12 @@ class Config(DotDict):
 
         config_data, self._source_map = self._read_yaml(fname_path)
 
+        # The converted value of each override, by its env path, for get_env_overrides()
+        self._applied_overrides: dict[str, Any] = {}
         if self._enable_env_overrides:
             config_data = self._apply_env_overrides(config_data)
 
-        self.set(**config_data)
+        self.set(**plain(config_data))
         self.set(**self._resolve(self.dict()))
 
     def _read_yaml(self, fname_path: Path) -> tuple[Any, dict[str, Path | None]]:
@@ -485,8 +489,15 @@ class Config(DotDict):
             # Convert INFRA_LOGGING_LEVEL -> ['logging', 'level']
             config_path = self._env_key_to_path(env_key)
 
-            # Apply the override
-            self._set_nested_value(config_data, config_path, env_value)
+            # Apply the override; one a !duration or !size value cannot read raises
+            # ValueError
+            try:
+                applied = self._set_nested_value(config_data, config_path, env_value)
+            except ValueError as e:
+                raise ConfigError(
+                    f"env override {env_key}: {e}", env_name=env_key
+                ) from None
+            self._applied_overrides[".".join(config_path)] = plain(applied)
 
         return config_data
 
@@ -537,7 +548,7 @@ class Config(DotDict):
 
     def _set_nested_value(
         self, data: dict[str, Any], path: list[str], value: Any
-    ) -> None:
+    ) -> Any:
         """
         Set a nested value in the configuration dictionary.
 
@@ -553,13 +564,16 @@ class Config(DotDict):
             path: List of keys representing the path to the value.
             value: Raw env value (string) to convert and assign.
 
+        Returns:
+            The value converted per `_override_value`.
+
         Raises:
             UndeclaredConfigPathError: If any segment of `path` does not
                 match a declared yaml key at its level, or if traversal
                 hits a non-dict before reaching the leaf.
         """
         if not path:
-            return
+            return None
 
         current = data
         i = 0
@@ -578,14 +592,14 @@ class Config(DotDict):
                 raise UndeclaredConfigPathError(self._env_prefix, path)
 
             if consumed == remaining:
-                self._set_final_value(current, matched_key, value)
-                return
+                return self._set_final_value(current, matched_key, value)
 
             current = current[matched_key]
             i += consumed
+        return None
 
-    def _set_final_value(self, target: dict[str, Any], key: str, raw: str) -> None:
-        """Assign a raw env value to the matched yaml key.
+    def _set_final_value(self, target: dict[str, Any], key: str, raw: str) -> Any:
+        """Assign a raw env value to the matched yaml key; the value converted.
 
         The value is converted per `_override_value`. When the existing yaml
         value is a list, a non-None scalar override is wrapped into a
@@ -600,34 +614,25 @@ class Config(DotDict):
             and value is not None
             and not isinstance(value, list)
         ):
-            value = [value]
-        target[key] = value
+            target[key] = [value]
+        else:
+            target[key] = value
+        return target[key]
 
     def _override_value(self, existing: Any, raw: str) -> Any:
         """Convert a raw env value for the yaml value it overrides.
 
         An override of a secret replaces its value, not its Envelope, and is
         taken verbatim: a password like ``1234`` or ``a,b`` is not a number or
-        a list.
+        a list. An override of a ``!duration`` or ``!size`` value is read as
+        one (``10s``, ``1MB``); null clears it.
         """
         if isinstance(existing, Envelope):
             return Envelope(raw)
-        return self._convert_env_value(raw)
-
-    def _loaded_value(self, path: list[str]) -> Any:
-        """Return the loaded value an env path names, or None if it names none.
-
-        Keys are matched like `_set_nested_value` matches them.
-        """
-        current: Any = self.dict()
-        i = 0
-        while i < len(path):
-            key, consumed = self._match_key_greedy(current, path, i)
-            if key is None:
-                return None
-            current = current[key]
-            i += consumed
-        return current
+        value = self._convert_env_value(raw)
+        if isinstance(existing, Quantity) and value is not None:
+            return Quantity.parse(existing.kind, raw)
+        return value
 
     def _match_key_greedy(
         self, data: dict[str, Any], path: list[str], start_idx: int
@@ -730,24 +735,12 @@ class Config(DotDict):
 
     def get_env_overrides(self) -> dict[str, Any]:
         """
-        Get all environment variable overrides that would be applied.
+        Get the environment variable overrides the last load applied.
 
         Returns:
-            Dictionary of environment variable overrides
+            Each override's converted value, by its dotted env path
         """
-        if not self._enable_env_overrides:
-            return {}
-
-        env_vars = self._collect_env_vars()
-        overrides = {}
-
-        for env_key, env_value in env_vars.items():
-            config_path = self._env_key_to_path(env_key)
-            path_str = ".".join(config_path)
-            existing = self._loaded_value(config_path)
-            overrides[path_str] = self._override_value(existing, env_value)
-
-        return overrides
+        return dict(self._applied_overrides)
 
     def validate(self, raise_on_error: bool = True) -> bool | Any:
         """

@@ -78,6 +78,13 @@ class TestFromConfig:
         assert config == Config(process=ProcessConfig(method="spawn"), stop_timeout=0.5)
         assert Config.from_config({"stop_timeout": 12}).stop_timeout == 12.0
 
+    @pytest.mark.parametrize("value", ["soon", None, True, [1]])
+    def test_neither_seconds_nor_a_duration_is_refused(self, value: object) -> None:
+        with pytest.raises(
+            ValueError, match="stop_timeout must be seconds or a duration"
+        ):
+            Config.from_config({"stop_timeout": value})
+
     def test_the_kill_timeout_is_read_from_the_section(self) -> None:
         config = Config.from_config({"kill_timeout": "250ms", "stop_timeout": 2})
         assert config == Config(stop_timeout=2.0, kill_timeout=0.25)

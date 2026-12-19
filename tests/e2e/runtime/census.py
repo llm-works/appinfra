@@ -9,6 +9,7 @@ units running, and how many processes the units ran in."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import itertools
 import json
@@ -16,9 +17,10 @@ import os
 import re
 import sys
 import threading
+import time
 import types
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
 from appinfra.log import Logger
@@ -32,6 +34,7 @@ from appinfra.runtime import (
     Task,
     TaskKind,
 )
+from appinfra.runtime.core.process import _ProcessTask
 from appinfra.service import Config, Service, Services
 from tests.e2e.runtime import jobs
 from tests.helpers.lg import quiet_lg
@@ -46,6 +49,7 @@ _TASK_THREAD = re.compile(r"appinfra-rt-\d+(-.+)?")
 def snapshot() -> dict[str, Any]:
     """The threads besides the main one, by name, the coroutines, by
     function, and the asyncio tasks alive in this process."""
+    _starters_ended()
     gc.collect()
     found = gc.get_objects()
     coroutines = (o.cr_code.co_qualname for o in found if _is_coroutine(o))
@@ -58,6 +62,39 @@ def snapshot() -> dict[str, Any]:
         "coroutines": Counter(coroutines),
         "tasks": sum(isinstance(o, asyncio.Task) for o in found),
     }
+
+
+# The starting threads of the process tasks launched so far. Each ends on its
+# own once it has handed its child to rt-io, which nothing signals, and may
+# still run after the child's units report
+_STARTERS: list[threading.Thread] = []
+
+
+@contextlib.contextmanager
+def _recording_starters() -> Iterator[None]:
+    """Record each process task's starting thread as the task is launched."""
+    launch = _ProcessTask.launch
+
+    def recorded(task: _ProcessTask) -> None:
+        launch(task)
+        starter = task._starter
+        assert starter is not None  # launch() has just made it
+        _STARTERS.append(starter)
+
+    _ProcessTask.launch = recorded  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        _ProcessTask.launch = launch  # type: ignore[method-assign]
+
+
+def _starters_ended() -> None:
+    """Wait for every recorded starting thread to end; TimeoutError past DUE."""
+    deadline = time.monotonic() + DUE
+    for thread in _STARTERS:
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            raise TimeoutError(f"a process task's starting thread ran past {DUE} s")
 
 
 def _is_coroutine(found: object) -> bool:
@@ -187,7 +224,7 @@ def census(kind: str, first: int, more: int) -> dict[str, Any]:
     """Snapshots with no, *first*, *first* + *more* and no units of *kind*
     again, and the processes the units ran in at each size."""
     lg = quiet_lg()
-    with Runtime(lg) as rt:
+    with _recording_starters(), Runtime(lg) as rt:
         units = _units(kind, rt, lg)
         snapshots, pids, children = [snapshot()], {os.getpid()}, []
         for count in (first, more):

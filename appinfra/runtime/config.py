@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Any
 
-from ..time.delta import InvalidDurationError, delta_to_secs
+from ..time.delta import delta_to_secs
 from .core.task import Target
 
 # The start methods a process task's child may use. Not fork: a running
@@ -153,14 +153,16 @@ def _target(value: Any) -> Target:
 
 def _seconds(name: str, value: Any) -> float:
     """*value* in seconds: a number, or a duration string such as "2s"."""
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
         raise ValueError(f"{name} must be seconds or a duration, not {value!r}")
-    if isinstance(value, int | float):
+    if not isinstance(value, str):
         return float(value)
     try:
-        return delta_to_secs(str(value))
-    except InvalidDurationError as e:
-        raise ValueError(f"{name} must be seconds or a duration, not {value!r}") from e
+        return delta_to_secs(value)
+    except ValueError:
+        raise ValueError(
+            f"{name} must be seconds or a duration, not {value!r}"
+        ) from None
 
 
 # The config of a runtime given none; frozen, so one instance serves every one

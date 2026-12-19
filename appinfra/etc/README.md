@@ -45,13 +45,12 @@ logging:
       micros: false           # Show microseconds (overwrites global setting)
 
     file_logger:               # Arbitrary handler name chosen by user
-      type: file               # Handler type
+      type: rotating_file      # Handler type: file, rotating_file or timed_rotating_file
       enabled: true            # Enable file logging
       level: debug            # Override global level - log more details
       format: text            # Format: text, json (set to json for JSON output)
       file: "logs/app.log"    # Output file path (same for both text and JSON)
-      rotation: size          # Rotation: none, size, timed
-      max_size: "50MB"        # Max file size before rotation
+      max_bytes: !size 50MB   # Rotate past this size
       backup_count: 5         # Number of backup files to keep
 
     database_logger:           # Arbitrary handler name chosen by user
@@ -62,16 +61,15 @@ logging:
       table: error_logs       # Database table name
       db: main                # Database connection to use
       batch_size: 10          # Batch size for database inserts
-      flush_interval: 30      # Flush interval in seconds
+      flush_interval: !duration 30s  # How often to flush
 
     # Example: Additional handlers with custom names
     # json_file:
-    #   type: file
+    #   type: rotating_file
     #   enabled: true
     #   format: json             # Enable JSON output
     #   file: "logs/app.json"   # You can even change the filename
-    #   rotation: daily         # Different rotation for JSON logs
-    #   max_size: "10MB"
+    #   max_bytes: !size 10MB
     #   backup_count: 30
 ```
 

@@ -242,10 +242,10 @@ class TestSizeToBytesValidation:
         with pytest.raises(InvalidSizeError, match="Could not parse"):
             size_to_bytes("abc")
 
-    def test_missing_unit_raises(self):
-        """Test missing unit raises error."""
+    def test_missing_unit_raises_when_strict(self):
+        """Test missing unit raises error in strict mode."""
         with pytest.raises(InvalidSizeError, match="Could not parse"):
-            size_to_bytes("1024")
+            size_to_bytes("1024", strict=True)
 
     def test_unknown_unit_raises(self):
         """Test unknown unit raises error."""
@@ -314,3 +314,45 @@ class TestValidateSize:
         """Test extremely large values return False."""
         # More than 1 exabyte
         assert validate_size(1024**7) is False
+
+
+class TestSizeToBytesNumbers:
+    """size_to_bytes(): a whole number, or a size string, in bytes."""
+
+    @pytest.mark.parametrize(
+        ("value", "nbytes"),
+        [
+            ("256KB", 256 * 1024),
+            ("256KiB", 256 * 1024),
+            ("1.5MB", 3 << 19),
+            ("500B", 500),
+            ("4096", 4096),
+            (" 64 ", 64),
+            (0, 0),
+            (65536, 65536),
+        ],
+    )
+    def test_a_size_or_a_whole_number_is_bytes(
+        self, value: str | int, nbytes: int
+    ) -> None:
+        result = size_to_bytes(value)
+        assert result == nbytes
+        assert type(result) is int
+
+    @pytest.mark.parametrize(
+        "value", ["big", "1.5", "-1", -1, 1.5, "", False, None, 1024**7]
+    )
+    def test_anything_else_is_refused(self, value: object) -> None:
+        with pytest.raises(InvalidSizeError):
+            size_to_bytes(value)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("value", ["4096", 4096])
+    def test_strict_wants_a_unit(self, value: str | int) -> None:
+        with pytest.raises(InvalidSizeError):
+            size_to_bytes(value, strict=True)
+
+    def test_strict_reads_a_size(self) -> None:
+        assert size_to_bytes("1.5MB", strict=True) == 3 << 19
+
+    def test_the_error_is_a_value_error(self) -> None:
+        assert issubclass(InvalidSizeError, ValueError)

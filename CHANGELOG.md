@@ -11,6 +11,9 @@ For API stability guarantees and deprecation policy, see
 ## [Unreleased]
 
 ### Added
+- YAML tags `!duration` (float seconds) and `!size` (int bytes, KB = 1024), chainable with `!env`
+  (`!env VAR !duration`); an `INFRA_*` override of a tagged value is read as its kind. The
+  pydantic field types `appinfra.config.Duration` and `Size` take a number or such a string.
 - `delta_str(..., space=True)` and `size_str(..., space=True)`: a space between each number and
   its unit (`"1 h 1 m 1 s"`, `"27 μs"`, `"1.5 KB"`); `delta_to_secs()` reads that form too, as
   `size_to_bytes()` already did.
@@ -110,6 +113,12 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- **Breaking:** `delta_to_secs()` and `size_to_bytes()` also take a number, or a string of one,
+  as seconds or bytes (`strict=True` wants a unit), and refuse what `validate_duration()` /
+  `validate_size()` refuse. Their first argument is positional-only (it was `duration_str` /
+  `size_str_input`). `InvalidDurationError` and `InvalidSizeError` are now `ValueError`s.
+- `etc/lg.yaml`'s file handler rotates by size (`rotating_file`, `max_bytes: !size 50MB`); its
+  former `max_size` key was never read.
 - **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
   records, refuses the runtime's blocking calls with `RuntimeError`, as on the I/O thread.
 - A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
@@ -215,6 +224,8 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
+  as a `file` handler does; it raised `LogConfigError` before.
 - A process task's child logging faster than the parent's handlers waits for them, as a log call
   does in one process; its records no longer pile up in memory without bound. How far it may run
   ahead is `ProcessConfig.log_buffer` (`process.log_buffer`, 256 KiB by default).

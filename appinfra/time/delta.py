@@ -33,7 +33,7 @@ MILLISECONDS_PER_SECOND = 1000
 MICROSECONDS_PER_SECOND = 1_000_000
 
 
-class InvalidDurationError(Exception):
+class InvalidDurationError(ValueError):
     """Raised when an invalid duration value or string is provided."""
 
 
@@ -429,35 +429,52 @@ def _validate_parsed_matches(matches: list[tuple[str, str]], duration_str: str) 
         )
 
 
-def delta_to_secs(duration_str: str) -> float:
+def delta_to_secs(value: str | int | float, /, strict: bool = False) -> float:
     """
-    Parse a duration string back to seconds.
-
-    Supports formats produced by delta_str(), with or without its spaces:
-    - "1h30m" → 5400.0
-    - "1 h 30 m" → 5400.0
-    - "45.5s" → 45.5
-    - "2d12h30m45s" → 219045.0
-    - "1ms" → 0.001
-    - "5μs" → 0.000005
+    Parse a duration, as delta_str() writes it with or without spaces, to seconds.
 
     Args:
-        duration_str: Duration string to parse
-
-    Returns:
-        Duration in seconds as float
+        value: A duration string such as "1h30m" (units d, h, m, s, ms, μs),
+            or seconds: a number or a string holding one.
+        strict: Take only a string with units: refuse 30 and "30".
 
     Raises:
-        InvalidDurationError: If the string cannot be parsed
+        InvalidDurationError: If *value* is not a duration, or fails
+            validate_duration()
 
     Examples:
         >>> delta_to_secs('1h30m')
         5400.0
-        >>> delta_to_secs('45.5s')
-        45.5
         >>> delta_to_secs('2d12h30m45.500s')
         219045.5
+        >>> delta_to_secs(30)
+        30.0
     """
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise InvalidDurationError(f"Not a duration: {value!r}")
+    if not isinstance(value, str):
+        if strict:
+            raise InvalidDurationError(f"Not a duration string: {value!r}")
+        secs = float(value)
+    else:
+        secs = _seconds_from_string(value, strict)
+    if not validate_duration(secs):
+        raise InvalidDurationError(f"Duration must be 0 to 1000 years, not {value!r}")
+    return secs
+
+
+def _seconds_from_string(text: str, strict: bool) -> float:
+    """Seconds a duration string, or unless *strict* a number string, gives."""
+    if not strict:
+        try:
+            return float(text)
+        except ValueError:
+            pass
+    return _parse_duration_string(text)
+
+
+def _parse_duration_string(duration_str: str) -> float:
+    """Parse a string of numbers with units, such as "1h30m", to seconds."""
     duration_str = _validate_duration_string(duration_str)
 
     # Pattern to match time components: number followed by unit

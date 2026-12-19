@@ -38,13 +38,12 @@ logging:
       stream: stderr
 
     file:
-      type: file
+      type: rotating_file        # file, rotating_file (by size) or timed_rotating_file
       enabled: false
       level: trace
       format: text
       file: "logs/app.log"
-      rotation: size             # none, size, timed
-      max_size: "50MB"
+      max_bytes: !size 50MB      # rotate past this size; 0 never rotates
       backup_count: 5
 
     database:
@@ -55,9 +54,9 @@ logging:
       table: error_logs
       db: main
       batch_size: 10
-      flush_interval: 30
+      flush_interval: !duration 30s
       critical_flush:
         enabled: true
         trigger_fields: ["exception"]
-        timeout: 5.0
+        timeout: !duration 5s
         fallback_to_console: true
