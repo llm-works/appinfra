@@ -122,7 +122,7 @@ class Peers:
         self.me = me
         # Main's: the making of the links between its children
         self.broker = Broker(lg, self) if me == MAIN else None
-        # Guards _links, _departed, _handed, _named_on, _taking, _spent and
+        # Guards _links, _departed, _handed, _named_on, _taking, _owed and
         # _io_gone; take() waits on it. Reentrant: _resume_ready() runs under it
         self._cond = threading.Condition(threading.RLock())
         self._links: dict[int, Side] = {}
@@ -132,7 +132,7 @@ class Peers:
         # The link each was named on: its id is one of that link's home
         self._named_on: dict[Token, Side] = {}
         self._taking: set[Token] = set()  # take() waits for each
-        self._spent: dict[Token, int] = {}  # taken failures: home may name yet
+        self._owed: dict[Token, int] = {}  # failed here: its home's answer may come
         self._counts = itertools.count(1)  # of tokens
         # rt-io's alone
         self._wanting: dict[int, list[OnLink]] = {}
@@ -190,8 +190,6 @@ class Peers:
                     self._taking.discard(token)
             named = self._handed.pop(token, None)
             link = self._named_on.pop(token, None)
-            if named is not None and named.errno:  # its home lives: it may name it yet
-                self._spent[token] = home
         if named is None or named.error is not None or link is None:
             why = "never named" if named is None else named.error
             message = f"channel of process {home} not handed: {why}"
@@ -324,8 +322,8 @@ class Peers:
     def _named(self, link: Side, frame: Handed) -> None:
         """A Chan handed here is named on *link*: resume what waits for it."""
         with self._cond:
-            spent = self._spent.pop(frame.token, None) is not None  # taken already
-            if spent or frame.token in self._handed:  # the first answer stands
+            owed = self._owed.pop(frame.token, None) is not None  # failed here
+            if owed or frame.token in self._handed:  # the first answer stands
                 if frame.error is None:  # no proxy takes this handing over
                     link.release(frame.object_id, 1)
                 return
@@ -350,6 +348,8 @@ class Peers:
                 for t, h in waiting.homes.items():
                     if h == home and t not in self._handed:
                         self._handed[t] = Handed(t, error=error, errno=code)
+                        if code:  # its home lives: its answer may come yet
+                            self._owed[t] = home
             self._cond.notify_all()
             self._resume_ready()  # under the lock, as _named()'s
 
@@ -424,8 +424,8 @@ class Peers:
             self.broker.departed(peer)  # ahead of all main sends of its end
         with self._cond:
             del self._links[peer]
-            for token in [t for t, home in self._spent.items() if home == peer]:
-                del self._spent[token]  # gone: it names nothing more
+            for token in [t for t, home in self._owed.items() if home == peer]:
+                del self._owed[token]  # gone: it names nothing more
         for resume in self._after_ended.pop(peer, []):
             self._io.call_soon(resume)
         if self.broker is not None:

@@ -375,13 +375,14 @@ class TestLinks:
         assert isinstance(error, OSError) and error.errno == errno.EMFILE
         assert len(at_b) == 0
 
-    @pytest.mark.parametrize("taken", [False, True], ids=["named", "taken first"])
+    @pytest.mark.parametrize("order", ["named", "taken first", "home failed"])
     def test_a_naming_after_a_token_failed_does_not_replace_the_failure(
-        self, three: Three, taken: bool
+        self, three: Three, order: str
     ) -> None:
         """A token failed, as when main could not link B to A: a naming of
         it that comes after, over a link made since, is not taken, and its
-        handing over is released at its home, though the failure was taken."""
+        handing over is released at its home, though the failure was taken.
+        Nothing is kept for it once its home has answered."""
         token = (MAIN, 999)
         to_b = three.link(three.main, B)
         object_id = to_b.home.register(Chan(1))
@@ -400,15 +401,21 @@ class TestLinks:
             assert raised.value.errno == errno.EMFILE
 
         on_io(lambda: three.b._await({token: A}, lambda: None))  # Private
-        on_io(lambda: three.b.fail(A, errno.EMFILE))
-        if taken:
+        if order == "home failed":  # A's own ask failed: main relays its answer
+            failed = Handed(token, error="no link", errno=errno.EMFILE)
+            on_io(lambda: three.b._named(three.b_main, failed))  # Private
             take()
-            on_io(name)
         else:
-            on_io(name)
-            take()
-        assert wait_until(lambda: to_b.home.exported(object_id) is None)
+            on_io(lambda: three.b.fail(A, errno.EMFILE))
+            if order == "taken first":
+                take()
+                on_io(name)
+            else:
+                on_io(name)
+                take()
+            assert wait_until(lambda: to_b.home.exported(object_id) is None)
         assert token not in three.b._handed  # Private
+        assert token not in three.b._owed  # Private
 
     def test_a_take_once_rt_io_has_ended_raises(self, three: Three) -> None:
         three.io.stop()

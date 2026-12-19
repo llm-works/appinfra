@@ -169,7 +169,7 @@ class IO:
         self._unwritten: list[Conn] = []
         self._stopping = False  # the thread's: leave the loop this round
         self._hot, self._hot_until = False, 0.0  # polling, and until when: _HOT
-        self._ended = False  # the thread has ended: call_soon() drops
+        self._ended = False  # ending or ended: call_soon() drops, at_end() refuses
         # Set by stop() under _lock, which open() takes too: a connection
         # opened before it queues its registration ahead of _stop, so the
         # thread serves it and _shut() closes it; one after it is refused
@@ -232,8 +232,8 @@ class IO:
 
     def at_end(self, fn: Callable[[], None]) -> bool:
         """Run *fn* on the thread as it ends, once every connection's on_close
-        and every watch's on_shut has run; False, never run, if it has ended
-        already."""
+        and every watch's on_shut has run; False, never run, once its at_end
+        callbacks have begun."""
         with self._lock:
             if self._ended:
                 return False
