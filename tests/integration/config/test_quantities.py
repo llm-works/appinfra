@@ -81,6 +81,27 @@ class TestOverrides:
         monkeypatch.setenv("INFRA_SVC_TIMEOUT", "2m")
         assert config.svc.timeout == config.get_env_overrides()["svc.timeout"] == 60.0
 
+    def test_get_env_overrides_reports_a_list_as_stored(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A scalar override of a list is stored as a list, and reported as one."""
+        path = tmp_path / "config.yaml"
+        path.write_text("items: [a, b]\n")
+        monkeypatch.setenv("INFRA_ITEMS", "x")
+        config = Config.from_path(path)
+        assert config["items"] == config.get_env_overrides()["items"] == ["x"]
+
+    @pytest.mark.parametrize(("override", "expected"), [("1MB", 1048576), (None, None)])
+    def test_an_unset_optional_variable_keeps_its_kind(
+        self, tmp_path: Path, monkeypatch, override: str | None, expected: int | None
+    ) -> None:
+        path = tmp_path / "config.yaml"
+        path.write_text("buffer: !env? TEST_UNSET_CACHE_SIZE !size\n")
+        monkeypatch.delenv("TEST_UNSET_CACHE_SIZE", raising=False)
+        if override is not None:
+            monkeypatch.setenv("INFRA_BUFFER", override)
+        assert Config.from_path(path).buffer == expected
+
     def test_a_value_from_an_include_keeps_its_kind(
         self, tmp_path: Path, monkeypatch
     ) -> None:

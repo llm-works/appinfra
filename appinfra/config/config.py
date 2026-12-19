@@ -617,7 +617,7 @@ class Config(DotDict):
             target[key] = [value]
         else:
             target[key] = value
-        return value
+        return target[key]
 
     def _override_value(self, existing: Any, raw: str) -> Any:
         """Convert a raw env value for the yaml value it overrides.

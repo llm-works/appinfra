@@ -944,6 +944,7 @@ class Loader(yaml.SafeLoader):
         except ValueError as e:
             ctx = self._create_error_context(node)
             raise yaml.YAMLError(f"!{kind}: {e} ({ctx.format_location()})") from None
+        assert quantity.value is not None  # parsed from text: always a number
         return quantity if self.keep_quantities else quantity.value
 
     def reset_constructor(self, node: Any) -> Any:
@@ -1586,7 +1587,10 @@ def _register_env_quantity(kind: Kind) -> None:
     @register_chain("env?", kind)
     def _optional(loader: Loader, node: yaml.Node) -> Quantity | float | int | None:
         text = loader._construct_env(node, optional=True)
-        return None if text is None else loader._quantity(kind, text, node)
+        if text is not None:
+            return loader._quantity(kind, text, node)
+        # Unset: no value, but the kind stays for Config's INFRA_* overrides
+        return Quantity(kind, None) if loader.keep_quantities else None
 
 
 _register_env_quantity("duration")

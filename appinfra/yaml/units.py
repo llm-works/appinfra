@@ -25,7 +25,7 @@ class Quantity:
     """A ``!duration`` or ``!size`` value, kept with its kind while a config loads."""
 
     kind: Kind
-    value: float | int
+    value: float | int | None
 
     @classmethod
     def parse(cls, kind: Kind, text: str) -> Quantity:
