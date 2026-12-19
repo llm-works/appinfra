@@ -453,18 +453,18 @@ class IO:
             self._release()
 
     def _end_all(self) -> None:
-        """Thread, at its end: run every on_close, on_shut and at_end."""
+        """Thread, at its end: run every on_close, on_shut and at_end; the
+        first SystemExit among them is raised once all have run."""
+        raised: list[BaseException] = []
         with self._lock:
             self._stopped = True
             pending, self._pending = self._pending, set()
             watches, self._pending_watches = self._pending_watches, set()
         # Outside the lock: on_close runs here. A pending one is not in _conns,
         # so _finish() does not unregister it
-        for conn in [*self._conns, *pending]:
-            conn._lost()
+        self._run_each([c._lost for c in [*self._conns, *pending]], raised)
         # After the connections: a watch's owner sees its link end first
-        for watch in [*self._watches, *watches]:
-            self.guarded(watch.on_shut)
+        self._run_each([w.on_shut for w in [*self._watches, *watches]], raised)
         self._watches.clear()
         self._timers.clear()
         # After every on_close: what they handed in is released with the rest.
@@ -472,8 +472,20 @@ class IO:
         with self._lock:
             at_end, self._at_end = self._at_end, []
             self._ended = True
-        for fn in at_end:
-            self.guarded(fn)
+        self._run_each(at_end, raised)
+        if raised:
+            raise raised[0]
+
+    def _run_each(
+        self, fns: list[Callable[[], None]], raised: list[BaseException]
+    ) -> None:
+        """Thread: run each of *fns*, guarded; one past guarded(), as a
+        SystemExit, is kept in *raised*, and the rest still run."""
+        for fn in fns:
+            try:
+                self.guarded(fn)
+            except BaseException as e:
+                raised.append(e)
 
     def _release(self) -> None:
         """Thread, at its very end: drop the calls and waits left, close the rest."""

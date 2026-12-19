@@ -609,16 +609,19 @@ class TestWaitedCalls:
         self, end_raises: bool
     ) -> None:
         """Queued behind a call that ends the thread: it never runs, and its
-        wait ends with the thread, though an end callback raises SystemExit."""
+        wait ends with the thread, though an end callback raises SystemExit;
+        the end callbacks after it run too."""
         rt_io = IO(MagicMock())
         rt_io.start()
         go = threading.Event()
+        after: list[bool] = []
         if end_raises:
 
             def end_exits() -> None:
                 raise SystemExit
 
             rt_io.at_end(end_exits)
+            rt_io.at_end(lambda: after.append(True))
 
         def end_thread() -> None:
             go.wait(DUE)
@@ -637,6 +640,7 @@ class TestWaitedCalls:
         assert got.get(timeout=DUE) is False
         assert not ran
         rt_io._thread.join(DUE)  # Private: its SystemExit is this test's
+        assert after == ([True] if end_raises else [])
 
     def test_a_waited_call_on_the_thread_is_refused(self, io: IO) -> None:
         raised: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
