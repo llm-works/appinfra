@@ -85,9 +85,11 @@ takes a factory, a function that makes one (see [Restarts](#restarts)). It raise
 `depends_on` is not a sequence of names or `restart` not a `RestartPolicy`, and `RuntimeError`
 once the `Services` has stopped.
 
-`services.remove(name)` ends one service for good: its run is cancelled, or the restart due
-dropped, and it is not restarted. It returns the run's task, to join, or `None`; the name is
-free once that run has ended.
+`services.remove(name, timeout=None)` ends one service for good: its run is cancelled, or the
+restart due dropped, and it is not restarted. A run not ended within `timeout` seconds
+(`config.stop_timeout` if `None`) is killed, as in a stop of the `Services`. It returns the run's
+task, to join, or `None`; the name is free once that run has ended. The services depending on it
+are not stopped. `ValueError` if `timeout` is not finite and above 0.
 
 `services.cancel()` stops every service (see [Stopping](#stopping)); `join()` or `wait()` then
 waits for the manager.
@@ -199,6 +201,9 @@ web: told at once      share 30/3 = 10 s
 api: told as web ends  share 1/2 of what is left
 db:  told as api ends  share all that is left
 ```
+
+A service removed before the stop is not held for those depending on it: it is killed at the end
+of its share or at its removal's timeout, whichever comes first.
 
 A kill is `Task.kill()` (see the runtime's [Stopping](runtime.md#stopping)): a service on a
 thread that ignores its stop cannot be ended, and its task is lost the runtime's `kill_timeout`
@@ -347,10 +352,10 @@ Services already running are left as they are.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `start_timeout` | `30.0` | seconds a service has to be ready (see [Readiness](#readiness)) |
-| `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)) |
+| `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)), and a `remove()` by default |
 | `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
 
-Both timeouts must be above 0, or `Config()` raises `ValueError`.
+Both timeouts must be finite and above 0, or `Config()` raises `ValueError`.
 
 ## Errors
 

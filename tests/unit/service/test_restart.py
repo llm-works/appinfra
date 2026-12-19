@@ -49,9 +49,9 @@ def lookup(book: Book, after: int | None = None) -> ChanReply[Any]:
     return reply
 
 
-def remove(book: Book) -> ChanReply[Any]:
+def remove(book: Book, timeout: float = 5.0, now: float = 0.0) -> ChanReply[Any]:
     reply: ChanReply[Any] = ChanReply()
-    book.remove(Remove("svc", reply))
+    book.remove(Remove("svc", timeout, reply), now)
     return reply
 
 
@@ -362,6 +362,45 @@ class TestRemove:
         book.expire(5.0)
         assert scope.respawned == []
         assert spawn(book, scope, 3).let_go
+
+    def test_a_run_not_ended_by_its_timeout_is_killed(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        ready(book, 1, spawn(book, scope, 1))  # no start deadline due
+        remove(book, timeout=5.0, now=1.0)
+        assert book.expire(5.9) == 6.0
+        scope.tasks[1].kill.assert_not_called()
+        assert book.expire(6.0) is None
+        scope.tasks[1].kill.assert_called_once()
+
+    def test_a_run_ended_in_time_is_not_killed(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1)
+        task = scope.tasks[1]
+        remove(book)
+        book.ended(fail(scope, 1, None))
+        assert book.expire(10.0) is None
+        task.kill.assert_not_called()
+
+    @pytest.mark.parametrize(("second", "killed_at"), [(2.0, 2.0), (9.0, 5.0)])
+    def test_of_two_removals_the_earlier_kill_holds(
+        self, book: Book, scope: FakeScope, second: float, killed_at: float
+    ) -> None:
+        spawn(book, scope, 1)
+        remove(book, timeout=5.0)
+        remove(book, timeout=second)
+        assert book.expire(0.0) == killed_at
+        book.expire(killed_at)
+        scope.tasks[1].kill.assert_called_once()
+
+    def test_kill_times_are_those_of_the_removed_runs(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1)
+        spawn(book, scope, 2, name="other")
+        remove(book, timeout=5.0, now=1.0)
+        assert book.kill_times() == {1: 6.0}
 
 
 class TestFactory:

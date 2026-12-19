@@ -192,6 +192,34 @@ def test_a_service_ignoring_the_stop_is_killed_after_the_stop_timeout(
         assert task.join(DUE) and task.lost
 
 
+@pytest.mark.parametrize(
+    ("stop_timeout", "timeout"), [(0.2, None), (DUE, 0.2)], ids=["config", "given"]
+)
+def test_a_service_removed_ignoring_its_stop_is_killed_after_the_timeout(
+    lg: Logger, stop_timeout: float, timeout: float | None
+) -> None:
+    # The timeout is the subject: a short one, the path expected to pass it.
+    # The Services runs on: only the service removed is killed
+    with Runtime(lg, RuntimeConfig(kill_timeout=0), spawner=workers) as rt:
+        services = Services.start(rt, Config(stop_timeout=stop_timeout))
+        steps: Chan[str] = Chan(None)
+        task = services.spawn(Stubborn(lg, "stubborn", steps))
+        task.wait_ready(DUE)
+        assert steps.recv(timeout=DUE) == "run"
+        assert services.remove("stubborn", timeout=timeout) is task
+        assert task.join(DUE) and task.lost
+        assert services.alive()
+        assert services.cancel().join(DUE)
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_a_removal_timeout_not_finite_and_above_0_is_refused(
+    services: Services, timeout: float
+) -> None:
+    with pytest.raises(ValueError, match="timeout must be finite and > 0"):
+        services.remove("svc", timeout=timeout)
+
+
 def test_a_name_is_free_once_its_service_ended(services: Services, lg: Logger) -> None:
     steps: Chan[str] = Chan(None)
     assert services.spawn(Probe(lg, "svc", steps, value=1)).wait(DUE) == 1

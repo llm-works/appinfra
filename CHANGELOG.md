@@ -116,6 +116,9 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- **Breaking:** `Services.remove(name, timeout=None)` kills the run if it has not ended within
+  `timeout` seconds, `Config.stop_timeout` by default. `timeout` no longer bounds the wait for the
+  manager's answer.
 - `Runtime.shutdown(timeout)` gives the tasks `timeout`; then their ends still on their way, the
   event loop, the I/O thread and the log thread each get 250 ms, in order, and one still running
   then is logged.
@@ -235,6 +238,8 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- `service.Config` refuses an infinite `start_timeout` or `stop_timeout` with `ValueError`; one
+  was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
 - A process task's child logging faster than the parent's handlers waits for them, as a log call

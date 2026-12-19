@@ -200,7 +200,8 @@ class TestAcrossALink:
         end()
         assert wait_until(lambda: not homed.chan._state.receivers)  # Private
         homed.chan.send(2)
-        assert (latest.get(), homed.chan.recv(0)) == (1, 2)
+        # 2 may reach the late recv the end abandoned, and be given back in flight
+        assert (latest.get(), homed.chan.recv(DUE)) == (1, 2)
 
     def test_ended_the_links_end_does_not_close_it(self, homed: Homed) -> None:
         latest = Latest(0)

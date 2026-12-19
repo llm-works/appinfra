@@ -10,10 +10,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Chan, StopSignal, TaskDone
+from appinfra.runtime import Chan, ChanReply, StopSignal, TaskDone
 from appinfra.service import Config
 from appinfra.service.book import Book
 from appinfra.service.manager import manage
+from appinfra.service.messages import Remove
 from appinfra.service.stop import stop_in_order
 from tests.helpers.book import FakeScope, spawn
 
@@ -139,6 +140,34 @@ class TestStopOrder:
         ends.stops_after(2, 5.0)
         ends.stop(book, 30.0)
         assert ends.cancelled == [(0.0, 1), (0.0, 2)]
+        assert ends.killed == [(30.0, 1)]
+
+
+class TestRemoved:
+    """Runs removed before the stop, each cancelled with a kill time."""
+
+    def test_one_is_killed_at_its_kill_time_without_waiting_for_its_users(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        chain(book, scope)
+        ends = Ends(scope)
+        ends.stops_after(3, None)
+        ends.stops_after(2, None)
+        ends.stops_after(1, 1.0)
+        book.remove(Remove("api", 5.0, ChanReply()), 0.0)
+        ends.stop(book, 30.0)
+        # Its share would be 15s, and web holds it till 10s: its kill time is earlier
+        assert ends.killed == [(5.0, 2), (10.0, 3)]
+        assert (5.0, 1) in ends.cancelled  # db, freed by api's kill
+
+    def test_its_share_holds_if_earlier_than_its_kill_time(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1)
+        ends = Ends(scope)
+        ends.stops_after(1, None)
+        book.remove(Remove("svc", 50.0, ChanReply()), 0.0)
+        ends.stop(book, 30.0)
         assert ends.killed == [(30.0, 1)]
 
 
