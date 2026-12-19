@@ -28,6 +28,9 @@ The package is designed for applications that need to serve HTTP requests while 
 2. **`_Server`**: Internal TCP server implementation extending `socketserver.TCPServer`
 3. **`RequestHandler`**: HTTP request handler with delegation to custom handlers
 4. **Exception Classes**: Custom exceptions for error handling
+5. **Address checks** (`resolve_ips`, `is_local_ip`, `reaches_listener`): whether an address
+   reaches a given listener, compared by resolved IP; see
+   [Addresses](../docs/api/net.md#addresses)
 
 ### Execution Modes
 

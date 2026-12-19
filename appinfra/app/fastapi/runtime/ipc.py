@@ -21,6 +21,10 @@ from ..config.ipc import IPCConfig
 # runs compare greater: a start's runs share a runtime, whose ids grow
 Run = tuple[int, int]
 
+# The addresses a run serves on, (ip, port) per socket: on port 0, a host that
+# resolves to several addresses gets a port of its own for each
+Bound = tuple[tuple[str, int], ...]
+
 
 # A route's request, (body, reply, run, id): a ChanReply for submit()'s one
 # reply or a Chan for stream()'s values, and its id within the subprocess's

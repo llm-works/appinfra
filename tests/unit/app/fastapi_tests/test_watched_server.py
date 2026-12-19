@@ -16,23 +16,63 @@ from appinfra.app.fastapi.runtime.watched_server import WatchedServer
 from appinfra.runtime import ChanClosedError, StoppedError
 
 
+def _socket(*name: Any) -> MagicMock:
+    """A bound socket whose getsockname() gives *name*."""
+    sock = MagicMock()
+    sock.getsockname.return_value = name
+    return sock
+
+
 async def _started(server: WatchedServer, sockets: Any = None) -> None:
     """uvicorn's startup, as it ends: started, bound to port 8123."""
-    socket = MagicMock()
-    socket.getsockname.return_value = ("127.0.0.1", 8123)
-    server.servers = [MagicMock(sockets=[socket])]
+    server.servers = [MagicMock(sockets=[_socket("127.0.0.1", 8123)])]
+    server.started = True
+
+
+async def _started_on_two(server: WatchedServer, sockets: Any = None) -> None:
+    """A host resolving to both loopbacks on port 0: a port of its own each."""
+    v4, v6 = _socket("127.0.0.1", 34685), _socket("::1", 42935, 0, 0)
+    server.servers = [MagicMock(sockets=[v4, v6])]
     server.started = True
 
 
 @pytest.mark.asyncio
-async def test_a_started_server_reports_the_port_it_bound() -> None:
+async def test_a_started_server_reports_the_address_it_bound() -> None:
     serving = AsyncMock()
     server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
 
     with patch.object(uvicorn.Server, "startup", new=_started):
         await server.startup()
 
-    serving.assert_awaited_once_with(8123)
+    serving.assert_awaited_once_with((("127.0.0.1", 8123),))
+
+
+@pytest.mark.asyncio
+async def test_each_socket_is_reported_with_its_own_port() -> None:
+    serving = AsyncMock()
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+
+    with patch.object(uvicorn.Server, "startup", new=_started_on_two):
+        await server.startup()
+
+    serving.assert_awaited_once_with((("127.0.0.1", 34685), ("::1", 42935)))
+
+
+async def _started_link_local(server: WatchedServer, sockets: Any = None) -> None:
+    """Bound to a link-local address: its scope, the interface, comes apart."""
+    server.servers = [MagicMock(sockets=[_socket("fe80::1234", 8123, 0, 2)])]
+    server.started = True
+
+
+@pytest.mark.asyncio
+async def test_a_link_local_address_is_reported_with_its_scope() -> None:
+    serving = AsyncMock()
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+
+    with patch.object(uvicorn.Server, "startup", new=_started_link_local):
+        await server.startup()
+
+    serving.assert_awaited_once_with((("fe80::1234%2", 8123),))
 
 
 @pytest.mark.asyncio
@@ -55,7 +95,9 @@ async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run(
 
     with patch("appinfra.app.fastapi.runtime.child.this_task") as task:
         task.return_value.id = 7
-        await service._serving(8123)
+        await service._serving((("127.0.0.1", 8123),))
 
-    ports.asend.assert_awaited_once_with(((1, 7), 8123), stop=service.stopping)
+    ports.asend.assert_awaited_once_with(
+        ((1, 7), (("127.0.0.1", 8123),)), stop=service.stopping
+    )
     service._announce.assert_called_once()

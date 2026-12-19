@@ -178,6 +178,61 @@ class ApiHandler(HTTPRequestHandler):
         instance.wfile.write(b'{"status": "processed"}')
 ```
 
+## Addresses
+
+Whether a `host:port` reaches a given listener, compared by resolved IP rather than by host
+spelling. A service that is also a client of a configured upstream uses it to refuse an upstream
+that is itself.
+
+```python
+from appinfra.net import is_local_ip, reaches_listener, resolve_ips
+
+resolve_ips("localhost")  # {"127.0.0.1", "::1"}; empty if it does not resolve
+is_local_ip("10.0.0.5")  # True if it can be bound: an address of this machine
+# True if gpu-box is this machine
+reaches_listener("gpu-box", 8000, bind_host="0.0.0.0", bind_port=8000)
+```
+
+`resolve_ips()` gives a scoped IPv6 address, such as a link-local one, as `ip%index`
+(`fe80::1234%2`), with the interface's index, not its name.
+
+`reaches_listener(host, port, *, bind_host, bind_port, dual_stack=False)` takes the port actually
+bound, not 0. A bind to `0.0.0.0` answers on every local IPv4 address, `::` on every local IPv6
+address, `""` on both; any other bind host only on the addresses it resolves to. A `::` listener
+with `IPV6_V6ONLY` off (`socket.create_server(..., dualstack_ipv6=True)`) answers IPv4 as well:
+pass `dual_stack=True`. asyncio, and so uvicorn, binds `::` IPv6-only. A connect to `0.0.0.0` or
+`::` reaches the loopback of its IP version (`127.0.0.1`, `::1`).
+
+The FastAPI `Server` applies it to each address and port its run bound, as its sockets report them
+(on port 0, a host that resolves to several addresses gets a port for each):
+`server.is_own_address(host, port)`. With port 0 configured, it raises `RuntimeError` while no
+run has reported the port the OS picked: before a run serves, between a crash and its restart, and
+always in in-process mode (`start()` without IPC), where `is_own_address` does not support port 0.
+Both block on name resolution; in a coroutine, `Server.is_own_address` is refused (use
+`asyncio.to_thread`). A host that does not resolve reaches nothing.
+
+### What the check covers
+
+It answers for this machine's own network stack, by address:
+
+- loopback addresses, and connects to `0.0.0.0` or `::`
+- wildcard binds by IP version, and `::` with `dual_stack`
+- IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1` is `127.0.0.1`)
+- host names that resolve to an address of this machine
+- any spelling of a numeric address (`0:0:0:0:0:0:0:0` is `::`)
+- scoped IPv6 addresses, compared with their interface
+
+It does not see past that stack, and answers by address alone in these cases:
+
+- `ip_nonlocal_bind`: `is_local_ip()` probes by binding a socket, so with it set any address
+  counts as local
+- network namespaces: a container's `127.0.0.1` is not the host's, and a listener in another
+  namespace is not seen
+- proxies, NAT and port forwarding: an address that forwards to the listener does not count as
+  reaching it
+- `Server.port` with several sockets: on port 0, a host with several addresses gets a port for
+  each, and `port` gives the first socket's; `is_own_address` checks them all
+
 ## Exception Classes
 
 ```python

@@ -12,6 +12,7 @@ import time
 from typing import Any, NoReturn
 
 from ....log import Logger
+from ....net.address import reaches_listener
 from ....runtime import (
     Chan,
     Config,
@@ -31,7 +32,7 @@ from ..errors import StartError, StartTimeoutError
 from .app import Step, build_app
 from .child import Uvicorn, check_config
 from .inbox import Inbox, KeyOf, Serial
-from .ipc import Run
+from .ipc import Bound, Run
 
 # Seconds the follower of the runs is given to end once no run follows
 FOLLOWER_GRACE = 1.0
@@ -116,9 +117,9 @@ class Server:
         self._starts = 0  # each start's runs stamp their requests with it
         self._run: ServiceTask | None = None  # the current run, or the last
         self._follower: Task | None = None  # follows the runs once one serves
-        # Each run, its start and task id, and the port it bound, as it serves
-        self._ports: Chan[tuple[Run, int]] = Chan(None)
-        self._port: tuple[Run, int] = ((0, 0), 0)  # the last of them taken
+        # Each run, its start and task id, and the addresses it bound, as it serves
+        self._ports: Chan[tuple[Run, Bound]] = Chan(None)
+        self._bound: tuple[Run, Bound] = ((0, 0), ())  # the last of them taken
         # Set by stop(): a start still under way stops the runs it made
         self._stop_asked = False
         self._app: FastAPI | None = None
@@ -135,14 +136,40 @@ class Server:
 
     @property
     def port(self) -> int:
-        """The port the current run bound; the configured one while none serves."""
+        """The port the current run bound, its first socket's where a port-0 host
+        binds several addresses; the configured one while none serves."""
+        bound = self._addresses()
+        return bound[0][1] if bound else self._config.port
+
+    def _addresses(self) -> Bound:
+        """The current run's (ip, port) per socket; empty while none has reported."""
         with contextlib.suppress(TimeoutError):
             while True:
-                self._port = self._ports.recv(timeout=0)
-        run, (reported, port) = self._live(), self._port
+                self._bound = self._ports.recv(timeout=0)
+        run, (reported, bound) = self._live(), self._bound
         if run is not None and reported == (self._starts, run.id):
-            return port
-        return self._config.port
+            return bound
+        return ()
+
+    def is_own_address(self, host: str, port: int) -> bool:
+        """Return whether connecting to *host*:*port* reaches this server.
+
+        Raises RuntimeError in a coroutine, as it blocks on name resolution, and
+        with port 0 configured while no run has reported the port the OS picked
+        (see port): before a run serves, between a crash and its restart, and
+        always in in-process mode, where this check does not support port 0.
+        """
+        _refuse_on_a_loop("is_own_address")
+        bound = self._addresses() or ((self._config.host, self._config.port),)
+        if bound[0][1] == 0:
+            raise RuntimeError(
+                "Server.is_own_address(): no serving run has reported the port "
+                "the OS picked for port 0: before a run serves, between a crash "
+                "and its restart, and always in-process"
+            )
+        return any(
+            reaches_listener(host, port, bind_host=ip, bind_port=p) for ip, p in bound
+        )
 
     @property
     def app(self) -> FastAPI:

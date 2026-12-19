@@ -13,13 +13,13 @@ from ....service import Service
 from ..config.api import ApiConfig
 from ..errors import ConfigError
 from .app import Child, Step, build_app, check_telemetry
-from .ipc import IPCChannel, Run
+from .ipc import Bound, IPCChannel, Run
 
 
 class Uvicorn(Service):
     """uvicorn serving the app *steps* build; ready once it serves, its run
-    and port sent on *ports*. Routes reach the parent over *requests*, stamped
-    with the run: *start* and the task id."""
+    and addresses sent on *ports*. Routes reach the parent over *requests*,
+    stamped with the run: *start* and the task id."""
 
     announces_ready = True
     default_target = Target.ISOLATED
@@ -30,7 +30,7 @@ class Uvicorn(Service):
         steps: list[Step],
         config: ApiConfig,
         requests: Chan[Any] | None,
-        ports: Chan[tuple[Run, int]],
+        ports: Chan[tuple[Run, Bound]],
         start: int,
     ) -> None:
         self._name = name
@@ -75,12 +75,12 @@ class Uvicorn(Service):
         if not server.started:
             raise RuntimeError(f"{self._name}: uvicorn did not start")
 
-    async def _serving(self, port: int) -> None:
-        """Report *port*, then announce the run ready."""
+    async def _serving(self, bound: Bound) -> None:
+        """Report the addresses *bound*, then announce the run ready."""
         # A stop now, or the parent's death, is seen again by the next tick
         with contextlib.suppress(StoppedError, ChanClosedError):
             await self._ports.asend(
-                ((self._start, this_task().id), port), stop=self.stopping
+                ((self._start, this_task().id), bound), stop=self.stopping
             )
         self.ready()
 
