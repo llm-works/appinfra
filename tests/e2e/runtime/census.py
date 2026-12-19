@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import threading
+import time
 import types
 from collections import Counter
 from collections.abc import Callable
@@ -32,6 +33,7 @@ from appinfra.runtime import (
     Task,
     TaskKind,
 )
+from appinfra.runtime.core.process import _ProcessTask
 from appinfra.service import Config, Service, Services
 from tests.e2e.runtime import jobs
 from tests.helpers.lg import quiet_lg
@@ -46,6 +48,7 @@ _TASK_THREAD = re.compile(r"appinfra-rt-\d+(-.+)?")
 def snapshot() -> dict[str, Any]:
     """The threads besides the main one, by name, the coroutines, by
     function, and the asyncio tasks alive in this process."""
+    _starters_ended()
     gc.collect()
     found = gc.get_objects()
     coroutines = (o.cr_code.co_qualname for o in found if _is_coroutine(o))
@@ -58,6 +61,25 @@ def snapshot() -> dict[str, Any]:
         "coroutines": Counter(coroutines),
         "tasks": sum(isinstance(o, asyncio.Task) for o in found),
     }
+
+
+def _starters_ended() -> None:
+    """Wait for every process task's starting thread to end. Polled: it ends
+    once it has handed its child to rt-io, which nothing signals, and may
+    still run after the child's units report."""
+    deadline = time.monotonic() + DUE
+    while any(_starts_a_child(t) for t in threading.enumerate()):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"a process task's starting thread ran past {DUE} s")
+        time.sleep(0.01)
+
+
+def _starts_a_child(thread: threading.Thread) -> bool:
+    """Whether *thread* is a process task's starting thread."""
+    # A Thread keeps its args until its run() returns; the starter's is the
+    # task's _start, run in the task's context
+    args = getattr(thread, "_args", ())
+    return any(getattr(a, "__func__", None) is _ProcessTask._start for a in args)
 
 
 def _is_coroutine(found: object) -> bool:
