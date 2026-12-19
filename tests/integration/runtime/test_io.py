@@ -31,9 +31,7 @@ from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.io import (
     _COMPACT_MIN,
     _DIRECT,
-    HIGH_WATER,
     IO,
-    LOW_WATER,
     Conn,
     Timer,
 )
@@ -47,6 +45,8 @@ DUE = 10.0
 LATER = 0.5
 
 _HEADER = struct.Struct("!I")
+# A payload larger than every socket buffer: part of it waits in the queue
+_LARGE = 3 << 20
 
 Pair = tuple[socket.socket, socket.socket]
 
@@ -383,31 +383,6 @@ class Recording(socket.socket):
         return n
 
 
-class TestBackpressure:
-    def test_a_sender_waits_while_the_peer_does_not_read(
-        self, io: IO, pair: Pair
-    ) -> None:
-        """The peer reads nothing: the sender ends up waiting on the
-        connection, with more than LOW_WATER bytes queued; reading them
-        lets it finish."""
-        conn, _ = opened(io, pair[0])
-        payload = bytes(1 << 20)
-        count = 32  # past the queue's limit and every socket buffer
-        sender = threading.Thread(
-            target=lambda: [conn.send(payload) for _ in range(count)]
-        )
-        sender.start()
-        # The sender waiting on the condition, the one signal there is: read
-        # from CPython's threading.Condition internals (_waiters). The queue
-        # alone does not show it, as the thread drains it into the socket
-        assert wait_until(lambda: len(conn._cond._waiters) == 1, DUE)  # type: ignore[attr-defined]
-        assert sender.is_alive()
-        assert conn._buffered > LOW_WATER
-        read_count(pair[1], count * (4 + len(payload)))
-        sender.join(DUE)
-        assert not sender.is_alive()
-
-
 class TestEnds:
     def test_the_peer_closing_ends_the_connection(self, io: IO, pair: Pair) -> None:
         conn, inbox = opened(io, pair[0])
@@ -472,7 +447,7 @@ class TestEnds:
         """The peer reads nothing until the close: what the socket did not
         take is dropped, and the peer reads EOF after the rest."""
         conn, inbox = opened(io, pair[0])
-        payload = os.urandom(HIGH_WATER - (1 << 20))  # more than the socket holds
+        payload = os.urandom(_LARGE)  # more than the socket holds
         conn.send(payload)
         conn.close()
         assert inbox.ended.wait(DUE)
@@ -482,7 +457,7 @@ class TestEnds:
         self, io: IO, pair: Pair
     ) -> None:
         conn, _ = opened(io, pair[0])
-        payload = os.urandom(HIGH_WATER - (1 << 20))  # more than the socket holds
+        payload = os.urandom(_LARGE)  # more than the socket holds
         conn.send(payload)
         reader = threading.Thread(
             target=read_count, args=(pair[1], _HEADER.size + len(payload))
@@ -494,7 +469,7 @@ class TestEnds:
 
     def test_a_flush_the_close_cuts_short_is_false(self, io: IO, pair: Pair) -> None:
         conn, _ = opened(io, pair[0])
-        conn.send(os.urandom(HIGH_WATER - (1 << 20)))  # the peer reads none
+        conn.send(os.urandom(_LARGE))  # the peer reads none
         flushed: list[bool] = []
         flusher = threading.Thread(target=lambda: flushed.append(conn.flush()))
         flusher.start()
@@ -506,7 +481,7 @@ class TestEnds:
     def test_a_flush_after_the_close_is_false(self, io: IO, pair: Pair) -> None:
         """What was queued was dropped by the close, not written."""
         conn, _ = opened(io, pair[0])
-        conn.send(os.urandom(HIGH_WATER - (1 << 20)))  # the peer reads none
+        conn.send(os.urandom(_LARGE))  # the peer reads none
         conn.close()
         assert conn.closed.wait(DUE)
         assert conn.flush() is False
@@ -548,7 +523,7 @@ class TestEnds:
         rt_io = IO(MagicMock())
         rt_io.start()
         conn, _ = opened(rt_io, pair[0])
-        payload = os.urandom(HIGH_WATER - (1 << 20))  # more than the socket holds
+        payload = os.urandom(_LARGE)  # more than the socket holds
         conn.send(payload)
         rt_io.stop()
         assert conn.closed.is_set()
@@ -601,6 +576,60 @@ class TestEnds:
             lg.warning.assert_called()
         finally:
             rt_io.stop()
+
+
+class TestWaitedCalls:
+    def test_a_waited_call_runs_and_is_true(self, io: IO) -> None:
+        ran: list[bool] = []
+        assert io.call_and_wait(lambda: ran.append(io.on_thread()))
+        assert ran == [True]
+
+    def test_a_waited_call_after_the_thread_ends_is_false(self) -> None:
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        rt_io.stop()
+        ran: list[bool] = []
+        assert not rt_io.call_and_wait(lambda: ran.append(True))
+        assert not ran
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_a_waited_call_the_thread_ends_ahead_of_is_false(self) -> None:
+        """Queued behind a call that ends the thread: it never runs, and its
+        wait ends with the thread."""
+        rt_io = IO(MagicMock())
+        rt_io.start()
+        go = threading.Event()
+
+        def end_thread() -> None:
+            go.wait(DUE)
+            raise SystemExit  # past guarded(): ends the thread
+
+        rt_io.call_soon(end_thread)
+        got: queue.SimpleQueue[bool] = queue.SimpleQueue()
+        ran: list[bool] = []
+
+        def waited() -> None:
+            got.put(rt_io.call_and_wait(lambda: ran.append(True)))
+
+        threading.Thread(target=waited, daemon=True).start()
+        assert wait_until(lambda: rt_io._calls.qsize() == 1)  # Private: queued
+        go.set()
+        assert got.get(timeout=DUE) is False
+        assert not ran
+        rt_io._thread.join(DUE)  # Private: its SystemExit is this test's
+
+    def test_a_waited_call_on_the_thread_is_refused(self, io: IO) -> None:
+        raised: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
+
+        def on_thread() -> None:
+            try:
+                io.call_and_wait(lambda: None)
+                raised.put(None)
+            except BaseException as e:
+                raised.put(e)
+
+        io.call_soon(on_thread)
+        assert isinstance(raised.get(timeout=DUE), RuntimeError)
 
 
 class TestTimers:

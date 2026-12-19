@@ -165,6 +165,22 @@ def _record_linking(
     monkeypatch.setattr(peers, "handle", recording)
 
 
+def _raised_in_thread(fn: Callable[[], Any]) -> queue.SimpleQueue[BaseException | None]:
+    """Call *fn* on a thread of its own; what it raised, or None, comes on
+    the queue returned."""
+    raised: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
+
+    def call() -> None:
+        try:
+            fn()
+            raised.put(None)
+        except BaseException as e:
+            raised.put(e)
+
+    threading.Thread(target=call, daemon=True).start()
+    return raised
+
+
 def _fails() -> None:
     raise ImportError("no such class here")
 
@@ -347,6 +363,51 @@ class TestLinks:
         error = raised.get(timeout=DUE)
         assert isinstance(error, OSError) and error.errno == errno.EMFILE
         assert len(at_b) == 0
+
+    def test_a_naming_after_a_token_failed_does_not_replace_the_failure(
+        self, three: Three
+    ) -> None:
+        """A token failed, as when main could not link B to A: a naming of
+        it that comes after, over a link made since, is not taken."""
+        token = (MAIN, 999)
+        failed = threading.Event()
+
+        def fail_then_name() -> None:  # on rt-io
+            three.b._await({token: A}, lambda: None)  # Private
+            three.b.fail(A, errno.EMFILE)
+            three.b._named(three.b_main, Handed(token, object_id=1))  # Private
+            failed.set()
+
+        three.io.call_soon(fail_then_name)
+        assert failed.wait(DUE)
+        with pytest.raises(OSError) as raised:
+            three.b.take(A, token)
+        assert raised.value.errno == errno.EMFILE
+
+    def test_a_take_once_rt_io_has_ended_raises(self, three: Three) -> None:
+        three.io.stop()
+        raised = _raised_in_thread(lambda: three.b.take(A, (MAIN, 999)))
+        assert isinstance(raised.get(timeout=DUE), ChanClosedError)
+
+    def test_closing_the_links_once_rt_io_has_ended_returns(self, three: Three) -> None:
+        three.proxy(Chan(1))  # B has a link to A
+        three.io.stop()
+        raised = _raised_in_thread(three.b.close_links)
+        assert raised.get(timeout=DUE) is None
+
+    def test_a_call_held_behind_an_await_as_rt_io_ends_raises(
+        self, three: Three
+    ) -> None:
+        """B's link to main holds frames behind an Await never named: rt-io's
+        end ends that link at once, and B's call on it raises."""
+        to_b = three.link(three.main, B)
+        user: Chan[int] = three.b_main.decode(_encoded(to_b, Chan(1)))
+        to_b.awaiting(((A, (MAIN, 999)),))
+        assert wait_until(lambda: three.b_main._held is not None)  # Private
+        raised = _raised_in_thread(user.recv)
+        assert wait_until(lambda: bool(three.b_main._pending))  # Private: asked
+        three.io.stop()
+        assert isinstance(raised.get(timeout=DUE), ChanClosedError)
 
     def test_an_ask_after_a_pair_main_could_not_make_makes_it(
         self, three: Three, monkeypatch: pytest.MonkeyPatch

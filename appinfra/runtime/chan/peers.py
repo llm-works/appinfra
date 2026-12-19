@@ -86,6 +86,9 @@ class Side(Protocol):
     def resume(self) -> None:
         """Handle the frames held behind an Await."""
 
+    def end_held(self) -> None:
+        """End now a link that ended with frames held: they never resume."""
+
     def flush(self) -> bool:
         """Wait until the frames posted so far are written."""
 
@@ -114,8 +117,8 @@ class Peers:
         self.me = me
         # Main's: the making of the links between its children
         self.broker = Broker(lg, self) if me == MAIN else None
-        # Guards _links, _departed, _handed, _named_on and _taking; take()
-        # waits on it. Reentrant: _resume_ready() runs under it too
+        # Guards _links, _departed, _handed, _named_on, _taking and _io_gone;
+        # take() waits on it. Reentrant: _resume_ready() runs under it too
         self._cond = threading.Condition(threading.RLock())
         self._links: dict[int, Side] = {}
         # Processes whose current link here closed with frames held: each
@@ -136,6 +139,9 @@ class Peers:
         self._broker_gone = False  # a child's: its link to main has ended
         # What resumes once the link to a process has ended (Departed)
         self._after_ended: dict[int, list[Callable[[], None]]] = {}
+        # Links that ended with frames held, until they resume or rt-io ends
+        self._held_ends: set[Side] = set()
+        self._io_gone = not io.at_end(self._io_ended)  # rt-io has ended
 
     def add(self, link: Side) -> None:
         """*link* is this process's end of its link to *link.peer*."""
@@ -165,7 +171,8 @@ class Peers:
                 self._taking.add(token)
                 try:
                     self._io.call_soon(lambda: self._await_taken(token, home))
-                    self._cond.wait_for(lambda: token in self._handed)
+                    # rt-io's end: the call may never have run
+                    self._cond.wait_for(lambda: token in self._handed or self._io_gone)
                 finally:
                     self._taking.discard(token)
             named = self._handed.pop(token, None)
@@ -263,6 +270,7 @@ class Peers:
         """rt-io: *link* ended with frames held behind its sender's Awaits:
         ask each home of the tokens it handed and are not named whether their
         Hands came (Expect)."""
+        self._held_ends.add(link)  # until ended(), or rt-io's end
         sender = link.peer
         with self._cond:
             current = self._links.get(sender) is link
@@ -296,10 +304,10 @@ class Peers:
     def _named(self, link: Side, frame: Handed) -> None:
         """A Chan handed here is named on *link*: resume what waits for it."""
         with self._cond:
-            if frame.error == GONE and (
-                frame.token in self._handed or not self._awaited(frame.token)
-            ):
-                return  # named before the answer to its Expect: kept, or taken
+            if frame.token in self._handed:  # the first answer stands
+                return
+            if frame.error == GONE and not self._awaited(frame.token):
+                return  # named before the answer to its Expect, and taken
             self._handed[frame.token] = frame
             if frame.error is None:
                 self._named_on[frame.token] = link
@@ -370,6 +378,7 @@ class Peers:
 
     def ended(self, link: Side) -> None:
         """rt-io: *link* has ended."""
+        self._held_ends.discard(link)
         peer = link.peer
         with self._cond:
             replaced = self._links.get(peer) is not link
@@ -393,6 +402,15 @@ class Peers:
         self._answer_gone(peer)
         self._forget_asker(link)
         self.fail(peer)
+
+    def _io_ended(self) -> None:
+        """rt-io, as it ends: each link that ended with frames held ends now,
+        and a take() waiting returns."""
+        for link in list(self._held_ends):
+            link.end_held()
+        with self._cond:
+            self._io_gone = True
+            self._cond.notify_all()
 
     def _forget_asker(self, link: Side) -> None:
         """rt-io: *link* has ended: the Expects it asked are answered no more."""
@@ -418,14 +436,12 @@ class Peers:
     def close_links(self) -> None:
         """In a child, off rt-io, as it exits: close each link to another
         child once the frames posted on it so far are written."""
-        closing = threading.Event()
 
         def close() -> None:
             self._closing = True
-            closing.set()
 
-        self._io.call_soon(close)
-        closing.wait()
+        # Not run: rt-io has ended, closing every link
+        self._io.call_and_wait(close)
         with self._cond:
             links = [link for peer, link in self._links.items() if peer != MAIN]
         for link in links:

@@ -646,12 +646,13 @@ while left:
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `shutdown()` waits for the ends still
-on their way, for the rest of its timeout; one still waiting then is dropped, with a warning, so a
-channel nobody receives on any more is closed first. A Chan in the runtime's own process gets the
-end as is, its result the object the task returned. A Chan homed in another process, through a
-child's proxy of it, gets the end as it was when the task ended; an end that does not survive a
-pickle round trip arrives with a `RuntimeError` naming why, in place of its result and error. A
-child's own runtime can report its tasks' ends this way on a Chan of the parent.
+on their way, once its tasks have ended, for a tenth of its timeout; one still waiting then is
+dropped, with a warning, so a channel nobody receives on any more is closed first. A Chan in the
+runtime's own process gets the end as is, its result the object the task returned. A Chan homed in
+another process, through a child's proxy of it, gets the end as it was when the task ended; an end
+that does not survive a pickle round trip arrives with a `RuntimeError` naming why, in place of its
+result and error. A child's own runtime can report its tasks' ends this way on a Chan of the
+parent.
 
 In a process task's child or a worker, the main process sends the end of a task spawned with a
 `done` Chan homed in another process, so the end is told even if the spawning process dies: a task
@@ -663,13 +664,17 @@ runtime is shutting down.
 
 ### Stopping
 
-`Runtime.shutdown(timeout=None)` tells every task to stop, waits up to `timeout` for them (the
-config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as `Task.kill()`
-does, and closes the runtime. A process task still running at the timeout is sent SIGKILL at
+`Runtime.shutdown(timeout=None)` tells every task to stop, waits up to nine tenths of `timeout`
+for them (the config's `stop_timeout`, 5 seconds, when `None`), hard-stops those still running as
+`Task.kill()` does, and closes the runtime. A process task still running then is sent SIGKILL at
 once. A task its hard stop did not end is [lost](#the-task-handle), with a warning: a thread at
 once, any other `kill_timeout` later. Nothing is raised for it, and the runtime is closed all the
-same. Leaving a `with Runtime(lg) as rt:` block calls it. A runtime left running is shut down
-at interpreter exit, the same way.
+same. The last tenth of `timeout` is for the tasks' [ends](#spawn-options) still on their way, and
+the runtime's own threads, its event loop, its I/O thread and its log thread, then get a quarter
+of a second each to end, in that order. One still running then is not waited for, and is logged:
+as an error, or as a warning for the loop, which a lost coroutine may keep running. Leaving a
+`with Runtime(lg) as rt:` block calls it. A runtime left running is shut down at interpreter exit,
+the same way.
 
 `Runtime.flush(timeout=None)` clears out the tasks that were told to stop, while the runtime
 keeps running. It waits up to `timeout` for them (the config's `stop_timeout` when `None`), then

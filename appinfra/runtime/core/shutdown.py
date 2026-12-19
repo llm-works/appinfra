@@ -13,6 +13,13 @@ from .task import _in_task, _Task
 # Waits up to so many seconds for a task's end; False if it has not ended
 Ended = Callable[[_Task, float], bool]
 
+# A shutdown's timeout: the tasks' share of it. The ends still on their way
+# get the rest, from the tasks' end, however long they took
+TASKS_SHARE = 0.9
+# Seconds each of the runtime's own stages has to end after them: the loop,
+# rt-io, then the relay
+STAGE_TIMEOUT = 0.25
+
 
 def _unjoined(tasks: list[_Task], deadline: float, ended: Ended) -> list[_Task]:
     """The *tasks* not *ended* at *deadline*, each waited for until then."""

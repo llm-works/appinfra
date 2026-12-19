@@ -41,7 +41,6 @@ from .child import _ChildRuntime, sched_refused
 from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
 from .process import _ProcessTask
 from .sent import InScope
-from .shutdown import _left
 from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
 
 if TYPE_CHECKING:  # A cycle: a Scheduler is made on a Runtime, which may have one
@@ -66,6 +65,8 @@ class Runtime(_Runtime):
             with contextlib.suppress(StoppedError):
                 server.wait(timeout=5.0)
     """
+
+    _ROOT = True
 
     def __init__(
         self,
@@ -392,10 +393,10 @@ class Runtime(_Runtime):
         """shutdown() has begun: unregister the shutdown at exit."""
         atexit.unregister(self._atexit_stop)
 
-    def _stop_io(self, deadline: float) -> None:
-        """Stop rt-io by *deadline*."""
-        if self._io is not None:
-            self._io.stop(_left(deadline))
+    def _stop_io(self, timeout: float) -> bool:
+        """Stop rt-io, waiting *timeout* seconds at most; False if it is still
+        running."""
+        return self._io is None or self._io.stop(timeout)
 
     def __enter__(self) -> Runtime:
         """Start the runtime."""

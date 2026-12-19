@@ -43,10 +43,6 @@ def framed(payload: bytes) -> bytes:
 # The largest payload a frame carries: a longer length read is taken for a
 # corrupt stream, and the connection is closed
 MAX_FRAME = 1 << 30
-# Bytes queued on a connection past which a sender off the thread waits, and
-# the level they must fall to before it goes on
-HIGH_WATER = 4 << 20
-LOW_WATER = HIGH_WATER // 2
 # Socket buffers asked of the kernel, which may cap them: macOS gives an
 # AF_UNIX stream 8 KiB by default
 _BUFFER = 1 << 20
@@ -133,6 +129,24 @@ class Watch:
     on_shut: Callable[[], None]
 
 
+@dataclass(eq=False)
+class _Waited:
+    """A call another thread waits for, from call_and_wait(): *done* is set
+    once it has run (*ran*), or as the thread ends with it never run."""
+
+    fn: Callable[[], None]
+    done: threading.Event = field(default_factory=threading.Event)
+    ran: bool = False
+
+    def run(self) -> None:
+        """Thread: run the call, and end its wait."""
+        try:
+            self.fn()
+        finally:
+            self.ran = True
+            self.done.set()
+
+
 class IO:
     """An I/O thread: its connections, watches, timers and handed-in
     callbacks. start() it before use."""
@@ -142,11 +156,9 @@ class IO:
         on *lg*."""
         self._lg = lg
         self.name = name
-        self._selector = selectors.DefaultSelector()
-        self._wake_r, self._wake_w = _wake_pair()
+        self._selector, self._wake_r, self._wake_w = _woken_selector()
         # The buffer every read on the thread goes into: one made per read is slow
         self._read_buffer = memoryview(bytearray(_CHUNK))
-        self._selector.register(self._wake_r, selectors.EVENT_READ, None)
         self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._timers: list[Timer] = []  # a heap; the thread's only
         self._compact_at = _COMPACT_MIN  # the heap's size to rebuild it at
@@ -168,6 +180,9 @@ class IO:
         self._pending: set[Conn] = set()
         self._pending_watches: set[Watch] = set()
         self._watches: set[Watch] = set()  # the thread's only
+        # Under _lock: the calls waited for, whose waits end with the thread
+        self._waited: set[_Waited] = set()
+        self._at_end: list[Callable[[], None]] = []  # under _lock: at_end()'s
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
@@ -181,13 +196,16 @@ class IO:
                 end.close()
             raise
 
-    def stop(self, timeout: float = 5.0) -> None:
-        """End the thread, closing every connection; wait *timeout* seconds at most."""
+    def stop(self, timeout: float = 5.0) -> bool:
+        """End the thread, closing every connection; wait *timeout* seconds at
+        most. True if it has ended; False if it still runs, or on the thread."""
         with self._lock:
             self._stopped = True
             self.call_soon(self._stop)
-        if not self.on_thread():
-            self._thread.join(timeout)
+        if self.on_thread():
+            return False
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     def on_thread(self) -> bool:
         """True if the caller runs on the thread."""
@@ -211,6 +229,33 @@ class IO:
         # BlockingIOError: a wake is pending already; OSError: the thread ended
         with contextlib.suppress(OSError):
             self._wake_w.send(b"\0")
+
+    def at_end(self, fn: Callable[[], None]) -> bool:
+        """Run *fn* on the thread as it ends, once every connection's on_close
+        and every watch's on_shut has run; False, never run, if it has ended
+        already."""
+        with self._lock:
+            if self._ended:
+                return False
+            self._at_end.append(fn)
+            return True
+
+    def call_and_wait(self, fn: Callable[[], None]) -> bool:
+        """Run *fn* on the thread, from another, and wait until it has run;
+        False, *fn* never run, if the thread ends first. RuntimeError on the
+        thread."""
+        if self.on_thread():
+            raise RuntimeError("call_and_wait() would wait on the IO thread")
+        waited = _Waited(fn)
+        with self._lock:
+            if self._ended:
+                return False
+            self._waited.add(waited)
+        self.call_soon(waited.run)
+        waited.done.wait()
+        with self._lock:
+            self._waited.discard(waited)
+        return waited.ran
 
     def call_at(self, when: float, fn: Callable[[], None]) -> Timer:
         """Run *fn* on the thread once time.monotonic() reaches *when*."""
@@ -414,9 +459,18 @@ class IO:
             self.guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
+        with self._lock:
+            at_end, self._at_end = self._at_end, []
+        for fn in at_end:
+            self.guarded(fn)
         # After every on_close: what they handed in is released with the rest
         self._ended = True
         self._drain_calls()
+        # A call_and_wait() reads _ended under the lock: none is added after
+        with self._lock:
+            waited, self._waited = self._waited, set()
+        for call in waited:  # never run: dropped with the rest
+            call.done.set()
         self._selector.close()
         for end in (self._wake_r, self._wake_w):
             end.close()
@@ -443,8 +497,8 @@ class Conn:
         tune(sock, buffer)
         self._io, self._lg, self._sock = io, lg, sock
         self._on_frame, self._on_close = on_frame, on_close
-        # Guards _state, _buffered, _written, _flushing and _writing; senders
-        # wait on it for room, flush() for its bytes
+        # Guards _state, _buffered, _written, _flushing and _writing; flush()
+        # waits on it for its bytes
         self._cond = threading.Condition()
         self._state = _OPEN
         self._out: deque[memoryview] = (
@@ -466,8 +520,8 @@ class Conn:
         self._fds_out: deque[tuple[memoryview, int]] = deque()
 
     def send(self, payload: bytes, fd: int | None = None) -> None:
-        """Queue a frame of *payload*, waiting off the thread while HIGH_WATER
-        bytes are queued; ClosedError if the connection is closing or closed.
+        """Queue a frame of *payload*, never waiting; ClosedError if the
+        connection is closing or closed.
         *fd* goes with it, to the reader's take_fd(): the caller keeps it
         open until the reader has it."""
         size = len(payload)
@@ -490,9 +544,6 @@ class Conn:
                     self._io._unwritten.append(self)
                 else:
                     self._io.call_soon(self._want_write)
-            if not on_thread and self._buffered > HIGH_WATER:
-                while self._buffered > LOW_WATER and self._state is _OPEN:
-                    self._cond.wait()
 
     def send_now(self, payload: bytes) -> bool:
         """Write a frame of *payload* from the caller's thread, with no hand
@@ -661,7 +712,7 @@ class Conn:
         with self._cond:
             self._buffered -= written
             self._written += written
-            if self._buffered <= LOW_WATER or (written and self._flushing):
+            if written and self._flushing:
                 self._cond.notify_all()
             idle = not self._out
             if idle:
@@ -705,12 +756,15 @@ class Conn:
         self._io.guarded(lambda: self._on_close(self))
 
 
-def _wake_pair() -> tuple[socket.socket, socket.socket]:
-    """The sockets a thread is woken by, read and write end, non-blocking."""
-    ends = socket.socketpair()
-    for end in ends:
+def _woken_selector() -> tuple[selectors.BaseSelector, socket.socket, socket.socket]:
+    """A thread's selector, and the sockets it is woken by, read and write
+    end, non-blocking: the read end registered with no data."""
+    selector = selectors.DefaultSelector()
+    wake_r, wake_w = socket.socketpair()
+    for end in (wake_r, wake_w):
         end.setblocking(False)
-    return ends
+    selector.register(wake_r, selectors.EVENT_READ, None)
+    return selector, wake_r, wake_w
 
 
 def tune(sock: socket.socket, buffer: int) -> None:

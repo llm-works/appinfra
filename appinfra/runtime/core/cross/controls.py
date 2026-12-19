@@ -525,12 +525,17 @@ def child_io() -> IO:
 
 
 def read_sent() -> None:
-    """In the child: return once rt-io has read what the parent sent so far."""
+    """In the child: return once rt-io has read what the parent sent so far,
+    or has ended."""
     io = _Child.io
     assert io is not None  # open_child() made it
-    read = threading.Event()
-    io.call_soon(lambda: io.call_soon(read.set))
-    read.wait()
+    # The second runs a round after the first, past that round's reads
+    if io.call_and_wait(_nothing):
+        io.call_and_wait(_nothing)
+
+
+def _nothing() -> None:
+    """A call that only marks its place among rt-io's calls."""
 
 
 def report_child(payload: bytes) -> None:

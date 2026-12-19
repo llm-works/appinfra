@@ -67,8 +67,9 @@ class LoopHost:
         )
         self._thread.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
-        """Stop the loop: cancel its tasks and wait up to *timeout* seconds for them.
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Stop the loop: cancel its tasks and wait up to *timeout* seconds for
+        them; False if its thread still runs then.
 
         A later stop() waits again for a loop still ending. RuntimeError if
         called from the loop's own thread.
@@ -78,7 +79,7 @@ class LoopHost:
         with self._lock:
             if self._thread is None or self._loop is None:
                 self._closing = True  # never started: none starts after
-                return
+                return True
         if self.on_loop_thread():
             raise RuntimeError(
                 "stopping the runtime loop on its own thread would block it"
@@ -89,9 +90,10 @@ class LoopHost:
                 self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout)
         if self._thread.is_alive():
-            return
+            return False
         self._thread = None
         self._loop = None
+        return True
 
     def _serve(self, loop: asyncio.AbstractEventLoop) -> None:
         """Thread target: run *loop* until stop(), then end its tasks and close it."""
