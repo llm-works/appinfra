@@ -105,11 +105,13 @@ class Services(Task):
 
     def remove(self, name: str, *, timeout: float | None = None) -> ServiceTask | None:
         """End service *name* for good: its run cancelled, and killed if not
-        ended within *timeout* seconds, Config.stop_timeout by default. The
-        run, to join, or None."""
+        ended within *timeout* seconds, Config.stop_timeout by default; 0
+        kills it at once. The run, to join, or None."""
         bound = self._stop_timeout if timeout is None else timeout
-        if not 0 < bound < math.inf:  # NaN too; an infinite one the manager cannot wait
-            raise ValueError(f"timeout must be finite and > 0, got {timeout!r}")
+        if (
+            not 0 <= bound < math.inf
+        ):  # NaN too; an infinite one the manager cannot wait
+            raise ValueError(f"timeout must be finite and >= 0, got {timeout!r}")
         return self._ask(name, lambda r: Remove(name, bound, r), None, None)
 
     def current(

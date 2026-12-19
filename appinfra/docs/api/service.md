@@ -87,9 +87,9 @@ once the `Services` has stopped.
 
 `services.remove(name, timeout=None)` ends one service for good: its run is cancelled, or the
 restart due dropped, and it is not restarted. A run not ended within `timeout` seconds
-(`config.stop_timeout` if `None`) is killed, as in a stop of the `Services`. It returns the run's
-task, to join, or `None`; the name is free once that run has ended. The services depending on it
-are not stopped. `ValueError` if `timeout` is not finite and above 0.
+(`config.stop_timeout` if `None`; 0 kills it at once) is killed, as in a stop of the `Services`.
+It returns the run's task, to join, or `None`; the name is free once that run has ended. The
+services depending on it are not stopped. `ValueError` if `timeout` is negative or not finite.
 
 `services.cancel()` stops every service (see [Stopping](#stopping)); `join()` or `wait()` then
 waits for the manager.

@@ -147,7 +147,7 @@ def test_a_service_removed_ends_and_is_not_restarted(
     services.spawn(Crashes(lg, "api", steps, go), target=LOCAL, restart=ALWAYS)
     go.send("ready")
     task = services.wait_ready("api", DUE)
-    assert services.remove("api", timeout=DUE) is task
+    assert services.remove("api") is task
     assert task.join(DUE)
     assert services.current("api", timeout=DUE) is None
 

@@ -193,7 +193,9 @@ def test_a_service_ignoring_the_stop_is_killed_after_the_stop_timeout(
 
 
 @pytest.mark.parametrize(
-    ("stop_timeout", "timeout"), [(0.2, None), (DUE, 0.2)], ids=["config", "given"]
+    ("stop_timeout", "timeout"),
+    [(0.2, None), (DUE, 0.2), (DUE, 0.0)],
+    ids=["config", "given", "at-once"],
 )
 def test_a_service_removed_ignoring_its_stop_is_killed_after_the_timeout(
     lg: Logger, stop_timeout: float, timeout: float | None
@@ -212,11 +214,11 @@ def test_a_service_removed_ignoring_its_stop_is_killed_after_the_timeout(
         assert services.cancel().join(DUE)
 
 
-@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
-def test_a_removal_timeout_not_finite_and_above_0_is_refused(
+@pytest.mark.parametrize("timeout", [-1.0, float("nan"), float("inf")])
+def test_a_removal_timeout_negative_or_not_finite_is_refused(
     services: Services, timeout: float
 ) -> None:
-    with pytest.raises(ValueError, match="timeout must be finite and > 0"):
+    with pytest.raises(ValueError, match="timeout must be finite and >= 0"):
         services.remove("svc", timeout=timeout)
 
 

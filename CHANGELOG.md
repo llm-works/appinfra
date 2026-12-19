@@ -117,8 +117,9 @@ For API stability guarantees and deprecation policy, see
 
 ### Changed
 - **Breaking:** `Services.remove(name, timeout=None)` kills the run if it has not ended within
-  `timeout` seconds, `Config.stop_timeout` by default. `timeout` no longer bounds the wait for the
-  manager's answer.
+  `timeout` seconds, `Config.stop_timeout` by default (0: at once). `timeout` no longer bounds
+  the wait for the manager's answer. A service removed before a stop is no longer held for the
+  services depending on it.
 - `Runtime.shutdown(timeout)` gives the tasks `timeout`; then their ends still on their way, the
   event loop, the I/O thread and the log thread each get 250 ms, in order, and one still running
   then is logged.
