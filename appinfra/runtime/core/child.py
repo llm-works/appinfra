@@ -189,6 +189,10 @@ class _InChildRuntime(_Runtime):
         if watcher is not None:
             watcher.task_spawned()
             task._when_ended(watcher.task_ended)
+        # What the caller does next, on any link, comes after the main
+        # runtime holds the task: its asker may end there at once
+        assert isinstance(task._t, RemoteTask)  # made by _task_for()
+        task._t.held()
         return task
 
     def _spawn_known(
@@ -235,6 +239,7 @@ class _InChildRuntime(_Runtime):
         if sent_by_main is not None:
             task._t.done_by = "main"
         joined.follow(task)
+        joined.held()  # as _spawn_packed()'s
         return task
 
     def _task_for(

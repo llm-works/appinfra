@@ -32,6 +32,7 @@ from appinfra.runtime import (
     ProcessDetail,
     ProcessExitError,
     Runtime,
+    Scope,
     StoppedError,
     StopSignal,
     Target,
@@ -680,9 +681,30 @@ def spawns_where_asking_fails() -> tuple[str, str]:
     return came[0], came[1]
 
 
+def asks_left_by_spawns() -> tuple[int, int]:
+    """In a child, its task in a Scope of the main process: the asks still
+    unanswered as a joined spawn returns, then as one the main runtime makes."""
+    controls = controls_module._Child.controls
+    assert controls is not None  # in a child
+    left = []
+    for target in (Target.LOCAL, Target.ISOLATED):
+        this_task().spawn(len, "abc", target=target)
+        left.append(len(controls._asks))  # Private
+    return left[0], left[1]
+
+
 class TestAsk:
     """A child asks the parent's runtime over its link, without waiting: the
     answer comes to the function given."""
+
+    def test_a_spawn_in_a_child_returns_once_the_main_runtime_answered(
+        self, rt: Runtime
+    ) -> None:
+        """What the child does next, on any link, comes after the main runtime
+        holds the task: its asker may end in the main process at once."""
+        with Scope(rt, timeout=DUE) as scope:
+            t = scope.spawn(asks_left_by_spawns, target=Target.ISOLATED)
+            assert t.wait(timeout=30.0) == (0, 0)
 
     def test_a_handler_that_raises_answers_with_its_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch

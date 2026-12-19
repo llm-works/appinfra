@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -139,7 +140,7 @@ class RemoteTask(Handle):
     One not owned is let go as its process stops: it ends here as stopped, and
     the task runs on."""
 
-    __slots__ = ("_request", "_call")
+    __slots__ = ("_request", "_call", "_asked", "_answer")
 
     # Placed once the main runtime says so
     accepted_at_spawn = False
@@ -177,6 +178,8 @@ class RemoteTask(Handle):
         super().__init__(shared, stop, request.key, request.name, kind)
         self._request = request
         self._call: Packed | None = call  # until launch() takes it
+        self._asked = False  # the request is sent: an answer comes
+        self._answer = threading.Event()
 
     def _send_stop(self, level: int) -> None:
         """Send the main runtime a TaskStop; dropped once the link has ended."""
@@ -212,6 +215,7 @@ class RemoteTask(Handle):
     def _ask(self, data: bytes, call: Packed, handed: Handing) -> None:
         """Ask the main runtime to spawn the task of *data*: the Chans *call*
         and the request hand over go with it, or are released."""
+        self._asked = True  # before the ask: its answer may come first
         try:
             ask(SPAWN, data, self._answered, call.handed + handed)
         except ClosedError:  # the link ended: what was handed for it may be
@@ -224,7 +228,14 @@ class RemoteTask(Handle):
         and let the handle go."""
         child_endpoint().unsent(handed)
         call.unsent()
+        self._answer.set()
         self._shared.io.call_soon(self._let_go)
+
+    def held(self) -> None:
+        """Wait, off rt-io, until the main runtime has answered the request
+        launch() sent, or the link has ended; at once if none was sent."""
+        if self._asked and not self._shared.io.on_thread():
+            self._answer.wait()
 
     @on_io
     def control(self, frame: TaskFrame) -> None:
@@ -273,12 +284,15 @@ class RemoteTask(Handle):
     def _answered(self, answer: Answer | None) -> None:
         """rt-io: the main runtime took the request, refused it with why, or
         the link ended first."""
-        if answer is None:
-            self._let_go()
-        elif answer.error is not None and not self._done.is_set():
-            self._hand_done(False)  # not served there: no end is sent there
-            self.exception = RuntimeError(answer.error)
-            self._complete()
+        try:
+            if answer is None:
+                self._let_go()
+            elif answer.error is not None and not self._done.is_set():
+                self._hand_done(False)  # not served there: no end is sent there
+                self.exception = RuntimeError(answer.error)
+                self._complete()
+        finally:
+            self._answer.set()
 
 
 class AskingProcess(Protocol):
