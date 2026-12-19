@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from ...log import LogConfig, LogConfigError, Logger, LoggerFactory
+from ...log.builder.database import DatabaseHandlerConfig
+from ...log.builder.interface import HandlerConfig
 from ...log.handler_factory import HandlerRegistry
 
 
@@ -181,13 +183,30 @@ def _create_logger_without_default_handlers(
     return logger, log_config
 
 
+def _resolve_database(handler_config: HandlerConfig, lg: Logger, dbs: Any) -> None:
+    """Give a database handler whose ``db:`` names an entry of *dbs* that
+    database's PG."""
+    if not isinstance(handler_config, DatabaseHandlerConfig):
+        return
+    name = handler_config.db_interface
+    if not isinstance(name, str):
+        return
+    if dbs is None or name not in dbs:
+        raise LogConfigError(f"database handler: db '{name}' is not in dbs")
+    from ...db.pg.pg import PG  # sqlalchemy is an optional extra
+
+    handler_config.db_interface = PG(lg, dbs[name])
+
+
 def _add_handlers_to_logger(
-    logger: logging.Logger, registry: HandlerRegistry, log_config: LogConfig
+    logger: Logger, registry: HandlerRegistry, log_config: LogConfig, dbs: Any
 ) -> int:
-    """Add all enabled handlers from registry to logger with error handling."""
+    """Add all enabled handlers from registry to logger with error handling; a
+    database handler's ``db:`` names an entry of *dbs*."""
     handler_count = 0
     for handler_config in registry.iter_enabled_handlers():
         try:
+            _resolve_database(handler_config, logger, dbs)
             actual_handler = handler_config.create_handler(log_config, logger=logger)
             logger.addHandler(actual_handler)
             handler_count += 1
@@ -389,7 +408,8 @@ def setup_logging_from_config(
     logger, log_config = _create_logger_without_default_handlers(config_overrides)
 
     # Add configured handlers
-    handler_count = _add_handlers_to_logger(logger, registry, log_config)
+    dbs = getattr(config, "dbs", None)
+    handler_count = _add_handlers_to_logger(logger, registry, log_config, dbs)
 
     # Add default handler if none configured
     if handler_count == 0:

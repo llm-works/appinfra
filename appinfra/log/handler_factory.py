@@ -38,6 +38,15 @@ _FILE_CLASSES = (
     TimedRotatingFileHandlerConfigClass,
 )
 
+# A database handler's critical_flush: section, by key, as the constructor's
+# flat arguments
+_CRITICAL_FLUSH_ARGS = {
+    "enabled": "critical_flush_enabled",
+    "trigger_fields": "critical_trigger_fields",
+    "timeout": "critical_flush_timeout",
+    "fallback_to_console": "fallback_to_console",
+}
+
 # Helper functions for HandlerRegistry.add_handler_from_config()
 
 
@@ -93,6 +102,12 @@ def _preserve_special_fields(
 
     if handler_type == "database" and "table" in handler_config:
         filtered_config["table"] = handler_config["table"]
+
+    if handler_type == "database" and handler_config.get("critical_flush"):
+        section = handler_config["critical_flush"]
+        for key, arg in _CRITICAL_FLUSH_ARGS.items():
+            if key in section:
+                filtered_config[arg] = section[key]
 
 
 def _convert_console_stream(filtered_config: dict[str, Any]) -> None:
@@ -293,6 +308,11 @@ class HandlerFactory:
         # though their constructor signature shows 'filename'
         if handler_class in _FILE_CLASSES and "file" in config:
             valid_params.add("file")
+
+        # A database handler names its table and database 'table' and 'db';
+        # _create_database_handler() passes them on as table_name and db_interface
+        if handler_class is DatabaseHandlerConfig:
+            valid_params |= {"table", "db"}
 
         # Filter config to only include valid parameters
         return {k: v for k, v in config.items() if k in valid_params}

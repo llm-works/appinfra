@@ -50,7 +50,6 @@ logging:
       type: database
       enabled: false
       level: warning
-      format: json
       table: error_logs
       db: main
       batch_size: 10

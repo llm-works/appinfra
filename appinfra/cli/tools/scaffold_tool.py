@@ -205,9 +205,11 @@ class ScaffoldTool(Tool):
                     "      type: database",
                     "      level: warning",
                     "      table: logs",
-                    "      buffer_size: 100",
+                    "      db: main",
+                    "      batch_size: 100",
                     "      flush_interval: 5.0",
-                    "      flush_level: critical",
+                    "      critical_flush:",
+                    "        enabled: true",
                 ]
             )
 

@@ -291,7 +291,8 @@ class TestConfigLoggingSection:
         content = "\n".join(lines)
         assert "database:" in content
         assert "type: database" in content
-        assert "buffer_size:" in content
+        assert "db: main" in content
+        assert "critical_flush:" in content
 
 
 @pytest.mark.unit
