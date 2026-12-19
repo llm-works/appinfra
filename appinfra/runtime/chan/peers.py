@@ -10,8 +10,9 @@ Main is process 0. A child that needs a link to another asks main for it
 A Chan a process holds the proxy of, handed to a third process, crosses as a
 token: the home is told (Hand) and names it on its link to that process
 (Handed); the frames that carry the token wait behind an Await until it is
-named. No call is relayed: each goes to the Chan's home over a link of its
-caller's process.
+named. A home main could not link to that process tells it so through main
+(Unnamed). No call is relayed: each goes to the Chan's home over a link of
+its caller's process.
 
 Everything but add(), link(), token(), take() and close_links() runs on
 rt-io."""
@@ -43,6 +44,7 @@ from .link import (
     NoPeer,
     PeerEnd,
     Token,
+    Unnamed,
     Want,
 )
 
@@ -144,7 +146,7 @@ class Peers:
         self._after_ended: dict[int, list[Callable[[], None]]] = {}
         # Links that ended with frames held, until they resume or rt-io ends
         self._held_ends: set[Side] = set()
-        self._unlinked: dict[int, int] = {}  # main could not link: errno, till linked
+        self._naming: dict[Token, int] = {}  # Hands not answered yet: to whom
         self._io_gone = not io.at_end(self._io_ended)  # rt-io has ended
 
     def add(self, link: Side) -> None:
@@ -152,7 +154,6 @@ class Peers:
         with self._cond:
             self._links[link.peer] = link
             self._departed.discard(link.peer)  # its Hands may come on this one
-            self._unlinked.pop(link.peer, None)
 
     def link(self, peer: int) -> Side | None:
         """The link to process *peer*, or None if there is none."""
@@ -216,6 +217,8 @@ class Peers:
             self.broker.want(link, frame.peer)
         elif isinstance(frame, Joined):
             self.broker.joined(link.peer, frame.peer)
+        elif isinstance(frame, Unnamed):
+            self.broker.unnamed(link, frame)
         else:
             assert_never(frame)  # a Linking type with no branch: mypy says which
 
@@ -234,12 +237,7 @@ class Peers:
         failed; have the links they come on."""
         self._awaiting.append(_Awaiting(homes, resume))
         for home in set(homes.values()):
-            with self._cond:
-                code = self._unlinked.get(home)
-            if code is not None:  # its naming here was dropped as main failed
-                self.fail(home, code)
-            else:
-                self.with_link(home, _fail_if_none(self, home))
+            self.with_link(home, _fail_if_none(self, home))
         self._resume_ready()  # named meanwhile, or failed at once
 
     def with_link(self, peer: int, then: OnLink) -> None:
@@ -263,8 +261,11 @@ class Peers:
         """At a Chan's home: name it to the process it was handed to."""
         self._expected.get(link.peer, {}).pop(frame.token, None)  # named now
         chan = link.home.exported(frame.object_id)  # kept until named
+        self._naming[frame.token] = frame.to
 
         def name(to: Side | None) -> None:
+            if self._naming.pop(frame.token, None) is None:  # answered: Unnamed
+                return
             if to is None:  # gone: nothing waits for it
                 return
             if chan is None:
@@ -374,13 +375,22 @@ class Peers:
 
     def _no_peer(self, frame: NoPeer) -> None:
         """In a child: there is no link to process *frame.peer*."""
-        if frame.errno:  # the other's namings to here are dropped
-            with self._cond:
-                self._unlinked[frame.peer] = frame.errno
         # First: the waits below would fail its tokens as gone, not with why
         self.fail(frame.peer, frame.errno)
+        if frame.errno:  # it lives on: its tokens named here are owed an answer
+            self._unnamed(frame.peer, frame.errno)
         for then in self._wanting.pop(frame.peer, []):
             then(None)
+
+    def _unnamed(self, to: int, code: int) -> None:
+        """rt-io: main could not link this process to *to*, errno *code*: tell
+        *to*, through main, of each Chan not named to it for that."""
+        with self._cond:
+            main = self._links.get(MAIN)
+        for token in [t for t, at in self._naming.items() if at == to]:
+            del self._naming[token]
+            if main is not None:
+                main.send_linking(Unnamed(to, token, code))
 
     def after_ended(self, peer: int, then: Callable[[], None]) -> bool:
         """rt-io: call *then* soon once the link to *peer* has ended; False,

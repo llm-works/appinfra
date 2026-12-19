@@ -30,7 +30,7 @@ from appinfra.runtime.chan import promise as promise_module
 from appinfra.runtime.chan.broker import MAIN, Broker
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.link import GONE, Expect, Handed, NoPeer, Want, link
+from appinfra.runtime.chan.link import GONE, Expect, Handed, Want, link
 from appinfra.runtime.chan.peers import Peers
 from appinfra.runtime.chan.proxy import _ChanProxy
 from appinfra.runtime.chan.waiter import ThreadWaiter
@@ -149,20 +149,6 @@ class _HeldAsk:
         held, self._held = self._held, []
         for then in held:
             self._with_link(self._peer, then)
-
-
-def _record_linking(
-    monkeypatch: pytest.MonkeyPatch, peers: Peers, told: queue.SimpleQueue[Any]
-) -> None:
-    """Put each NoPeer *peers* is told on *told*, as (its process, the frame)."""
-    handle = peers.handle
-
-    def recording(link: Any, frame: Any) -> None:
-        if isinstance(frame, NoPeer):
-            told.put((peers.me, frame))
-        handle(link, frame)
-
-    monkeypatch.setattr(peers, "handle", recording)
 
 
 def _raised_in_thread(fn: Callable[[], Any]) -> queue.SimpleQueue[BaseException | None]:
@@ -298,21 +284,6 @@ class TestLinks:
         three.io.call_soon(lambda: three.b.with_link(99, got.put))
         assert got.get(timeout=DUE) is None
 
-    def test_both_children_are_told_of_a_pair_main_cannot_make(
-        self, three: Three, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Main is out of descriptors as B asks: B gets no link, and A, which
-        may wait for a Chan B names over it, is told too."""
-        _out_of_descriptors(monkeypatch, 1)
-        told: queue.SimpleQueue[tuple[int, Any]] = queue.SimpleQueue()
-        for child in (three.a, three.b):
-            _record_linking(monkeypatch, child, told)
-        got: queue.SimpleQueue[Any] = queue.SimpleQueue()
-        three.io.call_soon(lambda: three.b.with_link(A, got.put))
-        assert got.get(timeout=DUE) is None
-        frames = dict([told.get(timeout=DUE), told.get(timeout=DUE)])
-        assert frames == {A: NoPeer(B, errno.EMFILE), B: NoPeer(A, errno.EMFILE)}
-
     @pytest.mark.parametrize("a_first", [False, True], ids=["B fails", "A fails"])
     def test_a_chan_handed_over_a_pair_main_cannot_make_raises_oserror(
         self, three: Three, monkeypatch: pytest.MonkeyPatch, a_first: bool
@@ -351,16 +322,36 @@ class TestLinks:
         to_b.awaiting(((MAIN, held),))
         assert wait_until(lambda: three.b_main._held is not None)  # Private
         _out_of_descriptors(monkeypatch, 1)
-        told: queue.SimpleQueue[tuple[int, Any]] = queue.SimpleQueue()
-        _record_linking(monkeypatch, three.b, told)
         at_main = three.link(three.main, A).decode(_encoded(three.a_main, Chan(1)))
         sent = _encoded(to_b, at_main)  # its Await held behind the first
-        assert told.get(timeout=DUE) == (B, NoPeer(A, errno.EMFILE))
+        # Private: A's failed naming, through main, came ahead of the Await
+        assert wait_until(lambda: bool(three.b._handed))
         to_b.send_linking(Handed(held, error="closed"))  # the link resumes
         assert wait_until(lambda: three.b_main._held is None)  # Private
         raised = _raised_in_thread(lambda: three.b_main.decode(sent))
         error = raised.get(timeout=DUE)
         assert isinstance(error, OSError) and error.errno == errno.EMFILE
+
+    def test_a_chan_handed_once_main_can_link_again_is_taken(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Main could not link A and B once: the next Chan of A handed to B
+        is taken, though B awaits it before A asks to name it."""
+        _HeldAsk(monkeypatch, three.b, A)  # A's asks alone make the link
+        _out_of_descriptors(monkeypatch, 1)
+
+        def hand(to_b: Endpoint) -> queue.SimpleQueue[BaseException | None]:
+            at_main = three.link(three.main, A).decode(_encoded(three.a_main, Chan(1)))
+            sent = _encoded(to_b, at_main)
+            return _raised_in_thread(lambda: three.b_main.decode(sent))
+
+        to_b = three.link(three.main, B)
+        assert isinstance(hand(to_b).get(timeout=DUE), OSError)
+        held = _HeldAsk(monkeypatch, three.a, B)  # A's naming after B's wait
+        raised = hand(to_b)
+        assert wait_until(lambda: bool(three.b._taking) or not raised.empty())
+        three.io.call_soon(held.release)
+        assert raised.get(timeout=DUE) is None
 
     def test_a_send_of_a_chan_over_a_pair_main_cannot_make_raises_at_the_sender(
         self, three: Three, monkeypatch: pytest.MonkeyPatch

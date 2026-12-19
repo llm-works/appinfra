@@ -174,10 +174,20 @@ class Joined:
     peer: int
 
 
+@dataclass(frozen=True, slots=True)
+class Unnamed:
+    """Child -> main, for process *to*: *token* is not named to it, as main
+    could not link the two (*errno*). Main tells *to* (Handed)."""
+
+    to: int
+    token: Token
+    errno: int
+
+
 # The frames a home handles, the frames that set links up and hand Chans to a
 # third process (handled as they come, never held), and every frame of a link
 Homed = Call | Cancel | Return | Release
-Linking = Hand | Handed | Expect | Want | PeerEnd | NoPeer | Joined
+Linking = Hand | Handed | Expect | Want | PeerEnd | NoPeer | Joined | Unnamed
 Frame = Homed | Result | Control | Await | Departed | Linking
 
 
@@ -204,6 +214,7 @@ _TYPES: tuple[type[Frame], ...] = (
     Joined,
     Expect,
     Departed,
+    Unnamed,
 )
 _TAGS = {kind: tag for tag, kind in enumerate(_TYPES)}
 

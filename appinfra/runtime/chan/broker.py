@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """Main's part in the links between its children: it makes the link a child
-asks for (Want).
+asks for (Want), and tells a child of a naming another could not send it for
+want of one (Unnamed).
 
 Main makes a socket pair and hands each child its end over the link it has
 to it (PeerEnd, the descriptor attached), and closes its copy of an end once
@@ -15,13 +16,14 @@ Everything but links() runs on rt-io."""
 from __future__ import annotations
 
 import errno
+import os
 import socket
 import threading
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from ...log import Logger
-from .link import Departed, Frame, NoPeer, PeerEnd
+from .link import Departed, Frame, Handed, NoPeer, PeerEnd, Unnamed
 
 MAIN = 0  # the id of the main process, the broker
 
@@ -88,17 +90,23 @@ class Broker:
             self._lg.warning(
                 "link not made", extra={"exception": e, "asker": asker, "peer": peer}
             )
-            code = e.errno or errno.EIO
-            link.send_linking(NoPeer(peer, code))
-            # The other may wait for a Chan the asker would name to it over
-            # this link: it fails that, as a later ask of its own would make one
-            target.send_linking(NoPeer(asker, code))
+            # The asker tells the other of each naming it drops (Unnamed)
+            link.send_linking(NoPeer(peer, e.errno or errno.EIO))
             return
         self._pairs[key] = _Pair({asker: near, peer: far})
         with self._lock:
             self._linked.discard(key)
         link.send_end(PeerEnd(peer), near)
         target.send_end(PeerEnd(asker), far)
+
+    def unnamed(self, link: Child, frame: Unnamed) -> None:
+        """rt-io: child *link.peer* could not name *frame.token* to *frame.to*:
+        tell *frame.to*, unless it has gone."""
+        target = self._children.link(frame.to)
+        if target is None:  # gone: nothing waits for it
+            return
+        why = f"main could not link to process {link.peer}: {os.strerror(frame.errno)}"
+        target.send_linking(Handed(frame.token, error=why, errno=frame.errno))
 
     def joined(self, child: int, peer: int) -> None:
         """rt-io: *child* has its end of the link to *peer*: close main's copy."""
