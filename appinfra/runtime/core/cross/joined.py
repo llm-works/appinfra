@@ -13,6 +13,7 @@ process than the child."""
 from __future__ import annotations
 
 import contextlib
+import threading
 from dataclasses import dataclass
 
 from ....log import Logger
@@ -111,7 +112,7 @@ class Joined:
     it for that handle; with no done of another process, it tells only
     whether the task's stop ended it."""
 
-    __slots__ = ("_lg", "_key", "_runner")
+    __slots__ = ("_lg", "_key", "_runner", "_io", "_answer")
 
     def __init__(
         self,
@@ -125,9 +126,10 @@ class Joined:
     ) -> None:
         """Have the main runtime hold task *key*, to be spawned by task *asker*
         once this returns, in the Scope of that one; *view*, *done*: as
-        Join's. Never waits."""
+        Join's. Never waits: held() does."""
         self._lg, self._key = lg, key
         side = child_side()
+        self._io, self._answer = side.io, threading.Event()
         # Done of another process: the main runtime's handle sends its outcome
         self._runner = Runner(lg, key, side, outcome=done is not None, owned=False)
         request = Join(key, name, kind, asker, view, done)
@@ -135,19 +137,29 @@ class Joined:
         data, handed = side.endpoint.encode_handed(request)
         self._runner.register()  # once the link has ended, nothing comes
         try:
-            ask(JOIN, data, self._answered)
+            ask(JOIN, data, self._answered, handed)
         except ClosedError:  # the link ended: the task stops with the child
             side.endpoint.unsent(handed)
+            self._answer.set()
 
     @on_io
     def _answered(self, answer: Answer | None) -> None:
         """rt-io: refused, as by a runtime that stops: the task is to stop."""
-        if answer is not None and answer.error is not None:
-            self._lg.warning(
-                "task stopped: its scope cannot hold it",
-                extra={"task_id": self._key, "error": answer.error},
-            )
-            self._runner.stop_at(CANCEL)
+        try:
+            if answer is not None and answer.error is not None:
+                self._lg.warning(
+                    "task stopped: its scope cannot hold it",
+                    extra={"task_id": self._key, "error": answer.error},
+                )
+                self._runner.stop_at(CANCEL)
+        finally:
+            self._answer.set()
+
+    def held(self) -> None:
+        """Wait, off rt-io, until the main runtime has answered the Join, or
+        the link has ended."""
+        if not self._io.on_thread():
+            self._answer.wait()
 
     def follow(self, task: Task) -> None:
         """*task* was spawned: run it for its handle."""

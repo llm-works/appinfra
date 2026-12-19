@@ -24,7 +24,7 @@ from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.link import Return, link
 from appinfra.runtime.chan.proxy import _ChanProxy
-from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.rt_io import NO_CONTROLS, PEER, own_peers, running_io
 
 # Seconds a call expected to end now may take: the failure path, not a wait
 DUE = 5.0
@@ -49,8 +49,8 @@ def io() -> Iterator[IO]:
 @pytest.fixture
 def linked(io: IO) -> Iterator[Linked]:
     near, far = link()
-    a = Endpoint(MagicMock(), io, near, NO_CONTROLS)
-    b = Endpoint(MagicMock(), io, far, NO_CONTROLS)
+    a = Endpoint(MagicMock(), io, near, NO_CONTROLS, own_peers(io), PEER)
+    b = Endpoint(MagicMock(), io, far, NO_CONTROLS, own_peers(io), PEER)
     requests: Chan[Any] = Chan(2)
     proxy: _ChanProxy[Any] = _ChanProxy(b, a.home.register(requests), bounded=True)
     yield Linked(a, b, requests, proxy)

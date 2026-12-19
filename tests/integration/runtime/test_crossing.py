@@ -21,7 +21,7 @@ from appinfra.runtime.core.cross import Crossing
 from appinfra.runtime.core.cross import controls as controls_module
 from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.lg import quiet_lg
-from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.rt_io import NO_CONTROLS, PEER, own_peers, running_io
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -58,7 +58,9 @@ def test_the_log_ends_after_the_records_however_long_they_take() -> None:
     done = threading.Event()
     try:
         with running_io() as io:
-            crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
+            crossing = Crossing(
+                lg, io, relay, NO_CONTROLS, LOG_BUFFER, own_peers(io), PEER
+            )
             for i in range(3):  # as the child writes its records
                 record = logging.LogRecord(
                     "t", logging.WARNING, "t.py", i, f"r{i}", (), None
@@ -85,7 +87,7 @@ def test_the_log_socket_buffers_what_was_asked() -> None:
     lg = quiet_lg()
     relay = ThreadRelay(lg)
     with running_io() as io:
-        crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
+        crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER, own_peers(io), PEER)
         sent = crossing.linked.log.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
         assert LOG_BUFFER <= sent <= 2 * LOG_BUFFER
         here = crossing._log  # Private: the relay's end, until watched
@@ -102,7 +104,7 @@ def test_a_crossing_closed_unwatched_closes_its_log_socket() -> None:
     lg = quiet_lg()
     relay = ThreadRelay(lg)
     with running_io() as io:
-        crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER)
+        crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER, own_peers(io), PEER)
         child_end = crossing.linked.log
         crossing.close()
         assert child_end.fileno() == -1

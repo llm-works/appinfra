@@ -30,7 +30,9 @@ class Side:
         self.receivers = Receivers((TaskStop,))
         io = MagicMock()
         io.call_soon.side_effect = self.posted.append
-        self.link = LinkSide(io, MagicMock(), self.sent.append, self.receivers)
+        self.link = LinkSide(
+            io, MagicMock(), lambda frame, _: self.sent.append(frame), self.receivers
+        )
 
     def run_posted(self) -> None:
         """Run what was posted, as rt-io would."""
@@ -136,7 +138,7 @@ class TestATaskEnd:
         not fit is cut, never the whole end dropped."""
         monkeypatch.setattr(runner_module, "MAX_PAYLOAD", 4000)
         side, task = Side(), failed_with_a_long_trace()
-        side.link.endpoint.encode.return_value = b"x" * 3000
+        side.link.endpoint.encode_handed.return_value = b"x" * 3000, MagicMock()
         runner_on(side).follow(task)
         [returned] = task._when_returned.call_args.args
         returned()

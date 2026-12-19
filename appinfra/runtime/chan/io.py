@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import heapq
 import itertools
+import os
 import queue
 import selectors
 import socket
@@ -22,6 +23,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from ...log import Logger
 from .errors import ClosedError
@@ -67,6 +69,14 @@ _HOT = 0.0
 
 # Timers on the heap before cancelled ones are first dropped from it
 _COMPACT_MIN = 64
+
+# Room for the descriptors one read of a connection that takes them gets: a
+# sender attaches one per frame, and a read stops at the bytes they came with
+_FD = struct.Struct("i")
+_FDS_SPACE = socket.CMSG_SPACE(16 * _FD.size)
+# Descriptors received close on exec, as Python's own are; where the flag is
+# not (macOS), each is made so as it comes
+_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
 
 _OPEN, _CLOSING, _CLOSED = "open", "closing", "closed"
 
@@ -225,14 +235,16 @@ class IO:
         on_close: OnClose,
         *,
         buffer: int = _BUFFER,
+        fds: bool = False,
     ) -> Conn:
         """Serve *sock*, asking for socket buffers of *buffer* bytes: each
         frame goes to *on_frame* and its end, once, to *on_close*; ClosedError
-        if stop() was called."""
+        if stop() was called. With *fds*, it takes the descriptors a sender
+        attaches (take_fd())."""
         with self._lock:
             if self._stopped:
                 raise ClosedError(f"{self.name} stopped")
-            conn = Conn(self, self._lg, sock, on_frame, on_close, buffer)
+            conn = Conn(self, self._lg, sock, on_frame, on_close, buffer, fds)
             self._pending.add(conn)
             self.call_soon(lambda: self._register(conn))
         return conn
@@ -271,7 +283,7 @@ class IO:
             self._selector.register(watch.fd, selectors.EVENT_READ, watch)
         except (OSError, ValueError, KeyError) as e:
             self._lg.warning("io watch failed", extra={"exception": e})
-            self._guarded(watch.on_shut)
+            self.guarded(watch.on_shut)
             return
         self._watches.add(watch)
 
@@ -279,7 +291,7 @@ class IO:
         """Thread: stop watching *watch*'s readable descriptor, and run on_ready."""
         self._watches.discard(watch)
         self._selector.unregister(watch.fd)
-        self._guarded(watch.on_ready)
+        self.guarded(watch.on_ready)
 
     def _interest(self, conn: Conn, writing: bool) -> None:
         """Thread: wait for *conn* to be readable, and writable if *writing*."""
@@ -347,7 +359,7 @@ class IO:
         """Thread: run the callbacks handed in so far; returns how many."""
         count = self._calls.qsize()
         for _ in range(count):
-            self._guarded(self._calls.get_nowait())
+            self.guarded(self._calls.get_nowait())
         return count
 
     def _write_unwritten(self) -> None:
@@ -370,9 +382,9 @@ class IO:
                     return
                 claimed = timer._claim()
             if claimed:
-                self._guarded(timer.fn)
+                self.guarded(timer.fn)
 
-    def _guarded(self, fn: Callable[[], None]) -> None:
+    def guarded(self, fn: Callable[[], None]) -> None:
         """Thread: run *fn*; one that raises is logged, not the thread's end."""
         try:
             fn()
@@ -399,7 +411,7 @@ class IO:
             conn._lost()
         # After the connections: a watch's owner sees its link end first
         for watch in [*self._watches, *watches]:
-            self._guarded(watch.on_shut)
+            self.guarded(watch.on_shut)
         self._watches.clear()
         self._timers.clear()
         # After every on_close: what they handed in is released with the rest
@@ -423,9 +435,10 @@ class Conn:
         on_frame: OnFrame,
         on_close: OnClose,
         buffer: int,
+        fds: bool,
     ) -> None:
         """*sock* made non-blocking, its buffers of *buffer* bytes asked for;
-        for IO.open()."""
+        reading attached descriptors if *fds*; for IO.open()."""
         sock.setblocking(False)
         tune(sock, buffer)
         self._io, self._lg, self._sock = io, lg, sock
@@ -445,17 +458,28 @@ class Conn:
         self._watched = False  # the selector tells when writable; the thread's
         self._in = bytearray()  # bytes read, not yet a whole frame; the thread's
         self.closed = threading.Event()  # set once the connection has closed
+        # Descriptors read, in the order sent, until taken; None: none are
+        # read, and the kernel closes any attached. The thread's
+        self._fds_in: deque[int] | None = deque() if fds else None
+        # Queued chunks a descriptor goes with, in order: each is written as
+        # the first chunk of a write of its own. Appended under _cond
+        self._fds_out: deque[tuple[memoryview, int]] = deque()
 
-    def send(self, payload: bytes) -> None:
+    def send(self, payload: bytes, fd: int | None = None) -> None:
         """Queue a frame of *payload*, waiting off the thread while HIGH_WATER
-        bytes are queued; ClosedError if the connection is closing or closed."""
+        bytes are queued; ClosedError if the connection is closing or closed.
+        *fd* goes with it, to the reader's take_fd(): the caller keeps it
+        open until the reader has it."""
         size = len(payload)
         if size > MAX_FRAME:
             raise ValueError(f"frame of {size} bytes exceeds {MAX_FRAME}")
         with self._cond:
             if self._state is not _OPEN:
                 raise ClosedError("connection closed")
-            self._out.append(memoryview(_HEADER.pack(size)))
+            header = memoryview(_HEADER.pack(size))
+            if fd is not None:
+                self._fds_out.append((header, fd))
+            self._out.append(header)
             if size:  # no empty chunk: a write of it would take no bytes
                 self._out.append(memoryview(payload))
             self._buffered += _HEADER.size + size
@@ -524,11 +548,34 @@ class Conn:
         if self._state is not _CLOSED:
             self._on_writable()
 
+    def take_fd(self) -> int:
+        """Thread: the next descriptor read, its owner now the caller;
+        RuntimeError if none came."""
+        if not self._fds_in:
+            raise RuntimeError("no descriptor came with the frame")
+        return self._fds_in.popleft()
+
+    def _recv(self, read: memoryview) -> int:
+        """Thread: read into *read*, keeping attached descriptors if asked to."""
+        if self._fds_in is None:
+            return self._sock.recv_into(read)
+        n, ancdata, flags, _ = self._sock.recvmsg_into([read], _FDS_SPACE, _CLOEXEC)
+        for level, kind, data in ancdata:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                usable = len(data) - len(data) % _FD.size
+                for (fd,) in _FD.iter_unpack(data[:usable]):
+                    if not _CLOEXEC:
+                        os.set_inheritable(fd, False)
+                    self._fds_in.append(fd)
+        if flags & socket.MSG_CTRUNC:
+            self._lg.warning("io descriptors dropped: too many in one read")
+        return n
+
     def _on_readable(self) -> None:
         """Thread: read what the socket holds, and deliver the whole frames."""
         read = self._io._read_buffer
         try:
-            n = self._sock.recv_into(read)
+            n = self._recv(read)
         except BlockingIOError:
             return
         except OSError:
@@ -554,7 +601,7 @@ class Conn:
                 break
             frame = bytes(buf[start + _HEADER.size : end])
             start = end
-            self._io._guarded(lambda: self._on_frame(self, frame))
+            self._io.guarded(lambda: self._on_frame(self, frame))
             if self._state is _CLOSED:  # the callback closed it, or lost it
                 return
         del buf[:start]
@@ -565,10 +612,11 @@ class Conn:
         while self._out:
             # Indexing, not iterating: send() appends from other threads
             count = min(len(self._out), _GATHER)
-            chunks = [self._out[0][self._sent :]]
-            chunks.extend(self._out[i] for i in range(1, count))
+            chunks, ancdata = self._gather(count)
             try:
-                n = self._sock.sendmsg(chunks)
+                n = self._sock.sendmsg(chunks, ancdata)
+                if ancdata:  # went with the write's first byte
+                    self._fds_out.popleft()
             except BlockingIOError:
                 break
             except OSError:
@@ -578,6 +626,24 @@ class Conn:
             written += n
             self._consume(n)
         self._wrote(written)
+
+    def _gather(self, count: int) -> tuple[list[memoryview], list[Any]]:
+        """Thread: the next write's chunks, up to *count*, and its ancillary
+        data: a chunk a descriptor goes with starts a write, alone with it."""
+        first = self._out[0]
+        attach = self._fds_out[0] if self._fds_out else None
+        ancdata: list[Any] = []
+        if attach is not None and attach[0] is first and not self._sent:
+            fds = _FD.pack(attach[1])
+            ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)]
+            attach = self._fds_out[1] if len(self._fds_out) > 1 else None
+        chunks = [first[self._sent :]]
+        for i in range(1, count):
+            chunk = self._out[i]
+            if attach is not None and chunk is attach[0]:
+                break
+            chunks.append(chunk)
+        return chunks, ancdata
 
     def _consume(self, n: int) -> None:
         """Thread: drop the *n* bytes just written from the front of _out."""
@@ -608,7 +674,7 @@ class Conn:
         """Thread: after a failed write, deliver the frames the socket still holds."""
         while self._state is not _CLOSED:
             try:
-                n = self._sock.recv_into(self._io._read_buffer)
+                n = self._recv(self._io._read_buffer)
             except OSError:  # BlockingIOError too: nothing more held
                 return
             if not n:
@@ -626,14 +692,17 @@ class Conn:
         with self._cond:
             self._state = _CLOSED
             self._out.clear()
+            self._fds_out.clear()  # their owners close them
             self._buffered = 0
             self._cond.notify_all()
         if self in self._io._conns:
             self._io._forget(self)
         self._in.clear()  # a partial frame no one can read now
+        while self._fds_in:  # came, and no frame took them
+            os.close(self._fds_in.popleft())
         self._sock.close()
         self.closed.set()
-        self._io._guarded(lambda: self._on_close(self))
+        self._io.guarded(lambda: self._on_close(self))
 
 
 def _wake_pair() -> tuple[socket.socket, socket.socket]:

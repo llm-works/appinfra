@@ -30,7 +30,7 @@ from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.link import link
 from appinfra.runtime.chan.proxy import _ChanProxy
 from tests.helpers.lg import quiet_lg
-from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.rt_io import NO_CONTROLS, PEER, own_peers, running_io
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
@@ -60,8 +60,8 @@ class Homed:
 def homed() -> Iterator[Homed]:
     with running_io() as io:
         near, far = link()
-        home = Endpoint(MagicMock(), io, near, NO_CONTROLS)
-        user = Endpoint(MagicMock(), io, far, NO_CONTROLS)
+        home = Endpoint(MagicMock(), io, near, NO_CONTROLS, own_peers(io), PEER)
+        user = Endpoint(MagicMock(), io, far, NO_CONTROLS, own_peers(io), PEER)
         chan: Chan[Any] = Chan(None)
         proxy: _ChanProxy[Any] = _ChanProxy(
             user, home.home.register(chan), bounded=False

@@ -28,6 +28,7 @@ from .link import (
     Call,
     Cancel,
     Codec,
+    Handing,
     Homed,
     Release,
     Result,
@@ -35,8 +36,6 @@ from .link import (
     describe,
     posted,
 )
-from .proxy import _ChanProxy
-from .relay import Relays
 from .waiter import Outcome, Waiter, Waiters
 
 
@@ -98,8 +97,6 @@ class Home:
         self._objects: dict[int, _Export] = {}
         self._by_object: dict[int, int] = {}  # id() of an object: its id here
         self._parked: dict[int, _CallWaiter] = {}
-        # The calls on objects that are proxies here, homed across another link
-        self._relays = Relays(post)
         # Guards the tables and _closed. Taken after a Chan's lock,
         # never before: a waker holds the Chan's when it answers, so a path
         # holding this one drops it before taking a Chan's (_cancel, close)
@@ -136,7 +133,6 @@ class Home:
             self._objects.clear()
             self._by_object.clear()
             parked = list(self._parked.values())
-        self._relays.close()
         for waiter in parked:
             waiter.chan._leave(waiter, waiter.queue, Outcome.GONE)
 
@@ -148,8 +144,7 @@ class Home:
             self._fail(call, e)
 
     def _run(self, call: Call) -> None:
-        """Run *call* on its Chan, answered at once or parked: here, or across
-        the link the Chan is a proxy of."""
+        """Run *call* on its Chan, answered at once or parked."""
         check_valid(call.timeout)  # as the Chan's own calls, before anything
         args = self._codec.decode(call.args)
         chan = self.exported(call.object_id)
@@ -161,8 +156,6 @@ class Home:
         elif call.op == "undeliverable":
             chan._undeliverable(args[0])
             self._post(Result(call.call_id))
-        elif isinstance(chan, _ChanProxy):
-            self._relays.start(call, chan._endpoint, chan._object_id, args)
         elif call.op == "len":
             self._post(Result(call.call_id, value=len(chan)))
         else:
@@ -235,9 +228,8 @@ class Home:
                 del self._by_object[id(export.chan)]
 
     def _give_back(self, frame: Return) -> None:
-        """Put the value of *frame* back in its object, in its send order: in
-        the Chan, or across the link the object is a proxy of. Dropped once the
-        object is released."""
+        """Put the value of *frame* back in its Chan, in its send order.
+        Dropped once the Chan is released."""
         try:
             # First, also where the value is not used: a Chan in it is released
             # only once decoded
@@ -249,15 +241,12 @@ class Home:
             )
             return
         chan = self.exported(frame.object_id)
-        if isinstance(chan, _ChanProxy):
-            chan._endpoint.give_back(chan._object_id, value, frame.seq)
-        elif chan is not None:
+        if chan is not None:
             with chan._lock:
                 chan._state.give_back(value, frame.seq)
 
     def _cancel(self, call_id: int) -> None:
         """End the parked call *call_id* as cancelled, unless settled already."""
-        self._relays.cancel(call_id)
         with self._lock:
             waiter = self._parked.get(call_id)
         if waiter is not None:
@@ -277,36 +266,45 @@ class Home:
         """Post *result* as it is; never waits and never raises."""
         self._post_frame(result)
 
-    def ready(self, result: Result) -> Result:
-        """*result* with its payload encoded; a failure becomes its call's error."""
+    def ready(self, result: Result) -> tuple[Result, Handing]:
+        """*result* with its payload encoded, and what that handed over: the
+        sender posts its Await ahead of the Result and its Hands after. A
+        failure becomes its call's error."""
         try:
             return self._encoded(result)
         except Exception as e:  # a value it held is lost
             error = RuntimeError(f"result could not be sent: {describe(e)}")
-            return Result(result.call_id, error=self._codec.encode(error))
+            return self._failed(result, error)
 
-    def _encoded(self, result: Result) -> Result:
+    def _encoded(self, result: Result) -> tuple[Result, Handing]:
         """*result* with its value or error encoded, or an error naming what failed."""
         if result.error is not None:
             try:
-                return replace(result, error=self._codec.encode(result.error))
+                data, handing = self._codec.encode_handed(result.error)
+                return replace(result, error=data), handing
             except Exception as e:  # pickle.dumps() raises what a reduce does
                 name = type(result.error).__qualname__
                 error: BaseException = RuntimeError(
                     f"error not picklable: {name}: {describe(e)}"
                 )
         elif result.cancelled:
-            return result
+            return result, Handing()
         else:
             try:
-                return replace(result, value=self._codec.encode(result.value))
+                data, handing = self._codec.encode_handed(result.value)
+                return replace(result, value=data), handing
             except Exception as e:  # the value is lost
                 self._lg.error(
                     "value for another process cannot be encoded",
                     extra={"exception": e},
                 )
                 error = pickle.PicklingError(f"result not picklable: {describe(e)}")
-        return Result(result.call_id, error=self._codec.encode(error))
+        return self._failed(result, error)
+
+    def _failed(self, result: Result, error: BaseException) -> tuple[Result, Handing]:
+        """The Result of *result*'s call that carries *error* in its place."""
+        data, handing = self._codec.encode_handed(error)
+        return Result(result.call_id, error=data), handing
 
 
 def _result(waiter: _CallWaiter) -> Result:

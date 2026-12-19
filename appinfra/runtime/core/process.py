@@ -22,6 +22,7 @@ from ..chan.codec import MAX_PAYLOAD
 from ..chan.errors import ClosedError
 from ..chan.io import IO
 from ..chan.link import describe
+from ..chan.peers import Peers
 from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..config import ProcessConfig
@@ -62,6 +63,11 @@ from .thread import _ThreadTask
 class _ChildSpawner(Spawner, Protocol):
     """What a process task's child spawns on, pickled to it."""
 
+    @property
+    def block(self) -> int:
+        """The child's number among its runtime's processes (Peers')."""
+        ...
+
     def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
         """In the child, before the call: its logger, rt-io and stop; and the
         Scope the process task is in."""
@@ -100,6 +106,7 @@ class _ProcessTask(_Task):
     __slots__ = (
         "_io",
         "_relay",
+        "_peers",
         "_answer",
         "_spawner",
         "_config",
@@ -128,6 +135,7 @@ class _ProcessTask(_Task):
         lg: Logger,
         io: IO,
         relay: Relay,
+        peers: Peers,
         answer: Callable[[_ProcessTask, Ask], Answer],
         spawner: _ChildSpawner,
         config: ProcessConfig,
@@ -139,10 +147,9 @@ class _ProcessTask(_Task):
         stop: StopSignal,
         derive_lg: str | None,
     ) -> None:
-        """Initialize task; see _Task."""
+        """Initialize task; see _Task. *peers*: the runtime's links."""
         super().__init__(lg, on_end, task_id, name, fn, args, stop)
-        self._io = io
-        self._relay = relay
+        self._io, self._relay, self._peers = io, relay, peers
         self._answer = answer
         self._spawner = spawner
         self._config = config
@@ -277,7 +284,13 @@ class _ProcessTask(_Task):
     def _start_child(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         """Start the child calling *fn*(*args*) and have rt-io watch it."""
         crossing = self._crossing = Crossing(
-            self._lg, self._io, self._relay, self, self._config.log_buffer
+            self._lg,
+            self._io,
+            self._relay,
+            self,
+            self._config.log_buffer,
+            self._peers,
+            self._spawner.block,
         )
         if self.stop.is_set():  # set since _start() looked: cancel() saw no crossing
             self._tell_child()

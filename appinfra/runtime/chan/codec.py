@@ -6,8 +6,9 @@ as references to their homes.
 
 A Chan homed on the encoding side arrives as a proxy, one per Chan; a proxy
 of this link arrives back as the Chan itself. A proxy of another link crosses
-as a Chan homed here, its calls relayed (relay.py). A Chan made with
-process=False is refused."""
+as a token its home names on a link of its own to the decoding side
+(peers.py): the decoding side's proxy calls the home over that link. A Chan
+made with process=False is refused."""
 
 from __future__ import annotations
 
@@ -21,10 +22,12 @@ from .chan import _LOCAL_ONLY, Chan
 from .errors import ClosedError
 from .home import Home
 from .io import MAX_FRAME
-from .link import Codec
+from .link import Codec, Handing, Token
+from .peers import Peers
 from .proxy import Caller, _ChanProxy
 
 _HOMED = "h"  # homed at the side that encoded it
+_FAR = "f"  # homed in a third process, which names it to the decoding side
 # The longest payload an encoding gives: a frame's own fields (its class,
 # ids, op and timeout) take far under the room left to MAX_FRAME
 MAX_PAYLOAD = MAX_FRAME - (64 << 10)
@@ -41,6 +44,9 @@ class Side(Caller, Protocol):
 
     def release(self, object_id: int, count: int) -> None:
         """Post a Release of *count* handings over of *object_id*; takes no lock."""
+
+    def awaiting(self, tokens: tuple[tuple[int, Token], ...]) -> None:
+        """Have an Await of *tokens* go out ahead of the frame being encoded."""
 
 
 class _Imported:
@@ -72,18 +78,22 @@ class LinkCodec(Codec):
         )
 
     def encode(self, value: Any) -> bytes:
-        """*value* as bytes, its Chans as references.
+        """*value* as bytes, its Chans as references, for a frame sent next.
 
         Raises:
             TypeError: If *value* holds a Chan made with process=False.
             ValueError: If the encoding is longer than MAX_PAYLOAD.
             Exception: As pickle.dumps().
         """
-        return self.encode_handed(value)[0]
+        data, handing = self.encode_handed(value)
+        self.ahead(handing)
+        self.hand_on(handing)
+        return data
 
-    def encode_handed(self, value: Any) -> tuple[bytes, tuple[int, ...]]:
-        """encode(), and the ids of the Chans of this side it handed over:
-        each released here if the bytes are never sent."""
+    def encode_handed(self, value: Any) -> tuple[bytes, Handing]:
+        """encode(), and what it handed over; nothing is posted: the frame
+        that carries the bytes is posted with it (Endpoint.send_control()),
+        or unsent() releases it."""
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, self)
         try:
@@ -94,7 +104,29 @@ class LinkCodec(Codec):
             for object_id in pickler.handed:
                 self._side.home.release(object_id, 1)
             raise
-        return buffer.getvalue(), tuple(pickler.handed)
+        handing = Handing(
+            tuple(pickler.handed), tuple(pickler.hands), tuple(pickler.proxies)
+        )
+        return buffer.getvalue(), handing
+
+    def ahead(self, handing: Handing) -> None:
+        """Post the Await of the Chans of other links *handing* carries: ahead
+        of the frame that carries them."""
+        if handing.hands:
+            self._side.awaiting(handing.tokens())
+
+    def hand_on(self, handing: Handing) -> None:
+        """Tell the homes of the Chans of other links *handing* carries that
+        they were handed: once the frame that carries them is written, or for
+        encode(), is to be posted next."""
+        for far, object_id, token in handing.hands:
+            far.hand(object_id, self._side.peer, token)
+
+    def unsent(self, handing: Handing) -> None:
+        """The bytes of *handing* are never sent: release the Chans of this
+        side it handed over; its Chans of other links were never handed."""
+        for object_id in handing.ids:
+            self._side.home.release(object_id, 1)
 
     def decode(self, data: bytes) -> Any:
         """The value *data*, from the other side, encodes.
@@ -137,19 +169,30 @@ class _Pickler(pickle.Pickler):
         super().__init__(file, pickle.HIGHEST_PROTOCOL)
         self._codec = codec
         self.handed: list[int] = []
+        # The proxies of other links handed over: their link, id and token,
+        # and the proxies themselves
+        self.hands: list[tuple[Caller, int, Token]] = []
+        self.proxies: list[_ChanProxy[Any]] = []
 
-    def persistent_id(self, obj: Any) -> tuple[str, int, bool] | None:
-        """A Chan's reference: its kind, its id, and whether it is bounded;
-        None for anything else, pickled as usual."""
+    def persistent_id(self, obj: Any) -> tuple[Any, ...] | None:
+        """A Chan's reference: its kind, its id (with a third process's, its
+        home and token), and whether it is bounded; None for anything else,
+        pickled as usual."""
         if not isinstance(obj, Chan):
             return None
-        if isinstance(obj, _ChanProxy) and obj._endpoint is self._codec._side:
-            return (_BACK, obj._object_id, obj._bounded())
+        side = self._codec._side
+        if isinstance(obj, _ChanProxy):
+            far = obj._endpoint
+            if far is side:
+                return (_BACK, obj._object_id, obj._bounded())
+            token = far_token(side, obj)
+            self.hands.append((far, obj._object_id, token))
+            self.proxies.append(obj)
+            return (_FAR, far.peer, token, obj._bounded())
         if not obj._process:
             raise TypeError(_LOCAL_ONLY)
-        object_id = self._codec._side.home.register(obj)
+        object_id = side.home.register(obj)
         self.handed.append(object_id)
-        # A proxy of another link, relayed: bounded as the Chan it stands for
         return (_HOMED, object_id, obj._bounded())
 
 
@@ -163,12 +206,33 @@ class _Unpickler(pickle.Unpickler):
 
     def persistent_load(self, pid: Any) -> Chan[Any]:
         """The Chan *pid* refers to."""
-        kind, object_id, bounded = pid
+        kind = pid[0]
         if kind == _HOMED:
-            return self._codec._proxy(object_id, bounded)
+            return self._codec._proxy(pid[1], pid[2])
         if kind == _BACK:
-            return self._codec._homed(object_id)
+            return self._codec._homed(pid[1])
+        if kind == _FAR:
+            return arrived(self._codec._side.peers, pid[1], pid[2])
         raise pickle.UnpicklingError(f"unknown Chan reference {pid!r}")
+
+
+def far_token(side: Caller, proxy: _ChanProxy[Any]) -> Token:
+    """The token *proxy*, of another link, crosses *side*'s link as.
+
+    Raises:
+        TypeError: If the proxy is of another runtime's process.
+    """
+    if proxy._endpoint.peers is not side.peers:
+        raise TypeError("a Chan of another runtime's process cannot cross here")
+    return side.peers.token()
+
+
+def arrived(peers: Peers, home: int, token: Token) -> Chan[Any]:
+    """The proxy, on this process's link to *home*, of the Chan handed here
+    as *token*; waits off rt-io for it to be named. ClosedError if it never is."""
+    link, named = peers.take(home, token)
+    proxy: Chan[Any] = link.proxy(named.object_id, named.bounded)
+    return proxy
 
 
 def _release(side: Side, object_id: int, imported: _Imported) -> None:

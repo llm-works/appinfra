@@ -13,15 +13,21 @@ from typing import Any, Protocol, TypeVar, cast
 from .chan import Chan, _UnsendableError
 from .deadline import check_valid
 from .errors import ClosedError
-from .link import describe
-from .relay import Far
+from .link import Token, describe
+from .peers import Peers
 from .waiter import StopLike, Waiter, check_off_io
 
 T = TypeVar("T")
 
 
-class Caller(Far, Protocol):
+class Caller(Protocol):
     """What a proxy needs of this process's end of the link: an Endpoint."""
+
+    peers: Peers  # this process's links
+    peer: int  # the process at the other end
+
+    def hand(self, object_id: int, to: int, token: Token) -> None:
+        """Tell the home of *object_id* it was handed to process *to*."""
 
     def call(
         self,

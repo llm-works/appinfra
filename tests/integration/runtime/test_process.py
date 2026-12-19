@@ -32,6 +32,7 @@ from appinfra.runtime import (
     ProcessDetail,
     ProcessExitError,
     Runtime,
+    Scope,
     StoppedError,
     StopSignal,
     Target,
@@ -339,6 +340,7 @@ def process_task(on_end: Callable[[Any], None] = lambda _: None) -> Any:
         lg=MagicMock(),
         io=MagicMock(),  # no link is made
         relay=MagicMock(),  # no record comes
+        peers=MagicMock(),  # no link is made
         answer=MagicMock(),  # no ask comes
         spawner=MagicMock(),  # no child starts
         config=ProcessConfig(),
@@ -622,7 +624,7 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                controls_module.Linked(far, MagicMock(), child_log, 0),
+                controls_module.Linked(far, MagicMock(), child_log, 0, 1),
                 MagicMock(),  # the call is skipped: nothing spawns
             )
             if before == "stop":
@@ -679,9 +681,30 @@ def spawns_where_asking_fails() -> tuple[str, str]:
     return came[0], came[1]
 
 
+def asks_left_by_spawns() -> tuple[int, int]:
+    """In a child, its task in a Scope of the main process: the asks still
+    unanswered as a joined spawn returns, then as one the main runtime makes."""
+    controls = controls_module._Child.controls
+    assert controls is not None  # in a child
+    left = []
+    for target in (Target.LOCAL, Target.ISOLATED):
+        this_task().spawn(len, "abc", target=target)
+        left.append(len(controls._asks))  # Private
+    return left[0], left[1]
+
+
 class TestAsk:
     """A child asks the parent's runtime over its link, without waiting: the
     answer comes to the function given."""
+
+    def test_a_spawn_in_a_child_returns_once_the_main_runtime_answered(
+        self, rt: Runtime
+    ) -> None:
+        """What the child does next, on any link, comes after the main runtime
+        holds the task: its asker may end in the main process at once."""
+        with Scope(rt, timeout=DUE) as scope:
+            t = scope.spawn(asks_left_by_spawns, target=Target.ISOLATED)
+            assert t.wait(timeout=30.0) == (0, 0)
 
     def test_a_handler_that_raises_answers_with_its_error(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -714,7 +737,7 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io, log, child_log:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            linked = controls_module.Linked(far, MagicMock(), child_log, 0)
+            linked = controls_module.Linked(far, MagicMock(), child_log, 0, 1)
             controls_module.open_child(linked)
             try:
                 controls_module.ask("spawn", None, answers.put)
@@ -823,6 +846,30 @@ class TestLocalRuntime:
         blocks = [{i // BLOCK_SIZE for i in each} for each in theirs]
         assert all(len(block) == 1 for block in blocks) and blocks[0] != blocks[1]
         assert all(t.id < BLOCK_SIZE for t in [*children, *here])
+
+    def test_a_childs_id_on_its_links_is_its_block(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One number per child, though a task stopped before its child starts
+        takes a block and makes no link."""
+        start, held = process_module._ProcessTask._start, threading.Event()
+        started: list[Any] = []
+
+        def held_start(t: Any) -> None:
+            if t.name == "never":
+                assert held.wait(DUE)
+            started.append(t)
+            start(t)
+
+        monkeypatch.setattr(process_module._ProcessTask, "_start", held_start)
+        never = rt.spawn(double, 1, name="never", target=Target.ISOLATED)
+        never.cancel()
+        held.set()
+        with pytest.raises(StoppedError):
+            never.wait(timeout=DUE)
+        assert rt.spawn(double, 2, target=Target.ISOLATED).wait(timeout=DUE) == 4
+        task = started[-1]  # Private: the second's, made into a link
+        assert task._crossing.linked.me == task._spawner._block
 
     def test_a_child_that_spawns_nothing_runs_no_runtime(self, rt: Runtime) -> None:
         """Its main runs the call; rt-io serves the link, nothing more."""

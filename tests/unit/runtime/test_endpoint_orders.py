@@ -153,7 +153,7 @@ class Run:
         end = MagicMock()
         end.open.return_value = self.conn
         self.controls = MagicMock(wraps=NO_CONTROLS)
-        self.endpoint = Endpoint(MagicMock(), io, end, self.controls)
+        self.endpoint = Endpoint(MagicMock(), io, end, self.controls, MagicMock(), 1)
         self.waiter = Counted()
         self.pending = self.endpoint._start(5, "recv", (), None, self.waiter)
         self.outcome: object = None
@@ -188,7 +188,7 @@ class Run:
         return [unpack(c.args[0]) for c in self.conn.send.call_args_list]
 
     def _value(self) -> bytes:
-        return self.endpoint.encode(VALUE)
+        return self.endpoint._codec.encode(VALUE)  # Private
 
     def _frame(self, frame: Result) -> None:
         with as_rt_io():

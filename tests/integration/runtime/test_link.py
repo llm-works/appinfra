@@ -146,7 +146,7 @@ class Homed:
 
     def result(self) -> Result:
         """The next Result from the home, made ready, its value decoded."""
-        return _decoded(self.home.ready(self.results.get(timeout=DUE)))
+        return _decoded(self.home.ready(self.results.get(timeout=DUE))[0])
 
 
 # Encodes and decodes the payloads, as an endpoint's codec does without
@@ -367,7 +367,7 @@ class TestHome:
             for call_id in (1, 2):
                 homed.call(call_id, "recv", timeout=DUE)
                 # Its value as encoded, as a Return sends it
-                taken.append(homed.home.ready(homed.results.get(timeout=DUE)))
+                taken.append(homed.home.ready(homed.results.get(timeout=DUE))[0])
             assert [(_decoded(r).value, r.seq) for r in taken] == [(1, 1), (2, 2)]
             for result in reversed(taken):
                 homed.send(Return(homed.object_id, result.value, result.seq))
@@ -497,7 +497,7 @@ class TestGivenBackAtTheHome:
         closed: its Result, as encoded for the link."""
         homed.call(1, "recv", timeout=DUE)
         homed.chan.send(7, timeout=0)  # handed to the parked call
-        result = homed.home.ready(homed.results.get(timeout=DUE))
+        result, _ = homed.home.ready(homed.results.get(timeout=DUE))
         homed.chan.close()
         return result
 

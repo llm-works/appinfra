@@ -123,17 +123,17 @@ class Runner:
         failure that says so."""
         endpoint = self._side.endpoint
         try:
-            data = endpoint.encode(told)
+            data, handing = endpoint.encode_handed(told)
         except Exception as e:
             self._lg.warning(
                 "task end cannot be sent to the process that asked for it",
                 extra={"task_id": self._key, "exception": e},
             )
-            data, trace = endpoint.encode(not_told(e)), None
+            (data, handing), trace = endpoint.encode_handed(not_told(e)), None
         if trace is not None:  # one frame: the room the end leaves, 4 bytes a character
             trace = bounded(trace, (MAX_PAYLOAD - len(data)) // 4)
-        # Dropped once the link has ended: what it handed, its home drops too
-        self._side.send(TaskEnd(self._key, data, trace))
+        # Dropped once the link has ended: what it hands on goes only with it
+        self._side.send(TaskEnd(self._key, data, trace), handing)
 
 
 @on_io

@@ -113,6 +113,11 @@ For API stability guarantees and deprecation policy, see
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
 
 ### Changed
+- A `Chan` made in one child process and used in another goes over a link of the two, which the
+  main process sets up and records; it no longer carries their calls, so traffic between
+  children grows with their number (16 pairs: ~24k round trips/s before, ~120k now).
+- **Breaking:** a `Chan` of a process of another runtime cannot be handed on: sending one raises
+  `TypeError`. It was relayed by the process holding both links.
 - **Breaking:** `delta_to_secs()` and `size_to_bytes()` also take a number, or a string of one,
   as seconds or bytes (`strict=True` wants a unit), and refuse what `validate_duration()` /
   `validate_size()` refuse. Their first argument is positional-only (it was `duration_str` /
