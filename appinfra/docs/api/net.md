@@ -196,15 +196,19 @@ reaches_listener("gpu-box", 8000, bind_host="0.0.0.0", bind_port=8000)
 `is_local_ip()` probes by binding a socket, so on a host with `ip_nonlocal_bind` set it takes
 any address for local.
 
-`reaches_listener(host, port, *, bind_host, bind_port)` takes the port actually bound, not 0. A
-bind to `0.0.0.0` answers on every local IPv4 address, `::` on every local IPv6 address, `""` on
-both; any other bind host only on the addresses it resolves to. A connect to `0.0.0.0` or `::`
-reaches the loopback of its IP version (`127.0.0.1`, `::1`).
+`reaches_listener(host, port, *, bind_host, bind_port, dual_stack=False)` takes the port actually
+bound, not 0. A bind to `0.0.0.0` answers on every local IPv4 address, `::` on every local IPv6
+address, `""` on both; any other bind host only on the addresses it resolves to. A `::` listener
+with `IPV6_V6ONLY` off (`socket.create_server(..., dualstack_ipv6=True)`) answers IPv4 as well:
+pass `dual_stack=True`. asyncio, and so uvicorn, binds `::` IPv6-only. A connect to `0.0.0.0` or
+`::` reaches the loopback of its IP version (`127.0.0.1`, `::1`).
 
 The FastAPI `Server` applies it to its own bind host and port: `server.is_own_address(host, port)`.
-With port 0 configured, it raises `RuntimeError` until the server serves. Both block on name
-resolution; in a coroutine, `Server.is_own_address` is refused (use `asyncio.to_thread`). A host
-that does not resolve reaches nothing.
+With port 0 configured, it raises `RuntimeError` while no run has reported the port the OS
+picked: before a run serves, between a crash and its restart, and always in in-process mode
+(`start()` without IPC), where port 0 is not supported. Both block on name resolution; in a
+coroutine, `Server.is_own_address` is refused (use `asyncio.to_thread`). A host that does not
+resolve reaches nothing.
 
 ## Exception Classes
 

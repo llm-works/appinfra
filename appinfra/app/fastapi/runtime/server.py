@@ -148,15 +148,18 @@ class Server:
     def is_own_address(self, host: str, port: int) -> bool:
         """Return whether connecting to *host*:*port* reaches this server.
 
-        Raises RuntimeError with port 0 configured until the server serves (see
-        port), and in a coroutine: it blocks on name resolution.
+        Raises RuntimeError in a coroutine, as it blocks on name resolution, and
+        with port 0 configured while no run has reported the port the OS picked
+        (see port): before a run serves, between a crash and its restart, and
+        always in in-process mode, where port 0 is not supported.
         """
         _refuse_on_a_loop("is_own_address")
         bound = self.port
         if bound == 0:
             raise RuntimeError(
-                "Server.is_own_address(): port 0 is picked by the OS once the "
-                "server serves; call it after start"
+                "Server.is_own_address(): no serving run has reported the port "
+                "the OS picked for port 0: before a run serves, between a crash "
+                "and its restart, and always in-process"
             )
         return reaches_listener(
             host, port, bind_host=self._config.host, bind_port=bound

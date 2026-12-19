@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import socket
 from pathlib import Path
 
 import pytest
@@ -55,9 +56,25 @@ def test_an_unknown_name_resolves_to_nothing() -> None:
         ("localhost", "0.0.0.0", True),
         ("::1", "0.0.0.0", False),  # an IPv4 listener does not answer on IPv6
         ("127.0.0.1", "::", False),  # nor an IPv6 one on IPv4
+        ("::ffff:127.0.0.1", "0.0.0.0", True),  # an IPv4-mapped address is IPv4
+        ("::ffff:127.0.0.1", "127.0.0.1", True),
         pytest.param("192.0.2.1", "0.0.0.0", False, marks=_NOT_LOCAL),
         ("no-such-host.invalid", "0.0.0.0", False),
     ],
 )
 def test_reaches_with_real_resolution(host: str, bind_host: str, reached: bool) -> None:
     assert reaches_listener(host, 8000, bind_host=bind_host, bind_port=8000) is reached
+
+
+@pytest.mark.skipif(not socket.has_dualstack_ipv6(), reason="no dual-stack IPv6")
+def test_a_dual_stack_listener_is_reached_over_ipv4() -> None:
+    """What a real IPv4 connect reaches, reaches_listener() says it reaches."""
+    with socket.create_server(
+        ("::", 0), family=socket.AF_INET6, dualstack_ipv6=True
+    ) as server:
+        port = server.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0):
+            pass  # reached: the listener answers IPv4
+        assert reaches_listener(
+            "127.0.0.1", port, bind_host="::", bind_port=port, dual_stack=True
+        )
