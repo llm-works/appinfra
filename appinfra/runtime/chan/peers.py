@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import os
 import socket
 import threading
 from collections.abc import Callable
@@ -112,7 +113,7 @@ class Peers:
         self._io = io
         self.me = me
         # Main's: the making of the links between its children
-        self.broker = Broker(lg, io, self) if me == MAIN else None
+        self.broker = Broker(lg, self) if me == MAIN else None
         # Guards _links, _departed, _handed, _named_on and _taking; take()
         # waits on it. Reentrant: _resume_ready() runs under it too
         self._cond = threading.Condition(threading.RLock())
@@ -157,6 +158,7 @@ class Peers:
 
         Raises:
             ClosedError: If its home has gone, or never named it.
+            OSError: If main could not link this process to its home.
         """
         with self._cond:
             if token not in self._handed and not self._io.on_thread():
@@ -170,7 +172,10 @@ class Peers:
             link = self._named_on.pop(token, None)
         if named is None or named.error is not None or link is None:
             why = "never named" if named is None else named.error
-            raise ClosedError(f"channel of process {home} not handed: {why}")
+            message = f"channel of process {home} not handed: {why}"
+            if named is not None and named.errno:  # retrying may succeed
+                raise OSError(named.errno, message)
+            raise ClosedError(message)
         return link, named
 
     def _await_taken(self, token: Token, home: int) -> None:
@@ -192,7 +197,7 @@ class Peers:
         elif isinstance(frame, PeerEnd):
             self._peer_end(link, frame.peer)
         elif isinstance(frame, NoPeer):
-            self._no_peer(frame.peer)
+            self._no_peer(frame)
         elif self.broker is None:  # a child: no frame for main's part comes
             raise TypeError(f"{type(frame).__name__} is main's: none comes to a child")
         elif isinstance(frame, Want):
@@ -302,14 +307,18 @@ class Peers:
             # Under the lock: a take() woken by it pops the token once it is free
             self._resume_ready()
 
-    def fail(self, home: int) -> None:
-        """rt-io: there is no link to *home*: its tokens not named fail."""
-        error = f"process {home} has gone"
+    def fail(self, home: int, code: int = 0) -> None:
+        """rt-io: there is no link to *home*: its tokens not named fail; with
+        errno *code* if main could not make one, as gone if not."""
+        if code:
+            error = f"main could not link to process {home}: {os.strerror(code)}"
+        else:
+            error = f"process {home} has gone"
         with self._cond:
             for waiting in self._awaiting:
                 for t, h in waiting.homes.items():
                     if h == home and t not in self._handed:
-                        self._handed[t] = Handed(t, error=error)
+                        self._handed[t] = Handed(t, error=error, errno=code)
             self._cond.notify_all()
             self._resume_ready()  # under the lock, as _named()'s
 
@@ -343,11 +352,12 @@ class Peers:
         if failed is not None:
             raise failed  # rt-io logs it
 
-    def _no_peer(self, peer: int) -> None:
-        """In a child: there is no process *peer*."""
-        for then in self._wanting.pop(peer, []):
+    def _no_peer(self, frame: NoPeer) -> None:
+        """In a child: there is no link to process *frame.peer*."""
+        # First: the waits below would fail its tokens as gone, not with why
+        self.fail(frame.peer, frame.errno)
+        for then in self._wanting.pop(frame.peer, []):
             then(None)
-        self.fail(peer)
 
     def after_ended(self, peer: int, then: Callable[[], None]) -> bool:
         """rt-io: call *then* soon once the link to *peer* has ended; False,

@@ -103,12 +103,14 @@ class Hand:
 @dataclass(frozen=True, slots=True)
 class Handed:
     """Home -> the process a Chan was handed to: *token* is *object_id* on
-    this link; or *error* says why there is none."""
+    this link; or *error* says why there is none, with an *errno* if it is an
+    OSError's."""
 
     token: Token
     object_id: int = 0
     bounded: bool = False
     error: str | None = None
+    errno: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,9 +160,11 @@ class PeerEnd:
 
 @dataclass(frozen=True, slots=True)
 class NoPeer:
-    """Main -> child: there is no process *peer* to link to."""
+    """Main -> child: there is no process *peer* to link to; or, with an
+    *errno*, main could not make the link, and is not asked again."""
 
     peer: int
+    errno: int = 0
 
 
 @dataclass(frozen=True, slots=True)

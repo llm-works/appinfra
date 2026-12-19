@@ -1069,7 +1069,10 @@ result = reply.recv(timeout=5.0)
   its home learns of it, the value is lost where it arrives, as one that does not unpickle there,
   with `ChanClosedError`. A link ends with either of its processes, and is set up again for a
   process started anew. It costs a descriptor in each of the two; a child that never uses
-  another child's Chan has none
+  another child's Chan has none. If the main process cannot set the link up, out of
+  descriptors, each value carrying such a Chan between the two is lost the same way, with that
+  `OSError`; nothing is retried, and the next value that needs the link asks for it again. A
+  `send()` of such a value raises the error at its sender, which may send it again
 - a Chan's traffic goes through its home's process: one homed in the main process is served by
   that process's I/O thread for every child that uses it. For heavy traffic between children,
   home the Chan in one of them
