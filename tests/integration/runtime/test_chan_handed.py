@@ -218,10 +218,11 @@ class TestLinks:
         three.io.call_soon(lambda: three.b.with_link(99, got.put))
         assert got.get(timeout=DUE) is None
 
-    def test_a_pair_main_cannot_make_is_none_and_asked_for_again(
+    def test_a_pair_main_cannot_make_is_made_once_the_other_asks(
         self, three: Three, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Main is out of descriptors once: B's wait ends, and B asks anew."""
+        """Main is out of descriptors as B asks: B waits on, and A's ask, as
+        the home of a Chan handed to B makes, links both."""
         pair = socket.socketpair
         failed: list[bool] = []
 
@@ -232,11 +233,14 @@ class TestLinks:
             return pair()
 
         monkeypatch.setattr(broker_module.socket, "socketpair", socketpair)
-        got: queue.SimpleQueue[Any] = queue.SimpleQueue()
-        three.io.call_soon(lambda: three.b.with_link(A, got.put))
-        assert got.get(timeout=DUE) is None
-        three.io.call_soon(lambda: three.b.with_link(A, got.put))
-        assert got.get(timeout=DUE) is three.link(three.b, A)
+        at_b: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        at_a: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        three.io.call_soon(lambda: three.b.with_link(A, at_b.put))
+        assert wait_until(lambda: bool(failed))
+        three.io.call_soon(lambda: three.a.with_link(B, at_a.put))
+        to_a, to_b = at_b.get(timeout=DUE), at_a.get(timeout=DUE)
+        assert to_a is not None and to_b is not None  # both linked
+        assert (to_a, to_b) == (three.link(three.b, A), three.link(three.a, B))
 
     def test_an_end_whose_descriptor_never_came_is_none(
         self, three: Three, monkeypatch: pytest.MonkeyPatch

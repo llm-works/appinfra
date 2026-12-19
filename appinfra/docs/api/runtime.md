@@ -1353,11 +1353,12 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   task in a `Scheduler` worker or a process task's child that spawns `LOCAL` has the main process
   told of each such task, which costs about 0.1 ms. There, `spawn()` of any target returns once
   the main process holds the task, so what the spawning task does next, on any link, comes after
-  that: it may end at once. The scope lists it, and its outcome stays in its process: the `Task`
-  in `tasks` is not told it, so its `join()` waits and its `wait()` raises `RuntimeError`.
-  Spawned once the scope is closing, it is cancelled rather than refused, or killed once the close
-  has killed the scope's tasks, and the close waits for it too. A `Scheduler` made in a scope is
-  in it as one task: what its own process and workers spawn for themselves is not
+  that: it may end at once. One a gate (`Pool`, `After`) holds pending is asked for as it launches,
+  so its spawner is to outlive that launch. The scope lists it, and its outcome stays in its
+  process: the `Task` in `tasks` is not told it, so its `join()` waits and its `wait()` raises
+  `RuntimeError`. Spawned once the scope is closing, it is cancelled rather than refused, or killed
+  once the close has killed the scope's tasks, and the close waits for it too. A `Scheduler` made
+  in a scope is in it as one task: what its own process and workers spawn for themselves is not
 - a scope made in a process task's child, or in a worker, holds the tasks spawned through it there,
   those the main runtime spawns for it included
 - a `Pool` bounds a scope from in front of it, `Pool(scope, 8).spawn(handle, conn)`, or from below

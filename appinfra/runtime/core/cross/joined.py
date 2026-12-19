@@ -145,13 +145,15 @@ class Joined:
     @on_io
     def _answered(self, answer: Answer | None) -> None:
         """rt-io: refused, as by a runtime that stops: the task is to stop."""
-        if answer is not None and answer.error is not None:
-            self._lg.warning(
-                "task stopped: its scope cannot hold it",
-                extra={"task_id": self._key, "error": answer.error},
-            )
-            self._runner.stop_at(CANCEL)
-        self._answer.set()
+        try:
+            if answer is not None and answer.error is not None:
+                self._lg.warning(
+                    "task stopped: its scope cannot hold it",
+                    extra={"task_id": self._key, "error": answer.error},
+                )
+                self._runner.stop_at(CANCEL)
+        finally:
+            self._answer.set()
 
     def held(self) -> None:
         """Wait, off rt-io, until the main runtime has answered the Join, or
