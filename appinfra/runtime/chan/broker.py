@@ -79,7 +79,11 @@ class Broker:
         if pair is not None and pair.ends:  # being made: its ends are on their way
             return
         # None yet, or one that ended at the asker: a new one
-        near, far = socket.socketpair()
+        try:
+            near, far = socket.socketpair()
+        except OSError:  # out of descriptors: none now, asked for anew later
+            link.send_linking(NoPeer(peer))
+            raise
         self._pairs[key] = _Pair({asker: near, peer: far})
         with self._lock:
             self._linked.discard(key)

@@ -74,6 +74,9 @@ _COMPACT_MIN = 64
 # sender attaches one per frame, and a read stops at the bytes they came with
 _FD = struct.Struct("i")
 _FDS_SPACE = socket.CMSG_SPACE(16 * _FD.size)
+# Descriptors received close on exec, as Python's own are; where the flag is
+# not (macOS), each is made so as it comes
+_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
 
 _OPEN, _CLOSING, _CLOSED = "open", "closing", "closed"
 
@@ -556,11 +559,14 @@ class Conn:
         """Thread: read into *read*, keeping attached descriptors if asked to."""
         if self._fds_in is None:
             return self._sock.recv_into(read)
-        n, ancdata, flags, _ = self._sock.recvmsg_into([read], _FDS_SPACE)
+        n, ancdata, flags, _ = self._sock.recvmsg_into([read], _FDS_SPACE, _CLOEXEC)
         for level, kind, data in ancdata:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                 usable = len(data) - len(data) % _FD.size
-                self._fds_in.extend(fd for (fd,) in _FD.iter_unpack(data[:usable]))
+                for (fd,) in _FD.iter_unpack(data[:usable]):
+                    if not _CLOEXEC:
+                        os.set_inheritable(fd, False)
+                    self._fds_in.append(fd)
         if flags & socket.MSG_CTRUNC:
             self._lg.warning("io descriptors dropped: too many in one read")
         return n

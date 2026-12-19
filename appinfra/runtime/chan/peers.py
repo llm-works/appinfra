@@ -290,8 +290,10 @@ class Peers:
     def _named(self, link: Side, frame: Handed) -> None:
         """A Chan handed here is named on *link*: resume what waits for it."""
         with self._cond:
-            if frame.error == GONE and not self._awaited(frame.token):
-                return  # named before the answer to its Expect: taken already
+            if frame.error == GONE and (
+                frame.token in self._handed or not self._awaited(frame.token)
+            ):
+                return  # named before the answer to its Expect: kept, or taken
             self._handed[frame.token] = frame
             if frame.error is None:
                 self._named_on[frame.token] = link
@@ -326,13 +328,19 @@ class Peers:
     def _peer_end(self, main: Side, peer: int) -> None:
         """In a child: main sent an end of a link to *peer*: open it."""
         link: Side | None = None
+        failed: Exception | None = None
         if self._closing:
             main.drop_fd()  # the other side sees the link end
         else:
-            link = main.open_peer(peer)
+            try:
+                link = main.open_peer(peer)
+            except (RuntimeError, OSError) as e:  # its descriptor never came
+                failed = e  # none now: the other side sees the link end
         main.send_linking(Joined(peer))  # main may close its copy now
         for then in self._wanting.pop(peer, []):
             then(link)
+        if failed is not None:
+            raise failed  # rt-io logs it
 
     def _no_peer(self, peer: int) -> None:
         """In a child: there is no process *peer*."""

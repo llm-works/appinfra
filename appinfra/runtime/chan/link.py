@@ -26,7 +26,7 @@ import operator
 import pickle
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Protocol, Self
 
 from .io import IO, Conn, OnClose, OnFrame
@@ -247,14 +247,21 @@ class Far(Protocol):
 @dataclass(frozen=True, slots=True)
 class Handing:
     """What an encoding handed over: *ids*, of Chans of the encoding side;
-    *hands*, the Chans of other links, by their link, id there and token."""
+    *hands*, the Chans of other links, by their link, id there and token;
+    *proxies*, those Chans' proxies, kept until this is let go so that their
+    Release comes after their Hand."""
 
     ids: tuple[int, ...] = ()
     hands: tuple[tuple[Far, int, Token], ...] = ()
+    proxies: tuple[object, ...] = field(default=(), compare=False, repr=False)
 
     def __add__(self, other: Handing) -> Handing:
         """What both handed over."""
-        return Handing(self.ids + other.ids, self.hands + other.hands)
+        return Handing(
+            self.ids + other.ids,
+            self.hands + other.hands,
+            self.proxies + other.proxies,
+        )
 
     def tokens(self) -> tuple[tuple[int, Token], ...]:
         """The tokens of *hands*, with their homes: an Await's."""

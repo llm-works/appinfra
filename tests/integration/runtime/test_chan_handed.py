@@ -8,8 +8,11 @@ process, on one rt-io: main's to A and to B, and A's to B as main makes it."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
+import os
 import queue
+import socket
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -19,8 +22,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import Chan, ChanClosedError, ChanReply, Promise
+from appinfra.runtime.chan import broker as broker_module
 from appinfra.runtime.chan import chan as chan_module
 from appinfra.runtime.chan import handing as handing_module
+from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan import promise as promise_module
 from appinfra.runtime.chan.broker import MAIN, Broker
 from appinfra.runtime.chan.endpoint import Endpoint
@@ -155,6 +160,13 @@ class TestLinks:
                 taken.set()
 
         monkeypatch.setattr(three.b, "take", taking)
+        named = three.b._named  # Private
+
+        def held_for_take(link: Any, frame: Handed) -> None:  # on rt-io
+            wait_until(lambda: bool(three.b._taking))  # Private: take() waits first
+            named(link, frame)
+
+        monkeypatch.setattr(three.b, "_named", held_for_take)
         gated = _Gated(three.b, taken)
         monkeypatch.setattr(three.b, "_cond", gated)
         three.proxy(Chan(1))  # waits for B's link to main to resume
@@ -164,6 +176,17 @@ class TestLinks:
         proxy = three.proxy(Chan(1))
         assert proxy._endpoint is three.link(three.b, A)  # Private
         assert wait_until(lambda: three.broker.links() == {frozenset((A, B))})
+
+    @pytest.mark.parametrize("flag", [True, False], ids=["flag", "no flag"])
+    def test_an_end_that_came_is_not_inherited_by_a_program_it_runs(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch, flag: bool
+    ) -> None:
+        """Where reads cannot ask for it (macOS), each end is made so as it comes."""
+        if not flag:
+            monkeypatch.setattr(io_module, "_CLOEXEC", 0)
+        three.proxy(Chan(1))  # the link of A and B made
+        for end in (three.link(three.a, B), three.link(three.b, A)):
+            assert not os.get_inheritable(end._conn._sock.fileno())  # Private
 
     def test_a_chan_handed_twice_is_one_proxy(self, three: Three) -> None:
         chan: Chan[int] = Chan(1)
@@ -194,6 +217,49 @@ class TestLinks:
         got: queue.SimpleQueue[Any] = queue.SimpleQueue()
         three.io.call_soon(lambda: three.b.with_link(99, got.put))
         assert got.get(timeout=DUE) is None
+
+    def test_a_pair_main_cannot_make_is_none_and_asked_for_again(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Main is out of descriptors once: B's wait ends, and B asks anew."""
+        pair = socket.socketpair
+        failed: list[bool] = []
+
+        def socketpair() -> tuple[socket.socket, socket.socket]:
+            if not failed:
+                failed.append(True)
+                raise OSError(errno.EMFILE, "too many open files")
+            return pair()
+
+        monkeypatch.setattr(broker_module.socket, "socketpair", socketpair)
+        got: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        three.io.call_soon(lambda: three.b.with_link(A, got.put))
+        assert got.get(timeout=DUE) is None
+        three.io.call_soon(lambda: three.b.with_link(A, got.put))
+        assert got.get(timeout=DUE) is three.link(three.b, A)
+
+    def test_an_end_whose_descriptor_never_came_is_none(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B is out of descriptors as A's end comes: B's wait ends, main closes
+        its copy, so A's end ends too, and B asks anew."""
+        open_peer = three.b_main.open_peer
+        lost: list[bool] = []
+
+        def no_descriptor(peer: int) -> Any:
+            if not lost:
+                lost.append(True)
+                three.b_main.drop_fd()  # as the kernel would have
+                raise RuntimeError("no descriptor came with the frame")
+            return open_peer(peer)
+
+        monkeypatch.setattr(three.b_main, "open_peer", no_descriptor)
+        got: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        three.io.call_soon(lambda: three.b.with_link(A, got.put))
+        assert got.get(timeout=DUE) is None
+        assert wait_until(lambda: three.a.link(B) is None)  # its end closed
+        three.io.call_soon(lambda: three.b.with_link(A, got.put))
+        assert got.get(timeout=DUE) is three.link(three.b, A)
 
     def test_an_end_sent_as_its_pair_ends_keeps_the_link(self, three: Three) -> None:
         """B's link ends in the round A's Want is handled: A's end still goes out."""
@@ -298,6 +364,21 @@ class TestSenderGone:
         assert wait_until(lambda: self.TOKEN in expected.get(MAIN, {}))
         return three.b_main
 
+    def test_a_gone_after_its_token_was_named_is_ignored(self, three: Three) -> None:
+        """A named TOKEN, then answered B's Expect for it GONE, while LATER, of
+        the same Await, was still to come: TOKEN stays named."""
+        three.proxy(Chan(1))  # the link of A and B made
+        three.link(three.main, B).awaiting(((A, self.TOKEN), (A, self.LATER)))
+        held = three.b_main
+        assert wait_until(lambda: held._held is not None)  # Private
+        to_b = three.link(three.a, B)
+        object_id = to_b.home.register(Chan(1))
+        to_b.send_linking(Handed(self.TOKEN, object_id, True))
+        to_b.send_linking(Handed(self.TOKEN, error=GONE))
+        to_b.send_linking(Handed(self.LATER, to_b.home.register(Chan(1)), True))
+        assert wait_until(lambda: held._held is None)  # Private
+        assert three.b._handed[self.TOKEN].error is None  # Private
+
     def test_the_hand_never_comes_once_its_sender_has_gone(self, three: Three) -> None:
         held = self._held_then_cut(three)
         three.link(three.main, A).close()  # A has read main's last frame
@@ -393,6 +474,33 @@ class TestDeparted:
 
 
 class TestUnsent:
+    def test_a_proxy_dropped_once_sent_still_reaches_its_receiver(
+        self, three: Three
+    ) -> None:
+        """B posts A's Chan to main and lets go of it before rt-io writes the
+        Call: its Release reaches A after its Hand, so A names it to main."""
+        chan: Chan[int] = Chan(1)
+        held = [three.proxy(chan)]  # B's only reference, on its link to A
+        box: Chan[Any] = Chan(None)
+        at_b = three.b_main.decode(_encoded(three.link(three.main, B), box))
+        done: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
+
+        def post_then_drop() -> None:  # on rt-io: the drain runs after
+            try:
+                assert three.b_main.post(at_b._object_id, "send", (held.pop(),))
+                gc.collect()  # the proxy's finalizer posts its Release now
+            except BaseException as e:  # caught on rt-io, raised below
+                done.put(e)
+            else:
+                done.put(None)
+
+        three.io.call_soon(post_then_drop)
+        if (error := done.get(timeout=DUE)) is not None:
+            raise error
+        at_main = box.recv(timeout=DUE)
+        at_main.send(5, timeout=DUE)
+        assert chan.recv(timeout=DUE) == 5
+
     def test_a_post_on_a_closed_link_hands_nothing_on(self, three: Three) -> None:
         """B posts A's Chan to main on a link that has closed: A names it to
         no one."""
@@ -434,7 +542,7 @@ class TestUnsent:
         def sending() -> None:
             try:
                 send()
-            except BaseException as e:  # raised here, on the test's thread
+            except BaseException as e:  # caught on rt-io, raised below
                 done.put(e)
             else:
                 done.put(None)

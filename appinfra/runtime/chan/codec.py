@@ -104,7 +104,10 @@ class LinkCodec(Codec):
             for object_id in pickler.handed:
                 self._side.home.release(object_id, 1)
             raise
-        return buffer.getvalue(), Handing(tuple(pickler.handed), tuple(pickler.hands))
+        handing = Handing(
+            tuple(pickler.handed), tuple(pickler.hands), tuple(pickler.proxies)
+        )
+        return buffer.getvalue(), handing
 
     def ahead(self, handing: Handing) -> None:
         """Post the Await of the Chans of other links *handing* carries: ahead
@@ -166,8 +169,10 @@ class _Pickler(pickle.Pickler):
         super().__init__(file, pickle.HIGHEST_PROTOCOL)
         self._codec = codec
         self.handed: list[int] = []
-        # The proxies of other links handed over: their link, id and token
+        # The proxies of other links handed over: their link, id and token,
+        # and the proxies themselves
         self.hands: list[tuple[Caller, int, Token]] = []
+        self.proxies: list[_ChanProxy[Any]] = []
 
     def persistent_id(self, obj: Any) -> tuple[Any, ...] | None:
         """A Chan's reference: its kind, its id (with a third process's, its
@@ -182,6 +187,7 @@ class _Pickler(pickle.Pickler):
                 return (_BACK, obj._object_id, obj._bounded())
             token = far_token(side, obj)
             self.hands.append((far, obj._object_id, token))
+            self.proxies.append(obj)
             return (_FAR, far.peer, token, obj._bounded())
         if not obj._process:
             raise TypeError(_LOCAL_ONLY)
