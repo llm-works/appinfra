@@ -9,6 +9,7 @@ units running, and how many processes the units ran in."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import itertools
 import json
@@ -19,7 +20,7 @@ import threading
 import time
 import types
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
 from appinfra.log import Logger
@@ -63,23 +64,37 @@ def snapshot() -> dict[str, Any]:
     }
 
 
+# The starting threads of the process tasks launched so far. Each ends on its
+# own once it has handed its child to rt-io, which nothing signals, and may
+# still run after the child's units report
+_STARTERS: list[threading.Thread] = []
+
+
+@contextlib.contextmanager
+def _recording_starters() -> Iterator[None]:
+    """Record each process task's starting thread as the task is launched."""
+    launch = _ProcessTask.launch
+
+    def recorded(task: _ProcessTask) -> None:
+        launch(task)
+        starter = task._starter
+        assert starter is not None  # launch() has just made it
+        _STARTERS.append(starter)
+
+    _ProcessTask.launch = recorded  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        _ProcessTask.launch = launch  # type: ignore[method-assign]
+
+
 def _starters_ended() -> None:
-    """Wait for every process task's starting thread to end. Polled: it ends
-    once it has handed its child to rt-io, which nothing signals, and may
-    still run after the child's units report."""
+    """Wait for every recorded starting thread to end; TimeoutError past DUE."""
     deadline = time.monotonic() + DUE
-    while any(_starts_a_child(t) for t in threading.enumerate()):
-        if time.monotonic() >= deadline:
+    for thread in _STARTERS:
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
             raise TimeoutError(f"a process task's starting thread ran past {DUE} s")
-        time.sleep(0.01)
-
-
-def _starts_a_child(thread: threading.Thread) -> bool:
-    """Whether *thread* is a process task's starting thread."""
-    # A Thread keeps its args until its run() returns; the starter's is the
-    # task's _start, run in the task's context
-    args = getattr(thread, "_args", ())
-    return any(getattr(a, "__func__", None) is _ProcessTask._start for a in args)
 
 
 def _is_coroutine(found: object) -> bool:
@@ -209,7 +224,7 @@ def census(kind: str, first: int, more: int) -> dict[str, Any]:
     """Snapshots with no, *first*, *first* + *more* and no units of *kind*
     again, and the processes the units ran in at each size."""
     lg = quiet_lg()
-    with Runtime(lg) as rt:
+    with _recording_starters(), Runtime(lg) as rt:
         units = _units(kind, rt, lg)
         snapshots, pids, children = [snapshot()], {os.getpid()}, []
         for count in (first, more):
