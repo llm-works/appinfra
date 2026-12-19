@@ -156,7 +156,8 @@ class TestRemoved:
         ends.stops_after(1, 1.0)
         book.remove(Remove("api", 5.0, ChanReply()), 0.0)
         ends.stop(book, 30.0)
-        # Its share would be 15s, and web holds it till 10s: its kill time is earlier
+        # Its share would be 15s, and in stop order it would wait for web till
+        # 10s: its kill time comes first
         assert ends.killed == [(5.0, 2), (10.0, 3)]
         assert (5.0, 1) in ends.cancelled  # db, freed by api's kill
 
