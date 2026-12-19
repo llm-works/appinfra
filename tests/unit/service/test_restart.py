@@ -403,6 +403,27 @@ class TestRemove:
         assert book.kill_times() == {1: 6.0}
 
 
+@pytest.mark.parametrize(
+    ("given", "sent"),
+    [(None, 7.0), (2.0, 2.0), (0.0, 0.0)],
+    ids=["default", "given", "0"],
+)
+def test_remove_sends_its_timeout_to_the_manager(
+    monkeypatch: pytest.MonkeyPatch, given: float | None, sent: float
+) -> None:
+    """The kill bound the manager is told: the given one, else Config.stop_timeout."""
+    services = object.__new__(Services)  # the handle alone: no manager runs
+    services._stop_timeout = Config(stop_timeout=7.0).stop_timeout
+    told: list[Message] = []
+
+    def ask(self: Services, name: str, make: Any, timeout: Any, stop: Any) -> None:
+        told.append(make(ChanReply()))
+
+    monkeypatch.setattr(Services, "_ask", ask)
+    services.remove("svc", timeout=given)
+    assert [(m.name, m.timeout) for m in told] == [("svc", sent)]  # type: ignore[union-attr]
+
+
 class TestFactory:
     def test_each_restart_runs_a_service_the_factory_makes(
         self, book: Book, scope: FakeScope

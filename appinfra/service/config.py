@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import math
+import threading
 from dataclasses import dataclass
 
 from ..runtime import Target
@@ -29,5 +29,9 @@ class Config:
     def __post_init__(self) -> None:
         for field in ("start_timeout", "stop_timeout"):
             value = getattr(self, field)
-            if not 0 < value < math.inf:  # an infinite one the manager cannot wait
-                raise ValueError(f"{field} must be finite and > 0, got {value!r}")
+            # NaN too; a longer one the manager cannot wait: OverflowError
+            if not 0 < value <= threading.TIMEOUT_MAX:
+                raise ValueError(
+                    f"{field} must be > 0 and at most threading.TIMEOUT_MAX "
+                    f"({threading.TIMEOUT_MAX}), got {value!r}"
+                )

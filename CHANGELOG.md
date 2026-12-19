@@ -239,8 +239,8 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
-- `service.Config` refuses an infinite `start_timeout` or `stop_timeout` with `ValueError`; one
-  was accepted, and the Services' manager then failed with `OverflowError`.
+- `service.Config` refuses a `start_timeout` or `stop_timeout` above `threading.TIMEOUT_MAX`
+  with `ValueError`; one was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
 - A process task's child logging faster than the parent's handlers waits for them, as a log call

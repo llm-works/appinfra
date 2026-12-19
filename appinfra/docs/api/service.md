@@ -89,7 +89,8 @@ once the `Services` has stopped.
 restart due dropped, and it is not restarted. A run not ended within `timeout` seconds
 (`config.stop_timeout` if `None`; 0 kills it at once) is killed, as in a stop of the `Services`.
 It returns the run's task, to join, or `None`; the name is free once that run has ended. The
-services depending on it are not stopped. `ValueError` if `timeout` is negative or not finite.
+services depending on it are not stopped. `ValueError` if `timeout` is negative or above
+`threading.TIMEOUT_MAX`, the longest wait a thread can block for.
 
 `services.cancel()` stops every service (see [Stopping](#stopping)); `join()` or `wait()` then
 waits for the manager.
@@ -355,7 +356,8 @@ Services already running are left as they are.
 | `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)), and a `remove()` by default |
 | `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
 
-Both timeouts must be finite and above 0, or `Config()` raises `ValueError`.
+Both timeouts must be above 0 and at most `threading.TIMEOUT_MAX`, or `Config()` raises
+`ValueError`.
 
 ## Errors
 

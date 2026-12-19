@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 import threading
 import time
 from collections.abc import Callable
@@ -108,9 +107,12 @@ class Services(Task):
         ended within *timeout* seconds, Config.stop_timeout by default; 0
         kills it at once. The run, to join, or None."""
         bound = self._stop_timeout if timeout is None else timeout
-        # NaN too; an infinite one the manager cannot wait
-        if not 0 <= bound < math.inf:
-            raise ValueError(f"timeout must be finite and >= 0, got {timeout!r}")
+        # NaN too; a longer one the manager cannot wait: OverflowError
+        if not 0 <= bound <= threading.TIMEOUT_MAX:
+            raise ValueError(
+                "timeout must be >= 0 and at most threading.TIMEOUT_MAX "
+                f"({threading.TIMEOUT_MAX}), got {timeout!r}"
+            )
         return self._ask(name, lambda r: Remove(name, bound, r), None, None)
 
     def current(
