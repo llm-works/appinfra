@@ -21,7 +21,8 @@ from ..chan.io import IO
 from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike, check_off_io
 from ..config import Config
-from ..errors import NotRunningError
+from ..errors import NotRunningError, RuntimeFailedError
+from ..relay import THREAD_NAME as LOG_THREAD
 from ..relay import ThreadRelay
 from .args import _lg_suffix, _task_name, _task_target
 from .callables import _check_has_result, _makes_coroutine
@@ -33,6 +34,9 @@ from .loop import LoopHost, _LoopTask
 from .shutdown import STAGE_TIMEOUT, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
+
+# The thread that stops the tasks of a runtime that failed (_fail())
+FAIL_THREAD = "appinfra-rt-fail"
 
 
 def _check_may_wait(call: str) -> None:
@@ -62,7 +66,7 @@ class _Runtime:
         self._io: IO | None = None
         # Where the records the children log are handled; its thread, if it
         # has one, starts with the first process task. Closed after rt-io
-        self._relay = ThreadRelay(lg)
+        self._relay = ThreadRelay(lg, functools.partial(self._fail, LOG_THREAD))
         # Set as shutdown() begins; in a process task's child, that task's
         # stop: a task spawned once it is set starts stopped
         self._root = StopSignal()
@@ -73,7 +77,11 @@ class _Runtime:
         self._pending: dict[int, _Task] = {}
         # The root's block; a child's runtime is given its own
         self._ids = TaskIds(0)
-        self._started_runtime = self._closing = False
+        # _closing: spawns are refused, as shutdown() begins or the runtime
+        # fails; _shutting: shutdown() has begun
+        self._started_runtime = self._closing = self._shutting = False
+        # The thread of its own that died, and what it died of (_fail())
+        self._failure: tuple[str, BaseException] | None = None
         # The TaskDones sent on done channels; shutdown() waits for those under way
         self._delivery = Delivery(lg, self._host, self._lock)
         # The tasks' ends: their waits, what is called at them, their report
@@ -184,7 +192,7 @@ class _Runtime:
         stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
-                raise NotRunningError("runtime is not running")
+                raise self._not_running()
             assert self._io is not None  # set as the runtime starts
             if task_id is None:
                 task_id = self._ids.take()
@@ -465,17 +473,18 @@ class _Runtime:
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
+            RuntimeFailedError: If the runtime has failed, from each call, once
+                the runtime is closed.
         """
         _check_may_wait("shutdown")
         if timeout is None:
             timeout = self._config.stop_timeout
         if timeout < 0:
             raise ValueError(f"timeout must not be negative: {timeout}")
-        with self._lock:
-            if not self._started_runtime or self._closing:
-                return
-            self._closing = True
-            running = list(self._tasks.values())
+        running = self._begin_shutdown()
+        if running is None:  # never started, or shut down already
+            self._raise_failure()
+            return
         self._on_close()
         self._lg.trace("shutting down runtime...")
         began, took = start(), dict[str, float]()  # took: each stage's time
@@ -492,6 +501,7 @@ class _Runtime:
                 raise interrupt
             finally:
                 del interrupt  # its traceback holds this frame
+        self._raise_failure()
 
     async def ashutdown(self, timeout: float | None = None) -> None:
         """shutdown(), on an event loop other than the runtime's, which runs meanwhile.
@@ -502,6 +512,15 @@ class _Runtime:
         if self._host.on_loop_thread():
             raise RuntimeError("a task cannot await the shutdown of its own loop")
         await asyncio.to_thread(self.shutdown, timeout)
+
+    def _begin_shutdown(self) -> list[_Task] | None:
+        """The tasks running as shutdown() begins; None if it has begun
+        already, or the runtime never started."""
+        with self._lock:
+            if not self._started_runtime or self._shutting:
+                return None
+            self._shutting = self._closing = True
+            return list(self._tasks.values())
 
     def _end_tasks(
         self, running: list[_Task], timeout: float, took: dict[str, float]
@@ -589,3 +608,47 @@ class _Runtime:
         """Stop rt-io, if this runtime owns it, waiting *timeout* seconds at
         most; False if it is still running. Nothing here."""
         return True
+
+    # -- failure ------------------------------------------------------------
+
+    def _fail(self, thread: str, cause: BaseException) -> None:
+        """*thread*, of the runtime's own, died of *cause*: fail the runtime.
+        Called on that thread as it ends, before it releases what waits on
+        it: the tasks are stopped on a thread of their own, which waits for
+        nothing here."""
+        with self._lock:
+            if self._failure is not None:
+                return
+            self._failure = (thread, cause)
+            # A shutdown() under way stops the tasks itself
+            running = [] if self._closing else list(self._tasks.values())
+            self._closing = True
+        threading.Thread(
+            target=self._failing,
+            args=(thread, cause, running),
+            name=FAIL_THREAD,
+            daemon=True,
+        ).start()
+
+    def _failing(self, thread: str, cause: BaseException, running: list[_Task]) -> None:
+        """The thread _fail() starts: stop *running*, then log the failure."""
+        self._cancel_all(running)
+        self._lg.error(
+            "runtime failed", extra={"io_thread": thread, "exception": cause}
+        )
+
+    def _not_running(self) -> NotRunningError:
+        """What spawn() raises on a runtime not running; under the lock."""
+        if self._failure is None:
+            return NotRunningError("runtime is not running")
+        thread, cause = self._failure
+        error = RuntimeFailedError(thread)
+        error.__cause__ = cause
+        return error
+
+    def _raise_failure(self) -> None:
+        """Raise RuntimeFailedError if the runtime has failed."""
+        with self._lock:
+            error = self._not_running() if self._failure is not None else None
+        if error is not None:
+            raise error

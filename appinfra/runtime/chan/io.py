@@ -151,6 +151,9 @@ class IO:
     """An I/O thread: its connections, watches, timers and handed-in
     callbacks. start() it before use."""
 
+    # What ended the thread, raised past its loop: set by it before _shut()
+    _died: BaseException | None = None
+
     def __init__(self, lg: Logger, *, name: str = THREAD_NAME) -> None:
         """A thread named *name*, not yet started, logging a callback's failure
         on *lg*."""
@@ -206,6 +209,12 @@ class IO:
             return False
         self._thread.join(timeout)
         return not self._thread.is_alive()
+
+    @property
+    def died(self) -> BaseException | None:
+        """What ended the thread, raised past its loop; None while it runs, or
+        once it ended stopped. Set before its at_end callbacks run."""
+        return self._died
 
     def on_thread(self) -> bool:
         """True if the caller runs on the thread."""
@@ -365,6 +374,9 @@ class IO:
                 if not self._stopping:  # stop() drops the timers still pending
                     self._run_timers()
                 self._write_unwritten()
+        except BaseException as e:
+            self._died = e  # read by the at_end callbacks _shut() runs
+            raise
         finally:
             self._shut()
 

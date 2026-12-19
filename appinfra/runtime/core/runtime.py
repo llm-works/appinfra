@@ -132,6 +132,8 @@ class Runtime(_Runtime):
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
         io.start()
+        if not io.at_end(functools.partial(self._io_ended, io)):
+            self._io_ended(io)  # ended already
         self._io = io
         self._peers = Peers(self._lg, io, MAIN)
         self._handles = Handles(self._lg, io, self._end_hook, self._lose)
@@ -397,6 +399,11 @@ class Runtime(_Runtime):
         """Stop rt-io, waiting *timeout* seconds at most; False if it is still
         running."""
         return self._io is None or self._io.stop(timeout)
+
+    def _io_ended(self, io: IO) -> None:
+        """rt-io, as it ends: fail the runtime if it died."""
+        if io.died is not None:
+            self._fail(io.name, io.died)
 
     def __enter__(self) -> Runtime:
         """Start the runtime."""

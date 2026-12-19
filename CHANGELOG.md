@@ -243,6 +243,9 @@ For API stability guarantees and deprecation policy, see
   with `ValueError`; one was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
+- A runtime whose I/O thread or log thread dies fails: its tasks are stopped, and `spawn()` and
+  `shutdown()` raise the new `RuntimeFailedError`, the thread's exception its cause. Process
+  tasks spawned after the log thread's end used to never end.
 - A `database` log handler from config writes to the database its `db:` names in `dbs`, with its
   `table:` and `critical_flush:` settings; it raised `LogConfigError` before.
 - A process task's child logging faster than the parent's handlers waits for them, as a log call
