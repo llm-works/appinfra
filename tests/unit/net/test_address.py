@@ -77,6 +77,7 @@ def test_a_wildcard_does_not_answer_on_the_other_ip_version(
         ("0:0:0:0:0:0:0:0", "::1"),  # :: written out: still the IPv6 wildcard
         ("0000::0000", "::1"),
         ("0:0:0:0:0:0:0:1", "::1"),  # ::1 written out: still that address only
+        ("::ffff:0.0.0.0", "127.0.0.1"),  # 0.0.0.0, mapped: the IPv4 wildcard
     ],
 )
 def test_a_bind_address_is_read_by_value_not_spelling(

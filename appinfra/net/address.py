@@ -52,9 +52,10 @@ def _plain(ip: str) -> str:
 
 
 def _canonical(host: str) -> str:
-    """Return *host*, a numeric one in its canonical spelling (0:0::0 as ::)."""
+    """Return *host*, a numeric one in its canonical spelling (0:0::0 as ::, an
+    IPv4-mapped one as IPv4)."""
     try:
-        return str(ip_address(host))
+        return _plain(str(ip_address(host)))
     except ValueError:  # a name, or ""
         return host
 

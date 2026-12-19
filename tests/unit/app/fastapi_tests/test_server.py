@@ -608,6 +608,7 @@ class TestServerRun:
     )
     def test_own_address_pairs_each_socket_with_its_own_port(self, server, port, own):
         """Port 0 on a host of two addresses: a port each; ::1 is ours on its own."""
+        server._config.port = 0  # the reported ports, not the configured 0, count
         server._ports.send(((1, 7), (("127.0.0.1", 34685), ("::1", 42935))))
 
         def same(host, port, *, bind_host, bind_port):  # an address is only itself
