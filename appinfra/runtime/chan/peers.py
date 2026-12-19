@@ -24,7 +24,7 @@ import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, assert_never
 
 from .broker import MAIN, Broker
 from .errors import ClosedError
@@ -37,6 +37,7 @@ from .link import (
     Hand,
     Handed,
     Joined,
+    Linking,
     NoPeer,
     PeerEnd,
     Token,
@@ -111,9 +112,13 @@ class Peers:
         self.me = me
         # Main's: the making of the links between its children
         self.broker = Broker(self) if me == MAIN else None
-        # Guards _links, _handed, _named_on and _taking; take() waits on it
+        # Guards _links, _departed, _handed, _named_on and _taking; take()
+        # waits on it
         self._cond = threading.Condition()
         self._links: dict[int, Side] = {}
+        # Processes whose current link here closed with frames held: each
+        # Hand they sent here read, though the link has not ended yet
+        self._departed: set[int] = set()
         self._handed: dict[Token, Handed] = {}  # named, not yet decoded
         # The link each was named on: its id is one of that link's home
         self._named_on: dict[Token, Side] = {}
@@ -127,9 +132,6 @@ class Peers:
         self._expected: dict[int, dict[Token, Side]] = {}
         self._closing = False
         self._broker_gone = False  # a child's: its link to main has ended
-        # Processes whose link here closed with frames held: each Hand they
-        # sent here read, though the link has not ended yet
-        self._departed: set[int] = set()
         # What resumes once the link to a process has ended (Departed)
         self._after_ended: dict[int, list[Callable[[], None]]] = {}
 
@@ -137,6 +139,7 @@ class Peers:
         """*link* is this process's end of its link to *link.peer*."""
         with self._cond:
             self._links[link.peer] = link
+            self._departed.discard(link.peer)  # its Hands may come on this one
 
     def link(self, peer: int) -> Side | None:
         """The link to process *peer*, or None if there is none."""
@@ -177,7 +180,7 @@ class Peers:
                 return
         self._await({token: home}, _nothing)
 
-    def handle(self, link: Side, frame: Frame) -> None:
+    def handle(self, link: Side, frame: Linking) -> None:
         """rt-io: a Linking frame that came on *link*."""
         if isinstance(frame, Hand):
             self._hand(link, frame)
@@ -190,11 +193,13 @@ class Peers:
         elif isinstance(frame, NoPeer):
             self._no_peer(frame.peer)
         elif self.broker is None:  # a child: no frame for main's part comes
-            return
+            raise TypeError(f"{type(frame).__name__} is main's: none comes to a child")
         elif isinstance(frame, Want):
             self.broker.want(link, frame.peer)
         elif isinstance(frame, Joined):
             self.broker.joined(link.peer, frame.peer)
+        else:
+            assert_never(frame)  # a Linking type with no branch: mypy says which
 
     def ready(self, link: Side, frame: Await) -> bool:
         """rt-io: True if every token of *frame* is named; if not, *link*'s
@@ -248,12 +253,17 @@ class Peers:
 
         self.with_link(frame.to, name)
 
-    def sender_gone(self, sender: int) -> None:
-        """rt-io: the link from *sender* ended with frames held behind its
-        Awaits: ask each home of the tokens it handed and are not named
-        whether their Hands came (Expect)."""
-        self._departed.add(sender)
-        self._answer_gone(sender)  # asked here before its link closed
+    def sender_gone(self, link: Side) -> None:
+        """rt-io: *link* ended with frames held behind its sender's Awaits:
+        ask each home of the tokens it handed and are not named whether their
+        Hands came (Expect)."""
+        sender = link.peer
+        with self._cond:
+            current = self._links.get(sender) is link
+            if current:  # not if replaced: its Hands come on the new link
+                self._departed.add(sender)
+        if current:
+            self._answer_gone(sender)  # asked here before its link closed
         if sender == MAIN:
             self._lose_broker()  # no link it was asked for comes now
         by_home: dict[int, list[Token]] = {}
@@ -358,7 +368,8 @@ class Peers:
             self._lose_broker()
         for then in self._wanting.pop(peer, []):
             then(None)
-        self._departed.discard(peer)
+        with self._cond:
+            self._departed.discard(peer)
         self._answer_gone(peer)
         self._forget_asker(link)
         self.fail(peer)

@@ -85,9 +85,18 @@ class _WithEnd:
     end: socket.socket
 
 
-# What an endpoint's outbox holds: a frame, a frame with a descriptor, or the
-# Event of a flush()
-_Out = Frame | _WithEnd | threading.Event
+@dataclass(frozen=True, slots=True)
+class _Carrying:
+    """A Call that hands on Chans of other links: rt-io writes their Await
+    ahead of it and hands them on after; dropped unwritten, it hands nothing."""
+
+    call: Call
+    handing: Handing
+
+
+# What an endpoint's outbox holds: a frame, a frame with a descriptor or with
+# Chans of other links, or the Event of a flush()
+_Out = Frame | _WithEnd | _Carrying | threading.Event
 
 
 class _PeerControls:
@@ -280,9 +289,7 @@ class Endpoint:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             return False
         call_id = -next(self._ids)  # below zero: posted(), it has no Result
-        self.ahead(handed)
-        self._post(Call(call_id, object_id, op, data, None))
-        self.hand_on(handed)
+        self._post(_carried(Call(call_id, object_id, op, data, None), handed))
         return True
 
     def send_control(self, frame: object) -> None:
@@ -366,10 +373,8 @@ class Endpoint:
             self.unsent(handed)  # the Chans of *args* were registered for nothing
             raise ClosedError("link closed")
         call = Call(pending.call_id, pending.object_id, pending.op, data, timeout)
-        self.ahead(handed)  # posted: the call is then posted behind it
-        if not self._write(call):
-            self._post(call)
-        self.hand_on(handed)
+        if handed.hands or not self._write(call):  # Hands: on rt-io, after it
+            self._post(_carried(call, handed))
 
     def _write(self, call: Call) -> bool:
         """Write *call* from this thread, if no frame of this side waits to be
@@ -525,17 +530,20 @@ class Endpoint:
             self._sending = False
 
     @on_io
-    def _send(self, frame: Frame | _WithEnd) -> None:
+    def _send(self, frame: Frame | _WithEnd | _Carrying) -> None:
         """rt-io: put *frame* on the link; dropped if the link is gone."""
         if isinstance(frame, _WithEnd):
             with contextlib.suppress(ClosedError):
                 self._conn.send(pack(frame.frame), fd=frame.end.fileno())
             return
         handing = Handing()
-        if isinstance(frame, Result):
+        if isinstance(frame, _Carrying):
+            handing = frame.handing
+            frame = frame.call
+        elif isinstance(frame, Result):
             frame, handing = self.home.ready(frame)
         try:
-            if handing.hands:  # ahead of the Result that carries its tokens
+            if handing.hands:  # ahead of the frame that carries its tokens
                 self._conn.send(pack(Await(handing.tokens())))
             self._conn.send(pack(frame))
         except ClosedError:  # dropped: what it handed was never sent
@@ -568,7 +576,7 @@ class Endpoint:
             if not self.peers.ready(self, frame):
                 self._held = deque()
                 if self._ended_held:  # reached after the end: ask about these too
-                    self.peers.sender_gone(self.peer)
+                    self.peers.sender_gone(self)
         elif isinstance(frame, Departed):  # what it sent comes first
             if self.peers.after_ended(frame.peer, self.resume):
                 self._held = deque()
@@ -598,7 +606,7 @@ class Endpoint:
         if self._held is not None:
             self._ended_held = True
             # What it handed may never be named: its homes say once they know
-            self.peers.sender_gone(self.peer)
+            self.peers.sender_gone(self)
         else:
             self._link_end()
 
@@ -607,6 +615,11 @@ class Endpoint:
         self._end()
         self.peers.ended(self)
         self._controls.link_ended()
+
+
+def _carried(call: Call, handing: Handing) -> Call | _Carrying:
+    """*call* for the outbox: with *handing*, if it hands Chans of other links on."""
+    return _Carrying(call, handing) if handing.hands else call
 
 
 def _answered_soon(op: str, timeout: float | None) -> bool:

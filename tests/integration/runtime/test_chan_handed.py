@@ -25,7 +25,7 @@ from appinfra.runtime.chan import promise as promise_module
 from appinfra.runtime.chan.broker import MAIN, Broker
 from appinfra.runtime.chan.endpoint import Endpoint
 from appinfra.runtime.chan.io import IO
-from appinfra.runtime.chan.link import GONE, Handed, Want, link
+from appinfra.runtime.chan.link import GONE, Expect, Handed, Want, link
 from appinfra.runtime.chan.peers import Peers
 from appinfra.runtime.chan.proxy import _ChanProxy
 from appinfra.runtime.chan.waiter import ThreadWaiter
@@ -54,6 +54,8 @@ class Three:
         user: _ChanProxy[Any] = self.b_main.decode(
             self.link(self.main, B).encode(at_main)
         )
+        # Private: taken, and its Await no longer holds B's link to main
+        assert wait_until(lambda: self.b_main._held is None)
         return user
 
     def link(self, peers: Peers, peer: int) -> Endpoint:
@@ -117,6 +119,19 @@ class TestLinks:
         assert ends == {A, B}
         assert wait_until(lambda: three.broker.links() == {frozenset((A, B))})
 
+    def test_a_frame_of_mains_part_at_a_child_is_refused(self, three: Three) -> None:
+        raised: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
+
+        def handle() -> None:
+            try:
+                three.a.handle(three.a_main, Want(B))
+                raised.put(None)
+            except BaseException as e:
+                raised.put(e)
+
+        three.io.call_soon(handle)
+        assert isinstance(raised.get(timeout=DUE), TypeError)
+
     def test_a_link_to_no_process_is_none(self, three: Three) -> None:
         got: queue.SimpleQueue[Any] = queue.SimpleQueue()
         three.io.call_soon(lambda: three.b.with_link(99, got.put))
@@ -178,12 +193,15 @@ class TestLinks:
 
         monkeypatch.setattr(three.io, "call_soon", spied)
         taken: queue.SimpleQueue[Any] = queue.SimpleQueue()
-        thread = threading.Thread(target=lambda: taken.put(three.b.take(A, token)))
+        thread = threading.Thread(
+            target=lambda: taken.put(three.b.take(A, token)), daemon=True
+        )
         thread.start()
         assert queued.wait(DUE)  # take() queued its registration
         gate.set()
         assert taken.get(timeout=DUE)[0] is first
         thread.join(DUE)
+        assert not thread.is_alive()
         synced = threading.Event()
         call_soon(synced.set)  # after the registration
         assert synced.wait(DUE)
@@ -250,6 +268,30 @@ class TestSenderGone:
         assert wait_until(lambda: held._closed)  # Private
         assert three.b._handed[self.LATER].error == GONE  # Private
 
+    def test_a_sender_over_a_link_that_replaced_its_last_is_alive(
+        self, three: Three, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B's link from A ends held, and a new one replaces it: a token A
+        handed may still be named, and B as its home waits for its Hand."""
+        three.proxy(Chan(1))  # the link of A and B made
+        a_to_b, b_from_a = three.link(three.a, B), three.link(three.b, A)
+        a_to_b.awaiting(((MAIN, (MAIN, 5)),))
+        assert wait_until(lambda: b_from_a._held is not None)  # Private
+        a_to_b.close()
+        assert wait_until(lambda: A in three.b._departed)  # Private
+        near, far = link()
+        Endpoint(MagicMock(), three.io, near, NO_CONTROLS, Peers(three.io, A), B)
+        Endpoint(MagicMock(), three.io, far, NO_CONTROLS, three.b, A)
+        sent: list[Any] = []
+        send = three.b_main.send_linking
+        monkeypatch.setattr(
+            three.b_main, "send_linking", lambda f: [sent.append(f), send(f)]
+        )
+        three.link(three.main, B).send_linking(Expect(((A, 9),)))
+        expected = three.b._expected  # Private
+        assert wait_until(lambda: sent or (A, 9) in expected.get(A, {}))
+        assert not sent  # no GONE
+
     def test_two_held_on_each_other_both_end(
         self, three: Three, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -303,6 +345,29 @@ class TestUnsent:
         proxy.send(1, timeout=DUE)  # A has read what B sent it before
         assert chan.recv(0) == 1
         # Main's link to A holds behind B's Departed: A posts to main, unanswered
+        box: Chan[int] = Chan(None)
+        at_a = three.a_main.decode(three.link(three.main, A).encode(box))
+        at_a.post(2)
+        assert box.recv(timeout=DUE) == 2  # main has read what A sent it before
+        assert not three.main._handed  # Private
+
+    def test_a_post_queued_as_its_link_closes_hands_nothing_on(
+        self, three: Three
+    ) -> None:
+        """Queued, then dropped by the close before rt-io writes it: A names
+        it to no one."""
+        chan: Chan[int] = Chan(1)
+        proxy = three.proxy(chan)  # B's, on its link to A
+        posted: queue.SimpleQueue[bool] = queue.SimpleQueue()
+
+        def post_then_close() -> None:  # on rt-io: the drain runs after
+            posted.put(three.b_main.post(1, "send", (proxy,)))
+            three.b_main.close()
+
+        three.io.call_soon(post_then_close)
+        assert posted.get(timeout=DUE)  # queued
+        proxy.send(1, timeout=DUE)  # A has read what B sent it before
+        assert chan.recv(0) == 1
         box: Chan[int] = Chan(None)
         at_a = three.a_main.decode(three.link(three.main, A).encode(box))
         at_a.post(2)
