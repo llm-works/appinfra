@@ -13,14 +13,28 @@
 # leave out (all of them with the coverage threshold at 0), on APPINFRA_PYTEST_CHECK_WORKERS. make
 # check runs these side by side; here each has the machine to itself.
 #
-# Usage: test_profile.sh   (run via make test.profile, which exports the settings)
+# Usage: test_profile.sh [-c|--cores N] [RUN...]   (via make test.profile, which exports the
+# settings and passes APPINFRA_DEV_TEST_PROFILE_ARGS)
+#   RUN         coverage (the coverage run, as above) or a suite: unit, integration, e2e,
+#               security, run on its own even where coverage takes it in. None: as above.
+#   -c, --cores at most N workers for each run (1: one xdist worker)
 
 set -euo pipefail
 
-if [ $# -gt 0 ]; then
-    echo "Usage: $(basename "$0")   (no options; run via make test.profile)" >&2
+usage() {
+    echo "Usage: $(basename "$0") [-c|--cores N] [coverage|unit|integration|e2e|security]..." >&2
     exit 2
-fi
+}
+
+CORES=""
+RUNS=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -c | --cores) [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || usage; CORES="$2"; shift 2 ;;
+        coverage | unit | integration | e2e | security) RUNS="$RUNS $1"; shift ;;
+        *) usage ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./_settings.sh
@@ -52,9 +66,11 @@ status=0
 # profile TITLE NAME SUITE SHARE ENV ARGS: one profiled pytest run, its files in PROFILE_DIR/NAME;
 # ENV (assignments) and ARGS (pytest's) are shell text. The command is evaluated as check.sh
 # evaluates its own, so PYTHON and APPINFRA_PYTEST_ARGS may hold a ~ path, arguments or quotes.
-# Exit 5, no tests selected, is no failure, as in make check.
+# Exit 5, no tests selected, is no failure, as in make check. --cores caps the share's workers.
 profile() {
-    local name="$2" env="$5" rc=0
+    local name="$2" env="$5" rc=0 workers
+    workers="$(appinfra_worker_count "$4" "$NPROC")"
+    [ -z "$CORES" ] || [ "$workers" -le "$CORES" ] || workers="$CORES"
     case " $HEALTH_TARGETS " in
         *" test.$name "*)
             [ "$HEALTH" = false ] ||
@@ -64,36 +80,52 @@ profile() {
     eval "${PYTHON} $(printf '%q ' "${SCRIPT_DIR}/profile_report.py" --dir "${PROFILE_DIR}/${name}" \
         --title "$1") -- env ${env}_APPINFRA_CHECK_PYTEST_SUITE=$3 \
         ${PYTHON} -m pytest $6 ${PLUGINS} -p pytest_profile -q -rEfs \
-        -n $(appinfra_worker_count "$4" "$NPROC") --dist=worksteal ${PYTEST_ARGS}" || rc=$?
+        -n ${workers} --dist=worksteal ${PYTEST_ARGS}" || rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ] || status=$rc
     echo
 }
 
-covered="$(appinfra_folded_suites "$COVERAGE_TARGET" "$MARKERS")"
-HEALTH_TARGETS="$(appinfra_health_targets "$covered")"
+# No runs named: make check's, the coverage run (if on) and the suites it leaves out
+chosen="$RUNS"
+if [ -z "$chosen" ]; then
+    covered="$(appinfra_folded_suites "$COVERAGE_TARGET" "$MARKERS")"
+    if awk "BEGIN {exit !($COVERAGE_TARGET > 0)}"; then chosen="coverage"; fi
+    for suite in unit integration e2e security; do
+        case " $covered " in *" $suite "*) ;; *) chosen="$chosen $suite" ;; esac
+    done
+fi
+# The test-health reports come from the runs that write them in make check: the coverage run for
+# the suites its markers take in, and unit, integration and e2e run on their own
+in_coverage="$(appinfra_folded_suites 1 "$MARKERS")"
+HEALTH_TARGETS="$(appinfra_health_targets "$in_coverage") $(appinfra_health_targets "")"
 
 cd "$PROJECT_ROOT"
 rm -rf "$PROFILE_DIR"
 mkdir -p "$PROFILE_DIR"
 echo "*" > "${PROFILE_DIR}/.gitignore"
 
-if awk "BEGIN {exit !($COVERAGE_TARGET > 0)}"; then
-    # The coverage settings go on the command, as check.sh passes them: the coverage data file
-    # and, where sys.monitoring can measure the run, COVERAGE_CORE=sysmon (coverage_core.py)
-    core="$(eval "${PYTHON} $(printf '%q' "${SCRIPT_DIR}/coverage_core.py")" 2>/dev/null)" || core=""
-    markers=""
-    [ -z "$MARKERS" ] || markers="-m $(printf '%q' "$MARKERS")"
-    profile "Coverage: ${MARKERS:-every suite}" coverage cov "$COVERAGE_WORKERS" \
-        "${core:+$core }COVERAGE_FILE=$(printf '%q' "${PROFILE_DIR}/coverage/data") " \
-        "tests/ ${markers} --cov=${PKG_NAME} --cov-report=term"
-fi
-
 found=" $(appinfra_suite_markers | tr '\n' ' ') "
-for suite in unit integration e2e security; do
-    case " $covered " in *" $suite "*) continue ;; esac
-    path="$(appinfra_suite_path "$suite" "$BOUND_SUITES" "$found")" || continue
+for run in coverage unit integration e2e security; do
+    case " $chosen " in *" $run "*) ;; *) continue ;; esac
+    if [ "$run" = coverage ]; then
+        # The coverage settings go on the command, as check.sh passes them: the coverage data
+        # file and, where sys.monitoring can measure the run, COVERAGE_CORE=sysmon
+        core="$(eval "${PYTHON} $(printf '%q' "${SCRIPT_DIR}/coverage_core.py")" 2>/dev/null)" ||
+            core=""
+        markers=""
+        [ -z "$MARKERS" ] || markers="-m $(printf '%q' "$MARKERS")"
+        profile "Coverage: ${MARKERS:-every suite}" coverage cov "$COVERAGE_WORKERS" \
+            "${core:+$core }COVERAGE_FILE=$(printf '%q' "${PROFILE_DIR}/coverage/data") " \
+            "tests/ ${markers} --cov=${PKG_NAME} --cov-report=term"
+        continue
+    fi
+    if ! path="$(appinfra_suite_path "$run" "$BOUND_SUITES" "$found")"; then
+        # Named, so said; make check's own selection skips a suite without tests quietly
+        [ -z "$RUNS" ] || echo "Suite: ${run}: no tests"
+        continue
+    fi
     # check.sh's name for the suite's run (its _standalone_suite calls): pg test schemas use it
-    case "$suite" in integration) id=integ ;; security) id=sec ;; *) id="$suite" ;; esac
-    profile "Suite: ${suite}" "$suite" "$id" "$CHECK_WORKERS" "" "$path -m $suite"
+    case "$run" in integration) id=integ ;; security) id=sec ;; *) id="$run" ;; esac
+    profile "Suite: ${run}" "$run" "$id" "$CHECK_WORKERS" "" "$path -m $run"
 done
 exit "$status"

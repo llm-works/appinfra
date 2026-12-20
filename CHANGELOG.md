@@ -117,6 +117,7 @@ For API stability guarantees and deprecation policy, see
 - `make test.profile`: runs every suite `make check` runs but performance, one pytest run after
   another, and reports where each run's wall-clock time went: phases to the process exit, busy
   workers over time, the tests holding up the finish, the longest tests and modules.
+  `APPINFRA_DEV_TEST_PROFILE_ARGS` picks the runs and caps their workers (`-c 1 unit`).
 
 ### Changed
 - `make check`'s test runs freeze the collected tests out of the garbage collector's reach,

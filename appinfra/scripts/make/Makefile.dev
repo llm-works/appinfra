@@ -45,6 +45,8 @@
 #   APPINFRA_DEV_MYPY_FLAGS    - Extra flags for mypy (e.g., "--follow-imports=skip" for large deps)
 #   APPINFRA_DEV_DEPS_ARGS     - Extra deps_report.py flags for `make deps` / `make deps.deep`
 #                             (e.g., --include-pre)
+#   APPINFRA_DEV_TEST_PROFILE_ARGS - test_profile.sh arguments for `make test.profile`: the runs
+#                             to profile and a worker cap (e.g., "-c 1 unit")
 #   APPINFRA_DEV_SKIP_TARGETS  - Space-separated list of targets to skip (project provides own)
 #                             Supported: fmt lint type cq deps
 
@@ -316,7 +318,7 @@ check.raw:: ## Full checks with every tool's output as is, no warning policy (fo
 
 # test_profile.sh reads the settings check.sh reads, exported above
 test.profile:: ## profiles every suite make check runs but performance, run by run: phases, busy workers, slowest tests and modules
-	@bash $(APPINFRA_SCRIPTS)/test_profile.sh
+	@bash $(APPINFRA_SCRIPTS)/test_profile.sh $(APPINFRA_DEV_TEST_PROFILE_ARGS)
 .PHONY: test.profile
 
 check.nt:: ## Code quality checks only (no tests)

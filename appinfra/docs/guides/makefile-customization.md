@@ -530,6 +530,7 @@ Each setting has a type, and a value that does not fit it stops make:
 | `APPINFRA_DEV_INSTALL_EXTRAS` | (empty) | Optional extras for install (e.g., `ui,fastapi`) |
 | `APPINFRA_DEV_MYPY_FLAGS` | (empty) | Extra mypy flags (e.g., `--follow-imports=skip` for large deps) |
 | `APPINFRA_DEV_DEPS_ARGS` | (empty) | Extra flags for `make deps` / `make deps.deep` (e.g., `--include-pre`, `--ci-extras dev,runtime`) |
+| `APPINFRA_DEV_TEST_PROFILE_ARGS` | (empty) | Runs for `make test.profile` to profile and a worker cap (e.g., `-c 1 unit`); see [Profiling the test run](framework-integration.md#profiling-the-test-run) |
 | `APPINFRA_DEV_SKIP_TARGETS` | (empty) | Targets to skip so project can override (e.g., `type`, `test.e2e`, `deps`) |
 | `APPINFRA_DRY_RUN` | `false` | `true` previews commands without executing them |
 
