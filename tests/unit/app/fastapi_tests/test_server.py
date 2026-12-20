@@ -325,6 +325,17 @@ class TestServerSubprocessMode:
         with pytest.raises(KeyboardInterrupt):
             _subprocess_server().start()
 
+    def test_an_interrupt_in_start_subprocess_outlives_a_failed_runtime_of_its_own(
+        self, runtime_deps
+    ):
+        """Ctrl-C as start_subprocess() waits to serve, the server's runtime
+        failed: the interrupt is the one raised."""
+        runtime_deps["run"].wait_ready.side_effect = KeyboardInterrupt
+        runtime_deps["runtime"].shutdown.side_effect = RuntimeFailedError("rt-io")
+
+        with pytest.raises(KeyboardInterrupt):
+            _subprocess_server().start_subprocess()
+
     def test_a_failed_runtime_of_its_own_wins_over_a_start_failure(self, runtime_deps):
         """A start failure, most likely the failure's consequence, gives way."""
         runtime_deps["run"].wait_ready.side_effect = NotReadyError("uvicorn-test")
