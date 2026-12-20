@@ -6,6 +6,7 @@ loaded (make test.profile)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -82,6 +83,11 @@ def test_profiles_a_run_on_workers(
         os.killpg(proc.pid, signal.SIGKILL)
         stdout, stderr = proc.communicate()
         pytest.fail(f"profile_report.py still running after 120s:\n{stdout}{stderr}")
+    except BaseException:
+        # Its own session, which no Ctrl-C reaches: on an interrupt, pytest goes with it
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        raise
     assert proc.returncode == 1, stderr  # pytest's status: tests failed
     assert "2 failed, 2 passed" in stdout.splitlines()[0]  # test_frozen passed
     assert "  tests      4       2 failed\n" in stdout

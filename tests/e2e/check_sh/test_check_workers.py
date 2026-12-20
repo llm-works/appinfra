@@ -7,12 +7,11 @@ the CPUs, at least 2 workers; a whole number is that many workers. make check.ci
 stages run one after another, gives each run APPINFRA_PYTEST_WORKERS instead."""
 
 import os
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests.helpers.check_sh import CHECK_SH, MAKE_DIR, fixture_env
+from tests.helpers.check_sh import CHECK_SH, MAKE_DIR, fixture_env, run_command
 
 _FIXTURE_WORKERS = ("APPINFRA_PYTEST_CHECK_WORKERS", "APPINFRA_PYTEST_COVERAGE_WORKERS")
 
@@ -65,14 +64,7 @@ def _workers(
             f"include {MAKE_DIR / 'Makefile.config'}\ninclude {MAKE_DIR / 'Makefile.dev'}\n"
         )
         command = ["make", "--no-print-directory", "check.ci"]
-    result = subprocess.run(
-        command,
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_command(command, project, env)
     assert result.returncode == 0, result.stdout + result.stderr
     runs = (line.split() for line in log.read_text().splitlines())
     return {suite: int(n) for suite, n in runs}

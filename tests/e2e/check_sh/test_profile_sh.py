@@ -44,3 +44,4 @@ def test_runs_named_suites_on_capped_workers(tmp_path: Path) -> None:
     assert "\n  tests      1\n" in unit and "\n  workers    1\n" in unit
     assert "no tests ran" in integration
     assert "Suite: e2e: no tests" in integration
+    assert "Suite: security" not in out and "Coverage:" not in out  # not named

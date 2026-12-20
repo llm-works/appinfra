@@ -3,6 +3,7 @@
 
 """Settings and a runner for tests that run check.sh (make check) over a fixture project."""
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -62,7 +63,14 @@ def run_script(
     script: Path, project: Path, env: dict[str, str], *args: str
 ) -> subprocess.CompletedProcess[str]:
     """Run the bash *script* with *args* over *project*, in *env*; its output captured."""
-    cmd = ["bash", str(script), *args]
+    return run_command(["bash", str(script), *args], project, env)
+
+
+def run_command(
+    cmd: list[str], project: Path, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run *cmd* in *project*, in *env*; its output captured, it and its children killed on
+    a timeout or an interrupt."""
     with subprocess.Popen(
         cmd,
         cwd=project,
@@ -74,8 +82,10 @@ def run_script(
     ) as proc:
         try:
             out, err = proc.communicate(timeout=_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            # Its own session: the pytest runs the script started go with it
-            os.killpg(proc.pid, signal.SIGKILL)
+        except BaseException:
+            # Its own session, which no Ctrl-C reaches: on a timeout or an interrupt, the
+            # pytest runs it started go with it
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
             raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
