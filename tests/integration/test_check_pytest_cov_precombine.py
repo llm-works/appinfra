@@ -5,11 +5,12 @@
 processes, losing none of what they hold."""
 
 import importlib.util
-import os
+import signal
 import subprocess
 import sys
+from collections.abc import Generator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -55,14 +56,23 @@ def _lines(tmp_path: Path, source: str) -> set[int]:
     return lines
 
 
+def _number(output: str) -> int:
+    """The process number N of an output ``<data>.precombine.<run>.N``."""
+    return int(output.rsplit(".", 1)[1])
+
+
+def _outputs(tmp_path: Path) -> dict[int, Path]:
+    """The outputs in *tmp_path*, by process number."""
+    return {_number(str(p)): p for p in tmp_path.glob("data.precombine.*.*")}
+
+
 def test_combines_every_file_into_one_per_process(tmp_path: Path) -> None:
     data_file, source, files = _data_files(tmp_path, 6)
 
     _load().precombine(data_file, "", files, 2)
 
-    left = sorted(path.name for path in tmp_path.iterdir())
-    pid = os.getpid()
-    assert left == [f"data.precombine.{pid}.0", f"data.precombine.{pid}.1"]  # six gone
+    assert sorted(_outputs(tmp_path)) == [0, 1]
+    assert len(list(tmp_path.iterdir())) == 2  # the six are gone
     assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6}
 
 
@@ -103,42 +113,62 @@ def test_a_process_that_cannot_start_leaves_every_file(
     assert _lines(tmp_path, source) == set(range(1, 7))
 
 
+@pytest.fixture
+def started() -> Generator[list[subprocess.Popen[str]], None, None]:
+    """The processes a test starts, killed and reaped after it, if still running."""
+    procs: list[subprocess.Popen[str]] = []
+    yield procs
+    for proc in procs:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
 def test_a_process_that_never_ends_is_killed_and_its_files_stay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: list[subprocess.Popen[str]],
 ) -> None:
     data_file, source, files = _data_files(tmp_path, 4)
     plugin = _load()
     real = subprocess.Popen
-    started: list[subprocess.Popen[str]] = []
 
     def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
-        if args[3].endswith(".precombine.0"):  # never ends
+        hangs = _number(args[3]) == 0
+        if hangs:
             args = [sys.executable, "-c", "import signal; signal.pause()"]
         started.append(real(args, **kwargs))
+        if not hangs:  # done before its turn: the deadline is past by then
+            started[-1].wait(timeout=60)
         return started[-1]
 
     monkeypatch.setattr(plugin.subprocess, "Popen", popen)
     monkeypatch.setattr(plugin, "_TIMEOUT_S", 0.0)  # its wait is over at once
     plugin.precombine(data_file, "", files, 2)
 
-    assert started[0].poll() is not None  # killed and reaped
-    assert not Path(f"{data_file}.precombine.{os.getpid()}.0").exists()
+    assert started[0].poll() == -signal.SIGKILL  # the one that hangs, killed and reaped
+    # Only the other's output is left, its inputs combined into it
+    assert sorted(_outputs(tmp_path)) == [1]
+    assert not any(Path(f).exists() for f in files[1::2])
     assert _lines(tmp_path, source) == {1, 2, 3, 4}
 
 
-def test_a_leftover_output_stays_for_pytest_cov(tmp_path: Path) -> None:
+def test_an_earlier_runs_output_loses_no_data(tmp_path: Path) -> None:
     data_file, source, files = _data_files(tmp_path, 6)
-    leftover = CoverageData(f"{data_file}.precombine.0")  # from an interrupted run
+    earlier = f"{data_file}.precombine.0123abcd.0"  # from an interrupted run
+    leftover = CoverageData(earlier)
     leftover.add_lines({source: [99]})
     leftover.write()
 
-    _load().precombine(data_file, "", [f"{data_file}.precombine.0", *files], 2)
+    _load().precombine(data_file, "", [earlier, *files], 2)
 
     assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6, 99}
 
 
 def test_a_failed_process_loses_no_other_process_data(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: list[subprocess.Popen[str]],
 ) -> None:
     data_file, source, files = _data_files(tmp_path, 12)
     plugin = _load()
@@ -146,13 +176,32 @@ def test_a_failed_process_loses_no_other_process_data(
 
     def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
         # Each process ends before the next starts; process 1 fails, writing nothing
-        if args[3].endswith(".precombine.1"):
+        if _number(args[3]) == 1:
             args = [sys.executable, "-c", "raise SystemExit(1)"]
-        proc = real(args, **kwargs)
-        proc.wait(timeout=60)
-        return proc
+        started.append(real(args, **kwargs))
+        started[-1].wait(timeout=60)
+        return started[-1]
 
     monkeypatch.setattr(plugin.subprocess, "Popen", popen)
     plugin.precombine(data_file, "", files, 12)
 
+    assert [proc.returncode for proc in started].count(1) == 1  # the one that fails
     assert _lines(tmp_path, source) == set(range(1, 13))
+
+
+@pytest.mark.parametrize("no_cov", [True, False])
+def test_a_missing_controller_is_reported_unless_coverage_is_off(no_cov: bool) -> None:
+    cov = SimpleNamespace(cov_controller=None)  # as pytest-cov leaves it under --no-cov
+    option = SimpleNamespace(cov_source=["appinfra"], no_cov=no_cov)
+    config = SimpleNamespace(
+        pluginmanager=SimpleNamespace(getplugin=lambda name: cov),
+        option=option,
+        getoption=lambda name, default=None: getattr(option, name, default),
+    )
+    session = SimpleNamespace(config=config)
+
+    if no_cov:
+        _load()._precombine_run(session)
+    else:
+        with pytest.raises(RuntimeError, match="controller not found"):
+            _load()._precombine_run(session)

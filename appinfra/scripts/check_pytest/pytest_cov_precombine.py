@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -94,8 +95,10 @@ def _start(
 
 def _combined(proc: subprocess.Popen[str], deadline: float) -> list[str] | None:
     """The files *proc* combined; None if it failed or outlived *deadline* (then killed)."""
+    # An exited child's output is all there: communicate() would raise once past the deadline
+    left = None if proc.poll() is not None else max(0.0, deadline - time.monotonic())
     try:
-        out = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))[0]
+        out = proc.communicate(timeout=left)[0]
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
@@ -104,11 +107,11 @@ def _combined(proc: subprocess.Popen[str], deadline: float) -> list[str] | None:
 
 
 def precombine(data_file: str, config_file: str, files: list[str], count: int) -> None:
-    """Combine files in count processes, each into ``data_file.precombine.<pid>.N``."""
-    # An earlier run's output stays for pytest-cov; the pid keeps this run's from its names
-    files = [f for f in files if f".{_SUFFIX}." not in os.path.basename(f)]
+    """Combine files in count processes, each into ``data_file.precombine.<run>.N``."""
     shares = [files[i::count] for i in range(count)]
-    outputs = [f"{data_file}.{_SUFFIX}.{os.getpid()}.{i}" for i in range(count)]
+    # Per run, so no output is named as an earlier run's, which is only another input here
+    run = secrets.token_hex(4)
+    outputs = [f"{data_file}.{_SUFFIX}.{run}.{i}" for i in range(count)]
     procs = _start(outputs, shares, config_file)
     deadline = time.monotonic() + _TIMEOUT_S
     for proc, output in zip(procs, outputs, strict=True):
