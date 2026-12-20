@@ -60,6 +60,7 @@ _CHECK_SH_TESTS = [
     "e2e/check_sh",
     "integration/test_check_pytest_exit_warnings.py",
     "integration/test_check_pytest_hang.py",
+    "integration/test_check_pytest_profile.py",
     "integration/test_check_suites.py",
     "integration/test_suite_health.py",
     "integration/test_suite_behavior.py",
@@ -67,6 +68,7 @@ _CHECK_SH_TESTS = [
     "unit/test_suite_health_leaks.py",
     "unit/test_suite_behavior.py",
     "unit/test_check_warnings.py",
+    "unit/test_profile_report.py",
 ]
 collect_ignore = (
     [] if os.environ.get("APPINFRA_TEST_CHECK_SH") == "1" else _CHECK_SH_TESTS

@@ -200,14 +200,17 @@ if ! [[ "$HANG_DUMP_SECONDS" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 export APPINFRA_PYTEST_HANG_DUMP_SECONDS="$HANG_DUMP_SECONDS"
-# Prefix and flags for the pytest commands: check_pytest/pytest_hang.py (above) and
+# Prefix and flags for the pytest commands: check_pytest/pytest_hang.py (above),
 # check_pytest/pytest_exit_warnings.py, which makes warnings raised at interpreter exit print
-# (see check_warnings). The plugins are files of their own next to this script, not part of the
-# appinfra package: -p imports a plugin before pytest-cov starts, and importing anything under
-# appinfra that early would leave the package's module-level lines unmeasured. Their directory
-# holds only the plugins, so nothing else becomes importable in the tests.
+# (see check_warnings), and check_pytest/pytest_gc_freeze.py, which keeps the collected tests
+# out of the garbage collector's reach, except in the performance run (_pytest_cmd_for asks
+# appinfra_check_pytest_plugins in _settings.sh per suite). The plugins are files of their own
+# next to this script, not part of the appinfra package: -p imports a plugin before pytest-cov
+# starts, and importing anything under appinfra that early would leave the package's
+# module-level lines unmeasured. Their directory holds only the plugins, so nothing else becomes
+# importable in the tests.
 PYTEST_PLUGIN_PATH="PYTHONPATH=$(printf '%q' "${SCRIPT_DIR}/check_pytest${PYTHONPATH:+:${PYTHONPATH}}") "
-PYTEST_PLUGINS="-p pytest_hang -p pytest_exit_warnings"
+PYTEST_PLUGINS="$(appinfra_check_pytest_plugins)"
 
 # How a warning in a passing check ends, whichever check printed it (tests, examples, a tool's
 # own "warning:" line): strict when the project's pytest filterwarnings has a bare "error" (every
@@ -481,7 +484,7 @@ _pytest_cmd_for() {
             ;;
     esac
     if [ "$found" = true ]; then
-        echo "${PYTEST_PLUGIN_PATH}${health_env}_APPINFRA_CHECK_PYTEST_SUITE=$suite ${PYTHON} -m pytest $path -m $marker ${PYTEST_PLUGINS} $flags"
+        echo "${PYTEST_PLUGIN_PATH}${health_env}_APPINFRA_CHECK_PYTEST_SUITE=$suite ${PYTHON} -m pytest $path -m $marker $(appinfra_check_pytest_plugins "$suite") $flags"
     else
         echo "(exit 5)"
     fi

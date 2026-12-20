@@ -111,6 +111,17 @@ appinfra_pytest_args() {
     printf '%s' "${!name-}"
 }
 
+# appinfra_check_pytest_plugins [SUITE]: prints the -p options that load check_pytest/'s plugins
+# into make check's pytest run of SUITE (check.sh's suite names: cov, unit, perf, ...); make
+# test.profile (test_profile.sh) loads the same ones. The performance run does without
+# pytest_gc_freeze: it collects few tests, its conftest freezes around each one, and its
+# measurements are the ones a changed heap would disturb.
+appinfra_check_pytest_plugins() {
+    local plugins="-p pytest_hang -p pytest_exit_warnings"
+    [ "${1:-}" = perf ] || plugins+=" -p pytest_gc_freeze"
+    printf '%s' "$plugins"
+}
+
 # appinfra_has_test_files DIR: succeeds when DIR holds a .py file other than
 # __init__.py and conftest.py, at any depth. Any such file counts, whatever the
 # project's python_files: a wrongly counted directory costs a pytest run, a

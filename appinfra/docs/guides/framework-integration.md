@@ -247,7 +247,11 @@ how often it repeated:
   Python's default filters ResourceWarning and DeprecationWarning would not print at all; in a
   test check they do, from the main process and every pytest-xdist worker. A resource still
   open at exit (a file, socket or database connection held by a module global or a cache) shows
-  up here. Python 3.14 drops a warning that a finalizer raises late in shutdown.
+  up here. Python 3.14 drops a warning that a finalizer raises late in shutdown. Test checks
+  other than the performance tests freeze the objects pytest collected
+  (`check_pytest/pytest_gc_freeze.py`), so the garbage collector no longer walks them; one of
+  those objects kept alive only by a reference cycle is not finalized at exit, and gives no
+  warning.
 - **Examples:** a warning in a passing example's stderr; examples run with every warning shown,
   except those the project's pytest `filterwarnings` ignores (its plain-text `ignore:` entries
   without a comma).
@@ -271,6 +275,27 @@ PYTHONPATH=<appinfra scripts>/check_pytest python -m pytest tests/ -p pytest_exi
 
 Interrupting `make check` (Ctrl-C, `TERM`, a closed terminal), or a fail-fast stop, kills every
 process it started at once: pytest and its workers, the tools and the examples runner.
+
+### Profiling the test run
+
+`make test.profile` runs the tests `make check` runs, but for the performance tests, one pytest
+run after another, and reports where each run's wall-clock time went, in seconds from launch.
+First comes `make check`'s coverage run, built from the same settings (markers, workers,
+plugins, coverage tracer, `APPINFRA_PYTEST_ARGS`), then each suite its markers leave out, on
+`APPINFRA_PYTEST_CHECK_WORKERS`; with the coverage threshold at 0, every suite. Each report has:
+
+- **Phases:** start-up, workers starting and collecting, the tests, then what follows the last
+  test up to the process exit: coverage combining its data and reporting, the workers exiting,
+  pytest's summary.
+- **Busy workers:** how many tests ran at once, per second (longer intervals for a long run).
+- **Holding up the finish:** the tests still running once at most half the workers were busy,
+  the last to end first.
+- **Longest tests** and **modules by total test time**, the worst first.
+
+The rows of each list are numbered. In a terminal the report is in color and each node id is
+shortened from the start to fit the width; into a file or a pipe it is plain text with every
+node id whole. Each run's pytest output and recorded events (`events.jsonl`, one JSON object per
+line) are kept in `.build/profile/<run>/`.
 
 ## Handling Empty Test Directories
 
