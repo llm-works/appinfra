@@ -88,6 +88,25 @@ def test_a_file_it_cannot_read_stays_for_pytest_cov(tmp_path: Path) -> None:
     assert _lines(tmp_path, source) == {1, 2, 3}
 
 
+def test_a_file_the_combine_skips_stays_for_pytest_cov(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_file, source, files = _data_files(tmp_path, 3)
+    junk = Path(f"{data_file}.proc3")
+    junk.write_bytes(b"not coverage data")
+    plugin = _load()
+    # Readable when checked, not when combined: a file that changed in between
+    monkeypatch.setattr(
+        plugin, "_COMBINE", plugin._COMBINE.replace("if readable(path)", "")
+    )
+
+    plugin.precombine(data_file, "", [*files, str(junk)], 2)
+
+    assert junk.exists()
+    junk.unlink()
+    assert _lines(tmp_path, source) == {1, 2, 3}
+
+
 def test_a_process_that_cannot_start_leaves_every_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -188,6 +207,32 @@ def test_a_failed_process_loses_no_other_process_data(
 
     assert [proc.returncode for proc in started].count(1) == 1  # the one that fails
     assert _lines(tmp_path, source) == set(range(1, 13))
+
+
+def test_the_controllers_own_file_stays_for_pytest_cov(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_file, source, files = _data_files(tmp_path, 6)
+    # Flushed during the run, as test contexts do without xdist, and still open
+    own = CoverageData(f"{data_file}.host.pid1.Xownx")
+    own.add_lines({source: [99]})
+    own.write()
+    cov = SimpleNamespace(
+        config=SimpleNamespace(data_file=data_file, config_file=""), _data=own
+    )
+    plugin = _load()
+    monkeypatch.setattr(plugin, "_FILES_PER_PROCESS", 1)
+    monkeypatch.setattr(plugin.os, "cpu_count", lambda: 4)  # two processes, anywhere
+    controller = SimpleNamespace(cov_controller=SimpleNamespace(cov=cov))
+    config = SimpleNamespace(
+        pluginmanager=SimpleNamespace(getplugin=lambda name: controller)
+    )
+
+    plugin._precombine_run(SimpleNamespace(config=config))
+
+    assert sorted(_outputs(tmp_path)) == [0, 1]  # the six were combined
+    assert Path(own.data_filename()).exists()
+    assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6, 99}
 
 
 @pytest.mark.parametrize("no_cov", [True, False])

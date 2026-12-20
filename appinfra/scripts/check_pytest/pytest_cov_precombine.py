@@ -34,8 +34,8 @@ _TIMEOUT_S = 60.0
 # Combines the files it can read and prints them once saved: only those are deleted, and
 # only then. keep: coverage would delete each as it reads it, before the save.
 _COMBINE = """\
-import os, sys, coverage
-from coverage.exceptions import CoverageException
+import os, sys, warnings, coverage
+from coverage.exceptions import CoverageException, CoverageWarning
 
 def readable(path):
     if not os.path.isfile(path):  # combine() would raise for it
@@ -49,7 +49,11 @@ def readable(path):
 good = [path for path in sys.argv[3:] if readable(path)]
 if good:
     cov = coverage.Coverage(data_file=sys.argv[1], config_file=sys.argv[2] or True)
-    cov.combine(data_paths=good, keep=True)
+    # A file it cannot read after all, it skips with a warning: then fail, so the
+    # parent keeps every file of this share
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CoverageWarning)
+        cov.combine(data_paths=good, keep=True)
     cov.save()
 print("\\n".join(good))
 """
@@ -135,7 +139,15 @@ def _precombine_run(session: pytest.Session) -> None:
     config = controller.cov.config
     data_file = os.path.abspath(config.data_file)
     pattern = glob.escape(data_file) + ".*"
-    files = sorted(f for f in glob.glob(pattern) if not f.endswith("-journal"))
+    # The controller's own, if flushed (test contexts without xdist), is still open: not
+    # get_data(), which would flush and finish it before pytest-cov does
+    own = controller.cov._data
+    own_file = os.path.abspath(own.data_filename()) if own is not None else None
+    files = sorted(
+        f
+        for f in glob.glob(pattern)
+        if not f.endswith("-journal") and os.path.abspath(f) != own_file
+    )
     # Half the CPUs, the coverage run's default share
     cpus = max(1, (os.cpu_count() or 1) // 2)
     count = min(cpus, _MAX_PROCESSES, len(files) // _FILES_PER_PROCESS)
