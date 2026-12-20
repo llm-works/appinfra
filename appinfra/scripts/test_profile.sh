@@ -57,14 +57,7 @@ profile() {
     echo
 }
 
-# The suites the coverage run takes in: all for no markers, those named in "a or b", else none
-covered=""
-if awk "BEGIN {exit !($COVERAGE_TARGET > 0)}"; then
-    case "$MARKERS" in
-        "") covered="unit integration e2e security" ;;
-        *) [[ "$MARKERS" =~ ^[a-z0-9_]+( or [a-z0-9_]+)*$ ]] && covered="${MARKERS// or / }" ;;
-    esac
-fi
+covered="$(appinfra_folded_suites "$COVERAGE_TARGET" "$MARKERS")"
 
 top=("$@")
 cd "$PROJECT_ROOT"

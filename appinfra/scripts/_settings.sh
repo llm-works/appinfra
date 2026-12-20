@@ -122,6 +122,28 @@ appinfra_check_pytest_plugins() {
     printf '%s' "$plugins"
 }
 
+# appinfra_folded_suites THRESHOLD MARKERS: prints the standalone suites (unit integration e2e
+# security) that make check's coverage run, with marker expression MARKERS, takes in, so that
+# they need no run of their own:
+#   ""            → coverage runs all tests → every standalone suite
+#   "<name>"      → that suite, if it is a standalone one
+#   "<a> or <b>…" → each named standalone suite
+# Anything else (`and`, `not`, parens, unknown names) → none. Performance is never folded: it
+# runs alone for accurate timing. None either when THRESHOLD is 0: coverage does not run, and a
+# suite folded into it would not run at all.
+appinfra_folded_suites() {
+    local markers="$2" standalone="unit integration e2e security" folded="" m
+    awk "BEGIN {exit !($1 > 0)}" 2>/dev/null || return 0
+    if [ -z "$markers" ]; then
+        printf '%s' "$standalone"
+    elif [[ "$markers" =~ ^[a-z0-9_]+([[:space:]]+or[[:space:]]+[a-z0-9_]+)*$ ]]; then
+        for m in $(echo "$markers" | sed -E 's/[[:space:]]+or[[:space:]]+/ /g'); do
+            case " $standalone " in *" $m "*) folded="${folded:+$folded }$m" ;; esac
+        done
+        printf '%s' "$folded"
+    fi
+}
+
 # appinfra_has_test_files DIR: succeeds when DIR holds a .py file other than
 # __init__.py and conftest.py, at any depth. Any such file counts, whatever the
 # project's python_files: a wrongly counted directory costs a pytest run, a

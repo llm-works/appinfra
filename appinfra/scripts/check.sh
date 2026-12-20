@@ -109,36 +109,11 @@ COVERAGE_WORKERS="$(appinfra_setting APPINFRA_PYTEST_COVERAGE_WORKERS 0.5 share)
 PYTEST_PARALLEL="${PYTEST_PARALLEL:--n $(appinfra_worker_count "$CHECK_WORKERS" "$NPROC") --dist=worksteal}"
 PYTEST_PARALLEL_COVERAGE="${PYTEST_PARALLEL_COVERAGE:--n $(appinfra_worker_count "$COVERAGE_WORKERS" "$NPROC") --dist=worksteal}"
 
-# Coverage's marker expression can subsume standalone test suites. When
-# check.sh runs both a standalone suite and coverage over the same marker
-# set, both execute the same work with only a fraction of the effective
-# parallelism. Parse the marker expression so we can drop the redundant
-# standalone lines.
-#
-# Recognizes:
-#   ""            → coverage runs all tests → fold every standalone suite
-#   "<name>"      → fold that suite if it's in the standalone set
-#   "<a> or <b>…" → fold each named suite in the standalone set
-# Anything else (`and`, `not`, parens, unknown names) → no folding.
-# Performance is never folded — perf runs isolated for accurate timing.
-#
-# Only fold when coverage will actually run. When COVERAGE_TARGET is 0
-# (coverage disabled per-project), folding a suite would drop it without
-# anywhere to fold it INTO — the standalone line vanishes and no tests
-# from that marker execute at all.
-FOLDED_MARKERS=""
-_STANDALONE_MARKERS="unit integration e2e security"
-if awk "BEGIN {exit !($COVERAGE_TARGET > 0)}" 2>/dev/null; then
-    if [ -z "$COVERAGE_MARKERS" ]; then
-        FOLDED_MARKERS="$_STANDALONE_MARKERS"
-    elif [[ "$COVERAGE_MARKERS" =~ ^[a-z0-9_]+([[:space:]]+or[[:space:]]+[a-z0-9_]+)*$ ]]; then
-        for _m in $(echo "$COVERAGE_MARKERS" | sed -E 's/[[:space:]]+or[[:space:]]+/ /g'); do
-            case " $_STANDALONE_MARKERS " in
-                *" $_m "*) FOLDED_MARKERS="${FOLDED_MARKERS:+$FOLDED_MARKERS }$_m" ;;
-            esac
-        done
-    fi
-fi
+# Coverage's marker expression can subsume standalone test suites. When check.sh runs both a
+# standalone suite and coverage over the same marker set, both execute the same work with only a
+# fraction of the effective parallelism, so the suites coverage takes in
+# (appinfra_folded_suites in _settings.sh) get no standalone line.
+FOLDED_MARKERS="$(appinfra_folded_suites "$COVERAGE_TARGET" "$COVERAGE_MARKERS")"
 
 # Coverage subcheck's display label: fold-prefixed. E.g. FOLDED_MARKERS
 # = "unit integration" → "Unit & Integration & Coverage"; empty → just
