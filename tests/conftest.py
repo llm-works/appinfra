@@ -58,6 +58,7 @@ pytest_plugins = [
 # itself, or pytest in a subprocess. Set it locally after a change to check.sh or that tooling.
 _CHECK_SH_TESTS = [
     "e2e/check_sh",
+    "integration/test_check_pytest_cov_precombine.py",
     "integration/test_check_pytest_exit_warnings.py",
     "integration/test_check_pytest_hang.py",
     "integration/test_check_pytest_profile.py",
