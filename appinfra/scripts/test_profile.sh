@@ -9,9 +9,9 @@
 #
 # First the coverage run, built as check.sh builds it, from the same settings: markers
 # (APPINFRA_PYTEST_COVERAGE_MARKERS), workers (APPINFRA_PYTEST_COVERAGE_WORKERS), plugins,
-# coverage tracer and APPINFRA_PYTEST_ARGS. Then each suite those markers leave out (all of them
-# with the coverage threshold at 0), on APPINFRA_PYTEST_CHECK_WORKERS. make check runs these side
-# by side; here each has the machine to itself.
+# coverage tracer, test-health reports and APPINFRA_PYTEST_ARGS. Then each suite those markers
+# leave out (all of them with the coverage threshold at 0), on APPINFRA_PYTEST_CHECK_WORKERS. make
+# check runs these side by side; here each has the machine to itself.
 #
 # Usage: test_profile.sh [--top N]   (run via make test.profile, which exports the settings)
 
@@ -41,28 +41,27 @@ HEALTH="$(printf '%s' "${APPINFRA_DEV_TEST_HEALTH:-false}" | tr '[:upper:]' '[:l
 export PYTHONPATH="${SCRIPT_DIR}/check_pytest${PYTHONPATH:+:${PYTHONPATH}}"
 export APPINFRA_PYTEST_HANG_DUMP_SECONDS="${APPINFRA_PYTEST_HANG_DUMP_SECONDS:-120}"
 
-read -ra plugins <<< "$(appinfra_check_pytest_plugins)"
-read -ra extra <<< "$PYTEST_ARGS"
+PLUGINS="$(appinfra_check_pytest_plugins)"
 status=0
 
-# profile TITLE NAME SUITE SHARE ENV... -- PYTEST_ARGS...: one profiled pytest run, its files in
-# PROFILE_DIR/NAME. ${a[@]+...}: an empty array is an unbound variable to set -u in bash 3.2
+# profile TITLE NAME SUITE SHARE ENV ARGS: one profiled pytest run, its files in PROFILE_DIR/NAME;
+# ENV (assignments) and ARGS (pytest's) are shell text. The command is evaluated as check.sh
+# evaluates its own, so PYTHON and APPINFRA_PYTEST_ARGS may hold a ~ path, arguments or quotes.
+# Exit 5, no tests selected, is no failure, as in make check. ${a[@]+...}: an empty array is an
+# unbound variable to set -u in bash 3.2
 profile() {
-    local title="$1" name="$2" suite="$3" share="$4" cmd=(env "_APPINFRA_CHECK_PYTEST_SUITE=$3")
-    shift 4
-    while [ "$1" != -- ]; do cmd+=("$1"); shift; done
-    shift
+    local name="$2" env="$5" rc=0
     case " $HEALTH_TARGETS " in
         *" test.$name "*)
             [ "$HEALTH" = false ] ||
-                cmd+=("_APPINFRA_CHECK_SUITE_HEALTH_DIR=${PROFILE_DIR}/${name}/suite-health")
+                env+="_APPINFRA_CHECK_SUITE_HEALTH_DIR=$(printf '%q' "${PROFILE_DIR}/${name}/suite-health") "
             ;;
     esac
-    cmd+=("$PYTHON" -m pytest "$@" "${plugins[@]}" -p pytest_profile -q -rEfs)
-    cmd+=(-n "$(appinfra_worker_count "$share" "$NPROC")" --dist=worksteal)
-    cmd+=(${extra[@]+"${extra[@]}"})
-    "$PYTHON" "${SCRIPT_DIR}/profile_report.py" --dir "${PROFILE_DIR}/${name}" \
-        --title "$title" ${top[@]+"${top[@]}"} -- "${cmd[@]}" || status=$?
+    eval "${PYTHON} $(printf '%q ' "${SCRIPT_DIR}/profile_report.py" --dir "${PROFILE_DIR}/${name}" \
+        --title "$1" ${top[@]+"${top[@]}"}) -- env ${env}_APPINFRA_CHECK_PYTEST_SUITE=$3 \
+        ${PYTHON} -m pytest $6 ${PLUGINS} -p pytest_profile -q -rEfs \
+        -n $(appinfra_worker_count "$4" "$NPROC") --dist=worksteal ${PYTEST_ARGS}" || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ] || status=$rc
     echo
 }
 
@@ -78,20 +77,20 @@ echo "*" > "${PROFILE_DIR}/.gitignore"
 if awk "BEGIN {exit !($COVERAGE_TARGET > 0)}"; then
     # The coverage settings go on the command, as check.sh passes them: the coverage data file
     # and, where sys.monitoring can measure the run, COVERAGE_CORE=sysmon (coverage_core.py)
-    cov_env=("COVERAGE_FILE=${PROFILE_DIR}/coverage/data")
-    core="$("$PYTHON" "${SCRIPT_DIR}/coverage_core.py" 2>/dev/null)" || core=""
-    [ -z "$core" ] || cov_env+=("$core")
-    markers=()
-    [ -z "$MARKERS" ] || markers=(-m "$MARKERS")
+    core="$(eval "${PYTHON} $(printf '%q' "${SCRIPT_DIR}/coverage_core.py")" 2>/dev/null)" || core=""
+    markers=""
+    [ -z "$MARKERS" ] || markers="-m $(printf '%q' "$MARKERS")"
     profile "Coverage: ${MARKERS:-every suite}" coverage cov "$COVERAGE_WORKERS" \
-        "${cov_env[@]}" -- tests/ ${markers[@]+"${markers[@]}"} \
-        "--cov=${PKG_NAME}" --cov-report=term
+        "${core:+$core }COVERAGE_FILE=$(printf '%q' "${PROFILE_DIR}/coverage/data") " \
+        "tests/ ${markers} --cov=${PKG_NAME} --cov-report=term"
 fi
 
 found=" $(appinfra_suite_markers | tr '\n' ' ') "
 for suite in unit integration e2e security; do
     case " $covered " in *" $suite "*) continue ;; esac
     path="$(appinfra_suite_path "$suite" "$BOUND_SUITES" "$found")" || continue
-    profile "Suite: ${suite}" "$suite" "$suite" "$CHECK_WORKERS" -- "$path" -m "$suite"
+    # check.sh's name for the suite's run (its _standalone_suite calls): pg test schemas use it
+    case "$suite" in integration) id=integ ;; security) id=sec ;; *) id="$suite" ;; esac
+    profile "Suite: ${suite}" "$suite" "$id" "$CHECK_WORKERS" "" "$path -m $suite"
 done
 exit "$status"

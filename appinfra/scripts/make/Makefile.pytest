@@ -250,8 +250,8 @@ test.coverage.rank:: ## shows files ranked by missed lines (descending)
 export APPINFRA_DEV_PKG_NAME APPINFRA_DEV_PROJECT_ROOT APPINFRA_PYTEST_ARGS
 export APPINFRA_PYTEST_COVERAGE_MARKERS APPINFRA_PYTEST_COVERAGE_THRESHOLD
 export APPINFRA_PYTEST_COVERAGE_WORKERS APPINFRA_PYTEST_CHECK_WORKERS
-export APPINFRA_PYTEST_HANG_DUMP_SECONDS APPINFRA_DEV_TEST_HEALTH
+export APPINFRA_PYTEST_HANG_DUMP_SECONDS APPINFRA_DEV_TEST_HEALTH PYTHON
 
 test.profile:: ## profiles make check's tests but performance, run by run: phases, busy workers, slowest tests and modules
-	@PYTHON=$(PYTHON) bash $(APPINFRA_SCRIPTS)/test_profile.sh
+	@bash $(APPINFRA_SCRIPTS)/test_profile.sh
 .PHONY: test.profile

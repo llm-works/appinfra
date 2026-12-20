@@ -281,8 +281,9 @@ process it started at once: pytest and its workers, the tools and the examples r
 `make test.profile` runs the tests `make check` runs, but for the performance tests, one pytest
 run after another, and reports where each run's wall-clock time went, in seconds from launch.
 First comes `make check`'s coverage run, built from the same settings (markers, workers,
-plugins, coverage tracer, `APPINFRA_PYTEST_ARGS`), then each suite its markers leave out, on
-`APPINFRA_PYTEST_CHECK_WORKERS`; with the coverage threshold at 0, every suite. Each report has:
+plugins, coverage tracer, test-health reports, `APPINFRA_PYTEST_ARGS`), then each suite its
+markers leave out, on `APPINFRA_PYTEST_CHECK_WORKERS`; with the coverage threshold at 0, every
+suite. Each report has:
 
 - **Phases:** start-up, workers starting and collecting, the tests, then what follows the last
   test up to the process exit: coverage combining its data and reporting, the workers exiting,
