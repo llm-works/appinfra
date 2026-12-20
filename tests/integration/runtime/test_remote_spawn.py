@@ -77,6 +77,16 @@ def rt() -> Iterator[Runtime]:
 
 
 @pytest.fixture
+def rt_gives_up_at_once() -> Iterator[Runtime]:
+    """The rt fixture's runtime with no kill_timeout, for a kill that is never obeyed."""
+    config = local_config(kill_timeout=0)
+    with Runtime(
+        quiet_lg(), config, spawner=lambda rt: Scheduler(rt, ONE_WORKER)
+    ) as runtime:
+        yield runtime
+
+
+@pytest.fixture
 def worker(rt: Runtime) -> int:
     """The pid of the spawner's one worker."""
     assert rt.spawner is not None
@@ -926,13 +936,13 @@ class TestFromAProcessTask:
 
     @pytest.mark.parametrize(("kill", "outcome"), [(False, True), (True, "lost")])
     def test_a_stop_right_after_the_spawn_reaches_it(
-        self, rt: Runtime, kill: bool, outcome: object
+        self, rt_gives_up_at_once: Runtime, kill: bool, outcome: object
     ) -> None:
         """Its Task ends as it does, not before: with what it returned once
         told to stop, or lost if its kill did not end it."""
         up: Chan[None] = Chan(None)
         gate: Chan[None] = Chan(None)
-        t = rt.spawn(
+        t = rt_gives_up_at_once.spawn(
             stops_a_remote_task_at_once, up, gate, kill, target=Target.ISOLATED
         )
         try:
@@ -1358,13 +1368,9 @@ class TestALostRemoteTask:
     """A remote task still running after its kill: lost, as a local one is."""
 
     @pytest.fixture
-    def rt(self) -> Iterator[Runtime]:
-        """The module's runtime with no kill_timeout: the kills here are never obeyed."""
-        config = local_config(kill_timeout=0)
-        with Runtime(
-            quiet_lg(), config, spawner=lambda rt: Scheduler(rt, ONE_WORKER)
-        ) as runtime:
-            yield runtime
+    def rt(self, rt_gives_up_at_once: Runtime) -> Runtime:
+        """The kills here are never obeyed."""
+        return rt_gives_up_at_once
 
     def test_its_task_is_lost(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)
