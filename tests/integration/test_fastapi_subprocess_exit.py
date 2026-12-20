@@ -26,6 +26,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from multiprocessing.synchronize import Event as EventType
 from pathlib import Path
 from typing import Any
 
@@ -94,7 +95,7 @@ def _wait_ready(port: int) -> None:
 
 
 def _start_pending_request(
-    port: int, reached: Callable[[], object]
+    port: int, reached: Callable[[], bool]
 ) -> tuple[threading.Thread, dict[str, Any]]:
     """GET /wait in a thread; the result dict gets the outcome and its time.
 
@@ -160,7 +161,9 @@ def _port_bindable(port: int) -> bool:
     return True
 
 
-def _run_parent(started_q: mp.Queue[tuple[int | None, int]], waiting: Any) -> None:
+def _run_parent(
+    started_q: mp.Queue[tuple[int | None, int]], waiting: EventType
+) -> None:
     """Start the server subprocess, report its pid and port, set *waiting* once
     a request waits on IPC, then idle."""
     server = _build_server()
@@ -255,7 +258,7 @@ class TestSubprocessExit:
         try:
             _wait_ready(server.port)
             thread, result = _start_pending_request(
-                server.port, lambda: server.inbox.recv(timeout=30.0)
+                server.port, lambda: server.inbox.recv(timeout=30.0) is not None
             )
 
             started = time.monotonic()

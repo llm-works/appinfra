@@ -67,23 +67,24 @@ class Kept(logging.Handler):
         self.records.append(record)
 
 
-@pytest.fixture
-def rt() -> Iterator[Runtime]:
+def _runtime(**config: Any) -> Iterator[Runtime]:
     """A runtime with a spawner: a child's SCHED task goes to its worker."""
     with Runtime(
-        quiet_lg(), local_config(), spawner=lambda rt: Scheduler(rt, ONE_WORKER)
+        quiet_lg(), local_config(**config), spawner=lambda rt: Scheduler(rt, ONE_WORKER)
     ) as runtime:
         yield runtime
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    """The runtime of most tests here, with the default config."""
+    yield from _runtime()
 
 
 @pytest.fixture
 def rt_gives_up_at_once() -> Iterator[Runtime]:
     """The rt fixture's runtime with no kill_timeout, for a kill that is never obeyed."""
-    config = local_config(kill_timeout=0)
-    with Runtime(
-        quiet_lg(), config, spawner=lambda rt: Scheduler(rt, ONE_WORKER)
-    ) as runtime:
-        yield runtime
+    yield from _runtime(kill_timeout=0)
 
 
 @pytest.fixture
