@@ -12,11 +12,18 @@ Tests key functionality including:
 
 import argparse
 import logging
+from unittest.mock import Mock
 
 import pytest
 
-from appinfra.app.core.logging_utils import setup_logging_from_config
+from appinfra.app.core.logging_utils import (
+    _add_handlers_to_logger,
+    setup_logging_from_config,
+)
 from appinfra.dot_dict import DotDict
+from appinfra.log.config import LogConfig
+from appinfra.log.errors import LogConfigError
+from appinfra.log.handler_factory import HandlerRegistry
 
 # =============================================================================
 # Test setup_logging_from_config Basic
@@ -533,3 +540,18 @@ class TestLogJsonArg:
         handler = logger.handlers[0]
         formatter = handler.formatter
         assert "JSONFormatter" not in type(formatter).__name__
+
+
+class TestDatabaseHandlerFromConfig:
+    """A database handler's db: names an entry of dbs."""
+
+    def test_a_db_not_in_dbs_stops_setup(self):
+        """A misnamed db: is a config error, not a warning."""
+        registry = HandlerRegistry()
+        registry.add_handler_from_config(
+            {"type": "database", "table": "logs", "db": "missing"}
+        )
+        log_config = LogConfig.from_params(level="info", location=0, micros=False)
+
+        with pytest.raises(LogConfigError, match="'missing'"):
+            _add_handlers_to_logger(Mock(), registry, log_config, {})

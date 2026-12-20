@@ -10,6 +10,7 @@ to their corresponding handler configuration classes.
 
 import logging
 import sys
+from collections.abc import Mapping
 from typing import Any, cast
 
 from .builder.console import ConsoleHandlerConfig
@@ -37,6 +38,15 @@ _FILE_CLASSES = (
     RotatingFileHandlerConfigClass,
     TimedRotatingFileHandlerConfigClass,
 )
+
+# A database handler's critical_flush: section, by key, as the constructor's
+# flat arguments
+_CRITICAL_FLUSH_ARGS = {
+    "enabled": "critical_flush_enabled",
+    "trigger_fields": "critical_trigger_fields",
+    "timeout": "critical_flush_timeout",
+    "fallback_to_console": "fallback_to_console",
+}
 
 # Helper functions for HandlerRegistry.add_handler_from_config()
 
@@ -93,6 +103,17 @@ def _preserve_special_fields(
 
     if handler_type == "database" and "table" in handler_config:
         filtered_config["table"] = handler_config["table"]
+
+    # A bare 'critical_flush:', its keys commented out, is as if absent
+    section = handler_config.get("critical_flush")
+    if handler_type == "database" and section is not None:
+        if not isinstance(section, Mapping):
+            raise LogConfigError(
+                "database handler: critical_flush must be a section of its keys"
+            )
+        for key, arg in _CRITICAL_FLUSH_ARGS.items():
+            if key in section:
+                filtered_config[arg] = section[key]
 
 
 def _convert_console_stream(filtered_config: dict[str, Any]) -> None:
@@ -293,6 +314,11 @@ class HandlerFactory:
         # though their constructor signature shows 'filename'
         if handler_class in _FILE_CLASSES and "file" in config:
             valid_params.add("file")
+
+        # A database handler names its table and database 'table' and 'db';
+        # _create_database_handler() passes them on as table_name and db_interface
+        if handler_class is DatabaseHandlerConfig:
+            valid_params |= {"table", "db"}
 
         # Filter config to only include valid parameters
         return {k: v for k, v in config.items() if k in valid_params}

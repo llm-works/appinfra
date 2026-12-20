@@ -15,6 +15,7 @@ import pytest
 
 from appinfra.log.builder.database.config import DatabaseHandlerConfig
 from appinfra.log.config import LogConfig
+from appinfra.log.errors import LogConfigError
 
 
 @pytest.fixture
@@ -292,6 +293,15 @@ class TestCreateHandler:
 
         with pytest.raises(ValueError, match="requires a logger instance"):
             config.create_handler(log_config, logger=None)
+
+    def test_refuses_a_database_named_but_not_resolved(self):
+        """A db: name from config not turned into a database fails here, not
+        at the handler's first write."""
+        config = DatabaseHandlerConfig(table_name="test_logs", db_interface="main")
+        log_config = LogConfig.from_params(level="info", location=0, micros=False)
+
+        with pytest.raises(LogConfigError, match="'main'"):
+            config.create_handler(log_config, logger=Mock())
 
     def test_passes_lifecycle_manager(self, mock_db_interface):
         """Test passes lifecycle manager to handler."""

@@ -17,6 +17,7 @@ from ....runtime import (
     Chan,
     Config,
     Runtime,
+    RuntimeFailedError,
     StoppedError,
     Target,
     Task,
@@ -238,8 +239,8 @@ class Server:
                 with contextlib.suppress(StoppedError):
                     follower.join(stop=_current_stop())
                     follower.wait()
-        except BaseException:  # Ctrl-C included; a runtime of its own stops too
-            self._stop_after_failure()
+        except BaseException as e:  # Ctrl-C included; a runtime of its own stops too
+            self._stop_after_failure(e)
             raise
         self.stop()
 
@@ -295,17 +296,23 @@ class Server:
         self._stop_asked = False
         try:
             self._supervise(self._start_runtime())
-        except BaseException:  # Ctrl-C included: nothing is left running
-            self._stop_after_failure()
+        except BaseException as e:  # Ctrl-C included: nothing is left running
+            self._stop_after_failure(e)
             raise
         self._log_started()
 
-    def _stop_after_failure(self) -> None:
-        """Stop as another error propagates, logging a stop that fails."""
+    def _stop_after_failure(self, exc: BaseException) -> None:
+        """Stop as *exc* propagates, logging a stop that fails. A failed
+        runtime of its own replaces an Exception, as Runtime.__exit__ does,
+        not an interrupt."""
         try:
             self.stop()
         except TimeoutError as e:  # a child that outlived its kill
             self._lg.warning("subprocess did not stop", extra={"exception": e})
+        except RuntimeFailedError as e:
+            if isinstance(exc, Exception):
+                raise
+            self._lg.warning("server runtime failed", extra={"exception": e})
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the first run on *rt*, return once it serves, follow the runs."""
@@ -396,6 +403,9 @@ class Server:
         Raises:
             TimeoutError: If the subprocess outlived its kill; it is lost, and
                 a later stop() has none to stop.
+            RuntimeFailedError: If the runtime of the server's own has failed;
+                it is shut down all the same, and this raised in place of a
+                TimeoutError from the same call.
         """
         _refuse_on_a_loop("stop")
         if timeout < 0:

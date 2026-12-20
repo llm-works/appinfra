@@ -30,6 +30,13 @@ spawn(), Chan and Scope."""
 # A debt is never dropped while its waiter lives. A value or a call dropped
 # once no one waits for it any more says so where it is dropped.
 #
+# A fault nothing can recover from fails the runtime, as an exception ends a
+# function: nothing restarts what broke. A thread of its own, rt-io or the
+# log thread, ending unasked is one (IO.died). The runtime stops every task,
+# and spawn() and every shutdown() raise RuntimeFailedError, the thread's
+# exception its cause; its owner decides what follows. In a child, rt-io's
+# end ends the link, and the task fails in the parent.
+#
 # Shutdown runs in stages, each once the one before has gone:
 #
 #   1. tasks       the caller's timeout, then kill_timeout; a task still
@@ -71,6 +78,7 @@ from .core.uninterrupted import uninterrupted
 from .errors import (
     NotRunningError,
     ProcessExitError,
+    RuntimeFailedError,
     StoppedError,
     TaskLostError,
     WorkerNotReadyError,
@@ -115,6 +123,7 @@ __all__ = [
     "WorkerLoad",
     "NotRunningError",
     "ProcessExitError",
+    "RuntimeFailedError",
     "Spawner",
     "StoppedError",
     "Target",

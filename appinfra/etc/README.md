@@ -57,7 +57,6 @@ logging:
       type: database           # Handler type
       enabled: false          # Enable database logging
       level: warning          # Override global level - only log warnings+
-      format: json            # Format: text, json (json recommended for database logging)
       table: error_logs       # Database table name
       db: main                # Database connection to use
       batch_size: 10          # Batch size for database inserts
@@ -453,9 +452,8 @@ logging:
       type: database             # Handler type
       enabled: false             # Enable database logging
       level: warning             # Override global level - only log warnings+
-      format: json               # Format: text, json (json recommended for database logging)
-      table: error_logs          # Database table name
-      db: main                   # Database connection to use
+      table: error_logs          # Database table name, which must exist
+      db: main                   # Database connection to use: an entry of dbs
       batch_size: 10             # Batch size for database inserts
       flush_interval: 30         # Flush interval in seconds
       

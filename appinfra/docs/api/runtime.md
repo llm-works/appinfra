@@ -91,7 +91,9 @@ Whether it is a coroutine or a thread there is the function's:
 An async generator function has no result to wait for: `spawn()` raises `TypeError` for one,
 whatever the target, and a coroutine function that iterates it is spawned instead.
 
-`spawn()` raises `NotRunningError`, a `RuntimeError`, once the runtime is not running.
+`spawn()` raises `NotRunningError`, a `RuntimeError`, once the runtime is not running;
+`RuntimeFailedError`, a `NotRunningError`, once it has failed (see
+[When a thread of the runtime's dies](#when-a-thread-of-the-runtimes-dies)).
 `derive_lg` gives the task a logger of its own (see [Inside a task](#inside-a-task)); a suffix
 that is not a string raises `TypeError`, an empty one `ValueError`.
 
@@ -853,6 +855,39 @@ A pickle method only builds and restores state. If it does more:
   processes. A process task that has ended is not seen to end, a `recv()` from another process
   does not return, a stop or a kill does not reach a child, and a `kill_timeout` does not run out.
   If what it blocks on is itself delivered by the I/O thread, it never ends
+
+### When a thread of the runtime's dies
+
+The I/O thread and the log thread run the caller's code guarded: a pickle method or a log handler
+that raises an `Exception` is logged, and the thread goes on, as a log call does in one process.
+One that raises a `BaseException` past it, such as `SystemExit`, or a fault in the runtime's own
+code, ends the thread. Nothing restarts it: the runtime fails, as a function does on an exception.
+
+- every task is told to stop, from a thread of its own (`appinfra-rt-fail`), and the failure is
+  logged as an error
+- `spawn()` raises `RuntimeFailedError`, a `NotRunningError`; its `__cause__` is the exception
+  that ended the thread, and its message names the thread
+- `shutdown()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`, or
+  a `start()` that fails as it makes the spawner, raises it in place of the exception leaving,
+  most likely the failure's consequence. A `BaseException` that is not an `Exception`
+  (`KeyboardInterrupt`, `SystemExit`, `CancelledError`) goes on instead
+
+The owner decides what follows, a new runtime or the end of the program:
+
+```python
+while True:
+    try:
+        with Runtime(lg) as rt:
+            serve(rt)
+        break
+    except RuntimeFailedError as e:
+        lg.error("runtime failed", extra={"exception": e})
+```
+
+The owner learns of it at its next call into the runtime: a wait on a task ends as the task
+stops, but one on something no task ends, such as a `recv()` with no timeout from a channel no
+task closes, ends only as that happens. In a process task's child, the I/O thread's end ends the
+child's link: the task is told to stop, and fails in the parent with `ProcessExitError`.
 
 ### Deadlocks
 

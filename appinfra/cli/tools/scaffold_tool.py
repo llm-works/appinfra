@@ -82,7 +82,7 @@ class ScaffoldTool(Tool):
         parser.add_argument(
             "--with-logging-db",
             action="store_true",
-            help="Include database logging handler configuration",
+            help="Include database logging handler configuration, and the database it names",
         )
         parser.add_argument(
             "--makefile-style",
@@ -204,10 +204,12 @@ class ScaffoldTool(Tool):
                     "    database:",
                     "      type: database",
                     "      level: warning",
-                    "      table: logs",
-                    "      buffer_size: 100",
+                    "      table: logs  # must exist",
+                    "      db: main",
+                    "      batch_size: 100",
                     "      flush_interval: 5.0",
-                    "      flush_level: critical",
+                    "      critical_flush:",
+                    "        enabled: true",
                 ]
             )
 
@@ -258,7 +260,8 @@ class ScaffoldTool(Tool):
         config_lines = ["# Configuration for " + name, ""]
         config_lines.extend(self._config_logging_section(with_logging_db))
 
-        if with_db:
+        # Logging to a database needs the database its handler names
+        if with_db or with_logging_db:
             config_lines.extend(self._config_database_section(name))
         if with_server:
             config_lines.extend(self._config_server_section())

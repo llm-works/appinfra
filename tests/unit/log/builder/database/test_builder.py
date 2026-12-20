@@ -18,6 +18,7 @@ from appinfra.log.builder.database import (
     load_database_logging_config,
 )
 from appinfra.log.builder.database.config import DatabaseHandlerConfig
+from appinfra.log.errors import LogConfigError
 
 
 @pytest.fixture
@@ -265,6 +266,26 @@ class TestLoadDatabaseLoggingConfig:
         assert result["default_batch_size"] == 10
         assert result["default_flush_interval"] == 30
         assert result["critical_flush"]["enabled"] is True
+
+    def test_a_bare_critical_flush_is_as_if_absent(self):
+        """critical_flush: with its keys commented out: the defaults."""
+        handler = load_database_logging_config({}, {"critical_flush": None})
+        top = load_database_logging_config(
+            {"database_logging": {"critical_flush": None}}
+        )
+
+        assert handler["critical_flush"]["enabled"] is True
+        assert top["critical_flush"]["enabled"] is True
+
+    @pytest.mark.parametrize("value", [False, 0, "", []])
+    def test_a_critical_flush_that_is_not_a_section_is_a_config_error(self, value):
+        """critical_flush: false, as the handler factory refuses it."""
+        with pytest.raises(LogConfigError, match="database handler: critical_flush"):
+            load_database_logging_config({}, {"critical_flush": value})
+        with pytest.raises(LogConfigError, match="database_logging: critical_flush"):
+            load_database_logging_config(
+                {"database_logging": {"critical_flush": value}}
+            )
 
 
 class TestCreateDatabaseLoggerFromConfig:

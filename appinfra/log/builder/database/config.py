@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from ...config import LogConfig
+from ...errors import LogConfigError
 from ...serialize import record_traceback, sanitize_extra
 from ..interface import HandlerConfig
 
@@ -164,6 +165,11 @@ class DatabaseHandlerConfig(HandlerConfig):
         if logger is None:
             raise ValueError(
                 "DatabaseHandler requires a logger instance for error logging"
+            )
+        if isinstance(self.db_interface, str):  # a db: name nothing resolved
+            raise LogConfigError(
+                f"database handler: db '{self.db_interface}' is not resolved "
+                "to a database"
             )
         # Import here to avoid circular dependency
         from .handler import DatabaseHandler

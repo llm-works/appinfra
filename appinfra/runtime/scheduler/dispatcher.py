@@ -254,8 +254,8 @@ class Dispatcher:
         except _WorkersNeverReadyError as e:
             self._fail(e.cause, str(e))
         except _RuntimeClosingError:
-            # A worker wanted as the runtime shuts down, this task not
-            # stopped yet: the stop, which the serving carries out
+            # A worker wanted as the runtime shuts down or fails, this task
+            # not stopped yet: the stop, which the serving carries out
             pass
         except Exception as e:  # The scheduler cannot go on: its jobs fail with it
             self._fail(e, "scheduler failed")

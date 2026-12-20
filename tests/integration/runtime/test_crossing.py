@@ -12,6 +12,7 @@ import socket
 import struct
 import threading
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -53,7 +54,7 @@ def test_the_log_ends_after_the_records_however_long_they_take() -> None:
     lg = quiet_lg()
     slow = SlowFirst()
     lg.addHandler(slow)
-    relay = ThreadRelay(lg)
+    relay = ThreadRelay(lg, MagicMock())
     seen: list[list[str]] = []
     done = threading.Event()
     try:
@@ -85,7 +86,7 @@ def test_the_log_socket_buffers_what_was_asked() -> None:
     Only the sender's bounds a Unix socket: macOS may keep the receiver's
     default, below what was asked."""
     lg = quiet_lg()
-    relay = ThreadRelay(lg)
+    relay = ThreadRelay(lg, MagicMock())
     with running_io() as io:
         crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER, own_peers(io), PEER)
         sent = crossing.linked.log.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
@@ -102,7 +103,7 @@ def test_the_log_socket_buffers_what_was_asked() -> None:
 def test_a_crossing_closed_unwatched_closes_its_log_socket() -> None:
     """A child that never started: both ends of the log socket go."""
     lg = quiet_lg()
-    relay = ThreadRelay(lg)
+    relay = ThreadRelay(lg, MagicMock())
     with running_io() as io:
         crossing = Crossing(lg, io, relay, NO_CONTROLS, LOG_BUFFER, own_peers(io), PEER)
         child_end = crossing.linked.log

@@ -33,7 +33,7 @@ from ..chan.peers import Peers
 from ..chan.stop import StopSignal
 from ..chan.waiter import check_off_io, on_io
 from ..config import DEFAULT_CONFIG, Config
-from ..errors import NotRunningError
+from ..errors import NotRunningError, RuntimeFailedError
 from ..scope import Scope
 from .args import _task_target
 from .base import _Runtime
@@ -115,14 +115,16 @@ class Runtime(_Runtime):
                 ``async with`` starts it.
             TypeError: If the spawner function made anything but a Scheduler.
             ValueError: If it made one of another runtime.
+            RuntimeFailedError: If the runtime failed meanwhile; it replaces
+                the error, not an interrupt.
         """
         if self._make_spawner is not None:
             _check_may_roll_back()
         self._start()
         try:
             self._set_spawner()
-        except BaseException:
-            self.shutdown()
+        except BaseException as e:
+            self._shutdown_after(e)
             raise
 
     def _start(self) -> None:
@@ -132,6 +134,8 @@ class Runtime(_Runtime):
             raise RuntimeError("runtime was started already")
         io = IO(self._lg)
         io.start()
+        if not io.at_end(functools.partial(self._io_ended, io)):
+            self._io_ended(io)  # ended already
         self._io = io
         self._peers = Peers(self._lg, io, MAIN)
         self._handles = Handles(self._lg, io, self._end_hook, self._lose)
@@ -210,6 +214,10 @@ class Runtime(_Runtime):
             return None
         if self._make_spawner is None:
             raise sched_refused()
+        with self._lock:
+            # Failed: its spawner would refuse with an error of its own
+            if self._failure is not None:
+                raise self._not_running()
         spawner = self._spawner
         if spawner is not None:
             return spawner
@@ -219,7 +227,8 @@ class Runtime(_Runtime):
                 "spawn with Target.LOCAL or ISOLATED"
             )
         # Not started, or shut down as making it failed
-        raise NotRunningError("runtime is not running")
+        with self._lock:
+            raise self._not_running()
 
     def _task_for(
         self,
@@ -398,6 +407,11 @@ class Runtime(_Runtime):
         running."""
         return self._io is None or self._io.stop(timeout)
 
+    def _io_ended(self, io: IO) -> None:
+        """rt-io, as it ends: fail the runtime if it died."""
+        if io.died is not None:
+            self._fail(io.name, io.died)
+
     def __enter__(self) -> Runtime:
         """Start the runtime."""
         self.start()
@@ -410,15 +424,15 @@ class Runtime(_Runtime):
         tb: TracebackType | None,
     ) -> None:
         """Shut the runtime down."""
-        self.shutdown()
+        self._shutdown_after(exc)
 
     async def __aenter__(self) -> Runtime:
         """Start the runtime; the event loop runs while one that fails is shut down."""
         self._start()
         try:
             self._set_spawner()
-        except BaseException:
-            await self.ashutdown()
+        except BaseException as e:
+            await self._ashutdown_after(e)
             raise
         return self
 
@@ -429,7 +443,25 @@ class Runtime(_Runtime):
         tb: TracebackType | None,
     ) -> None:
         """As __exit__(), in a coroutine: the event loop runs meanwhile."""
-        await self.ashutdown()
+        await self._ashutdown_after(exc)
+
+    def _shutdown_after(self, exc: BaseException | None) -> None:
+        """shutdown(), with *exc* in flight. A failed runtime's
+        RuntimeFailedError replaces an Exception, most likely its consequence,
+        but not an interrupt: that goes on, the failure logged as it came."""
+        try:
+            self.shutdown()
+        except RuntimeFailedError:
+            if exc is None or isinstance(exc, Exception):
+                raise
+
+    async def _ashutdown_after(self, exc: BaseException | None) -> None:
+        """_shutdown_after(), in a coroutine: the event loop runs meanwhile."""
+        try:
+            await self.ashutdown()
+        except RuntimeFailedError:
+            if exc is None or isinstance(exc, Exception):
+                raise
 
 
 def _check_may_roll_back() -> None:

@@ -14,6 +14,20 @@ class NotRunningError(RuntimeError):
     """spawn() on a runtime not started yet, shutting down, or shut down."""
 
 
+class RuntimeFailedError(NotRunningError):
+    """A thread of the runtime's own, rt-io or its log thread, ended with an
+    exception, its cause: the runtime stopped its tasks, and spawn() and
+    shutdown() raise this."""
+
+    def __init__(self, thread: str) -> None:
+        super().__init__(thread)  # in args: pickling passes it back
+        self.thread = thread
+
+    def __str__(self) -> str:
+        """``runtime failed: appinfra-rt-io ended``."""
+        return f"runtime failed: {self.thread} ended"
+
+
 class ProcessExitError(Exception):
     """A task's process exited without reporting how its call ended.
 

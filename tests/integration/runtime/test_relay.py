@@ -20,6 +20,7 @@ import pytest
 
 from appinfra.runtime import relay as relay_module
 from appinfra.runtime.chan import waiter
+from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.io import IO, framed
 from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.lg import quiet_lg
@@ -66,7 +67,7 @@ def relay(keeps: Keeps) -> Iterator[ThreadRelay]:
     """A relay to a logger whose handler keeps what it handles."""
     lg = quiet_lg()
     lg.addHandler(keeps)
-    relay = ThreadRelay(lg)
+    relay = ThreadRelay(lg, MagicMock())
     yield relay
     keeps.go.set()
     relay.close(DUE)
@@ -107,7 +108,7 @@ class TestWatch:
         keeps = Keeps(held=True)
         lg = quiet_lg()
         lg.addHandler(keeps)
-        relay = ThreadRelay(lg)
+        relay = ThreadRelay(lg, MagicMock())
         here, child = socket.socketpair()
         ended = Ended(keeps)
         try:
@@ -130,7 +131,7 @@ class TestWatch:
         keeps = Keeps(held=True)
         lg = quiet_lg()
         lg.addHandler(keeps)
-        relay = ThreadRelay(lg)
+        relay = ThreadRelay(lg, MagicMock())
         here, child = socket.socketpair()
         ended = Ended(keeps)
         try:
@@ -251,7 +252,7 @@ class TestClose:
                 ios.append(self)
 
         monkeypatch.setattr(relay_module, "IO", Unstartable)
-        relay = ThreadRelay(quiet_lg())
+        relay = ThreadRelay(quiet_lg(), MagicMock())
         here, child = socket.socketpair()
         with child, pytest.raises(RuntimeError, match="new thread"):
             relay.watch(here, BUFFER, MagicMock())
@@ -263,9 +264,64 @@ class TestClose:
         assert relay._io is None  # Private: no thread left behind
 
     def test_with_no_thread_started_it_returns_at_once(self) -> None:
-        relay = ThreadRelay(quiet_lg())
+        relay = ThreadRelay(quiet_lg(), MagicMock())
         relay.close(DUE)
         assert relay._io is None  # Private: no thread was started
+
+
+class Dies(logging.Handler):
+    """Raises SystemExit, a BaseException, on a record of "die": the relay's
+    thread ends."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage() == "die":
+            raise SystemExit("die")
+
+
+class Died:
+    """An on_died that keeps the exception it is called with."""
+
+    def __init__(self) -> None:
+        self.error: BaseException | None = None
+        self.done = threading.Event()
+
+    def __call__(self, error: BaseException) -> None:
+        self.error = error
+        self.done.set()
+
+
+class TestDeath:
+    # The exception the thread ends with reaches threading.excepthook
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_a_thread_that_dies_reports_it_and_refuses_watches(self) -> None:
+        lg = quiet_lg()
+        lg.addHandler(Dies())
+        died = Died()
+        relay = ThreadRelay(lg, died)
+        here, child = socket.socketpair()
+        try:
+            relay.watch(here, BUFFER, MagicMock())
+            with child:
+                child.sendall(framed(payload("die")))
+            assert died.done.wait(DUE)
+            assert isinstance(died.error, SystemExit)
+            late, peer = socket.socketpair()
+            with peer, pytest.raises(ClosedError):
+                relay.watch(late, BUFFER, MagicMock())
+            assert late.fileno() == -1  # not kept: closed
+        finally:
+            relay.close(DUE)
+
+    def test_a_relay_closed_reports_no_death(self, keeps: Keeps) -> None:
+        lg = quiet_lg()
+        lg.addHandler(keeps)
+        died = Died()
+        relay = ThreadRelay(lg, died)
+        here, child = socket.socketpair()
+        with child:
+            relay.watch(here, BUFFER, Ended(keeps))
+            assert relay.close(DUE)
+        assert not died.done.is_set()
 
 
 class ClosesTheRelay(logging.Handler):
@@ -312,7 +368,7 @@ def test_a_close_from_a_handler_does_not_wait_for_its_own_thread() -> None:
     lg = quiet_lg()
     handler = ClosesTheRelay()
     lg.addHandler(handler)
-    relay = handler.relay = ThreadRelay(lg)
+    relay = handler.relay = ThreadRelay(lg, MagicMock())
     here, child = socket.socketpair()
     with child:
         relay.watch(here, BUFFER, MagicMock())
