@@ -431,23 +431,12 @@ _MARKERS_FOUND=$(appinfra_suite_markers | tr '\n' ' ')
 # without paying pytest's discovery cost. The subshell parens matter:
 # bare `exit 5` under ``eval`` would kill run_check's own subshell
 # before it could inspect the exit code, so ``wait -n`` in the parent
-# would count the check as a failure. A suite in APPINFRA_PYTEST_BOUND_SUITES
-# collects from tests/<suite>/ alone and has tests when that directory holds
-# test files; the suite plugin stops a run that finds one of its tests
-# elsewhere. Any other suite collects the whole tree for its marker.
+# would count the check as a failure. Where the run collects from, and whether
+# the suite has tests: appinfra_suite_path in _settings.sh.
 _pytest_cmd_for() {
-    local suite="$1" marker="$2" flags="$3" path="tests/" found=false health_env=""
+    local suite="$1" marker="$2" flags="$3" path health_env=""
     case " $HEALTH_TARGETS " in *" test.$marker "*) health_env="$HEALTH_ENV" ;; esac
-    case " ${BOUND_SUITES//[[:space:]]/ } " in
-        *" $marker "*)
-            path="tests/$marker/"
-            appinfra_has_test_files "$path" && found=true
-            ;;
-        *)
-            case " $_MARKERS_FOUND " in *" $marker "*) found=true ;; esac
-            ;;
-    esac
-    if [ "$found" = true ]; then
+    if path="$(appinfra_suite_path "$marker" "$BOUND_SUITES" "$_MARKERS_FOUND")"; then
         echo "${PYTEST_PLUGIN_PATH}${health_env}_APPINFRA_CHECK_PYTEST_SUITE=$suite ${PYTHON} -m pytest $path -m $marker $(appinfra_check_pytest_plugins "$suite") $flags"
     else
         echo "(exit 5)"

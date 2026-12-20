@@ -171,6 +171,18 @@ appinfra_has_test_files() {
         -print -quit 2>/dev/null)" ]
 }
 
+# appinfra_suite_path SUITE BOUND FOUND: prints the path make check's run of SUITE collects from,
+# or fails when the suite has no tests. A suite in BOUND (APPINFRA_PYTEST_BOUND_SUITES) collects
+# from tests/<suite>/ alone and has tests when that directory holds test files; the suite plugin
+# stops a run that finds one of its tests elsewhere. Any other suite collects the whole tree,
+# tests/, for its marker, and has tests when FOUND (appinfra_suite_markers' names) holds it.
+appinfra_suite_path() {
+    case " ${2//[[:space:]]/ } " in
+        *" $1 "*) appinfra_has_test_files "tests/$1/" && printf '%s' "tests/$1/" ;;
+        *) case " ${3//[[:space:]]/ } " in *" $1 "*) printf '%s' tests/ ;; *) return 1 ;; esac ;;
+    esac
+}
+
 # appinfra_suite_markers: prints the markers named in the test files under
 # tests/ and the name of each directory under tests/ that holds test files, one
 # per line. A suite directory (tests/<suite>/) gives its tests the suite's

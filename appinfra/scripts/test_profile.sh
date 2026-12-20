@@ -91,11 +91,7 @@ fi
 found=" $(appinfra_suite_markers | tr '\n' ' ') "
 for suite in unit integration e2e security; do
     case " $covered " in *" $suite "*) continue ;; esac
-    path="tests/"
-    case " ${BOUND_SUITES//[[:space:]]/ } " in
-        *" $suite "*) path="tests/$suite/"; appinfra_has_test_files "$path" || continue ;;
-        *) case "$found" in *" $suite "*) ;; *) continue ;; esac ;;
-    esac
+    path="$(appinfra_suite_path "$suite" "$BOUND_SUITES" "$found")" || continue
     profile "Suite: ${suite}" "$suite" "$suite" "$CHECK_WORKERS" -- "$path" -m "$suite"
 done
 exit "$status"
