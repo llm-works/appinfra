@@ -61,6 +61,8 @@ def test_the_example_answers_across_a_restart(example: ModuleType) -> None:
     """Auto-restart is on: a crashed server comes back, and its routes are
     answered as before."""
     server = example.create_subprocess_server(port=0)
+    # Read as the subprocess starts; the example's is the default, a second
+    server.config.restart_delay = 0.0
     server.start_subprocess()
     serving = threading.Thread(target=example.serve_requests, args=(server,))
     serving.start()

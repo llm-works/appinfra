@@ -14,6 +14,7 @@ the repo root and its symlinks don't exist: a link from a file inside the packag
 resolve inside the package. Files outside it, such as the changelog, take a URL.
 """
 
+import functools
 import re
 from collections import Counter
 from pathlib import Path
@@ -33,7 +34,9 @@ def _markdown_files() -> list[Path]:
     return sorted(files) + [_REPO_ROOT / "README.md", _REPO_ROOT / "CHANGELOG.md"]
 
 
+@functools.cache
 def _tokens(path: Path) -> list[Token]:
+    """The parsed file, once: a file is read for its links and again for each link into it."""
     return _MD.parse(path.read_text(encoding="utf-8"))
 
 

@@ -177,13 +177,14 @@ fi
 export APPINFRA_PYTEST_HANG_DUMP_SECONDS="$HANG_DUMP_SECONDS"
 # Prefix and flags for the pytest commands: check_pytest/pytest_hang.py (above),
 # check_pytest/pytest_exit_warnings.py, which makes warnings raised at interpreter exit print
-# (see check_warnings), and check_pytest/pytest_gc_freeze.py, which keeps the collected tests
-# out of the garbage collector's reach, except in the performance run (_pytest_cmd_for asks
-# appinfra_check_pytest_plugins in _settings.sh per suite). The plugins are files of their own
-# next to this script, not part of the appinfra package: -p imports a plugin before pytest-cov
-# starts, and importing anything under appinfra that early would leave the package's
-# module-level lines unmeasured. Their directory holds only the plugins, so nothing else becomes
-# importable in the tests.
+# (see check_warnings), check_pytest/pytest_cov_precombine.py, which combines the coverage run's
+# data files in parallel before pytest-cov does, and check_pytest/pytest_gc_freeze.py, which
+# keeps the collected tests out of the garbage collector's reach, except in the performance run
+# (_pytest_cmd_for asks appinfra_check_pytest_plugins in _settings.sh per suite). The plugins
+# are files of their own next to this script, not part of the appinfra package: -p imports a
+# plugin before pytest-cov starts, and importing anything under appinfra that early would leave
+# the package's module-level lines unmeasured. Their directory holds only the plugins, so
+# nothing else becomes importable in the tests.
 PYTEST_PLUGIN_PATH="PYTHONPATH=$(printf '%q' "${SCRIPT_DIR}/check_pytest${PYTHONPATH:+:${PYTHONPATH}}") "
 PYTEST_PLUGINS="$(appinfra_check_pytest_plugins)"
 

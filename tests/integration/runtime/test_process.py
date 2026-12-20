@@ -560,7 +560,7 @@ class TestStop:
 
         monkeypatch.setattr(process_module.mp, "get_context", lambda _: SpawnsHeld())
         started = real.Event()
-        rt = Runtime(quiet_lg(), local_config())
+        rt = Runtime(quiet_lg(), local_config(kill_timeout=0))
         rt.start()
         try:
             t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
@@ -584,7 +584,7 @@ class TestStop:
         """The runtime's stop forces a child whose start() is still pickling
         its arguments: once it starts, it is killed, not left running."""
         slow = SlowToPickle()
-        rt = Runtime(quiet_lg(), local_config())
+        rt = Runtime(quiet_lg(), local_config(kill_timeout=0))
         rt.start()
         try:
             t = rt.spawn(holds_its_argument, slow, target=Target.ISOLATED)

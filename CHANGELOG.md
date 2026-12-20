@@ -122,6 +122,8 @@ For API stability guarantees and deprecation policy, see
 ### Changed
 - `make check`'s test runs freeze the collected tests out of the garbage collector's reach,
   which cuts the 2–3s their pytest-xdist workers spent exiting.
+- `make check`'s coverage run combines its coverage data files in parallel before pytest-cov
+  reads them: about 1.5s less for a run whose tests start many measured subprocesses.
 - **Breaking:** `Services.remove(name, timeout=None)` kills the run if it has not ended within
   `timeout` seconds, `Config.stop_timeout` by default (0: at once). `timeout` no longer bounds
   the wait for the manager's answer. A service removed before a stop is no longer held for the
