@@ -279,7 +279,7 @@ process it started at once: pytest and its workers, the tools and the examples r
 ### Profiling the test run
 
 `make test.profile` runs the tests `make check` runs, but for the performance tests, one pytest
-run after another, and reports where each run's wall-clock time went, in seconds from launch.
+run after another, and reports where each run's wall-clock time went.
 First comes `make check`'s coverage run, built from the same settings (markers, workers,
 plugins, coverage tracer, test-health reports, `APPINFRA_PYTEST_ARGS`), then each suite its
 markers leave out, on `APPINFRA_PYTEST_CHECK_WORKERS`; with the coverage threshold at 0, every
@@ -300,7 +300,8 @@ Each report has:
 - **Phases:** start-up, workers starting and collecting, the tests, then what follows the last
   test up to the process exit: coverage combining its data and reporting, the workers exiting,
   pytest's summary.
-- **Busy workers:** how many tests ran at once, per second (longer intervals for a long run).
+- **Workers busy:** second by second from the first test (longer steps for a long run), how much
+  of the time the workers spent running tests; 100% is every worker busy throughout.
 - **Holding up the finish:** the tests still running once at most half the workers were busy,
   the last to end first.
 - **Longest tests** and **modules by total test time**, the worst first.

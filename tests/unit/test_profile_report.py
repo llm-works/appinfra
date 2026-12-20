@@ -106,7 +106,7 @@ def test_a_node_id_is_cut_from_the_start_to_fit_the_terminal() -> None:
     nodeid = (
         "tests/integration/runtime/test_process.py::TestStop::test_killed_once_started"
     )
-    line = tp._span_line(_run(), tp.Paint(True, 72), _span(0, 1, nodeid), "  1. ")
+    line = tp._span_line(tp.Paint(True, 72), _span(0, 1, nodeid), "  1. ")
     plain = tp._ANSI.sub("", line)
     assert len(plain) == 72 - tp._MARGIN
     assert "gw0  …" in plain and plain.endswith("_killed_once_started")

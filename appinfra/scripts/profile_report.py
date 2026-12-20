@@ -9,8 +9,8 @@ Run a pytest command and report where its wall-clock time went (make test.profil
     profile_report.py --dir DIR [--top N] -- COMMAND...
 
 COMMAND must load check_pytest/pytest_profile.py; it runs with APPINFRA_PYTEST_PROFILE_FILE set
-to DIR/events.jsonl, its output goes to DIR/pytest.log. The report gives, in seconds from launch:
-the run's phases up to the process exit, how many workers were busy over time, the tests still
+to DIR/events.jsonl, its output goes to DIR/pytest.log. The report gives how long the run's
+phases took up to the process exit, how many workers were busy over time, the tests still
 running once at most half the workers were busy, the longest tests and the modules taking
 the most time. Exits with COMMAND's status.
 """
@@ -236,11 +236,6 @@ def _secs(paint: Paint, value: float, width: int, digits: int = 2) -> str:
     return f"{value:{width - 1}.{digits}f}{paint('s', _MUTED)}"
 
 
-def _span_of(paint: Paint, start: float, end: float) -> str:
-    """Return a stretch of time, from launch: start → end."""
-    return f"{_secs(paint, start, 8)} {paint('→', _MUTED)} {_secs(paint, end, 8)}"
-
-
 def _bar(paint: Paint, value: float, scale: float, width: int) -> str:
     """Return a bar padded to width, value/scale of it full."""
     eighths = round(min(value / scale, 1.0) * width * 8) if scale > 0 else 0
@@ -254,9 +249,11 @@ def render_phases(run: Run, paint: Paint) -> list[str]:
     lines = [_heading(paint, "Phases", f"wall clock, {total:.2f}s from launch to exit")]
     rows = phases(run)
     for i, (label, start, end) in enumerate(rows, 1):
+        share = (end - start) / total * 100 if total > 0 else 0.0
         lines.append(
-            f"{_lead(i, len(rows))}{_span_of(paint, start, end)}  "
-            f"{_secs(paint, end - start, 7)}  {_bar(paint, end - start, total, 20)}  {label}"
+            f"{_lead(i, len(rows))}{_secs(paint, end - start, 7)}  "
+            f"{share:3.0f}{paint('%', _MUTED)}  "
+            f"{_bar(paint, end - start, total, 20)}  {label}"
         )
     return lines
 
@@ -267,18 +264,22 @@ def _lead(number: int, count: int) -> str:
 
 
 def render_busy(run: Run, paint: Paint) -> list[str]:
-    """Return the busy-workers timeline."""
+    """Return the busy-workers timeline: the share of the workers running a test."""
     if not run.tests:
         return []
     start = min(span.start for span in run.tests)
     end = max(span.stop for span in run.tests)
     width = max(1.0, math.ceil((end - start) / 40))
     workers = run.workers
-    lines = [_heading(paint, "Busy workers", f"per {width:g}s, of {workers}")]
+    detail = (
+        f"each row {width:g}s, from the first test: share of the time the {workers} "
+        f"worker{'s' if workers > 1 else ''} spent running tests"
+    )
+    lines = [_heading(paint, "Workers busy", detail)]
     for i, mean in enumerate(busy(run.tests, start, end, width)):
-        at = start + i * width - run.launch
         lines.append(
-            f"  {_secs(paint, at, 8, 1)}  {mean:5.1f}  {_bar(paint, mean, workers, 32)}"
+            f"  {_secs(paint, i * width, 6, 0)}  {mean / workers * 100:4.0f}"
+            f"{paint('%', _MUTED)}  {_bar(paint, mean, workers, 32)}"
         )
     return lines
 
@@ -320,19 +321,16 @@ def render_holdups(run: Run, paint: Paint, top: int) -> list[str]:
         return []
     since, late = holdups(run.tests, run.workers)
     end = max(span.stop for span in run.tests)
-    detail = (
-        f"at most half the workers busy from {since - run.launch:.2f}s "
-        f"to the last test at {end - run.launch:.2f}s ({end - since:.2f}s)"
-    )
+    detail = f"at most half the workers busy for the last {end - since:.2f}s"
     lines = [_heading(paint, "Holding up the finish", detail)]
-    return lines + _span_lines(run, paint, late[:top])
+    return lines + _span_lines(paint, late[:top])
 
 
 def render_longest(run: Run, paint: Paint, top: int) -> list[str]:
     """Return the longest tests, worst first."""
     longest = sorted(run.tests, key=lambda span: span.duration, reverse=True)[:top]
     lines = [_heading(paint, "Longest tests", f"top {len(longest)}")]
-    return lines + _span_lines(run, paint, longest)
+    return lines + _span_lines(paint, longest)
 
 
 def render_modules(run: Run, paint: Paint, top: int) -> list[str]:
@@ -349,19 +347,16 @@ def render_modules(run: Run, paint: Paint, top: int) -> list[str]:
     return lines
 
 
-def _span_lines(run: Run, paint: Paint, spans: list[Span]) -> list[str]:
+def _span_lines(paint: Paint, spans: list[Span]) -> list[str]:
     """Return the numbered lines of the tests."""
-    return [
-        _span_line(run, paint, s, _lead(i, len(spans))) for i, s in enumerate(spans, 1)
-    ]
+    return [_span_line(paint, s, _lead(i, len(spans))) for i, s in enumerate(spans, 1)]
 
 
-def _span_line(run: Run, paint: Paint, span: Span, lead: str) -> str:
-    """Return one test's line after lead: its time, when it ran, its worker and node id."""
+def _span_line(paint: Paint, span: Span, lead: str) -> str:
+    """Return one test's line after lead: how long it ran, its worker and node id."""
     mark = "  " + paint("✗", _FAILED) if span.outcome == "failed" else ""
-    when = _span_of(paint, span.start - run.launch, span.stop - run.launch)
     worker = paint(f"{span.worker:>5s}", _MUTED)
-    head = f"{lead}{_secs(paint, span.duration, 7)}  {when}  {worker}  "
+    head = f"{lead}{_secs(paint, span.duration, 7)}  {worker}  "
     path, sep, name = paint.fit(span.nodeid, head + mark).rpartition("::")
     nodeid = paint(path + sep, _MUTED) + name
     return f"{head}{nodeid}{mark}"
