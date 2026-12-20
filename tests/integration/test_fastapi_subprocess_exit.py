@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -92,8 +93,13 @@ def _wait_ready(port: int) -> None:
     wait_ready(f"http://127.0.0.1:{port}/ping", deadline_secs=10.0)
 
 
-def _start_pending_request(port: int) -> tuple[threading.Thread, dict[str, Any]]:
-    """GET /wait in a thread; the result dict gets the outcome and its time."""
+def _start_pending_request(
+    port: int, reached: Callable[[], object]
+) -> tuple[threading.Thread, dict[str, Any]]:
+    """GET /wait in a thread; the result dict gets the outcome and its time.
+
+    *reached* waits for the request on the server's inbox: it is in ipc.submit().
+    """
     result: dict[str, Any] = {}
 
     def run() -> None:
@@ -106,7 +112,7 @@ def _start_pending_request(port: int) -> tuple[threading.Thread, dict[str, Any]]
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    time.sleep(0.5)  # let the request reach ipc.submit()
+    assert reached(), "the request never reached ipc.submit()"
     assert "outcome" not in result, "request finished before shutdown"
     return thread, result
 
@@ -154,11 +160,14 @@ def _port_bindable(port: int) -> bool:
     return True
 
 
-def _run_parent(started_q: mp.Queue[tuple[int | None, int]]) -> None:
-    """Start the server subprocess, report its pid and port, then idle."""
+def _run_parent(started_q: mp.Queue[tuple[int | None, int]], waiting: Any) -> None:
+    """Start the server subprocess, report its pid and port, set *waiting* once
+    a request waits on IPC, then idle."""
     server = _build_server()
     server.start_subprocess()
     started_q.put((server.pid, server.port))
+    server.inbox.recv(timeout=60.0)
+    waiting.set()
     time.sleep(120)
 
 
@@ -245,7 +254,9 @@ class TestSubprocessExit:
         assert process is not None
         try:
             _wait_ready(server.port)
-            thread, result = _start_pending_request(server.port)
+            thread, result = _start_pending_request(
+                server.port, lambda: server.inbox.recv(timeout=30.0)
+            )
 
             started = time.monotonic()
             server.stop(timeout=5.0)
@@ -262,13 +273,14 @@ class TestSubprocessExit:
         """SIGKILL of the parent frees the port and ends the child within seconds."""
         ctx = mp.get_context("spawn")
         started_q: mp.Queue[tuple[int | None, int]] = ctx.Queue()
-        parent = ctx.Process(target=_run_parent, args=(started_q,))
+        waiting = ctx.Event()
+        parent = ctx.Process(target=_run_parent, args=(started_q, waiting))
         parent.start()
         child_pid, port = started_q.get(timeout=30.0)
         assert child_pid is not None
         try:
             _wait_ready(port)
-            thread, result = _start_pending_request(port)
+            thread, result = _start_pending_request(port, lambda: waiting.wait(30.0))
 
             killed_at = time.monotonic()
             os.kill(parent.pid, signal.SIGKILL)
