@@ -280,9 +280,9 @@ class TestLoadDatabaseLoggingConfig:
     @pytest.mark.parametrize("value", [False, 0, "", []])
     def test_a_critical_flush_that_is_not_a_section_is_a_config_error(self, value):
         """critical_flush: false, as the handler factory refuses it."""
-        with pytest.raises(LogConfigError, match="critical_flush"):
+        with pytest.raises(LogConfigError, match="database handler: critical_flush"):
             load_database_logging_config({}, {"critical_flush": value})
-        with pytest.raises(LogConfigError, match="critical_flush"):
+        with pytest.raises(LogConfigError, match="database_logging: critical_flush"):
             load_database_logging_config(
                 {"database_logging": {"critical_flush": value}}
             )

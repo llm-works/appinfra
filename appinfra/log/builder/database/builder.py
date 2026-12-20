@@ -245,22 +245,19 @@ def create_database_logger(name: str) -> DatabaseLoggingBuilder:
 # Helper functions for load_database_logging_config()
 
 
-def _critical_flush_section(config: Mapping[str, Any]) -> Mapping[str, Any]:
-    """*config*'s critical_flush: section; {} if absent or bare (its keys
-    commented out). LogConfigError for anything else not a section."""
+def _critical_flush_section(config: Mapping[str, Any], where: str) -> Mapping[str, Any]:
+    """Return the critical_flush: section; {} if absent or bare."""
     section = config.get("critical_flush")
     if section is None:
         return {}
     if not isinstance(section, Mapping):
-        raise LogConfigError(
-            "database handler: critical_flush must be a section of its keys"
-        )
+        raise LogConfigError(f"{where}: critical_flush must be a section of its keys")
     return section
 
 
 def _load_config_from_handler(handler_config: dict[str, Any]) -> dict[str, Any]:
     """Load database logging config from handler configuration."""
-    critical_flush_config = _critical_flush_section(handler_config)
+    critical_flush_config = _critical_flush_section(handler_config, "database handler")
     return {
         "default_batch_size": handler_config.get("batch_size", 10),
         "default_flush_interval": handler_config.get("flush_interval", 30),
@@ -280,7 +277,7 @@ def _load_config_from_handler(handler_config: dict[str, Any]) -> dict[str, Any]:
 def _load_config_from_top_level(config_dict: dict[str, Any]) -> dict[str, Any]:
     """Load database logging config from top-level configuration (backward compatibility)."""
     db_config = config_dict.get("database_logging", {})
-    critical_flush = _critical_flush_section(db_config)
+    critical_flush = _critical_flush_section(db_config, "database_logging")
     return {
         "default_batch_size": db_config.get("default_batch_size", 10),
         "default_flush_interval": db_config.get("default_flush_interval", 30),
