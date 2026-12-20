@@ -115,6 +115,8 @@ class Runtime(_Runtime):
                 ``async with`` starts it.
             TypeError: If the spawner function made anything but a Scheduler.
             ValueError: If it made one of another runtime.
+            RuntimeFailedError: If the runtime failed meanwhile; it replaces
+                the error, not an interrupt.
         """
         if self._make_spawner is not None:
             _check_may_roll_back()

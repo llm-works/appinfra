@@ -867,9 +867,10 @@ code, ends the thread. Nothing restarts it: the runtime fails, as a function doe
   logged as an error
 - `spawn()` raises `RuntimeFailedError`, a `NotRunningError`; its `__cause__` is the exception
   that ended the thread, and its message names the thread
-- `shutdown()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`
-  raises it, in place of an exception leaving the block, most likely the failure's consequence.
-  An interrupt (`KeyboardInterrupt`, `SystemExit`) leaving the block goes on instead
+- `shutdown()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`, or
+  a `start()` that fails as it makes the spawner, raises it in place of the exception leaving,
+  most likely the failure's consequence. A `BaseException` that is not an `Exception`
+  (`KeyboardInterrupt`, `SystemExit`, `CancelledError`) goes on instead
 
 The owner decides what follows, a new runtime or the end of the program:
 
