@@ -60,10 +60,11 @@ def table(pg_logger: Logger, pg_config: Any) -> Iterator[str]:
         pg.dispose()
 
 
-def shipped(table: str, tmp_path: Path) -> DotDict:
-    """etc/infra.yaml's logging and dbs, every handler enabled; the file
-    handler writes under *tmp_path*, the database one to *table* in the
-    unittest database."""
+def shipped(table: str, tmp_path: Path, pg_config: Any) -> DotDict:
+    """etc/infra.yaml's logging, every handler enabled; the file handler
+    writes under *tmp_path*, the database one to *table* in the unittest
+    database, *pg_config*: loaded before clean_env, it keeps where the
+    environment says that database is."""
     infra = Config.from_path(_ETC / "infra.yaml")
     logging_section = infra.logging.dict()
     for section in logging_section["handlers"].values():
@@ -71,7 +72,7 @@ def shipped(table: str, tmp_path: Path) -> DotDict:
     handlers = logging_section["handlers"]
     handlers["file"]["file"] = str(tmp_path / "app.log")
     handlers["database"].update(table=table, db="unittest")
-    return DotDict(logging=logging_section, dbs=infra.dbs.dict())
+    return DotDict(logging=logging_section, dbs={"unittest": pg_config})
 
 
 def close_all(lg: Logger) -> None:
@@ -83,8 +84,10 @@ def close_all(lg: Logger) -> None:
             handler.handler_config.db_interface.dispose()
 
 
-def test_every_shipped_handler_builds_once_enabled(table: str, tmp_path: Path) -> None:
-    config = shipped(table, tmp_path)
+def test_every_shipped_handler_builds_once_enabled(
+    table: str, tmp_path: Path, pg_config: Any
+) -> None:
+    config = shipped(table, tmp_path, pg_config)
     lg, _ = setup_logging_from_config(config)
     try:
         assert len(lg.handlers) == len(config.logging.handlers)
@@ -107,7 +110,7 @@ def test_every_shipped_handler_builds_once_enabled(table: str, tmp_path: Path) -
 def test_the_shipped_database_handler_writes_a_record(
     table: str, tmp_path: Path, pg_logger: Logger, pg_config: Any
 ) -> None:
-    lg, _ = setup_logging_from_config(shipped(table, tmp_path))
+    lg, _ = setup_logging_from_config(shipped(table, tmp_path, pg_config))
     try:
         lg.warning("written from config", extra={"case": "db"})
     finally:
