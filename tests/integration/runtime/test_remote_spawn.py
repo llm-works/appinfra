@@ -1357,6 +1357,15 @@ class TestADoneOfAnotherProcess:
 class TestALostRemoteTask:
     """A remote task still running after its kill: lost, as a local one is."""
 
+    @pytest.fixture
+    def rt(self) -> Iterator[Runtime]:
+        """The module's runtime with no kill_timeout: the kills here are never obeyed."""
+        config = local_config(kill_timeout=0)
+        with Runtime(
+            quiet_lg(), config, spawner=lambda rt: Scheduler(rt, ONE_WORKER)
+        ) as runtime:
+            yield runtime
+
     def test_its_task_is_lost(self, rt: Runtime) -> None:
         up: Chan[None] = Chan(None)
         gate: Chan[None] = Chan(None)
