@@ -166,6 +166,25 @@ class TestPreserveSpecialFields:
         with pytest.raises(LogConfigError, match="critical_flush"):
             _preserve_special_fields("database", handler_config, {})
 
+    @pytest.mark.parametrize("value", [False, 0, "", []])
+    def test_a_falsy_critical_flush_is_a_config_error_too(self, value):
+        """critical_flush: false, not a section either."""
+        handler_config = {"table": "logs", "critical_flush": value}
+
+        with pytest.raises(LogConfigError, match="critical_flush"):
+            _preserve_special_fields("database", handler_config, {})
+
+    @pytest.mark.parametrize("value", [None, {}])
+    def test_an_empty_critical_flush_maps_nothing(self, value):
+        """critical_flush: with its keys commented out, or {}: as if absent."""
+        filtered_config: dict = {}
+
+        _preserve_special_fields(
+            "database", {"table": "logs", "critical_flush": value}, filtered_config
+        )
+
+        assert filtered_config == {"table": "logs"}
+
 
 class TestConvertConsoleStream:
     """Test _convert_console_stream helper."""

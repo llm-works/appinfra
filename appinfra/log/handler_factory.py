@@ -104,8 +104,9 @@ def _preserve_special_fields(
     if handler_type == "database" and "table" in handler_config:
         filtered_config["table"] = handler_config["table"]
 
-    if handler_type == "database" and handler_config.get("critical_flush"):
-        section = handler_config["critical_flush"]
+    # A bare 'critical_flush:', its keys commented out, is as if absent
+    section = handler_config.get("critical_flush")
+    if handler_type == "database" and section is not None:
         if not isinstance(section, Mapping):
             raise LogConfigError(
                 "database handler: critical_flush must be a section of its keys"
