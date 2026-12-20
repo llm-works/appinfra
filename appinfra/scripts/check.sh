@@ -109,36 +109,11 @@ COVERAGE_WORKERS="$(appinfra_setting APPINFRA_PYTEST_COVERAGE_WORKERS 0.5 share)
 PYTEST_PARALLEL="${PYTEST_PARALLEL:--n $(appinfra_worker_count "$CHECK_WORKERS" "$NPROC") --dist=worksteal}"
 PYTEST_PARALLEL_COVERAGE="${PYTEST_PARALLEL_COVERAGE:--n $(appinfra_worker_count "$COVERAGE_WORKERS" "$NPROC") --dist=worksteal}"
 
-# Coverage's marker expression can subsume standalone test suites. When
-# check.sh runs both a standalone suite and coverage over the same marker
-# set, both execute the same work with only a fraction of the effective
-# parallelism. Parse the marker expression so we can drop the redundant
-# standalone lines.
-#
-# Recognizes:
-#   ""            → coverage runs all tests → fold every standalone suite
-#   "<name>"      → fold that suite if it's in the standalone set
-#   "<a> or <b>…" → fold each named suite in the standalone set
-# Anything else (`and`, `not`, parens, unknown names) → no folding.
-# Performance is never folded — perf runs isolated for accurate timing.
-#
-# Only fold when coverage will actually run. When COVERAGE_TARGET is 0
-# (coverage disabled per-project), folding a suite would drop it without
-# anywhere to fold it INTO — the standalone line vanishes and no tests
-# from that marker execute at all.
-FOLDED_MARKERS=""
-_STANDALONE_MARKERS="unit integration e2e security"
-if awk "BEGIN {exit !($COVERAGE_TARGET > 0)}" 2>/dev/null; then
-    if [ -z "$COVERAGE_MARKERS" ]; then
-        FOLDED_MARKERS="$_STANDALONE_MARKERS"
-    elif [[ "$COVERAGE_MARKERS" =~ ^[a-z0-9_]+([[:space:]]+or[[:space:]]+[a-z0-9_]+)*$ ]]; then
-        for _m in $(echo "$COVERAGE_MARKERS" | sed -E 's/[[:space:]]+or[[:space:]]+/ /g'); do
-            case " $_STANDALONE_MARKERS " in
-                *" $_m "*) FOLDED_MARKERS="${FOLDED_MARKERS:+$FOLDED_MARKERS }$_m" ;;
-            esac
-        done
-    fi
-fi
+# Coverage's marker expression can subsume standalone test suites. When check.sh runs both a
+# standalone suite and coverage over the same marker set, both execute the same work with only a
+# fraction of the effective parallelism, so the suites coverage takes in
+# (appinfra_folded_suites in _settings.sh) get no standalone line.
+FOLDED_MARKERS="$(appinfra_folded_suites "$COVERAGE_TARGET" "$COVERAGE_MARKERS")"
 
 # Coverage subcheck's display label: fold-prefixed. E.g. FOLDED_MARKERS
 # = "unit integration" → "Unit & Integration & Coverage"; empty → just
@@ -200,14 +175,17 @@ if ! [[ "$HANG_DUMP_SECONDS" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 export APPINFRA_PYTEST_HANG_DUMP_SECONDS="$HANG_DUMP_SECONDS"
-# Prefix and flags for the pytest commands: check_pytest/pytest_hang.py (above) and
+# Prefix and flags for the pytest commands: check_pytest/pytest_hang.py (above),
 # check_pytest/pytest_exit_warnings.py, which makes warnings raised at interpreter exit print
-# (see check_warnings). The plugins are files of their own next to this script, not part of the
-# appinfra package: -p imports a plugin before pytest-cov starts, and importing anything under
-# appinfra that early would leave the package's module-level lines unmeasured. Their directory
-# holds only the plugins, so nothing else becomes importable in the tests.
+# (see check_warnings), and check_pytest/pytest_gc_freeze.py, which keeps the collected tests
+# out of the garbage collector's reach, except in the performance run (_pytest_cmd_for asks
+# appinfra_check_pytest_plugins in _settings.sh per suite). The plugins are files of their own
+# next to this script, not part of the appinfra package: -p imports a plugin before pytest-cov
+# starts, and importing anything under appinfra that early would leave the package's
+# module-level lines unmeasured. Their directory holds only the plugins, so nothing else becomes
+# importable in the tests.
 PYTEST_PLUGIN_PATH="PYTHONPATH=$(printf '%q' "${SCRIPT_DIR}/check_pytest${PYTHONPATH:+:${PYTHONPATH}}") "
-PYTEST_PLUGINS="-p pytest_hang -p pytest_exit_warnings"
+PYTEST_PLUGINS="$(appinfra_check_pytest_plugins)"
 
 # How a warning in a passing check ends, whichever check printed it (tests, examples, a tool's
 # own "warning:" line): strict when the project's pytest filterwarnings has a bare "error" (every
@@ -350,20 +328,9 @@ HEALTH_ENV=""
 if [ "$TEST_HEALTH" != false ]; then
     HEALTH_ENV="_APPINFRA_CHECK_SUITE_HEALTH_DIR=$(printf '%q' "$HEALTH_DIR") "
 fi
-# The runs that execute unit, integration or e2e tests write the reports: each records the
-# placement of the tests it runs, and what its unit tests did (appinfra/_suite_behavior.py),
-# with the fixtures they share. That is the coverage run for the suites it
-# folds, and the suite's own run for the rest. The Test structure health line follows the last
-# of them to finish.
-HEALTH_MARKERS="unit integration e2e"
-HEALTH_TARGETS=""
-for _m in $HEALTH_MARKERS; do
-    case " $FOLDED_MARKERS " in
-        *" $_m "*) case " $HEALTH_TARGETS " in *" test.coverage "*) ;; *) HEALTH_TARGETS="$HEALTH_TARGETS test.coverage" ;; esac ;;
-        *) HEALTH_TARGETS="$HEALTH_TARGETS test.$_m" ;;
-    esac
-done
-HEALTH_TARGETS="${HEALTH_TARGETS# }"
+# The runs that write the reports (appinfra_health_targets in _settings.sh). The Test structure
+# health line follows the last of them to finish.
+HEALTH_TARGETS="$(appinfra_health_targets "$FOLDED_MARKERS")"
 
 # A check that warns ends its output with "Warnings: <summary>", which its line shows.
 
@@ -464,24 +431,13 @@ _MARKERS_FOUND=$(appinfra_suite_markers | tr '\n' ' ')
 # without paying pytest's discovery cost. The subshell parens matter:
 # bare `exit 5` under ``eval`` would kill run_check's own subshell
 # before it could inspect the exit code, so ``wait -n`` in the parent
-# would count the check as a failure. A suite in APPINFRA_PYTEST_BOUND_SUITES
-# collects from tests/<suite>/ alone and has tests when that directory holds
-# test files; the suite plugin stops a run that finds one of its tests
-# elsewhere. Any other suite collects the whole tree for its marker.
+# would count the check as a failure. Where the run collects from, and whether
+# the suite has tests: appinfra_suite_path in _settings.sh.
 _pytest_cmd_for() {
-    local suite="$1" marker="$2" flags="$3" path="tests/" found=false health_env=""
-    case " $HEALTH_MARKERS " in *" $marker "*) health_env="$HEALTH_ENV" ;; esac
-    case " ${BOUND_SUITES//[[:space:]]/ } " in
-        *" $marker "*)
-            path="tests/$marker/"
-            appinfra_has_test_files "$path" && found=true
-            ;;
-        *)
-            case " $_MARKERS_FOUND " in *" $marker "*) found=true ;; esac
-            ;;
-    esac
-    if [ "$found" = true ]; then
-        echo "${PYTEST_PLUGIN_PATH}${health_env}_APPINFRA_CHECK_PYTEST_SUITE=$suite ${PYTHON} -m pytest $path -m $marker ${PYTEST_PLUGINS} $flags"
+    local suite="$1" marker="$2" flags="$3" path health_env=""
+    case " $HEALTH_TARGETS " in *" test.$marker "*) health_env="$HEALTH_ENV" ;; esac
+    if path="$(appinfra_suite_path "$marker" "$BOUND_SUITES" "$_MARKERS_FOUND")"; then
+        echo "${PYTEST_PLUGIN_PATH}${health_env}_APPINFRA_CHECK_PYTEST_SUITE=$suite ${PYTHON} -m pytest $path -m $marker $(appinfra_check_pytest_plugins "$suite") $flags"
     else
         echo "(exit 5)"
     fi

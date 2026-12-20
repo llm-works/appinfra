@@ -114,8 +114,14 @@ For API stability guarantees and deprecation policy, see
   `Scheduler` of its own and `default_target` `SCHED`, `scheduler()` and `pool()`;
   `SchedulerConfig` reads a scheduler section). A runtime from `Factory` logs as `runtime`;
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
+- `make test.profile`: runs every suite `make check` runs but performance, one pytest run after
+  another, and reports where each run's wall-clock time went: phases to the process exit, busy
+  workers over time, the tests holding up the finish, the longest tests and modules.
+  `APPINFRA_DEV_TEST_PROFILE_ARGS` picks the runs and caps their workers (`-c 1 unit`).
 
 ### Changed
+- `make check`'s test runs freeze the collected tests out of the garbage collector's reach,
+  which cuts the 2–3s their pytest-xdist workers spent exiting.
 - **Breaking:** `Services.remove(name, timeout=None)` kills the run if it has not ended within
   `timeout` seconds, `Config.stop_timeout` by default (0: at once). `timeout` no longer bounds
   the wait for the manager's answer. A service removed before a stop is no longer held for the

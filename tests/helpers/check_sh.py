@@ -3,12 +3,16 @@
 
 """Settings and a runner for tests that run check.sh (make check) over a fixture project."""
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+# How long a script's run may take before it and the pytest runs it started are killed
+_TIMEOUT_S = 300
 CHECK_SH = REPO / "appinfra" / "scripts" / "check.sh"
 MAKE_DIR = REPO / "appinfra" / "scripts" / "make"
 
@@ -52,11 +56,36 @@ def run_check(
     project: Path, env: dict[str, str], *args: str
 ) -> subprocess.CompletedProcess[str]:
     """Run check.sh with *args* over *project*, in *env*; its output captured."""
-    return subprocess.run(
-        ["bash", str(CHECK_SH), *args],
+    return run_script(CHECK_SH, project, env, *args)
+
+
+def run_script(
+    script: Path, project: Path, env: dict[str, str], *args: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the bash *script* with *args* over *project*, in *env*; its output captured."""
+    return run_command(["bash", str(script), *args], project, env)
+
+
+def run_command(
+    cmd: list[str], project: Path, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run *cmd* in *project*, in *env*; its output captured, it and its children killed on
+    a timeout or an interrupt."""
+    with subprocess.Popen(
+        cmd,
         cwd=project,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=300,
-    )
+        start_new_session=True,
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=_TIMEOUT_S)
+        except BaseException:
+            # Its own session, which no Ctrl-C reaches: on a timeout or an interrupt, the
+            # pytest runs it started go with it
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)

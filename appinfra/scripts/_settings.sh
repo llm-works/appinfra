@@ -111,6 +111,56 @@ appinfra_pytest_args() {
     printf '%s' "${!name-}"
 }
 
+# appinfra_check_pytest_plugins [SUITE]: prints the -p options that load check_pytest/'s plugins
+# into make check's pytest run of SUITE (check.sh's suite names: cov, unit, perf, ...); make
+# test.profile (test_profile.sh) loads the same ones. The performance run does without
+# pytest_gc_freeze: it collects few tests, its conftest freezes around each one, and its
+# measurements are the ones a changed heap would disturb.
+appinfra_check_pytest_plugins() {
+    local plugins="-p pytest_hang -p pytest_exit_warnings"
+    [ "${1:-}" = perf ] || plugins+=" -p pytest_gc_freeze"
+    printf '%s' "$plugins"
+}
+
+# appinfra_folded_suites THRESHOLD MARKERS: prints the standalone suites (unit integration e2e
+# security) that make check's coverage run, with marker expression MARKERS, takes in, so that
+# they need no run of their own:
+#   ""            → coverage runs all tests → every standalone suite
+#   "<name>"      → that suite, if it is a standalone one
+#   "<a> or <b>…" → each named standalone suite
+# Anything else (`and`, `not`, parens, unknown names) → none. Performance is never folded: it
+# runs alone for accurate timing. None either when THRESHOLD is 0: coverage does not run, and a
+# suite folded into it would not run at all.
+appinfra_folded_suites() {
+    local markers="$2" standalone="unit integration e2e security" folded="" m
+    awk "BEGIN {exit !($1 > 0)}" 2>/dev/null || return 0
+    if [ -z "$markers" ]; then
+        printf '%s' "$standalone"
+    elif [[ "$markers" =~ ^[a-z0-9_]+([[:space:]]+or[[:space:]]+[a-z0-9_]+)*$ ]]; then
+        for m in $(echo "$markers" | sed -E 's/[[:space:]]+or[[:space:]]+/ /g'); do
+            case " $standalone " in *" $m "*) folded="${folded:+$folded }$m" ;; esac
+        done
+        printf '%s' "$folded"
+    fi
+}
+
+# appinfra_health_targets FOLDED: prints the make targets of make check's runs that write the
+# test-health reports, given the suites coverage takes in (appinfra_folded_suites): the runs that
+# execute unit, integration or e2e tests. Each records the placement of the tests it runs, and
+# what its unit tests did (appinfra/_suite_behavior.py), with the fixtures they share. That is
+# the coverage run (test.coverage) for the suites it folds, and the suite's own run (test.<suite>)
+# for the rest.
+appinfra_health_targets() {
+    local suite targets=""
+    for suite in unit integration e2e; do
+        case " $1 " in
+            *" $suite "*) case " $targets " in *" test.coverage "*) ;; *) targets="$targets test.coverage" ;; esac ;;
+            *) targets="$targets test.$suite" ;;
+        esac
+    done
+    printf '%s' "${targets# }"
+}
+
 # appinfra_has_test_files DIR: succeeds when DIR holds a .py file other than
 # __init__.py and conftest.py, at any depth. Any such file counts, whatever the
 # project's python_files: a wrongly counted directory costs a pytest run, a
@@ -119,6 +169,18 @@ appinfra_pytest_args() {
 appinfra_has_test_files() {
     [ -n "$(find "$1" -name '*.py' ! -name __init__.py ! -name conftest.py \
         -print -quit 2>/dev/null)" ]
+}
+
+# appinfra_suite_path SUITE BOUND FOUND: prints the path make check's run of SUITE collects from,
+# or fails when the suite has no tests. A suite in BOUND (APPINFRA_PYTEST_BOUND_SUITES) collects
+# from tests/<suite>/ alone and has tests when that directory holds test files; the suite plugin
+# stops a run that finds one of its tests elsewhere. Any other suite collects the whole tree,
+# tests/, for its marker, and has tests when FOUND (appinfra_suite_markers' names) holds it.
+appinfra_suite_path() {
+    case " ${2//[[:space:]]/ } " in
+        *" $1 "*) appinfra_has_test_files "tests/$1/" && printf '%s' "tests/$1/" ;;
+        *) case " ${3//[[:space:]]/ } " in *" $1 "*) printf '%s' tests/ ;; *) return 1 ;; esac ;;
+    esac
 }
 
 # appinfra_suite_markers: prints the markers named in the test files under
