@@ -4,10 +4,9 @@
 """check.sh (make check) loads check_pytest/pytest_gc_freeze.py into every test run but the
 performance one, whose timings a changed heap would disturb."""
 
-import subprocess
 from pathlib import Path
 
-from tests.helpers.check_sh import CHECK_SH, fixture_env
+from tests.helpers.check_sh import fixture_env, run_check
 
 # Each pytest controller writes its suite and whether the freeze plugin is loaded
 _CONFTEST = '''"""Suites, and whether each pytest run loads the freeze plugin."""
@@ -41,14 +40,7 @@ def test_every_run_but_performance_freezes(tmp_path: Path) -> None:
     env = fixture_env(
         tmp_path, FREEZE_LOG=str(log), APPINFRA_PYTEST_COVERAGE_THRESHOLD="1"
     )
-    result = subprocess.run(
-        ["bash", str(CHECK_SH)],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_check(tmp_path, env)
     assert result.returncode == 0, result.stdout + result.stderr
     runs = dict(line.split() for line in log.read_text().splitlines())
     assert runs == {"cov": "True", "e2e": "True", "perf": "False"}
