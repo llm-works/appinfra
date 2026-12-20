@@ -17,6 +17,7 @@ import glob
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Generator
 
 import pytest
@@ -26,16 +27,20 @@ _MAX_PROCESSES = 16
 # left to pytest-cov, which one process would only copy
 _FILES_PER_PROCESS = 32
 _SUFFIX = "precombine"
+# Seconds all processes together get to finish: the failure path, not a wait
+_TIMEOUT_S = 60.0
 
 # Combines the files it can read and prints them once saved: only those are deleted, and
 # only then. keep: coverage would delete each as it reads it, before the save.
 _COMBINE = """\
-import sys, coverage
+import os, sys, coverage
 from coverage.exceptions import CoverageException
 
 def readable(path):
+    if not os.path.isfile(path):  # combine() would raise for it
+        return False
     try:
-        coverage.CoverageData(path, read_only=True).read()
+        coverage.CoverageData(path).read()
     except CoverageException:
         return False
     return True
@@ -87,15 +92,29 @@ def _start(
     return procs
 
 
+def _combined(proc: subprocess.Popen[str], deadline: float) -> list[str] | None:
+    """The files *proc* combined; None if it failed or outlived *deadline* (then killed)."""
+    try:
+        out = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))[0]
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return None
+    return out.splitlines() if proc.returncode == 0 else None
+
+
 def precombine(data_file: str, config_file: str, files: list[str], count: int) -> None:
-    """Combine files in count processes, each into ``data_file.precombine.N``."""
+    """Combine files in count processes, each into ``data_file.precombine.<pid>.N``."""
+    # An earlier run's output stays for pytest-cov; the pid keeps this run's from its names
+    files = [f for f in files if f".{_SUFFIX}." not in os.path.basename(f)]
     shares = [files[i::count] for i in range(count)]
-    outputs = [f"{data_file}.{_SUFFIX}.{i}" for i in range(count)]
+    outputs = [f"{data_file}.{_SUFFIX}.{os.getpid()}.{i}" for i in range(count)]
     procs = _start(outputs, shares, config_file)
+    deadline = time.monotonic() + _TIMEOUT_S
     for proc, output in zip(procs, outputs, strict=True):
-        combined = proc.communicate()[0].splitlines()
+        combined = _combined(proc, deadline)
         # What a failed process wrote goes, and its files stay for pytest-cov
-        _remove(combined if proc.returncode == 0 else [output, output + "-journal"])
+        _remove([output, output + "-journal"] if combined is None else combined)
 
 
 def _precombine_run(session: pytest.Session) -> None:
@@ -105,14 +124,17 @@ def _precombine_run(session: pytest.Session) -> None:
     plugin = session.config.pluginmanager.getplugin("_cov")
     controller = getattr(plugin, "cov_controller", None)
     if controller is None:
-        if session.config.getoption("cov_source", None):  # asked for, but not found
+        options = session.config.option
+        off = getattr(options, "no_cov", False)
+        if getattr(options, "cov_source", None) and not off:  # asked for, yet not found
             raise RuntimeError("pytest-cov's controller not found")
         return
     config = controller.cov.config
     data_file = os.path.abspath(config.data_file)
     pattern = glob.escape(data_file) + ".*"
     files = sorted(f for f in glob.glob(pattern) if not f.endswith("-journal"))
-    cpus = max(1, (os.cpu_count() or 1) // 2)  # half, as the coverage run's own share
+    # Half the CPUs, the coverage run's default share
+    cpus = max(1, (os.cpu_count() or 1) // 2)
     count = min(cpus, _MAX_PROCESSES, len(files) // _FILES_PER_PROCESS)
     if count > 1:
         config_file = config.config_file if isinstance(config.config_file, str) else ""

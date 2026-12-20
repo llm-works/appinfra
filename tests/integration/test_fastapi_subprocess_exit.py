@@ -258,7 +258,9 @@ class TestSubprocessExit:
         try:
             _wait_ready(server.port)
             thread, result = _start_pending_request(
-                server.port, lambda: server.inbox.recv(timeout=30.0) is not None
+                server.port,
+                # True, or TimeoutError if it never comes
+                lambda: server.inbox.recv(timeout=30.0) is not None,
             )
 
             started = time.monotonic()

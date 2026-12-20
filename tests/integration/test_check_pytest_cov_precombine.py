@@ -5,6 +5,7 @@
 processes, losing none of what they hold."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -60,7 +61,8 @@ def test_combines_every_file_into_one_per_process(tmp_path: Path) -> None:
     _load().precombine(data_file, "", files, 2)
 
     left = sorted(path.name for path in tmp_path.iterdir())
-    assert left == ["data.precombine.0", "data.precombine.1"]  # the six are gone
+    pid = os.getpid()
+    assert left == [f"data.precombine.{pid}.0", f"data.precombine.{pid}.1"]  # six gone
     assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6}
 
 
@@ -101,6 +103,40 @@ def test_a_process_that_cannot_start_leaves_every_file(
     assert _lines(tmp_path, source) == set(range(1, 7))
 
 
+def test_a_process_that_never_ends_is_killed_and_its_files_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_file, source, files = _data_files(tmp_path, 4)
+    plugin = _load()
+    real = subprocess.Popen
+    started: list[subprocess.Popen[str]] = []
+
+    def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
+        if args[3].endswith(".precombine.0"):  # never ends
+            args = [sys.executable, "-c", "import signal; signal.pause()"]
+        started.append(real(args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(plugin.subprocess, "Popen", popen)
+    monkeypatch.setattr(plugin, "_TIMEOUT_S", 0.0)  # its wait is over at once
+    plugin.precombine(data_file, "", files, 2)
+
+    assert started[0].poll() is not None  # killed and reaped
+    assert not Path(f"{data_file}.precombine.{os.getpid()}.0").exists()
+    assert _lines(tmp_path, source) == {1, 2, 3, 4}
+
+
+def test_a_leftover_output_stays_for_pytest_cov(tmp_path: Path) -> None:
+    data_file, source, files = _data_files(tmp_path, 6)
+    leftover = CoverageData(f"{data_file}.precombine.0")  # from an interrupted run
+    leftover.add_lines({source: [99]})
+    leftover.write()
+
+    _load().precombine(data_file, "", [f"{data_file}.precombine.0", *files], 2)
+
+    assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6, 99}
+
+
 def test_a_failed_process_loses_no_other_process_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -108,12 +144,12 @@ def test_a_failed_process_loses_no_other_process_data(
     plugin = _load()
     real = subprocess.Popen
 
-    def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+    def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
         # Each process ends before the next starts; process 1 fails, writing nothing
         if args[3].endswith(".precombine.1"):
             args = [sys.executable, "-c", "raise SystemExit(1)"]
         proc = real(args, **kwargs)
-        proc.wait()
+        proc.wait(timeout=60)
         return proc
 
     monkeypatch.setattr(plugin.subprocess, "Popen", popen)
