@@ -244,3 +244,8 @@ test.coverage.json:: ## generates JSON coverage report
 test.coverage.rank:: ## shows files ranked by missed lines (descending)
 	@$(MAKE) test.coverage 2>&1 | grep -E "$(APPINFRA_PYTEST_COVERAGE_PKG).*[0-9]+\s+[1-9]" | awk '{print $$3, $$1}' | sort -rn | head -20
 .PHONY: test.coverage.rank
+
+# test_profile.sh reads the settings check.sh reads, which Makefile.dev exports
+test.profile:: ## profiles make check's test runs one at a time: phases, load, slowest tests
+	@bash $(APPINFRA_SCRIPTS)/test_profile.sh $(APPINFRA_DEV_TEST_PROFILE_ARGS)
+.PHONY: test.profile
