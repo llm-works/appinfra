@@ -37,7 +37,10 @@ def pytest_configure(config: pytest.Config) -> None:
     recorder = _Recorder(open(path, "a", encoding="utf-8"))  # noqa: SIM115 - closed at unconfigure
     config.pluginmanager.register(recorder, "appinfra_profile")
     config.pluginmanager.register(_Outer(recorder), "appinfra_profile_outer")
-    recorder.event("configured")
+    # The workers xdist starts (auto already resolved to a count), 0 without xdist
+    recorder.event(
+        "configured", workers=getattr(config.option, "numprocesses", None) or 0
+    )
 
 
 class _Recorder:
@@ -47,6 +50,7 @@ class _Recorder:
         self._out = out
         self._starts: dict[tuple[str, str], float] = {}
         self._failed: set[tuple[str, str]] = set()
+        self._logstarts: dict[str, float] = {}
 
     def event(self, name: str, **fields: Any) -> None:
         """Write one event, timed now unless the fields carry their own times."""
@@ -64,21 +68,28 @@ class _Recorder:
         """This process has collected: a run without workers."""
         self.event("collected", worker="main", tests=len(session.items))
 
+    def pytest_runtest_logstart(self, nodeid: str) -> None:
+        """A test is starting: its start, for a crash before any of its reports."""
+        self._logstarts[nodeid] = time.time()
+
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         """Join a test's setup, call and teardown into one span, written at its teardown."""
         node = getattr(report, "node", None)
         key = (report.nodeid, node.gateway.id if node is not None else "main")
         # A test that crashed its worker gets one report from pytest-xdist instead of the rest:
-        # when "???" and no times (0), so its span ends when that report arrives
+        # when "???" and no times (0), so its span ends when that report arrives and, after a
+        # crash in setup, starts when the worker said the test began
         crashed = report.when == "???"
         stop = time.time() if crashed else report.stop
-        self._starts.setdefault(key, stop if crashed else report.start)
+        logstart = self._logstarts.get(report.nodeid, stop)
+        self._starts.setdefault(key, logstart if crashed else report.start)
         if report.failed:
             self._failed.add(key)
         if report.when != "teardown" and not crashed:
             return
         failed = key in self._failed
         self._failed.discard(key)
+        self._logstarts.pop(report.nodeid, None)
         self.event(
             "test",
             nodeid=key[0],

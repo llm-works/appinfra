@@ -62,10 +62,15 @@ class Run:
     marks: dict[str, float]
     collected: dict[str, float]
     tests: list[Span]
+    # The xdist workers asked for, 0 if not recorded: a crashed worker's replacement is not
+    # one more
+    asked: int
 
     @property
     def workers(self) -> int:
-        """Return how many processes ran tests."""
+        """Return how many processes ran tests at once."""
+        if self.asked:
+            return self.asked
         return max(len(self.collected), len({span.worker for span in self.tests}), 1)
 
 
@@ -74,6 +79,7 @@ def load(lines: Iterable[str], launch: float, ended: float) -> Run:
     marks: dict[str, float] = {}
     collected: dict[str, float] = {}
     tests: list[Span] = []
+    asked = 0
     for line in lines:
         if not line.strip():
             continue
@@ -93,7 +99,8 @@ def load(lines: Iterable[str], launch: float, ended: float) -> Run:
             collected[record["worker"]] = record["t"]
         else:
             marks[event] = record["t"]
-    return Run(launch, ended, marks, collected, tests)
+            asked = record.get("workers", asked)
+    return Run(launch, ended, marks, collected, tests, asked)
 
 
 _PHASES = [
@@ -114,7 +121,9 @@ def phases(run: Run) -> list[tuple[str, float, float]]:
     """
     points = dict(run.marks)
     if run.collected:
-        points["collected"] = max(run.collected.values())
+        # Once the workers asked for have collected: a crashed worker's replacement collects
+        # later, while tests run
+        points["collected"] = sorted(run.collected.values())[: run.workers][-1]
     if run.tests:
         points["tests_end"] = max(span.stop for span in run.tests)
     points["ended"] = run.ended
