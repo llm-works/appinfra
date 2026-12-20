@@ -60,6 +60,8 @@ def test_a_service_runs_until_stopped_then_finalizes(
     task = services.spawn(Probe(lg, "svc", steps, value=7, park=True))
     task.wait_ready(DUE)
     assert recv_all(steps, 2) == ["setup", "run"]
+    # Its worker's acceptance comes on another path than the steps and readiness
+    task.wait_accepted(DUE)
     assert task.name == "svc" and task.state is TaskState.RUNNING
     task.cancel()
     # Its run returns on the stop, and the stop ends the task, as it ends an
