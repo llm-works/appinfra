@@ -144,6 +144,23 @@ appinfra_folded_suites() {
     fi
 }
 
+# appinfra_health_targets FOLDED: prints the make targets of make check's runs that write the
+# test-health reports, given the suites coverage takes in (appinfra_folded_suites): the runs that
+# execute unit, integration or e2e tests. Each records the placement of the tests it runs, and
+# what its unit tests did (appinfra/_suite_behavior.py), with the fixtures they share. That is
+# the coverage run (test.coverage) for the suites it folds, and the suite's own run (test.<suite>)
+# for the rest.
+appinfra_health_targets() {
+    local suite targets=""
+    for suite in unit integration e2e; do
+        case " $1 " in
+            *" $suite "*) case " $targets " in *" test.coverage "*) ;; *) targets="$targets test.coverage" ;; esac ;;
+            *) targets="$targets test.$suite" ;;
+        esac
+    done
+    printf '%s' "${targets# }"
+}
+
 # appinfra_has_test_files DIR: succeeds when DIR holds a .py file other than
 # __init__.py and conftest.py, at any depth. Any such file counts, whatever the
 # project's python_files: a wrongly counted directory costs a pytest run, a

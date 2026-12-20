@@ -328,20 +328,9 @@ HEALTH_ENV=""
 if [ "$TEST_HEALTH" != false ]; then
     HEALTH_ENV="_APPINFRA_CHECK_SUITE_HEALTH_DIR=$(printf '%q' "$HEALTH_DIR") "
 fi
-# The runs that execute unit, integration or e2e tests write the reports: each records the
-# placement of the tests it runs, and what its unit tests did (appinfra/_suite_behavior.py),
-# with the fixtures they share. That is the coverage run for the suites it
-# folds, and the suite's own run for the rest. The Test structure health line follows the last
-# of them to finish.
-HEALTH_MARKERS="unit integration e2e"
-HEALTH_TARGETS=""
-for _m in $HEALTH_MARKERS; do
-    case " $FOLDED_MARKERS " in
-        *" $_m "*) case " $HEALTH_TARGETS " in *" test.coverage "*) ;; *) HEALTH_TARGETS="$HEALTH_TARGETS test.coverage" ;; esac ;;
-        *) HEALTH_TARGETS="$HEALTH_TARGETS test.$_m" ;;
-    esac
-done
-HEALTH_TARGETS="${HEALTH_TARGETS# }"
+# The runs that write the reports (appinfra_health_targets in _settings.sh). The Test structure
+# health line follows the last of them to finish.
+HEALTH_TARGETS="$(appinfra_health_targets "$FOLDED_MARKERS")"
 
 # A check that warns ends its output with "Warnings: <summary>", which its line shows.
 
@@ -448,7 +437,7 @@ _MARKERS_FOUND=$(appinfra_suite_markers | tr '\n' ' ')
 # elsewhere. Any other suite collects the whole tree for its marker.
 _pytest_cmd_for() {
     local suite="$1" marker="$2" flags="$3" path="tests/" found=false health_env=""
-    case " $HEALTH_MARKERS " in *" $marker "*) health_env="$HEALTH_ENV" ;; esac
+    case " $HEALTH_TARGETS " in *" test.$marker "*) health_env="$HEALTH_ENV" ;; esac
     case " ${BOUND_SUITES//[[:space:]]/ } " in
         *" $marker "*)
             path="tests/$marker/"

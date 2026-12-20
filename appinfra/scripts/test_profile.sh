@@ -34,6 +34,9 @@ CHECK_WORKERS="$(appinfra_setting APPINFRA_PYTEST_CHECK_WORKERS 0.25 share)" || 
 BOUND_SUITES="$(appinfra_setting APPINFRA_PYTEST_BOUND_SUITES "" suites)" || exit 2
 PYTEST_ARGS="$(appinfra_pytest_args APPINFRA_PYTEST_ARGS)" || exit 2
 MARKERS="${APPINFRA_PYTEST_COVERAGE_MARKERS:-unit}"
+# Test structure health (false, warn or strict, as check.sh reads it): when on, the runs that
+# write its reports in make check do here too, into their own run's directory
+HEALTH="$(printf '%s' "${APPINFRA_DEV_TEST_HEALTH:-false}" | tr '[:upper:]' '[:lower:]')"
 
 export PYTHONPATH="${SCRIPT_DIR}/check_pytest${PYTHONPATH:+:${PYTHONPATH}}"
 export APPINFRA_PYTEST_HANG_DUMP_SECONDS="${APPINFRA_PYTEST_HANG_DUMP_SECONDS:-120}"
@@ -49,6 +52,12 @@ profile() {
     shift 4
     while [ "$1" != -- ]; do cmd+=("$1"); shift; done
     shift
+    case " $HEALTH_TARGETS " in
+        *" test.$name "*)
+            [ "$HEALTH" = false ] ||
+                cmd+=("_APPINFRA_CHECK_SUITE_HEALTH_DIR=${PROFILE_DIR}/${name}/suite-health")
+            ;;
+    esac
     cmd+=("$PYTHON" -m pytest "$@" "${plugins[@]}" -p pytest_profile -q -rEfs)
     cmd+=(-n "$(appinfra_worker_count "$share" "$NPROC")" --dist=worksteal)
     cmd+=(${extra[@]+"${extra[@]}"})
@@ -58,6 +67,7 @@ profile() {
 }
 
 covered="$(appinfra_folded_suites "$COVERAGE_TARGET" "$MARKERS")"
+HEALTH_TARGETS="$(appinfra_health_targets "$covered")"
 
 top=("$@")
 cd "$PROJECT_ROOT"
