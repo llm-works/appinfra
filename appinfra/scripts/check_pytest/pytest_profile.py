@@ -68,10 +68,14 @@ class _Recorder:
         """Join a test's setup, call and teardown into one span, written at its teardown."""
         node = getattr(report, "node", None)
         key = (report.nodeid, node.gateway.id if node is not None else "main")
-        self._starts.setdefault(key, report.start)
+        # A test that crashed its worker gets one report from pytest-xdist instead of the rest:
+        # when "???" and no times (0), so its span ends when that report arrives
+        crashed = report.when == "???"
+        stop = time.time() if crashed else report.stop
+        self._starts.setdefault(key, stop if crashed else report.start)
         if report.failed:
             self._failed.add(key)
-        if report.when != "teardown":
+        if report.when != "teardown" and not crashed:
             return
         failed = key in self._failed
         self._failed.discard(key)
@@ -80,7 +84,7 @@ class _Recorder:
             nodeid=key[0],
             worker=key[1],
             start=self._starts.pop(key),
-            stop=report.stop,
+            stop=stop,
             outcome="failed" if failed else "passed",
         )
 

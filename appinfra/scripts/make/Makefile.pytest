@@ -244,14 +244,3 @@ test.coverage.json:: ## generates JSON coverage report
 test.coverage.rank:: ## shows files ranked by missed lines (descending)
 	@$(MAKE) test.coverage 2>&1 | grep -E "$(APPINFRA_PYTEST_COVERAGE_PKG).*[0-9]+\s+[1-9]" | awk '{print $$3, $$1}' | sort -rn | head -20
 .PHONY: test.coverage.rank
-
-# test_profile.sh builds make check's coverage run and its other suites' runs from the settings
-# check.sh reads; exported here too, for a project that includes this file without Makefile.dev
-export APPINFRA_DEV_PKG_NAME APPINFRA_DEV_PROJECT_ROOT APPINFRA_PYTEST_ARGS
-export APPINFRA_PYTEST_COVERAGE_MARKERS APPINFRA_PYTEST_COVERAGE_THRESHOLD
-export APPINFRA_PYTEST_COVERAGE_WORKERS APPINFRA_PYTEST_CHECK_WORKERS
-export APPINFRA_PYTEST_HANG_DUMP_SECONDS APPINFRA_DEV_TEST_HEALTH PYTHON
-
-test.profile:: ## profiles make check's tests but performance, run by run: phases, busy workers, slowest tests and modules
-	@bash $(APPINFRA_SCRIPTS)/test_profile.sh
-.PHONY: test.profile

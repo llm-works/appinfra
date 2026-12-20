@@ -13,9 +13,14 @@
 # leave out (all of them with the coverage threshold at 0), on APPINFRA_PYTEST_CHECK_WORKERS. make
 # check runs these side by side; here each has the machine to itself.
 #
-# Usage: test_profile.sh [--top N]   (run via make test.profile, which exports the settings)
+# Usage: test_profile.sh   (run via make test.profile, which exports the settings)
 
 set -euo pipefail
+
+if [ $# -gt 0 ]; then
+    echo "Usage: $(basename "$0")   (no options; run via make test.profile)" >&2
+    exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./_settings.sh
@@ -47,8 +52,7 @@ status=0
 # profile TITLE NAME SUITE SHARE ENV ARGS: one profiled pytest run, its files in PROFILE_DIR/NAME;
 # ENV (assignments) and ARGS (pytest's) are shell text. The command is evaluated as check.sh
 # evaluates its own, so PYTHON and APPINFRA_PYTEST_ARGS may hold a ~ path, arguments or quotes.
-# Exit 5, no tests selected, is no failure, as in make check. ${a[@]+...}: an empty array is an
-# unbound variable to set -u in bash 3.2
+# Exit 5, no tests selected, is no failure, as in make check.
 profile() {
     local name="$2" env="$5" rc=0
     case " $HEALTH_TARGETS " in
@@ -58,7 +62,7 @@ profile() {
             ;;
     esac
     eval "${PYTHON} $(printf '%q ' "${SCRIPT_DIR}/profile_report.py" --dir "${PROFILE_DIR}/${name}" \
-        --title "$1" ${top[@]+"${top[@]}"}) -- env ${env}_APPINFRA_CHECK_PYTEST_SUITE=$3 \
+        --title "$1") -- env ${env}_APPINFRA_CHECK_PYTEST_SUITE=$3 \
         ${PYTHON} -m pytest $6 ${PLUGINS} -p pytest_profile -q -rEfs \
         -n $(appinfra_worker_count "$4" "$NPROC") --dist=worksteal ${PYTEST_ARGS}" || rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ] || status=$rc
@@ -68,7 +72,6 @@ profile() {
 covered="$(appinfra_folded_suites "$COVERAGE_TARGET" "$MARKERS")"
 HEALTH_TARGETS="$(appinfra_health_targets "$covered")"
 
-top=("$@")
 cd "$PROJECT_ROOT"
 rm -rf "$PROFILE_DIR"
 mkdir -p "$PROFILE_DIR"

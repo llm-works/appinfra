@@ -114,9 +114,9 @@ For API stability guarantees and deprecation policy, see
   `Scheduler` of its own and `default_target` `SCHED`, `scheduler()` and `pool()`;
   `SchedulerConfig` reads a scheduler section). A runtime from `Factory` logs as `runtime`;
   `Factory(lg).runtime()` needs no config. See `docs/api/runtime.md`.
-- `make test.profile`: runs `make check`'s tests but performance, one pytest run after another,
-  and reports where each run's wall-clock time went: phases to the process exit, busy workers
-  over time, the tests holding up the finish, the longest tests and modules.
+- `make test.profile`: runs every suite `make check` runs but performance, one pytest run after
+  another, and reports where each run's wall-clock time went: phases to the process exit, busy
+  workers over time, the tests holding up the finish, the longest tests and modules.
 
 ### Changed
 - `make check`'s test runs freeze the collected tests out of the garbage collector's reach,

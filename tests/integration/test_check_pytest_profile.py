@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,10 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "appinfra" / "scripts"
 
 _TESTS = """
 import gc
+import os
+
+def test_crashes():
+    os._exit(1)  # kills its xdist worker: xdist reports the test failed, with no teardown
 
 def test_passes():
     pass
@@ -50,7 +55,8 @@ def test_profiles_a_run_on_workers(
         "-p",
         "pytest_gc_freeze",
     ]
-    result = subprocess.run(
+    # A session of its own: on a hang, pytest and its workers are killed with it
+    proc = subprocess.Popen(
         [
             sys.executable,
             str(SCRIPTS / "profile_report.py"),
@@ -65,15 +71,21 @@ def test_profiles_a_run_on_workers(
             "-q",
         ],
         cwd=pytester.path,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        check=False,
-        timeout=120,
+        start_new_session=True,
     )
-    assert result.returncode == 1, result.stderr  # pytest's status: test_fails failed
-    assert "1 failed, 2 passed" in result.stdout.splitlines()[0]  # test_frozen passed
-    assert "  tests      3       1 failed\n  workers    2\n" in result.stdout
-    assert "\033[" not in result.stdout  # not a terminal: no colors
+    try:
+        stdout, stderr = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        stdout, stderr = proc.communicate()
+        pytest.fail(f"profile_report.py still running after 120s:\n{stdout}{stderr}")
+    assert proc.returncode == 1, stderr  # pytest's status: tests failed
+    assert "2 failed, 2 passed" in stdout.splitlines()[0]  # test_frozen passed
+    assert "  tests      4       2 failed\n" in stdout
+    assert "\033[" not in stdout  # not a terminal: no colors
     events = [
         json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()
     ]
@@ -85,4 +97,8 @@ def test_profiles_a_run_on_workers(
         "session_end",
         "unconfigured",
     ]
-    assert {e["worker"] for e in events if e["event"] == "collected"} == {"gw0", "gw1"}
+    assert {e["worker"] for e in events if e["event"] == "collected"} >= {"gw0", "gw1"}
+    # the crashed test's span ends when xdist reports the crash, not at the epoch
+    (crashed,) = [e for e in events if e.get("nodeid") == "test_inner.py::test_crashes"]
+    assert crashed["outcome"] == "failed"
+    assert 0 < crashed["start"] <= crashed["stop"]

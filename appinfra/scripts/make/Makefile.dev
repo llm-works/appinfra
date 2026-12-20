@@ -314,6 +314,11 @@ check.raw:: ## Full checks with every tool's output as is, no warning policy (fo
 	@bash $(APPINFRA_DEV_CHECK_SCRIPT) --raw
 .PHONY: check.raw
 
+# test_profile.sh reads the settings check.sh reads, exported above
+test.profile:: ## profiles every suite make check runs but performance, run by run: phases, busy workers, slowest tests and modules
+	@bash $(APPINFRA_SCRIPTS)/test_profile.sh
+.PHONY: test.profile
+
 check.nt:: ## Code quality checks only (no tests)
 	@bash $(APPINFRA_DEV_CHECK_SCRIPT) --fail-fast --skip-tests
 .PHONY: check.nt
