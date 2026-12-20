@@ -135,8 +135,9 @@ def test_a_process_that_never_ends_is_killed_and_its_files_stay(
 
     def popen(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
         hangs = _number(args[3]) == 0
+        # Never ends, as far as the test goes; bounded, so an unbounded wait fails the test
         if hangs:
-            args = [sys.executable, "-c", "import signal; signal.pause()"]
+            args = [sys.executable, "-c", "import time; time.sleep(60)"]
         started.append(real(args, **kwargs))
         if not hangs:  # done before its turn: the deadline is past by then
             started[-1].wait(timeout=60)
