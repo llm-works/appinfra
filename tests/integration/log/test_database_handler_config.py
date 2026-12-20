@@ -74,6 +74,15 @@ def shipped(table: str, tmp_path: Path) -> DotDict:
     return DotDict(logging=logging_section, dbs=infra.dbs.dict())
 
 
+def close_all(lg: Logger) -> None:
+    """Close *lg*'s handlers, a database one flushing its batch, then close
+    the pool of the database it was built with."""
+    for handler in lg.handlers:
+        handler.close()
+        if isinstance(handler, DatabaseHandler):
+            handler.handler_config.db_interface.dispose()
+
+
 def test_every_shipped_handler_builds_once_enabled(table: str, tmp_path: Path) -> None:
     config = shipped(table, tmp_path)
     lg, _ = setup_logging_from_config(config)
@@ -92,8 +101,7 @@ def test_every_shipped_handler_builds_once_enabled(table: str, tmp_path: Path) -
         assert built.critical_flush_timeout == 5.0
         assert built.fallback_to_console is True
     finally:
-        for handler in lg.handlers:
-            handler.close()
+        close_all(lg)
 
 
 def test_the_shipped_database_handler_writes_a_record(
@@ -103,8 +111,7 @@ def test_the_shipped_database_handler_writes_a_record(
     try:
         lg.warning("written from config", extra={"case": "db"})
     finally:
-        for handler in lg.handlers:
-            handler.close()  # the database handler flushes its batch
+        close_all(lg)
     pg = PG(pg_logger, pg_config)
     try:
         with pg.session() as session:

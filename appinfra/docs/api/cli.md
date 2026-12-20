@@ -102,7 +102,7 @@ appinfra scaffold my-api --with-db --with-server
 | `--path` | Directory to create project in (default: current) |
 | `--with-db` | Include database configuration and examples |
 | `--with-server` | Include HTTP server configuration and examples |
-| `--with-logging-db` | Include database logging handler configuration |
+| `--with-logging-db` | Include database logging handler configuration, and the database it names |
 | `--makefile-style` | `standalone` or `framework` (default: standalone) |
 
 ### doctor

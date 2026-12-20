@@ -159,6 +159,13 @@ class TestPreserveSpecialFields:
 
         assert filtered_config["table"] == "logs"
 
+    def test_a_critical_flush_that_is_not_a_section_is_a_config_error(self):
+        """critical_flush: true, not a section of its keys."""
+        handler_config = {"table": "logs", "critical_flush": True}
+
+        with pytest.raises(LogConfigError, match="critical_flush"):
+            _preserve_special_fields("database", handler_config, {})
+
 
 class TestConvertConsoleStream:
     """Test _convert_console_stream helper."""

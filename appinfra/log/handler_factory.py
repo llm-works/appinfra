@@ -10,6 +10,7 @@ to their corresponding handler configuration classes.
 
 import logging
 import sys
+from collections.abc import Mapping
 from typing import Any, cast
 
 from .builder.console import ConsoleHandlerConfig
@@ -105,6 +106,10 @@ def _preserve_special_fields(
 
     if handler_type == "database" and handler_config.get("critical_flush"):
         section = handler_config["critical_flush"]
+        if not isinstance(section, Mapping):
+            raise LogConfigError(
+                "database handler: critical_flush must be a section of its keys"
+            )
         for key, arg in _CRITICAL_FLUSH_ARGS.items():
             if key in section:
                 filtered_config[arg] = section[key]

@@ -388,6 +388,24 @@ class TestGenerateConfig:
             assert "server:" in content
             assert "type: database" in content
 
+    def test_logging_to_a_database_writes_the_database_it_names(self, tmp_path):
+        """--with-logging-db alone: the handler's db: main is in dbs."""
+        (tmp_path / "myproject" / "etc").mkdir(parents=True)
+        tool = ScaffoldTool()
+        tool._logger = Mock()
+
+        tool._generate_config(
+            tmp_path,
+            "myproject",
+            with_db=False,
+            with_server=False,
+            with_logging_db=True,
+        )
+
+        content = (tmp_path / "myproject" / "etc" / "infra.yaml").read_text()
+        assert "db: main" in content
+        assert "\ndbs:\n  main:\n" in content
+
 
 # =============================================================================
 # Test App Generation Methods

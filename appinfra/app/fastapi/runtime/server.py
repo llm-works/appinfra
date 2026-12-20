@@ -396,6 +396,8 @@ class Server:
         Raises:
             TimeoutError: If the subprocess outlived its kill; it is lost, and
                 a later stop() has none to stop.
+            RuntimeFailedError: If the runtime of the server's own has failed;
+                it is shut down all the same.
         """
         _refuse_on_a_loop("stop")
         if timeout < 0:

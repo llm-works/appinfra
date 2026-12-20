@@ -193,7 +193,12 @@ class Crossing:
 
     def watch_log(self, on_end: Callable[[], None]) -> None:
         """Have the relay handle the child's records until its log socket
-        ends, then call *on_end* on the relay's thread; once."""
+        ends, then call *on_end* on the relay's thread; once.
+
+        Raises:
+            ClosedError: If the relay's thread has died; *on_end* is then
+                never called.
+        """
         log, self._log = self._log, None
         if log is not None:
             self._relay.watch(log, self._log_buffer, on_end)

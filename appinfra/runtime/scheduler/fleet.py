@@ -40,7 +40,8 @@ class _WorkersNeverReadyError(Exception):
 
 
 class _RuntimeClosingError(Exception):
-    """The scheduler's runtime refused a worker: it is shutting down, a stop."""
+    """The scheduler's runtime refused a worker: it is shutting down or has
+    failed, which stops every task; either way, a stop."""
 
 
 class _Worker:
@@ -215,7 +216,7 @@ class Fleet:
             return self._runtime._spawn_for(
                 self._spawner, self._worker, args, name, events, Target.ISOLATED, lg
             )
-        except NotRunningError as e:  # only this refusal is the runtime shutting down
+        except NotRunningError as e:  # only this refusal: shutting down, or failed
             raise _RuntimeClosingError from e
 
     def ready(self, wid: int) -> _Worker | None:

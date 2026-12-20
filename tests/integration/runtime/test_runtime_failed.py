@@ -7,6 +7,7 @@ RuntimeFailedError, the thread's exception its cause."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 
 import pytest
@@ -16,6 +17,8 @@ from appinfra.runtime import (
     ProcessExitError,
     Runtime,
     RuntimeFailedError,
+    Scheduler,
+    SchedulerPolicy,
     Target,
     this_task,
 )
@@ -80,6 +83,20 @@ def ends_its_rt_io() -> None:
     this_task().stop.wait(DUE)
 
 
+def _end_rt_io(rt: Runtime) -> None:
+    """End *rt*'s rt-io; return once the failure has stopped a task."""
+    running = rt.spawn(waits_for_stop)
+    assert rt._io is not None  # Private: its rt-io
+    rt._io.call_soon(ends_its_thread)
+    assert running.wait(DUE)
+
+
+def _shut(rt: Runtime) -> None:
+    """Shut *rt* down after a test, failed or not; any assertion is the test's."""
+    with contextlib.suppress(RuntimeFailedError):
+        rt.shutdown(DUE)
+
+
 def _assert_failed(rt: Runtime, thread: str, cause: type[BaseException]) -> None:
     """*rt* has failed of *thread*'s end with *cause*: spawn() and shutdown()
     raise it."""
@@ -100,20 +117,24 @@ def test_a_log_thread_that_dies_fails_the_runtime(lg: Logger) -> None:
         rt.spawn(logs_die, target=Target.ISOLATED)
         assert running.wait(DUE)  # stopped by the failure
         _assert_failed(rt, "appinfra-rt-log", SystemExit)
-    finally:
         with pytest.raises(RuntimeFailedError):
             rt.shutdown(DUE)  # each call raises it
+    finally:
+        _shut(rt)
 
 
 @DIES
 def test_an_rt_io_that_dies_fails_the_runtime(lg: Logger) -> None:
     rt = Runtime(lg, local_config())
     rt.start()
-    running = rt.spawn(waits_for_stop)
-    assert rt._io is not None  # Private: its rt-io
-    rt._io.call_soon(ends_its_thread)
-    assert running.wait(DUE)
-    _assert_failed(rt, "appinfra-rt-io", SystemExit)
+    try:
+        running = rt.spawn(waits_for_stop)
+        assert rt._io is not None  # Private: its rt-io
+        rt._io.call_soon(ends_its_thread)
+        assert running.wait(DUE)
+        _assert_failed(rt, "appinfra-rt-io", SystemExit)
+    finally:
+        _shut(rt)
 
 
 @DIES
@@ -126,6 +147,44 @@ def test_leaving_the_with_block_raises_the_failure(lg: Logger) -> None:
         rt.spawn(logs_die, target=Target.ISOLATED)
         assert running.wait(DUE)
     assert isinstance(failed.value.__cause__, SystemExit)
+
+
+@DIES
+def test_a_sched_spawn_on_a_failed_runtime_raises_the_failure(lg: Logger) -> None:
+    def spawner(rt: Runtime) -> Scheduler:
+        return Scheduler(rt, SchedulerPolicy(max_workers=1))
+
+    rt = Runtime(lg, local_config(), spawner=spawner)
+    rt.start()
+    try:
+        _end_rt_io(rt)
+        with pytest.raises(RuntimeFailedError) as spawned:
+            rt.spawn(nothing, target=Target.SCHED)
+        assert isinstance(spawned.value.__cause__, SystemExit)
+    finally:
+        _shut(rt)
+
+
+@DIES
+def test_an_interrupt_leaving_the_with_block_wins_over_the_failure(
+    lg: Logger,
+) -> None:
+    with pytest.raises(KeyboardInterrupt), Runtime(lg, local_config()) as rt:
+        _end_rt_io(rt)
+        raise KeyboardInterrupt
+
+
+@DIES
+def test_an_error_leaving_the_with_block_gives_way_to_the_failure(
+    lg: Logger,
+) -> None:
+    with (
+        pytest.raises(RuntimeFailedError) as failed,
+        Runtime(lg, local_config()) as rt,
+    ):
+        _end_rt_io(rt)
+        raise ValueError("a consequence")
+    assert isinstance(failed.value.__context__, ValueError)
 
 
 def test_a_childs_rt_io_that_dies_fails_its_task_not_the_runtime(
