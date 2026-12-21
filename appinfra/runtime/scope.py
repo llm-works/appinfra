@@ -354,17 +354,30 @@ class Scope(Branch, Generic[T]):
         """Take no more tasks, and cancel every task still running as
         Task.cancel(*timeout*) does: the scope is no level of its own. A task
         held later is cancelled with the first cancel's timeout. Returns at
-        once: ``scope.cancel().join()``."""
+        once: ``scope.cancel().join()``.
+
+        Raises:
+            BaseException: An interrupt a task's end function raised, once
+                every task is cancelled.
+        """
         checked(timeout)  # before any state: a refused one leaves none
         with self._spawn_lock:  # a spawn under way has added its task by now
             if not self._cancelled:
                 self._cancelled, self._timeout = True, timeout
-        # Through the tree: each task once, at its level, latest first
+        steps: list[Callable[[], object]] = []
+        reached: set[int] = set()
         rt = self._runtime()
-        reached = set() if rt is None else rt._cancel_node(self._node, timeout)
-        for task in reversed(self.tasks):  # those the tree does not hold
-            if task.id not in reached:
-                task.cancel(timeout)
+        # Through the tree: each task once, at its level, latest first
+        if rt is not None:
+            marked = rt._cancelled_below_node(self._node, timeout)
+            steps = [functools.partial(rt._cancel, t) for t in marked]
+            reached = {t.id for t in marked}
+        steps += [  # those the tree does not hold
+            functools.partial(task.cancel, timeout)
+            for task in reversed(self.tasks)
+            if task.id not in reached
+        ]
+        run_each(steps)
         return self
 
     def kill(self) -> Self:

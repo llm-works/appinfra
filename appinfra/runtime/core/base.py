@@ -489,7 +489,7 @@ class _Runtime:
         still running at its deadline is killed."""
         policy = policy_of(timeout, self._stop_policy)
         if not self._cancel_one(t, policy):  # an owner: the walk
-            self._cancel_with(t, None, policy)
+            self._cancel_with(t, policy)
 
     @functools.cached_property
     def _stop_policy(self) -> Reduced:
@@ -526,14 +526,15 @@ class _Runtime:
             reached = self._reach(t, owned(t), Flat(0.0))
         run_each(functools.partial(self._kill, task) for task, _ in reached)
 
-    def _cancel_node(
+    def _cancelled_below_node(
         self, node: Node[_Task], timeout: float | TimeoutPolicy | None
-    ) -> set[int]:
-        """Scope.cancel(): cancel every task beneath the scope's *node*: its
-        own with the policy itself, as a scope is no level, those of the
-        scopes they own a level down each. Returns the ids reached."""
+    ) -> list[_Task]:
+        """Scope.cancel(): every task beneath the scope's *node*, marked and
+        given its deadline, for the scope to cancel: its own with the policy
+        itself, as a scope is no level, those of the scopes they own a level
+        down each."""
         policy = policy_of(timeout, self._stop_policy)
-        return {task.id for task, _ in self._cancel_with(None, [node], policy)}
+        return [task for task, _ in self._marked(None, [node], policy)]
 
     def _killed_below_node(self, node: Node[_Task]) -> list[_Task]:
         """Scope.kill(): every task beneath the scope's *node*, each marked as
@@ -541,12 +542,18 @@ class _Runtime:
         with self._lock:
             return [task for task, _ in self._reach(None, [node], Flat(0.0))]
 
-    def _cancel_with(
+    def _cancel_with(self, t: _Task, policy: TimeoutPolicy) -> None:
+        """Cancel *t* and what it owns, as _marked() marks them."""
+        reached = self._marked(t, None, policy)
+        run_each(functools.partial(self._cancel, task) for task, _ in reached)
+
+    def _marked(
         self, t: _Task | None, nodes: list[Node[_Task]] | None, policy: TimeoutPolicy
     ) -> list[tuple[_Task, TimeoutPolicy]]:
-        """Cancel what _reach() reaches beneath *nodes*, those of the scopes
-        *t* owns if None, each killed if it still runs at its policy's
-        deadline; returns it. One lock for the walk and the deadlines."""
+        """Mark what _reach() reaches beneath *nodes*, those of the scopes *t*
+        owns if None, each to be killed if it still runs at its policy's
+        deadline; returns it, for the caller to cancel. One lock for the walk
+        and the deadlines."""
         now = time.monotonic()
         with self._lock:
             if nodes is None:  # read under the lock hold() takes
@@ -555,7 +562,6 @@ class _Runtime:
             reached = self._reach(t, nodes, policy)
             arm = self._set_deadlines(reached, now)
         self._arm(arm)
-        run_each(functools.partial(self._cancel, task) for task, _ in reached)
         return reached
 
     def _reach(
