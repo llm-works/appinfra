@@ -559,7 +559,7 @@ class _Runtime:
     def _reach(
         self, t: _Task | None, nodes: list[Node[_Task]], policy: TimeoutPolicy
     ) -> list[tuple[_Task, TimeoutPolicy]]:
-        """Under the lock: what a cancel at *policy* reaches, each task with its policy, marked."""
+        """Under the lock: mark and return what a cancel at *policy* reaches."""
         # The scopes *t* owns a level below it; a scope's own tasks (t None)
         # at *policy* itself, as a scope is no level
         found, scopes = levels(nodes, 0 if t is None else 1)

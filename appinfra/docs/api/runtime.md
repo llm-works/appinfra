@@ -1417,9 +1417,9 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   spawner and returns its `Task`; it raises `StoppedError` once a cancel or kill has reached the
   scope, its own or its owner's, or once its owner has ended with no task left in it. It waits for
   nothing but, in a worker or a process task's child, the main process's answer (below), so a
-  spawn racing a cancel is either refused or its task is cancelled with it, and waited for by a
-  `join()`. In one of its tasks, `this_task().spawn()` is refused the same way, which ends that
-  task, cancelled, as stopped
+  spawn racing a cancel, or its owner's end, is either refused or its task is cancelled with it,
+  and waited for by a `join()`. In one of its tasks, `this_task().spawn()` is refused the same
+  way, which ends that task, cancelled, as stopped
 - `name` is the name of each task spawned without one, also by the scope's tasks
 - in whichever process a task of the scope runs, what it spawns is in the scope, with any target. A
   task in a `Scheduler` worker or a process task's child that spawns `LOCAL` has the main process

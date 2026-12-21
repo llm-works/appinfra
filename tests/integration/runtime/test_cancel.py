@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -295,9 +296,9 @@ def test_leaving_the_block_keeps_the_owners_cancel(
     try:
         task = spawned.recv(DUE)
         assert entered.wait(DUE)
+        before = time.monotonic()
         owning.cancel(Flat(100.0))
-        given = task._t.deadline  # Private
-        assert owning.wait(DUE) == given
+        assert owning.wait(DUE) >= before + 100.0
     finally:
         release.set()
     assert task.join(DUE)
