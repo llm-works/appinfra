@@ -206,7 +206,7 @@ class TestGate:
         assert gated.join(DUE) and gated.state is TaskState.STOPPED
         assert pool.spawn(double, 2).wait(DUE) == 4
 
-    def test_a_failed_promise_lets_a_scope_behind_it_close(self, rt: Runtime) -> None:
+    def test_a_failed_promise_lets_a_scope_behind_it_join(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
         scope = Scope(rt)
         task = After(scope, go).spawn(double, 1)

@@ -1118,7 +1118,7 @@ class TestOnceItsProcessEnds:
         assert t.join(DUE)
         assert said.recv(DUE) is True
 
-    def test_one_of_a_scope_there_lets_the_scope_close_once_the_link_ends(
+    def test_one_of_a_scope_there_lets_the_scope_join_once_the_link_ends(
         self, rt: Runtime
     ) -> None:
         """No end can come over the link: the task is let go there."""
@@ -1136,7 +1136,7 @@ class TestOnceItsProcessEnds:
         self, rt: Runtime
     ) -> None:
         """The main runtime spawns it through what the asking task spawns
-        through: the scope takes it, and its close stops it. The id comes
+        through: the scope takes it, and its cancel stops it. The id comes
         after the request on the child's link: the scope holds the task by
         then."""
         up: Chan[None] = Chan(None)

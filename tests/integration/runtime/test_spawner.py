@@ -682,7 +682,7 @@ class TestScope:
         self, on: Spawner, targets: Targets
     ) -> None:
         """At any depth, in whichever process, with the task that spawned it
-        ended: a close stops it, and waits for it."""
+        ended: the scope's cancel stops it, and its join waits for it."""
         said: Chan[Said] = Chan(None)
         scope = Scope(on)
         scope.spawn(starts, said, targets).wait(DUE)
@@ -692,10 +692,10 @@ class TestScope:
         stops = {said.recv(timeout=0) for _ in targets}
         assert stops == {("stopped", task_id) for _, task_id in ups}
 
-    def test_one_spawned_once_it_closes_is_stopped_and_waited_for(
+    def test_one_spawned_once_it_is_cancelled_is_stopped_and_waited_for(
         self, on: Spawner
     ) -> None:
-        """In a worker, where the close is not known of."""
+        """In a worker, where the cancel is not known of."""
         gate: Chan[None] = Chan(None)
         said: Chan[Said] = Chan(None)
         scope = Scope(on)
@@ -704,7 +704,7 @@ class TestScope:
         assert not scope.cancel().join(0)
         gate.send(None)
         assert scope.cancel().join(DUE)
-        assert isinstance(job.wait(0), int)  # it spawned once the close began
+        assert isinstance(job.wait(0), int)  # it spawned once the cancel came
         said.close()
         # Both, unless its stop came before its call
         assert [word for word, _ in said] in ([], ["up", "stopped"])

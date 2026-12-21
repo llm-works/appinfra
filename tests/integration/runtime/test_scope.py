@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Scope: tasks that end with their owner. close() stops those still running
-and waits for each; a failure stays with its task; ended tasks are dropped."""
+"""Scope: tasks stopped together. cancel() stops those still running and
+join() waits for each; a failure stays with its task; ended tasks are dropped."""
 
 from __future__ import annotations
 
@@ -122,8 +122,8 @@ def started(scope: Scope, n: int) -> list[Task]:
     return tasks
 
 
-class TestClose:
-    def test_close_stops_every_task_and_waits_for_each(self, rt: Runtime) -> None:
+class TestCancelJoin:
+    def test_cancel_join_stops_every_task_and_waits_for_each(self, rt: Runtime) -> None:
         scope = Scope(rt)
         tasks = started(scope, 3)
         assert scope.cancel().join(DUE)
@@ -276,15 +276,15 @@ class TestClose:
         async def owner() -> list[bool]:
             scope = Scope(rt)
             task = scope.spawn(held_once_stopped, stopped, release)
-            closing = asyncio.ensure_future(leave(scope))
+            leaving = asyncio.ensure_future(leave(scope))
             await rt_wait(stopped)  # the exit has cancelled it, and waits
-            closing.cancel()
+            leaving.cancel()
             for _ in range(3):  # Ample for the cancel to end it, were it cut short
                 await asyncio.sleep(0)
-            pending = not closing.done()
+            pending = not leaving.done()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await closing
+                await leaving
             return [pending, task.alive()]
 
         try:
@@ -302,15 +302,15 @@ class TestClose:
         async def owner() -> list[bool]:
             scope = Scope(rt)
             task = scope.spawn(held_once_stopped, stopped, release)
-            closing = asyncio.ensure_future(leave(scope))
+            leaving = asyncio.ensure_future(leave(scope))
             await rt_wait(stopped)  # the exit has cancelled it, and waits
             for _ in range(3):
-                closing.cancel()
+                leaving.cancel()
                 await asyncio.sleep(0)
-            pending = not closing.done()
+            pending = not leaving.done()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await closing
+                await leaving
             return [pending, task.lost, task.alive()]
 
         try:
@@ -318,16 +318,16 @@ class TestClose:
         finally:
             release.set()
 
-    def test_a_stop_then_a_kill_during_the_close_kills_what_is_left(
+    def test_a_stop_then_a_kill_during_the_exit_kills_what_is_left(
         self, rt: Runtime
     ) -> None:
-        """The owner's stop left the block and the close waits; its kill ends
+        """The owner's stop left the block and the exit waits; its kill ends
         the wait and kills the task still running."""
         stopped, release = threading.Event(), threading.Event()
         child, owner = in_async_with(rt, held_once_stopped, stopped, release)
         try:
             owner.cancel()
-            assert stopped.wait(DUE)  # only the close stops it: it has begun
+            assert stopped.wait(DUE)  # only the exit stops it: it has begun
             owner.kill()
             assert owner.join(DUE)
             assert child.lost
@@ -335,7 +335,7 @@ class TestClose:
             release.set()
 
     def test_a_kill_in_the_block_kills_with_no_wait(self, rt: Runtime) -> None:
-        """Killed before the close began: it kills at once."""
+        """Killed before the exit began: it kills at once."""
         entered, release = threading.Event(), threading.Event()
         child, owner = in_async_with(rt, stubborn, entered, release)
         try:
@@ -363,7 +363,7 @@ class TestClose:
 
         try:
             task = rt.spawn(owner)
-            assert stopped.wait(DUE)  # the close has begun
+            assert stopped.wait(DUE)  # the exit has begun
             task.cancel()
             # The loop runs callbacks in order: the owner has taken its stop
             # once a task spawned after it has run
@@ -397,10 +397,10 @@ class TestClose:
         scope = Scope(rt)
         (other,) = started(scope, 1)
 
-        async def closes_its_own_scope() -> bool:
+        async def joins_its_own_scope() -> bool:
             return await scope.cancel().ajoin()
 
-        member = scope.spawn(closes_its_own_scope)
+        member = scope.spawn(joins_its_own_scope)
         with pytest.raises(RuntimeError, match="cannot wait for itself"):
             member.wait(DUE)
         assert other.wait(DUE) is True  # it saw its stop
@@ -787,7 +787,7 @@ class TestNested:
         with pytest.raises((RuntimeError, StoppedError)):
             inner.spawn(fails)
 
-    def test_its_close_leaves_the_outers_tasks(self, rt: Runtime) -> None:
+    def test_its_cancel_leaves_the_outers_tasks(self, rt: Runtime) -> None:
         outer = Scope(rt)
         inner = Scope(outer)
         (mine,) = started(outer, 1)
@@ -799,10 +799,10 @@ class TestNested:
 
 class TestPool:
     """A Pool in front of a scope, or below it: at most so many of its tasks
-    run, the rest pending; close() stops them all."""
+    run, the rest pending; cancel() stops them all."""
 
     @pytest.mark.parametrize("below", [False, True], ids=["in front", "below"])
-    def test_close_ends_a_pending_task_too(
+    def test_cancel_ends_a_pending_task_too(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, below: bool
     ) -> None:
         """The pending task is cancelled first: the running one, ending,
@@ -840,11 +840,12 @@ class TestPool:
         assert [i for i in cancelled if i != owning.id] == [late.id, task.id]
         assert not called.is_set()
 
-    def test_on_a_pool_on_a_scheduler_close_ends_a_pending_job(
+    def test_on_a_pool_on_a_scheduler_cancel_ends_a_pending_job(
         self, rt: Runtime
     ) -> None:
         """rt <- scheduler <- pool <- scope: the pending job is the scope's as it
-        is spawned, never reaches a worker, and ends as the close cancels it."""
+        is spawned, never reaches a worker, and ends as the scope's cancel
+        reaches it."""
         scope = Scope(Pool(Scheduler(rt), 1))
         entered: Chan[bool] = Chan(None)
         job = scope.spawn(parked_on, entered)
@@ -959,10 +960,10 @@ class TestPool:
         assert later.wait(DUE)
         assert other.cancel().join(DUE)
 
-    def test_its_close_ends_a_pending_task_while_another_scope_holds_the_slot(
+    def test_its_cancel_ends_a_pending_task_while_another_scope_holds_the_slot(
         self, rt: Runtime
     ) -> None:
-        """The close cancels the pending task, which ends at once: it does not
+        """The cancel reaches the pending task, which ends at once: it does not
         wait for the other scope's task to give the slot back."""
         pool = Pool(rt, 1)
         one, other = Scope(pool), Scope(pool)
@@ -1019,7 +1020,7 @@ class TestTasks:
         assert scope.cancel().join(DUE)
 
     def test_done_is_passed_to_the_spawner(self, rt: Runtime) -> None:
-        """The task's end goes to *done*; close() waits for it all the same."""
+        """The task's end goes to *done*; join() waits for it all the same."""
         scope = Scope(rt)
         done: Chan[TaskDone] = Chan(None)
         entered = threading.Event()
@@ -1030,8 +1031,8 @@ class TestTasks:
         assert (end.task_id, end.name, end.result) == (task.id, "parked", True)
 
     def test_a_task_is_dropped_only_once_marked_ended(self, rt: Runtime) -> None:
-        """Its end hooks run before it is marked ended: a close in between
-        still finds and joins it, so none is left alive after close()."""
+        """Its end hooks run before it is marked ended: a join in between
+        still finds and waits for it, so none is left alive after join()."""
         scope = Scope(rt)
         (task,) = started(scope, 1)
         in_scope: list[bool] = []
@@ -1460,7 +1461,7 @@ class TestTaskType:
             assert job.wait(DUE) == 7
 
 
-def test_a_task_stopped_by_close_returns_its_result(rt: Runtime) -> None:
+def test_a_task_stopped_by_a_scopes_cancel_returns_its_result(rt: Runtime) -> None:
     """A task that returns on its stop gives its result; one cancelled on the
     loop raises StoppedError."""
     scope = Scope(rt)

@@ -1328,10 +1328,11 @@ a `Scheduler`, a `Pool`, an `After` or another `Scope`. Its tasks can be of a cl
 What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at
 any depth. A spawn on the runtime itself, `rt.spawn()`, or through a `Pool` or a `Scheduler` made
 on it, is in no scope: that is how a task starts one that outlives the scope. A scope belongs to
-one root runtime, and its spawner is one of that runtime's: on a `Spawner` of the caller's own,
-whose tasks the runtime does not hold as the scope's, how a cancel reaches them is undefined, an
-owner's included. The tasks of a scope are not tied to each other: one that is cancelled, fails or
-ends leaves those it spawned running.
+one root runtime, a `Runtime` with the runtimes its process tasks' children make, and its spawner
+is one of that runtime's: on a `Spawner` of the caller's own, whose tasks the runtime does not
+hold as the scope's, how a cancel reaches them is undefined, an owner's included. The tasks of a
+scope are not tied to each other: one that is cancelled, fails or ends leaves those it spawned
+running.
 
 A scope made on another, or on `this_task()` in a task of another, is nested in it: its tasks are
 the outer scope's as well, which stops them and waits for them. Cancelling the nested one leaves

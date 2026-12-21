@@ -602,7 +602,7 @@ class Chans(_Stress):
             return how
 
 
-# -- shutdown: a runtime or a Scope closed as its tasks spawn and wait ---------
+# -- shutdown: a runtime or a Scope stopped as its tasks spawn and wait --------
 
 
 def _moves(chan: Chan[int]) -> None:
@@ -648,11 +648,11 @@ async def _aspawns(seed: int, chan: Chan[int]) -> None:
 
 
 class Shutdown(_Stress):
-    """Shut a runtime down, or close a Scope of it, as their tasks spawn, send
-    and wait; one round in eight has processes."""
+    """Shut a runtime down, or cancel and join a Scope of it, as their tasks
+    spawn, send and wait; one round in eight has processes."""
 
     name = "shutdown"
-    help_text = "a runtime or a scope closed as its tasks spawn and wait"
+    help_text = "a runtime or a scope stopped as its tasks spawn and wait"
     rounds = 1000
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
@@ -710,7 +710,7 @@ _CROSS_TARGETS = {Target.LOCAL: 3, Target.SCHED: 3, Target.ISOLATED: 1}
 # Chunks of spinning a task of the child runs at most, watching its stop
 _CHUNKS = 100
 
-# Seconds the ends of a round's tasks have to come once its Scope closed, and
+# Seconds the ends of a round's tasks have to come once its Scope is cancelled, and
 # then for one told twice to show
 _DUE_TOLD = 5.0
 _TWICE = 0.05
@@ -851,9 +851,10 @@ class Cross(_Stress):
     rounds = 100
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """One process task and the tasks it spawns, in a Scope closed after."""
+        """One process task and the tasks it spawns, in a Scope cancelled and
+        joined after."""
         how = rng.choice(
-            ("left alone", "cancelled", "killed", "child died", "scope closed")
+            ("left alone", "cancelled", "killed", "child died", "scope cancelled")
         )
         dies_after = rng.randint(1, 6) if how == "child died" else 0
         done, ids = Chan[TaskDone](None), Chan[_Spawned](None)

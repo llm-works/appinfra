@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The stop of a Services, on a fake clock: reverse dependency order, each
-run's share of the stop timeout, and the scope's close whatever happens."""
+run's share of the stop timeout, and the scope's cancel whatever happens."""
 
 from __future__ import annotations
 

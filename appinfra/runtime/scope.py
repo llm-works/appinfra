@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Scope: tasks that end with their owner, stopped and waited for at close."""
+"""Scope: tasks stopped together, by its cancel or its owner's, and waited
+for by its join."""
 
 from __future__ import annotations
 
