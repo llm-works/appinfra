@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import math
+import threading
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -17,6 +19,7 @@ import pytest
 from appinfra.runtime import (
     Chan,
     Flat,
+    Pool,
     Reduced,
     Runtime,
     Scheduler,
@@ -102,6 +105,34 @@ def spawns_once_stopped(up: Chan[None]) -> str:
     return "accepted"
 
 
+def a_pending_tasks_end(up: Chan[None]) -> tuple[bool, bool]:
+    """Hold a pool's one slot with a task deaf to its stop, a second pending
+    behind it; report on *up*, and once this task's stop came, whether the
+    pending one ended without waiting for the slot, and whether it was called."""
+    release, called = threading.Event(), threading.Event()
+    pool = Pool(this_task(), 1)
+    pool.spawn(release.wait, DUE, target=Target.LOCAL)  # deaf: holds the slot
+    pending = pool.spawn(called.set, target=Target.LOCAL)
+    with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
+        up.send(None)
+    this_task().stop.wait(DUE)
+    try:
+        return pending.join(5.0), called.is_set()  # 5 s: the failure path
+    finally:
+        release.set()
+
+
+@dataclasses.dataclass(frozen=True)
+class Halved(TimeoutPolicy):
+    """A policy of one's own: half the timeout a level down, and a field of
+    its own, which a crossing keeps."""
+
+    label: str = ""
+
+    def next(self) -> Halved:
+        return dataclasses.replace(self, timeout=self.timeout / 2)
+
+
 def a_level_down(got: object, policy: TimeoutPolicy) -> bool:
     """True if *got* is what a task a level below one cancelled with *policy*
     gets: its kind, with the seconds left of its timeout."""
@@ -144,6 +175,24 @@ def test_a_cancel_of_a_task_the_child_asked_for_carries_its_policy(
     up: Chan[None] = Chan(None)
     task = rt.spawn(cancels_one_it_asked_for, up, Flat(GIVEN), target=Target.ISOLATED)
     assert a_level_down(task.wait(DUE), Flat(GIVEN))
+
+
+def test_a_policy_of_ones_own_crosses_with_its_fields(rt: Runtime) -> None:
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
+    up.recv(DUE)
+    policy = Halved(GIVEN, label="kept")
+    got = task.cancel(policy).wait(DUE)
+    assert a_level_down(got, policy) and got.label == "kept"
+
+
+def test_a_child_told_to_stop_ends_a_pending_task_at_once(rt: Runtime) -> None:
+    """As the runtime's own cancel does: not once its gate lets it, never
+    called."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(a_pending_tasks_end, up, target=Target.ISOLATED)
+    up.recv(DUE)
+    assert task.cancel(GIVEN).wait(DUE) == (True, False)
 
 
 def test_a_child_told_to_stop_refuses_a_spawn_into_an_owned_scope(

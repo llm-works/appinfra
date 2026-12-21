@@ -8,6 +8,7 @@ own, reports their ends, and stops them."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import itertools
 import math
@@ -97,8 +98,8 @@ class _Runtime:
         """The state of the runtime's end, which the lock guards: cancel(),
         kill() and a failure begin it, join() completes it."""
         # _closing: spawns are refused, after a cancel(), a kill() or the
-        # runtime's failure; _joined: a join() has begun to close it
-        self._started_runtime = self._closing = self._joined = False
+        # runtime's failure; _close_claimed: a join() has begun to close it
+        self._started_runtime = self._closing = self._close_claimed = False
         # Set, with when, by the first cancel(), kill() or failure: join() waits
         # for it; _closed, once a join() has closed the runtime
         self._end_asked, self._end_asked_at = threading.Event(), 0.0
@@ -411,9 +412,9 @@ class _Runtime:
         remove(self._node, t, t.spawner())
         return True
 
-    def _ends_within(self, t: _Task, timeout: float) -> bool:
-        """Block up to *timeout* seconds until *t* has ended, or is lost; False
-        if it has not."""
+    def _ends_within(self, t: _Task, timeout: float | None) -> bool:
+        """Block up to *timeout* seconds, None without a bound, until *t* has
+        ended, or is lost; False if it has not."""
         return self._ending.block(t, t.ended, timeout, None)
 
     def _unless_ended(self, t: _Task, delay: float, fn: Callable[[], None]) -> None:
@@ -455,7 +456,7 @@ class _Runtime:
             t.cancelled = t.cancelled or policy
             if t.ended:
                 return True
-            arm = self._set_deadline(t, entry)
+            arm = self._set_deadline(t, entry, policy)
         self._arm(entry[0] if arm else None)
         self._cancel(t)
         return True
@@ -540,16 +541,16 @@ class _Runtime:
         arm = None
         for task, at in reached:
             deadline = now + at.timeout
-            if self._set_deadline(task, (deadline, task.id)):
+            if self._set_deadline(task, (deadline, task.id), at):
                 arm = deadline
         return arm
 
-    def _set_deadline(self, t: _Task, entry: Entry) -> bool:
-        """Under the lock: *entry*'s deadline for *t*, unless it has an earlier
-        one; True if a timer is to be armed for it."""
+    def _set_deadline(self, t: _Task, entry: Entry, policy: TimeoutPolicy) -> bool:
+        """Under the lock: *entry*'s deadline for *t*, that of *policy*, unless
+        it has an earlier one; True if a timer is to be armed for it."""
         if entry[0] >= t.deadline:  # math.inf, no deadline, among them
             return False
-        t.deadline = entry[0]
+        t.deadline, t.deadline_policy = entry[0], policy
         return self._deadlines.add(entry)
 
     def _still_due(self, at: float, task_id: int) -> bool:
@@ -574,7 +575,7 @@ class _Runtime:
             extra={
                 "task_id": t.id,
                 "task_name": t.name,
-                "timeout": None if t.cancelled is None else t.cancelled.timeout,
+                "timeout": None if (at := t.deadline_policy) is None else at.timeout,
             },
         )
         self._kill(t)
@@ -611,20 +612,20 @@ class _Runtime:
     def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
         """Take no more tasks, and cancel every task as Task.cancel(*timeout*)
         does: the runtime is no level of its own, so each task spawned on it
-        gets *timeout* itself. Final: a spawn then raises NotRunningError.
+        gets *timeout* itself. Final once started: a spawn then raises
+        NotRunningError; before start() it does nothing, as kill() and join().
         Returns at once; join() waits for the end."""
         policy = policy_of(timeout, self._stop_policy)
-        if self._end_asked_now():
+        if self._begin_end(policy):
             self._cancel_tree(policy)
         return self
 
     def kill(self) -> Self:
         """Take no more tasks, and kill every task as Task.kill() does; returns
         at once."""
-        if self._end_asked_now():
+        if self._begin_end(Flat(0.0), replace=True):
             with self._lock:
-                self._end_policy = Flat(0.0)
-                reached = self._reach(None, [self._node], self._end_policy)
+                reached = self._reach(None, [self._node], Flat(0.0))
             kills = (functools.partial(self._kill, t) for t, _ in reached)
             run_each(itertools.chain([self._root.set], kills))
         return self
@@ -634,7 +635,8 @@ class _Runtime:
         a kill() or its failure, then for every task to end or be lost, and
         then close it. Closing gives the ends still on their way, the loop,
         rt-io and the log relay a quarter of a second each, past *timeout*
-        if need be. True once closed; a later call returns at once.
+        if need be. True once closed, or if never started; a later call
+        returns at once.
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
@@ -646,10 +648,14 @@ class _Runtime:
         end_by = math.inf if timeout is None else time.monotonic() + timeout
         if not self._started_runtime:
             return True
-        if not self._end_asked.wait(None if timeout is None else _left(end_by)):
+        if not self._end_asked.wait(_left(end_by)):
             return False
-        if not self._tasks_ended(end_by):
-            return False
+        try:
+            if not self._tasks_ended(end_by):
+                return False
+        except BaseException:  # Ctrl-C in the wait: closed all the same
+            self._close_once()
+            raise
         self._close_once()
         self._raise_failure()
         return True
@@ -664,13 +670,38 @@ class _Runtime:
             raise RuntimeError("a task cannot await the end of its own loop")
         return await asyncio.to_thread(self.join, timeout)
 
-    def _end_asked_now(self) -> bool:
-        """Refuse spawns from now on, and wake join(); False, doing neither, if
-        the runtime never started."""
+    def _end(self, timeout: float | TimeoutPolicy | None = None) -> None:
+        """cancel(*timeout*), then join(): the runtime is closed also once the
+        cancel raised an interrupt, which goes on in place of a failure."""
+        try:
+            self.cancel(timeout)
+        except BaseException:
+            with contextlib.suppress(RuntimeFailedError):
+                self.join()
+            raise
+        self.join()
+
+    async def _aend(self) -> None:
+        """_end(), in a coroutine: the event loop runs meanwhile."""
+        try:
+            self.cancel()
+        except BaseException:
+            with contextlib.suppress(RuntimeFailedError):
+                await self.ajoin()
+            raise
+        await self.ajoin()
+
+    def _begin_end(self, policy: TimeoutPolicy, replace: bool = False) -> bool:
+        """Refuse spawns from now on, record *policy* for join() unless one was
+        (*replace*: a kill's all the same), and wake join(); False, doing none
+        of it, if the runtime never started."""
         with self._lock:
             if not self._started_runtime:
                 return False
             self._closing = True
+            if replace or self._end_policy is None:
+                self._end_policy = policy
+        # Recorded before join() wakes: its _cancel_strays() reads it
         if not self._end_asked.is_set():
             self._end_asked_at = time.monotonic()
             self._end_asked.set()
@@ -678,12 +709,17 @@ class _Runtime:
 
     def _cancel_tree(self, policy: TimeoutPolicy) -> None:
         """Mark every task with its deadline as *policy* reaches it from the
-        top, then set every stop before any cancel: sending a cancel lets
-        other threads run, and a task not begun by then must find its own
-        stop set."""
-        self._end_policy = self._end_policy or policy  # the first kept
+        top, then stop them all, the runtime's own stop first (_stop_each())."""
         running = [t for t, _ in self._marked(None, [self._node], policy)]
-        stops = [self._root.set, *(t.stop._mark for t in running)]
+        self._stop_each(running, (self._root.set,))
+
+    def _stop_each(
+        self, running: list[_Task], first: Iterable[Callable[[], None]] = ()
+    ) -> None:
+        """Call *first*, mark each stop of *running*, then cancel each, then
+        set each stop: sending a cancel lets other threads run, and a task
+        not begun by then must find its own stop set."""
+        stops = [*first, *(t.stop._mark for t in running)]
         cancels = (functools.partial(self._stop_with_runtime, t) for t in running)
         wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
         run_each(itertools.chain(stops, cancels, wakes))
@@ -737,7 +773,7 @@ class _Runtime:
         """Close the runtime, unless another join() has begun to: then wait
         until it has."""
         with self._lock:
-            closer, self._joined = not self._joined, True
+            closer, self._close_claimed = not self._close_claimed, True
         if not closer:
             self._closed.wait()
             return
@@ -749,10 +785,10 @@ class _Runtime:
     def _close_after_tasks(self) -> None:
         """The tasks have ended: the drain, then the loop, rt-io and the relay,
         each STAGE_TIMEOUT, whatever the stage before did; then the log."""
-        self._on_close()
         took = {"tasks": since(self._end_asked_at)}
         began = start()
         try:
+            self._on_close()
             self._delivery.drain(time.monotonic() + STAGE_TIMEOUT)
             self._stage_ended("drain", began, took)
         finally:
@@ -840,7 +876,7 @@ class _Runtime:
     def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
         *cancel*, then log the failure."""
-        if cancel and self._end_asked_now():
+        if cancel and self._begin_end(self._stop_policy):
             self._cancel_tree(self._stop_policy)
             with self._lock:  # and those a tree that disagrees misses: rare here
                 walked = self._walk()

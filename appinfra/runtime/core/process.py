@@ -214,7 +214,7 @@ class _ProcessTask(_Task):
             crossing = None if self._told else self._crossing
             self._told = self._told or crossing is not None
         if crossing is not None:
-            crossing.stop_child(self.sent_cancel())
+            crossing.stop_child(self.cancel_to_send())
 
     def _child_gone(self) -> None:
         """The child has ended, or never started: it is sent no Stop."""

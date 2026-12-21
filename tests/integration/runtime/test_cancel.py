@@ -291,6 +291,33 @@ def test_an_interrupt_in_a_scopes_cancel_leaves_none_uncancelled(
     assert second.join(DUE)
 
 
+def test_an_interrupt_in_a_scopes_cancel_of_its_tree_leaves_none_uncancelled(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tasks the tree holds too: one whose cancel raises still lets the
+    cancel reach those the tree does not hold."""
+    scope = Scope(rt)
+    in_tree = scope.spawn(nest, Chan(None), 1)
+    # Private: held by the scope as it is, spawned outside its tree
+    outside = scope._hold(lambda name: rt.spawn(nest, Chan(None), 1, name=name), None)
+    cancel = _Runtime._cancel
+
+    def interrupted(self: _Runtime, t: Any) -> None:
+        if t is in_tree._t:  # Private
+            raise KeyboardInterrupt
+        cancel(self, t)
+
+    monkeypatch.setattr(_Runtime, "_cancel", interrupted)  # Private
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            scope.cancel()
+        assert ended_on_its_stop(outside)
+    finally:
+        monkeypatch.undo()
+        in_tree.cancel(0)
+    assert in_tree.join(DUE)
+
+
 def test_a_kill_of_an_ended_owner_kills_its_tasks(rt: Runtime) -> None:
     entered, release = threading.Event(), threading.Event()
 

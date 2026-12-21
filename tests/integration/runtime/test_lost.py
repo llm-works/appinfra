@@ -20,8 +20,10 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
+    Flat,
     Group,
     Pool,
+    Reduced,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -157,6 +159,26 @@ class TestAThreadTaskLost:
         task.cancel(0).join(DUE)
         assert task.lost and not task.alive()
         assert isinstance(done.recv(DUE).error, TaskLostError)
+
+    def test_a_tighter_cancel_is_the_one_sent_and_logged(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
+        """The policy whose deadline came first, with it: never the first
+        policy with a later cancel's deadline."""
+        task = rt.spawn(deaf, name="deaf")
+        assert deaf.entered.wait(DUE)
+        task.cancel(Flat(60.0))
+        task.cancel(Reduced(DUE))
+        sent = task._t.cancel_to_send()  # Private: what a crossing sends
+        assert isinstance(sent, Reduced) and 0 < sent.timeout <= DUE
+        task.cancel(0).join(DUE)
+        assert (
+            call(
+                "task overran its cancel",
+                extra={"task_id": task.id, "task_name": "deaf", "timeout": 0},
+            )
+            in rt.lg.warning.mock_calls
+        )
 
     def test_one_lost_meanwhile_is_not_waited_for(
         self, rt: Runtime, deaf: Deaf, monkeypatch: pytest.MonkeyPatch

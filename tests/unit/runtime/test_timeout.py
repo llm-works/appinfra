@@ -56,6 +56,13 @@ def test_a_policy_is_plain_data(policy: TimeoutPolicy) -> None:
     assert isinstance(policy, TimeoutPolicy)
 
 
+def test_what_is_left_of_a_policy_keeps_its_kind_and_fields() -> None:
+    """As a cancel sends it to another process: the seconds left, none below
+    0 once its deadline has passed."""
+    assert Reduced(9.0, share=0.4).left(2.5) == Reduced(2.5, share=0.4)
+    assert Flat(9.0).left(-1.0) == Flat(0.0)
+
+
 def test_a_cancel_argument_resolves_to_a_policy() -> None:
     default = Reduced(5.0)
     assert policy_of(None, default) is default

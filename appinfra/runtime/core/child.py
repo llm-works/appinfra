@@ -22,7 +22,7 @@ from ..errors import NotRunningError
 from ..timeout import TimeoutPolicy
 from ..waits import _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
-from .base import _Runtime, run_each
+from .base import _Runtime
 from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
@@ -285,7 +285,7 @@ class _InChildRuntime(_Runtime):
                 running = self._walk()
         else:
             running = [t for t, _ in self._beneath_call(policy)]
-        run_each(t.stop_with_runtime for t in running)
+        self._stop_each(running)
 
     def _beneath_call(self, policy: TimeoutPolicy) -> list[tuple[_Task, TimeoutPolicy]]:
         """Mark each task here as the process task's cancel at *policy*
@@ -408,4 +408,4 @@ class _ChildRuntime:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
-            runtime.cancel().join()
+            runtime._end()

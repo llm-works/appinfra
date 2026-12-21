@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 
 from .task import _Task
 
-# Waits up to so many seconds for a task's end; False if it has not ended
-Ended = Callable[[_Task, float], bool]
+# Waits up to so many seconds for a task's end, None without a bound; False
+# if it has not ended
+Ended = Callable[[_Task, float | None], bool]
 
 # Seconds each of the runtime's own stages has to end after the tasks: the
 # ends still on their way, the loop, rt-io, then the relay
@@ -28,6 +30,9 @@ def _joined(t: _Task, deadline: float, ended: Ended) -> bool:
     return True
 
 
-def _left(deadline: float) -> float:
-    """Seconds to *deadline*; 0 once it has passed."""
+def _left(deadline: float) -> float | None:
+    """Seconds to *deadline*, 0 once it has passed; None for an infinite one,
+    which no wait takes as a timeout."""
+    if math.isinf(deadline):
+        return None
     return max(0.0, deadline - time.monotonic())

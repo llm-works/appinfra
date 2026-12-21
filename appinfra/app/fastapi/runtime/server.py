@@ -421,7 +421,7 @@ class Server:
                 self._lg.info("server stopped", extra={"server": self._name})
         finally:
             if own is not None:  # it kills a subprocess its stop could not end
-                own.cancel(_left(deadline)).join()
+                own._end(_left(deadline))  # closed also on an interrupt
 
     def _stop_runs(self, services: Services, start: int, deadline: float) -> None:
         """End the current run by *deadline*, killed past it, then *services*."""

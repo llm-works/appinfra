@@ -176,7 +176,7 @@ class Runtime(_Runtime):
     def _atexit_stop(self) -> None:
         """At interpreter exit: cancel and join a runtime nothing joined."""
         try:
-            self.cancel().join()
+            self._end()
         except Exception as e:
             self._lg.warning("runtime end at exit failed", extra={"exception": e})
 
@@ -448,11 +448,11 @@ class Runtime(_Runtime):
         await self._aend_after(exc)
 
     def _end_after(self, exc: BaseException | None) -> None:
-        """cancel().join(), with *exc* in flight. A failed runtime's
-        RuntimeFailedError replaces an Exception, most likely its consequence,
-        but not an interrupt: that goes on, the failure logged as it came."""
+        """_end(), with *exc* in flight. A failed runtime's RuntimeFailedError
+        replaces an Exception, most likely its consequence, but not an
+        interrupt: that goes on, the failure logged as it came."""
         try:
-            self.cancel().join()
+            self._end()
         except RuntimeFailedError:
             if exc is None or isinstance(exc, Exception):
                 raise
@@ -460,7 +460,7 @@ class Runtime(_Runtime):
     async def _aend_after(self, exc: BaseException | None) -> None:
         """_end_after(), in a coroutine: the event loop runs meanwhile."""
         try:
-            await self.cancel().ajoin()
+            await self._aend()
         except RuntimeFailedError:
             if exc is None or isinstance(exc, Exception):
                 raise

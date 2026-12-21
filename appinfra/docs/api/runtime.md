@@ -168,10 +168,10 @@ if __name__ == "__main__":
 - the result comes back pickled; an exception is raised with the child's traceback as a note
   (`__notes__`), so it survives a `done=` Chan in another process too; an outcome that does not
   survive a pickle round trip, here or in the child, arrives as a `RuntimeError` naming why
-- `cancel()` and the runtime's tell the child, which sets its task's stop and cancels the tasks
-  it spawned; the parent process going away does the same. The cancel's deadline then kills a
-  child that does not comply, but a parent that was killed cannot: a child that does not look at
-  its stop, or waits on a `Chan` of its own without `stop=`, outlives it
+- a task's or the runtime's `cancel()` tells the child, which sets its task's stop and cancels
+  the tasks it spawned; the parent process going away does the same. The cancel's deadline then
+  kills a child that does not comply, but a parent that was killed cannot: a child that does not
+  look at its stop, or waits on a `Chan` of its own without `stop=`, outlives it
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
   `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
   that way raises `StoppedError` instead
@@ -335,7 +335,9 @@ A cancel keeps its policy across processes: a process task's child, a `Scheduler
 and a task a child asked the main process for each get the policy the task was cancelled with,
 holding the seconds its deadline had left as the cancel was sent. In a process task's child, its
 call is the process task and gets that policy, whatever it runs as; every other task there is a
-level down, in a scope the call owns or not, as none outlives the process task.
+level down, in a scope the call owns or not, as none outlives the process task. Only a task's
+first cancel crosses: a later one with an earlier deadline bounds it through the kill at that
+deadline, and the tasks of the other process end with it.
 
 How a wait ends:
 
@@ -722,8 +724,9 @@ A runtime is stopped as a task or a scope is, on the same `Shutdown` protocol:
 
 - `rt.cancel(timeout=None)` takes no more tasks, and cancels every task as `Task.cancel(timeout)`
   does ([A cancel's timeout](#a-cancels-timeout)). The runtime is no level of its own: a task
-  spawned on it gets `timeout` itself, the tasks of its scopes a level down. A cancel is final: a
-  spawn then raises `NotRunningError`. It returns at once.
+  spawned on it gets `timeout` itself, the tasks of its scopes a level down. A cancel of a
+  started runtime is final: a spawn then raises `NotRunningError`. It returns at once. Before
+  `start()`, `cancel()`, `kill()` and `join()` do nothing, and `join()` returns `True`.
 - `rt.kill()` takes no more tasks, and kills every task as `Task.kill()` does; it returns at once.
 - `rt.join(timeout=None)` waits up to `timeout` for the runtime's end, `False` if it has not come:
   for a cancel, a kill or the runtime's failure, then for every task to end or be lost, and then
@@ -1870,7 +1873,7 @@ turns on the scheduler's decisions alone.
 
 | Name | Kind |
 |------|------|
-| `Runtime` | runs tasks: `start`, `spawn`, `flush`, `shutdown`, `config`, `lg`, `spawner`, `process_context`, context manager |
+| `Runtime` | runs tasks: `start`, `spawn`, `cancel`, `kill`, `join`, `ajoin`, `config`, `lg`, `spawner`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, stop and kill timeouts, default target |
 | `NotRunningError` | a `RuntimeError`: `spawn()` on a runtime that is not running |
 | `Factory` | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `runtime_config(name)`, `scheduler_config(name, policy)` |
@@ -1900,7 +1903,7 @@ turns on the scheduler's decisions alone.
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks stopped together, with their owner's cancel too: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
-| `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task` or a `Scope` |
+| `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
 | `TimeoutPolicy` | what a cancel gives each level down: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |

@@ -89,7 +89,7 @@ class Handle(_Task):
         it here, and set the stop."""
         if self._sent < CANCEL:
             self._sent = CANCEL
-            self._send_stop(TaskStop(self.id, CANCEL, self.sent_cancel()))
+            self._send_stop(TaskStop(self.id, CANCEL, self.cancel_to_send()))
         self.stop.set()
 
     def hard_stop(self) -> None:

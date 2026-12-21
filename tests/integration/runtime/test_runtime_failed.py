@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """A thread of the runtime's own that dies, rt-io or the log thread, fails the
-runtime: its tasks are stopped, and spawn() and shutdown() raise
+runtime: its tasks are cancelled, and spawn() and join() raise
 RuntimeFailedError, the thread's exception its cause."""
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def _shut(rt: Runtime) -> None:
 
 
 def _assert_failed(rt: Runtime, thread: str, cause: type[BaseException]) -> None:
-    """*rt* has failed of *thread*'s end with *cause*: spawn() and shutdown()
+    """*rt* has failed of *thread*'s end with *cause*: spawn() and join()
     raise it."""
     with pytest.raises(RuntimeFailedError, match=thread) as spawned:
         rt.spawn(nothing)

@@ -1494,7 +1494,7 @@ class TestStop:
     def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """shutdown() has closed the runtime to new tasks and stopped no task
+        """The runtime's cancel has closed it to new tasks and stopped no task
         yet: a queued job's worker cannot start. That is the stop, not a
         failure of the scheduler: the job ends as stopped, and nothing is logged."""
         sched = one_at_a_time(rt)
@@ -1507,7 +1507,7 @@ class TestStop:
         drain(report, 1)
         queued = sched.spawn(pid)
         until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
-        monkeypatch.setattr(rt, "_closing", True)  # Private: as shutdown() begins
+        monkeypatch.setattr(rt, "_closing", True)  # Private: the rt's cancel begun
         try:
             first.cancel()  # its worker dies with it: the queued job needs another
             with pytest.raises(ProcessExitError):

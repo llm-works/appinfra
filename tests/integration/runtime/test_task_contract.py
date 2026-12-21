@@ -473,8 +473,8 @@ class TestShutdown:
             task.wait(0)
 
     def test_a_thread_that_ignores_its_stop_is_lost(self, rt: Runtime) -> None:
-        """It is left running and leaves the runtime: shutdown() raises for
-        none, and says so in a warning."""
+        """It is left running and leaves the runtime: its join() raises
+        for none, and says so in a warning."""
         entered, release = threading.Event(), threading.Event()
 
         def deaf() -> None:

@@ -51,7 +51,7 @@ For API stability guarantees and deprecation policy, see
 - `Task.cancel(timeout)` and `Scope.cancel(timeout)` kill what still runs once `timeout` has run
   out, and reach the tasks of the scopes a task owns, each level down given a share of it
   (`Reduced`, by default 0.7) or the same (`Flat`), in other processes too; `Shutdown` is the
-  protocol of either.
+  protocol of either, and of a `Runtime`.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.

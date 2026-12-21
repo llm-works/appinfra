@@ -75,7 +75,7 @@ WAITS = "waits"
 # runners on the loop
 Control = tuple[str, Any]
 JOB = "job"  # (JOB, job): a sync job to start
-CANCEL = "cancel"  # (CANCEL, (job id, its policy: _Task.sent_cancel()))
+CANCEL = "cancel"  # (CANCEL, (job id, its policy: _Task.cancel_to_send()))
 KILL = "kill"  # (KILL, job id), the job's hard stop
 # (FORGET, job id): the job, told to stop, has ended; a CANCEL or KILL of it
 # that came after its end is dropped
@@ -520,10 +520,11 @@ def _control(control: Chan[Control], running: _Running, sync: _SyncJobs) -> None
             jid, policy = what
             if not sync.drop(jid):  # A sync job not begun ends there
                 running.cancel(jid, policy)
-        elif kind != KILL:
+        elif kind == KILL:
+            if not sync.drop(what):
+                running.kill(what)
+        else:
             raise ValueError(f"unknown control message {kind!r}")
-        elif not sync.drop(what):
-            running.kill(what)
 
 
 def _report(

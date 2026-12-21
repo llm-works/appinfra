@@ -190,12 +190,13 @@ def _running(lg: Logger) -> Iterator[Runtime]:
     try:
         yield rt
     finally:
-        rt.cancel(_DUE).join()
+        _end(rt, _DUE)
 
 
-def _end(rt: Runtime, timeout: float) -> None:
-    """Cancel *rt*, giving its tasks *timeout*, and join it."""
-    rt.cancel(timeout).join()
+def _end(rt: Runtime, timeout: float) -> bool:
+    """Cancel *rt*, giving its tasks *timeout*, and join it, for _DUE more at
+    most: False, the round stuck, if it has not ended by then."""
+    return rt.cancel(timeout).join(timeout + _DUE)
 
 
 def _positive(text: str) -> int:
@@ -293,7 +294,8 @@ class ThreadStop(_Stress):
         time.sleep(rng.random() * 0.0005)
         task.cancel()
         end = _ended(task)
-        rt.cancel(1.0).join()
+        if not _end(rt, 1.0):
+            return _STUCK
         return _UNEXPECTED + " lost" if task.lost else end
 
 
@@ -696,9 +698,11 @@ class Shutdown(_Stress):
         other = threading.Thread(target=_end, args=(rt, _DUE_PROCESSES))
         if twice:
             other.start()
-        _end(rt, _DUE_PROCESSES)
+        ended = _end(rt, _DUE_PROCESSES)
         if twice:
-            other.join()
+            other.join(_DUE_PROCESSES + _DUE)
+        if not ended or other.is_alive():
+            return _STUCK
         if time.monotonic() - begun >= _DUE_PROCESSES:
             return _STUCK
         if any(task.alive() or task.lost for task in tasks):

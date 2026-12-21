@@ -763,6 +763,7 @@ class _Task(ABC):
         "scopes",
         "held_in",
         "deadline",
+        "deadline_policy",
         "cancelled",
         "__weakref__",  # its context's _Running holds it weakly
     )
@@ -801,9 +802,11 @@ class _Task(ABC):
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
     # What the first cancel to reach it came with, and when it is killed if
-    # it still runs, in monotonic seconds. Under the runtime's lock
+    # it still runs, in monotonic seconds, with the policy of the cancel that
+    # gave that deadline. Under the runtime's lock
     cancelled: TimeoutPolicy | None
     deadline: float
+    deadline_policy: TimeoutPolicy | None
 
     # The function it calls: None once its call has begun, _no_call once it
     # never will
@@ -849,7 +852,7 @@ class _Task(ABC):
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
         self.done_chan = self.scopes = self.held_in = self.cancelled = None
-        self.deadline = math.inf
+        self.deadline, self.deadline_policy = math.inf, None
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""
@@ -949,13 +952,15 @@ class _Task(ABC):
         """The runtime the task is on stops every task: cancel this one."""
         self.cancel()
 
-    def sent_cancel(self) -> TimeoutPolicy | None:
+    def cancel_to_send(self) -> TimeoutPolicy | None:
         """The cancel that reached the task, as cancel() sends it to the
-        process that runs it: its policy with the seconds left to the task's
-        deadline; None if none did."""
-        if self.cancelled is None:
+        process that runs it: the policy whose deadline the task has, the
+        first cancel's if none gave one, with the seconds left to it; None if
+        no cancel reached it."""
+        policy = self.deadline_policy or self.cancelled
+        if policy is None:
             return None
-        return self.cancelled.left(self.deadline - time.monotonic())
+        return policy.left(self.deadline - time.monotonic())
 
     @abstractmethod
     def launch(self) -> None:
