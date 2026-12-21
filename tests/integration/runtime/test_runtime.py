@@ -2272,33 +2272,65 @@ class TestTheRuntimesShutdown:
             release.set()
             rt.kill().join(5.0)  # on a failure; at once once joined
 
-    def test_a_join_woken_by_a_cancel_cancels_with_its_policy(
+    @pytest.mark.parametrize("end", ["cancel", "kill"])
+    def test_a_join_wakes_only_once_the_end_has_reached_every_task(
+        self, end: str, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A join waiting as the end comes finds no task the end has yet to
+        reach: each is marked at its own level first, or killed."""
+        rt.spawn(_waits_for_stop)
+        woken: list[bool] = []  # Private below: whether a join could run yet
+        if end == "cancel":
+            cancel_tree = rt._cancel_tree
+
+            def marks(policy: TimeoutPolicy) -> None:
+                woken.append(rt._end_asked.is_set())
+                cancel_tree(policy)
+
+            monkeypatch.setattr(rt, "_cancel_tree", marks)
+            rt.cancel()
+        else:
+            kill = rt._kill
+
+            def kills(t: _Task) -> None:
+                woken.append(rt._end_asked.is_set())
+                kill(t)
+
+            monkeypatch.setattr(rt, "_kill", kills)
+            rt.kill()
+        assert woken == [False]
+        assert rt._end_asked.is_set()
+        assert rt.join(5.0)
+
+    def test_a_cancel_with_a_policy_that_does_not_pickle_is_refused(
+        self, rt: Runtime
+    ) -> None:
+        """Before it reaches any task: none is cancelled, and the runtime
+        still takes tasks."""
+
+        class Local(Flat):  # defined here: it does not pickle
+            """A policy of one's own that cannot cross processes."""
+
+        task = rt.spawn(_waits_for_stop)
+        with pytest.raises(TypeError, match="does not pickle"):
+            task.cancel(Local(1.0))
+        with pytest.raises(TypeError, match="does not pickle"):
+            rt.cancel(Local(1.0))
+        assert task.alive() and task._t.cancelled is None  # Private
+        rt.spawn(_waits_for_stop)
+        assert rt.cancel().join(5.0)
+
+    def test_a_cancel_cut_short_in_its_marking_still_wakes_a_join(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A join waiting as the cancel comes may reach the tasks before the
-        cancel marks them: with the cancel's policy, not the default."""
-        t = rt.spawn(_waits_for_stop)
-        strays_ran = threading.Event()
-        cancel_strays, cancel_tree = rt._cancel_strays, rt._cancel_tree  # Private
-
-        def strays(running: list[_Task]) -> None:
-            cancel_strays(running)
-            strays_ran.set()
-
-        def tree(policy: TimeoutPolicy) -> None:
-            strays_ran.wait(5.0)  # the joiner first: the window held open
-            cancel_tree(policy)
-
-        monkeypatch.setattr(rt, "_cancel_strays", strays)
-        monkeypatch.setattr(rt, "_cancel_tree", tree)
-        joined: list[bool] = []
-        joiner = threading.Thread(target=lambda: joined.append(rt.join(5.0)))
-        joiner.start()
-        rt.cancel(Flat(30.0))
-        joiner.join(5.0)
-        assert not joiner.is_alive() and joined == [True]
-        assert strays_ran.is_set()
-        assert t._t.cancelled == Flat(30.0)  # Private
+        rt.spawn(_waits_for_stop)
+        interrupted = MagicMock(side_effect=KeyboardInterrupt)
+        monkeypatch.setattr(rt, "_cancel_tree", interrupted)  # Private
+        with pytest.raises(KeyboardInterrupt):
+            rt.cancel()
+        assert rt._end_asked.is_set()  # Private
+        monkeypatch.undo()
+        assert rt.cancel().join(5.0)
 
     def test_a_runtime_never_started_joins_at_once(self) -> None:
         rt = Runtime(MagicMock(), local_config())

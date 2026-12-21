@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import pickle
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -85,9 +86,18 @@ def policy_of(
     timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
 ) -> TimeoutPolicy:
     """The policy a cancel() argument gives: *default* for None, Reduced of
-    the seconds, a policy as it is."""
+    the seconds, a policy as it is.
+
+    Raises:
+        TypeError: For a policy that does not pickle: it could not cross to
+            the processes a cancel reaches.
+    """
     if timeout is None:
         return default
     if isinstance(timeout, TimeoutPolicy):
+        try:
+            pickle.dumps(timeout)
+        except Exception as e:
+            raise TypeError(f"timeout policy does not pickle: {timeout!r}") from e
         return timeout
     return Reduced(timeout)

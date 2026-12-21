@@ -763,7 +763,7 @@ class _Task(ABC):
         "scopes",
         "held_in",
         "deadline",
-        "deadline_policy",
+        "deadline_by",
         "cancelled",
         "__weakref__",  # its context's _Running holds it weakly
     )
@@ -802,11 +802,12 @@ class _Task(ABC):
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
     # What the first cancel to reach it came with, and when it is killed if
-    # it still runs, in monotonic seconds, with the policy of the cancel that
-    # gave that deadline. Under the runtime's lock
+    # it still runs, in monotonic seconds; deadline_by, the deadline a cancel
+    # gave with its policy, one value so a reader without the lock sees a
+    # matching pair. Written under the runtime's lock
     cancelled: TimeoutPolicy | None
     deadline: float
-    deadline_policy: TimeoutPolicy | None
+    deadline_by: tuple[float, TimeoutPolicy] | None
 
     # The function it calls: None once its call has begun, _no_call once it
     # never will
@@ -852,7 +853,7 @@ class _Task(ABC):
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
         self.done_chan = self.scopes = self.held_in = self.cancelled = None
-        self.deadline, self.deadline_policy = math.inf, None
+        self.deadline, self.deadline_by = math.inf, None
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""
@@ -957,10 +958,13 @@ class _Task(ABC):
         process that runs it: the policy whose deadline the task has, the
         first cancel's if none gave one, with the seconds left to it; None if
         no cancel reached it."""
-        policy = self.deadline_policy or self.cancelled
-        if policy is None:
+        if (by := self.deadline_by) is not None:
+            deadline, policy = by
+        elif (first := self.cancelled) is not None:
+            deadline, policy = self.deadline, first  # inf, or a kill's now
+        else:
             return None
-        return policy.left(self.deadline - time.monotonic())
+        return policy.left(deadline - time.monotonic())
 
     @abstractmethod
     def launch(self) -> None:

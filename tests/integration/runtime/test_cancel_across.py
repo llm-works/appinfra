@@ -122,6 +122,20 @@ def a_pending_tasks_end(up: Chan[None]) -> tuple[bool, bool]:
         release.set()
 
 
+def a_late_tasks_cancel(up: Chan[None], early: bool) -> TimeoutPolicy | None:
+    """Report on *up*, and once this task's stop came, spawn a task and
+    return the cancel it got. *early*: one spawned before the stop too, so
+    the child's runtime is there when it comes."""
+    if early:
+        this_task().spawn(parked, target=Target.LOCAL)
+    with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
+        up.send(None)
+    this_task().stop.wait(DUE)
+    late = this_task().spawn(parked, target=Target.LOCAL)
+    late.join(DUE)
+    return late._t.cancelled  # Private
+
+
 @dataclasses.dataclass(frozen=True)
 class Halved(TimeoutPolicy):
     """A policy of one's own: half the timeout a level down, and a field of
@@ -184,6 +198,18 @@ def test_a_policy_of_ones_own_crosses_with_its_fields(rt: Runtime) -> None:
     policy = Halved(GIVEN, label="kept")
     got = task.cancel(policy).wait(DUE)
     assert a_level_down(got, policy) and got.label == "kept"
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["no-runtime-yet", "runtime"])
+def test_a_task_spawned_after_the_stop_gets_the_cancels_policy(
+    rt: Runtime, early: bool
+) -> None:
+    """A level down, as one there when the Stop came: whether the child had
+    a runtime by then or not."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(a_late_tasks_cancel, up, early, target=Target.ISOLATED)
+    up.recv(DUE)
+    assert a_level_down(task.cancel(Reduced(GIVEN)).wait(DUE), Reduced(GIVEN))
 
 
 def test_a_child_told_to_stop_ends_a_pending_task_at_once(rt: Runtime) -> None:

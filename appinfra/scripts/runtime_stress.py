@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import contextlib
 import faulthandler
+import functools
 import math
 import multiprocessing
 import os
@@ -188,15 +189,16 @@ def _ended(task: Task) -> str:
 
 
 @contextlib.contextmanager
-def _running(lg: Logger) -> Iterator[Runtime]:
-    """A runtime for a round, cancelled and joined after it; _StuckError, in place
-    of what the round returned, if it has not ended."""
-    rt = Runtime(lg)
+def _running(lg: Logger, due: float = _DUE, **runtime: Any) -> Iterator[Runtime]:
+    """A runtime for a round, made with *runtime*'s arguments, cancelled with
+    *due* and joined after it; _StuckError, in place of what the round
+    returned, if it has not ended."""
+    rt = Runtime(lg, **runtime)
     rt.start()
     try:
         yield rt
     finally:
-        ended = _end(rt, _DUE)
+        ended = _end(rt, due)
     if not ended:  # here only once the round returned: what it raised goes on
         raise _StuckError
 
@@ -878,9 +880,8 @@ class Cross(_Stress):
         dies_after = rng.randint(1, 6) if how == "child died" else 0
         done, ids = Chan[TaskDone](None), Chan[_Spawned](None)
         policy = SchedulerPolicy(max_workers=1, sync_slots=2, async_slots=2)
-        rt = Runtime(lg, spawner=lambda rt: Scheduler(rt, policy))
-        rt.start()
-        try:
+        spawner = functools.partial(Scheduler, policy=policy)
+        with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
             scope = Scope(rt)
             args = (rng.getrandbits(32), done, ids, dies_after)
             child = scope.spawn(_spawns_across, *args, target=Target.ISOLATED)
@@ -900,8 +901,6 @@ class Cross(_Stress):
                 child.wait(0)  # a child that failed fails the round
                 wrong = _wrong_outcomes(told, spawned)
             return wrong or how
-        finally:
-            _end(rt, _DUE_PROCESSES)
 
     def _disturb(self, rng: random.Random, how: str, scope: Scope, child: Task) -> None:
         """Disturb the round as *how* says, a moment after its start."""
@@ -955,9 +954,8 @@ class Depends(_Stress):
         target = rng.choice((Target.SCHED, Target.ISOLATED))
         # A sync slot for each service: each holds one as it runs
         policy = SchedulerPolicy(max_workers=2, sync_slots=_PAIRS)
-        rt = Runtime(lg, spawner=lambda rt: Scheduler(rt, policy))
-        rt.start()
-        try:
+        spawner = functools.partial(Scheduler, policy=policy)
+        with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
             config = ServicesConfig(stop_timeout=_DUE, target=target)
             services = Services.start(rt, config)
             dependents = []
@@ -971,8 +969,6 @@ class Depends(_Stress):
                 return _STUCK
             services.wait(0)  # a stop that raised fails the round
             return wrong or target.name.lower()
-        finally:
-            _end(rt, _DUE_PROCESSES)
 
 
 def _not_let_go(dependents: list[ServiceTask]) -> str:

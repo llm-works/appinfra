@@ -305,7 +305,8 @@ server.cancel(Flat(10.0))  # 10 s each
 ```
 
 A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined at module level so
-that it pickles to the processes a cancel reaches. Its `next()` gives the policy one level down;
+that it pickles to the processes a cancel reaches; a cancel given one that does not pickle raises
+`TypeError`, before it reaches any task. Its `next()` gives the policy one level down;
 it is told only that, not what the tasks there run as, and must be quick and not raise, as the
 runtime calls it while it cancels. Fields beyond `timeout` are kept as a cancel crosses processes.
 

@@ -216,13 +216,12 @@ class _Runtime:
                 raise self._not_running()
             self._claim(spawner)
             assert self._io is not None  # set as the runtime starts
-            if task_id is None:
-                task_id = self._ids.take()
+            task_id = self._ids.take() if task_id is None else task_id
             t = make(self._end_hook, task_id, stop)
             t.bind(spawner, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped
-            if self._root.is_set():
+            if late := self._root.is_set():
                 stop.set()
             t.done_chan = done
             self._tasks[task_id] = t
@@ -233,10 +232,16 @@ class _Runtime:
                 self._keep_pending(t)
             else:
                 self._launch(t)
+        if late:
+            self._cancel_late(t)
         task = Task._of(self, t)
         if gates:
             run_gates(gates, task, functools.partial(self._launch_pending, t))
         return task
+
+    def _cancel_late(self, t: _Task) -> None:
+        """Cancel *t*, spawned once the runtime's stop was set: here none
+        is, the spawn refused once a cancel or kill has begun."""
 
     def _task_for(
         self,
@@ -550,7 +555,8 @@ class _Runtime:
         it has an earlier one; True if a timer is to be armed for it."""
         if entry[0] >= t.deadline:  # math.inf, no deadline, among them
             return False
-        t.deadline, t.deadline_policy = entry[0], policy
+        t.deadline_by = entry[0], policy
+        t.deadline = entry[0]
         return self._deadlines.add(entry)
 
     def _still_due(self, at: float, task_id: int) -> bool:
@@ -575,7 +581,7 @@ class _Runtime:
             extra={
                 "task_id": t.id,
                 "task_name": t.name,
-                "timeout": None if (at := t.deadline_policy) is None else at.timeout,
+                "timeout": None if (by := t.deadline_by) is None else by[1].timeout,
             },
         )
         self._kill(t)
@@ -619,17 +625,23 @@ class _Runtime:
         Returns at once; join() waits for the end."""
         policy = policy_of(timeout, self._stop_policy)
         if self._begin_end(policy):
-            self._cancel_tree(policy)
+            try:
+                self._cancel_tree(policy)
+            finally:
+                self._wake_join()
         return self
 
     def kill(self) -> Self:
         """Take no more tasks, and kill every task as Task.kill() does; returns
         at once."""
         if self._begin_end(Flat(0.0), replace=True):
-            with self._lock:
-                reached = self._reach(None, [self._node], Flat(0.0))
-            kills = (functools.partial(self._kill, t) for t, _ in reached)
-            run_each(itertools.chain([self._root.set], kills))
+            try:
+                with self._lock:
+                    reached = self._reach(None, [self._node], Flat(0.0))
+                kills = (functools.partial(self._kill, t) for t, _ in reached)
+                run_each(itertools.chain([self._root.set], kills))
+            finally:
+                self._wake_join()
         return self
 
     def join(self, timeout: float | None = None) -> bool:
@@ -699,20 +711,24 @@ class _Runtime:
         await self.ajoin()
 
     def _begin_end(self, policy: TimeoutPolicy, replace: bool = False) -> bool:
-        """Refuse spawns from now on, record *policy* for join() unless one was
-        (*replace*: a kill's all the same), and wake join(); False, doing none
-        of it, if the runtime never started."""
+        """Refuse spawns from now on, and record *policy* for join() unless
+        one was (*replace*: a kill's all the same); False, doing neither, if
+        the runtime never started. The caller wakes join() (_wake_join())
+        once its end has reached every task."""
         with self._lock:
             if not self._started_runtime:
                 return False
             self._closing = True
             if replace or self._end_policy is None:
                 self._end_policy = policy
-        # Recorded before join() wakes: its _cancel_strays() reads it
+        return True
+
+    def _wake_join(self) -> None:
+        """Let join() go on, the end asked for: after the tasks are marked or
+        killed, so its _cancel_strays() finds only those the tree misses."""
         if not self._end_asked.is_set():
             self._end_asked_at = start()  # the clock of the since() the log takes
             self._end_asked.set()
-        return True
 
     def _cancel_tree(self, policy: TimeoutPolicy) -> None:
         """Mark every task with its deadline as *policy* reaches it from the
@@ -884,10 +900,13 @@ class _Runtime:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
         *cancel*, then log the failure."""
         if cancel and self._begin_end(self._stop_policy):
-            self._cancel_tree(self._stop_policy)
-            with self._lock:  # and those a tree that disagrees misses: rare here
-                walked = self._walk()
-            self._cancel_strays(walked)
+            try:
+                self._cancel_tree(self._stop_policy)
+                with self._lock:  # and those a tree that disagrees misses: rare
+                    walked = self._walk()
+                self._cancel_strays(walked)
+            finally:
+                self._wake_join()
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
         )

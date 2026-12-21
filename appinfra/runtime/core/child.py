@@ -30,6 +30,9 @@ from .node import owned, without
 from .sent import InScope
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
 
+# A Stop's policy, with when it came (monotonic seconds)
+Told = tuple[float, TimeoutPolicy]
+
 
 class Asker(NamedTuple):
     """A task in a Scope of the main process, as what it spawns here asks."""
@@ -103,8 +106,11 @@ class _InChildRuntime(_Runtime):
         self._call = call
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
-        # (cancel_tasks()); no task that runs here outlives it
+        # (cancel_tasks()); no task that runs here outlives it. _told: when
+        # the first Stop with a policy came, and that policy, for the tasks
+        # spawned after it (_cancel_late())
         self._root = stop
+        self._told: Told | None = None
         self._io = io
         self._ids = ids
         self._started_runtime = True
@@ -279,13 +285,26 @@ class _InChildRuntime(_Runtime):
     def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
         """The process task was stopped: stop every task of this runtime. With
         *policy*, the cancel that reached it, each is marked and given its
-        deadline first (_beneath_call())."""
+        deadline first (_beneath_call()), and one spawned later is too."""
+        if policy is not None and self._told is None:  # the first is kept
+            self._told = (time.monotonic(), policy)  # before the walk: none missed
         if policy is None:
             with self._lock:
                 running = self._walk()
         else:
             running = [t for t, _ in self._beneath_call(policy)]
         self._stop_each(running)
+
+    def _cancel_late(self, t: _Task) -> None:
+        """*t* was spawned once the process task was told to stop: cancel it
+        as the Stop's policy reaches it, _beneath_call() would have, with what
+        is left of that level's time."""
+        if (told := self._told) is None:  # the link's end: it starts stopped
+            return
+        at, policy = told
+        if t.id != self._call:
+            policy = policy.next()
+        self._cancel_below(t, policy.left(at + policy.timeout - time.monotonic()))
 
     def _beneath_call(self, policy: TimeoutPolicy) -> list[tuple[_Task, TimeoutPolicy]]:
         """Mark each task here as the process task's cancel at *policy*
@@ -318,6 +337,7 @@ class _ChildRuntime:
         self._parts: tuple[Logger, IO, StopSignal, InScope, int] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
+        self._told: Told | None = None  # a Stop's, before the runtime was made
 
     def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int, bool]]:
         """Pickled as what it was made with alone."""
@@ -384,6 +404,8 @@ class _ChildRuntime:
         task was stopped."""
         with self._lock:
             runtime = self._runtime
+            if runtime is None and policy is not None and self._told is None:
+                self._told = (time.monotonic(), policy)  # for the runtime made later
         if runtime is not None:
             runtime.cancel_tasks(policy)
 
@@ -399,6 +421,7 @@ class _ChildRuntime:
                 self._runtime = _InChildRuntime(
                     lg, self._config, io, ids, stop, scope, self._sched, call
                 )
+                self._runtime._told = self._told  # a Stop that came before it
             return self._runtime
 
     def stop(self) -> None:
