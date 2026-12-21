@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 
 import pytest
 
@@ -22,6 +23,7 @@ from appinfra.runtime import (
     Target,
     this_task,
 )
+from appinfra.runtime.core.base import FAIL_THREAD
 from appinfra.runtime.core.cross.controls import child_io
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -133,6 +135,24 @@ def test_an_rt_io_that_dies_fails_the_runtime(lg: Logger) -> None:
         rt._io.call_soon(ends_its_thread)
         assert running.wait(DUE)
         _assert_failed(rt, "appinfra-rt-io", SystemExit)
+    finally:
+        _shut(rt)
+
+
+def test_a_failure_while_the_runtime_starts_still_ends_a_bare_join(
+    lg: Logger,
+) -> None:
+    """rt-io dying before start() has marked the runtime started: the
+    failure, with no task to cancel yet, still lets join() close and raise."""
+    rt = Runtime(lg, local_config())
+    rt._fail("appinfra-rt-io", SystemExit("died"))  # Private: as rt-io would
+    for thread in threading.enumerate():
+        if thread.name == FAIL_THREAD:
+            thread.join(DUE)  # ran before start() went on, as in the race
+    rt.start()
+    try:
+        with pytest.raises(RuntimeFailedError, match="appinfra-rt-io"):
+            rt.join(DUE)  # DUE: the failure path
     finally:
         _shut(rt)
 

@@ -899,13 +899,14 @@ class _Runtime:
     def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
         *cancel*, then log the failure."""
-        if cancel and self._begin_end(self._stop_policy):
+        if cancel:
             try:
-                self._cancel_tree(self._stop_policy)
-                with self._lock:  # and those a tree that disagrees misses: rare
-                    walked = self._walk()
-                self._cancel_strays(walked)
-            finally:
+                if self._begin_end(self._stop_policy):
+                    self._cancel_tree(self._stop_policy)
+                    with self._lock:  # and those a tree that disagrees misses
+                        walked = self._walk()
+                    self._cancel_strays(walked)
+            finally:  # also before start() marked the runtime started: no task
                 self._wake_join()
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
