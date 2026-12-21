@@ -76,8 +76,15 @@ def checked(
 
     Raises:
         ValueError: For seconds that are not a number, 0 or more.
+        TypeError: For a policy that does not pickle: it could not cross to
+            the processes a cancel reaches.
     """
-    if timeout is not None and not isinstance(timeout, TimeoutPolicy):
+    if isinstance(timeout, TimeoutPolicy):
+        try:
+            pickle.dumps(timeout)
+        except Exception as e:
+            raise TypeError(f"timeout policy does not pickle: {timeout!r}") from e
+    elif timeout is not None:
         Reduced(timeout)  # validates
     return timeout
 
@@ -86,18 +93,10 @@ def policy_of(
     timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
 ) -> TimeoutPolicy:
     """The policy a cancel() argument gives: *default* for None, Reduced of
-    the seconds, a policy as it is.
-
-    Raises:
-        TypeError: For a policy that does not pickle: it could not cross to
-            the processes a cancel reaches.
-    """
+    the seconds, a policy as it is; refused as checked() refuses one."""
     if timeout is None:
         return default
     if isinstance(timeout, TimeoutPolicy):
-        try:
-            pickle.dumps(timeout)
-        except Exception as e:
-            raise TypeError(f"timeout policy does not pickle: {timeout!r}") from e
+        checked(timeout)
         return timeout
     return Reduced(timeout)

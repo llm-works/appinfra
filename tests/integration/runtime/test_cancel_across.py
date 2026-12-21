@@ -67,8 +67,8 @@ def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutPolicy | None:
     # The parent's recv() can return, and its cancel come, before this send does
     with contextlib.suppress(StoppedError):
         up.send(None)
-    this_task().stop.wait(DUE)
-    inner.join(DUE)
+    assert this_task().stop.wait(DUE)
+    assert inner.join(DUE)
     return inner._t.cancelled  # Private
 
 
@@ -97,7 +97,7 @@ def spawns_once_stopped(up: Chan[None]) -> str:
     scope.spawn(parked, target=Target.LOCAL)
     with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
         up.send(None)
-    this_task().stop.wait(DUE)
+    assert this_task().stop.wait(DUE)
     try:
         scope.spawn(parked, target=Target.LOCAL)
     except StoppedError:
@@ -115,7 +115,7 @@ def a_pending_tasks_end(up: Chan[None]) -> tuple[bool, bool]:
     pending = pool.spawn(called.set, target=Target.LOCAL)
     with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
         up.send(None)
-    this_task().stop.wait(DUE)
+    assert this_task().stop.wait(DUE)
     try:
         return pending.join(5.0), called.is_set()  # 5 s: the failure path
     finally:
@@ -130,9 +130,9 @@ def a_late_tasks_cancel(up: Chan[None], early: bool) -> TimeoutPolicy | None:
         this_task().spawn(parked, target=Target.LOCAL)
     with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
         up.send(None)
-    this_task().stop.wait(DUE)
+    assert this_task().stop.wait(DUE)
     late = this_task().spawn(parked, target=Target.LOCAL)
-    late.join(DUE)
+    assert late.join(DUE)
     return late._t.cancelled  # Private
 
 

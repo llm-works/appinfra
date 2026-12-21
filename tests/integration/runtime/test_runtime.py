@@ -22,6 +22,7 @@ from appinfra.runtime import (
     Chan,
     ChanClosedError,
     Runtime,
+    Scope,
     StoppedError,
     StopSignal,
     Task,
@@ -2312,12 +2313,19 @@ class TestTheRuntimesShutdown:
             """A policy of one's own that cannot cross processes."""
 
         task = rt.spawn(_waits_for_stop)
+        scope = Scope(rt)
+        held = scope.spawn(_waits_for_stop)
         with pytest.raises(TypeError, match="does not pickle"):
             task.cancel(Local(1.0))
         with pytest.raises(TypeError, match="does not pickle"):
+            scope.cancel(Local(1.0))
+        with pytest.raises(TypeError, match="does not pickle"):
             rt.cancel(Local(1.0))
-        assert task.alive() and task._t.cancelled is None  # Private
+        for t in (task, held):
+            assert t.alive() and t._t.cancelled is None  # Private
+        scope.spawn(_waits_for_stop)  # the scope still takes tasks
         rt.spawn(_waits_for_stop)
+        assert scope.cancel().join(5.0)
         assert rt.cancel().join(5.0)
 
     def test_a_cancel_cut_short_in_its_marking_still_wakes_a_join(
