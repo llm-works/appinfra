@@ -70,7 +70,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
@@ -1406,9 +1406,9 @@ class TestCancel:
                 board = self._board  # Private
                 stop = board.stop
 
-                def recorded(jid: int, level: int) -> None:
+                def recorded(jid: int, level: int, policy: Any) -> None:
                     still_running.append(jid in board.jobs)
-                    stop(jid, level)
+                    stop(jid, level, policy)
 
                 board.stop = recorded  # type: ignore[method-assign]
 
@@ -1494,7 +1494,7 @@ class TestStop:
     def test_a_worker_wanted_as_the_runtime_shuts_down_is_a_stop(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """shutdown() has closed the runtime to new tasks and stopped no task
+        """The runtime's cancel has closed it to new tasks and stopped no task
         yet: a queued job's worker cannot start. That is the stop, not a
         failure of the scheduler: the job ends as stopped, and nothing is logged."""
         sched = one_at_a_time(rt)
@@ -1507,7 +1507,7 @@ class TestStop:
         drain(report, 1)
         queued = sched.spawn(pid)
         until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
-        monkeypatch.setattr(rt, "_closing", True)  # Private: as shutdown() begins
+        monkeypatch.setattr(rt, "_closing", True)  # Private: the rt's cancel begun
         try:
             first.cancel()  # its worker dies with it: the queued job needs another
             with pytest.raises(ProcessExitError):
@@ -1640,7 +1640,7 @@ class TestStop:
         report: Chan[Any] = Chan(None)
         sched.spawn(reports_its_stop, report, done=report)
         assert report.recv(timeout=DUE) == "running"
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         assert report.recv(timeout=DUE) == "stopping"
         assert isinstance(report.recv(timeout=DUE), TaskDone)
 
@@ -1695,7 +1695,7 @@ class TestStop:
             task = sched.spawn(spins, report)
             drain(report, 1)
             (worker,) = sched._dispatcher._fleet.workers.values()
-            quick.shutdown()
+            quick.cancel().join()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
             assert not worker.task.alive()  # its function went with its worker
@@ -1775,7 +1775,7 @@ class TestStop:
         report: Chan[int] = Chan(None)
         task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         with pytest.raises(ValueError, match="drain failed"):
             task.wait(DUE)
         assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
@@ -1945,7 +1945,7 @@ class TestStop:
             with pytest.raises(ValueError, match="spawns on its runtime"):
                 Scheduler(rt, SchedulerPolicy(min_workers=0), scope=Scope(other))
         finally:
-            other.shutdown(timeout=DUE)
+            other.cancel(DUE).join()
 
     def test_a_scope_on_a_scheduler_is_refused(self, rt: Runtime) -> None:
         """Its task is no job of another scheduler's worker."""

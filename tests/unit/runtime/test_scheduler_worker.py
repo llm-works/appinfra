@@ -33,6 +33,7 @@ from appinfra.runtime.scheduler.worker import (
     _SyncJobs,
     _wait_for,
 )
+from appinfra.runtime.timeout import Flat
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -260,8 +261,8 @@ class TestControl:
         """The control loop cancels each job it is told to, and the worker's
         stop ends it: the jobs running then stop with the worker,
         not through the control loop."""
-        running, _ = controlled((CANCEL, 7))
-        assert running.mock_calls == [call.cancel(7)]
+        running, _ = controlled((CANCEL, (7, Flat(2.0))))
+        assert running.mock_calls == [call.cancel(7, Flat(2.0))]  # with its policy
 
     def test_it_hard_stops_a_job_asked_for(self) -> None:
         running, _ = controlled((KILL, 7))
@@ -270,7 +271,7 @@ class TestControl:
     def test_a_sync_job_not_begun_is_dropped_not_stopped(self) -> None:
         """A cancel or a kill of a sync job whose call has not begun ends
         the job there: its task, which then never calls it, is left alone."""
-        running, sync = controlled((CANCEL, 7), (KILL, 8), begun=False)
+        running, sync = controlled((CANCEL, (7, None)), (KILL, 8), begun=False)
         assert sync.drop.mock_calls == [call(7), call(8)]
         assert running.mock_calls == []
 
@@ -290,8 +291,8 @@ class TestControl:
 
     def test_it_forgets_a_job_told_to_stop_once_it_has_ended(self) -> None:
         """Not a stop: no sync job is dropped for it."""
-        running, sync = controlled((CANCEL, 7), (FORGET, 7))
-        assert running.mock_calls == [call.cancel(7), call.forget(7)]
+        running, sync = controlled((CANCEL, (7, None)), (FORGET, 7))
+        assert running.mock_calls == [call.cancel(7, None), call.forget(7)]
         assert sync.drop.mock_calls == [call(7)]
 
 
@@ -301,7 +302,10 @@ class TestRunning:
         """The stop of a job no runner has is kept for when one takes it; the
         job had ended, so none does, and forget() drops it."""
         running = _Running(MagicMock(), MagicMock(), "worker")
-        getattr(running, stop)(7)
+        if stop == "cancel":
+            running.cancel(7, None)
+        else:
+            running.kill(7)
         running.forget(7)
         assert not running.take_cancel(7)
 
@@ -581,7 +585,7 @@ class TestACallThatDoesNotRestore:
         come first: either way no task is spawned."""
         running = _Running(MagicMock(), MagicMock(), "worker")
         if cancelled:
-            running.cancel(7)
+            running.cancel(7, None)
         events = MagicMock(asend=AsyncMock())
         job = Job(7, pickled(_NotRestored(kind)), False, None, None, 7, None)
         asyncio.run(worker._run_job(job, events, running))

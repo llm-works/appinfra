@@ -49,7 +49,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 def one_at_a_time(rt: Runtime, kind: TaskKind) -> Scheduler:

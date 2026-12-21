@@ -29,6 +29,7 @@ from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
 from ..relay import Relay
 from ..scope import Scope
+from ..timeout import TimeoutPolicy
 from .callables import _makes_coroutine
 from .calls import Home, _home
 from .child import Asker, _asking_as
@@ -68,9 +69,11 @@ class _ChildSpawner(Spawner, Protocol):
         """The child's number among its runtime's processes (Peers')."""
         ...
 
-    def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
-        """In the child, before the call: its logger, rt-io and stop; and the
-        Scope the process task is in."""
+    def open(
+        self, lg: Logger, io: IO, stop: StopSignal, scope: InScope, call: int
+    ) -> None:
+        """In the child, before the call: its logger, rt-io and stop; the
+        Scope the process task is in, and the id of its call, the task's."""
         ...
 
     def spawn_own(
@@ -84,8 +87,9 @@ class _ChildSpawner(Spawner, Protocol):
         """spawn() the child's own call as a task that keeps *task_id*."""
         ...
 
-    def cancel_tasks(self) -> None:
-        """Cancel every task spawned in the child; the process task was stopped."""
+    def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
+        """Cancel every task spawned in the child with *policy*; the process
+        task was stopped."""
         ...
 
     def stop(self) -> None:
@@ -204,12 +208,13 @@ class _ProcessTask(_Task):
         self._tell_child()
 
     def _tell_child(self) -> None:
-        """Send the child its Stop, once, if it has started and not ended."""
+        """Send the child its Stop, with the cancel that reached the task,
+        once, if it has started and not ended."""
         with self._lock:
             crossing = None if self._told else self._crossing
             self._told = self._told or crossing is not None
         if crossing is not None:
-            crossing.stop_child()
+            crossing.stop_child(self.cancel_to_send())
 
     def _child_gone(self) -> None:
         """The child has ended, or never started: it is sent no Stop."""
@@ -489,7 +494,7 @@ def _child(
     read_sent()
     lg = child_lg(lg_carry[0])
     task_id, name, in_scope, fn, args = call
-    spawner.open(lg, child_io(), stop, in_scope or InScope(None, PLAIN))
+    spawner.open(lg, child_io(), stop, in_scope or InScope(None, PLAIN), task_id)
     end = functools.partial(_end, lg, spawner)
     if _makes_coroutine(fn):
         fn, args = _on_loop, (spawner, lg_carry[1], fn, *args)

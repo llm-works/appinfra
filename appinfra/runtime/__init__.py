@@ -32,14 +32,15 @@ spawn(), Chan and Scope."""
 #
 # A fault nothing can recover from fails the runtime, as an exception ends a
 # function: nothing restarts what broke. A thread of its own, rt-io or the
-# log thread, ending unasked is one (IO.died). The runtime stops every task,
-# and spawn() and every shutdown() raise RuntimeFailedError, the thread's
+# log thread, ending unasked is one (IO.died). The runtime cancels every
+# task, and spawn() and every join() raise RuntimeFailedError, the thread's
 # exception its cause; its owner decides what follows. In a child, rt-io's
 # end ends the link, and the task fails in the parent.
 #
-# Shutdown runs in stages, each once the one before has gone:
+# A runtime's end, its cancel() then join(), runs in stages, each once the
+# one before has gone:
 #
-#   1. tasks       the caller's timeout, then kill_timeout; a task still
+#   1. tasks       the cancel's timeout, then kill_timeout; a task still
 #                  running then is lost, and not waited for
 #   2. drain       the TaskDones still on their way
 #   3. loop        2 to 5: a flat time each, whatever the caller's timeout

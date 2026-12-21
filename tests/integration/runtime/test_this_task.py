@@ -62,7 +62,7 @@ def rt(lg: Logger) -> Iterator[Runtime]:
     runtime = Runtime(lg, local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def captured(lg: Logger) -> Captured:
@@ -361,7 +361,7 @@ class TestDeriveLg:
             task = runtime.spawn(levels_enabled, target=Target.ISOLATED)
             assert task.wait(timeout=DUE) == (False, False, True)
         finally:
-            runtime.shutdown()
+            runtime.cancel().join()
 
     def test_a_process_task_carries_the_runtime_loggers_extra(
         self, rt: Runtime, lg: Logger

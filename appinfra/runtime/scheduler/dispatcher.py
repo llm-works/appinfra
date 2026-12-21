@@ -177,7 +177,7 @@ class Dispatcher:
     def ended(self, done: TaskDone) -> None:
         """The task has ended, on any thread: what is left of it goes. Not if
         it was lost: its drain may still run on the loop, and settles the jobs
-        as it ends; under shutdown() the jobs' Tasks are lost with it."""
+        as it ends; as the runtime ends the jobs' Tasks are lost with it."""
         if not isinstance(done.error, TaskLostError):
             self._gone()
 
@@ -393,7 +393,7 @@ class Dispatcher:
         elif event[0] == SUBMIT:
             self._submit(event[1])
         elif event[0] == STOP:
-            self._board.stop(event[1], event[2])
+            self._board.stop(event[1], event[2], event[3])
         elif event[0] == _KILL_WORKERS:
             self._fleet.kill_all()
         if not self.down:

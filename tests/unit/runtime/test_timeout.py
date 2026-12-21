@@ -47,10 +47,20 @@ def test_a_share_is_in_zero_to_one(share: float) -> None:
         Reduced(1.0, share=share)
 
 
-def test_a_policy_is_plain_data() -> None:
-    policy = Reduced(3.0, share=0.4)
+@pytest.mark.parametrize(
+    "policy", [Reduced(3.0, share=0.4), Flat(2.0), Reduced(math.inf)]
+)
+def test_a_policy_is_plain_data(policy: TimeoutPolicy) -> None:
+    """It crosses to another process with a cancel as it is."""
     assert pickle.loads(pickle.dumps(policy)) == policy
     assert isinstance(policy, TimeoutPolicy)
+
+
+def test_what_is_left_of_a_policy_keeps_its_kind_and_fields() -> None:
+    """As a cancel sends it to another process: the seconds left, none below
+    0 once its deadline has passed."""
+    assert Reduced(9.0, share=0.4).left(2.5) == Reduced(2.5, share=0.4)
+    assert Flat(9.0).left(-1.0) == Flat(0.0)
 
 
 def test_a_cancel_argument_resolves_to_a_policy() -> None:

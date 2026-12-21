@@ -182,8 +182,8 @@ class TestAWaitInAnEndCallback:
         full.send(7)
         assert at_the_end_of_a_process_task(rt, lambda: full.recv(timeout=0)) == 7
 
-    def test_a_shutdown_is_refused(self, rt: Runtime) -> None:
-        came = at_the_end_of_a_process_task(rt, rt.shutdown)
+    def test_the_runtimes_join_is_refused(self, rt: Runtime) -> None:
+        came = at_the_end_of_a_process_task(rt, rt.join)
         assert isinstance(came, RuntimeError) and REFUSED in str(came), came
 
 

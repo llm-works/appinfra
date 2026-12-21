@@ -149,7 +149,7 @@ def rt() -> Iterator[Runtime]:
     try:
         yield with_log_thread(runtime)
     finally:
-        runtime.shutdown()
+        runtime.cancel().join()
 
 
 class TestAcrossProcesses:

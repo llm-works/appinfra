@@ -70,6 +70,7 @@ dev = [
     "types-PyYAML>=6.0.0,<7.0.0",
     "types-setuptools>=80.0.0,<85.0.0",
     "pytest-asyncio>=0.24.0,<2.0.0",  # 0.24 adds asyncio_default_fixture_loop_scope
+    "pytest-timeout>=2.3.0,<3.0.0",  # the suite's timeout: a hang fails its test
     "markdown-it-py>=3.0.0,<5.0.0",  # CommonMark parser for the doc link test
     "hypothesis>=6.0.0,<7.0.0",
     "pip-audit>=2.0.0,<3.0.0",
@@ -211,6 +212,11 @@ addopts = "-v --tb=short"
 pythonpath = ["."]
 # Set explicitly: unset, pytest-asyncio warns in every pytest process
 asyncio_default_fixture_loop_scope = "function"
+# Seconds a test may take, its fixtures included, far past the slowest: a wait that hangs ends
+# the run's process with every thread's stack, naming its test, rather than hanging the run.
+# A watchdog thread, not SIGALRM: appinfra.alarm and the suite's checks use that signal
+timeout = 120
+timeout_method = "thread"
 # Any warning fails the test that raises it. A known one is ignored per test, with the reason
 # beside the mark (tests/helpers/fork.py), never here for the whole suite; except a warning a
 # dependency raises at import, which fails collection, where no mark reaches.

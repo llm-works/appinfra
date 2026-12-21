@@ -14,6 +14,7 @@ import enum
 import functools
 import math
 import threading
+import time
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator, Iterator
@@ -74,7 +75,7 @@ class Spawner(Protocol):
 
 
 class Shutdown(Protocol):
-    """What can be stopped and waited for: a Task or a Scope."""
+    """What can be stopped and waited for: a Task, a Scope or a Runtime."""
 
     def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
         """Tell it to stop, and kill what has not ended by *timeout*; returns at once."""
@@ -561,8 +562,8 @@ class Task:
 
     @property
     def lost(self) -> bool:
-        """True for a task still running after its hard stop, by kill(),
-        Runtime.flush() or shutdown(): it has ended for the runtime, with a
+        """True for a task still running after its hard stop, by a kill or a
+        cancel past its timeout: it has ended for the runtime, with a
         TaskLostError, and its call is left running."""
         return self._t.lost
 
@@ -762,6 +763,7 @@ class _Task(ABC):
         "scopes",
         "held_in",
         "deadline",
+        "deadline_by",
         "cancelled",
         "__weakref__",  # its context's _Running holds it weakly
     )
@@ -800,9 +802,12 @@ class _Task(ABC):
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
     # What the first cancel to reach it came with, and when it is killed if
-    # it still runs, in monotonic seconds. Under the runtime's lock
+    # it still runs, in monotonic seconds; deadline_by, the deadline a cancel
+    # gave with its policy, one value so a reader without the lock sees a
+    # matching pair. Written under the runtime's lock
     cancelled: TimeoutPolicy | None
     deadline: float
+    deadline_by: tuple[float, TimeoutPolicy] | None
 
     # The function it calls: None once its call has begun, _no_call once it
     # never will
@@ -848,7 +853,7 @@ class _Task(ABC):
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
         self.done_chan = self.scopes = self.held_in = self.cancelled = None
-        self.deadline = math.inf
+        self.deadline, self.deadline_by = math.inf, None
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""
@@ -947,6 +952,19 @@ class _Task(ABC):
     def stop_with_runtime(self) -> None:
         """The runtime the task is on stops every task: cancel this one."""
         self.cancel()
+
+    def cancel_to_send(self) -> TimeoutPolicy | None:
+        """The cancel that reached the task, as cancel() sends it to the
+        process that runs it: the policy whose deadline the task has, the
+        first cancel's if none gave one, with the seconds left to it; None if
+        no cancel reached it."""
+        if (by := self.deadline_by) is not None:
+            deadline, policy = by
+        elif (first := self.cancelled) is not None:
+            deadline, policy = self.deadline, first  # inf, or a kill's now
+        else:
+            return None
+        return policy.left(deadline - time.monotonic())
 
     @abstractmethod
     def launch(self) -> None:

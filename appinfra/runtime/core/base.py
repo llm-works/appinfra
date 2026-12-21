@@ -8,15 +8,19 @@ own, reports their ends, and stops them."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
+import itertools
+import math
 import threading
 import time
 from collections.abc import Callable, Coroutine, Iterable
-from typing import Any
+from typing import Any, Self
 
 from ...log import Logger, LoggerFactory
 from ...time import delta_str, since, start
 from ..chan import Chan, fork
+from ..chan.deadline import check_valid
 from ..chan.io import IO
 from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike, check_off_io
@@ -34,8 +38,8 @@ from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .node import Branch, Member, Node, add, levels, owned, remove
-from .shutdown import STAGE_TIMEOUT, _unjoined
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
+from .shutdown import STAGE_TIMEOUT, _joined, _left
+from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
 from .thread import _ThreadTask
 
 # The thread that stops the tasks of a runtime that failed (_fail())
@@ -70,7 +74,7 @@ class _Runtime:
         # Where the records the children log are handled; its thread, if it
         # has one, starts with the first process task. Closed after rt-io
         self._relay = ThreadRelay(lg, functools.partial(self._fail, LOG_THREAD))
-        # Set as shutdown() begins; in a process task's child, that task's
+        # Set by the runtime's cancel() or kill(); in a process task's child, that task's
         # stop: a task spawned once it is set starts stopped
         self._root = StopSignal()
         self._lock = threading.Lock()  # guards everything below
@@ -82,17 +86,29 @@ class _Runtime:
         # Those of them not yet launched: each waits for a gate (gate.py)
         self._pending: dict[int, _Task] = {}
         self._ids = TaskIds(0)  # the root's block; a child's runtime gets its own
-        # _closing: spawns are refused, as shutdown() begins or the runtime
-        # fails; _shutting: shutdown() has begun
-        self._started_runtime = self._closing = self._shutting = False
-        # The thread of its own that died, and what it died of (_fail())
-        self._failure: tuple[str, BaseException] | None = None
-        # The TaskDones sent on done channels; shutdown() waits for those under way
+        self._init_end()
+        # The TaskDones sent on done channels; join() waits for those under way
         self._delivery = Delivery(lg, self._host, self._lock)
         # The tasks' ends: their waits, what is called at them, their report
         self._ending = Ending(lg, self._lock, self._delivery, self._drop)
         # One bound method every task reports its end to, not one per task
         self._end_hook = self._ending.on_end
+
+    def _init_end(self) -> None:
+        """The state of the runtime's end, which the lock guards: cancel(),
+        kill() and a failure begin it, join() completes it."""
+        # _closing: spawns are refused, after a cancel(), a kill() or the
+        # runtime's failure; _close_claimed: a join() has begun to close it
+        self._started_runtime = self._closing = self._close_claimed = False
+        # Set, with when, by the first cancel(), kill() or failure: join() waits
+        # for it; _closed, once a join() has closed the runtime
+        self._end_asked, self._end_asked_at = threading.Event(), 0.0
+        self._closed = threading.Event()
+        # What the runtime's first cancel gave its tasks, Flat(0) once killed:
+        # join() cancels with it a task no cancel reached (_cancel_strays())
+        self._end_policy: TimeoutPolicy | None = None
+        # The thread of its own that died, and what it died of (_fail())
+        self._failure: tuple[str, BaseException] | None = None
 
     @property
     def config(self) -> Config:
@@ -200,27 +216,32 @@ class _Runtime:
                 raise self._not_running()
             self._claim(spawner)
             assert self._io is not None  # set as the runtime starts
-            if task_id is None:
-                task_id = self._ids.take()
+            task_id = self._ids.take() if task_id is None else task_id
             t = make(self._end_hook, task_id, stop)
             t.bind(spawner, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped
-            if self._root.is_set():
+            if late := self._root.is_set():
                 stop.set()
             t.done_chan = done
             self._tasks[task_id] = t
             add(self._node, t, spawner, self._runs)
-            # Under the lock, so shutdown() never finds a task here neither
+            # Under the lock, so the runtime's cancel() never finds a task here neither
             # launched nor pending
             if gates:
                 self._keep_pending(t)
             else:
                 self._launch(t)
+        if late:
+            self._cancel_late(t)
         task = Task._of(self, t)
         if gates:
             run_gates(gates, task, functools.partial(self._launch_pending, t))
         return task
+
+    def _cancel_late(self, t: _Task) -> None:
+        """Cancel *t*, spawned once the runtime's stop was set: here none
+        is, the spawn refused once a cancel or kill has begun."""
 
     def _task_for(
         self,
@@ -396,79 +417,10 @@ class _Runtime:
         remove(self._node, t, t.spawner())
         return True
 
-    # -- flush --------------------------------------------------------------
-
-    def flush(self, timeout: float | None = None) -> None:
-        """Wait for the tasks told to stop, then hard-stop those still running.
-
-        Waits up to *timeout* seconds, the config's stop_timeout if None. Tasks
-        not told to stop are left alone.
-
-        One a hard stop did not end is lost: see Task.lost.
-
-        Raises:
-            RuntimeError: If called in a coroutine, on any event loop.
-        """
-        _check_may_wait("flush")
-        if timeout is None:
-            timeout = self._config.stop_timeout
-        if timeout < 0:
-            raise ValueError(f"timeout must not be negative: {timeout}")
-        with self._lock:
-            told = [t for t in self._walk() if t.stop.is_set()]
-        interrupt = self._flush(told, time.monotonic() + timeout)
-        if interrupt is not None:
-            try:
-                raise interrupt
-            finally:
-                del interrupt  # its traceback holds this frame
-        self._check_tree()
-
-    async def aflush(self, timeout: float | None = None) -> None:
-        """flush(), on any event loop, which runs meanwhile."""
-        await asyncio.to_thread(self.flush, timeout)
-
-    def _flush(self, told: list[_Task], deadline: float) -> BaseException | None:
-        """Wait until *deadline* for *told*, then hard-stop those still running:
-        one still running the config's kill_timeout later is lost, a thread at
-        once. Returns the first interrupt an end function raised as one was."""
-        # Told to stop, one still pending ends now, not when its gate lets it
-        self._end_pending(told)
-        # One lost meanwhile, by a kill, has ended: it is not waited for either
-        late = _unjoined(told, deadline, self._ends_within)
-        for t in late:
-            t.hard_stop()
-        threads = [t for t in late if t.kind is TaskKind.THREAD]
-        others = [t for t in late if t.kind is not TaskKind.THREAD]
-        killed_by = time.monotonic() + self._config.kill_timeout
-        interrupt = self._lose_each(threads)
-        left = _unjoined(others, killed_by, self._ends_within)
-        for t in others:
-            if t not in left and not t.lost:
-                self._lg.warning(
-                    "task ended by its hard stop",
-                    extra={"task_id": t.id, "task_name": t.name},
-                )
-        losing = self._lose_each(left)
-        return interrupt or losing
-
-    def _ends_within(self, t: _Task, timeout: float) -> bool:
-        """Block up to *timeout* seconds until *t* has ended, or is lost; False
-        if it has not."""
+    def _ends_within(self, t: _Task, timeout: float | None) -> bool:
+        """Block up to *timeout* seconds, None without a bound, until *t* has
+        ended, or is lost; False if it has not."""
         return self._ending.block(t, t.ended, timeout, None)
-
-    def _lose_each(self, tasks: list[_Task]) -> BaseException | None:
-        """Lose each of *tasks*, but end one whose call has not begun as
-        stopped; returns the first exception one raised, an interrupt from an
-        end function, None if none did."""
-        interrupt: BaseException | None = None
-        for t in tasks:
-            try:
-                if not t.call_off():
-                    self._lose(t)
-            except BaseException as e:
-                interrupt = interrupt or e
-        return interrupt
 
     def _unless_ended(self, t: _Task, delay: float, fn: Callable[[], None]) -> None:
         """Call *fn* on rt-io *delay* seconds on, unless *t* has ended by then.
@@ -489,7 +441,7 @@ class _Runtime:
         still running at its deadline is killed."""
         policy = policy_of(timeout, self._stop_policy)
         if not self._cancel_one(t, policy):  # an owner: the walk
-            self._cancel_with(t, None, policy)
+            self._cancel_with(t, policy)
 
     @functools.cached_property
     def _stop_policy(self) -> Reduced:
@@ -509,14 +461,14 @@ class _Runtime:
             t.cancelled = t.cancelled or policy
             if t.ended:
                 return True
-            arm = self._set_deadline(t, entry)
+            arm = self._set_deadline(t, entry, policy)
         self._arm(entry[0] if arm else None)
         self._cancel(t)
         return True
 
     def _arm(self, at: float | None) -> None:
         """Arm rt-io's timer for the deadline *at*, unless None or the runtime
-        has stopped (shutdown() kills)."""
+        has stopped (join() kills: _ended_by())."""
         if at is not None and self._io is not None:
             self._io.call_at(at, self._overran)
 
@@ -526,14 +478,15 @@ class _Runtime:
             reached = self._reach(t, owned(t), Flat(0.0))
         run_each(functools.partial(self._kill, task) for task, _ in reached)
 
-    def _cancel_node(
+    def _cancelled_below_node(
         self, node: Node[_Task], timeout: float | TimeoutPolicy | None
-    ) -> set[int]:
-        """Scope.cancel(): cancel every task beneath the scope's *node*: its
-        own with the policy itself, as a scope is no level, those of the
-        scopes they own a level down each. Returns the ids reached."""
+    ) -> list[_Task]:
+        """Scope.cancel(): every task beneath the scope's *node*, marked and
+        given its deadline, for the scope to cancel: its own with the policy
+        itself, as a scope is no level, those of the scopes they own a level
+        down each."""
         policy = policy_of(timeout, self._stop_policy)
-        return {task.id for task, _ in self._cancel_with(None, [node], policy)}
+        return [task for task, _ in self._marked(None, [node], policy)]
 
     def _killed_below_node(self, node: Node[_Task]) -> list[_Task]:
         """Scope.kill(): every task beneath the scope's *node*, each marked as
@@ -541,12 +494,18 @@ class _Runtime:
         with self._lock:
             return [task for task, _ in self._reach(None, [node], Flat(0.0))]
 
-    def _cancel_with(
+    def _cancel_with(self, t: _Task, policy: TimeoutPolicy) -> None:
+        """Cancel *t* and what it owns, as _marked() marks them."""
+        reached = self._marked(t, None, policy)
+        run_each(functools.partial(self._cancel, task) for task, _ in reached)
+
+    def _marked(
         self, t: _Task | None, nodes: list[Node[_Task]] | None, policy: TimeoutPolicy
     ) -> list[tuple[_Task, TimeoutPolicy]]:
-        """Cancel what _reach() reaches beneath *nodes*, those of the scopes
-        *t* owns if None, each killed if it still runs at its policy's
-        deadline; returns it. One lock for the walk and the deadlines."""
+        """Mark what _reach() reaches beneath *nodes*, those of the scopes *t*
+        owns if None, each to be killed if it still runs at its policy's
+        deadline; returns it, for the caller to cancel. One lock for the walk
+        and the deadlines."""
         now = time.monotonic()
         with self._lock:
             if nodes is None:  # read under the lock hold() takes
@@ -555,7 +514,6 @@ class _Runtime:
             reached = self._reach(t, nodes, policy)
             arm = self._set_deadlines(reached, now)
         self._arm(arm)
-        run_each(functools.partial(self._cancel, task) for task, _ in reached)
         return reached
 
     def _reach(
@@ -588,15 +546,16 @@ class _Runtime:
         arm = None
         for task, at in reached:
             deadline = now + at.timeout
-            if self._set_deadline(task, (deadline, task.id)):
+            if self._set_deadline(task, (deadline, task.id), at):
                 arm = deadline
         return arm
 
-    def _set_deadline(self, t: _Task, entry: Entry) -> bool:
-        """Under the lock: *entry*'s deadline for *t*, unless it has an earlier
-        one; True if a timer is to be armed for it."""
+    def _set_deadline(self, t: _Task, entry: Entry, policy: TimeoutPolicy) -> bool:
+        """Under the lock: *entry*'s deadline for *t*, that of *policy*, unless
+        it has an earlier one; True if a timer is to be armed for it."""
         if entry[0] >= t.deadline:  # math.inf, no deadline, among them
             return False
+        t.deadline_by = entry[0], policy
         t.deadline = entry[0]
         return self._deadlines.add(entry)
 
@@ -613,7 +572,19 @@ class _Runtime:
             due, arm = self._deadlines.due(time.monotonic())
             killed = [self._tasks[i] for at, i in due if self._still_due(at, i)]
         self._arm(arm)
-        run_each(functools.partial(self._kill, t) for t in killed)
+        run_each(functools.partial(self._kill_overrun, t) for t in killed)
+
+    def _kill_overrun(self, t: _Task) -> None:
+        """Log that *t* overran its cancel's timeout, and kill it."""
+        self._lg.warning(
+            "task overran its cancel",
+            extra={
+                "task_id": t.id,
+                "task_name": t.name,
+                "timeout": None if (by := t.deadline_by) is None else by[1].timeout,
+            },
+        )
+        self._kill(t)
 
     def _cancel(self, t: _Task) -> None:
         """Set *t*'s stop and cancel its call. One still pending is
@@ -634,7 +605,9 @@ class _Runtime:
             return
         if t.kind is TaskKind.THREAD:
             self._lose(t)
-        else:  # once rt-io has stopped, shutdown() loses it
+        else:  # once rt-io has stopped, join() loses it
+            with self._lock:  # its backstop (_ended_by()); no timer, no overrun
+                t.deadline = min(t.deadline, time.monotonic())
             lose = functools.partial(self._lose, t)
             self._unless_ended(t, self._config.kill_timeout, lose)
 
@@ -642,84 +615,209 @@ class _Runtime:
         """Declare *t*, still running after its hard stop, lost (Ending.lose())."""
         self._ending.lose(t)
 
-    # -- shutdown -----------------------------------------------------------
+    # -- cancel, kill, join -------------------------------------------------
 
-    def shutdown(self, timeout: float | None = None) -> None:
-        """Tell every task to stop, flush(*timeout*), and close the runtime.
+    def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
+        """Take no more tasks, and cancel every task as Task.cancel(*timeout*)
+        does: the runtime is no level of its own, so each task spawned on it
+        gets *timeout* itself. Final once started: a spawn then raises
+        NotRunningError; before start() it does nothing, as kill() and join().
+        Returns at once; join() waits for the end."""
+        policy = policy_of(timeout, self._stop_policy)
+        if self._begin_end(policy):
+            try:
+                self._cancel_tree(policy)
+            finally:
+                self._wake_join()
+        return self
 
-        The runtime is closed whatever the tasks did, and one a hard stop did
-        not end is lost: see Task.lost. Closing it then gives the ends still on
-        their way, the loop, rt-io and the log relay a quarter of a second
-        each, in that order; one still running then is logged. A second call
-        returns at once.
+    def kill(self) -> Self:
+        """Take no more tasks, and kill every task as Task.kill() does; returns
+        at once."""
+        if self._begin_end(Flat(0.0), replace=True):
+            try:
+                with self._lock:
+                    reached = self._reach(None, [self._node], Flat(0.0))
+                kills = (functools.partial(self._kill, t) for t, _ in reached)
+                run_each(itertools.chain([self._root.set], kills))
+            finally:
+                self._wake_join()
+        return self
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for the runtime to end: for a cancel(),
+        a kill() or its failure, then for every task to end or be lost, and
+        then close it. Closing gives the ends still on their way, the loop,
+        rt-io and the log relay a quarter of a second each, past *timeout*
+        if need be. True once closed, or if never started. A later call
+        returns at once, unless an interrupt cut the first short: it then
+        waits for the tasks still running, one with a deadline lost
+        kill_timeout and a quarter of a second past it, one without
+        (cancel(math.inf)) until it ends of itself.
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
-            RuntimeFailedError: If the runtime has failed, from each call, once
-                the runtime is closed.
+            RuntimeFailedError: If the runtime has failed, from each call once
+                it is closed.
         """
-        _check_may_wait("shutdown")
-        if timeout is None:
-            timeout = self._config.stop_timeout
-        if timeout < 0:
-            raise ValueError(f"timeout must not be negative: {timeout}")
-        running = self._begin_shutdown()
-        if running is None:  # never started, or shut down already
-            self._raise_failure()
-            return
-        self._on_close()
-        self._lg.trace("shutting down runtime...")
-        began, took = start(), dict[str, float]()  # took: each stage's time
-        interrupt: BaseException | None = None
+        _check_may_wait("join")
+        check_valid(timeout)
+        end_by = math.inf if timeout is None else time.monotonic() + timeout
+        if not self._started_runtime:
+            return True
+        if not self._end_asked.wait(_left(end_by)):
+            return False
         try:
-            interrupt = self._end_tasks(running, timeout, took)
-        finally:
-            # A second shutdown() returns at once: the runtime is closed
-            # whatever the stops and the flush raised
-            self._close(took)
-        self._log_shutdown(began, took)
-        if interrupt is not None:
-            try:
-                raise interrupt
-            finally:
-                del interrupt  # its traceback holds this frame
-        self._check_tree()
+            if not self._tasks_ended(end_by):
+                return False
+        except BaseException:  # Ctrl-C in the wait: closed all the same
+            self._close_once()
+            raise
+        self._close_once()
         self._raise_failure()
+        return True
 
-    async def ashutdown(self, timeout: float | None = None) -> None:
-        """shutdown(), on an event loop other than the runtime's, which runs meanwhile.
+    async def ajoin(self, timeout: float | None = None) -> bool:
+        """join(), on an event loop other than the runtime's, which runs meanwhile.
 
         Raises:
             RuntimeError: If called by a task on the runtime's own loop.
         """
         if self._host.on_loop_thread():
-            raise RuntimeError("a task cannot await the shutdown of its own loop")
-        await asyncio.to_thread(self.shutdown, timeout)
+            raise RuntimeError("a task cannot await the end of its own loop")
+        return await asyncio.to_thread(self.join, timeout)
 
-    def _begin_shutdown(self) -> list[_Task] | None:
-        """The tasks running as shutdown() begins; None if it has begun
-        already, or the runtime never started."""
+    def _end(self, timeout: float | TimeoutPolicy | None = None) -> None:
+        """cancel(*timeout*), then join(): the runtime is closed also once the
+        cancel raised an interrupt, which goes on in place of a failure."""
+        try:
+            self.cancel(timeout)
+        except BaseException:
+            self.cancel(timeout)  # if cut short before it asked for the end
+            with contextlib.suppress(RuntimeFailedError):
+                self.join()
+            raise
+        self.join()
+
+    async def _aend(self) -> None:
+        """_end(), in a coroutine: the event loop runs meanwhile."""
+        try:
+            self.cancel()
+        except BaseException:
+            self.cancel()  # if cut short before it asked for the end
+            with contextlib.suppress(RuntimeFailedError):
+                await self.ajoin()
+            raise
+        await self.ajoin()
+
+    def _begin_end(self, policy: TimeoutPolicy, replace: bool = False) -> bool:
+        """Refuse spawns from now on, and record *policy* for join() unless
+        one was (*replace*: a kill's all the same); False, doing neither, if
+        the runtime never started. The caller wakes join() (_wake_join())
+        once its end has reached every task."""
         with self._lock:
-            if not self._started_runtime or self._shutting:
-                return None
-            self._shutting = self._closing = True
-            return self._walk()
+            if not self._started_runtime:
+                return False
+            self._closing = True
+            if replace or self._end_policy is None:
+                self._end_policy = policy
+        return True
 
-    def _end_tasks(
-        self, running: list[_Task], timeout: float, took: dict[str, float]
-    ) -> BaseException | None:
-        """Stop *running*, waiting *timeout* for them, then STAGE_TIMEOUT for
-        their ends still on their way; returns the first interrupt that came
-        meanwhile, None if none did."""
+    def _wake_join(self) -> None:
+        """Let join() go on, the end asked for: after the tasks are marked or
+        killed, so its _cancel_strays() finds only those the tree misses."""
+        if not self._end_asked.is_set():
+            self._end_asked_at = start()  # the clock of the since() the log takes
+            self._end_asked.set()
+
+    def _cancel_tree(self, policy: TimeoutPolicy) -> None:
+        """Mark every task with its deadline as *policy* reaches it from the
+        top, then stop them all, the runtime's own stop first (_stop_each())."""
+        running = [t for t, _ in self._marked(None, [self._node], policy)]
+        self._stop_each(running, (self._root.set,))
+
+    def _stop_each(
+        self, running: list[_Task], first: Iterable[Callable[[], None]] = ()
+    ) -> None:
+        """Call *first*, mark each stop of *running*, then cancel each, then
+        set each stop: sending a cancel lets other threads run, and a task
+        not begun by then must find its own stop set."""
+        stops = [*first, *(t.stop._mark for t in running)]
+        cancels = (functools.partial(self._stop_with_runtime, t) for t in running)
+        wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
+        run_each(itertools.chain(stops, cancels, wakes))
+
+    def _stop_with_runtime(self, t: _Task) -> None:
+        """Cancel *t* as the runtime ends; one still pending ends now, not when
+        its gate lets it."""
+        if not self._end_pending([t]):
+            t.stop_with_runtime()
+
+    def _tasks_ended(self, end_by: float) -> bool:
+        """Wait until *end_by* for every task, those of the tree a task held
+        on its way out included, to end or be lost; False if one still runs.
+        The caller's own task, if any, is not waited for."""
+        while True:
+            with self._lock:
+                # One ended, or lost, still found is in a tree that disagrees
+                # with the tasks (_check_tree()): never waited for again
+                walked = self._walk()
+                running = [t for t in walked if not t.ended and not _in_task(t)]
+            if not running:
+                return True
+            self._cancel_strays(running)
+            for t in running:
+                if not self._ended_by(t, end_by):
+                    return False
+
+    def _cancel_strays(self, running: list[_Task]) -> None:
+        """Cancel those of *running* no cancel reached: a tree that misses
+        one hides it from the runtime's cancel, which only the walk's table
+        finds (_check_tree() raises once the runtime is closed)."""
+        policy = self._end_policy or self._stop_policy
+        strays = [t for t in running if t.cancelled is None]
+        run_each(functools.partial(self._cancel_below, t, policy) for t in strays)
+
+    def _ended_by(self, t: _Task, end_by: float) -> bool:
+        """Wait until *end_by* for *t*'s end. One still running STAGE_TIMEOUT
+        after rt-io's timer would have lost it, its deadline and kill_timeout
+        on, is lost here: that timer is gone, as on rt-io's death."""
+        backstop = t.deadline + self._config.kill_timeout + STAGE_TIMEOUT
+        if _joined(t, min(end_by, backstop), self._ends_within):
+            return True
+        if time.monotonic() < backstop:  # end_by came first
+            return False
+        t.hard_stop()
+        if not t.call_off():
+            self._lose(t)
+        return True
+
+    def _close_once(self) -> None:
+        """Close the runtime, unless another join() has begun to: then wait
+        until it has."""
+        with self._lock:
+            closer, self._close_claimed = not self._close_claimed, True
+        if not closer:
+            self._closed.wait()
+            return
+        try:
+            self._close_after_tasks()
+        finally:
+            self._closed.set()
+
+    def _close_after_tasks(self) -> None:
+        """The tasks have ended: the drain, then the loop, rt-io and the relay,
+        each STAGE_TIMEOUT, whatever the stage before did; then the log."""
+        took = {"tasks": since(self._end_asked_at)}
         began = start()
-        interrupt = self._cancel_all(running)
-        losing = self._flush(running, time.monotonic() + timeout)
-        self._stage_ended("tasks", began, took)
-        began = start()
-        # A stage of its own, however long the tasks took
-        self._delivery.drain(time.monotonic() + STAGE_TIMEOUT)
-        self._stage_ended("drain", began, took)
-        return interrupt or losing
+        try:
+            self._on_close()
+            self._delivery.drain(time.monotonic() + STAGE_TIMEOUT)
+            self._stage_ended("drain", began, took)
+        finally:
+            self._close(took)
+        self._log_shutdown(self._end_asked_at, took)
+        self._check_tree()
 
     def _close(self, took: dict[str, float]) -> None:
         """Stop the loop, then rt-io, then the relay, each however the last
@@ -770,22 +868,7 @@ class _Runtime:
         log("runtime shutdown", extra={"after": since(began)} | stages)
 
     def _on_close(self) -> None:
-        """Called once as shutdown() begins. Nothing here."""
-
-    def _cancel_all(self, running: list[_Task]) -> BaseException | None:
-        """Set the runtime's stop and cancel each of *running*; returns the
-        first interrupt that came meanwhile, None if none did."""
-        interrupt: BaseException | None = None
-        # Every stop before any cancel: sending a cancel lets other threads
-        # run, and a task not begun by then must find its own stop set
-        stops = [self._root.set, *(t.stop._mark for t in running)]
-        wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
-        for step in [*stops, *(t.stop_with_runtime for t in running), *wakes]:
-            try:
-                step()
-            except BaseException as e:
-                interrupt = interrupt or e
-        return interrupt
+        """Called once as join() begins to close the runtime. Nothing here."""
 
     def _stop_io(self, timeout: float) -> bool:
         """Stop rt-io, if this runtime owns it, waiting *timeout* seconds at
@@ -803,19 +886,27 @@ class _Runtime:
             if self._failure is not None:
                 return
             self._failure = (thread, cause)
-            # A shutdown() under way stops the tasks itself
-            running = [] if self._closing else self._walk()
+            # A cancel or kill that came first has stopped the tasks already
+            cancel = not self._closing
             self._closing = True
         threading.Thread(
             target=self._failing,
-            args=(thread, cause, running),
+            args=(thread, cause, cancel),
             name=FAIL_THREAD,
             daemon=True,
         ).start()
 
-    def _failing(self, thread: str, cause: BaseException, running: list[_Task]) -> None:
-        """The thread _fail() starts: stop *running*, then log the failure."""
-        self._cancel_all(running)
+    def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
+        """The thread _fail() starts: cancel the tasks as cancel() does, if
+        *cancel*, then log the failure."""
+        if cancel and self._begin_end(self._stop_policy):
+            try:
+                self._cancel_tree(self._stop_policy)
+                with self._lock:  # and those a tree that disagrees misses: rare
+                    walked = self._walk()
+                self._cancel_strays(walked)
+            finally:
+                self._wake_join()
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
         )

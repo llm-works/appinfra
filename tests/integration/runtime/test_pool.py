@@ -44,7 +44,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def double(n: int) -> int:
@@ -238,7 +238,7 @@ class TestPending:
         first = hold(pool)
         called = threading.Event()
         task = pool.spawn(called.set)
-        rt.shutdown(DUE)
+        rt.cancel(DUE).join()
         assert not task.alive() and not first.alive()
         with pytest.raises(StoppedError):
             task.wait(0)
@@ -272,7 +272,7 @@ class TestPending:
         elif ending == "killed":
             for task in tasks:
                 task.kill()
-        rt.shutdown(DUE)
+        rt.cancel(DUE).join()
         for task in tasks:
             with pytest.raises(StoppedError):
                 task.wait(0)

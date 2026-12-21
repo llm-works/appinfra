@@ -8,19 +8,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import pickle
 import threading
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
 from appinfra.runtime import (
     Chan,
+    Flat,
     Group,
     Pool,
+    Reduced,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -72,7 +75,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 @pytest.fixture
@@ -147,31 +150,52 @@ class TestAThreadTaskLost:
         assert len(ends) == 1
         assert isinstance(ends[0].error, TaskLostError)
 
-    def test_a_flush_loses_it_the_same_way(self, rt: Runtime, deaf: Deaf) -> None:
+    def test_a_cancel_past_its_timeout_loses_it_the_same_way(
+        self, rt: Runtime, deaf: Deaf
+    ) -> None:
         done: Chan[TaskDone] = Chan(2)
         task = rt.spawn(deaf, done=done)
         assert deaf.entered.wait(DUE)
-        task.cancel()
-        rt.flush(0)
+        task.cancel(0).join(DUE)
         assert task.lost and not task.alive()
         assert isinstance(done.recv(DUE).error, TaskLostError)
 
-    @pytest.mark.parametrize("name", ["flush", "shutdown"])
-    def test_one_lost_meanwhile_is_not_waited_for(
-        self, rt: Runtime, deaf: Deaf, monkeypatch: pytest.MonkeyPatch, name: str
+    def test_a_tighter_cancel_is_the_one_sent_and_logged(
+        self, rt: Runtime, deaf: Deaf
     ) -> None:
+        """The policy whose deadline came first, with it: never the first
+        policy with a later cancel's deadline."""
+        task = rt.spawn(deaf, name="deaf")
+        assert deaf.entered.wait(DUE)
+        task.cancel(Flat(60.0))
+        task.cancel(Reduced(DUE))
+        sent = task._t.cancel_to_send()  # Private: what a crossing sends
+        assert isinstance(sent, Reduced) and 0 < sent.timeout <= DUE
+        assert task.cancel(0).join(DUE)
+        assert (
+            call(
+                "task overran its cancel",
+                extra={"task_id": task.id, "task_name": "deaf", "timeout": 0},
+            )
+            in rt.lg.warning.mock_calls
+        )
+
+    def test_one_lost_meanwhile_is_not_waited_for(
+        self, rt: Runtime, deaf: Deaf, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """By the runtime's join(), whose cancel kills nothing."""
         waiting = threading.Event()
-        flush = rt._flush  # Private: what waits for the tasks told to stop
+        ended_by = rt._ended_by  # Private: join()'s wait for a task
 
-        def flushes(told: list[Any], deadline: float) -> BaseException | None:
+        def waits(t: Any, end_by: float) -> bool:
             waiting.set()
-            return flush(told, deadline)
+            return ended_by(t, end_by)
 
-        monkeypatch.setattr(rt, "_flush", flushes)
+        monkeypatch.setattr(rt, "_ended_by", waits)
         task = rt.spawn(deaf)
         assert deaf.entered.wait(DUE)
-        task.cancel()
-        waiter = threading.Thread(target=getattr(rt, name), args=(DUE * 4,))
+        rt.cancel(math.inf)
+        waiter = threading.Thread(target=rt.join, args=(DUE * 4,))
         waiter.start()
         try:
             assert waiting.wait(DUE)
@@ -355,16 +379,16 @@ class TestAnInterruptAsOneIsLost:
             scope.kill()
         assert all(task.lost and not task.alive() for task in tasks)
 
-    def test_in_a_flush(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
+    def test_in_the_runtimes_kill(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
         with pytest.raises(KeyboardInterrupt):
-            rt.flush(0)
+            rt.kill()
         assert all(task.lost and not task.alive() for task in tasks)
 
-    def test_in_a_flush_that_then_waits_for_an_async_task(
+    def test_in_a_kill_and_a_join_waits_for_an_async_task_after(
         self, deaf: Deaf, swallows: Swallows
     ) -> None:
-        """A thread is lost at once, before the kill_timeout of the others,
-        which are waited for despite the interrupt."""
+        """A thread is lost at once; an async task, given kill_timeout, is
+        waited for by the join that follows the interrupt."""
 
         def interrupt(_: TaskDone) -> None:
             swallows.release()
@@ -374,20 +398,21 @@ class TestAnInterruptAsOneIsLost:
             thread, other = rt.spawn(deaf), rt.spawn(swallows.run)
             assert deaf.entered.wait(DUE) and swallows.entered.wait(DUE)
             thread._on_end(interrupt)
-            thread.cancel()
-            other.cancel()
             with pytest.raises(KeyboardInterrupt):
-                rt.flush(0)
+                rt.kill()
             assert thread.lost and not thread.alive()
+            assert rt.join(DUE)
             assert not other.lost and not other.alive()
 
-    def test_in_a_shutdown(self, rt: Runtime, tasks: tuple[Task, Task]) -> None:
-        """Whose pending ends are still sent, too."""
+    def test_in_a_kill_whose_join_still_sends_the_pending_ends(
+        self, rt: Runtime, tasks: tuple[Task, Task]
+    ) -> None:
         with pytest.MonkeyPatch.context() as patch:
             drain = MagicMock()
             patch.setattr(rt._delivery, "drain", drain)  # Private: the wait for them
             with pytest.raises(KeyboardInterrupt):
-                rt.shutdown(0)
+                rt.kill()
+            assert rt.join(DUE)
         assert all(task.lost and not task.alive() for task in tasks)
         drain.assert_called_once()
 
@@ -500,7 +525,7 @@ class TestAnAsyncTaskLost:
         runtime = Runtime(MagicMock(), local_config(kill_timeout=0))
         runtime.start()
         yield runtime
-        runtime.shutdown()
+        runtime.cancel().join()
 
     def test_one_that_swallows_its_kill_has_ended_with_a_lost_error(
         self, rt: Runtime, swallows: Swallows
@@ -528,26 +553,27 @@ class TestAnAsyncTaskLost:
         late = done.recv(DUE)
         assert (late.task_id, late.result) == (task.id, "late")
 
-    def test_flush_loses_it_and_raises_for_nothing(
+    def test_a_cancel_past_its_timeout_loses_it_and_raises_for_nothing(
         self, rt: Runtime, swallows: Swallows
     ) -> None:
         task = rt.spawn(swallows.run, name="deaf")
         assert swallows.entered.wait(DUE)
-        task.cancel()
-        rt.flush(0)
+        assert task.cancel(0).join(DUE)
         assert task.lost and not task.alive()
-        rt.lg.warning.assert_called_once_with(
-            "task lost", extra={"task_id": task.id, "task_name": "deaf"}
-        )
-        rt.flush(0)  # nothing left of it
-        rt.lg.warning.assert_called_once()
+        named = {"task_id": task.id, "task_name": "deaf"}
+        assert rt.lg.warning.mock_calls == [
+            call("task overran its cancel", extra=named | {"timeout": 0}),
+            call("task lost", extra=named),
+        ]
+        task.cancel(0)  # nothing left of it
+        assert len(rt.lg.warning.mock_calls) == 2
 
     def test_shutdown_loses_it_and_raises_for_nothing(
         self, rt: Runtime, swallows: Swallows
     ) -> None:
         task = rt.spawn(swallows.run)
         assert swallows.entered.wait(DUE)
-        rt.shutdown(0)
+        rt.cancel(0).join()
         assert task.lost
         with pytest.raises(RuntimeError, match="runtime is not running"):
             rt.spawn(swallows.run)
@@ -602,7 +628,7 @@ class TestATaskKilledBeforeItsCallBegins:
         runtime = Runtime(MagicMock(), local_config(kill_timeout=0))
         runtime.start()
         yield runtime
-        runtime.shutdown()
+        runtime.cancel().join()
 
     def test_a_thread_task_its_thread_has_not_started_yet(self, rt: Runtime) -> None:
         reached, release, fn = threading.Event(), threading.Event(), Called()

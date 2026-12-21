@@ -238,7 +238,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 @pytest.fixture(params=WAYS, ids=lambda way: "-".join(way))
@@ -467,14 +467,14 @@ class TestShutdown:
         report: Chan[Any] = Chan(None)
         task = runtime_ways.spawn("ignores_stop", report)
         assert next_on(report) == "running"
-        runtime_ways.rt.shutdown(0)
+        runtime_ways.rt.cancel(0).join()
         assert not task.alive()
         with pytest.raises(StoppedError):
             task.wait(0)
 
     def test_a_thread_that_ignores_its_stop_is_lost(self, rt: Runtime) -> None:
-        """It is left running and leaves the runtime: shutdown() raises for
-        none, and says so in a warning."""
+        """It is left running and leaves the runtime: its join() raises
+        for none, and says so in a warning."""
         entered, release = threading.Event(), threading.Event()
 
         def deaf() -> None:
@@ -484,7 +484,7 @@ class TestShutdown:
         task = rt.spawn(deaf, name="deaf")
         assert entered.wait(DUE)
         try:
-            rt.shutdown(0)
+            rt.cancel(0).join()
             assert task.lost and not task.alive()
         finally:
             release.set()
@@ -838,7 +838,7 @@ class TestSchedulerJobParent:
         report: Chan[Any] = Chan(None)
         job = sched.spawn(waits_for_a_task, report)
         assert next_on(report) == "running"
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         assert job.wait(0) is True
 
     def test_a_job_runs_on_when_the_task_that_spawned_it_ends(

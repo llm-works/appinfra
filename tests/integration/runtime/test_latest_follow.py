@@ -43,7 +43,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 @dataclass

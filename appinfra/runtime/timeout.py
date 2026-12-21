@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import pickle
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -31,6 +32,11 @@ class TimeoutPolicy(ABC):
     @abstractmethod
     def next(self) -> TimeoutPolicy:
         """The policy one level down: for the tasks of the scopes it owns."""
+
+    def left(self, seconds: float) -> TimeoutPolicy:
+        """This policy with *seconds*, none below 0, as its timeout: what is
+        left of it, as a cancel sends it to another process."""
+        return dataclasses.replace(self, timeout=max(0.0, seconds))
 
 
 @dataclass(frozen=True)
@@ -70,8 +76,15 @@ def checked(
 
     Raises:
         ValueError: For seconds that are not a number, 0 or more.
+        TypeError: For a policy that does not pickle: it could not cross to
+            the processes a cancel reaches.
     """
-    if timeout is not None and not isinstance(timeout, TimeoutPolicy):
+    if isinstance(timeout, TimeoutPolicy):
+        try:
+            pickle.dumps(timeout)
+        except Exception as e:
+            raise TypeError(f"timeout policy does not pickle: {timeout!r}") from e
+    elif timeout is not None:
         Reduced(timeout)  # validates
     return timeout
 
@@ -80,9 +93,10 @@ def policy_of(
     timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
 ) -> TimeoutPolicy:
     """The policy a cancel() argument gives: *default* for None, Reduced of
-    the seconds, a policy as it is."""
+    the seconds, a policy as it is; refused as checked() refuses one."""
     if timeout is None:
         return default
     if isinstance(timeout, TimeoutPolicy):
+        checked(timeout)
         return timeout
     return Reduced(timeout)

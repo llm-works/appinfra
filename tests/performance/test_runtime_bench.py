@@ -83,7 +83,7 @@ def rt() -> Iterator[Runtime]:
     rt = Runtime(LG, local_config())
     rt.start()
     yield rt
-    rt.shutdown(timeout=60.0)
+    rt.cancel(60.0).join()
 
 
 @pytest.fixture
@@ -99,7 +99,7 @@ def prt(real_lg) -> Iterator[Runtime]:
     rt = Runtime(real_lg, local_config())
     rt.start()
     yield rt
-    rt.shutdown(timeout=60.0)
+    rt.cancel(60.0).join()
 
 
 def _idle_cpu(window: float) -> float:

@@ -404,7 +404,7 @@ class Server:
             TimeoutError: If the subprocess outlived its kill; it is lost, and
                 a later stop() has none to stop.
             RuntimeFailedError: If the runtime of the server's own has failed;
-                it is shut down all the same, and this raised in place of a
+                it is ended all the same, and this raised in place of a
                 TimeoutError from the same call.
         """
         _refuse_on_a_loop("stop")
@@ -421,7 +421,7 @@ class Server:
                 self._lg.info("server stopped", extra={"server": self._name})
         finally:
             if own is not None:  # it kills a subprocess its stop could not end
-                own.shutdown(timeout=_left(deadline))
+                own._end(_left(deadline))  # closed also on an interrupt
 
     def _stop_runs(self, services: Services, start: int, deadline: float) -> None:
         """End the current run by *deadline*, killed past it, then *services*."""

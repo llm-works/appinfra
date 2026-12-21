@@ -295,7 +295,7 @@ class TestServerSubprocessMode:
             "uvicorn-test", timeout=ANY
         )
         runtime_deps["services"].cancel.assert_called_once()
-        runtime_deps["runtime"].shutdown.assert_called_once()
+        runtime_deps["runtime"]._end.assert_called_once()
         assert server._own_runtime is None
 
     def test_a_start_failure_outlives_a_stop_that_cannot_kill(self, runtime_deps):
@@ -320,7 +320,7 @@ class TestServerSubprocessMode:
         """Ctrl-C in a blocking start(), the server's runtime failed: the
         interrupt is the one raised."""
         runtime_deps["follower"].join.side_effect = KeyboardInterrupt
-        runtime_deps["runtime"].shutdown.side_effect = RuntimeFailedError("rt-io")
+        runtime_deps["runtime"]._end.side_effect = RuntimeFailedError("rt-io")
 
         with pytest.raises(KeyboardInterrupt):
             _subprocess_server().start()
@@ -331,7 +331,7 @@ class TestServerSubprocessMode:
         """Ctrl-C as start_subprocess() waits to serve, the server's runtime
         failed: the interrupt is the one raised."""
         runtime_deps["run"].wait_ready.side_effect = KeyboardInterrupt
-        runtime_deps["runtime"].shutdown.side_effect = RuntimeFailedError("rt-io")
+        runtime_deps["runtime"]._end.side_effect = RuntimeFailedError("rt-io")
 
         with pytest.raises(KeyboardInterrupt):
             _subprocess_server().start_subprocess()
@@ -339,7 +339,7 @@ class TestServerSubprocessMode:
     def test_a_failed_runtime_of_its_own_wins_over_a_start_failure(self, runtime_deps):
         """A start failure, most likely the failure's consequence, gives way."""
         runtime_deps["run"].wait_ready.side_effect = NotReadyError("uvicorn-test")
-        runtime_deps["runtime"].shutdown.side_effect = RuntimeFailedError("rt-io")
+        runtime_deps["runtime"]._end.side_effect = RuntimeFailedError("rt-io")
 
         with pytest.raises(RuntimeFailedError):
             _subprocess_server().start_subprocess()
@@ -383,7 +383,7 @@ class TestServerSubprocessMode:
 
         services.remove.assert_called_once_with("uvicorn-test", timeout=3.0)
         services.cancel.assert_called_once()
-        runtime_deps["runtime"].shutdown.assert_called_once_with(timeout=1.0)
+        runtime_deps["runtime"]._end.assert_called_once_with(1.0)
         assert server._own_runtime is None
 
     def test_stop_gives_the_removal_the_time_left_of_its_timeout(self, runtime_deps):
@@ -406,7 +406,7 @@ class TestServerSubprocessMode:
         server.stop()
 
         runtime_deps["services"].remove.assert_called_once()
-        given.shutdown.assert_not_called()
+        given._end.assert_not_called()
 
     def test_a_failed_stop_still_stops_its_own_runtime(self, runtime_deps):
         server = _subprocess_server()
@@ -417,7 +417,7 @@ class TestServerSubprocessMode:
             server.stop()
 
         runtime_deps["services"].cancel.assert_called_once()
-        runtime_deps["runtime"].shutdown.assert_called_once()
+        runtime_deps["runtime"]._end.assert_called_once()
 
     def test_a_stop_after_a_failed_one_in_a_given_runtime_returns(self, runtime_deps):
         """The child outlived its kill: a later stop() finds no run to stop."""
@@ -432,7 +432,7 @@ class TestServerSubprocessMode:
         server.stop()
 
         assert services.remove.call_count == 2
-        given.shutdown.assert_not_called()
+        given._end.assert_not_called()
 
     def test_stop_in_a_coroutine_is_refused_and_stops_nothing(self, runtime_deps):
         """It would block the event loop: refused before anything is asked
@@ -446,7 +446,7 @@ class TestServerSubprocessMode:
         with pytest.raises(RuntimeError, match="to_thread"):
             asyncio.run(stops())
         runtime_deps["services"].remove.assert_not_called()
-        runtime_deps["runtime"].shutdown.assert_not_called()
+        runtime_deps["runtime"]._end.assert_not_called()
 
     def test_start_in_a_coroutine_is_refused_and_starts_nothing(self, runtime_deps):
         """Its wait for the server to come up would block the event loop."""
@@ -467,7 +467,7 @@ class TestServerSubprocessMode:
             server.stop(timeout=-1.0)
 
         runtime_deps["services"].remove.assert_not_called()
-        runtime_deps["runtime"].shutdown.assert_not_called()
+        runtime_deps["runtime"]._end.assert_not_called()
 
     def test_stop_does_nothing_if_not_started(self, runtime_deps):
         server = _subprocess_server()
@@ -770,7 +770,7 @@ class TestServerStart:
         with pytest.raises(RuntimeError, match="crashed"):
             _subprocess_server().start()
 
-        runtime_deps["runtime"].shutdown.assert_called_once()
+        runtime_deps["runtime"]._end.assert_called_once()
 
     def test_ctrl_c_while_blocking_stops_the_server(self, runtime_deps):
         runtime_deps["follower"].join.side_effect = KeyboardInterrupt
@@ -779,7 +779,7 @@ class TestServerStart:
             _subprocess_server().start()
 
         runtime_deps["services"].remove.assert_called_once()
-        runtime_deps["runtime"].shutdown.assert_called_once()
+        runtime_deps["runtime"]._end.assert_called_once()
 
     def test_start_direct_mode(self, runtime_deps):
         """Test start() in direct mode."""

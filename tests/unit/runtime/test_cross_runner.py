@@ -17,6 +17,7 @@ from appinfra.runtime.core.cross.controls import LinkSide
 from appinfra.runtime.core.cross.frames import Receivers, TaskEnd, TaskFrame, TaskStop
 from appinfra.runtime.core.cross.handle import CANCEL, KILL
 from appinfra.runtime.core.cross.runner import Runner
+from appinfra.runtime.timeout import Flat
 from tests.helpers.rt_io import as_rt_io
 
 
@@ -51,18 +52,18 @@ class TestAStopBeforeTheTaskIsFollowed:
         side, task = Side(), MagicMock()
         runner = runner_on(side)
         with as_rt_io():
-            runner.stop_at(CANCEL)
+            runner.stop_at(CANCEL, Flat(2.0))
         runner.follow(task)
         task.cancel.assert_not_called()  # posted, not called by follow()
         side.run_posted()
-        task.cancel.assert_called_once_with()
+        task.cancel.assert_called_once_with(Flat(2.0))  # with its policy
 
     def test_the_hardest_of_several_is_kept(self) -> None:
         side, task = Side(), MagicMock()
         runner = runner_on(side)
         with as_rt_io():
             for level in (CANCEL, KILL, CANCEL):
-                runner.stop_at(level)
+                runner.stop_at(level, None)
         runner.follow(task)
         side.run_posted()
         task.kill.assert_called_once_with()
@@ -85,8 +86,8 @@ class TestAStopOnceTheTaskIsFollowed:
         runner = runner_on(side)
         runner.follow(task)
         with as_rt_io():
-            runner.stop_at(CANCEL)
-        task.cancel.assert_called_once_with()
+            runner.stop_at(CANCEL, Flat(2.0))
+        task.cancel.assert_called_once_with(Flat(2.0))
         assert side.posted == []
 
 
@@ -104,7 +105,7 @@ class TestARunnerOnceTheLinkHasEnded:
             runner.link_ended()
         runner.follow(task)
         side.run_posted()  # the cancel, posted as the link's end came
-        task.cancel.assert_called_once_with()
+        task.cancel.assert_called_once_with(None)  # this side's default
 
     def test_one_not_owned_runs_on(self) -> None:
         side, task = Side(), MagicMock()

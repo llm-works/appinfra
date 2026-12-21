@@ -127,7 +127,7 @@ def process_latencies(tasks: Runtime, count: int) -> Latencies:
 
 def process_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
     """Process tasks per second spawned and running, over *count* parked on a
-    runtime of its own, and tasks per second its one shutdown() then ends."""
+    runtime of its own, and tasks per second its one cancel().join() then ends."""
     return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=DUE)
 
 

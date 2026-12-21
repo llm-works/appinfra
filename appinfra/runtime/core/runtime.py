@@ -54,8 +54,9 @@ class Runtime(_Runtime):
     of its own, either in a process of its own with ``target=Target.ISOLATED``.
 
     Inside a task, ``this_task()`` gives its id, name, stop and logger.
-    shutdown() tells every task to stop, waits, and hard-stops those still
-    running.
+    cancel(timeout) stops every task as Task.cancel() does, kill() hard-stops
+    them, and join() waits for the end and closes the runtime; the ``with``
+    block's end is cancel().join().
 
     Example:
         with Runtime(lg) as rt:
@@ -107,7 +108,8 @@ class Runtime(_Runtime):
         self._blocks = itertools.count(1)
 
     def start(self) -> None:
-        """Start the runtime, and make its spawner; it is shut down if that fails.
+        """Start the runtime, and make its spawner; it is ended, cancel().join(),
+        if that fails.
 
         Raises:
             RuntimeError: If it was started already, or in a process forked
@@ -124,7 +126,7 @@ class Runtime(_Runtime):
         try:
             self._set_spawner()
         except BaseException as e:
-            self._shutdown_after(e)
+            self._end_after(e)
             raise
 
     def _start(self) -> None:
@@ -152,7 +154,7 @@ class Runtime(_Runtime):
         if self._make_spawner is None:
             return
         # _making, set by _start(), refuses a SCHED spawn until it is set; on a
-        # failure, until shutdown()
+        # failure, for good, as the runtime is ended
         self._spawner = self._checked(self._make_spawner(self))
         self._making = False
 
@@ -172,11 +174,11 @@ class Runtime(_Runtime):
         return self._spawner
 
     def _atexit_stop(self) -> None:
-        """At interpreter exit: shut down a runtime nothing shut down."""
+        """At interpreter exit: cancel and join a runtime nothing joined."""
         try:
-            self.shutdown()
+            self._end()
         except Exception as e:
-            self._lg.warning("runtime shutdown at exit failed", extra={"exception": e})
+            self._lg.warning("runtime end at exit failed", extra={"exception": e})
 
     @property
     def process_context(self) -> BaseContext:
@@ -226,7 +228,7 @@ class Runtime(_Runtime):
                 "the runtime's spawner is still being made: "
                 "spawn with Target.LOCAL or ISOLATED"
             )
-        # Not started, or shut down as making it failed
+        # Not started, or ended as making it failed
         with self._lock:
             raise self._not_running()
 
@@ -399,7 +401,7 @@ class Runtime(_Runtime):
             super()._kill(t)
 
     def _on_close(self) -> None:
-        """shutdown() has begun: unregister the shutdown at exit."""
+        """join() has begun to close the runtime: unregister the end at exit."""
         atexit.unregister(self._atexit_stop)
 
     def _stop_io(self, timeout: float) -> bool:
@@ -423,16 +425,16 @@ class Runtime(_Runtime):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Shut the runtime down."""
-        self._shutdown_after(exc)
+        """Cancel the runtime and join it."""
+        self._end_after(exc)
 
     async def __aenter__(self) -> Runtime:
-        """Start the runtime; the event loop runs while one that fails is shut down."""
+        """Start the runtime; the event loop runs while one that fails is ended."""
         self._start()
         try:
             self._set_spawner()
         except BaseException as e:
-            await self._ashutdown_after(e)
+            await self._aend_after(e)
             raise
         return self
 
@@ -443,30 +445,30 @@ class Runtime(_Runtime):
         tb: TracebackType | None,
     ) -> None:
         """As __exit__(), in a coroutine: the event loop runs meanwhile."""
-        await self._ashutdown_after(exc)
+        await self._aend_after(exc)
 
-    def _shutdown_after(self, exc: BaseException | None) -> None:
-        """shutdown(), with *exc* in flight. A failed runtime's
-        RuntimeFailedError replaces an Exception, most likely its consequence,
-        but not an interrupt: that goes on, the failure logged as it came."""
+    def _end_after(self, exc: BaseException | None) -> None:
+        """_end(), with *exc* in flight. A failed runtime's RuntimeFailedError
+        replaces an Exception, most likely its consequence, but not an
+        interrupt: that goes on, the failure logged as it came."""
         try:
-            self.shutdown()
+            self._end()
         except RuntimeFailedError:
             if exc is None or isinstance(exc, Exception):
                 raise
 
-    async def _ashutdown_after(self, exc: BaseException | None) -> None:
-        """_shutdown_after(), in a coroutine: the event loop runs meanwhile."""
+    async def _aend_after(self, exc: BaseException | None) -> None:
+        """_end_after(), in a coroutine: the event loop runs meanwhile."""
         try:
-            await self.ashutdown()
+            await self._aend()
         except RuntimeFailedError:
             if exc is None or isinstance(exc, Exception):
                 raise
 
 
 def _check_may_roll_back() -> None:
-    """Refuse a start() whose rollback, shutdown(), would block an event loop
-    or a runtime's I/O thread."""
+    """Refuse a start() whose rollback, cancel().join(), would block an event
+    loop or a runtime's I/O thread."""
     if asyncio._get_running_loop() is not None:
         raise RuntimeError(
             "Runtime.start() with a spawner would block the event loop; use async with"

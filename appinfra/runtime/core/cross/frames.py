@@ -16,6 +16,8 @@ import threading
 from dataclasses import dataclass
 from typing import Protocol
 
+from ...timeout import TimeoutPolicy
+
 
 @dataclass(frozen=True, slots=True)
 class TaskFrame:
@@ -27,9 +29,10 @@ class TaskFrame:
 @dataclass(frozen=True, slots=True)
 class TaskStop(TaskFrame):
     """Either way: stop task *key*, which the other side runs, at *level*, a
-    cancel or a kill."""
+    cancel or a kill; a cancel with *policy*, its seconds those left."""
 
     level: int
+    policy: TimeoutPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)

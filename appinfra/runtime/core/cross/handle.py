@@ -19,7 +19,7 @@ from ...chan.stop import StopSignal
 from ...chan.waiter import on_io
 from ..ends import _noop, in_process_of, not_sent, note_trace
 from ..task import TaskKind, _Task
-from .frames import TaskEnd
+from .frames import TaskEnd, TaskStop
 
 # How a task's call ended, to its handle: result, error and whether its stop
 # ended it. None in its place: the task's process lost it
@@ -80,16 +80,16 @@ class Handle(_Task):
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: CANCEL, KILL or LET_GO
 
-    def _send_stop(self, level: int) -> None:
-        """Send the task's process a stop of *level*, CANCEL or KILL; never
-        waits."""
+    def _send_stop(self, frame: TaskStop) -> None:
+        """Send the task's process *frame*; never waits."""
         raise NotImplementedError
 
     def cancel(self) -> None:
-        """Have the task's process cancel it, and set the stop."""
+        """Have the task's process cancel it, with the cancel that reached
+        it here, and set the stop."""
         if self._sent < CANCEL:
             self._sent = CANCEL
-            self._send_stop(CANCEL)
+            self._send_stop(TaskStop(self.id, CANCEL, self.cancel_to_send()))
         self.stop.set()
 
     def hard_stop(self) -> None:
@@ -99,7 +99,7 @@ class Handle(_Task):
         finally:
             if self._sent < KILL:
                 self._sent = KILL
-                self._send_stop(KILL)
+                self._send_stop(TaskStop(self.id, KILL))
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the handle to end; False if it has not."""

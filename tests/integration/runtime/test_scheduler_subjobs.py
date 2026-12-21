@@ -44,7 +44,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:

@@ -90,7 +90,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(Logger(NAME), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=10.0)
+    runtime.cancel(10.0).join()
 
 
 Answer = Callable[[Inbox, Any, str], None]

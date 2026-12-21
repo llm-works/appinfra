@@ -167,7 +167,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def _until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -534,7 +534,7 @@ class TestStop:
         started = mp.get_context("spawn").Event()
         t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
         assert started.wait(30.0)  # the timeout is the failure path
-        rt.shutdown(timeout=0.5)
+        rt.cancel(0.5).join()
         assert not t.alive()
         with pytest.raises(StoppedError):
             t.wait(timeout=0)
@@ -566,7 +566,7 @@ class TestStop:
             t = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
             assert held.wait(30.0)  # the timeouts are the failure path
             assert started.wait(30.0)  # in its call, ignoring stop and SIGTERM
-            rt.shutdown(timeout=0.1)  # forces the task before it is published
+            rt.cancel(0.1).join()  # forces the task before it is published
             assert t.lost  # not published: nothing to kill yet
             with pytest.raises(TaskLostError):
                 t.wait(0)
@@ -589,7 +589,7 @@ class TestStop:
         try:
             t = rt.spawn(holds_its_argument, slow, target=Target.ISOLATED)
             assert slow.entered.wait(30.0)  # the timeout is the failure path
-            rt.shutdown(timeout=0.1)  # gives up while start() still pickles
+            rt.cancel(0.1).join()  # gives up while start() still pickles
             assert t.lost  # not started: nothing to kill yet
             slow.release.set()
             assert t._t.join(30.0)  # Private: its child, killed once started
@@ -614,7 +614,7 @@ class TestStop:
             parent = near.open(io, lambda c, p: frames.put(unpack(p)), lambda c: None)
             if before == "stop":
                 # As the task's cancel() does
-                parent.send(pack(Control(Stop())))
+                parent.send(pack(Control(Stop(None))))
                 # Queued: rt-io writes it in its own time, which a busy machine
                 # delays. In the child's socket before the child starts
                 assert select.select([far._sock], [], [], DUE)[0]
@@ -832,7 +832,7 @@ class TestLocalRuntime:
             up: Chan[None] = Chan(None)
             t = rt.spawn(waits_for_a_task, up, target=Target.ISOLATED)
             up.recv(timeout=30.0)
-            rt.shutdown(timeout=30.0)
+            rt.cancel(30.0).join()
             assert t.wait(timeout=0) is True
 
     def test_ids_are_unique_across_children(self, rt: Runtime) -> None:

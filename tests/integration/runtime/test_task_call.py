@@ -65,7 +65,7 @@ def _runtime(**config: Any) -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 @pytest.fixture
@@ -362,7 +362,7 @@ def test_a_lost_sync_call_does_not_hold_the_loop_through_shutdown(
         assert entered.wait(DUE)
         task.kill()
         assert task.join(DUE) and task.lost
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         assert rt._host._thread is None  # joined: the loop ended and closed
     finally:
         release.set()

@@ -244,7 +244,7 @@ class TestAJobToldToStop:
         """Its worker may have ended it before the stop came, and keeps the
         stop for a job that never comes but for this."""
         dispatcher, worker = placed(7)
-        dispatcher._board.stop(7, level)
+        dispatcher._board.stop(7, level, None)
         dispatcher._on((DONE, 7, None, None))
         assert forgets(worker) == [7]
 
@@ -257,6 +257,6 @@ class TestAJobToldToStop:
         """That worker closes as its job ends, and what it kept goes with it."""
         dispatcher, worker = placed(7)
         worker.dedicated_job = dispatcher._board.jobs[7]
-        dispatcher._board.stop(7, TOLD_CANCEL)
+        dispatcher._board.stop(7, TOLD_CANCEL, None)
         dispatcher._on((DONE, 7, None, None))
         assert forgets(worker) == []

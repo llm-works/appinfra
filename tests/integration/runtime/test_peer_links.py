@@ -32,7 +32,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def serve(out: Chan[Chan[Request]]) -> None:

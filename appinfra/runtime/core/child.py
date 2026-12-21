@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 
@@ -18,14 +19,19 @@ from ..chan.proxy import homed_elsewhere
 from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
+from ..timeout import TimeoutPolicy
 from ..waits import _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
+from .node import owned, without
 from .sent import InScope
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
+
+# A Stop's policy, with when it came (monotonic seconds)
+Told = tuple[float, TimeoutPolicy]
 
 
 class Asker(NamedTuple):
@@ -89,16 +95,22 @@ class _InChildRuntime(_Runtime):
         stop: StopSignal,
         scope: InScope,
         sched: bool,
+        call: int,
     ) -> None:
         """*scope*: the Scope the process task is in, as InScope gives it;
-        *sched* whether a SCHED task has a Scheduler to place it."""
+        *sched* whether a SCHED task has a Scheduler to place it; *call* the
+        id of the process task's call, a task here once it is held."""
         super().__init__(lg, config)
         self._scope = scope
         self._sched = sched
+        self._call = call
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
-        # (cancel_tasks()); no task that runs here outlives it
+        # (cancel_tasks()); no task that runs here outlives it. _told: when
+        # the first Stop with a policy came, and that policy, for the tasks
+        # spawned after it (_cancel_late())
         self._root = stop
+        self._told: Told | None = None
         self._io = io
         self._ids = ids
         self._started_runtime = True
@@ -270,12 +282,44 @@ class _InChildRuntime(_Runtime):
         else:
             super()._kill(t)
 
-    def cancel_tasks(self) -> None:
-        """The process task was stopped: stop every task of this runtime."""
+    def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
+        """The process task was stopped: stop every task of this runtime. With
+        *policy*, the cancel that reached it, each is marked and given its
+        deadline first (_beneath_call()), and one spawned later is too."""
+        if policy is not None and self._told is None:  # the first is kept
+            self._told = (time.monotonic(), policy)  # before the walk: none missed
+        if policy is None:
+            with self._lock:
+                running = self._walk()
+        else:
+            running = [t for t, _ in self._beneath_call(policy)]
+        self._stop_each(running)
+
+    def _cancel_late(self, t: _Task) -> None:
+        """*t* was spawned once the process task was told to stop: cancel it
+        as the Stop's policy reaches it, _beneath_call() would have, with what
+        is left of that level's time."""
+        if (told := self._told) is None:  # the link's end: it starts stopped
+            return
+        at, policy = told
+        if t.id != self._call:
+            policy = policy.next()
+        self._cancel_below(t, policy.left(at + policy.timeout - time.monotonic()))
+
+    def _beneath_call(self, policy: TimeoutPolicy) -> list[tuple[_Task, TimeoutPolicy]]:
+        """Mark each task here as the process task's cancel at *policy*
+        reaches it, and give it its deadline: the call, if held here, with
+        *policy*, whatever it runs as; every other task beneath it, a level
+        down: those of its scopes and the rest of the tree alike."""
+        now = time.monotonic()
         with self._lock:
-            running = self._walk()
-        for t in running:
-            t.stop_with_runtime()
+            call = self._tasks.get(self._call)
+            reached = [] if call is None else self._reach(call, owned(call), policy)
+            rest = without(self._node, call)
+            reached += self._reach(None, [rest], policy.next())
+            arm = self._set_deadlines(reached, now)
+        self._arm(arm)
+        return reached
 
 
 class _ChildRuntime:
@@ -290,9 +334,10 @@ class _ChildRuntime:
         self._sched = sched
         self._lock = threading.Lock()  # guards everything below
         # Set by open()
-        self._parts: tuple[Logger, IO, StopSignal, InScope] | None = None
+        self._parts: tuple[Logger, IO, StopSignal, InScope, int] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
+        self._told: Told | None = None  # a Stop's, before the runtime was made
 
     def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int, bool]]:
         """Pickled as what it was made with alone."""
@@ -304,10 +349,12 @@ class _ChildRuntime:
         are of that block, and its links name it so."""
         return self._block
 
-    def open(self, lg: Logger, io: IO, stop: StopSignal, scope: InScope) -> None:
-        """In the child, before its call: set its logger, rt-io and stop, and
-        the Scope the process task is in."""
-        self._parts = (lg, io, stop, scope)
+    def open(
+        self, lg: Logger, io: IO, stop: StopSignal, scope: InScope, call: int
+    ) -> None:
+        """In the child, before its call: set its logger, rt-io and stop, the
+        Scope the process task is in, and the id of its call: the task's."""
+        self._parts = (lg, io, stop, scope, call)
         fork.began(self)  # before the first spawn makes a runtime: rt-io runs
 
     def spawn(
@@ -352,12 +399,15 @@ class _ChildRuntime:
         # The process task itself, which the main process holds: not joined
         return runtime._spawn_known(_asker.get(), runtime, fn, args, *options)
 
-    def cancel_tasks(self) -> None:
-        """Cancel every task spawned in the child; the process task was stopped."""
+    def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
+        """Cancel every task spawned in the child with *policy*; the process
+        task was stopped."""
         with self._lock:
             runtime = self._runtime
+            if runtime is None and policy is not None and self._told is None:
+                self._told = (time.monotonic(), policy)  # for the runtime made later
         if runtime is not None:
-            runtime.cancel_tasks()
+            runtime.cancel_tasks(policy)
 
     def _running(self) -> _InChildRuntime:
         """The child's runtime, made on the first call; RuntimeError once stopped."""
@@ -366,17 +416,19 @@ class _ChildRuntime:
                 raise NotRunningError("runtime is not running")
             if self._runtime is None:
                 assert self._parts is not None  # open() comes before the call
-                lg, io, stop, scope = self._parts
+                lg, io, stop, scope, call = self._parts
                 ids = TaskIds(self._block)
                 self._runtime = _InChildRuntime(
-                    lg, self._config, io, ids, stop, scope, self._sched
+                    lg, self._config, io, ids, stop, scope, self._sched, call
                 )
+                self._runtime._told = self._told  # a Stop that came before it
             return self._runtime
 
     def stop(self) -> None:
-        """At the end of the child's call: shut its runtime down, if one was made."""
+        """At the end of the child's call: cancel its runtime and join it, if
+        one was made."""
         with self._lock:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
-            runtime.shutdown()
+            runtime._end()
