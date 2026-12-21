@@ -2038,6 +2038,15 @@ class TestCancelAndJoin:
         with pytest.raises(StoppedError):
             t.wait(0)
 
+    def test_a_join_closes_with_the_runtime_on_a_clock_ahead_of_the_real_one(
+        self, rt: Runtime
+    ) -> None:
+        """As on a machine just booted, its real clock behind the fake one
+        the runtime is on: the shutdown log times each stage on one clock."""
+        ahead = time.monotonic() + 1000.0
+        with FakeClock(start=ahead, modules=["appinfra.runtime.core.base"]):
+            assert rt.cancel().join(5.0)
+
     def test_the_ends_get_a_stage_of_their_own_after_the_tasks(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock
     ) -> None:

@@ -710,7 +710,7 @@ class _Runtime:
                 self._end_policy = policy
         # Recorded before join() wakes: its _cancel_strays() reads it
         if not self._end_asked.is_set():
-            self._end_asked_at = time.monotonic()
+            self._end_asked_at = start()  # the clock of the since() the log takes
             self._end_asked.set()
         return True
 
