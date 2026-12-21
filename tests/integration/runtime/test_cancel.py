@@ -16,6 +16,7 @@ import pytest
 from appinfra.runtime import (
     Chan,
     Flat,
+    Pool,
     Reduced,
     Runtime,
     Scope,
@@ -66,10 +67,19 @@ def stubborn(entered: threading.Event, release: threading.Event) -> str:
     return "released"
 
 
+def ended_on_its_stop(task: Task) -> bool:
+    """True once *task* has ended on its stop: its call returned True, or the
+    stop came before the call began, which then never did."""
+    try:
+        return task.wait(DUE) is True
+    except StoppedError:
+        return True
+
+
 def test_each_level_down_gets_its_share(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
     tasks[0].cancel(Reduced(10.0))
-    assert [task.wait(DUE) for task in tasks] == [True, True, True]
+    assert all(ended_on_its_stop(task) for task in tasks)
     given = [task._t.cancelled for task in tasks]  # Private
     assert [type(p) for p in given] == [Reduced, Reduced, Reduced]
     timeouts = [p.timeout for p in given if p is not None]
@@ -82,7 +92,7 @@ def test_each_level_down_gets_its_share(rt: Runtime) -> None:
 def test_a_flat_policy_gives_every_level_the_same(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
     tasks[0].cancel(Flat(2.0))
-    assert [task.wait(DUE) for task in tasks] == [True, True, True]
+    assert all(ended_on_its_stop(task) for task in tasks)
     assert {task._t.cancelled for task in tasks} == {Flat(2.0)}  # Private
 
 
@@ -181,7 +191,7 @@ def test_a_spawn_racing_its_owners_cancel_is_reached(
     monkeypatch.setattr(_Runtime, "_cancel_one", spawn_first)  # Private
     owning.cancel()
     assert owning.wait(DUE) is True
-    assert spawned[0].wait(DUE) is True  # it saw its stop
+    assert ended_on_its_stop(spawned[0])
 
 
 def test_an_interrupt_in_a_cancel_leaves_none_beneath_uncancelled(
@@ -209,11 +219,40 @@ def test_an_interrupt_in_a_cancel_leaves_none_beneath_uncancelled(
     try:
         with pytest.raises(KeyboardInterrupt):
             owning.cancel(math.inf)
-        assert [task.wait(DUE) for task in tasks] == [True, True]
+        assert all(ended_on_its_stop(task) for task in tasks)
     finally:
         monkeypatch.undo()
         owning.cancel(0)
     assert owning.join(DUE)
+
+
+def test_a_pending_task_a_cancel_reached_is_never_called(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's slot, freed as its cancel runs, ends the owner's pending
+    task without its call: the cancel reached that task first."""
+    called = threading.Event()
+    spawned: Chan[Task] = Chan(1)
+    pool = Pool(rt, 1)
+
+    def owner() -> bool:
+        spawned.send(Scope(pool, owner=this_task()).spawn(called.set))
+        return this_task().stop.wait(DUE)
+
+    owning = pool.spawn(owner)
+    pending = spawned.recv(DUE)
+    cancel = _Runtime._cancel
+
+    def slot_passed_first(self: _Runtime, t: _Task) -> None:
+        cancel(self, t)
+        if t is owning._t:  # Private: before the pending task's own cancel
+            assert wait_until(lambda: pending._t.id not in self._pending, DUE)
+
+    monkeypatch.setattr(_Runtime, "_cancel", slot_passed_first)  # Private
+    owning.cancel()
+    with pytest.raises(StoppedError):
+        pending.wait(DUE)
+    assert not called.is_set()
 
 
 def test_a_kill_of_an_ended_owner_kills_its_tasks(rt: Runtime) -> None:
@@ -255,7 +294,7 @@ def test_a_task_held_after_a_scopes_cancel_gets_its_timeout(rt: Runtime) -> None
         return rt.spawn(nest, Chan(None), 1, name=name)
 
     late = scope._hold(running, None, running=True)  # Private: held running
-    assert late.wait(DUE) is True
+    assert ended_on_its_stop(late)
     assert late._t.cancelled == Flat(2.0)  # Private
 
 
@@ -328,7 +367,7 @@ def test_a_spawn_racing_the_last_task_of_an_ended_owner_is_cancelled(
 
     monkeypatch.setattr(Scope, "_check_open", then_let_go)  # Private
     late = scope.spawn(nest, Chan(None), 1)
-    assert late.wait(DUE) is True  # it saw its stop
+    assert ended_on_its_stop(late)
 
 
 def test_a_scope_refusing_a_timeout_is_left_as_it_was(rt: Runtime) -> None:
@@ -338,7 +377,7 @@ def test_a_scope_refusing_a_timeout_is_left_as_it_was(rt: Runtime) -> None:
         scope.cancel(-1.0)
     second = scope.spawn(nest, Chan(None), 1)  # still takes tasks
     assert scope.cancel().join(DUE)
-    assert [first.wait(0), second.wait(0)] == [True, True]
+    assert ended_on_its_stop(first) and ended_on_its_stop(second)
 
 
 def test_a_scopes_kill_kills_every_task(rt: Runtime) -> None:
@@ -364,7 +403,7 @@ def test_a_scopes_ajoin_waits_on_the_loop(rt: Runtime) -> None:
         return await scope.cancel().ajoin(DUE)
 
     assert rt.spawn(joins).wait(DUE) is True
-    assert task.wait(0) is True
+    assert ended_on_its_stop(task)
 
 
 def test_a_scope_a_cancel_reached_takes_no_more_tasks(rt: Runtime) -> None:

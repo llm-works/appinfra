@@ -247,9 +247,10 @@ class Crawler(Service):
 ```
 
 As in any `Scope`, leaving the block is `cancel().join()`: one task that ignores its stop holds
-the service in `run()` until the cancel's deadline, the config's `stop_timeout`, kills it. A
-`fetchers.cancel(t)` before the block ends sets that deadline; a thread is lost, not ended (see
-the runtime's [Scope](runtime.md#scope)).
+the service in `run()` until its deadline kills it. A cancel that stopped the service reached the
+fetchers too, a level down, and set that deadline (a share of its timeout); else it is the
+config's `stop_timeout`. A `fetchers.cancel(t)` in the block gives one too, and the earliest
+holds. A thread is lost, not ended (see the runtime's [Scope](runtime.md#scope)).
 
 ## Where services run
 

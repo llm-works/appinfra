@@ -297,14 +297,15 @@ class _Runtime:
             t.acceptance = None
 
     def _launch_pending(self, t: _Task) -> bool:
-        """Launch *t* if it is pending, or discard it if its stop is set;
+        """Launch *t* if it is pending, or discard it if stopped or cancelled;
         False if it is not pending. One that fails to launch ends with its
         error. Never raises: a gate calls it."""
         with self._lock:
             if self._pending.pop(t.id, None) is not t:
                 return False
             error: Exception | None = None
-            if not t.stop.is_set():
+            # Cancelled: reached by a cancel whose steps are still under way
+            if not t.stop.is_set() and t.cancelled is None:
                 if t.accepted_at_spawn:  # placed now
                     t.accept()
                 try:
@@ -314,6 +315,7 @@ class _Runtime:
                     error = e
         # Not under the lock: the end is reported here
         if error is None:
+            t.stop.set()  # a cancel's own may be still to come
             self._discard(t)
         elif t._never_called():  # else a kill ended it meanwhile
             t._raised(error)
