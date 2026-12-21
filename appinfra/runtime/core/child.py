@@ -273,7 +273,7 @@ class _InChildRuntime(_Runtime):
     def cancel_tasks(self) -> None:
         """The process task was stopped: stop every task of this runtime."""
         with self._lock:
-            running = list(self._tasks.values())
+            running = self._node.walk()
         for t in running:
             t.stop_with_runtime()
 

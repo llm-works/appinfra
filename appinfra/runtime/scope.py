@@ -21,6 +21,7 @@ from .chan.waiter import check_off_io, on_io
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
+from .core.node import Branch, Node
 from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     Spawner,
@@ -31,6 +32,7 @@ from .core.task import (
     TaskDone,
     _running,
     _spawned_as,
+    _Task,
 )
 from .errors import StoppedError
 from .gated import Gated
@@ -38,7 +40,7 @@ from .gated import Gated
 T = TypeVar("T", bound=Task, default=Task)
 
 
-class Scope(Generic[T]):
+class Scope(Branch, Generic[T]):
     """Tasks that do not outlive their owner: close(), or leaving its ``with``
     block, stops every task still running and waits for each to end.
 
@@ -114,6 +116,22 @@ class Scope(Generic[T]):
         # Ends the wait on the owner's stop; None while no task runs, so that
         # the owner does not keep a scope left open; under _lock
         self._unwatch: Callable[[], None] | None = None
+        # In the runtime's tree, kept by the runtime; _live is the lookup by id
+        self._node = Node(self)
+
+    def _owner_task(self) -> _Task | None:
+        """Branch._owner_task()."""
+        task = None if self._owner is None else self._owner._task
+        return None if task is None else task()
+
+    def _outer(self) -> Scope[Any] | None:
+        """Branch._outer(): through any Pool or After in between."""
+        on: Spawner = self._on
+        while isinstance(on, Gated | TaskContext):
+            if on._spawner is None:  # a TaskContext made by hand
+                return None
+            on = on._spawner
+        return on if isinstance(on, Scope) else None
 
     def _base(self) -> Spawner:
         """What spawns its tasks, under every scope it is nested in."""
