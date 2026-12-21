@@ -75,8 +75,9 @@ class Scope(Branch, Generic[T]):
         ever if None, then kills what is left.
 
         Args:
-            owner: The task whose stop stops the tasks, as this_task(), if not
-                the one given as *spawner*.
+            owner: The task whose stop stops the tasks, as this_task(), for a
+                *spawner* that gives the scope no parent: not a Scope, nor
+                this_task() of another task, also through a Pool or an After.
             task_type: The class of its tasks, as spawn() and tasks give them:
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
@@ -87,7 +88,9 @@ class Scope(Branch, Generic[T]):
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
             TypeError: For a *task_type* that is not such a class.
+            ValueError: For an *owner* where *spawner* gives the parent.
         """
+        _check_one_parent(spawner, owner)
         self._task_type = _checked(task_type)
         self._sent: SentClass | None = None  # _in_scope()'s, once made
         # this_task(): what that task spawns through, its runtime or its scope;
@@ -98,8 +101,7 @@ class Scope(Branch, Generic[T]):
         if isinstance(spawner, TaskContext) and spawner._spawner is not None:
             self._on = spawner._spawner
             self._in_task = True
-        self._name = name
-        self._timeout = timeout
+        self._name, self._timeout = name, timeout
         # Held across a spawn, and taken as a close begins: no spawn straddles
         # a close, so the close sees every task. The spawner must not wait
         self._spawn_lock = threading.Lock()
@@ -117,7 +119,7 @@ class Scope(Branch, Generic[T]):
         # the owner does not keep a scope left open; under _lock
         self._unwatch: Callable[[], None] | None = None
         # In the runtime's tree, kept by the runtime; _live is the lookup by id
-        self._node = Node(self)
+        self._node: Node[_Task] = Node(self)
 
     def _owner_task(self) -> _Task | None:
         """Branch._owner_task()."""
@@ -125,13 +127,11 @@ class Scope(Branch, Generic[T]):
         return None if task is None else task()
 
     def _outer(self) -> Scope[Any] | None:
-        """Branch._outer(): through any Pool or After in between."""
-        on: Spawner = self._on
-        while isinstance(on, Gated | TaskContext):
-            if on._spawner is None:  # a TaskContext made by hand
-                return None
-            on = on._spawner
-        return on if isinstance(on, Scope) else None
+        """Branch._outer(): the next scope _reached() reaches, if a Scope here."""
+        reached = self._reached()
+        next(reached)  # this one
+        outer, _ = next(reached, (None, False))
+        return outer if isinstance(outer, Scope) else None
 
     def _base(self) -> Spawner:
         """What spawns its tasks, under every scope it is nested in."""
@@ -486,6 +486,21 @@ class Scope(Branch, Generic[T]):
             if not self._live and self._unwatch is not None:
                 self._unwatch()
                 self._unwatch = None
+
+
+def _check_one_parent(spawner: Spawner, owner: TaskContext | None) -> None:
+    """Refuse an *owner* given where *spawner* gives the scope its parent: a
+    Scope it is nested in, or another task's this_task()."""
+    if owner is None:
+        return
+    on = spawner
+    while isinstance(on, Gated):
+        on = on._spawner
+    if isinstance(on, Scope) or (isinstance(on, TaskContext) and on is not owner):
+        raise ValueError(
+            "a scope on a Scope or on this_task() takes no other owner: "
+            "that is its parent already"
+        )
 
 
 def _checked(task_type: type[T]) -> type[T]:

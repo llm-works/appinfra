@@ -31,7 +31,7 @@ from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
-from .node import Branch, Node, hold, orphaned, release
+from .node import Branch, Member, Node, add, remove
 from .shutdown import STAGE_TIMEOUT, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
@@ -74,7 +74,7 @@ class _Runtime:
         self._lock = threading.Lock()  # guards everything below
         # The tasks still running, by id; a task keeps its own outcome
         self._tasks: dict[int, _Task] = {}
-        self._node = Node(None)  # the same tasks as a tree: what a stop walks
+        self._node: Node[_Task] = Node(None)  # the same tasks as a tree
         # Those of them not yet launched: each waits for a gate (gate.py)
         self._pending: dict[int, _Task] = {}
         self._ids = TaskIds(0)  # the root's block; a child's runtime gets its own
@@ -194,6 +194,7 @@ class _Runtime:
         with self._lock:
             if not self._started_runtime or self._closing:
                 raise self._not_running()
+            self._claim(spawner)
             assert self._io is not None  # set as the runtime starts
             if task_id is None:
                 task_id = self._ids.take()
@@ -205,7 +206,7 @@ class _Runtime:
                 stop.set()
             t.done_chan = done
             self._tasks[task_id] = t
-            self._hold(t, spawner)
+            add(self._node, t, spawner, self._runs)
             # Under the lock, so shutdown() never finds a task here neither
             # launched nor pending
             if gates:
@@ -245,34 +246,31 @@ class _Runtime:
         try:
             t.launch()
         except BaseException:
-            del self._tasks[t.id]
-            self._let_go(t)
+            self._drop(t)
             t.stop.set()
             raise
 
-    def _hold(self, t: _Task, spawner: Spawner) -> None:
-        """Put *t* in the tree, under the lock: in the Scope it spawns
-        through, which the tree then holds, else in the runtime's own node."""
-        if isinstance(spawner, Branch):
-            spawner._node.tasks[t.id] = t
-            hold(self._node, spawner, self._runs)
-        else:
-            self._node.tasks[t.id] = t
+    def _claim(self, spawner: Spawner) -> None:
+        """Bind a Scope *spawner* to this runtime, under the lock, before a
+        task is made: RuntimeError if it is another runtime's."""
+        if not isinstance(spawner, Branch):
+            return
+        node = spawner._node
+        if node.rt is None:
+            node.rt = self
+        elif node.rt is not self:
+            raise RuntimeError("the scope belongs to another runtime")
 
-    def _let_go(self, t: _Task) -> None:
-        """Take *t* out of the tree, under the lock, once it is out of the
-        runtime's tasks: a scope it leaves empty is let go, and one it owns
-        that is not is held where a scope without an owner is."""
-        spawner = t.spawner()
-        if isinstance(spawner, Branch):
-            spawner._node.tasks.pop(t.id, None)
-            release(spawner)
-        else:
-            self._node.tasks.pop(t.id, None)
-        for scope in orphaned(t):
-            hold(self._node, scope, self._runs)
+    def _walk(self) -> list[_Task]:
+        """Every task in the tree, under the lock: each in the runtime's
+        tasks, and each of those in the tree once."""
+        walked = self._node.walk()
+        assert len(walked) == len(self._tasks) and all(
+            self._tasks.get(t.id) is t for t in walked
+        ), "the tree and the runtime's tasks disagree"
+        return walked
 
-    def _runs(self, t: _Task) -> bool:
+    def _runs(self, t: Member) -> bool:
         """True while *t* is among the runtime's tasks; under the lock."""
         return self._tasks.get(t.id) is t
 
@@ -376,7 +374,8 @@ class _Runtime:
         was no longer there."""
         if self._tasks.pop(t.id, None) is not t:
             return False
-        self._let_go(t)
+        # Out of _tasks first: _runs() then says an owner it leaves has ended
+        remove(self._node, t, t.spawner(), self._runs)
         return True
 
     # -- flush --------------------------------------------------------------
@@ -398,7 +397,7 @@ class _Runtime:
         if timeout < 0:
             raise ValueError(f"timeout must not be negative: {timeout}")
         with self._lock:
-            told = [t for t in self._node.walk() if t.stop.is_set()]
+            told = [t for t in self._walk() if t.stop.is_set()]
         interrupt = self._flush(told, time.monotonic() + timeout)
         if interrupt is not None:
             try:
@@ -552,7 +551,7 @@ class _Runtime:
             if not self._started_runtime or self._shutting:
                 return None
             self._shutting = self._closing = True
-            return self._node.walk()
+            return self._walk()
 
     def _end_tasks(
         self, running: list[_Task], timeout: float, took: dict[str, float]
@@ -653,7 +652,7 @@ class _Runtime:
                 return
             self._failure = (thread, cause)
             # A shutdown() under way stops the tasks itself
-            running = [] if self._closing else self._node.walk()
+            running = [] if self._closing else self._walk()
             self._closing = True
         threading.Thread(
             target=self._failing,

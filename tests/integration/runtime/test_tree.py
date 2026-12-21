@@ -134,6 +134,32 @@ def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
     assert rt._node.empty()
 
 
+def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
+    release = threading.Event()
+    scope = Scope(rt)
+    task = scope.spawn(_hold_until, release)
+    with Runtime(rt.lg, local_config()) as other:
+        with pytest.raises(RuntimeError, match="another runtime"):
+            other._spawn_for(scope, _hold_until, (release,), None, None, None, None)
+        assert not other._tasks and other._node.empty()  # Private
+    assert list(scope._node.tasks) == [task.id]
+    release.set()
+    assert scope.close(DUE)
+
+
+def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
+    release = threading.Event()
+    task = rt.spawn(_hold_until, release)
+    with rt._lock:  # Private: the tree loses the task, the table keeps it
+        rt._node.tasks.clear()
+    with pytest.raises(AssertionError, match="tree"):
+        rt.flush(0)
+    with rt._lock:
+        rt._node.tasks[task.id] = task._t
+    release.set()
+    task.wait(DUE)
+
+
 def test_shutdown_stops_every_task_the_tree_holds() -> None:
     started = threading.Barrier(4)
     tasks: list[Task] = []

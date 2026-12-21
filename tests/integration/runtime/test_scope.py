@@ -17,8 +17,10 @@ from typing import Any
 import pytest
 
 from appinfra.runtime import (
+    After,
     Chan,
     Pool,
+    Promise,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -627,18 +629,34 @@ class TestOwner:
 
         assert rt.spawn(owner).wait(DUE).wait(DUE) is True
 
-    def test_a_given_owner_comes_before_this_task(self, rt: Runtime) -> None:
+    def test_this_task_takes_no_other_owner(self, rt: Runtime) -> None:
+        owning, context = an_owner(rt)
+
+        def spawner() -> None:
+            with pytest.raises(ValueError, match="no other owner"):
+                Scope(this_task(), owner=context)
+            with pytest.raises(ValueError, match="no other owner"):
+                Scope(Pool(this_task(), 1), owner=context)
+            Scope(this_task(), owner=this_task())  # its own: no other
+
+        rt.spawn(spawner).wait(DUE)
+        owning.cancel()
+
+    def test_a_nested_scope_takes_no_owner(self, rt: Runtime) -> None:
+        owning, context = an_owner(rt)
+        outer = Scope(rt)
+        for spawner in (outer, Pool(outer, 1), After(outer, Promise())):
+            with pytest.raises(ValueError, match="no other owner"):
+                Scope(spawner, owner=context)
+        owning.cancel()
+
+    def test_an_owner_is_the_parent_where_the_spawner_gives_none(
+        self, rt: Runtime
+    ) -> None:
         owning, context = an_owner(rt)
         entered = threading.Event()
-
-        def spawner() -> Task:
-            task = Scope(this_task(), owner=context).spawn(told, entered, stops)
-            assert entered.wait(DUE)
-            return task
-
-        stops: list[StopSignal] = []
-        task = rt.spawn(spawner).wait(DUE)
-        assert not stops[0].is_set()  # the task given to the scope has ended
+        task = Scope(Pool(rt, 1), owner=context).spawn(parked, entered)
+        assert entered.wait(DUE)
         owning.cancel()
         assert task.wait(DUE) is True
 

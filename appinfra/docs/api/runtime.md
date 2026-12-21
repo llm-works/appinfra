@@ -1315,7 +1315,9 @@ outer scope's other tasks running.
 
 A scope with an owner is stopped with it: once the owner is cancelled or ends, every task of the
 scope is cancelled, whichever task spawned it. The owner is the task whose `this_task()` the scope
-is given, or the one passed as `owner=`: `Scope(sched, owner=this_task())`. The tasks are told and
+is given, or the one passed as `owner=`: `Scope(sched, owner=this_task())`. A scope has one parent:
+`owner=` is refused with `ValueError` on a scope nested in another, or on `this_task()` of another
+task, also through a `Pool` or an `After`. The tasks are told and
 no more: one that ignores its stop runs on. Leaving `with` or `async with` kills it once the
 scope's `timeout` has run out, never with the default `None`; `close()` and `aclose()` leave it
 in `tasks`; a kill of the owner while it awaits the close kills it too. A
