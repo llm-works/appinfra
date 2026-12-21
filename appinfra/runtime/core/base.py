@@ -24,6 +24,7 @@ from ..config import Config
 from ..errors import NotRunningError, RuntimeFailedError
 from ..relay import THREAD_NAME as LOG_THREAD
 from ..relay import ThreadRelay
+from ..timeout import Flat, TimeoutPolicy, policy_of
 from .args import _lg_suffix, _task_name, _task_target
 from .callables import _check_has_result, _makes_coroutine
 from .delivery import Delivery
@@ -31,7 +32,7 @@ from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
-from .node import Branch, Member, Node, add, remove
+from .node import Branch, Member, Node, add, levels, owned, remove
 from .shutdown import STAGE_TIMEOUT, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
@@ -389,7 +390,7 @@ class _Runtime:
         if self._tasks.pop(t.id, None) is not t:
             return False
         # Out of _tasks first: _runs() then says an owner it leaves has ended
-        remove(self._node, t, t.spawner(), self._runs)
+        remove(self._node, t, t.spawner())
         return True
 
     # -- flush --------------------------------------------------------------
@@ -479,15 +480,66 @@ class _Runtime:
 
         self._ending.at_end(t, forget)
 
+    def _cancel_below(self, t: _Task, timeout: float | TimeoutPolicy | None) -> None:
+        """Task.cancel(): cancel *t* and every task of the scopes it owns, a
+        level down each (TimeoutPolicy.next()), also once *t* has ended; one
+        still running at its deadline is killed."""
+        policy = policy_of(timeout, self._config.stop_timeout)
+        now = time.monotonic()
+        for task, at in self._reach(t, policy):
+            self._cancel(task)
+            self._deadline(task, now + at.timeout)
+
+    def _kill_below(self, t: _Task) -> None:
+        """Task.kill(): kill *t* and every task of the scopes it owns."""
+        for task, _ in self._reach(t, Flat(0.0)):
+            self._kill(task)
+
+    def _reach(
+        self, t: _Task, policy: TimeoutPolicy
+    ) -> list[tuple[_Task, TimeoutPolicy]]:
+        """*t* unless it has ended, and each task of the scopes it owns, with
+        what each is cancelled with: *policy* a level down per owner. Each of
+        them, and each scope reached, keeps the first it was given: a task
+        that joins such a scope later is cancelled with it."""
+        with self._lock:
+            found, scopes = levels(owned(t), 1)
+            for node, level in scopes:
+                if node.cancelled is None:
+                    node.cancelled = _at_level(policy, level)
+            reached = [(task, _at_level(policy, at)) for task, at in found]
+            if not t.ended:
+                reached.insert(0, (t, policy))
+            t.cancelled = t.cancelled or policy
+            for task, at in reached:
+                task.cancelled = task.cancelled or at
+        return reached
+
+    def _deadline(self, t: _Task, at: float) -> None:
+        """Kill *t* if it still runs at *at*, in monotonic seconds; the
+        earliest deadline it was given holds."""
+        with self._lock:
+            if at >= t.deadline:  # math.inf, no deadline, among them
+                return
+            t.deadline = at
+        overran = functools.partial(self._overran, t, at)
+        self._unless_ended(t, max(0.0, at - time.monotonic()), overran)
+
+    def _overran(self, t: _Task, at: float) -> None:
+        """rt-io: *t* still runs at its deadline *at*: kill it, unless an
+        earlier deadline has come since."""
+        if t.deadline == at:
+            self._kill(t)
+
     def _cancel(self, t: _Task) -> None:
-        """Task.cancel(): set *t*'s stop and cancel its call. One still
-        pending is discarded, without waiting for a slot."""
+        """Set *t*'s stop and cancel its call. One still pending is
+        discarded, without waiting for a slot."""
         if self._end_pending([t]):
             return
         t.cancel()
 
     def _kill(self, t: _Task) -> None:
-        """Task.kill(): hard-stop *t*. One still running the config's
+        """Hard-stop *t*. One still running the config's
         kill_timeout later is lost; a thread, which nothing ends, at once. One
         still pending is discarded, without waiting for a slot; one whose call
         has not begun ends as stopped."""
@@ -699,3 +751,10 @@ class _Runtime:
             error = self._not_running() if self._failure is not None else None
         if error is not None:
             raise error
+
+
+def _at_level(policy: TimeoutPolicy, level: int) -> TimeoutPolicy:
+    """*policy* *level* levels down: next() that many times."""
+    for _ in range(level):
+        policy = policy.next()
+    return policy

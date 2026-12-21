@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
@@ -456,7 +457,7 @@ class Dispatcher:
         self._on_down()
         self._board.fail_unplaced(error)
         for w in self._fleet.workers.values():
-            w.task.cancel()
+            w.task.cancel(math.inf)  # a worker drains its jobs: no deadline
         self._publish(self._board.load())
 
 

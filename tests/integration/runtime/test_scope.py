@@ -36,6 +36,8 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.task import _Task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
@@ -483,15 +485,16 @@ def an_owner(on: Spawner) -> tuple[Task, TaskContext]:
 
 
 def cancels_seen(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """The ids of the tasks cancelled from now on, in order."""
+    """The ids of the tasks cancelled from now on, in order: as the runtime
+    cancels each, which a cancel through the tree reaches too."""
     seen: list[int] = []
-    cancel = Task.cancel
+    cancel = _Runtime._cancel
 
-    def recorded(task: Task) -> Task:
-        seen.append(task.id)
-        return cancel(task)
+    def recorded(rt: _Runtime, t: _Task) -> None:
+        seen.append(t.id)
+        cancel(rt, t)
 
-    monkeypatch.setattr(Task, "cancel", recorded)
+    monkeypatch.setattr(_Runtime, "_cancel", recorded)  # Private
     return seen
 
 
@@ -522,35 +525,23 @@ class TestOwner:
             scope.spawn(parked, entered)
         assert not entered.is_set()
 
-    def test_the_owners_stop_never_blocks_rt_io_on_a_spawn(self, rt: Runtime) -> None:
-        """A spawn may wait for rt-io, as one in a process task's child does
-        for its task id; the task it makes is stopped all the same."""
+    def test_a_spawn_the_owners_cancel_overtakes_is_cancelled(
+        self, rt: Runtime
+    ) -> None:
+        """The cancel comes past the scope's check, before the task is made:
+        the task is cancelled as it is held."""
         owning, context = an_owner(rt)
-        io_ran: list[bool] = []
 
-        class WaitsForIO:
+        class CancelsFirst:
             def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
-                if fn is parked:
-                    owning.cancel()  # the scope's reaction is posted to rt-io
-                    passed = threading.Event()
-                    rt._io.call_soon(passed.set)  # Private: behind it
-                    io_ran.append(passed.wait(DUE))
+                owning.cancel()
                 return rt.spawn(fn, *args, **kwargs)
 
-        scope = Scope(WaitsForIO(), owner=context)
-        entered, release = threading.Event(), threading.Event()
-        # Runs throughout: a scope hears its owner's stop only while it has a task
-        scope.spawn(stubborn, entered, release)
-        try:
-            assert entered.wait(DUE)
-            late = scope.spawn(parked, threading.Event())
-            assert io_ran == [True]
-            assert late._t.stop.is_set()  # Private: spawn() cancelled it
-        finally:
-            release.set()
+        late = Scope(CancelsFirst(), owner=context).spawn(parked, threading.Event())
+        assert late.wait(DUE) is True
 
     def test_an_owner_made_by_hand_is_refused(self, rt: Runtime) -> None:
-        """It belongs to no runtime that could hear its stop."""
+        """It belongs to no runtime: no cancel of it could reach the scope."""
         fake = TaskContext(1, "fake", rt.lg, StopSignal())
         with pytest.raises(RuntimeError, match="made by hand"):
             Scope(rt, owner=fake)
@@ -568,27 +559,6 @@ class TestOwner:
         rt.spawn(owner)
         yield contexts.recv(DUE)
         release.set()
-
-    def test_it_waits_on_its_owner_only_while_it_has_a_task(
-        self, rt: Runtime, busy: TaskContext
-    ) -> None:
-        def waits() -> int:
-            latest = busy.stop._latest  # Private: what a wait on the stop is in
-            return 0 if latest is None else len(latest._waiters)
-
-        scope = Scope(rt, owner=busy)
-        assert waits() == 0
-        first, second = started(scope, 2)
-        assert waits() == 1
-        assert first.cancel().join(DUE)
-        assert waits() == 1
-        assert second.cancel().join(DUE)
-        # The scope drops a task just after its join returns: polled
-        assert wait_until(lambda: waits() == 0, DUE)
-        started(scope, 1)
-        assert waits() == 1
-        assert scope.close(DUE)
-        assert wait_until(lambda: waits() == 0, DUE)
 
     def test_one_left_open_is_freed_once_its_tasks_have_ended(
         self, rt: Runtime, busy: TaskContext
@@ -619,7 +589,8 @@ class TestOwner:
         owning.cancel()
         assert task.wait(DUE) is True
 
-    def test_an_owner_that_ends_stops_its_tasks(self, rt: Runtime) -> None:
+    def test_an_owner_that_ends_leaves_its_tasks_running(self, rt: Runtime) -> None:
+        """Its end stops none; a cancel of it, ended, still reaches them."""
         entered = threading.Event()
 
         def owner() -> Task:
@@ -627,7 +598,33 @@ class TestOwner:
             assert entered.wait(DUE)
             return task  # the scope is left open
 
-        assert rt.spawn(owner).wait(DUE).wait(DUE) is True
+        owning = rt.spawn(owner)
+        task = owning.wait(DUE)
+        assert owning.join(0) and task.alive()
+        owning.cancel()
+        assert task.wait(DUE) is True
+
+    def test_a_task_of_an_ended_owners_scope_spawns_into_it(self, rt: Runtime) -> None:
+        """The scope stays open while it holds a task: what that task spawns
+        through this_task() joins it, and the owner's cancel reaches both."""
+        entered, spawned = threading.Event(), threading.Event()
+        peers: Chan[Task] = Chan(1)
+
+        def first() -> bool:
+            assert spawned.wait(DUE)
+            peers.send(this_task().spawn(parked, entered))
+            return this_task().stop.wait(DUE)
+
+        def owner() -> Task:
+            return Scope(this_task()).spawn(first)
+
+        owning = rt.spawn(owner)
+        task = owning.wait(DUE)
+        spawned.set()  # once the owner has ended
+        peer = peers.recv(DUE)
+        assert entered.wait(DUE)
+        owning.cancel()
+        assert [task.wait(DUE), peer.wait(DUE)] == [True, True]
 
     def test_this_task_takes_no_other_owner(self, rt: Runtime) -> None:
         owning, context = an_owner(rt)
@@ -660,12 +657,14 @@ class TestOwner:
         owning.cancel()
         assert task.wait(DUE) is True
 
-    def test_a_lost_owners_tasks_are_told(self, rt: Runtime) -> None:
+    def test_a_kill_of_the_owner_kills_its_tasks(self, rt: Runtime) -> None:
+        """A thread, which nothing ends, is lost at once: the owner and its
+        task both."""
         entered, release = threading.Event(), threading.Event()
         tasks: Chan[Task] = Chan(1)
 
         def deaf_owner() -> None:
-            tasks.send(Scope(this_task()).spawn(parked, entered))
+            tasks.send(Scope(this_task()).spawn(stubborn, entered, release))
             release.wait(DUE)
 
         owning = rt.spawn(deaf_owner)
@@ -673,7 +672,7 @@ class TestOwner:
             task = tasks.recv(DUE)
             assert entered.wait(DUE)
             assert owning.kill().lost
-            assert task.wait(DUE) is True
+            assert task.lost
         finally:
             release.set()
 

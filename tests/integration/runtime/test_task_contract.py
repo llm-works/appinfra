@@ -743,11 +743,13 @@ class TestParentStop:
     its own cancel() is: it is interrupted at the await it is parked on, also
     one the runtime does not own."""
 
-    def test_an_async_child_is_interrupted_when_its_parent_ends(
+    def test_an_async_child_is_interrupted_by_a_cancel_of_its_ended_parent(
         self, rt: Runtime, parent: str
     ) -> None:
         report: Chan[Any] = Chan(None)
-        child = rt.spawn(RETURNING[parent], acooperative, report).wait(DUE)
+        task = rt.spawn(RETURNING[parent], acooperative, report)
+        child = task.wait(DUE)
+        task.cancel()
         assert next_on(report) == "stopping"
         with pytest.raises(StoppedError):
             child.wait(DUE)
@@ -765,11 +767,13 @@ class TestParentStop:
         with pytest.raises(StoppedError):
             child.wait(DUE)
 
-    def test_an_uninterrupted_child_has_its_stop_alone_when_its_parent_ends(
+    def test_an_uninterrupted_child_has_its_stop_alone_by_a_cancel_of_its_ended_parent(
         self, rt: Runtime, parent: str
     ) -> None:
         report: Chan[Any] = Chan(None)
-        child = rt.spawn(RETURNING[parent], afinishes_its_step, report).wait(DUE)
+        task = rt.spawn(RETURNING[parent], afinishes_its_step, report)
+        child = task.wait(DUE)
+        task.cancel()
         assert next_on(report) == "stopping"
         assert child.wait(DUE) == "finished"
 
@@ -849,11 +853,14 @@ class TestSchedulerJobParent:
         gate.send("go")
         assert job.wait(DUE) == "go"
 
-    def test_a_job_in_a_scope_its_spawning_task_owns_stops_when_it_ends(
+    def test_a_job_in_a_scope_its_spawning_task_owns_stops_with_its_cancel(
         self, rt: Runtime
     ) -> None:
+        """Also once that task has ended."""
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         report: Chan[Any] = Chan(None)
-        job = rt.spawn(returns_its_own_job, sched, cooperative, report).wait(DUE)
+        task = rt.spawn(returns_its_own_job, sched, cooperative, report)
+        job = task.wait(DUE)
+        task.cancel()
         assert next_on(report) == "stopping"
         job.wait(DUE)

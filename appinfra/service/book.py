@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import graphlib
 import heapq
+import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -535,7 +536,7 @@ class Book:
         else:
             self._lg.warning("service not ready in time", extra={"service": name})
         self._runs[task_id].late = True
-        task.cancel()
+        task.cancel(math.inf)  # a service ends its start in its own time
 
 
 def _remade(launch: Launch) -> Launch:

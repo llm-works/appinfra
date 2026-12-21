@@ -13,9 +13,10 @@ from appinfra.runtime.core.node import (
     Node,
     add,
     hold,
+    levels,
+    owned,
     release,
     remove,
-    take_owned,
 )
 
 
@@ -25,6 +26,7 @@ class _T:
     def __init__(self, task_id: int) -> None:
         self.id = task_id
         self.scopes: dict[Branch, None] | None = None
+        self.held_in: Node[Any] | None = None
 
 
 class _S(Branch):
@@ -128,25 +130,11 @@ def test_an_empty_scope_is_let_go_by_the_task_that_owns_it() -> None:
     assert scope._node.held_by is None
 
 
-def test_the_scopes_of_a_task_that_ended_are_no_longer_held() -> None:
-    root, owner = _root(), _T(1)
-    scope = _S(owner=owner)
-    hold(root, scope, _always)
-    assert take_owned(owner) == [scope]
-    assert owner.scopes is None and scope._node.held_by is None
-    hold(root, scope, _never)
-    assert list(root.scopes) == [scope]
-
-
-def test_a_task_that_owns_no_scope_leaves_none() -> None:
-    assert take_owned(_T(1)) == []
-
-
 def test_a_task_added_through_no_scope_is_the_roots() -> None:
     root, t = _root(), _T(1)
     add(root, t, object(), _always)
     assert root.tasks == {1: t}
-    remove(root, t, object(), _always)
+    remove(root, t, object())
     assert root.empty()
 
 
@@ -157,19 +145,52 @@ def test_a_task_added_through_a_scope_holds_it_until_removed() -> None:
     add(root, t, inner, _always)
     assert inner._node.tasks == {1: t}
     assert list(outer._node.scopes) == [inner] and list(root.scopes) == [outer]
-    remove(root, t, inner, _always)
+    remove(root, t, inner)
     assert root.empty() and outer._node.empty() and inner._node.empty()
 
 
-def test_removing_an_owner_holds_its_scopes_elsewhere() -> None:
+def test_an_ended_owner_is_kept_while_its_scopes_hold_tasks() -> None:
     root, owner, held = _root(), _T(1), _T(2)
     add(root, owner, object(), _always)
-    owned = _S(owner=owner)
-    add(root, held, owned, _always)
-    assert owner.scopes == {owned: None}
-    remove(root, owner, object(), _never)
-    assert not root.tasks and list(root.scopes) == [owned]
-    assert root.walk() == [held]
+    scope = _S(owner=owner)
+    add(root, held, scope, _always)
+    remove(root, owner, object())
+    assert not root.tasks and root.ended == {1: owner}
+    assert owner.held_in is root and scope._node.held_by is owner
+    assert root.walk() == [held]  # the holder itself runs no more
+    assert owned(owner) == [scope._node]
+
+
+def test_an_ended_owner_is_let_go_with_the_last_task_of_its_scopes() -> None:
+    root, outer, owner, held = _root(), _S(), _T(1), _T(2)
+    add(root, owner, outer, _always)
+    scope = _S(owner=owner)
+    add(root, held, scope, _always)
+    remove(root, owner, outer)
+    assert list(root.scopes) == [outer]  # kept: it holds the ended owner
+    remove(root, held, scope)
+    assert owner.held_in is None and owner.scopes is None
+    assert root.empty() and outer._node.empty()
+
+
+def test_a_scope_of_a_kept_owner_is_held_by_it_again() -> None:
+    root, owner = _root(), _T(1)
+    first, later = _S(owner=owner), _S(owner=owner)
+    add(root, owner, object(), _always)
+    add(root, _T(2), first, _always)
+    remove(root, owner, object())
+    add(root, _T(3), later, _never)
+    assert owner.scopes == {first: None, later: None}
+
+
+def test_an_owner_that_ended_holding_nothing_is_dropped() -> None:
+    root, owner = _root(), _T(1)
+    add(root, owner, object(), _always)
+    remove(root, owner, object())
+    assert root.empty() and owner.held_in is None
+    scope = _S(owner=owner)
+    add(root, _T(2), scope, _never)
+    assert list(root.scopes) == [scope]  # as a scope without an owner
 
 
 def test_a_walk_reaches_every_task_beneath() -> None:
@@ -192,3 +213,35 @@ def test_a_walk_reaches_every_task_beneath() -> None:
 def test_a_walk_of_nothing_is_empty() -> None:
     assert _root().walk() == []
     assert _root().empty()
+
+
+def test_a_level_is_a_task_a_scope_none() -> None:
+    root, a = _root(), _T(1)
+    add(root, a, object(), _always)
+    scope = _S(owner=a)
+    nested = _S(outer=scope)
+    b, c = _T(2), _T(3)
+    add(root, b, scope, _always)
+    add(root, c, nested, _always)
+    deep = _S(owner=b)
+    d = _T(4)
+    add(root, d, deep, _always)
+    found, scopes = levels(owned(a), 1)
+    assert sorted((t.id, at) for t, at in found) == [(2, 1), (3, 1), (4, 2)]
+    assert {(node.branch, at) for node, at in scopes} == {
+        (scope, 1),
+        (nested, 1),
+        (deep, 2),
+    }
+
+
+def test_levels_reach_through_an_ended_owner() -> None:
+    root, a, b, c = _root(), _T(1), _T(2), _T(3)
+    add(root, a, object(), _always)
+    scope = _S(owner=a)
+    add(root, b, scope, _always)
+    deep = _S(owner=b)
+    add(root, c, deep, _always)
+    remove(root, b, scope)  # b ends; c, in the scope it owns, runs on
+    found, _ = levels(owned(a), 1)
+    assert [(t.id, at) for t, at in found] == [(3, 2)]

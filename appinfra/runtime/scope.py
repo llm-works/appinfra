@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import math
 import threading
 from collections.abc import Callable, Coroutine, Iterator
 from types import TracebackType
@@ -17,7 +18,7 @@ from typing_extensions import TypeVar
 
 from .chan import Chan
 from .chan.deadline import deadline_in, time_left
-from .chan.waiter import check_off_io, on_io
+from .chan.waiter import check_off_io
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
@@ -36,23 +37,24 @@ from .core.task import (
 )
 from .errors import StoppedError
 from .gated import Gated
+from .timeout import TimeoutPolicy
 
 T = TypeVar("T", bound=Task, default=Task)
 
 
 class Scope(Branch, Generic[T]):
-    """Tasks that do not outlive their owner: close(), or leaving its ``with``
-    block, stops every task still running and waits for each to end.
+    """Tasks stopped together: close(), or leaving its ``with`` block, stops
+    every task still running and waits for each to end.
 
     What one of its tasks spawns through this_task() is in the scope too. A
     task's failure stays with it: the others run on, and the scope keeps no
     outcome. It keeps a task only while it runs, so it suits work that keeps
     coming, such as a task per connection. On this_task(), or with an owner,
-    a stop of that task cancels every task of the scope, and close() still
-    waits. A nested scope's tasks stop with the outer one too. Without any of
-    these, only close() stops them. Each of its tasks is of its task_type, a
-    Task subclass whose fields are class attributes, at their defaults until
-    whoever spawned the task sets them.
+    a cancel or kill of that task reaches every task of the scope, a level
+    down (Task.cancel()), also once that task has ended; its end alone stops
+    none. A nested scope's tasks stop with the outer one too. Each of its
+    tasks is of its task_type, a Task subclass whose fields are class
+    attributes, at their defaults until whoever spawned the task sets them.
 
     Example:
         with Scope(this_task()) as scope:
@@ -75,9 +77,10 @@ class Scope(Branch, Generic[T]):
         ever if None, then kills what is left.
 
         Args:
-            owner: The task whose stop stops the tasks, as this_task(), for a
-                *spawner* that gives the scope no parent: not a Scope, nor
-                this_task() of another task, also through a Pool or an After.
+            owner: The task whose cancel reaches the tasks, as this_task(),
+                for a *spawner* that gives the scope no parent: not a Scope,
+                nor this_task() of another task, also through a Pool or an
+                After.
             task_type: The class of its tasks, as spawn() and tasks give them:
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
@@ -112,12 +115,9 @@ class Scope(Branch, Generic[T]):
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
         if owner is None and isinstance(spawner, TaskContext):
             owner = spawner
-        if owner is not None and owner._post is None:
-            raise RuntimeError("no runtime hears the owner's stop: it was made by hand")
+        if owner is not None and owner._task is None:
+            raise RuntimeError("the owner is no task's: it was made by hand")
         self._owner = owner
-        # Ends the wait on the owner's stop; None while no task runs, so that
-        # the owner does not keep a scope left open; under _lock
-        self._unwatch: Callable[[], None] | None = None
         # In the runtime's tree, kept by the runtime; _live is the lookup by id
         self._node: Node[_Task] = Node(self)
 
@@ -211,7 +211,8 @@ class Scope(Branch, Generic[T]):
 
         Raises:
             RuntimeError: Once the scope, or one it is nested in, is closing.
-            StoppedError: Once the owner of either was stopped, or has ended.
+            StoppedError: Once a cancel has reached either, or the owner of
+                either has ended with no task left in it.
             TypeError: As the spawner's; and for a task to run in another
                 process, or any in a scope made in a task of another process's
                 scope, if the task_type is not defined at module level. One
@@ -300,43 +301,64 @@ class Scope(Branch, Generic[T]):
                 task = spawn(name)
             with self._lock:
                 self._live[task.id] = task
-                if self._owner is not None and self._unwatch is None:
-                    self._unwatch = self._owner._on_stop(self._owner_stopped)
         # Dropped once marked ended, not as it ends: a close in between still
         # joins it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        # A stop meanwhile. Once it is in _live: one set later finds it there.
-        # One held running once the close has killed: no kill comes after
+        # A stop meanwhile. Once it is in the tree: a cancel that walks it
+        # later finds it there. One held running once the close has killed:
+        # no kill comes after
+        late = self._cancelled_with()
         if self._killed:
             task.kill()
-        elif self._closed or self._is_owner_stopped():
-            task.cancel()
+        elif self._closed:
+            task.cancel(math.inf)
+        elif late is not None:
+            task.cancel(late)
         return task
 
     def _check_open(self) -> None:
-        """Refuse a spawn once the scope is closing, or its owner was stopped."""
+        """Refuse a spawn once the scope is closing, a cancel has reached it,
+        or its owner has ended and keeps it no more."""
         if self._closed:
             raise RuntimeError("the scope is closed: it takes no more tasks")
-        if self._is_owner_stopped():
-            raise StoppedError("the scope's owner is stopped: it takes no more tasks")
+        if self._node.cancelled is not None:
+            raise StoppedError("the scope was cancelled: it takes no more tasks")
+        if self._owners_cancel() is not None:
+            raise StoppedError(
+                "the scope's owner was cancelled: it takes no more tasks"
+            )
+        if self._owner_left():
+            raise StoppedError("the scope's owner has ended: it takes no more tasks")
 
-    def _is_owner_stopped(self) -> bool:
-        return self._owner is not None and self._owner.stop.is_set()
+    def _cancelled_with(self) -> TimeoutPolicy | None:
+        """What a cancel that reached the scope gave its tasks: through the
+        tree, or through its owner while it holds no task; None if none."""
+        if self._node.cancelled is not None:
+            return self._node.cancelled
+        return self._owners_cancel()
 
-    @on_io
-    def _owner_stopped(self) -> None:
-        """rt-io: the owner was stopped, or has ended: cancel every task."""
-        # Not the spawn lock: the spawn that holds it may wait for rt-io. A task it
-        # adds after this is cancelled by it
-        self._cancel(self.tasks)
+    def _owners_cancel(self) -> TimeoutPolicy | None:
+        """What the owner's cancel gives the scope's tasks; None if none came."""
+        owner = self._owner_task()
+        if owner is None or owner.cancelled is None:
+            return None
+        return owner.cancelled.next()
+
+    def _owner_left(self) -> bool:
+        """True once the owner has ended and holds the scope no more: it held
+        no task as the owner ended, or its last has ended since."""
+        if self._owner is None:
+            return False
+        owner = self._owner_task()
+        return owner is None or (owner.ended and owner.held_in is None)
 
     @staticmethod
     def _cancel(tasks: tuple[Task, ...]) -> None:
-        """Cancel *tasks*, latest first."""
+        """Cancel *tasks*, latest first, with no deadline: close() has its own."""
         # A pool launches its pending tasks in spawn order: each is cancelled
         # before a running one frees its slot
         for task in reversed(tasks):
-            task.cancel()
+            task.cancel(math.inf)
 
     def close(self, timeout: float | None = None) -> bool:
         """Stop every task still running and wait up to *timeout* seconds for
@@ -477,9 +499,6 @@ class Scope(Branch, Generic[T]):
         """A task's end hook: drop it; neither blocks nor raises."""
         with self._lock:
             self._live.pop(task.id, None)
-            if not self._live and self._unwatch is not None:
-                self._unwatch()
-                self._unwatch = None
 
 
 def _past_gates(on: Spawner) -> tuple[Spawner | None, bool]:

@@ -413,9 +413,11 @@ class TestStop:
         assert stopped.is_set()
         assert _waiting(ch)
 
-    def test_a_waiting_loop_task_ends_cleanly_when_its_owner_ends(self, rt: Runtime):
-        """The task that owns its scope ends, which stops it: @uninterrupted,
-        it is not cancelled, and the wait itself ends."""
+    def test_a_waiting_loop_task_ends_cleanly_when_its_owner_is_cancelled(
+        self, rt: Runtime
+    ):
+        """A cancel of the task that owns its scope, ended, stops it:
+        @uninterrupted, it is not cancelled, and the wait itself ends."""
         ch = Chan[int](0)
         stopped = threading.Event()
 
@@ -433,7 +435,9 @@ class TestStop:
                 await asyncio.sleep(0)
             return child
 
-        child = rt.spawn(parent).wait(timeout=5.0)
+        owner = rt.spawn(parent)
+        child = owner.wait(timeout=5.0)
+        owner.cancel()
         with pytest.raises(StoppedError):
             child.wait(timeout=5.0)
         assert stopped.is_set()

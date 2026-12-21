@@ -482,8 +482,8 @@ class TestTheTask:
     def test_in_front_of_a_scope_of_this_task_its_tasks_stop_with_the_caller(
         self, rt: Runtime
     ) -> None:
-        """The calling task owns the scope they are in: the caller's end
-        stops them."""
+        """The calling task owns the scope they are in: the caller's cancel
+        stops them, also once it has ended."""
         held = Held()
 
         def parent() -> Task:
@@ -491,5 +491,7 @@ class TestTheTask:
             assert held.entered.wait(DUE)
             return child
 
-        child = rt.spawn(parent).wait(DUE)
+        caller = rt.spawn(parent)
+        child = caller.wait(DUE)
+        caller.cancel()
         assert child.wait(DUE) is True
