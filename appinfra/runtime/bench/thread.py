@@ -23,6 +23,7 @@ from .measure import (
     TaskCost,
     ThreadArrivals,
     check_count,
+    in_empty_context,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
@@ -85,7 +86,9 @@ def _start_tasks(tasks: Runtime, count: int) -> _Parked:
     """Spawn *count* thread tasks on *tasks*, all parked; released if not all start."""
     arrivals, event = ThreadArrivals(count), threading.Event()
     try:
-        spawned = [tasks.spawn(_parked, arrivals, event) for _ in range(count)]
+        spawned = in_empty_context(
+            lambda: [tasks.spawn(_parked, arrivals, event) for _ in range(count)]
+        )
         _arrived(arrivals, count, "thread tasks")
     except BaseException:
         event.set()
