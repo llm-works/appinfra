@@ -402,7 +402,8 @@ class _ChildControls:
 
     def at_stop(self, fn: Callable[[TimeoutPolicy | None], None]) -> None:
         """Have *fn* cancel the child's tasks at each stop from now on, and
-        at once for one that came before, with what is left of its time."""
+        at once for one that came before, with what is left of its time:
+        on this thread, so that call may overlap or follow one of rt-io's."""
         with self._lock:
             self._on_stop, kept = fn, self._kept
         if kept is not None:
@@ -476,8 +477,9 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
 
 def at_child_stop(fn: Callable[[TimeoutPolicy | None], None]) -> None:
     """In the child, its link open: have rt-io call *fn* each time the task
-    is told to stop, with a Stop's policy, or None on the link's end; called
-    here at once for a stop that came first (_ChildControls.at_stop())."""
+    is told to stop, with a Stop's policy, or None on the link's end; for a
+    stop that came first, called at once on this thread instead
+    (_ChildControls.at_stop())."""
     controls = _Child.controls
     assert controls is not None  # open_child() made it
     controls.at_stop(fn)
