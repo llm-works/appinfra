@@ -75,9 +75,9 @@ class JoinedTask(Handle):
         if not self._crossing.receivers.add(self.id, self):
             self._shared.io.call_soon(self._let_go)  # the child is gone already
 
-    def _send_stop(self, level: int) -> None:
-        """Send the child a TaskStop; dropped once the link has ended."""
-        self._crossing.send(TaskStop(self.id, level))
+    def _send_stop(self, frame: TaskStop) -> None:
+        """Send the child *frame*; dropped once the link has ended."""
+        self._crossing.send(frame)
 
     @on_io
     def control(self, frame: TaskFrame) -> None:
@@ -151,7 +151,7 @@ class Joined:
                     "task stopped: its scope cannot hold it",
                     extra={"task_id": self._key, "error": answer.error},
                 )
-                self._runner.stop_at(CANCEL)
+                self._runner.stop_at(CANCEL, None)
         finally:
             self._answer.set()
 

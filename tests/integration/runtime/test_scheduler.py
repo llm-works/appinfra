@@ -1406,9 +1406,9 @@ class TestCancel:
                 board = self._board  # Private
                 stop = board.stop
 
-                def recorded(jid: int, level: int) -> None:
+                def recorded(jid: int, level: int, policy: Any) -> None:
                     still_running.append(jid in board.jobs)
-                    stop(jid, level)
+                    stop(jid, level, policy)
 
                 board.stop = recorded  # type: ignore[method-assign]
 

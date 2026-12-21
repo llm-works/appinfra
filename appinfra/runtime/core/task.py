@@ -14,6 +14,7 @@ import enum
 import functools
 import math
 import threading
+import time
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator, Iterator
@@ -947,6 +948,14 @@ class _Task(ABC):
     def stop_with_runtime(self) -> None:
         """The runtime the task is on stops every task: cancel this one."""
         self.cancel()
+
+    def sent_cancel(self) -> TimeoutPolicy | None:
+        """The cancel that reached the task, as cancel() sends it to the
+        process that runs it: its policy with the seconds left to the task's
+        deadline; None if none did."""
+        if self.cancelled is None:
+            return None
+        return self.cancelled.left(self.deadline - time.monotonic())
 
     @abstractmethod
     def launch(self) -> None:

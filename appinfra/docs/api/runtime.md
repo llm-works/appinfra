@@ -304,10 +304,38 @@ server.cancel(10.0)  # the server 10 s, its connections 7 s, theirs 4.9 s
 server.cancel(Flat(10.0))  # 10 s each
 ```
 
+A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined at module level so
+that it pickles to the processes a cancel reaches. Its `next()` gives the policy one level down;
+it is told only that, not what the tasks there run as, and must be quick and not raise, as the
+runtime calls it while it cancels. Fields beyond `timeout` are kept as a cancel crosses processes.
+
+```python
+from dataclasses import dataclass
+
+from appinfra.runtime import TimeoutPolicy
+
+
+@dataclass(frozen=True)
+class Halved(TimeoutPolicy):
+    """Each level down gets half the timeout of the one above."""
+
+    def next(self) -> "Halved":
+        return Halved(self.timeout / 2)
+
+
+server.cancel(Halved(8.0))  # the server 8 s, its connections 4 s, theirs 2 s
+```
+
 A scope is no level: the tasks of a scope a task owns are one level down from it. A task given
 two deadlines keeps the earlier. `cancel()` returns at once; `t.cancel(t1).join(t2)` waits. The
 runtime keeps each deadline, about 100 bytes, until it has passed, even once the task has ended: a
 long timeout over many short-lived tasks holds that much per cancel for as long.
+
+A cancel keeps its policy across processes: a process task's child, a `Scheduler` worker's job,
+and a task a child asked the main process for each get the policy the task was cancelled with,
+holding the seconds its deadline had left as the cancel was sent. In a process task's child, its
+call is the process task and gets that policy, whatever it runs as; every other task there is a
+level down, in a scope the call owns or not, as none outlives the process task.
 
 How a wait ends:
 
@@ -1868,7 +1896,7 @@ turns on the scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks stopped together, with their owner's cancel too: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task` or a `Scope` |
-| `TimeoutPolicy` | what a cancel gives each level down: `Reduced(timeout, share=0.7)`, the default, or `Flat(timeout)` |
+| `TimeoutPolicy` | what a cancel gives each level down: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |

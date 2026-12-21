@@ -181,10 +181,10 @@ class RemoteTask(Handle):
         self._asked = False  # the request is sent: an answer comes
         self._answer = threading.Event()
 
-    def _send_stop(self, level: int) -> None:
-        """Send the main runtime a TaskStop; dropped once the link has ended."""
+    def _send_stop(self, frame: TaskStop) -> None:
+        """Send the main runtime *frame*; dropped once the link has ended."""
         with contextlib.suppress(ClosedError):
-            tell(TaskStop(self.id, level))
+            tell(frame)
 
     def launch(self) -> None:
         """Send the request, unless the stop is set. Under the runtime's lock,

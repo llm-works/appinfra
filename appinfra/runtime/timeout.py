@@ -32,6 +32,11 @@ class TimeoutPolicy(ABC):
     def next(self) -> TimeoutPolicy:
         """The policy one level down: for the tasks of the scopes it owns."""
 
+    def left(self, seconds: float) -> TimeoutPolicy:
+        """This policy with *seconds*, none below 0, as its timeout: what is
+        left of it, as a cancel sends it to another process."""
+        return dataclasses.replace(self, timeout=max(0.0, seconds))
+
 
 @dataclass(frozen=True)
 class Flat(TimeoutPolicy):

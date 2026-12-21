@@ -393,7 +393,7 @@ class Dispatcher:
         elif event[0] == SUBMIT:
             self._submit(event[1])
         elif event[0] == STOP:
-            self._board.stop(event[1], event[2])
+            self._board.stop(event[1], event[2], event[3])
         elif event[0] == _KILL_WORKERS:
             self._fleet.kill_all()
         if not self.down:

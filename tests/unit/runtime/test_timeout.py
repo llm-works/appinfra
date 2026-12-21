@@ -47,8 +47,11 @@ def test_a_share_is_in_zero_to_one(share: float) -> None:
         Reduced(1.0, share=share)
 
 
-def test_a_policy_is_plain_data() -> None:
-    policy = Reduced(3.0, share=0.4)
+@pytest.mark.parametrize(
+    "policy", [Reduced(3.0, share=0.4), Flat(2.0), Reduced(math.inf)]
+)
+def test_a_policy_is_plain_data(policy: TimeoutPolicy) -> None:
+    """It crosses to another process with a cancel as it is."""
     assert pickle.loads(pickle.dumps(policy)) == policy
     assert isinstance(policy, TimeoutPolicy)
 

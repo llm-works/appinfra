@@ -29,7 +29,8 @@ from .worker import _NO_CALL
 
 # Events of a job's handle to the scheduler's serving task
 SUBMIT = "submit"  # (SUBMIT, job): queue it
-STOP = "stop"  # (STOP, job id, TOLD_CANCEL or TOLD_KILL)
+# (STOP, job id, TOLD_CANCEL or TOLD_KILL, a cancel's policy: _Task.sent_cancel())
+STOP = "stop"
 
 # How far a job was told to stop (_Job.told)
 TOLD_CANCEL, TOLD_KILL = 1, 2
@@ -179,11 +180,13 @@ class _JobTask(_Task):
         self._tell(TOLD_KILL)
 
     def _tell(self, level: int) -> None:
-        """Send the stop *level*, once; dropped once the scheduler is gone."""
+        """Send the stop *level*, once, a cancel with the cancel that reached
+        the handle; dropped once the scheduler is gone."""
         if self._sent < level:
             self._sent = level
+            policy = self.sent_cancel() if level == TOLD_CANCEL else None
             with contextlib.suppress(ClosedError):
-                self._events.send((STOP, self._job.id, level), timeout=0)
+                self._events.send((STOP, self._job.id, level, policy), timeout=0)
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the handle to end; False if it has not."""

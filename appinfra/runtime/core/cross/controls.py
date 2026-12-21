@@ -46,6 +46,7 @@ from ...chan.link import Handing, LinkEnd, link
 from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
+from ...timeout import TimeoutPolicy
 from .frames import (
     Receivers,
     TaskAccepted,
@@ -59,7 +60,11 @@ from .frames import (
 
 @dataclass(frozen=True, slots=True)
 class Stop:
-    """Parent -> child: the task was stopped; the child cancels its own."""
+    """Parent -> child: the task was stopped; the child cancels its own, with
+    *policy*, the cancel that reached the task, its seconds those left; None:
+    stopped without one."""
+
+    policy: TimeoutPolicy | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,9 +208,9 @@ class Crossing:
         if log is not None:
             self._relay.watch(log, self._log_buffer, on_end)
 
-    def stop_child(self) -> None:
-        """Tell the child that the task was stopped; never waits."""
-        self.send(Stop())
+    def stop_child(self, policy: TimeoutPolicy | None) -> None:
+        """Tell the child that the task was stopped, with *policy*; never waits."""
+        self.send(Stop(policy))
 
     def close(self) -> None:
         """Close this side of the link now; never waits."""
@@ -339,9 +344,9 @@ class _ChildControls:
 
     def __init__(self, stop: StopSignal) -> None:
         self._stop = stop
-        # What cancels the child's tasks once the stop is set: the child's
-        # main sets it (at_child_stop())
-        self.on_stop: Callable[[], None] | None = None
+        # What cancels the child's tasks once the stop is set, with the
+        # Stop's policy: the child's main sets it (at_child_stop())
+        self.on_stop: Callable[[TimeoutPolicy | None], None] | None = None
         self._lock = threading.Lock()  # guards _asks and _ended
         self._asks: dict[int, Then] = {}
         self._seqs = itertools.count(1)
@@ -355,7 +360,7 @@ class _ChildControls:
         Task frame to its task's receiver; TypeError, which rt-io logs, for
         any other frame."""
         if isinstance(frame, Stop):
-            self._stop_task()
+            self._stop_task(frame.policy)
         elif isinstance(frame, Answer):
             with self._lock:
                 then = self._asks.pop(frame.seq, None)
@@ -373,7 +378,7 @@ class _ChildControls:
         for then in asks.values():
             then(None)
         self.receivers.link_ended()
-        self._stop_task()
+        self._stop_task(None)
 
     @property
     def ended(self) -> bool:
@@ -381,12 +386,12 @@ class _ChildControls:
         with self._lock:
             return self._ended
 
-    def _stop_task(self) -> None:
-        """Set the stop, then cancel the child's tasks."""
+    def _stop_task(self, policy: TimeoutPolicy | None) -> None:
+        """Set the stop, then cancel the child's tasks with *policy*."""
         self._stop.set()
         on_stop = self.on_stop
         if on_stop is not None:
-            on_stop()
+            on_stop(policy)
 
     def ask(
         self, endpoint: Endpoint, op: str, value: Any, then: Then, handing: Handing
@@ -451,9 +456,9 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
     return _Child.endpoint, _Child.stop
 
 
-def at_child_stop(fn: Callable[[], None]) -> None:
+def at_child_stop(fn: Callable[[TimeoutPolicy | None], None]) -> None:
     """In the child, its link open: have rt-io call *fn* each time the task
-    is told to stop, by a Stop or the link's end."""
+    is told to stop, with a Stop's policy, or None on the link's end."""
     controls = _Child.controls
     assert controls is not None  # open_child() made it
     controls.on_stop = fn

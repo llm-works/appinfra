@@ -89,14 +89,18 @@ class TestStop:
         task.cancel()
         task.cancel()
         assert task.stop.is_set()
-        assert sent(events) == [(STOP, 7, TOLD_CANCEL)]
+        # No cancel reached the handle through a runtime: no policy to send
+        assert sent(events) == [(STOP, 7, TOLD_CANCEL, None)]
 
     def test_a_kill_is_sent_after_a_cancel_and_not_a_cancel_after_it(self) -> None:
         task, events, _, _ = handle()
         task.cancel()
         task.hard_stop()
         task.cancel()
-        assert sent(events) == [(STOP, 7, TOLD_CANCEL), (STOP, 7, TOLD_KILL)]
+        assert sent(events) == [
+            (STOP, 7, TOLD_CANCEL, None),
+            (STOP, 7, TOLD_KILL, None),
+        ]
 
     def test_a_stop_for_a_scheduler_that_is_gone_is_dropped(self) -> None:
         task, events, _, _ = handle()

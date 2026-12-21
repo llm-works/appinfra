@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""A cancel that crosses to another process: the far side gets its policy,
+with the seconds left, not a default of its own."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import math
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+from appinfra.runtime import (
+    Chan,
+    Flat,
+    Reduced,
+    Runtime,
+    Scheduler,
+    SchedulerPolicy,
+    Scope,
+    StoppedError,
+    Target,
+    TimeoutPolicy,
+    this_task,
+)
+from tests.helpers.lg import quiet_lg
+from tests.helpers.runtime import local_config
+
+# Seconds a wait expected to end now may take: the failure path, not a wait
+DUE = 30.0
+# A cancel's timeout here, far past any wait: no deadline comes due in a test
+GIVEN = 60.0
+# What the crossing may take of it, at most
+SLACK = 10.0
+
+ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
+
+
+@pytest.fixture
+def rt() -> Iterator[Runtime]:
+    """A runtime with a spawner: a SCHED task goes to its worker."""
+    with Runtime(
+        quiet_lg(), local_config(), spawner=lambda rt: Scheduler(rt, ONE_WORKER)
+    ) as runtime:
+        yield runtime
+
+
+# The child imports these by name: module level
+
+
+def parked() -> bool:
+    """Wait for the task's stop; True once it came."""
+    return this_task().stop.wait(DUE)
+
+
+def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutPolicy | None:
+    """Run a task in a scope this one owns, report on *up*, and once this
+    task's stop came and that task ended, return the cancel that task got."""
+    inner = Scope(this_task()).spawn(parked, target=Target.LOCAL)
+    # The parent's recv() can return, and its cancel come, before this send does
+    with contextlib.suppress(StoppedError):
+        up.send(None)
+    this_task().stop.wait(DUE)
+    inner.join(DUE)
+    return inner._t.cancelled  # Private
+
+
+async def an_owned_tasks_cancel_on_the_loop(up: Chan[None]) -> TimeoutPolicy | None:
+    """an_owned_tasks_cancel(), as a coroutine: its cancel raises at an
+    await, the send's or the wait's, each task marked by then."""
+    inner = Scope(this_task()).spawn(parked, target=Target.LOCAL)
+    with contextlib.suppress(asyncio.CancelledError):
+        await up.asend(None)
+        await this_task().stop.stopped(DUE)
+    return inner._t.cancelled  # Private
+
+
+def cancels_one_it_asked_for(up: Chan[None], policy: TimeoutPolicy) -> object:
+    """Ask the main runtime for a SCHED task, cancel it with *policy*, and
+    return what an_owned_tasks_cancel() there returns."""
+    remote = this_task().spawn(an_owned_tasks_cancel, up, target=Target.SCHED)
+    up.recv(DUE)
+    return remote.cancel(policy).wait(DUE)
+
+
+def spawns_once_stopped(up: Chan[None]) -> str:
+    """Spawn into a scope this task owns, report on *up*, and once its stop
+    came, spawn into the scope again: whether that was refused."""
+    scope = Scope(this_task())
+    scope.spawn(parked, target=Target.LOCAL)
+    with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
+        up.send(None)
+    this_task().stop.wait(DUE)
+    try:
+        scope.spawn(parked, target=Target.LOCAL)
+    except StoppedError:
+        return "refused"
+    return "accepted"
+
+
+def a_level_down(got: object, policy: TimeoutPolicy) -> bool:
+    """True if *got* is what a task a level below one cancelled with *policy*
+    gets: its kind, with the seconds left of its timeout."""
+    most = policy.next().timeout
+    if type(got) is not type(policy) or not isinstance(got, TimeoutPolicy):
+        return False
+    return (
+        got.timeout == most if math.isinf(most) else most - SLACK < got.timeout <= most
+    )
+
+
+@pytest.mark.parametrize(
+    "policy", [Flat(GIVEN), Reduced(GIVEN), Reduced(math.inf)], ids=str
+)
+@pytest.mark.parametrize(
+    ("target", "fn"),
+    [
+        (Target.ISOLATED, an_owned_tasks_cancel),
+        (Target.ISOLATED, an_owned_tasks_cancel_on_the_loop),
+        (Target.SCHED, an_owned_tasks_cancel),
+    ],
+    ids=["process", "process-loop", "worker"],
+)
+def test_the_far_side_gets_the_cancels_policy(
+    rt: Runtime, target: Target, fn: Callable[..., Any], policy: TimeoutPolicy
+) -> None:
+    """A process task's child, its call sync or not, or a worker's job: the
+    task gets the policy, with the seconds left; a task it owns a level down
+    of it."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(fn, up, target=target)
+    up.recv(DUE)
+    assert a_level_down(task.cancel(policy).wait(DUE), policy)
+
+
+def test_a_cancel_of_a_task_the_child_asked_for_carries_its_policy(
+    rt: Runtime,
+) -> None:
+    """Child -> main through the handle, then main -> worker: Flat still."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(cancels_one_it_asked_for, up, Flat(GIVEN), target=Target.ISOLATED)
+    assert a_level_down(task.wait(DUE), Flat(GIVEN))
+
+
+def test_a_child_told_to_stop_refuses_a_spawn_into_an_owned_scope(
+    rt: Runtime,
+) -> None:
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(spawns_once_stopped, up, target=Target.ISOLATED)
+    up.recv(DUE)
+    assert task.cancel(GIVEN).wait(DUE) == "refused"

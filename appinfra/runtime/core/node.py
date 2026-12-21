@@ -181,6 +181,15 @@ def levels(
     return found, scopes
 
 
+def without(node: Node[M], t: M | None) -> Node[M]:
+    """A view of the runtime's *node* without its task *t*, for a walk that
+    reaches *t* apart: the same scopes and ended tasks; under the lock."""
+    view: Node[M] = Node(None)
+    view.tasks = {i: each for i, each in node.tasks.items() if each is not t}
+    view.ended, view.scopes = node.ended, node.scopes
+    return view
+
+
 def owned(t: Member) -> list[Node[Any]]:
     """The nodes of the scopes *t* owns."""
     return [scope._node for scope in t.scopes or ()]

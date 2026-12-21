@@ -614,7 +614,7 @@ class TestStop:
             parent = near.open(io, lambda c, p: frames.put(unpack(p)), lambda c: None)
             if before == "stop":
                 # As the task's cancel() does
-                parent.send(pack(Control(Stop())))
+                parent.send(pack(Control(Stop(None))))
                 # Queued: rt-io writes it in its own time, which a busy machine
                 # delays. In the child's socket before the child starts
                 assert select.select([far._sock], [], [], DUE)[0]
