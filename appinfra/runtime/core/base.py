@@ -11,7 +11,7 @@ import asyncio
 import functools
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from typing import Any
 
 from ...log import Logger, LoggerFactory
@@ -485,32 +485,55 @@ class _Runtime:
         level down each (TimeoutPolicy.next()), also once *t* has ended; one
         still running at its deadline is killed."""
         policy = policy_of(timeout, self._config.stop_timeout)
-        now = time.monotonic()
-        for task, at in self._reach(t, policy):
-            self._cancel(task)
-            self._deadline(task, now + at.timeout)
+        self._cancel_reached(self._reach(t, owned(t), policy))
 
     def _kill_below(self, t: _Task) -> None:
         """Task.kill(): kill *t* and every task of the scopes it owns."""
-        for task, _ in self._reach(t, Flat(0.0)):
-            self._kill(task)
+        reached = self._reach(t, owned(t), Flat(0.0))
+        run_each(functools.partial(self._kill, task) for task, _ in reached)
+
+    def _cancel_node(
+        self, node: Node[_Task], timeout: float | TimeoutPolicy | None
+    ) -> set[int]:
+        """Scope.cancel(): cancel every task beneath the scope's *node*: its
+        own with the policy itself, as a scope is no level, those of the
+        scopes they own a level down each. Returns the ids reached."""
+        policy = policy_of(timeout, self._config.stop_timeout)
+        reached = self._reach(None, [node], policy)
+        self._cancel_reached(reached)
+        return {task.id for task, _ in reached}
+
+    def _killed_below_node(self, node: Node[_Task]) -> list[_Task]:
+        """Scope.kill(): every task beneath the scope's *node*, each marked as
+        a cancel with no time left marks it, for the scope to kill."""
+        return [task for task, _ in self._reach(None, [node], Flat(0.0))]
+
+    def _cancel_reached(self, reached: list[tuple[_Task, TimeoutPolicy]]) -> None:
+        """Cancel each task *reached*, killed at its policy's deadline."""
+        now = time.monotonic()
+        for task, at in reached:
+            self._cancel(task)
+            self._deadline(task, now + at.timeout)
 
     def _reach(
-        self, t: _Task, policy: TimeoutPolicy
+        self, t: _Task | None, nodes: list[Node[_Task]], policy: TimeoutPolicy
     ) -> list[tuple[_Task, TimeoutPolicy]]:
-        """*t* unless it has ended, and each task of the scopes it owns, with
-        what each is cancelled with: *policy* a level down per owner. Each of
-        them, and each scope reached, keeps the first it was given: a task
-        that joins such a scope later is cancelled with it."""
+        """*t* unless None or ended, at *policy*, and each task beneath
+        *nodes*: those of the scopes *t* owns, a level down; or a scope's own,
+        at *policy* itself, without *t*. Each with what it is cancelled with:
+        *policy* a level down per owner. Each of them, and each scope reached,
+        keeps the first it was given: a task that joins such a scope later is
+        cancelled with it."""
         with self._lock:
-            found, scopes = levels(owned(t), 1)
+            found, scopes = levels(nodes, 0 if t is None else 1)
             for node, level in scopes:
                 if node.cancelled is None:
                     node.cancelled = _at_level(policy, level)
             reached = [(task, _at_level(policy, at)) for task, at in found]
-            if not t.ended:
+            if t is not None and not t.ended:
                 reached.insert(0, (t, policy))
-            t.cancelled = t.cancelled or policy
+            if t is not None:
+                t.cancelled = t.cancelled or policy
             for task, at in reached:
                 task.cancelled = task.cancelled or at
         return reached
@@ -751,6 +774,22 @@ class _Runtime:
             error = self._not_running() if self._failure is not None else None
         if error is not None:
             raise error
+
+
+def run_each(steps: Iterable[Callable[[], object]]) -> None:
+    """Call each of *steps*; an interrupt one raises is raised once all have
+    been called."""
+    interrupt: BaseException | None = None
+    for step in steps:
+        try:
+            step()
+        except BaseException as e:
+            interrupt = interrupt or e
+    if interrupt is not None:
+        try:
+            raise interrupt
+        finally:
+            del interrupt  # its traceback holds this frame
 
 
 def _at_level(policy: TimeoutPolicy, level: int) -> TimeoutPolicy:

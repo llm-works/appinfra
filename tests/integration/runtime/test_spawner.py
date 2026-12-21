@@ -671,7 +671,7 @@ def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
 class TestScope:
     def test_its_task_is_placed_by_the_spawner(self, rt: Runtime) -> None:
         gate: Chan[None] = Chan(None)
-        with Scope(rt, timeout=DUE) as scope:
+        with Scope(rt) as scope:
             task = scope.spawn(held, gate)
             assert task in scope.tasks
             gate.send(None)
@@ -688,7 +688,7 @@ class TestScope:
         scope.spawn(starts, said, targets).wait(DUE)
         ups = {said.recv(timeout=DUE) for _ in targets}
         assert len(scope.tasks) == len(ups) == len(targets)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         stops = {said.recv(timeout=0) for _ in targets}
         assert stops == {("stopped", task_id) for _, task_id in ups}
 
@@ -701,9 +701,9 @@ class TestScope:
         scope = Scope(on)
         job = scope.spawn(starts_once_told, gate, said)
         assert said.recv(timeout=DUE)[0] == "entered"  # its call has started
-        assert not scope.close(0)
+        assert not scope.cancel().join(0)
         gate.send(None)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert isinstance(job.wait(0), int)  # it spawned once the close began
         said.close()
         # Both, unless its stop came before its call
@@ -732,10 +732,11 @@ class TestScope:
         said: Chan[Said] = Chan(None)
         gate: Chan[None] = Chan(None)
         try:
-            with Scope(on, timeout=0) as scope:
+            with Scope(on) as scope:
                 scope.spawn(starts_one_that_ignores_its_stop, said, gate).wait(DUE)
                 said.recv(timeout=DUE)
                 (left,) = scope.tasks
+                scope.cancel(0)  # kills it: leaving waits for it
             assert left.join(DUE)
             assert not left.lost
         finally:
@@ -744,7 +745,7 @@ class TestScope:
     def test_a_local_spawn_refused_in_a_worker_is_never_told_to_it(
         self, on: Spawner
     ) -> None:
-        with Scope(on, timeout=DUE) as scope:
+        with Scope(on) as scope:
             assert scope.spawn(joins_refused_spawns).wait(DUE) == 0
 
     def test_its_name_is_given_to_what_its_tasks_spawn_in_a_worker(
@@ -753,7 +754,7 @@ class TestScope:
         """There and in its tasks; a name given is kept."""
         names: Chan[str | None] = Chan(None)
         gate: Chan[None] = Chan(None)
-        with Scope(on, name="request", timeout=DUE) as scope:
+        with Scope(on, name="request") as scope:
             job = scope.spawn(spawns_one_unnamed_one_named, names, gate)
             job.wait(DUE)
             said = [names.recv(timeout=DUE) for _ in range(2)]
@@ -765,7 +766,7 @@ class TestScope:
     def test_its_name_is_given_to_a_workers_handle_of_one_spawned_elsewhere(
         self, on: Spawner
     ) -> None:
-        with Scope(on, name="request", timeout=DUE) as scope:
+        with Scope(on, name="request") as scope:
             names = scope.spawn(names_its_spawns, Target.SCHED).wait(DUE)
         assert names == ["request", "own"]
 
@@ -777,7 +778,7 @@ class TestScope:
         target = Target.ISOLATED if make is None else Target.SCHED
         with (
             Runtime(quiet_lg(), routed(make), spawner=make) as rt,
-            Scope(rt, name="request", timeout=DUE) as scope,
+            Scope(rt, name="request") as scope,
         ):
             task = scope.spawn(names_its_spawns, target, target=Target.ISOLATED)
             names = task.wait(DUE)
@@ -788,7 +789,7 @@ class TestScope:
     ) -> None:
         """Waited for, it would seem to have succeeded."""
         gate: Chan[None] = Chan(None)
-        with Scope(on, timeout=DUE) as scope:
+        with Scope(on) as scope:
             scope.spawn(starts_one_that_fails, gate).wait(DUE)
             (local,) = scope.tasks
             gate.send(None)
@@ -798,7 +799,7 @@ class TestScope:
 
     def test_one_in_a_worker_that_dies_has_ended(self, on: Spawner) -> None:
         said: Chan[Said] = Chan(None)
-        with Scope(on, timeout=DUE) as scope:
+        with Scope(on) as scope:
             scope.spawn(starts, said, (Target.LOCAL,)).wait(DUE)
             said.recv(timeout=DUE)
             (left,) = scope.tasks
@@ -806,5 +807,5 @@ class TestScope:
             assert left.join(DUE)
 
     def test_one_on_another_scheduler_places_there(self, rt: Runtime) -> None:
-        with Scope(other(rt), timeout=DUE) as scope:
+        with Scope(other(rt)) as scope:
             assert scope.spawn(where).wait(DUE)[1] == "other"

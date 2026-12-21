@@ -213,7 +213,7 @@ class TestGate:
         go.fail(ValueError("no"))
         assert task.join(DUE) and task.state is TaskState.STOPPED
         assert scope.task(task.id) is None
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_a_scope_on_it_holds_what_its_tasks_spawn(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
@@ -223,7 +223,7 @@ class TestGate:
         scope.spawn(spawns_a_child, ids)
         child = scope.task(ids.recv(timeout=DUE))
         assert child is not None  # in the scope, as through a Pool
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert not child.alive()
 
     def test_a_scope_behind_it_holds_the_task_as_its_class(self, rt: Runtime) -> None:

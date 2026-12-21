@@ -207,7 +207,7 @@ class TestEachKind:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=scope, kind=kind)
         assert scope.tasks == (sched,)
         assert sched.spawn(pid).wait(DUE) != os.getpid()
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert not sched.alive()
 
     def test_its_kill_kills_the_worker_of_a_job_that_ignores_its_stop(

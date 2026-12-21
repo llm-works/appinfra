@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-import math
 import threading
 from collections.abc import Callable, Coroutine, Iterator
 from types import TracebackType
@@ -17,8 +16,9 @@ from typing import Any, Generic, Self, cast
 from typing_extensions import TypeVar
 
 from .chan import Chan
-from .chan.deadline import deadline_in, time_left
+from .chan.deadline import check_valid, deadline_in, time_left
 from .chan.waiter import check_off_io
+from .core.base import _Runtime, run_each
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
@@ -43,8 +43,9 @@ T = TypeVar("T", bound=Task, default=Task)
 
 
 class Scope(Branch, Generic[T]):
-    """Tasks stopped together: close(), or leaving its ``with`` block, stops
-    every task still running and waits for each to end.
+    """Tasks stopped together: cancel() stops every task still running, and
+    join() waits for each to end; leaving its ``with`` block does both, the
+    cancel's deadline bounding the wait.
 
     What one of its tasks spawns through this_task() is in the scope too. A
     task's failure stays with it: the others run on, and the scope keeps no
@@ -67,14 +68,12 @@ class Scope(Branch, Generic[T]):
         spawner: Spawner,
         *,
         name: str | None = None,
-        timeout: float | None = None,
         owner: TaskContext | None = None,
         task_type: type[T] = Task,  # type: ignore[assignment]  # T's default
     ) -> None:
         """A scope on *spawner*: a Runtime, this_task(), a Scheduler, a Pool,
         an After, or a Scope to nest it in. *name* is the default name of its
-        tasks. Leaving the ``with`` block waits up to *timeout* seconds, for
-        ever if None, then kills what is left.
+        tasks.
 
         Args:
             owner: The task whose cancel reaches the tasks, as this_task(),
@@ -104,12 +103,14 @@ class Scope(Branch, Generic[T]):
         if isinstance(spawner, TaskContext) and spawner._spawner is not None:
             self._on = spawner._spawner
             self._in_task = True
-        self._name, self._timeout = name, timeout
-        # Held across a spawn, and taken as a close begins: no spawn straddles
-        # a close, so the close sees every task. The spawner must not wait
+        self._name = name
+        # Held across a spawn, and taken as a cancel begins: no spawn straddles
+        # it, so the cancel sees every task. The spawner must not wait
         self._spawn_lock = threading.Lock()
-        self._closed = False  # under the spawn lock
-        self._killed = False  # set as the close kills what is left
+        # Under the spawn lock: cancel() or kill() came, and the timeout of
+        # the first cancel, which a task held later is cancelled with
+        self._cancelled = self._killed = False
+        self._timeout: float | TimeoutPolicy | None = None
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
@@ -210,9 +211,9 @@ class Scope(Branch, Generic[T]):
         task is of the scope's task_type.
 
         Raises:
-            RuntimeError: Once the scope, or one it is nested in, is closing.
-            StoppedError: Once a cancel has reached either, or the owner of
-                either has ended with no task left in it.
+            StoppedError: Once a cancel or kill has reached the scope, or one
+                it is nested in, its own or one through the tree; or the owner
+                of either has ended with no task left in it.
             TypeError: As the spawner's; and for a task to run in another
                 process, or any in a scope made in a task of another process's
                 scope, if the task_type is not defined at module level. One
@@ -301,27 +302,25 @@ class Scope(Branch, Generic[T]):
                 task = spawn(name)
             with self._lock:
                 self._live[task.id] = task
-        # Dropped once marked ended, not as it ends: a close in between still
-        # joins it. At once, if it has ended already
+        # Dropped once marked ended, not as it ends: a join in between still
+        # waits for it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        # A stop meanwhile. Once it is in the tree: a cancel that walks it
-        # later finds it there. One held running once the close has killed:
-        # no kill comes after
+        # A stop meanwhile. Once it is in _live and the tree: a cancel later
+        # finds it there. One held running once a kill has come: no kill
+        # comes after
         late = self._cancelled_with()
         if self._killed:
             task.kill()
-        elif self._closed:
-            task.cancel(math.inf)
+        elif self._cancelled:
+            task.cancel(self._timeout)
         elif late is not None:
             task.cancel(late)
         return task
 
     def _check_open(self) -> None:
-        """Refuse a spawn once the scope is closing, a cancel has reached it,
-        or its owner has ended and keeps it no more."""
-        if self._closed:
-            raise RuntimeError("the scope is closed: it takes no more tasks")
-        if self._node.cancelled is not None:
+        """Refuse a spawn once a cancel has reached the scope, or its owner
+        has ended and keeps it no more."""
+        if self._cancelled or self._node.cancelled is not None:
             raise StoppedError("the scope was cancelled: it takes no more tasks")
         if self._owners_cancel() is not None:
             raise StoppedError(
@@ -352,32 +351,72 @@ class Scope(Branch, Generic[T]):
         owner = self._owner_task()
         return owner is None or (owner.ended and owner.held_in is None)
 
-    @staticmethod
-    def _cancel(tasks: tuple[Task, ...]) -> None:
-        """Cancel *tasks*, latest first, with no deadline: close() has its own."""
-        # A pool launches its pending tasks in spawn order: each is cancelled
-        # before a running one frees its slot
-        for task in reversed(tasks):
-            task.cancel(math.inf)
+    def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
+        """Take no more tasks, and cancel every task still running as
+        Task.cancel(*timeout*) does: the scope is no level of its own. A task
+        held later is cancelled with the first cancel's timeout. Returns at
+        once: ``scope.cancel().join()``."""
+        with self._spawn_lock:  # a spawn under way has added its task by now
+            if not self._cancelled:
+                self._cancelled, self._timeout = True, timeout
+        # Through the tree: each task once, at its level, latest first
+        rt = self._runtime()
+        reached = set() if rt is None else rt._cancel_node(self._node, timeout)
+        for task in reversed(self.tasks):  # those the tree does not hold
+            if task.id not in reached:
+                task.cancel(timeout)
+        return self
 
-    def close(self, timeout: float | None = None) -> bool:
-        """Stop every task still running and wait up to *timeout* seconds for
-        each to end; True once all have. Waits as Task.join() does, so the
-        caller's own stop does not cut it short. A later spawn() is refused.
+    def kill(self) -> Self:
+        """Take no more tasks, and kill every task still running as
+        Task.kill() does; returns at once.
 
         Raises:
-            RuntimeError: Once every task is cancelled: from one of the
-                scope's own tasks, which cannot wait for itself; on an event
-                loop's thread while a task runs, where aclose() is for.
+            BaseException: An interrupt a task's end function raised, once
+                every task is killed.
         """
+        with self._spawn_lock:
+            self._cancelled = self._killed = True
+        steps: list[Callable[[], object]] = []
+        reached: set[int] = set()
+        rt = self._runtime()
+        if rt is not None:  # through the tree, as cancel()
+            killed = rt._killed_below_node(self._node)
+            steps = [functools.partial(rt._kill, t) for t in killed]
+            reached = {t.id for t in killed}
+        steps += [task.kill for task in self.tasks if task.id not in reached]
+        run_each(steps)
+        return self
+
+    def _runtime(self) -> _Runtime | None:
+        """The runtime whose tree holds the scope's tasks, once one has
+        spawned one; None for a spawner's own, which holds none there."""
+        rt = self._node.rt
+        return rt if isinstance(rt, _Runtime) else None
+
+    def alive(self) -> bool:
+        """True while a task of the scope still runs."""
+        return bool(self.tasks)
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for every task to end, those spawned
+        meanwhile too; True once all have. As Task.join(), the caller's own
+        stop does not cut it short.
+
+        Raises:
+            RuntimeError: From one of the scope's own tasks, which cannot wait
+                for itself; on an event loop's thread while a task runs, where
+                ajoin() is for.
+        """
+        check_valid(timeout)
         deadline = deadline_in(timeout)
-        tasks = self._close()
+        tasks = self._joinable()
         if tasks and timeout != 0 and asyncio._get_running_loop() is not None:
             raise RuntimeError(
-                "close() may block the event loop; await aclose(), or pass timeout=0"
+                "join() may block the event loop; await ajoin(), or pass timeout=0"
             )
         if tasks and timeout != 0:
-            check_off_io("Scope.close()")
+            check_off_io("Scope.join()")
         while tasks:
             if not all(task.join(time_left(deadline)) for task in tasks):
                 return False
@@ -386,17 +425,15 @@ class Scope(Branch, Generic[T]):
             tasks = self.tasks
         return True
 
-    async def aclose(self, timeout: float | None = None) -> bool:
-        """close(), on any event loop, which runs meanwhile. A cancel of the
-        caller, its stop, does not cut the wait short: it is raised once the
-        tasks have ended. A runtime task's kill ends the wait, kills the
-        tasks left and is raised at once.
+    async def ajoin(self, timeout: float | None = None) -> bool:
+        """join(), on any event loop, which runs meanwhile.
 
         Raises:
-            RuntimeError: From one of the scope's own tasks, once every task
-                is cancelled: it cannot wait for itself.
+            RuntimeError: From one of the scope's own tasks: it cannot wait
+                for itself.
         """
-        return await self._aclosed(timeout, kill_left=False)
+        check_valid(timeout)
+        return await self._joined(self._joinable(), deadline_in(timeout))
 
     def __enter__(self) -> Self:
         return self
@@ -407,8 +444,7 @@ class Scope(Branch, Generic[T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if not self.close(self._timeout):
-            self._kill_the_rest()
+        self.cancel().join()
 
     async def __aenter__(self) -> Self:
         return self
@@ -419,15 +455,18 @@ class Scope(Branch, Generic[T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        await self._aclosed(self._timeout, kill_left=True)
+        """cancel(), then ajoin() through every cancel of the caller, which is
+        raised once the tasks have ended; a runtime task's kill kills them and
+        is raised at once."""
+        tasks = self.cancel()._joinable()
+        if was_killed():  # before the exit began: no wait at all
+            self.kill()
+            raise asyncio.CancelledError
+        await self._through_stops(self._joined(tasks, None))
 
-    def _close(self) -> tuple[Task, ...]:
-        """Refuse spawns from now on and cancel every task; returns them.
-        RuntimeError from one of them: it cannot wait for itself."""
-        with self._spawn_lock:  # a spawn under way has added its task by now
-            self._closed = True
+    def _joinable(self) -> tuple[Task, ...]:
+        """The tasks to wait for; RuntimeError if the caller is one of them."""
         tasks = self.tasks
-        self._cancel(tasks)
         running = _running()
         own = None if running is None else running.task()
         for task in tasks:
@@ -435,26 +474,14 @@ class Scope(Branch, Generic[T]):
                 raise RuntimeError(f"task {task.id} cannot wait for itself")
         return tasks
 
-    async def _aclosed(self, timeout: float | None, *, kill_left: bool) -> bool:
-        """aclose(); with *kill_left*, kill what outlived *timeout*."""
-        deadline = deadline_in(timeout)
-        tasks = self._close()
-        if was_killed():  # before the close began: no wait at all
-            self._kill_the_rest()
-            raise asyncio.CancelledError
-        return await self._through_stops(self._joined(tasks, deadline, kill_left))
-
-    async def _joined(
-        self, tasks: tuple[Task, ...], deadline: float | None, kill_left: bool
-    ) -> bool:
-        """True once each of *tasks* has ended, False at *deadline*."""
-        ended = True
-        while tasks and ended:
-            ended = all([await task.ajoin(time_left(deadline)) for task in tasks])
-            tasks = self.tasks  # as in close()
-        if kill_left and not ended:
-            self._kill_the_rest()
-        return ended
+    async def _joined(self, tasks: tuple[Task, ...], deadline: float | None) -> bool:
+        """True once each of *tasks*, and each spawned meanwhile, has ended;
+        False at *deadline*."""
+        while tasks:
+            if not all([await task.ajoin(time_left(deadline)) for task in tasks]):
+                return False
+            tasks = self.tasks  # as in join()
+        return True
 
     async def _through_stops(self, joins: Coroutine[Any, Any, bool]) -> bool:
         """Await *joins* to its end through every cancel of the caller, then
@@ -470,30 +497,13 @@ class Scope(Branch, Generic[T]):
                 if running.cancelled():  # not the caller's: the loop is ending
                     raise
                 if was_killed():
-                    self._kill_the_rest()
+                    self.kill()
                     running.cancel()
                     raise
                 stop = cancel  # a stop: the tasks are cancelled already; wait on
         if stop is not None:
             raise stop
         return ended
-
-    def _kill_the_rest(self) -> None:
-        """Kill each task still running past the close; one lost by it, as a
-        thread is, has ended, and is dropped as any ended task. An interrupt
-        one's end function raises is raised once all are killed."""
-        self._killed = True  # before the tasks are read: one held later sees it
-        interrupt: BaseException | None = None
-        for task in self.tasks:
-            try:
-                task.kill()
-            except BaseException as e:
-                interrupt = interrupt or e
-        if interrupt is not None:
-            try:
-                raise interrupt
-            finally:
-                del interrupt  # its traceback holds this frame
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: drop it; neither blocks nor raises."""

@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import contextlib
 import faulthandler
+import math
 import multiprocessing
 import os
 import platform
@@ -472,8 +473,10 @@ class Pooled(_Stress):
             ended = all(
                 root.join(max(0.0, deadline - time.monotonic())) for root in roots
             )
-            if not scope.close(_DUE):  # a stuck round's tasks: stopped here
-                return f"{_STUCK}: the close, {layout}"
+            # A stuck round's tasks: stopped here; no deadline, which would
+            # kill what is stuck instead of showing it
+            if not scope.cancel(math.inf).join(_DUE):
+                return f"{_STUCK}: the scope's join, {layout}"
             if not ended:
                 return f"{_STUCK}: {layout}"
             if [root.wait(0) for root in roots] != [_pooled_size(s, 2) for s in seeds]:
@@ -657,7 +660,7 @@ class Shutdown(_Stress):
         with _running(lg) as rt:
             scope = Scope(rt) if rng.random() < 0.5 else None
             tasks = self._spawned(rt, scope or rt, rng, processes=n % 8 == 0)
-            if scope is not None and not scope.close(_DUE_PROCESSES):
+            if scope is not None and not scope.cancel(math.inf).join(_DUE_PROCESSES):
                 _show_stacks()
                 return _STUCK
             return self._shut_down(rt, tasks, rng.random() < 0.5)
@@ -862,10 +865,10 @@ class Cross(_Stress):
             args = (rng.getrandbits(32), done, ids, dies_after)
             child = scope.spawn(_spawns_across, *args, target=Target.ISOLATED)
             self._disturb(rng, how, scope, child)
-            # It waits for its tasks: the close stops none left alone
+            # It waits for its tasks: the cancel stops none left alone
             if not _all_end([child], _DUE_PROCESSES):
                 return _STUCK
-            if not scope.close(_DUE_PROCESSES):
+            if not scope.cancel(math.inf).join(_DUE_PROCESSES):
                 _show_stacks()
                 return _STUCK
             spawned = dict(_drained(ids))
@@ -890,7 +893,7 @@ class Cross(_Stress):
         elif how == "killed":
             child.kill()
         else:
-            scope.close(0)
+            scope.cancel(math.inf)
 
 
 # -- depends: readiness told across processes, dependents let go on it --------

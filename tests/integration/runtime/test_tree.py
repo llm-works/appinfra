@@ -73,7 +73,7 @@ def test_a_scope_on_the_runtime_holds_its_tasks_and_is_let_go(rt: Runtime) -> No
     assert list(scope._node.tasks) == [t.id for t in tasks]
     assert _walked(rt) == [t._t for t in tasks]
     release.set()
-    assert scope.close(DUE)
+    assert scope.cancel().join(DUE)
     assert rt._node.empty() and scope._node.held_by is None
 
 
@@ -112,7 +112,7 @@ def test_a_task_spawned_through_this_task_is_a_peer_in_its_scope(rt: Runtime) ->
     assert task._t.scopes is None
     _walked(rt)
     release.set()
-    assert scope.close(DUE)
+    assert scope.cancel().join(DUE)
 
 
 def test_a_scope_outlives_the_task_that_owns_it(rt: Runtime) -> None:
@@ -144,7 +144,7 @@ def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
     assert outer.task(task.id) is not None  # looked up there, as before
     assert _walked(rt) == [task._t]
     release.set()
-    assert outer.close(DUE)
+    assert outer.cancel().join(DUE)
     assert rt._node.empty()
 
 
@@ -158,7 +158,7 @@ def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
         assert not other._tasks and other._node.empty()  # Private
     assert list(scope._node.tasks) == [task.id]
     release.set()
-    assert scope.close(DUE)
+    assert scope.cancel().join(DUE)
 
 
 def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:

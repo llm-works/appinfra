@@ -172,7 +172,7 @@ class TestRemoved:
         assert ends.killed == [(30.0, 1)]
 
 
-def test_the_scope_closes_whatever_the_ordered_stop_raises(
+def test_the_scope_is_cancelled_whatever_the_ordered_stop_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def broken(self: Book) -> None:
@@ -184,11 +184,11 @@ def test_the_scope_closes_whatever_the_ordered_stop_raises(
     stop.set()  # the Services is stopping: the serve loop returns at once
     with pytest.raises(RuntimeError, match="stop order"):
         manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop, MagicMock())
-    scope.close.assert_called_once()
-    scope.__exit__.assert_called_once()  # its close kills what is left
+    scope.cancel.assert_called_once()
+    scope.__exit__.assert_called_once()  # it waits for what the cancel kills
 
 
-def test_the_scope_closes_whatever_the_end_of_restarts_raises(
+def test_the_scope_is_cancelled_whatever_the_end_of_restarts_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def broken(self: Book) -> None:
@@ -200,4 +200,4 @@ def test_the_scope_closes_whatever_the_end_of_restarts_raises(
     stop.set()
     with pytest.raises(RuntimeError, match="restarts"):
         manage(MagicMock(), Chan(None), Chan(None), scope, Config(), stop, MagicMock())
-    scope.close.assert_called_once()
+    scope.cancel.assert_called_once()
