@@ -639,8 +639,9 @@ class _Runtime:
         rt-io and the log relay a quarter of a second each, past *timeout*
         if need be. True once closed, or if never started. A later call
         returns at once, unless an interrupt cut the first short: it then
-        waits for the tasks still running, losing each kill_timeout past its
-        deadline.
+        waits for the tasks still running, one with a deadline lost
+        kill_timeout and a quarter of a second past it, one without
+        (cancel(math.inf)) until it ends of itself.
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.

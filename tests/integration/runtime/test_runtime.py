@@ -1890,11 +1890,12 @@ class TestInterrupted:
         assert rt.join(5.0)
         assert not t.alive()
 
+    @pytest.mark.parametrize("exit_kind", ["sync", "async"])
     def test_an_end_whose_cancel_was_interrupted_before_it_began_closes(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+        self, exit_kind: str, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """As Ctrl-C before the cancel asked for the end: the join still has
-        one to wait for."""
+        one to wait for, in the with exit and in the async with exit."""
         cancel = rt.cancel
         calls = iter([KeyboardInterrupt, None])
 
@@ -1908,7 +1909,10 @@ class TestInterrupted:
 
         def end() -> None:
             try:
-                rt._end()  # Private
+                if exit_kind == "sync":
+                    rt._end()  # Private
+                else:
+                    asyncio.run(rt._aend())  # Private
             except BaseException as e:
                 raised.append(e)
 
