@@ -56,6 +56,8 @@ class _Runtime:
 
     # The root's: its shutdown is logged at debug, a child's at trace
     _ROOT = False
+    # Set by a walk that found the tree and the tasks apart (_walk()); under the lock
+    _disagreed = False
 
     def __init__(self, lg: Logger, config: Config) -> None:
         """A runtime not yet running, configured by *config*."""
@@ -262,13 +264,23 @@ class _Runtime:
             raise RuntimeError("the scope belongs to another runtime")
 
     def _walk(self) -> list[_Task]:
-        """Every task in the tree, under the lock: each in the runtime's
-        tasks, and each of those in the tree once."""
+        """Every task in the tree, each once, under the lock, then any of the
+        runtime's tasks it misses: if the two disagree, _check_tree() raises
+        once the sweep is done."""
         walked = self._node.walk()
-        assert len(walked) == len(self._tasks) and all(
+        seen = set(walked)
+        if len(seen) == len(walked) == len(self._tasks) and all(
             self._tasks.get(t.id) is t for t in walked
-        ), "the tree and the runtime's tasks disagree"
-        return walked
+        ):
+            return walked
+        self._disagreed = True
+        once = list(dict.fromkeys(walked))  # in walk order, each once
+        return once + [t for t in self._tasks.values() if t not in seen]
+
+    def _check_tree(self) -> None:
+        """AssertionError if a walk found the tree and the runtime's tasks
+        disagree: a bug in keeping them, raised once a sweep is done."""
+        assert not self._disagreed, "the tree and the runtime's tasks disagreed"
 
     def _runs(self, t: Member) -> bool:
         """True while *t* is among the runtime's tasks; under the lock."""
@@ -404,6 +416,7 @@ class _Runtime:
                 raise interrupt
             finally:
                 del interrupt  # its traceback holds this frame
+        self._check_tree()
 
     async def aflush(self, timeout: float | None = None) -> None:
         """flush(), on any event loop, which runs meanwhile."""
@@ -532,6 +545,7 @@ class _Runtime:
                 raise interrupt
             finally:
                 del interrupt  # its traceback holds this frame
+        self._check_tree()
         self._raise_failure()
 
     async def ashutdown(self, timeout: float | None = None) -> None:

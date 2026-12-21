@@ -154,10 +154,63 @@ def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
         rt._node.tasks.clear()
     with pytest.raises(AssertionError, match="tree"):
         rt.flush(0)
-    with rt._lock:
+    with rt._lock:  # the tree as it was, so the fixture's shutdown passes
         rt._node.tasks[task.id] = task._t
+        rt._disagreed = False
     release.set()
     task.wait(DUE)
+
+
+def test_a_sweep_refuses_a_tree_that_reaches_a_task_twice(rt: Runtime) -> None:
+    release = threading.Event()
+    twice, missed = (rt.spawn(_hold_until, release) for _ in range(2))
+    other = Scope(rt)
+    with rt._lock:  # Private: the first in two nodes, the second in none
+        other._node.tasks[twice.id] = twice._t
+        rt._node.scopes[other] = None
+        del rt._node.tasks[missed.id]
+    with pytest.raises(AssertionError, match="tree"):
+        rt.flush(0)
+    with rt._lock:  # the tree as it was, so the fixture's shutdown passes
+        other._node.tasks.clear()
+        del rt._node.scopes[other]
+        rt._node.tasks[missed.id] = missed._t
+        rt._disagreed = False
+    release.set()
+    assert twice.join(DUE) and missed.join(DUE)
+
+
+def _until_stopped(told: list[bool]) -> None:
+    told.append(this_task().stop.wait(DUE))  # False: never told
+
+
+def _lose_from_tree(runtime: Runtime) -> None:
+    """Drift: the tree loses its tasks, the runtime's table keeps them."""
+    with runtime._lock:  # Private
+        runtime._node.tasks.clear()
+
+
+def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it() -> None:
+    runtime = Runtime(quiet_lg(), local_config())
+    runtime.start()
+    told: list[bool] = []
+    task = runtime.spawn(_until_stopped, told)
+    _lose_from_tree(runtime)
+    with pytest.raises(AssertionError, match="tree"):
+        runtime.shutdown(DUE)
+    assert task.join(DUE) and told == [True]
+
+
+def test_a_failure_stops_what_the_tree_misses() -> None:
+    runtime = Runtime(quiet_lg(), local_config())
+    runtime.start()
+    told: list[bool] = []
+    task = runtime.spawn(_until_stopped, told)
+    _lose_from_tree(runtime)
+    runtime._fail("rt-io", RuntimeError("died"))  # Private: a runtime thread died
+    assert task.join(DUE) and told == [True]
+    with pytest.raises(AssertionError, match="tree"):
+        runtime.shutdown(DUE)
 
 
 def test_shutdown_stops_every_task_the_tree_holds() -> None:

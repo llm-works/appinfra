@@ -127,11 +127,9 @@ class Scope(Branch, Generic[T]):
         return None if task is None else task()
 
     def _outer(self) -> Scope[Any] | None:
-        """Branch._outer(): the next scope _reached() reaches, if a Scope here."""
-        reached = self._reached()
-        next(reached)  # this one
-        outer, _ = next(reached, (None, False))
-        return outer if isinstance(outer, Scope) else None
+        """Branch._outer(): through any Pool or After in between."""
+        on, _ = _past_gates(self._on)
+        return on if isinstance(on, Scope) else None
 
     def _base(self) -> Spawner:
         """What spawns its tasks, under every scope it is nested in."""
@@ -165,13 +163,9 @@ class Scope(Branch, Generic[T]):
         types = True
         while True:
             yield scope, types
-            on: Spawner = scope._on
-            types = False
-            while isinstance(on, Gated | TaskContext):
-                types = types or isinstance(on, Gated)
-                if on._spawner is None:  # a TaskContext made by hand
-                    return
-                on = on._spawner
+            on, types = _past_gates(scope._on)
+            if on is None:
+                return
             if isinstance(on, _ChildRuntime | _InChildRuntime):
                 yield on._main_scope(), types
                 return
@@ -486,6 +480,19 @@ class Scope(Branch, Generic[T]):
             if not self._live and self._unwatch is not None:
                 self._unwatch()
                 self._unwatch = None
+
+
+def _past_gates(on: Spawner) -> tuple[Spawner | None, bool]:
+    """What *on* spawns through past any Pool, After or task context, and
+    whether a Pool or an After was passed; None past a TaskContext made by
+    hand."""
+    gated = False
+    while isinstance(on, Gated | TaskContext):
+        gated = gated or isinstance(on, Gated)
+        if on._spawner is None:  # a TaskContext made by hand
+            return None, gated
+        on = on._spawner
+    return on, gated
 
 
 def _check_one_parent(spawner: Spawner, owner: TaskContext | None) -> None:
