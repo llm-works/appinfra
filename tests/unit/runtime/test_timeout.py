@@ -54,8 +54,9 @@ def test_a_policy_is_plain_data() -> None:
 
 
 def test_a_cancel_argument_resolves_to_a_policy() -> None:
-    assert policy_of(None, 5.0) == Reduced(5.0)
-    assert policy_of(1.2, 5.0) == Reduced(1.2)
-    assert policy_of(math.inf, 5.0) == Reduced(math.inf)
+    default = Reduced(5.0)
+    assert policy_of(None, default) is default
+    assert policy_of(1.2, default) == Reduced(1.2)
+    assert policy_of(math.inf, default) == Reduced(math.inf)
     flat = Flat(2.0)
-    assert policy_of(flat, 5.0) is flat
+    assert policy_of(flat, default) is flat

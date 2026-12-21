@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 
@@ -22,6 +22,7 @@ from appinfra.runtime import (
     Task,
     this_task,
 )
+from appinfra.runtime.chan.io import Timer
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 
@@ -124,6 +125,31 @@ def test_the_earliest_deadline_holds(rt: Runtime) -> None:
         assert task.join(DUE) and task.lost
     finally:
         release.set()
+
+
+def test_cancels_with_one_timeout_arm_one_timer(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each a later deadline than the one armed: none wakes rt-io again."""
+    entered, release = threading.Event(), threading.Event()
+    tasks = [rt.spawn(stubborn, entered, release) for _ in range(20)]
+    io = rt._io  # Private
+    assert io is not None
+    armed: list[float] = []
+    call_at = io.call_at
+
+    def counted(at: float, fn: Callable[[], None]) -> Timer:
+        armed.append(at)
+        return call_at(at, fn)
+
+    monkeypatch.setattr(io, "call_at", counted)
+    try:
+        for task in tasks:
+            task.cancel(100.0)
+        assert len(armed) == 1
+    finally:
+        release.set()
+    assert all(task.join(DUE) for task in tasks)
 
 
 def test_a_kill_of_an_ended_owner_kills_its_tasks(rt: Runtime) -> None:

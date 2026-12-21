@@ -305,7 +305,9 @@ server.cancel(Flat(10.0))  # 10 s each
 ```
 
 A scope is no level: the tasks of a scope a task owns are one level down from it. A task given
-two deadlines keeps the earlier. `cancel()` returns at once; `t.cancel(t1).join(t2)` waits.
+two deadlines keeps the earlier. `cancel()` returns at once; `t.cancel(t1).join(t2)` waits. The
+runtime keeps each deadline, about 100 bytes, until it has passed, even once the task has ended: a
+long timeout over many short-lived tasks holds that much per cancel for as long.
 
 How a wait ends:
 

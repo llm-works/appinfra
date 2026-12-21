@@ -63,9 +63,13 @@ class Reduced(TimeoutPolicy):
         return dataclasses.replace(self, timeout=self.timeout * self.share)
 
 
-def policy_of(timeout: float | TimeoutPolicy | None, default: float) -> TimeoutPolicy:
-    """The policy a cancel() argument gives: Reduced of the seconds, or of
-    *default* for None; a policy as it is."""
+def policy_of(
+    timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
+) -> TimeoutPolicy:
+    """The policy a cancel() argument gives: *default* for None, Reduced of
+    the seconds, a policy as it is."""
+    if timeout is None:
+        return default
     if isinstance(timeout, TimeoutPolicy):
         return timeout
-    return Reduced(default if timeout is None else timeout)
+    return Reduced(timeout)
