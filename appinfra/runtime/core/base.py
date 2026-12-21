@@ -600,6 +600,8 @@ class _Runtime:
         if t.kind is TaskKind.THREAD:
             self._lose(t)
         else:  # once rt-io has stopped, join() loses it
+            with self._lock:  # its backstop (_ended_by()); no timer, no overrun
+                t.deadline = min(t.deadline, time.monotonic())
             lose = functools.partial(self._lose, t)
             self._unless_ended(t, self._config.kill_timeout, lose)
 
@@ -635,8 +637,10 @@ class _Runtime:
         a kill() or its failure, then for every task to end or be lost, and
         then close it. Closing gives the ends still on their way, the loop,
         rt-io and the log relay a quarter of a second each, past *timeout*
-        if need be. True once closed, or if never started; a later call
-        returns at once.
+        if need be. True once closed, or if never started. A later call
+        returns at once, unless an interrupt cut the first short: it then
+        waits for the tasks still running, losing each kill_timeout past its
+        deadline.
 
         Raises:
             RuntimeError: If called in a coroutine, on any event loop.
@@ -676,6 +680,7 @@ class _Runtime:
         try:
             self.cancel(timeout)
         except BaseException:
+            self.cancel(timeout)  # if cut short before it asked for the end
             with contextlib.suppress(RuntimeFailedError):
                 self.join()
             raise
@@ -686,6 +691,7 @@ class _Runtime:
         try:
             self.cancel()
         except BaseException:
+            self.cancel()  # if cut short before it asked for the end
             with contextlib.suppress(RuntimeFailedError):
                 await self.ajoin()
             raise

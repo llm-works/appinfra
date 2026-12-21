@@ -730,7 +730,8 @@ A runtime is stopped as a task or a scope is, on the same `Shutdown` protocol:
 - `rt.kill()` takes no more tasks, and kills every task as `Task.kill()` does; it returns at once.
 - `rt.join(timeout=None)` waits up to `timeout` for the runtime's end, `False` if it has not come:
   for a cancel, a kill or the runtime's failure, then for every task to end or be lost, and then
-  closes the runtime. A later call returns at once.
+  closes the runtime. A later call returns at once, unless an interrupt cut the first one short:
+  it then waits for the tasks still running, losing each `kill_timeout` past its deadline.
 
 A task still running at its deadline is killed, with a warning; a process task is sent SIGKILL. One
 its hard stop did not end is [lost](#the-task-handle), with a warning: a thread at once, any other

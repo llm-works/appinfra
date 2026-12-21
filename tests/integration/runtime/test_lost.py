@@ -171,7 +171,7 @@ class TestAThreadTaskLost:
         task.cancel(Reduced(DUE))
         sent = task._t.cancel_to_send()  # Private: what a crossing sends
         assert isinstance(sent, Reduced) and 0 < sent.timeout <= DUE
-        task.cancel(0).join(DUE)
+        assert task.cancel(0).join(DUE)
         assert (
             call(
                 "task overran its cancel",

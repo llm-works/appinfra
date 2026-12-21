@@ -94,6 +94,11 @@ _SHOWN = 1.0
 _STUCK = "stuck"
 _UNEXPECTED = "unexpected:"
 
+
+class _StuckError(Exception):
+    """A round's runtime has not ended after it: the round is stuck."""
+
+
 # A command's own options, which follow its name
 _OWN_OPTIONS = ("-n", "--rounds", "-s", "--seed")
 _WRONG = (_STUCK, _UNEXPECTED)
@@ -184,13 +189,16 @@ def _ended(task: Task) -> str:
 
 @contextlib.contextmanager
 def _running(lg: Logger) -> Iterator[Runtime]:
-    """A runtime for a round, cancelled and joined after it."""
+    """A runtime for a round, cancelled and joined after it; _StuckError, in place
+    of what the round returned, if it has not ended."""
     rt = Runtime(lg)
     rt.start()
     try:
         yield rt
     finally:
-        _end(rt, _DUE)
+        ended = _end(rt, _DUE)
+    if not ended:  # here only once the round returned: what it raised goes on
+        raise _StuckError
 
 
 def _end(rt: Runtime, timeout: float) -> bool:
@@ -272,6 +280,8 @@ class _Stress(Tool):
         """round(), and what it raised if it did."""
         try:
             return self.round(lg, rng, n)
+        except _StuckError:
+            return f"{_STUCK}: the runtime's end"
         except Exception as e:
             return f"{_UNEXPECTED} {e!r}"
 
