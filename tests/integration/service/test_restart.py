@@ -41,7 +41,7 @@ def lg() -> Logger:
 @pytest.fixture
 def services(lg: Logger) -> Iterator[Services]:
     with Runtime(lg, spawner=workers) as rt:
-        services = Services.start(rt, Config(target=Target.LOCAL, stop_timeout=DUE))
+        services = Services.start(rt, Config(target=Target.LOCAL))
         yield services
         assert services.cancel().join(DUE)
 

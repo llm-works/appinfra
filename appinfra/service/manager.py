@@ -23,7 +23,6 @@ from ..runtime import (
 from .book import Book, Respawn
 from .config import Config
 from .messages import Current, Forget, Message, Remove, Spawned, Started, Stopped
-from .stop import stop_all
 
 
 def manage(
@@ -35,17 +34,17 @@ def manage(
     stop: StopSignal,
     respawn: Respawn,
 ) -> None:
-    """Serve *inbox* and *ends* until *stop*, then stop the services."""
+    """Serve *inbox* and *ends* until *stop*, then until the services, which
+    the cancel reached with it, have ended: each after those depending on it."""
     book = Book(lg, scope, config.start_timeout, respawn)
     try:
         _serve(book, inbox, ends, stop)
+        book.stop_restarts()
+        _end(book, inbox, ends)
     finally:
-        inbox.close()  # a spawn from now on is refused
-        try:
-            stop_all(book, ends, scope, config.stop_timeout)
-        finally:
-            _drain(inbox)
-            book.closed()
+        inbox.close()
+        _drain(inbox)
+        book.closed()
 
 
 def _serve(
@@ -65,6 +64,16 @@ def _serve(
             continue
         except StoppedError:
             return
+        if stop.is_set():  # set before any service's: one stopped by it waits
+            book.stop_restarts()
+        _take(book, value, inbox, time.monotonic())
+
+
+def _end(book: Book, inbox: Chan[Message], ends: Chan[TaskDone]) -> None:
+    """Take messages and ends until every run taken has ended."""
+    cases = (ChanRecv(inbox), ChanRecv(ends))
+    while book.running():
+        _, value = select(*cases)
         _take(book, value, inbox, time.monotonic())
 
 
@@ -95,7 +104,7 @@ def _take_message(book: Book, msg: Message, now: float) -> None:
     elif isinstance(msg, Forget):
         book.forget(msg)
     elif isinstance(msg, Remove):
-        book.remove(msg, now)
+        book.remove(msg)
     elif isinstance(msg, Stopped):
         book.stopped(msg)
     else:
@@ -112,3 +121,5 @@ def _drain(inbox: Chan[Message]) -> None:
             return
         if isinstance(msg, Current | Remove):
             msg.reply.answer(None)
+        elif isinstance(msg, Stopped) and msg.reply is not None:
+            msg.reply.answer(None)  # it finalizes at once

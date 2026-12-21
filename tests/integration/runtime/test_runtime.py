@@ -2132,7 +2132,8 @@ class TestTheRuntimesShutdown:
         """The runtime is no level: a task spawned on it is its top."""
         t = rt.spawn(_waits_for_stop)
         assert rt.cancel(Reduced(30.0)).join(5.0)
-        assert t._t.cancelled == Reduced(30.0)  # Private
+        kill = rt._config.kill_timeout  # Private
+        assert t._t.cancelled == Reduced(30.0, kill_timeout=kill)  # Private
 
     def test_a_join_given_no_cancel_waits_for_one(self, rt: Runtime) -> None:
         rt.spawn(_waits_for_stop)

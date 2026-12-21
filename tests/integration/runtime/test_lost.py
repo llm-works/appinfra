@@ -587,6 +587,15 @@ class TestAnAsyncTaskLost:
         assert task.lost and scope.tasks == ()
 
 
+def test_one_killed_has_its_cancels_kill_timeout_to_end(swallows: Swallows) -> None:
+    """Not the config's, which would hold the join past DUE."""
+    with Runtime(MagicMock(), local_config(kill_timeout=10 * DUE)) as rt:
+        task = rt.spawn(swallows.run)
+        assert swallows.entered.wait(DUE)
+        assert task.cancel(Flat(0.0, kill_timeout=0.0)).join(DUE)
+        assert task.lost
+
+
 class TestATaskItsHardStopEnded:
     def test_it_is_not_lost(self, rt: Runtime) -> None:
         """The settle time passes for none that ended within it."""

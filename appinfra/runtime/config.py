@@ -65,14 +65,18 @@ class Config:
         stop_timeout: Seconds a task has to end after a cancel() given no
             timeout, before it is killed: a Task's, a Scope's or the
             runtime's.
+        stop_share: What a cancel given seconds, or none, gives each level
+            down of its timeout, in (0, 1]: Reduced's share.
         kill_timeout: Seconds a task has to end after its hard stop, before
-            it is lost; a task on a thread is lost at once.
+            it is lost, unless its cancel's policy gives its own; a task on a
+            thread is lost at once.
         default_target: Where spawn() puts a task given no target, in every
             process of the runtime; SCHED needs the runtime's spawner.
     """
 
     process: ProcessConfig = field(default_factory=ProcessConfig)
     stop_timeout: float = 5.0
+    stop_share: float = 0.7
     kill_timeout: float = 1.0
     default_target: Target = Target.LOCAL
 
@@ -80,6 +84,10 @@ class Config:
         """Validate the fields; ValueError if one is invalid, TypeError for a
         default_target that is not a Target."""
         _check_positive("stop_timeout", self.stop_timeout)
+        share = self.stop_share
+        numeric = isinstance(share, int | float) and not isinstance(share, bool)
+        if not numeric or not 0 < share <= 1:
+            raise ValueError(f"stop_share must be in (0, 1], not {share!r}")
         if isinstance(self.kill_timeout, bool) or not 0 <= self.kill_timeout < math.inf:
             raise ValueError(
                 "kill_timeout must be a finite number of seconds, 0 or more, "
@@ -94,7 +102,8 @@ class Config:
         """The config a section gives, a key left out keeping its default.
 
         A timeout is seconds, or a duration string such as "500ms" or "1m30s";
-        default_target is a Target's value: local, sched or isolated.
+        stop_share is a number; default_target is a Target's value: local,
+        sched or isolated.
 
         Raises:
             ValueError: If a key is unknown, or a value invalid.
@@ -107,6 +116,8 @@ class Config:
             for name in ("stop_timeout", "kill_timeout")
             if name in section
         }
+        if "stop_share" in section:
+            given["stop_share"] = section["stop_share"]
         if "default_target" in section:
             given["default_target"] = _target(section["default_target"])
         return cls(process=ProcessConfig(**process), **given)

@@ -35,11 +35,13 @@ from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
+# The config's kill_timeout: what a cancel given none of its own carries
+KILL = 1.0
 
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    runtime = Runtime(quiet_lg(), local_config(stop_timeout=3.0))
+    runtime = Runtime(quiet_lg(), local_config(stop_timeout=3.0, kill_timeout=KILL))
     runtime.start()
     yield runtime
     runtime.cancel().join()
@@ -83,26 +85,43 @@ def test_each_level_down_gets_its_share(rt: Runtime) -> None:
     assert all(ended_on_its_stop(task) for task in tasks)
     given = [task._t.cancelled for task in tasks]  # Private
     assert [type(p) for p in given] == [Reduced, Reduced, Reduced]
+    # A level's timeout and kill_timeout together are 0.7 of its owner's
+    # timeout, split 10:1 as the owner's are: 7/11 of each
+    step = 0.7 * 10.0 / (10.0 + KILL)
     timeouts = [p.timeout for p in given if p is not None]
-    assert timeouts == pytest.approx([10.0, 7.0, 4.9])
+    assert timeouts == pytest.approx([10.0, 10.0 * step, 10.0 * step**2])
+    kills = [p.kill_timeout for p in given if p is not None]
+    assert kills == pytest.approx([KILL, KILL * step, KILL * step**2])
     deadlines = [task._t.deadline for task in tasks]  # Private
-    assert deadlines[0] - deadlines[1] == pytest.approx(3.0)
-    assert deadlines[0] - deadlines[2] == pytest.approx(5.1)
+    assert deadlines[0] - deadlines[1] == pytest.approx(10.0 * (1 - step))
+    assert deadlines[0] - deadlines[2] == pytest.approx(10.0 * (1 - step**2))
 
 
 def test_a_flat_policy_gives_every_level_the_same(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
     tasks[0].cancel(Flat(2.0))
     assert all(ended_on_its_stop(task) for task in tasks)
-    assert {task._t.cancelled for task in tasks} == {Flat(2.0)}  # Private
+    flat = Flat(2.0, kill_timeout=KILL)
+    assert {task._t.cancelled for task in tasks} == {flat}  # Private
 
 
 def test_seconds_and_none_are_reduced(rt: Runtime) -> None:
     given, default = a_chain(rt, 1)[0], a_chain(rt, 1)[0]
     given.cancel(2.0)
     default.cancel()
-    assert given._t.cancelled == Reduced(2.0)  # Private
-    assert default._t.cancelled == Reduced(3.0)  # the config's stop_timeout
+    assert given._t.cancelled == Reduced(2.0, kill_timeout=KILL)  # Private
+    # The config's stop_timeout; either way with its kill_timeout
+    assert default._t.cancelled == Reduced(3.0, kill_timeout=KILL)
+
+
+def test_seconds_and_none_take_the_configs_share() -> None:
+    config = local_config(stop_timeout=3.0, stop_share=0.5, kill_timeout=KILL)
+    with Runtime(quiet_lg(), config) as rt:
+        given, default = a_chain(rt, 1)[0], a_chain(rt, 1)[0]
+        given.cancel(2.0)
+        default.cancel()
+        assert given._t.cancelled == Reduced(2.0, 0.5, kill_timeout=KILL)  # Private
+        assert default._t.cancelled == Reduced(3.0, 0.5, kill_timeout=KILL)
 
 
 def test_one_still_running_at_its_deadline_is_killed(rt: Runtime) -> None:
@@ -136,7 +155,8 @@ def test_the_earliest_deadline_holds(rt: Runtime) -> None:
         first = task._t.deadline  # Private
         task.cancel(1000.0)
         assert task._t.deadline == first
-        assert task._t.cancelled == Reduced(100.0)  # the first kept
+        # The first kept
+        assert task._t.cancelled == Reduced(100.0, kill_timeout=KILL)
         task.cancel(0)
         assert task.join(DUE) and task.lost
     finally:
@@ -344,8 +364,9 @@ def test_a_scopes_cancel_gives_its_tasks_the_timeout_itself(rt: Runtime) -> None
     owned = spawned.recv(DUE)
     assert scope.alive()
     assert scope.cancel(Reduced(10.0)).join(DUE)
-    assert first._t.cancelled == Reduced(10.0)  # Private
-    assert owned._t.cancelled == Reduced(7.0)  # Private
+    given = Reduced(10.0, kill_timeout=KILL)
+    assert first._t.cancelled == given  # Private
+    assert owned._t.cancelled == given.next()  # Private
     assert not scope.alive()
 
 
@@ -358,7 +379,7 @@ def test_a_task_held_after_a_scopes_cancel_gets_its_timeout(rt: Runtime) -> None
 
     late = scope._hold(running, None, running=True)  # Private: held running
     assert ended_on_its_stop(late)
-    assert late._t.cancelled == Flat(2.0)  # Private
+    assert late._t.cancelled == Flat(2.0, kill_timeout=KILL)  # Private
 
 
 def test_leaving_the_block_keeps_a_cancel_given_in_it(

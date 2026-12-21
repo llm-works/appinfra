@@ -16,8 +16,9 @@ order, watched until ready, and stopped in reverse order within a time bound.
   ready within the start timeout is stopped
 - **Dependencies**: a service names the services it needs in `depends_on`; it starts once each
   of them is ready and is stopped before them
-- **A bounded stop**: `Services.cancel()` stops every service, dependents first, and kills one
-  that has not ended once its share of the stop timeout has passed
+- **An ordered, bounded stop**: `Services.cancel()`, or a stop of the runtime, stops every
+  service; each finalizes after the services depending on it, and the runtime kills one that has
+  not ended within the cancel's timeout
 - **Where services run**: in a worker of a `Scheduler` by default, in the caller's process with
   `Target.LOCAL`, or in a process of its own with `Target.ISOLATED`
 - **Restarts**: a service spawned with a `RestartPolicy` runs again after its run ends
@@ -74,7 +75,9 @@ with Runtime(lg) as rt:
 ## Services
 
 `Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
-and returns it: a `Services`, which is a `Task`. The manager runs in the caller's process; its
+and returns it once it runs: a `Services`, which is a `Task`. It waits for the task to start, so
+it is not for an event loop's thread, and raises `RuntimeError` if the task ended before it ran.
+The manager runs in the caller's process; its
 services run where `spawn()` or `config.target` says (see
 [Where services run](#where-services-run)). A `Pool` as the spawner gives the manager one of its
 slots while it runs, so a pool of N runs at most N-1 services.
@@ -86,11 +89,11 @@ takes a factory, a function that makes one (see [Restarts](#restarts)). It raise
 once the `Services` has stopped.
 
 `services.remove(name, timeout=None)` ends one service for good: its run is cancelled, or the
-restart due dropped, and it is not restarted. A run not ended within `timeout` seconds
-(`config.stop_timeout` if `None`; 0 kills it at once) is killed, as in a stop of the `Services`.
-It returns the run's task, to join, or `None`; the name is free once that run has ended. The
-services depending on it are not stopped. `ValueError` if `timeout` is negative or above
-`threading.TIMEOUT_MAX`, the longest wait a thread can block for.
+restart due dropped, and it is not restarted. The run is cancelled as `Task.cancel(timeout)` does:
+one not ended within `timeout` seconds is killed by the runtime (its `stop_timeout` if `None`; 0
+kills it at once). It returns the run's task, to join, or `None`; the name is free once that run
+has ended. The services depending on it are not stopped. `ValueError` if `timeout` is negative
+or not a number.
 
 `services.cancel()` stops every service (see [Stopping](#stopping)); `join()` or `wait()` then
 waits for the manager.
@@ -188,35 +191,35 @@ service's task has ended and no restart of it is due.
 
 A service's own `task.cancel()` stops it alone, at once, whatever depends on it.
 
-`services.cancel()` stops them all, within `config.stop_timeout` seconds, in reverse dependency
-order: a service is told to stop once every service depending on it has ended, and is killed if it
-has not ended once its share of the time left has passed. The share is an equal split of the time
-left among the levels of services it depends on, itself included: 1/(h+1) of it, with h the
-longest chain of services below it. One that depends on none gets all that is left. A kill counts
-as its end, and the stop goes on; no service waits past its share.
+The services run in a scope the `Services` task owns. `services.cancel(timeout)` stops them all,
+and so does a stop of the runtime the `Services` is on: the cancel reaches the `Services` and its
+services as it reaches any task and the scope it owns (see the runtime's
+[Stopping](runtime.md#stopping)). Every service is told to stop at once. They end in reverse
+dependency order: a service whose `run()` has ended calls `finalize()` only once every service
+depending on it has ended.
 
 ```
-stop_timeout 30 s; web depends on api, api on db
+web depends on api, api on db; all three are told to stop at once
 
-web: told at once      share 30/3 = 10 s
-api: told as web ends  share 1/2 of what is left
-db:  told as api ends  share all that is left
+web: finalizes as its run() ends
+api: finalizes once web has ended
+db:  finalizes once api has ended
 ```
 
-A service removed before the stop is not held for those depending on it: it is killed at the end
-of its share or at its removal's timeout, whichever comes first.
+The cancel's timeout bounds the stop, and the runtime does the kills: the services have what a
+task's scope gets of the timeout (its policy's `next()`), and the `Services` task the rest. A
+service killed counts as ended, and those it depended on go on.
 
-A kill is `Task.kill()` (see the runtime's [Stopping](runtime.md#stopping)): a service on a
-thread that ignores its stop cannot be ended, and its task is lost the runtime's `kill_timeout`
-after the kill, with a warning. Within the
-stop timeout, the manager also stops what is left: a spawn it had not taken yet, and tasks the
-services spawned through `this_task()`.
+A kill is `Task.kill()`: a service on a thread that ignores its stop cannot be ended, and its
+task is lost the runtime's `kill_timeout` after the kill, with a warning. The cancel reaches what
+else is in the scope too: a spawn the manager had not taken yet, and tasks the services spawned
+through `this_task()`.
 
 ## Tasks a service spawns
 
 A task that a service's `run()` spawns through `this_task()` is a sibling of the service, not a
-child: it runs on when the service stops, and is stopped as the `Services` closes, after its
-services. A task that must end with the service runs in a `Scope` opened in `run()`:
+child: it runs on when the service stops, and is stopped with the `Services`, as its services
+are. A task that must end with the service runs in a `Scope` opened in `run()`:
 
 ```python
 from appinfra.log import Logger
@@ -354,11 +357,10 @@ Services already running are left as they are.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `start_timeout` | `30.0` | seconds a service has to be ready (see [Readiness](#readiness)) |
-| `stop_timeout` | `30.0` | seconds a stop of the `Services` takes at most (see [Stopping](#stopping)), and a `remove()` by default |
 | `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
 
-Both timeouts must be above 0 and at most `threading.TIMEOUT_MAX`, or `Config()` raises
-`ValueError`.
+`start_timeout` must be above 0 and at most `threading.TIMEOUT_MAX`, or `Config()` raises
+`ValueError`. A stop has no timeout of its own: it is the cancel's (see [Stopping](#stopping)).
 
 ## Errors
 

@@ -69,9 +69,12 @@ class Ready:
 
 @dataclass(frozen=True)
 class Stopped:
-    """The run of task *task_id* ended with its stop set: never restarted."""
+    """The run of task *task_id* ended with its stop set: never restarted.
+    *reply*, if any, is answered once the services depending on it have
+    ended: it finalizes then."""
 
     task_id: int
+    reply: ChanReply[None] | None = None
 
 
 @dataclass(frozen=True)
@@ -85,11 +88,11 @@ class Current:
 
 @dataclass(frozen=True)
 class Remove:
-    """Ends service *name* for good, its run killed past *timeout* seconds;
-    answered with the run cancelled, if any."""
+    """Ends service *name* for good, its run cancelled as
+    Task.cancel(*timeout*) does; answered with the run cancelled, if any."""
 
     name: str
-    timeout: float
+    timeout: float | None
     reply: ChanReply[Task | None]
 
 

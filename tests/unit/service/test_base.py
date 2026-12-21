@@ -98,14 +98,11 @@ class TestConfig:
             with pytest.raises(ValueError, match="start_timeout"):
                 Config(start_timeout=bad)
 
-    @pytest.mark.parametrize("field", ["start_timeout", "stop_timeout"])
     @pytest.mark.parametrize("bad", [math.inf, math.nan, 1e10])
-    def test_a_timeout_must_be_at_most_the_longest_wait(
-        self, field: str, bad: float
-    ) -> None:
+    def test_a_start_timeout_must_be_at_most_the_longest_wait(self, bad: float) -> None:
         # A longer one would crash the manager's wait on it: OverflowError
-        with pytest.raises(ValueError, match=f"{field} must be > 0 and at most"):
-            Config(**{field: bad})
+        with pytest.raises(ValueError, match="start_timeout must be > 0 and at most"):
+            Config(start_timeout=bad)
 
     def test_the_default_start_timeout(self) -> None:
         assert Config().start_timeout == 30.0

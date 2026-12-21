@@ -15,15 +15,19 @@ from ..runtime import (
     After,
     Chan,
     ChanClosedError,
+    ChanRecv,
     ChanReply,
     Promise,
+    Reduced,
     Scope,
     Spawner,
     StoppedError,
     StopSignal,
     Target,
     Task,
+    TaskContext,
     TaskDone,
+    select,
     this_task,
 )
 from .base import Service
@@ -39,8 +43,9 @@ T = TypeVar("T")
 
 class Services(Task):
     """A set of services, and the task that supervises them: their starts in
-    dependency order, readiness, restarts and stop. cancel() stops every
-    service within Config.stop_timeout; then wait() returns.
+    dependency order, readiness, restarts and stop. The services run in a
+    scope of its own: cancel(), or a stop of the runtime, reaches them as it
+    does any task's, and each finalizes after the services depending on it.
 
     Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())
@@ -53,30 +58,39 @@ class Services(Task):
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]
     _target: Target
-    _stop_timeout: float  # a removal's, by default
     _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
     def start(cls, spawner: Spawner, config: Config) -> Services:
-        """Start the manager task on *spawner*, a Runtime as a rule."""
+        """Start the manager task on *spawner*, a Runtime as a rule; returns
+        once it runs.
+
+        Raises:
+            RuntimeError: If the task ended before it ran.
+        """
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
-        # The manager cancels it within the stop timeout
-        services = Scope(spawner, task_type=ServiceTask)
+        up: Chan[Scope[ServiceTask]] = Chan(None)
+        done: Chan[TaskDone] = Chan(None)
         thread: list[int] = []
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
+            spawner,
             inbox,
             ends,
-            services,
+            up,
             config,
             thread,
             name="services",
             target=Target.LOCAL,
+            done=done,
         )
+        # The services' scope is the manager's own: made by it as it starts
+        _, services = select(ChanRecv(up), ChanRecv(done))
+        if isinstance(services, TaskDone):
+            raise RuntimeError("the Services ended before it started")
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
         manager._services, manager._target = services, config.target
-        manager._stop_timeout = config.stop_timeout
         return manager
 
     def spawn(
@@ -106,17 +120,12 @@ class Services(Task):
         return task
 
     def remove(self, name: str, *, timeout: float | None = None) -> ServiceTask | None:
-        """End service *name* for good: its run cancelled, and killed if not
-        ended within *timeout* seconds, Config.stop_timeout by default; 0
-        kills it at once. The run, to join, or None."""
-        bound = self._stop_timeout if timeout is None else timeout
-        # NaN too; a longer one the manager cannot wait: OverflowError
-        if not 0 <= bound <= threading.TIMEOUT_MAX:
-            raise ValueError(
-                "timeout must be >= 0 and at most threading.TIMEOUT_MAX "
-                f"({threading.TIMEOUT_MAX}), got {timeout!r}"
-            )
-        return self._ask(name, lambda r: Remove(name, bound, r), None, None)
+        """End service *name* for good: its run cancelled as
+        Task.cancel(*timeout*) does, and never restarted. The run, to join,
+        or None."""
+        if timeout is not None:
+            Reduced(timeout)  # ValueError here, not in the manager
+        return self._ask(name, lambda r: Remove(name, timeout, r), None, None)
 
     def current(
         self,
@@ -244,22 +253,35 @@ def _left(deadline: float | None) -> float | None:
     return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
+def _own_scope(spawner: Spawner, me: TaskContext) -> Scope[ServiceTask]:
+    """The services' scope, owned by the manager *me*, on *spawner* as the
+    manager is: a Pool bounds them with it."""
+    try:
+        return Scope(spawner, owner=me, task_type=ServiceTask)
+    except ValueError:  # a Scope is their parent already: through the manager
+        return Scope(me, task_type=ServiceTask)
+
+
 def _manage(
+    spawner: Spawner,
     inbox: Chan[Message],
     ends: Chan[TaskDone],
-    services: Scope[ServiceTask],
+    up: Chan[Scope[ServiceTask]],
     config: Config,
     thread: list[int],
 ) -> None:
-    """The manager task's function."""
+    """The manager task's function: the services run in a scope of its own,
+    so a cancel that reaches it reaches them."""
     me = this_task()
     thread.append(threading.get_ident())
+    with _own_scope(spawner, me) as services:
+        up.send(services)
 
-    def respawn(launch: Launch) -> Spawned:
-        """Spawn the next run of *launch*'s service."""
-        return _launch(services, inbox, ends, launch)[1]
+        def respawn(launch: Launch) -> Spawned:
+            """Spawn the next run of *launch*'s service."""
+            return _launch(services, inbox, ends, launch)[1]
 
-    try:
-        manage(me.lg, inbox, ends, services, config, me.stop, respawn)
-    finally:
-        thread.clear()  # the id is another thread's once this one has ended
+        try:
+            manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+        finally:
+            thread.clear()  # the id is another thread's once this one has ended

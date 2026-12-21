@@ -14,6 +14,7 @@ import pytest
 from appinfra.log import Logger
 from appinfra.runtime import (
     Chan,
+    Pool,
     ProcessExitError,
     Runtime,
     Scheduler,
@@ -63,7 +64,7 @@ def rt(lg: Logger) -> Iterator[Runtime]:
 
 @pytest.fixture
 def services(rt: Runtime) -> Iterator[Services]:
-    services = Services.start(rt, Config(stop_timeout=DUE))
+    services = Services.start(rt, Config())
     yield services
     assert services.cancel().join(DUE)
 
@@ -115,7 +116,7 @@ def test_of_two_spawned_at_once_under_one_name_one_runs(
     rt: Runtime, lg: Logger, round: int
 ) -> None:
     # On threads, both join as fast as they can: the race is the subject
-    services = Services.start(rt, Config(stop_timeout=DUE, target=Target.LOCAL))
+    services = Services.start(rt, Config(target=Target.LOCAL))
     steps: Chan[str] = Chan(None)
     tasks = [services.spawn(Probe(lg, "svc", steps, park=True)) for _ in range(2)]
     outcomes = []
@@ -135,7 +136,7 @@ def test_a_stop_does_not_cut_a_local_async_finalize_short(
     rt: Runtime, lg: Logger
 ) -> None:
     # On the runtime's loop, a stop cancels the coroutine where it awaits
-    services = Services.start(rt, Config(stop_timeout=DUE, target=Target.LOCAL))
+    services = Services.start(rt, Config(target=Target.LOCAL))
     steps: Chan[str] = Chan(None)
     go: Chan[None] = Chan(None)
     task = services.spawn(SlowFinalize(lg, "svc", steps, go))
@@ -149,7 +150,7 @@ def test_a_stop_does_not_cut_a_local_async_finalize_short(
 
 def test_a_wait_on_a_service_queued_at_the_stop_ends(lg: Logger) -> None:
     with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(rt, Config(stop_timeout=DUE))
+        services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
         services.spawn(Probe(lg, "first", steps, park=True)).wait_ready(DUE)
         queued = services.spawn(Probe(lg, "queued", steps, park=True))
@@ -164,7 +165,7 @@ def test_a_sync_service_past_the_workers_slots_starts_as_one_frees(
 ) -> None:
     # One worker, one sync slot: the second waits for it, not refused
     with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(rt, Config(stop_timeout=DUE))
+        services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
         first = services.spawn(Tier(lg, "first", steps))
         first.wait_ready(DUE)
@@ -176,34 +177,35 @@ def test_a_sync_service_past_the_workers_slots_starts_as_one_frees(
         assert services.cancel().join(DUE)
 
 
-def test_a_service_ignoring_the_stop_is_killed_after_the_stop_timeout(
+def test_a_service_ignoring_the_stop_is_killed_after_the_cancels_timeout(
     lg: Logger,
 ) -> None:
-    # The stop timeout is the subject: a short one, the path expected to pass
-    # it. A worker's thread cannot be ended: the kill makes the task lost, at
-    # once with no kill_timeout
+    # The cancel's timeout is the subject: a short one, the path expected to
+    # pass it. A worker's thread cannot be ended: the kill makes the task
+    # lost, at once with no kill_timeout
     with Runtime(lg, RuntimeConfig(kill_timeout=0), spawner=workers) as rt:
-        services = Services.start(rt, Config(stop_timeout=0.2))
+        services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
         task = services.spawn(Stubborn(lg, "stubborn", steps))
         task.wait_ready(DUE)
         assert steps.recv(timeout=DUE) == "run"
-        assert services.cancel().join(DUE)
+        assert services.cancel(0.2).join(DUE)
         assert task.join(DUE) and task.lost
 
 
 @pytest.mark.parametrize(
     ("stop_timeout", "timeout"),
     [(0.2, None), (DUE, 0.2), (DUE, 0.0)],
-    ids=["config", "given", "at-once"],
+    ids=["runtime-default", "given", "at-once"],
 )
 def test_a_service_removed_ignoring_its_stop_is_killed_after_the_timeout(
     lg: Logger, stop_timeout: float, timeout: float | None
 ) -> None:
     # The timeout is the subject: a short one, the path expected to pass it.
     # The Services runs on: only the service removed is killed
-    with Runtime(lg, RuntimeConfig(kill_timeout=0), spawner=workers) as rt:
-        services = Services.start(rt, Config(stop_timeout=stop_timeout))
+    config = RuntimeConfig(kill_timeout=0, stop_timeout=stop_timeout)
+    with Runtime(lg, config, spawner=workers) as rt:
+        services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
         task = services.spawn(Stubborn(lg, "stubborn", steps))
         task.wait_ready(DUE)
@@ -214,11 +216,11 @@ def test_a_service_removed_ignoring_its_stop_is_killed_after_the_timeout(
         assert services.cancel().join(DUE)
 
 
-@pytest.mark.parametrize("timeout", [-1.0, float("nan"), float("inf"), 1e10])
+@pytest.mark.parametrize("timeout", [-1.0, float("nan")])
 def test_a_removal_timeout_out_of_range_is_refused(
     services: Services, timeout: float
 ) -> None:
-    with pytest.raises(ValueError, match="timeout must be >= 0 and at most"):
+    with pytest.raises(ValueError, match="a timeout must be a number of seconds"):
         services.remove("svc", timeout=timeout)
 
 
@@ -233,7 +235,7 @@ def test_one_not_ready_within_the_start_timeout_is_stopped(
     rt: Runtime, lg: Logger
 ) -> None:
     # The deadline is the subject: a short one, the path expected to pass it
-    services = Services.start(rt, Config(start_timeout=0.05, stop_timeout=DUE))
+    services = Services.start(rt, Config(start_timeout=0.05))
     steps: Chan[str] = Chan(None)
     hold: Chan[None] = Chan(None)
     probe = Probe(lg, "svc", steps, never_ready=True, park=True, hold=hold)
@@ -289,10 +291,23 @@ def test_a_service_is_awaited_ready_in_a_coroutine(
         asyncio.run(failed.await_ready())
 
 
+def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -> None:
+    with Runtime(lg) as rt:
+        services = Services.start(Pool(rt, 3), Config(target=Target.LOCAL))
+        steps: Chan[str] = Chan(None)
+        tasks = [services.spawn(Tier(lg, f"s{n}", steps)) for n in range(3)]
+        tasks[0].wait_ready(DUE)
+        tasks[1].wait_ready(DUE)
+        assert tasks[2].state is TaskState.PENDING  # the manager holds a slot
+        tasks[0].cancel()
+        tasks[2].wait_ready(DUE)
+        assert services.cancel().join(DUE)
+
+
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(
     rt: Runtime, lg: Logger
 ) -> None:
-    services = Services.start(rt, Config(stop_timeout=DUE))
+    services = Services.start(rt, Config())
     steps: Chan[str] = Chan(None)
     task = services.spawn(Probe(lg, "svc", steps, setup_waits=True))
     assert steps.recv(timeout=DUE) == "setup"

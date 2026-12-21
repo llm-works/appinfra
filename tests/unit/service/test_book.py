@@ -10,7 +10,7 @@ import gc
 from unittest.mock import MagicMock
 
 import appinfra.service
-from appinfra.runtime import Chan, TaskDone
+from appinfra.runtime import Chan, ChanReply, TaskDone
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -22,6 +22,7 @@ from appinfra.service.messages import (
     Message,
     Ready,
     Started,
+    Stopped,
     TimedOut,
 )
 from tests.helpers.book import FakeScope, Run, ready, spawn, told
@@ -474,7 +475,6 @@ class TestCycle:
     def test_a_cycle_through_a_run_whose_end_is_not_taken_is_refused(
         self, book: Book, scope: FakeScope
     ) -> None:
-        # The stop orders by every run the book holds, ended or not
         ready(book, 1, spawn(book, scope, 1, name="x"))
         ready(book, 2, spawn(book, scope, 2, name="d", depends_on=("x",)))
         ready(book, 3, spawn(book, scope, 3, name="a", depends_on=("d",)))
@@ -483,7 +483,6 @@ class TestCycle:
         x = spawn(book, scope, 4, name="x", depends_on=("a",))
         assert isinstance(x.refusal, DependencyCycleError)
         assert x.refusal.cycle == ["x", "a", "d", "x"]
-        book.stop_order()  # no CycleError
 
     def test_a_shared_dependency_is_no_cycle(
         self, book: Book, scope: FakeScope
@@ -494,32 +493,83 @@ class TestCycle:
         assert b.refusal is None and not b.go.is_settled()  # held, not refused
 
 
-class TestHeights:
-    def test_a_run_is_as_high_as_its_longest_path_down(
+def ending(book: Book, task_id: int) -> ChanReply[None]:
+    """The run of *task_id* left its run() on its stop: the reply it waits on."""
+    reply: ChanReply[None] = ChanReply()
+    book.stopped(Stopped(task_id, reply))
+    return reply
+
+
+def answered(reply: ChanReply[None]) -> bool:
+    try:
+        reply.wait(0)
+    except TimeoutError:
+        return False
+    return True
+
+
+class TestEnding:
+    def tiers(self, book: Book, scope: FakeScope) -> None:
+        """db (1), api (2) on db, web (3) on api and db: all ready."""
+        ready(book, 1, spawn(book, scope, 1, name="db"))
+        ready(book, 2, spawn(book, scope, 2, name="api", depends_on=("db",)))
+        ready(book, 3, spawn(book, scope, 3, name="web", depends_on=("api", "db")))
+
+    def test_while_the_services_run_one_stopped_finalizes_at_once(
         self, book: Book, scope: FakeScope
     ) -> None:
-        spawn(book, scope, 1, name="db")
+        self.tiers(book, scope)
+        assert answered(ending(book, 1))  # cancelled alone: those on it run on
+
+    def test_at_a_stop_each_finalizes_after_those_depending_on_it(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        self.tiers(book, scope)
+        book.stop_restarts()
+        db, api, web = ending(book, 1), ending(book, 2), ending(book, 3)
+        assert answered(web) and not answered(api) and not answered(db)
+        book.ended(scope.end(3))
+        assert answered(api) and not answered(db)
+        book.ended(scope.end(2))
+        assert answered(db)
+        book.ended(scope.end(1))
+        assert not book.running()
+
+    def test_one_asking_once_those_on_it_have_ended_finalizes_at_once(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        self.tiers(book, scope)
+        book.stop_restarts()
+        book.ended(scope.end(3))
+        book.ended(scope.end(2))
+        assert answered(ending(book, 1))
+
+    def test_one_held_at_the_stop_is_waited_for_until_its_end(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        spawn(book, scope, 1, name="db")  # never ready: api is held
         spawn(book, scope, 2, name="api", depends_on=("db",))
-        spawn(book, scope, 3, name="web", depends_on=("api", "db"))  # a diamond
-        spawn(book, scope, 4, name="alone")
-        assert book.heights() == {1: 0, 2: 1, 3: 2, 4: 0}
+        book.stop_restarts()
+        db = ending(book, 1)
+        assert not answered(db)
+        book.ended(scope.end(2))  # its gate stopped it
+        assert answered(db)
 
-    def test_a_chain_deeper_than_the_recursion_limit_is_measured(
+    def test_a_manager_closing_lets_those_waiting_finalize(
         self, book: Book, scope: FakeScope
     ) -> None:
-        # Spawned deepest first: the first run measured has the longest path
-        depth = 2_000
-        for level in reversed(range(depth)):
-            below = (f"s{level - 1}",) if level else ()
-            spawn(book, scope, level + 1, name=f"s{level}", depends_on=below)
-        heights = book.heights()
-        assert heights[1] == 0 and heights[depth] == depth - 1
+        self.tiers(book, scope)
+        book.stop_restarts()
+        db = ending(book, 1)
+        book.closed()
+        assert answered(db)
 
-    def test_a_dependency_not_spawned_adds_no_level(
+    def test_a_run_spawned_as_the_services_stop_is_not_taken(
         self, book: Book, scope: FakeScope
     ) -> None:
-        spawn(book, scope, 1, name="api", depends_on=("db",))
-        assert book.heights() == {1: 0}
+        book.stop_restarts()
+        spawn(book, scope, 1)
+        assert not book.running()
 
 
 def test_the_package_exports_its_api() -> None:

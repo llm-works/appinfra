@@ -40,7 +40,7 @@ def _until_stopped() -> None:
 def test_a_service_and_the_tasks_in_its_scope_are_in_the_tree() -> None:
     lg, held, running = quiet_lg(), list[Task](), threading.Event()
     with Runtime(lg) as rt:
-        services = Services.start(rt, Config(target=Target.LOCAL, stop_timeout=DUE))
+        services = Services.start(rt, Config(target=Target.LOCAL))
         service = services.spawn(_Owning(lg, held, running))
         assert running.wait(DUE)
         with rt._lock:  # Private

@@ -142,7 +142,7 @@ class ServiceUnits:
     def __init__(
         self, rt: Runtime, lg: Logger, make: Callable[[Logger, str], Service]
     ) -> None:
-        config = Config(target=Target.LOCAL, stop_timeout=DUE)
+        config = Config(target=Target.LOCAL)
         self._services, self._lg, self._make = Services.start(rt, config), lg, make
         self._names = (f"svc-{i}" for i in itertools.count())
         self._tasks: list[Task] = []

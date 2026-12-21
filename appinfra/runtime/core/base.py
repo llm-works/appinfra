@@ -445,8 +445,21 @@ class _Runtime:
 
     @functools.cached_property
     def _stop_policy(self) -> Reduced:
-        """What a cancel() without a timeout is given: Reduced(stop_timeout)."""
-        return Reduced(self._config.stop_timeout)
+        """What a cancel() without a timeout is given: the config's
+        stop_timeout, stop_share and kill_timeout, as Reduced."""
+        config = self._config
+        return Reduced(
+            config.stop_timeout,
+            share=config.stop_share,
+            kill_timeout=config.kill_timeout,
+        )
+
+    def _kill_timeout(self, t: _Task) -> float:
+        """Seconds *t* has to end after its hard stop: those of the cancel
+        whose deadline it has, else the config's."""
+        by = t.deadline_by
+        given = None if by is None else by[1].kill_timeout
+        return self._config.kill_timeout if given is None else given
 
     def _cancel_one(self, t: _Task, policy: TimeoutPolicy) -> bool:
         """_cancel_with() for a task that owns no scope, allocating nothing
@@ -594,8 +607,8 @@ class _Runtime:
         t.cancel()
 
     def _kill(self, t: _Task) -> None:
-        """Hard-stop *t*. One still running the config's
-        kill_timeout later is lost; a thread, which nothing ends, at once. One
+        """Hard-stop *t*. One still running its kill_timeout (_kill_timeout())
+        later is lost; a thread, which nothing ends, at once. One
         still pending is discarded, without waiting for a slot; one whose call
         has not begun ends as stopped."""
         if self._end_pending([t]):
@@ -609,7 +622,7 @@ class _Runtime:
             with self._lock:  # its backstop (_ended_by()); no timer, no overrun
                 t.deadline = min(t.deadline, time.monotonic())
             lose = functools.partial(self._lose, t)
-            self._unless_ended(t, self._config.kill_timeout, lose)
+            self._unless_ended(t, self._kill_timeout(t), lose)
 
     def _lose(self, t: _Task) -> None:
         """Declare *t*, still running after its hard stop, lost (Ending.lose())."""
@@ -782,7 +795,7 @@ class _Runtime:
         """Wait until *end_by* for *t*'s end. One still running STAGE_TIMEOUT
         after rt-io's timer would have lost it, its deadline and kill_timeout
         on, is lost here: that timer is gone, as on rt-io's death."""
-        backstop = t.deadline + self._config.kill_timeout + STAGE_TIMEOUT
+        backstop = t.deadline + self._kill_timeout(t) + STAGE_TIMEOUT
         if _joined(t, min(end_by, backstop), self._ends_within):
             return True
         if time.monotonic() < backstop:  # end_by came first
