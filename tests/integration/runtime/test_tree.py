@@ -6,12 +6,14 @@ walk of it reaches every task still running, whatever spawned it."""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Iterator
+from unittest import mock
 
 import pytest
 
-from appinfra.runtime import Pool, Runtime, Scope, Task, this_task
+from appinfra.runtime import Pool, Runtime, RuntimeFailedError, Scope, Task, this_task
 from appinfra.runtime.core.task import _Task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -26,6 +28,17 @@ def rt() -> Iterator[Runtime]:
     runtime.start()
     yield runtime
     runtime.shutdown()
+
+
+@pytest.fixture
+def drifting() -> Iterator[Runtime]:
+    """A runtime a test makes drift: shut down whatever the test left, the
+    drift it reports and a failure included."""
+    runtime = Runtime(quiet_lg(), local_config())
+    runtime.start()
+    yield runtime
+    with contextlib.suppress(AssertionError, RuntimeFailedError):
+        runtime.shutdown(DUE)
 
 
 def _walked(rt: Runtime) -> list[_Task]:
@@ -152,8 +165,12 @@ def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
     task = rt.spawn(_hold_until, release)
     with rt._lock:  # Private: the tree loses the task, the table keeps it
         rt._node.tasks.clear()
-    with pytest.raises(AssertionError, match="tree"):
+    with (
+        mock.patch.object(rt, "_lg") as lg,  # Private
+        pytest.raises(AssertionError, match="tree"),
+    ):
         rt.flush(0)
+    lg.error.assert_called_once_with("the tree and the runtime's tasks disagreed")
     with rt._lock:  # the tree as it was, so the fixture's shutdown passes
         rt._node.tasks[task.id] = task._t
         rt._disagreed = False
@@ -190,9 +207,10 @@ def _lose_from_tree(runtime: Runtime) -> None:
         runtime._node.tasks.clear()
 
 
-def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it() -> None:
-    runtime = Runtime(quiet_lg(), local_config())
-    runtime.start()
+def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it(
+    drifting: Runtime,
+) -> None:
+    runtime = drifting
     told: list[bool] = []
     task = runtime.spawn(_until_stopped, told)
     _lose_from_tree(runtime)
@@ -201,9 +219,8 @@ def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it() -> None:
     assert task.join(DUE) and told == [True]
 
 
-def test_a_failure_stops_what_the_tree_misses() -> None:
-    runtime = Runtime(quiet_lg(), local_config())
-    runtime.start()
+def test_a_failure_stops_what_the_tree_misses(drifting: Runtime) -> None:
+    runtime = drifting
     told: list[bool] = []
     task = runtime.spawn(_until_stopped, told)
     _lose_from_tree(runtime)

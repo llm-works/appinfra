@@ -56,7 +56,7 @@ class _Runtime:
 
     # The root's: its shutdown is logged at debug, a child's at trace
     _ROOT = False
-    # Set by a walk that found the tree and the tasks apart (_walk()); under the lock
+    # Set, under the lock, by a walk that found the tree and the tasks apart (_walk())
     _disagreed = False
 
     def __init__(self, lg: Logger, config: Config) -> None:
@@ -278,8 +278,10 @@ class _Runtime:
         return once + [t for t in self._tasks.values() if t not in seen]
 
     def _check_tree(self) -> None:
-        """AssertionError if a walk found the tree and the runtime's tasks
-        disagree: a bug in keeping them, raised once a sweep is done."""
+        """Log, then AssertionError, if a walk found the tree and the runtime's
+        tasks disagree: a bug in keeping them, raised once a sweep is done."""
+        if self._disagreed:  # logged off the lock, and under python -O too
+            self._lg.error("the tree and the runtime's tasks disagreed")
         assert not self._disagreed, "the tree and the runtime's tasks disagreed"
 
     def _runs(self, t: Member) -> bool:
