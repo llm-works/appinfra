@@ -21,6 +21,7 @@ from .chan.waiter import check_off_io, on_io
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.gate import ungated
 from .core.loop import was_killed
+from .core.node import Branch, Node
 from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     Spawner,
@@ -31,6 +32,7 @@ from .core.task import (
     TaskDone,
     _running,
     _spawned_as,
+    _Task,
 )
 from .errors import StoppedError
 from .gated import Gated
@@ -38,7 +40,7 @@ from .gated import Gated
 T = TypeVar("T", bound=Task, default=Task)
 
 
-class Scope(Generic[T]):
+class Scope(Branch, Generic[T]):
     """Tasks that do not outlive their owner: close(), or leaving its ``with``
     block, stops every task still running and waits for each to end.
 
@@ -73,8 +75,9 @@ class Scope(Generic[T]):
         ever if None, then kills what is left.
 
         Args:
-            owner: The task whose stop stops the tasks, as this_task(), if not
-                the one given as *spawner*.
+            owner: The task whose stop stops the tasks, as this_task(), for a
+                *spawner* that gives the scope no parent: not a Scope, nor
+                this_task() of another task, also through a Pool or an After.
             task_type: The class of its tasks, as spawn() and tasks give them:
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
@@ -85,7 +88,9 @@ class Scope(Generic[T]):
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
             TypeError: For a *task_type* that is not such a class.
+            ValueError: For an *owner* where *spawner* gives the parent.
         """
+        _check_one_parent(spawner, owner)
         self._task_type = _checked(task_type)
         self._sent: SentClass | None = None  # _in_scope()'s, once made
         # this_task(): what that task spawns through, its runtime or its scope;
@@ -96,8 +101,7 @@ class Scope(Generic[T]):
         if isinstance(spawner, TaskContext) and spawner._spawner is not None:
             self._on = spawner._spawner
             self._in_task = True
-        self._name = name
-        self._timeout = timeout
+        self._name, self._timeout = name, timeout
         # Held across a spawn, and taken as a close begins: no spawn straddles
         # a close, so the close sees every task. The spawner must not wait
         self._spawn_lock = threading.Lock()
@@ -114,6 +118,18 @@ class Scope(Generic[T]):
         # Ends the wait on the owner's stop; None while no task runs, so that
         # the owner does not keep a scope left open; under _lock
         self._unwatch: Callable[[], None] | None = None
+        # In the runtime's tree, kept by the runtime; _live is the lookup by id
+        self._node: Node[_Task] = Node(self)
+
+    def _owner_task(self) -> _Task | None:
+        """Branch._owner_task()."""
+        task = None if self._owner is None else self._owner._task
+        return None if task is None else task()
+
+    def _outer(self) -> Scope[Any] | None:
+        """Branch._outer(): through any Pool or After in between."""
+        on, _ = _past_gates(self._on)
+        return on if isinstance(on, Scope) else None
 
     def _base(self) -> Spawner:
         """What spawns its tasks, under every scope it is nested in."""
@@ -147,13 +163,9 @@ class Scope(Generic[T]):
         types = True
         while True:
             yield scope, types
-            on: Spawner = scope._on
-            types = False
-            while isinstance(on, Gated | TaskContext):
-                types = types or isinstance(on, Gated)
-                if on._spawner is None:  # a TaskContext made by hand
-                    return
-                on = on._spawner
+            on, types = _past_gates(scope._on)
+            if on is None:
+                return
             if isinstance(on, _ChildRuntime | _InChildRuntime):
                 yield on._main_scope(), types
                 return
@@ -468,6 +480,34 @@ class Scope(Generic[T]):
             if not self._live and self._unwatch is not None:
                 self._unwatch()
                 self._unwatch = None
+
+
+def _past_gates(on: Spawner) -> tuple[Spawner | None, bool]:
+    """What *on* spawns through past any Pool, After or task context, and
+    whether a Pool or an After was passed; None past a TaskContext made by
+    hand."""
+    gated = False
+    while isinstance(on, Gated | TaskContext):
+        gated = gated or isinstance(on, Gated)
+        if on._spawner is None:  # a TaskContext made by hand
+            return None, gated
+        on = on._spawner
+    return on, gated
+
+
+def _check_one_parent(spawner: Spawner, owner: TaskContext | None) -> None:
+    """Refuse an *owner* given where *spawner* gives the scope its parent: a
+    Scope it is nested in, or another task's this_task()."""
+    if owner is None:
+        return
+    on = spawner
+    while isinstance(on, Gated):
+        on = on._spawner
+    if isinstance(on, Scope) or (isinstance(on, TaskContext) and on is not owner):
+        raise ValueError(
+            "a scope on a Scope or on this_task() takes no other owner: "
+            "that is its parent already"
+        )
 
 
 def _checked(task_type: type[T]) -> type[T]:

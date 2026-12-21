@@ -38,6 +38,7 @@ from ..chan.waiter import Posted, StopLike
 from ..errors import StoppedError
 from . import calls
 from .gate import ungated
+from .node import Branch
 
 # TaskContext.call()'s result, and its function's arguments
 T = TypeVar("T")
@@ -117,6 +118,10 @@ class TaskContext:
         default=None, init=False, repr=False, compare=False
     )
     _post: Post | None = field(default=None, init=False, repr=False, compare=False)
+    # The task itself, weakly: for a Scope it owns; None in one made by hand
+    _task: weakref.ReferenceType[_Task] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def spawn(
         self,
@@ -736,6 +741,7 @@ class _Task(ABC):
         "on_accepted",
         "done_chan",
         "done_by",
+        "scopes",
         "__weakref__",  # its context's _Running holds it weakly
     )
 
@@ -807,10 +813,10 @@ class _Task(ABC):
         # its slot in what limits how many run, until then
         self.on_returned: list[Callable[[], None]] | None = None
         self.acceptance, self.on_accepted = self.accepted_at_spawn or None, None
-        # spawn()'s done Chan
-        self.done_chan: Chan[TaskDone] | None = None
+        self.done_chan: Chan[TaskDone] | None = None  # spawn()'s done Chan
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
+        self.scopes: dict[Branch, None] | None = None  # those it owns (node.py)
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""
@@ -881,6 +887,7 @@ class _Task(ABC):
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "_spawner", spawner)
         object.__setattr__(running.context, "_post", post)
+        object.__setattr__(running.context, "_task", weakref.ref(self))
 
     def known_as(self, task_id: int) -> None:
         """Make *task_id* the id this_task() gives in the task, not the one

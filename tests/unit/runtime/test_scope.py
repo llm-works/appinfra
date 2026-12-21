@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import After, Pool, Promise, Scheduler, Scope, Task
+from appinfra.runtime.core.child import _ChildRuntime
 
 
 class Job(Task):
@@ -177,3 +178,10 @@ class TestMadeClass:
         assert Scope(MagicMock(), task_type=Job)._in_scope().task_type.get() is Job
         with pytest.raises(TypeError, match="define it at module level"):
             Scope(MagicMock(), task_type=Local)._in_scope()
+
+
+def test_the_outer_scope_of_one_on_a_child_runtime_asks_that_runtime_nothing() -> None:
+    child = MagicMock(spec=_ChildRuntime)  # a stop of the runtime raises here
+    child._main_scope.side_effect = AssertionError("the main scope was asked for")
+    assert Scope(child)._outer() is None
+    assert Scope(Pool(Scope(MagicMock()), 2))._outer() is not None

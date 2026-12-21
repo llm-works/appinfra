@@ -31,6 +31,7 @@ from .ending import Ending
 from .gate import run_gates, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
+from .node import Branch, Member, Node, add, remove
 from .shutdown import STAGE_TIMEOUT, _unjoined
 from .task import Spawner, Target, Task, TaskDone, TaskKind, _Task
 from .thread import _ThreadTask
@@ -55,6 +56,8 @@ class _Runtime:
 
     # The root's: its shutdown is logged at debug, a child's at trace
     _ROOT = False
+    # Set, under the lock, by a walk that found the tree and the tasks apart (_walk())
+    _disagreed = False
 
     def __init__(self, lg: Logger, config: Config) -> None:
         """A runtime not yet running, configured by *config*."""
@@ -71,12 +74,12 @@ class _Runtime:
         # stop: a task spawned once it is set starts stopped
         self._root = StopSignal()
         self._lock = threading.Lock()  # guards everything below
-        # The tasks still running, for shutdown(); a task keeps its own outcome
+        # The tasks still running, by id; a task keeps its own outcome
         self._tasks: dict[int, _Task] = {}
+        self._node: Node[_Task] = Node(None)  # the same tasks as a tree
         # Those of them not yet launched: each waits for a gate (gate.py)
         self._pending: dict[int, _Task] = {}
-        # The root's block; a child's runtime is given its own
-        self._ids = TaskIds(0)
+        self._ids = TaskIds(0)  # the root's block; a child's runtime gets its own
         # _closing: spawns are refused, as shutdown() begins or the runtime
         # fails; _shutting: shutdown() has begun
         self._started_runtime = self._closing = self._shutting = False
@@ -193,6 +196,7 @@ class _Runtime:
         with self._lock:
             if not self._started_runtime or self._closing:
                 raise self._not_running()
+            self._claim(spawner)
             assert self._io is not None  # set as the runtime starts
             if task_id is None:
                 task_id = self._ids.take()
@@ -204,6 +208,7 @@ class _Runtime:
                 stop.set()
             t.done_chan = done
             self._tasks[task_id] = t
+            add(self._node, t, spawner, self._runs)
             # Under the lock, so shutdown() never finds a task here neither
             # launched nor pending
             if gates:
@@ -243,9 +248,45 @@ class _Runtime:
         try:
             t.launch()
         except BaseException:
-            del self._tasks[t.id]
+            self._drop(t)
             t.stop.set()
             raise
+
+    def _claim(self, spawner: Spawner) -> None:
+        """Bind a Scope *spawner* to this runtime, under the lock, before a
+        task is made: RuntimeError if it is another runtime's."""
+        if not isinstance(spawner, Branch):
+            return
+        node = spawner._node
+        if node.rt is None:
+            node.rt = self
+        elif node.rt is not self:
+            raise RuntimeError("the scope belongs to another runtime")
+
+    def _walk(self) -> list[_Task]:
+        """Every task in the tree, each once, under the lock, then any of the
+        runtime's tasks it misses: if the two disagree, _check_tree() raises
+        once the sweep is done."""
+        walked = self._node.walk()
+        seen = set(walked)
+        if len(seen) == len(walked) == len(self._tasks) and all(
+            self._tasks.get(t.id) is t for t in walked
+        ):
+            return walked
+        self._disagreed = True
+        once = list(dict.fromkeys(walked))  # in walk order, each once
+        return once + [t for t in self._tasks.values() if t not in seen]
+
+    def _check_tree(self) -> None:
+        """Log, then AssertionError, if a walk found the tree and the runtime's
+        tasks disagree: a bug in keeping them, raised once a sweep is done."""
+        if self._disagreed:  # logged off the lock, and under python -O too
+            self._lg.error("the tree and the runtime's tasks disagreed")
+        assert not self._disagreed, "the tree and the runtime's tasks disagreed"
+
+    def _runs(self, t: Member) -> bool:
+        """True while *t* is among the runtime's tasks; under the lock."""
+        return self._tasks.get(t.id) is t
 
     def _keep_pending(self, t: _Task) -> None:
         """Keep *t* pending, under the lock: placed once it is launched."""
@@ -345,7 +386,11 @@ class _Runtime:
     def _drop(self, t: _Task) -> bool:
         """Take *t* out of the runtime's tasks, under the lock; False if it
         was no longer there."""
-        return self._tasks.pop(t.id, None) is t
+        if self._tasks.pop(t.id, None) is not t:
+            return False
+        # Out of _tasks first: _runs() then says an owner it leaves has ended
+        remove(self._node, t, t.spawner(), self._runs)
+        return True
 
     # -- flush --------------------------------------------------------------
 
@@ -366,13 +411,14 @@ class _Runtime:
         if timeout < 0:
             raise ValueError(f"timeout must not be negative: {timeout}")
         with self._lock:
-            told = [t for t in self._tasks.values() if t.stop.is_set()]
+            told = [t for t in self._walk() if t.stop.is_set()]
         interrupt = self._flush(told, time.monotonic() + timeout)
         if interrupt is not None:
             try:
                 raise interrupt
             finally:
                 del interrupt  # its traceback holds this frame
+        self._check_tree()
 
     async def aflush(self, timeout: float | None = None) -> None:
         """flush(), on any event loop, which runs meanwhile."""
@@ -501,6 +547,7 @@ class _Runtime:
                 raise interrupt
             finally:
                 del interrupt  # its traceback holds this frame
+        self._check_tree()
         self._raise_failure()
 
     async def ashutdown(self, timeout: float | None = None) -> None:
@@ -520,7 +567,7 @@ class _Runtime:
             if not self._started_runtime or self._shutting:
                 return None
             self._shutting = self._closing = True
-            return list(self._tasks.values())
+            return self._walk()
 
     def _end_tasks(
         self, running: list[_Task], timeout: float, took: dict[str, float]
@@ -621,7 +668,7 @@ class _Runtime:
                 return
             self._failure = (thread, cause)
             # A shutdown() under way stops the tasks itself
-            running = [] if self._closing else list(self._tasks.values())
+            running = [] if self._closing else self._walk()
             self._closing = True
         threading.Thread(
             target=self._failing,
