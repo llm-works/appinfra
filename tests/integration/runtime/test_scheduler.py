@@ -1869,11 +1869,11 @@ class TestStop:
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
         try:
-            # timeout=0: the scope's exit cancels, then kills what still runs
-            with Scope(rt, timeout=0) as scope:
+            with Scope(rt) as scope:
                 sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=scope)
                 task = sched.spawn(held_deaf_to_its_stop, report, gate)
                 drain(report, 1)
+                scope.cancel(0)  # kills what still runs: leaving waits for it
             assert sched.join(DUE)
             assert not sched.lost
             with pytest.raises(StoppedError):
@@ -1931,7 +1931,7 @@ class TestStop:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=scope)
         assert scope.tasks == (sched,)  # the handle the scope holds is equal
         assert sched.spawn(pid).wait(DUE) != os.getpid()
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert not sched.alive()
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
@@ -1955,7 +1955,7 @@ class TestStop:
             )
 
     def test_a_scope_nested_in_one_of_its_runtime_takes_it(self, rt: Runtime) -> None:
-        with Scope(rt, timeout=DUE) as outer:
+        with Scope(rt) as outer:
             sched = Scheduler(rt, SchedulerPolicy(max_workers=1), scope=Scope(outer))
             assert sched.spawn(pid).wait(DUE) != os.getpid()
         assert not sched.alive()

@@ -702,7 +702,7 @@ class TestAsk:
     ) -> None:
         """What the child does next, on any link, comes after the main runtime
         holds the task: its asker may end in the main process at once."""
-        with Scope(rt, timeout=DUE) as scope:
+        with Scope(rt) as scope:
             t = scope.spawn(asks_left_by_spawns, target=Target.ISOLATED)
             assert t.wait(timeout=30.0) == (0, 0)
 

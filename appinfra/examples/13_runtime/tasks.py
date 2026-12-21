@@ -100,7 +100,7 @@ def error_group(lg: Logger, rt: Runtime) -> None:
         end = done.recv(timeout=5.0)
         if end.error is not None and first_error is None:
             first_error = end.error
-            group.close(timeout=0)  # the others see their stops and return
+            group.cancel()  # the others see their stops and return
         lg.info("ended", extra={"task": end.name, "failed": end.error is not None})
     lg.warning("group failed (expected)", extra={"error": str(first_error)})
 

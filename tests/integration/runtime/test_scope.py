@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Scope: tasks that end with their owner. close() stops those still running
-and waits for each; a failure stays with its task; ended tasks are dropped."""
+"""Scope: tasks stopped together. cancel() stops those still running and
+join() waits for each; a failure stays with its task; ended tasks are dropped."""
 
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.task import _Task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
@@ -120,45 +122,46 @@ def started(scope: Scope, n: int) -> list[Task]:
     return tasks
 
 
-class TestClose:
-    def test_close_stops_every_task_and_waits_for_each(self, rt: Runtime) -> None:
+class TestCancelJoin:
+    def test_cancel_join_stops_every_task_and_waits_for_each(self, rt: Runtime) -> None:
         scope = Scope(rt)
         tasks = started(scope, 3)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert [task.wait(0) for task in tasks] == [True, True, True]  # each stopped
 
-    def test_a_spawn_once_closed_is_refused(self, rt: Runtime) -> None:
+    def test_a_spawn_once_cancelled_is_refused(self, rt: Runtime) -> None:
         scope = Scope(rt)
-        scope.close()
-        with pytest.raises(RuntimeError, match="closed"):
+        scope.cancel()
+        with pytest.raises(StoppedError, match="scope was cancelled"):
             scope.spawn(fails)
 
-    def test_close_gives_up_at_its_timeout(self, rt: Runtime) -> None:
+    def test_join_gives_up_at_its_timeout(self, rt: Runtime) -> None:
         """A task deaf to its stop is still running: False, and listed."""
         scope = Scope(rt)
         entered, release = threading.Event(), threading.Event()
         task = scope.spawn(stubborn, entered, release)
         assert entered.wait(DUE)
-        assert not scope.close(0)
+        assert not scope.cancel().join(0)
         assert scope.tasks == (task,)
         release.set()
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert scope.tasks == ()
 
-    def test_leaving_the_with_block_closes(self, rt: Runtime) -> None:
+    def test_leaving_the_with_block_cancels_and_waits(self, rt: Runtime) -> None:
         with Scope(rt) as scope:
             tasks = started(scope, 2)
         assert not any(task.alive() for task in tasks)
 
-    def test_leaving_kills_what_ignores_its_stop_past_the_timeout(
+    def test_a_cancel_kills_what_ignores_its_stop_past_its_deadline(
         self, rt: Runtime
     ) -> None:
-        """A thread deaf to its stop is lost at the scope's timeout: the owner
-        goes on, and the scope keeps nothing."""
+        """A thread deaf to its stop is lost at the cancel's deadline: leaving
+        the block waits for that, and the scope keeps nothing."""
         entered, release = threading.Event(), threading.Event()
-        with Scope(rt, timeout=0) as scope:
+        with Scope(rt) as scope:
             task = scope.spawn(stubborn, entered, release)
             assert entered.wait(DUE)
+            scope.cancel(0)
         try:
             assert task.lost and not task.alive()
             assert scope.tasks == ()
@@ -170,9 +173,10 @@ class TestClose:
         """Held running, as a task a worker announces late is: its cancel
         alone would leave it running."""
         entered, release = threading.Event(), threading.Event()
-        with Scope(rt, timeout=0) as scope:
+        with Scope(rt) as scope:
             scope.spawn(stubborn, entered, release)
             assert entered.wait(DUE)
+            scope.kill()
 
         def running(name: str | None) -> Task:
             up = threading.Event()
@@ -186,13 +190,14 @@ class TestClose:
         finally:
             release.set()
 
-    def test_async_with_kills_what_ignores_its_stop(self, rt: Runtime) -> None:
+    def test_async_with_waits_for_what_its_cancel_kills(self, rt: Runtime) -> None:
         entered, release = threading.Event(), threading.Event()
 
         async def owner() -> Task:
-            async with Scope(rt, timeout=0) as scope:
+            async with Scope(rt) as scope:
                 task = scope.spawn(stubborn, entered, release)
                 await rt_wait(entered)
+                scope.cancel(0)
             assert scope.tasks == ()
             return task
 
@@ -203,37 +208,38 @@ class TestClose:
             release.set()
         assert task.join(DUE)
 
-    def test_close_on_the_loop_with_nothing_running_closes(self, rt: Runtime) -> None:
+    def test_join_on_the_loop_with_nothing_running_returns(self, rt: Runtime) -> None:
         """Nothing to wait for: the loop is no reason to refuse."""
         scope = Scope(rt)
         ended = scope.spawn(fails)
         assert ended.join(DUE)
 
         async def owner() -> bool:
-            return scope.close()
+            return scope.cancel().join()
 
         assert rt.spawn(owner).wait(DUE) is True
 
-    def test_close_on_the_loop_cancels_then_refuses(self, rt: Runtime) -> None:
-        """A task still running: refused, naming aclose(), once it is cancelled."""
+    def test_join_on_the_loop_is_refused(self, rt: Runtime) -> None:
+        """A task still running: refused, naming ajoin(); the cancel before it
+        has come."""
         scope = Scope(rt)
         entered, release = threading.Event(), threading.Event()
         task = scope.spawn(stopped_then_held, entered, release)
         assert entered.wait(DUE)
 
         async def owner() -> bool:
-            return scope.close()
+            return scope.cancel().join()
 
         try:
-            with pytest.raises(RuntimeError, match=r"close\(\) .* await aclose\(\)"):
+            with pytest.raises(RuntimeError, match=r"join\(\) .* await ajoin\(\)"):
                 rt.spawn(owner).wait(DUE)
         finally:
             release.set()
         assert task.wait(DUE) is True  # it saw its stop
 
-    def test_close_waits_once_the_owner_is_stopped(self, rt: Runtime) -> None:
-        """On this_task(), the owner's stop reaches the tasks; its close, after
-        that stop, still waits for them."""
+    def test_join_waits_once_the_owner_is_cancelled(self, rt: Runtime) -> None:
+        """On this_task(), the owner's cancel reaches the tasks; its join,
+        after that, still waits for them."""
         entered = threading.Event()
         seen: list[object] = []
 
@@ -241,15 +247,15 @@ class TestClose:
             scope = Scope(this_task())
             child = scope.spawn(parked, entered)
             this_task().stop.wait(DUE)
-            seen.extend([scope.close(DUE), child.wait(0)])
+            seen.extend([scope.cancel().join(DUE), child.wait(0)])
 
         task = rt.spawn(owner)
         assert entered.wait(DUE)
         assert task.cancel().join(DUE)
-        assert seen == [True, True]  # closed, and the child had seen its stop
+        assert seen == [True, True]  # joined, and the child had seen its stop
 
-    def test_aclose_on_the_loop(self, rt: Runtime) -> None:
-        """async with closes with aclose(), the loop running meanwhile."""
+    def test_async_with_on_the_loop(self, rt: Runtime) -> None:
+        """Leaving async with waits as ajoin(), the loop running meanwhile."""
         entered = threading.Event()
 
         async def owner() -> bool:
@@ -260,23 +266,25 @@ class TestClose:
 
         assert rt.spawn(owner).wait(DUE) is False
 
-    def test_aclose_cancelled_once_still_waits_then_raises(self, rt: Runtime) -> None:
-        """The owner's stop, a cancel, does not cut the close short: its tasks
+    def test_leaving_async_with_cancelled_once_still_waits_then_raises(
+        self, rt: Runtime
+    ) -> None:
+        """The owner's stop, a cancel, does not cut the exit short: its tasks
         are waited for, then the cancel is raised."""
         stopped, release = threading.Event(), threading.Event()
 
         async def owner() -> list[bool]:
             scope = Scope(rt)
             task = scope.spawn(held_once_stopped, stopped, release)
-            closing = asyncio.ensure_future(scope.aclose(DUE))
-            await rt_wait(stopped)  # aclose() has cancelled it, and waits
-            closing.cancel()
+            leaving = asyncio.ensure_future(leave(scope))
+            await rt_wait(stopped)  # the exit has cancelled it, and waits
+            leaving.cancel()
             for _ in range(3):  # Ample for the cancel to end it, were it cut short
                 await asyncio.sleep(0)
-            pending = not closing.done()
+            pending = not leaving.done()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await closing
+                await leaving
             return [pending, task.alive()]
 
         try:
@@ -284,23 +292,25 @@ class TestClose:
         finally:
             release.set()
 
-    def test_aclose_cancelled_again_and_again_still_waits(self, rt: Runtime) -> None:
-        """However often the owner is told to stop, its close waits for its
+    def test_leaving_async_with_cancelled_again_and_again_still_waits(
+        self, rt: Runtime
+    ) -> None:
+        """However often the owner is told to stop, its exit waits for its
         tasks: none is killed, and the cancel is raised once they have ended."""
         stopped, release = threading.Event(), threading.Event()
 
         async def owner() -> list[bool]:
             scope = Scope(rt)
             task = scope.spawn(held_once_stopped, stopped, release)
-            closing = asyncio.ensure_future(scope.aclose(DUE))
-            await rt_wait(stopped)  # aclose() has cancelled it, and waits
+            leaving = asyncio.ensure_future(leave(scope))
+            await rt_wait(stopped)  # the exit has cancelled it, and waits
             for _ in range(3):
-                closing.cancel()
+                leaving.cancel()
                 await asyncio.sleep(0)
-            pending = not closing.done()
+            pending = not leaving.done()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await closing
+                await leaving
             return [pending, task.lost, task.alive()]
 
         try:
@@ -308,16 +318,16 @@ class TestClose:
         finally:
             release.set()
 
-    def test_a_stop_then_a_kill_during_the_close_kills_what_is_left(
+    def test_a_stop_then_a_kill_during_the_exit_kills_what_is_left(
         self, rt: Runtime
     ) -> None:
-        """The owner's stop left the block and the close waits; its kill ends
+        """The owner's stop left the block and the exit waits; its kill ends
         the wait and kills the task still running."""
         stopped, release = threading.Event(), threading.Event()
         child, owner = in_async_with(rt, held_once_stopped, stopped, release)
         try:
             owner.cancel()
-            assert stopped.wait(DUE)  # only the close stops it: it has begun
+            assert stopped.wait(DUE)  # only the exit stops it: it has begun
             owner.kill()
             assert owner.join(DUE)
             assert child.lost
@@ -325,7 +335,7 @@ class TestClose:
             release.set()
 
     def test_a_kill_in_the_block_kills_with_no_wait(self, rt: Runtime) -> None:
-        """Killed before the close began: it kills at once."""
+        """Killed before the exit began: it kills at once."""
         entered, release = threading.Event(), threading.Event()
         child, owner = in_async_with(rt, stubborn, entered, release)
         try:
@@ -353,7 +363,7 @@ class TestClose:
 
         try:
             task = rt.spawn(owner)
-            assert stopped.wait(DUE)  # the close has begun
+            assert stopped.wait(DUE)  # the exit has begun
             task.cancel()
             # The loop runs callbacks in order: the owner has taken its stop
             # once a task spawned after it has run
@@ -364,7 +374,7 @@ class TestClose:
         assert task.join(DUE)
         assert not child.lost
 
-    def test_aclose_killed_with_no_cancel_before_kills_what_is_left(
+    def test_leaving_async_with_killed_with_no_cancel_before_kills_what_is_left(
         self, rt: Runtime
     ) -> None:
         """A kill is a kill as the first cancel the owner gets, too."""
@@ -372,30 +382,25 @@ class TestClose:
         scope = Scope(rt)
         child = scope.spawn(held_once_stopped, stopped, release)
 
-        async def owner() -> None:
-            await scope.aclose()
-
         try:
-            task = rt.spawn(owner)
-            assert stopped.wait(DUE)  # the close has begun
+            task = rt.spawn(leave, scope)
+            assert stopped.wait(DUE)  # the exit has begun
             task.kill()
             assert task.join(DUE)
             assert child.lost
         finally:
             release.set()
 
-    def test_aclose_from_one_of_its_tasks_is_refused_once_all_are_stopped(
-        self, rt: Runtime
-    ) -> None:
-        """A task cannot wait for itself: refused as close() refuses it, after
-        every task, its own too, is cancelled."""
+    def test_ajoin_from_one_of_its_tasks_is_refused(self, rt: Runtime) -> None:
+        """A task cannot wait for itself: refused as join() refuses it; the
+        cancel before it has reached every task, its own too."""
         scope = Scope(rt)
         (other,) = started(scope, 1)
 
-        async def closes_its_own_scope() -> bool:
-            return await scope.aclose()
+        async def joins_its_own_scope() -> bool:
+            return await scope.cancel().ajoin()
 
-        member = scope.spawn(closes_its_own_scope)
+        member = scope.spawn(joins_its_own_scope)
         with pytest.raises(RuntimeError, match="cannot wait for itself"):
             member.wait(DUE)
         assert other.wait(DUE) is True  # it saw its stop
@@ -405,7 +410,7 @@ class TestClose:
         entered: Chan[bool] = Chan(None)
         job = scope.spawn(parked_on, entered)
         assert entered.recv(DUE)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert not job.alive()
 
 
@@ -414,10 +419,16 @@ async def rt_wait(event: threading.Event) -> None:
     assert await asyncio.to_thread(event.wait, DUE)
 
 
+async def leave(scope: Scope) -> None:
+    """Enter *scope*'s ``async with`` and leave it at once."""
+    async with scope:
+        pass
+
+
 def in_async_with(rt: Runtime, fn: Any, *args: Any) -> tuple[Task, Task]:
     """A scope with one task running *fn*, and its owner waiting inside
     ``async with``; returns the task and the owner. The task is spawned from
-    here, on a scope with no owner: only the scope's close stops it."""
+    here, on a scope with no owner: only leaving the block stops it."""
     scope = Scope(rt)
     child = scope.spawn(fn, *args)
     inside = threading.Event()
@@ -483,15 +494,16 @@ def an_owner(on: Spawner) -> tuple[Task, TaskContext]:
 
 
 def cancels_seen(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """The ids of the tasks cancelled from now on, in order."""
+    """The ids of the tasks cancelled from now on, in order: as the runtime
+    cancels each, which a cancel through the tree reaches too."""
     seen: list[int] = []
-    cancel = Task.cancel
+    cancel = _Runtime._cancel
 
-    def recorded(task: Task) -> Task:
-        seen.append(task.id)
-        return cancel(task)
+    def recorded(rt: _Runtime, t: _Task) -> None:
+        seen.append(t.id)
+        cancel(rt, t)
 
-    monkeypatch.setattr(Task, "cancel", recorded)
+    monkeypatch.setattr(_Runtime, "_cancel", recorded)  # Private
     return seen
 
 
@@ -522,35 +534,23 @@ class TestOwner:
             scope.spawn(parked, entered)
         assert not entered.is_set()
 
-    def test_the_owners_stop_never_blocks_rt_io_on_a_spawn(self, rt: Runtime) -> None:
-        """A spawn may wait for rt-io, as one in a process task's child does
-        for its task id; the task it makes is stopped all the same."""
+    def test_a_spawn_the_owners_cancel_overtakes_is_cancelled(
+        self, rt: Runtime
+    ) -> None:
+        """The cancel comes past the scope's check, before the task is made:
+        the task is cancelled as it is held."""
         owning, context = an_owner(rt)
-        io_ran: list[bool] = []
 
-        class WaitsForIO:
+        class CancelsFirst:
             def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
-                if fn is parked:
-                    owning.cancel()  # the scope's reaction is posted to rt-io
-                    passed = threading.Event()
-                    rt._io.call_soon(passed.set)  # Private: behind it
-                    io_ran.append(passed.wait(DUE))
+                owning.cancel()
                 return rt.spawn(fn, *args, **kwargs)
 
-        scope = Scope(WaitsForIO(), owner=context)
-        entered, release = threading.Event(), threading.Event()
-        # Runs throughout: a scope hears its owner's stop only while it has a task
-        scope.spawn(stubborn, entered, release)
-        try:
-            assert entered.wait(DUE)
-            late = scope.spawn(parked, threading.Event())
-            assert io_ran == [True]
-            assert late._t.stop.is_set()  # Private: spawn() cancelled it
-        finally:
-            release.set()
+        late = Scope(CancelsFirst(), owner=context).spawn(parked, threading.Event())
+        assert late.wait(DUE) is True
 
     def test_an_owner_made_by_hand_is_refused(self, rt: Runtime) -> None:
-        """It belongs to no runtime that could hear its stop."""
+        """It belongs to no runtime: no cancel of it could reach the scope."""
         fake = TaskContext(1, "fake", rt.lg, StopSignal())
         with pytest.raises(RuntimeError, match="made by hand"):
             Scope(rt, owner=fake)
@@ -568,27 +568,6 @@ class TestOwner:
         rt.spawn(owner)
         yield contexts.recv(DUE)
         release.set()
-
-    def test_it_waits_on_its_owner_only_while_it_has_a_task(
-        self, rt: Runtime, busy: TaskContext
-    ) -> None:
-        def waits() -> int:
-            latest = busy.stop._latest  # Private: what a wait on the stop is in
-            return 0 if latest is None else len(latest._waiters)
-
-        scope = Scope(rt, owner=busy)
-        assert waits() == 0
-        first, second = started(scope, 2)
-        assert waits() == 1
-        assert first.cancel().join(DUE)
-        assert waits() == 1
-        assert second.cancel().join(DUE)
-        # The scope drops a task just after its join returns: polled
-        assert wait_until(lambda: waits() == 0, DUE)
-        started(scope, 1)
-        assert waits() == 1
-        assert scope.close(DUE)
-        assert wait_until(lambda: waits() == 0, DUE)
 
     def test_one_left_open_is_freed_once_its_tasks_have_ended(
         self, rt: Runtime, busy: TaskContext
@@ -619,7 +598,8 @@ class TestOwner:
         owning.cancel()
         assert task.wait(DUE) is True
 
-    def test_an_owner_that_ends_stops_its_tasks(self, rt: Runtime) -> None:
+    def test_an_owner_that_ends_leaves_its_tasks_running(self, rt: Runtime) -> None:
+        """Its end stops none; a cancel of it, ended, still reaches them."""
         entered = threading.Event()
 
         def owner() -> Task:
@@ -627,7 +607,33 @@ class TestOwner:
             assert entered.wait(DUE)
             return task  # the scope is left open
 
-        assert rt.spawn(owner).wait(DUE).wait(DUE) is True
+        owning = rt.spawn(owner)
+        task = owning.wait(DUE)
+        assert owning.join(0) and task.alive()
+        owning.cancel()
+        assert task.wait(DUE) is True
+
+    def test_a_task_of_an_ended_owners_scope_spawns_into_it(self, rt: Runtime) -> None:
+        """The scope stays open while it holds a task: what that task spawns
+        through this_task() joins it, and the owner's cancel reaches both."""
+        entered, spawned = threading.Event(), threading.Event()
+        peers: Chan[Task] = Chan(1)
+
+        def first() -> bool:
+            assert spawned.wait(DUE)
+            peers.send(this_task().spawn(parked, entered))
+            return this_task().stop.wait(DUE)
+
+        def owner() -> Task:
+            return Scope(this_task()).spawn(first)
+
+        owning = rt.spawn(owner)
+        task = owning.wait(DUE)
+        spawned.set()  # once the owner has ended
+        peer = peers.recv(DUE)
+        assert entered.wait(DUE)
+        owning.cancel()
+        assert [task.wait(DUE), peer.wait(DUE)] == [True, True]
 
     def test_this_task_takes_no_other_owner(self, rt: Runtime) -> None:
         owning, context = an_owner(rt)
@@ -660,12 +666,14 @@ class TestOwner:
         owning.cancel()
         assert task.wait(DUE) is True
 
-    def test_a_lost_owners_tasks_are_told(self, rt: Runtime) -> None:
+    def test_a_kill_of_the_owner_kills_its_tasks(self, rt: Runtime) -> None:
+        """A thread, which nothing ends, is lost at once: the owner and its
+        task both."""
         entered, release = threading.Event(), threading.Event()
         tasks: Chan[Task] = Chan(1)
 
         def deaf_owner() -> None:
-            tasks.send(Scope(this_task()).spawn(parked, entered))
+            tasks.send(Scope(this_task()).spawn(stubborn, entered, release))
             release.wait(DUE)
 
         owning = rt.spawn(deaf_owner)
@@ -673,7 +681,7 @@ class TestOwner:
             task = tasks.recv(DUE)
             assert entered.wait(DUE)
             assert owning.kill().lost
-            assert task.wait(DUE) is True
+            assert task.lost
         finally:
             release.set()
 
@@ -717,7 +725,7 @@ class TestMembers:
         tasks = {top, spawned.recv(DUE), spawned.recv(DUE)}  # sent in any order
         assert set(scope.tasks) == tasks
         assert [task.name for task in tasks] == ["member"] * 3
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert not any(task.alive() for task in tasks)
 
     def test_a_tasks_cancel_leaves_what_it_spawned(self, rt: Runtime) -> None:
@@ -726,30 +734,37 @@ class TestMembers:
         below = spawned.recv(DUE)
         assert top.cancel().wait(DUE) is True
         assert scope.tasks == (below,)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     @pytest.mark.parametrize("on", [lambda rt: rt, lambda rt: Pool(rt, 1)])
     def test_one_spawned_on_the_runtime_is_not(self, rt: Runtime, on: Any) -> None:
         scope, entered = Scope(rt), threading.Event()
         task = scope.spawn(lambda: on(rt).spawn(parked, entered)).wait(DUE)
         assert entered.wait(DUE)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert task.alive()
         assert task.cancel().wait(DUE) is True
 
-    def test_once_the_scope_is_closed_a_spawn_is_refused(self, rt: Runtime) -> None:
+    def test_once_the_scope_is_cancelled_a_spawn_is_refused(self, rt: Runtime) -> None:
+        """Refused with StoppedError: the task, cancelled, ends as stopped."""
         scope, entered, go = Scope(rt), threading.Event(), threading.Event()
+        refused: list[str] = []
 
         def spawns_late() -> None:
             stubborn(entered, go)
-            this_task().spawn(fails)
+            try:
+                this_task().spawn(fails)
+            except StoppedError as e:
+                refused.append(str(e))
+                raise
 
         task = scope.spawn(spawns_late)
         assert entered.wait(DUE)
-        assert not scope.close(0)
+        assert not scope.cancel().join(0)
         go.set()
-        with pytest.raises(RuntimeError, match="closed"):
+        with pytest.raises(StoppedError):
             task.wait(DUE)
+        assert refused == ["the scope was cancelled: it takes no more tasks"]
 
     @pytest.mark.parametrize("call", [chained_in_a_child, achained_in_a_child])
     def test_in_a_process_task(self, rt: Runtime, call: Any) -> None:
@@ -767,27 +782,27 @@ class TestNested:
         tasks = (inner.spawn(chain, spawned, 1), spawned.recv(DUE))
         assert inner.tasks == tasks
         assert set(tasks) < set(outer.tasks)
-        assert outer.close(DUE)
+        assert outer.cancel().join(DUE)
         assert not any(task.alive() for task in tasks)
         with pytest.raises((RuntimeError, StoppedError)):
             inner.spawn(fails)
 
-    def test_its_close_leaves_the_outers_tasks(self, rt: Runtime) -> None:
+    def test_its_cancel_leaves_the_outers_tasks(self, rt: Runtime) -> None:
         outer = Scope(rt)
         inner = Scope(outer)
         (mine,) = started(outer, 1)
         started(inner, 1)
-        assert inner.close(DUE)
+        assert inner.cancel().join(DUE)
         assert outer.tasks == (mine,)
-        assert outer.close(DUE)
+        assert outer.cancel().join(DUE)
 
 
 class TestPool:
     """A Pool in front of a scope, or below it: at most so many of its tasks
-    run, the rest pending; close() stops them all."""
+    run, the rest pending; cancel() stops them all."""
 
     @pytest.mark.parametrize("below", [False, True], ids=["in front", "below"])
-    def test_close_ends_a_pending_task_too(
+    def test_cancel_ends_a_pending_task_too(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, below: bool
     ) -> None:
         """The pending task is cancelled first: the running one, ending,
@@ -801,7 +816,7 @@ class TestPool:
         assert scope.tasks == (task, late)
         cancelled = cancels_seen(monkeypatch)
         # Cancelled, the pending task ends at once
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert cancelled == [late.id, task.id]
         assert task.wait(0) is True
         with pytest.raises(StoppedError):
@@ -825,11 +840,12 @@ class TestPool:
         assert [i for i in cancelled if i != owning.id] == [late.id, task.id]
         assert not called.is_set()
 
-    def test_on_a_pool_on_a_scheduler_close_ends_a_pending_job(
+    def test_on_a_pool_on_a_scheduler_cancel_ends_a_pending_job(
         self, rt: Runtime
     ) -> None:
         """rt <- scheduler <- pool <- scope: the pending job is the scope's as it
-        is spawned, never reaches a worker, and ends as the close cancels it."""
+        is spawned, never reaches a worker, and ends as the scope's cancel
+        reaches it."""
         scope = Scope(Pool(Scheduler(rt), 1))
         entered: Chan[bool] = Chan(None)
         job = scope.spawn(parked_on, entered)
@@ -838,7 +854,7 @@ class TestPool:
         with pytest.raises(TimeoutError):
             late.wait_accepted(0)  # pending: no worker has it
         assert scope.tasks == (job, late)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert job.wait(0) is True
         with pytest.raises(StoppedError):
             late.wait(0)
@@ -862,7 +878,7 @@ class TestPool:
         scope = Scope(Pool(rt, 2))
         parents = [scope.spawn(parent) for _ in range(2)]
         assert [p.wait(DUE) for p in parents] == [(True, True), (True, True)]
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_one_of_its_tasks_spawning_on_it_by_name_goes_through_the_pool(
         self, rt: Runtime
@@ -880,14 +896,14 @@ class TestPool:
 
         scope = Scope(Pool(rt, 1))
         assert scope.spawn(parent).wait(DUE) is True
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     @pytest.mark.parametrize(
         "nest",
         [
-            lambda: Scope(this_task(), timeout=0),
-            lambda: Scope(Pool(this_task(), 1), timeout=0),
-            lambda: Scope(Scope(this_task()), timeout=0),
+            lambda: Scope(this_task()),
+            lambda: Scope(Pool(this_task(), 1)),
+            lambda: Scope(Scope(this_task())),
         ],
         ids=["scope", "scope-on-pool", "scope-on-scope"],
     )
@@ -908,7 +924,7 @@ class TestPool:
 
         scope = Scope(Pool(rt, 1))
         assert scope.spawn(parent).wait(DUE) == (True, True)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_what_its_tasks_spawn_takes_no_slot_of_any_pool_below(
         self, rt: Runtime
@@ -926,8 +942,8 @@ class TestPool:
         inner = Scope(Pool(rt, 1))
         outer = Scope(Pool(inner, 1))
         assert outer.spawn(parent).wait(DUE) == (True, True)
-        assert outer.close(DUE)
-        assert inner.close(DUE)
+        assert outer.cancel().join(DUE)
+        assert inner.cancel().join(DUE)
 
     def test_one_pool_bounds_several_scopes_each_owning_its_tasks(
         self, rt: Runtime
@@ -940,14 +956,14 @@ class TestPool:
         second = other.spawn(parked, later)
         assert one.tasks == (first,) and other.tasks == (second,)
         assert not later.is_set()  # pending: the one slot is the first's
-        assert one.close(DUE)  # its task ends: the slot launches the second
+        assert one.cancel().join(DUE)  # its task ends: the slot launches the second
         assert later.wait(DUE)
-        assert other.close(DUE)
+        assert other.cancel().join(DUE)
 
-    def test_its_close_ends_a_pending_task_while_another_scope_holds_the_slot(
+    def test_its_cancel_ends_a_pending_task_while_another_scope_holds_the_slot(
         self, rt: Runtime
     ) -> None:
-        """The close cancels the pending task, which ends at once: it does not
+        """The cancel reaches the pending task, which ends at once: it does not
         wait for the other scope's task to give the slot back."""
         pool = Pool(rt, 1)
         one, other = Scope(pool), Scope(pool)
@@ -956,11 +972,11 @@ class TestPool:
         assert entered.wait(DUE)
         called = threading.Event()
         late = one.spawn(called.set)
-        assert one.close(0)
+        assert one.cancel().join(0)
         assert holder.alive()
         with pytest.raises(StoppedError):
             late.wait(0)
-        assert other.close(DUE)
+        assert other.cancel().join(DUE)
         assert not called.is_set()
 
 
@@ -974,7 +990,7 @@ class TestTasks:
         assert other.alive()
         with pytest.raises(ValueError, match="boom"):
             failed.wait(0)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_an_ended_task_is_dropped(self, rt: Runtime) -> None:
         """tasks lists those still running only."""
@@ -983,7 +999,7 @@ class TestTasks:
         ended = scope.spawn(fails)
         assert ended.join(DUE)
         assert scope.tasks == (running,)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_a_task_is_found_by_its_id(self, rt: Runtime) -> None:
         """Its own, and a nested scope's; None for an id it does not hold."""
@@ -993,7 +1009,7 @@ class TestTasks:
         assert scope.task(own.id) is own
         assert scope.task(nested.id) is nested
         assert scope.task(-1) is None
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_an_ended_task_is_found_no_more(self, rt: Runtime) -> None:
         """As tasks lists it no more."""
@@ -1001,27 +1017,27 @@ class TestTasks:
         ended = scope.spawn(fails)
         assert ended.join(DUE)
         assert scope.task(ended.id) is None
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
 
     def test_done_is_passed_to_the_spawner(self, rt: Runtime) -> None:
-        """The task's end goes to *done*; close() waits for it all the same."""
+        """The task's end goes to *done*; join() waits for it all the same."""
         scope = Scope(rt)
         done: Chan[TaskDone] = Chan(None)
         entered = threading.Event()
         task = scope.spawn(parked, entered, name="parked", done=done)
         assert entered.wait(DUE)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         end = done.recv(DUE)
         assert (end.task_id, end.name, end.result) == (task.id, "parked", True)
 
     def test_a_task_is_dropped_only_once_marked_ended(self, rt: Runtime) -> None:
-        """Its end hooks run before it is marked ended: a close in between
-        still finds and joins it, so none is left alive after close()."""
+        """Its end hooks run before it is marked ended: a join in between
+        still finds and waits for it, so none is left alive after join()."""
         scope = Scope(rt)
         (task,) = started(scope, 1)
         in_scope: list[bool] = []
         task._when_ended(lambda: in_scope.append(task in scope.tasks))  # Private
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert in_scope == [True]
         assert scope.tasks == ()
 
@@ -1031,11 +1047,11 @@ class TestTasks:
         spawner = WatchesTheEnd(rt)
         scope = spawner.scope = Scope(spawner)
         (task,) = started(scope, 1)
-        assert scope.close(DUE)
+        assert scope.cancel().join(DUE)
         assert spawner.listed == [False]
 
-    def test_no_task_outlives_a_close_that_races_its_spawn(self, rt: Runtime) -> None:
-        """Each spawn either is refused or its task is waited for by close()."""
+    def test_no_task_outlives_a_cancel_that_races_its_spawn(self, rt: Runtime) -> None:
+        """Each spawn either is refused or its task is waited for by join()."""
         for _ in range(ROUNDS):
             scope = Scope(rt)
             spawned: list[Task] = []
@@ -1044,12 +1060,12 @@ class TestTasks:
                 while True:
                     try:
                         spawned.append(scope.spawn(parked, threading.Event()))
-                    except RuntimeError:
+                    except StoppedError:
                         return
 
             spawner = threading.Thread(target=spawn_until_refused)
             spawner.start()
-            assert scope.close(DUE)
+            assert scope.cancel().join(DUE)
             spawner.join(DUE)
             assert not spawner.is_alive()
             assert not any(task.alive() for task in spawned)
@@ -1126,9 +1142,9 @@ SHAPES: dict[str, Callable[[Scope[Job]], Scope[Any]]] = {
 def local_scope_classes() -> tuple[str, str]:
     """In a task of a scope: the class of what an untyped scope made here
     spawns, directly on this_task(), and through a pool on it."""
-    with Scope(this_task(), timeout=DUE) as direct:
+    with Scope(this_task()) as direct:
         on_it = type(direct.spawn(identity, 1, target=Target.LOCAL)).__name__
-    with Scope(Pool(this_task(), 2), timeout=DUE) as pooled:
+    with Scope(Pool(this_task(), 2)) as pooled:
         through = type(pooled.spawn(identity, 1, target=Target.LOCAL)).__name__
     return on_it, through
 
@@ -1148,7 +1164,7 @@ def holds_one_through_a_local_scope(
 def made_in_a_grandchild(target: Target) -> str:
     """In a task of a scope: through an untyped scope made here, run one in
     another process; the class of what that one spawns there."""
-    with Scope(this_task(), timeout=DUE) as scope:
+    with Scope(this_task()) as scope:
         return str(scope.spawn(made_through_its_task, target=target).wait(DUE))
 
 
@@ -1171,7 +1187,7 @@ def made_through_this_task(pooled: bool) -> tuple[str, str]:
     """In a task of a scope: the class a scope on this_task() makes, and the
     one it says it makes."""
     on: Any = Pool(this_task(), 2) if pooled else this_task()
-    with Scope(on, timeout=DUE) as scope:
+    with Scope(on) as scope:
         task = scope.spawn(identity, 1)
         return type(task).__name__, scope._made_class().__name__
 
@@ -1210,7 +1226,7 @@ class TestTaskType:
     def test_spawn_gives_the_task_as_the_class_the_scope_holds(
         self, rt: Runtime
     ) -> None:
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             (job,) = started(scope, 1)
             job.label = "frame"
             assert type(job) is Job
@@ -1223,7 +1239,7 @@ class TestTaskType:
     ) -> None:
         """No caller sets its fields: they read as the class gives them."""
         spawned = Chan[Task](None)
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             scope.spawn(chain, spawned, 1)
             child = spawned.recv(DUE)
             assert type(child) is Job
@@ -1232,7 +1248,7 @@ class TestTaskType:
     def test_a_childs_handle_is_of_the_class_the_scope_holds(self, rt: Runtime) -> None:
         """A process task's child asks the main runtime: the scope there holds
         the task as its class, and the child's own handle is of it too."""
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             asker = scope.spawn(asks_the_main_runtime, target=Target.ISOLATED)
             assert asker.wait(DUE) == "Job"
             (asked,) = scope.tasks  # the asker has ended
@@ -1246,7 +1262,7 @@ class TestTaskType:
         and the worker's own handle is of it too."""
         names = Chan[str](None)
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
-        with Scope(sched, task_type=Job, timeout=DUE) as scope:
+        with Scope(sched, task_type=Job) as scope:
             asker = scope.spawn(joins_the_main_scope, names)
             assert names.recv(DUE) == "Job"
             assert wait_until(lambda: len(scope.tasks) == 2, DUE)
@@ -1262,7 +1278,7 @@ class TestTaskType:
         the class, its fields at their defaults."""
         seen = Chan[tuple[str, str | None]](None)
         target = Target.SCHED if where == "worker" else Target.ISOLATED
-        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(spawning_rt, task_type=Job) as scope:
             asker = scope.spawn(spawns_each_target, seen, target=target)
             got = [seen.recv(DUE) for _ in range(3)]
             assert asker.join(DUE)
@@ -1274,7 +1290,7 @@ class TestTaskType:
     ) -> None:
         """Run in the process task's child, and joined to the scope here."""
         names = Chan[str](None)
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             asker = scope.spawn(call, names, target=Target.ISOLATED)
             assert names.recv(DUE) == "Job"
             assert wait_until(lambda: len(scope.tasks) == 2, DUE)
@@ -1285,7 +1301,7 @@ class TestTaskType:
         """Its process and its workers spawn tasks of their own, LOCAL: of the
         scheduler, the scope holds its task alone."""
         policy = SchedulerPolicy(min_workers=1, max_workers=1)
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             sched = Scheduler(rt, policy, scope=scope, kind=TaskKind.PROCESS)
             assert sched.spawn(identity, 7).wait(DUE) == 7
             assert scope.tasks == (sched,)
@@ -1295,7 +1311,7 @@ class TestTaskType:
         self, spawning_rt: Runtime, target: Target
     ) -> None:
         local = needs_a_local_class()
-        with Scope(spawning_rt, task_type=local, timeout=DUE) as scope:
+        with Scope(spawning_rt, task_type=local) as scope:
             with pytest.raises(TypeError, match="define it at module level"):
                 scope.spawn(identity, 1, target=target)
             assert not scope.tasks
@@ -1307,7 +1323,7 @@ class TestTaskType:
         go, seen = Chan[bool](None), Chan[str](None)
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
         bystander = sched.spawn(waits_for, go)
-        with Scope(sched, task_type=ghost, timeout=DUE) as scope:
+        with Scope(sched, task_type=ghost) as scope:
             assert scope.spawn(tries_a_spawn, seen).wait(DUE) == 7
             error = seen.recv(DUE)
             assert "Ghost cannot be imported" in error and "__main__" in error
@@ -1318,7 +1334,7 @@ class TestTaskType:
         self, rt: Runtime, ghost: type[Task]
     ) -> None:
         seen = Chan[str](None)
-        with Scope(rt, task_type=ghost, timeout=DUE) as scope:
+        with Scope(rt, task_type=ghost) as scope:
             task = scope.spawn(tries_a_spawn, seen, target=Target.ISOLATED)
             assert task.wait(DUE) == 7
             error = seen.recv(DUE)
@@ -1328,7 +1344,7 @@ class TestTaskType:
     def test_the_class_a_child_gets_is_the_one_a_spawn_makes(
         self, rt: Runtime, shape: str
     ) -> None:
-        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+        with Scope(rt, task_type=Job) as outer:
             scope = SHAPES[shape](outer)
             task = scope.spawn(identity, 1)
             assert type(task) is scope._made_class()
@@ -1338,7 +1354,7 @@ class TestTaskType:
     def test_the_class_a_child_gets_through_this_task(
         self, rt: Runtime, pooled: bool
     ) -> None:
-        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+        with Scope(rt, task_type=Job) as outer:
             made, said = outer.spawn(made_through_this_task, pooled).wait(DUE)
             assert made == said
 
@@ -1350,7 +1366,7 @@ class TestTaskType:
         every process, as in this one."""
         targets = {"here": Target.LOCAL, "worker": Target.SCHED}
         target = targets.get(where, Target.ISOLATED)
-        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(spawning_rt, task_type=Job) as scope:
             task = scope.spawn(local_scope_classes, target=target)
             assert task.wait(DUE) == ("Task", "Job")
 
@@ -1364,7 +1380,7 @@ class TestTaskType:
         would."""
         ids = Chan[tuple[int, str | None]](None)
         target = Target.SCHED if where == "worker" else Target.ISOLATED
-        with Scope(spawning_rt, name="outer", task_type=Job, timeout=DUE) as scope:
+        with Scope(spawning_rt, name="outer", task_type=Job) as scope:
             scope.spawn(holds_one_through_a_local_scope, pooled, ids, target=target)
             task_id, name = ids.recv(DUE)
             assert wait_until(lambda: scope.task(task_id) is not None, DUE)
@@ -1378,7 +1394,7 @@ class TestTaskType:
         self, spawning_rt: Runtime, target: Target
     ) -> None:
         """A task run in another process through it spawns as in that scope."""
-        with Scope(spawning_rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(spawning_rt, task_type=Job) as scope:
             task = scope.spawn(made_in_a_grandchild, target, target=Target.ISOLATED)
             assert task.wait(DUE) == "Task"
 
@@ -1386,25 +1402,25 @@ class TestTaskType:
         self, rt: Runtime
     ) -> None:
         """The main process holds its tasks too: their class goes there."""
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             task = scope.spawn(refuses_a_local_class, target=Target.ISOLATED)
             assert "Local cannot be sent" in task.wait(DUE)
 
     def test_a_local_class_is_taken_for_a_task_here(self, rt: Runtime) -> None:
         local = needs_a_local_class()
-        with Scope(rt, task_type=local, timeout=DUE) as scope:
+        with Scope(rt, task_type=local) as scope:
             task = scope.spawn(identity, 1, target=Target.LOCAL)
             assert type(task) is local
             assert task.wait(DUE) == 1
 
     def test_a_local_class_is_refused_by_a_scheduler(self, rt: Runtime) -> None:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
-        scope = Scope(sched, task_type=needs_a_local_class(), timeout=DUE)
+        scope = Scope(sched, task_type=needs_a_local_class())
         with scope, pytest.raises(TypeError, match="define it at module level"):
             scope.spawn(identity, 1)
 
     def test_an_outer_scope_holds_the_inner_ones_object(self, rt: Runtime) -> None:
-        with Scope(rt, timeout=DUE) as outer:
+        with Scope(rt) as outer:
             inner = Scope(outer, task_type=Job)
             (job,) = started(inner, 1)
             (held,) = outer.tasks
@@ -1413,7 +1429,7 @@ class TestTaskType:
     def test_through_a_pool_each_scope_holds_an_object_of_its_own(
         self, rt: Runtime
     ) -> None:
-        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+        with Scope(rt, task_type=Job) as outer:
             inner = Scope(Pool(outer, 4), task_type=Other)
             (other,) = started(inner, 1)
             (held,) = inner.tasks
@@ -1424,7 +1440,7 @@ class TestTaskType:
     def test_through_a_pool_an_untyped_scope_holds_the_outer_ones_object(
         self, rt: Runtime
     ) -> None:
-        with Scope(rt, task_type=Job, timeout=DUE) as outer:
+        with Scope(rt, task_type=Job) as outer:
             inner = Scope(Pool(outer, 4))
             (job,) = started(inner, 1)
             (held,) = inner.tasks
@@ -1432,25 +1448,25 @@ class TestTaskType:
             assert type(job) is Job and held is job and outers is job
 
     def test_a_pool_in_front_gives_the_class(self, rt: Runtime) -> None:
-        with Scope(rt, task_type=Job, timeout=DUE) as scope:
+        with Scope(rt, task_type=Job) as scope:
             job = Pool(scope, 1).spawn(identity, 7)
             assert type(job) is Job
             assert job.wait(DUE) == 7
 
     def test_a_schedulers_task_is_of_the_class(self, rt: Runtime) -> None:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1))
-        with Scope(sched, task_type=Job, timeout=DUE) as scope:
+        with Scope(sched, task_type=Job) as scope:
             job = scope.spawn(identity, 7)
             assert type(job) is Job
             assert job.wait(DUE) == 7
 
 
-def test_a_task_stopped_by_close_returns_its_result(rt: Runtime) -> None:
+def test_a_task_stopped_by_a_scopes_cancel_returns_its_result(rt: Runtime) -> None:
     """A task that returns on its stop gives its result; one cancelled on the
     loop raises StoppedError."""
     scope = Scope(rt)
     (task,) = started(scope, 1)
-    scope.close(DUE)
+    scope.cancel().join(DUE)
     assert task.wait(0) is True
 
     async def forever() -> None:
@@ -1458,6 +1474,6 @@ def test_a_task_stopped_by_close_returns_its_result(rt: Runtime) -> None:
 
     scope = Scope(rt)
     looped = scope.spawn(forever)
-    scope.close(DUE)
+    scope.cancel().join(DUE)
     with pytest.raises(StoppedError):
         looped.wait(0)

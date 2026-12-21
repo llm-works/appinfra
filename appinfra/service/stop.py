@@ -20,9 +20,9 @@ def stop_all(
     book: Book, ends: Chan[TaskDone], scope: Scope[Any], timeout: float
 ) -> None:
     """End restarts, stop the services in order within *timeout* seconds, then
-    close the scope."""
+    cancel the scope and wait for what is left."""
     deadline = time.monotonic() + timeout
-    with scope:  # made with no timeout of its own: leaving kills what is left
+    with scope:  # leaving waits: the cancel below kills what is left by then
         try:
             book.stop_restarts()
             stop_in_order(
@@ -33,7 +33,7 @@ def stop_all(
                 time.monotonic,
             )
         finally:
-            scope.close(max(0.0, deadline - time.monotonic()))
+            scope.cancel(max(0.0, deadline - time.monotonic()))
 
 
 def stop_in_order(

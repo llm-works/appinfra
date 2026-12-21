@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import contextlib
 import faulthandler
+import math
 import multiprocessing
 import os
 import platform
@@ -472,8 +473,10 @@ class Pooled(_Stress):
             ended = all(
                 root.join(max(0.0, deadline - time.monotonic())) for root in roots
             )
-            if not scope.close(_DUE):  # a stuck round's tasks: stopped here
-                return f"{_STUCK}: the close, {layout}"
+            # A stuck round's tasks: stopped here; no deadline, which would
+            # kill what is stuck instead of showing it
+            if not scope.cancel(math.inf).join(_DUE):
+                return f"{_STUCK}: the scope's join, {layout}"
             if not ended:
                 return f"{_STUCK}: {layout}"
             if [root.wait(0) for root in roots] != [_pooled_size(s, 2) for s in seeds]:
@@ -599,7 +602,7 @@ class Chans(_Stress):
             return how
 
 
-# -- shutdown: a runtime or a Scope closed as its tasks spawn and wait ---------
+# -- shutdown: a runtime or a Scope stopped as its tasks spawn and wait --------
 
 
 def _moves(chan: Chan[int]) -> None:
@@ -645,11 +648,11 @@ async def _aspawns(seed: int, chan: Chan[int]) -> None:
 
 
 class Shutdown(_Stress):
-    """Shut a runtime down, or close a Scope of it, as their tasks spawn, send
-    and wait; one round in eight has processes."""
+    """Shut a runtime down, or cancel and join a Scope of it, as their tasks
+    spawn, send and wait; one round in eight has processes."""
 
     name = "shutdown"
-    help_text = "a runtime or a scope closed as its tasks spawn and wait"
+    help_text = "a runtime or a scope stopped as its tasks spawn and wait"
     rounds = 1000
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
@@ -657,7 +660,7 @@ class Shutdown(_Stress):
         with _running(lg) as rt:
             scope = Scope(rt) if rng.random() < 0.5 else None
             tasks = self._spawned(rt, scope or rt, rng, processes=n % 8 == 0)
-            if scope is not None and not scope.close(_DUE_PROCESSES):
+            if scope is not None and not scope.cancel(math.inf).join(_DUE_PROCESSES):
                 _show_stacks()
                 return _STUCK
             return self._shut_down(rt, tasks, rng.random() < 0.5)
@@ -707,7 +710,7 @@ _CROSS_TARGETS = {Target.LOCAL: 3, Target.SCHED: 3, Target.ISOLATED: 1}
 # Chunks of spinning a task of the child runs at most, watching its stop
 _CHUNKS = 100
 
-# Seconds the ends of a round's tasks have to come once its Scope closed, and
+# Seconds the ends of a round's tasks have to come once its Scope is cancelled, and
 # then for one told twice to show
 _DUE_TOLD = 5.0
 _TWICE = 0.05
@@ -848,9 +851,10 @@ class Cross(_Stress):
     rounds = 100
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """One process task and the tasks it spawns, in a Scope closed after."""
+        """One process task and the tasks it spawns, in a Scope cancelled and
+        joined after."""
         how = rng.choice(
-            ("left alone", "cancelled", "killed", "child died", "scope closed")
+            ("left alone", "cancelled", "killed", "child died", "scope cancelled")
         )
         dies_after = rng.randint(1, 6) if how == "child died" else 0
         done, ids = Chan[TaskDone](None), Chan[_Spawned](None)
@@ -862,10 +866,10 @@ class Cross(_Stress):
             args = (rng.getrandbits(32), done, ids, dies_after)
             child = scope.spawn(_spawns_across, *args, target=Target.ISOLATED)
             self._disturb(rng, how, scope, child)
-            # It waits for its tasks: the close stops none left alone
+            # It waits for its tasks: the cancel stops none left alone
             if not _all_end([child], _DUE_PROCESSES):
                 return _STUCK
-            if not scope.close(_DUE_PROCESSES):
+            if not scope.cancel(math.inf).join(_DUE_PROCESSES):
                 _show_stacks()
                 return _STUCK
             spawned = dict(_drained(ids))
@@ -890,7 +894,7 @@ class Cross(_Stress):
         elif how == "killed":
             child.kill()
         else:
-            scope.close(0)
+            scope.cancel(math.inf)
 
 
 # -- depends: readiness told across processes, dependents let go on it --------

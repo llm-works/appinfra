@@ -246,10 +246,11 @@ class Crawler(Service):
         # leaving the block stopped them and waited for each, before finalize()
 ```
 
-As in any `Scope`, leaving the block waits for each task to end: one that ignores its stop holds
-the service in `run()` until the stop kills it. A `Scope(this_task(), timeout=...)` kills its
-tasks once the timeout passes; a thread is lost, not ended (see the runtime's
-[Scope](runtime.md#scope)).
+As in any `Scope`, leaving the block is `cancel().join()`: one task that ignores its stop holds
+the service in `run()` until its deadline kills it. A cancel that stopped the service reached the
+fetchers too, a level down, and set that deadline (a share of its timeout); else it is the
+config's `stop_timeout`. A `fetchers.cancel(t)` in the block gives one too, and the earliest
+holds. A thread is lost, not ended (see the runtime's [Scope](runtime.md#scope)).
 
 ## Where services run
 

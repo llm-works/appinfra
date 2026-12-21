@@ -328,9 +328,9 @@ class TestFailure:
         cancelled: list[int] = []
         cancel = Task.cancel
 
-        def recorded(task: Task) -> Task:
+        def recorded(task: Task, timeout: Any = None) -> Task:
             cancelled.append(task.id)
-            return cancel(task)
+            return cancel(task, timeout)
 
         monkeypatch.setattr(Task, "cancel", recorded)
         release.set()
@@ -350,9 +350,9 @@ class TestFailure:
         cancels: list[Task] = []
         cancel = Task.cancel
 
-        def counted(task: Task) -> Task:
+        def counted(task: Task, timeout: Any = None) -> Task:
             cancels.append(task)
-            return cancel(task)
+            return cancel(task, timeout)
 
         def fails_on_release() -> None:  # ignores its stop: fails on release
             started.release()

@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import enum
 import functools
+import math
 import threading
 import weakref
 from abc import ABC, abstractmethod
@@ -23,6 +24,7 @@ from typing import (
     ClassVar,
     Literal,
     Protocol,
+    Self,
     TypeVar,
     TypeVarTuple,
     final,
@@ -34,11 +36,12 @@ from ...log import Logger
 from ..chan import Chan, ClosedError, Promise
 from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
-from ..chan.waiter import Posted, StopLike
+from ..chan.waiter import StopLike
 from ..errors import StoppedError
+from ..timeout import TimeoutPolicy
 from . import calls
 from .gate import ungated
-from .node import Branch
+from .node import Branch, Node
 
 # TaskContext.call()'s result, and its function's arguments
 T = TypeVar("T")
@@ -67,6 +70,22 @@ class Spawner(Protocol):
         derive_lg: str | None = None,
     ) -> Task:
         """Call *fn*(*args*) as a task; as Runtime.spawn()."""
+        ...
+
+
+class Shutdown(Protocol):
+    """What can be stopped and waited for: a Task or a Scope."""
+
+    def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
+        """Tell it to stop, and kill what has not ended by *timeout*; returns at once."""
+        ...
+
+    def kill(self) -> Self:
+        """The hard stop, now; returns at once."""
+        ...
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait up to *timeout* seconds for it to end; False if it has not."""
         ...
 
 
@@ -193,12 +212,6 @@ class TaskContext:
             TypeError: If *fn* is an async generator function.
         """
         return calls.call(self.id, fn, args, uninterrupted)
-
-    def _on_stop(self, fn: Callable[[], None]) -> Callable[[], None]:
-        """Have rt-io call *fn* once the task is stopped or has ended, also if
-        it has been; returns what ends that. Not in a context made by hand."""
-        assert self._post is not None, "made by hand"
-        return self.stop._wakes(Posted(self._post, fn))
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,9 +358,11 @@ class _TaskOps(Protocol):
 
     def _detach(self, t: _Task) -> None: ...
 
-    def _cancel(self, t: _Task) -> None: ...
+    def _cancel_below(
+        self, t: _Task, timeout: float | TimeoutPolicy | None
+    ) -> None: ...
 
-    def _kill(self, t: _Task) -> None: ...
+    def _kill_below(self, t: _Task) -> None: ...
 
 
 class Task:
@@ -516,25 +531,28 @@ class Task:
         settle = functools.partial(_settle_accepted, accepted)
         return accepted, self._t.when_accepted(settle)
 
-    def cancel(self) -> Task:
+    def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
         """Set the task's stop and, on the loop, cancel it; returns at once.
 
-        A task on a thread sees its stop and returns; one pending for a slot
-        ends without its call and without waiting for a slot. Returns the
-        task, to wait for what was cancelled: ``task.cancel().join(5)``.
+        One still running *timeout* seconds later is killed: a policy, seconds
+        as Reduced, or None for the config's stop_timeout; math.inf never
+        kills. The tasks of the scopes it owns are cancelled too, with the
+        policy's next(), also once it has ended. A task on a thread sees its
+        stop and returns; one pending for a slot ends without its call.
+        Returns the task: ``task.cancel().join()``.
         """
-        self._rt._cancel(self._t)
+        self._rt._cancel_below(self._t, timeout)
         return self
 
-    def kill(self) -> Task:
+    def kill(self) -> Self:
         """The hard stop: set the task's stop and end its call; returns at once.
 
         A process is sent SIGKILL, and an async function is interrupted where
         it awaits. One still running kill_timeout later is declared lost (see
-        lost); a function on a thread, which nothing interrupts, at once.
-        Returns the task.
+        lost); a function on a thread, which nothing interrupts, at once. The
+        tasks of the scopes it owns are killed too. Returns the task.
         """
-        self._rt._kill(self._t)
+        self._rt._kill_below(self._t)
         return self
 
     def alive(self) -> bool:
@@ -742,6 +760,9 @@ class _Task(ABC):
         "done_chan",
         "done_by",
         "scopes",
+        "held_in",
+        "deadline",
+        "cancelled",
         "__weakref__",  # its context's _Running holds it weakly
     )
 
@@ -771,6 +792,17 @@ class _Task(ABC):
 
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
+
+    done_chan: Chan[TaskDone] | None  # spawn()'s done Chan
+
+    # The tree's (node.py): the scopes it owns, and the node that keeps it
+    # once it has ended while they hold something
+    scopes: dict[Branch, None] | None
+    held_in: Node[Any] | None
+    # What the first cancel to reach it came with, and when it is killed if
+    # it still runs, in monotonic seconds. Under the runtime's lock
+    cancelled: TimeoutPolicy | None
+    deadline: float
 
     # The function it calls: None once its call has begun, _no_call once it
     # never will
@@ -813,10 +845,10 @@ class _Task(ABC):
         # its slot in what limits how many run, until then
         self.on_returned: list[Callable[[], None]] | None = None
         self.acceptance, self.on_accepted = self.accepted_at_spawn or None, None
-        self.done_chan: Chan[TaskDone] | None = None  # spawn()'s done Chan
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
-        self.scopes: dict[Branch, None] | None = None  # those it owns (node.py)
+        self.done_chan = self.scopes = self.held_in = self.cancelled = None
+        self.deadline = math.inf
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""

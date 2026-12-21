@@ -73,7 +73,7 @@ def test_a_scope_on_the_runtime_holds_its_tasks_and_is_let_go(rt: Runtime) -> No
     assert list(scope._node.tasks) == [t.id for t in tasks]
     assert _walked(rt) == [t._t for t in tasks]
     release.set()
-    assert scope.close(DUE)
+    assert scope.cancel().join(DUE)
     assert rt._node.empty() and scope._node.held_by is None
 
 
@@ -112,7 +112,7 @@ def test_a_task_spawned_through_this_task_is_a_peer_in_its_scope(rt: Runtime) ->
     assert task._t.scopes is None
     _walked(rt)
     release.set()
-    assert scope.close(DUE)
+    assert scope.cancel().join(DUE)
 
 
 def test_a_scope_outlives_the_task_that_owns_it(rt: Runtime) -> None:
@@ -125,8 +125,9 @@ def test_a_scope_outlives_the_task_that_owns_it(rt: Runtime) -> None:
     task = rt.spawn(owner)
     task.wait(DUE)
     # Its end cancels what it left; until that ends, the tree still reaches it
-    if left[0].alive():
-        assert left[0]._t in _walked(rt)
+    with rt._lock:  # Private: one snapshot of both
+        held = rt._tasks.get(left[0].id) is left[0]._t
+        assert (left[0]._t in rt._node.walk()) is held
     release.set()
     assert left[0].join(DUE)
     assert rt._node.empty()
@@ -143,7 +144,7 @@ def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
     assert outer.task(task.id) is not None  # looked up there, as before
     assert _walked(rt) == [task._t]
     release.set()
-    assert outer.close(DUE)
+    assert outer.cancel().join(DUE)
     assert rt._node.empty()
 
 
@@ -157,7 +158,7 @@ def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
         assert not other._tasks and other._node.empty()  # Private
     assert list(scope._node.tasks) == [task.id]
     release.set()
-    assert scope.close(DUE)
+    assert scope.cancel().join(DUE)
 
 
 def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
@@ -197,8 +198,17 @@ def test_a_sweep_refuses_a_tree_that_reaches_a_task_twice(rt: Runtime) -> None:
     assert twice.join(DUE) and missed.join(DUE)
 
 
-def _until_stopped(told: list[bool]) -> None:
+def _until_stopped(entered: threading.Event, told: list[bool]) -> None:
+    entered.set()  # a stop before this would skip the call, and leave told empty
     told.append(this_task().stop.wait(DUE))  # False: never told
+
+
+def _spawn_entered(runtime: Runtime, told: list[bool]) -> Task:
+    """_until_stopped(), spawned and waited for until it has entered."""
+    entered = threading.Event()
+    task = runtime.spawn(_until_stopped, entered, told)
+    assert entered.wait(DUE)
+    return task
 
 
 def _lose_from_tree(runtime: Runtime) -> None:
@@ -212,7 +222,7 @@ def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it(
 ) -> None:
     runtime = drifting
     told: list[bool] = []
-    task = runtime.spawn(_until_stopped, told)
+    task = _spawn_entered(runtime, told)
     _lose_from_tree(runtime)
     with pytest.raises(AssertionError, match="tree"):
         runtime.shutdown(DUE)
@@ -222,7 +232,7 @@ def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it(
 def test_a_failure_stops_what_the_tree_misses(drifting: Runtime) -> None:
     runtime = drifting
     told: list[bool] = []
-    task = runtime.spawn(_until_stopped, told)
+    task = _spawn_entered(runtime, told)
     _lose_from_tree(runtime)
     runtime._fail("rt-io", RuntimeError("died"))  # Private: a runtime thread died
     assert task.join(DUE) and told == [True]

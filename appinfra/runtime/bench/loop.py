@@ -27,6 +27,7 @@ from .measure import (
     astart_stamp,
     cancel_all,
     check_count,
+    in_empty_context,
     spawn_and_cancel_rates,
     spawn_and_stop_rates,
     spawn_parked,
@@ -84,7 +85,9 @@ def _start_tasks(tasks: Runtime, count: int) -> _Parked:
     """Spawn *count* runtime tasks on the loop of *tasks*, all parked."""
     arrivals = Arrivals(count)
     event: asyncio.Event = tasks.spawn(_event).wait(timeout=60.0)
-    spawned = [tasks.spawn(_parked, arrivals, event) for _ in range(count)]
+    spawned = in_empty_context(
+        lambda: [tasks.spawn(_parked, arrivals, event) for _ in range(count)]
+    )
     if not arrivals.all.wait(timeout=60.0):
         raise TimeoutError(f"{count:,} runtime tasks did not all start in 60 s")
     return _Parked(event, [], spawned)

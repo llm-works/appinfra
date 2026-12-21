@@ -2,21 +2,25 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The tree of a runtime's tasks: the runtime and each scope is a Node, which
-holds its tasks and scopes; a task holds the scopes it owns. The runtime's own
-stops walk it: shutdown, flush, a failure, and a process task's child told to
-stop."""
+holds its tasks and scopes; a task holds the scopes it owns. Every stop walks
+it: a task's cancel or kill reaches the tasks of the scopes it owns, a level
+down each, also once the task has ended."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, Generic, Protocol, TypeVar
+
+from ..timeout import TimeoutPolicy
 
 
 class Member(Protocol):
-    """A task, as the tree holds it: its id, and the scopes it owns."""
+    """A task, as the tree holds it: its id, the scopes it owns, and the node
+    that keeps it once it has ended while they hold something."""
 
     id: int
     scopes: dict[Branch, None] | None
+    held_in: Node[Any] | None
 
 
 M = TypeVar("M", bound=Member)
@@ -44,7 +48,7 @@ class Node(Generic[M]):
     scopes, each while it holds something itself. Plain data: the runtime's
     lock guards it."""
 
-    __slots__ = ("branch", "rt", "tasks", "scopes", "held_by")
+    __slots__ = ("branch", "rt", "tasks", "ended", "scopes", "held_by", "cancelled")
 
     def __init__(self, branch: Branch | None) -> None:
         """The node of the scope *branch*; the runtime's if None."""
@@ -52,28 +56,25 @@ class Node(Generic[M]):
         # The runtime whose tree it is in, set by its first spawn: one only
         self.rt: object | None = None
         self.tasks: dict[int, M] = {}
+        # Its tasks that have ended while scopes they own hold something:
+        # kept, so that a cancel of one still reaches what it owns
+        self.ended: dict[int, M] = {}
         self.scopes: dict[Branch, None] = {}  # in the order held
         # What holds the scope this is of, while it is held: the node it is
         # in, or the task that owns it
         self.held_by: Node[Any] | Member | None = None
+        # Once a cancel has reached the scope: what its tasks were cancelled
+        # with, and what one that joins later is
+        self.cancelled: TimeoutPolicy | None = None
 
     def empty(self) -> bool:
-        """True with neither a task nor a scope."""
-        return not self.tasks and not self.scopes
+        """True with no task, ended or not, and no scope."""
+        return not self.tasks and not self.ended and not self.scopes
 
     def walk(self) -> list[M]:
-        """Every task beneath, its own first: each before the tasks of the
+        """Every task beneath still running: each before the tasks of the
         scopes it owns."""
-        found: list[M] = []
-        pending: list[Node[Any]] = [self]
-        while pending:
-            node = pending.pop()
-            for t in node.tasks.values():
-                found.append(t)
-                if t.scopes:
-                    pending.extend(scope._node for scope in t.scopes)
-            pending.extend(scope._node for scope in node.scopes)
-        return found
+        return [t for t, _ in levels([self], 0, latest_first=False)[0]]
 
 
 def add(root: Node[M], t: M, spawner: object, running: Running) -> None:
@@ -86,26 +87,27 @@ def add(root: Node[M], t: M, spawner: object, running: Running) -> None:
         root.tasks[t.id] = t
 
 
-def remove(root: Node[M], t: M, spawner: object, running: Running) -> None:
-    """Take *t*, added through *spawner*, out of the tree under *root*: a
-    scope it leaves empty is let go, and one it owns that is not is held
-    where a scope without a running owner is."""
-    if isinstance(spawner, Branch):
-        spawner._node.tasks.pop(t.id, None)
+def remove(root: Node[M], t: M, spawner: object) -> None:
+    """Take *t*, added through *spawner* and ended, out of the tree under
+    *root*; a scope it leaves empty is let go. One that owns scopes still
+    holding something is kept as their holder (Node.ended) until they empty."""
+    node = spawner._node if isinstance(spawner, Branch) else root
+    node.tasks.pop(t.id, None)
+    if t.scopes:
+        node.ended[t.id] = t
+        t.held_in = node
+    elif isinstance(spawner, Branch):
         release(spawner)
-    else:
-        root.tasks.pop(t.id, None)
-    for scope in take_owned(t):
-        hold(root, scope, running)
 
 
 def hold(root: Node[Any], scope: Branch, running: Running) -> None:
     """Have the tree under *root* hold *scope*, and each scope it is nested
-    in, unless held already: by the task that owns it if *running* says it
-    still runs, else in the scope it is nested in, else in *root*."""
+    in, unless held already: by the task that owns it if it is in the tree,
+    running or kept as a holder, else in the scope it is nested in, else in
+    *root*."""
     while scope._node.held_by is None:
         owner = scope._owner_task()
-        if owner is not None and running(owner):
+        if owner is not None and (owner.held_in is not None or running(owner)):
             if owner.scopes is None:
                 owner.scopes = {}
             owner.scopes[scope] = None
@@ -121,28 +123,64 @@ def hold(root: Node[Any], scope: Branch, running: Running) -> None:
 
 
 def release(scope: Branch) -> None:
-    """Let go of *scope* if it holds nothing, and then of each scope it was
-    the last one in."""
+    """Let go of *scope* if it holds nothing, and then of what held it once
+    that holds nothing either: the scope it was in, or an ended task that
+    owned it."""
     branch: Branch | None = scope
     while branch is not None and branch._node.empty():
         held_by = branch._node.held_by
         if held_by is None:
             return
         branch._node.held_by = None
-        if not isinstance(held_by, Node):  # the task that owns it
-            if held_by.scopes is not None:
-                held_by.scopes.pop(branch, None)
-                if not held_by.scopes:
-                    held_by.scopes = None  # owns none, as before its first
-            return
-        held_by.scopes.pop(branch, None)
-        branch = held_by.branch
+        if isinstance(held_by, Node):
+            held_by.scopes.pop(branch, None)
+            branch = held_by.branch
+            continue
+        if held_by.scopes is not None:  # the task that owns it
+            held_by.scopes.pop(branch, None)
+            if not held_by.scopes:
+                held_by.scopes = None  # owns none, as before its first
+        branch = _let_go_ended(held_by)
 
 
-def take_owned(t: Member) -> list[Branch]:
-    """Take from *t*, which has ended before them, the scopes it owns that
-    still hold something: none of them is held any more."""
-    scopes, t.scopes = t.scopes, None
-    for scope in scopes or ():
-        scope._node.held_by = None
-    return list(scopes or ())
+def _let_go_ended(t: Member) -> Branch | None:
+    """Drop *t* from the node that keeps it, ended, once it owns no scope;
+    returns that node's scope, to let go of in turn. None otherwise."""
+    node = t.held_in
+    if node is None or t.scopes:
+        return None
+    node.ended.pop(t.id, None)
+    t.held_in = None
+    return node.branch
+
+
+def levels(
+    nodes: Iterable[Node[M]], level: int, *, latest_first: bool = True
+) -> tuple[list[tuple[M, int]], list[tuple[Node[M], int]]]:
+    """Every task still running beneath *nodes*, at *level*, with its level:
+    one more under each task that owns the scope it is in, as a scope is no
+    level of its own; and every scope's node beneath, *nodes* included, with
+    the level of its tasks. A node's tasks latest first, for a cancel, unless
+    not *latest_first*."""
+    found: list[tuple[M, int]] = []
+    scopes: list[tuple[Node[M], int]] = []
+    pending = [(node, level) for node in nodes]
+    while pending:
+        node, at = pending.pop()
+        if node.branch is not None:
+            scopes.append((node, at))
+        # Latest first: a Pool launches its pending tasks in spawn order, and
+        # each is cancelled before a running one frees its slot
+        tasks = node.tasks.values()
+        for t in reversed(tasks) if latest_first else tasks:
+            found.append((t, at))
+            pending.extend((s._node, at + 1) for s in t.scopes or ())
+        for t in node.ended.values():
+            pending.extend((s._node, at + 1) for s in t.scopes or ())
+        pending.extend((s._node, at) for s in node.scopes)
+    return found, scopes
+
+
+def owned(t: Member) -> list[Node[Any]]:
+    """The nodes of the scopes *t* owns."""
+    return [scope._node for scope in t.scopes or ()]

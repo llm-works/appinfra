@@ -48,6 +48,9 @@ For API stability guarantees and deprecation policy, see
   reply Chan holds; `None` makes it unbounded.
 - `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`
   that closes it as the response ends, its client gone included.
+- `Task.cancel(timeout)` and `Scope.cancel(timeout)` kill what still runs once `timeout` has run
+  out, and reach the tasks of the scopes a task owns, each level down given a share of it
+  (`Reduced`, by default 0.7) or the same (`Flat`); `Shutdown` is the protocol of either.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.
@@ -86,10 +89,10 @@ For API stability guarantees and deprecation policy, see
   value, read and waited on by any number of readers), `Chan.call()` (sends a request and
   waits for its answer, a `ChanReply` answered without waiting, also across processes),
   `Correlator` for request and reply over a caller's transport, `Group` (tasks waited for
-  together, at most so many at once), `Scope` (tasks that end with their owner, and the
-  tasks those spawn, stopped and waited for at close), `Promise` (a value settled one time and
-  waited for by any number of callers, across processes as a `Chan`, and a `select()` case as
-  `ChanRecv(promise)`),
+  together, at most so many at once), `Scope` (tasks stopped together, and the tasks those
+  spawn: `cancel()`, `kill()`, `join()`; a cancel of its owner reaches them), `Promise` (a
+  value settled one time and waited for by any number of callers, across processes as a `Chan`,
+  and a `select()` case as `ChanRecv(promise)`),
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once, the rest pending:
   `spawn()` never waits; a `Scope` may be made on one), `Scheduler` (tasks in

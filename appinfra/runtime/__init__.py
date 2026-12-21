@@ -64,6 +64,7 @@ from .core.calls import loop_closing
 from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
+    Shutdown,
     Spawner,
     Target,
     Task,
@@ -93,6 +94,7 @@ from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerLoad, sync_lane
 from .scope import Scope
+from .timeout import Flat, Reduced, TimeoutPolicy
 
 __all__ = [
     "After",
@@ -105,6 +107,7 @@ __all__ = [
     "Config",
     "Correlator",
     "Factory",
+    "Flat",
     "Group",
     "Latest",
     "Lazy",
@@ -112,6 +115,7 @@ __all__ = [
     "Promise",
     "ProcessConfig",
     "ProcessDetail",
+    "Reduced",
     "Runtime",
     "Scheduler",
     "SchedulerConfig",
@@ -124,6 +128,7 @@ __all__ = [
     "NotRunningError",
     "ProcessExitError",
     "RuntimeFailedError",
+    "Shutdown",
     "Spawner",
     "StoppedError",
     "Target",
@@ -134,6 +139,7 @@ __all__ = [
     "TaskLostError",
     "TaskProcess",
     "TaskState",
+    "TimeoutPolicy",
     "WorkerNotReadyError",
     "aselect",
     "loop_closing",

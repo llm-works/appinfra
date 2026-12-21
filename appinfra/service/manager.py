@@ -104,7 +104,7 @@ def _take_message(book: Book, msg: Message, now: float) -> None:
 
 def _drain(inbox: Chan[Message]) -> None:
     """Answer the lookups and removals left in the closed *inbox*: no run follows."""
-    # A spawn left there is not taken: the scope's close stops its task
+    # A spawn left there is not taken: the scope's cancel stops its task
     while True:
         try:
             msg = inbox.recv(timeout=0)

@@ -200,10 +200,6 @@ def _raises_stopped_error() -> None:
     raise StoppedError("not a stop")
 
 
-def _failing_callback() -> None:
-    raise ValueError("callback failed")
-
-
 @pytest.fixture
 def reported(monkeypatch: pytest.MonkeyPatch) -> list[BaseException]:
     """Errors reported through threading.excepthook, kept instead of printed."""
@@ -957,67 +953,6 @@ class TestStops:
             assert _wait_until(lambda: lg.warning.called)
         args, _ = lg.warning.call_args
         assert args[0] == "task failed"
-
-
-class TestStopReaction:
-    """What reacts to a task's stop (a Scope with an owner) is called on
-    rt-io, never on the thread that stops the task."""
-
-    def test_it_runs_on_rt_io_not_on_the_cancelling_thread(self, rt):
-        entered, ran = threading.Event(), threading.Event()
-        threads: list[str] = []
-
-        def reacts() -> None:
-            threads.append(threading.current_thread().name)
-            ran.set()
-
-        def waits() -> None:
-            this_task()._on_stop(reacts)  # Private: what a Scope's owner gets
-            entered.set()
-            this_task().stop.wait()
-
-        t = rt.spawn(waits)
-        assert entered.wait(5.0)
-        t.cancel()
-        assert ran.wait(5.0)
-        assert threads == [rt._io._thread.name]  # Private: rt-io
-
-    def test_one_that_raises_is_logged_and_stops_nothing_else(self):
-        lg = MagicMock()
-        rt = Runtime(lg, local_config())
-        rt.start()
-        entered = threading.Event()
-
-        def waits() -> None:
-            this_task()._on_stop(_failing_callback)  # Private
-            entered.set()
-            this_task().stop.wait()
-
-        t = rt.spawn(waits)
-        assert entered.wait(5.0)
-        t.cancel()
-        assert t.wait(5.0) is None
-        rt.shutdown()  # joins rt-io: the call has run
-        assert "io callback failed" in [c.args[0] for c in lg.warning.call_args_list]
-
-    def test_taken_back_it_is_not_called(self, rt):
-        entered, release = threading.Event(), threading.Event()
-        calls: list[int] = []
-
-        def waits() -> None:
-            this_task()._on_stop(lambda: calls.append(1))()  # Private
-            entered.set()
-            release.wait(5.0)
-
-        t = rt.spawn(waits)
-        assert entered.wait(5.0)
-        t.cancel()
-        release.set()
-        assert t.join(5.0)
-        passed = threading.Event()
-        rt._io.call_soon(passed.set)  # Private: behind what the stop posted
-        assert passed.wait(5.0)
-        assert calls == []
 
 
 class TestStopOrder:

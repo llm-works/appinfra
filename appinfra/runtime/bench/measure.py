@@ -6,6 +6,7 @@ bytes allocated per item, and the rates tasks spawn and end at."""
 
 from __future__ import annotations
 
+import contextvars
 import gc
 import math
 import threading
@@ -95,6 +96,14 @@ def check_count(count: int) -> None:
     """Raise ValueError if *count* is less than 1."""
     if count < 1:
         raise ValueError(f"count must be at least 1, got {count}")
+
+
+def in_empty_context(spawn: Callable[[], T]) -> T:
+    """Call *spawn* in an empty contextvars context."""
+    # A task copies the spawner's context and sets its own variable in the copy:
+    # the copy's nodes, and so the bytes, depend on where the variables already
+    # in it hash, randomized per process. Empty, every process measures the same
+    return contextvars.Context().run(spawn)
 
 
 class Arrivals:

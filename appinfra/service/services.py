@@ -61,8 +61,8 @@ class Services(Task):
         """Start the manager task on *spawner*, a Runtime as a rule."""
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
-        # No timeout of its own: the manager closes it within the stop timeout
-        services = Scope(spawner, task_type=ServiceTask, timeout=0)
+        # The manager cancels it within the stop timeout
+        services = Scope(spawner, task_type=ServiceTask)
         thread: list[int] = []
         manager = Scope(spawner, task_type=cls).spawn(
             _manage,
@@ -94,7 +94,10 @@ class Services(Task):
             RuntimeError: Once the Services has stopped.
         """
         launch = _launch_of(service, target, restart, self._target)
-        task, msg = _launch(self._services, self._inbox, self._ends, launch)
+        try:
+            task, msg = _launch(self._services, self._inbox, self._ends, launch)
+        except StoppedError:  # the manager has cancelled the services' scope
+            raise RuntimeError("the Services has stopped") from None
         try:
             self._inbox.post(msg)
         except ChanClosedError:  # the manager is stopping the services

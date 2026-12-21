@@ -7,6 +7,7 @@ once, the first failure cancelling the rest."""
 from __future__ import annotations
 
 import functools
+import math
 import threading
 from collections.abc import Callable, Generator
 from typing import Any
@@ -145,7 +146,7 @@ class Group:
         # At once, if it has ended; a failure from now on cancels this one too
         task._when_ended(functools.partial(self._ended, task))
         if self._first_failed() is not None:
-            task.cancel()
+            task.cancel(math.inf)
 
     def _ended(self, task: Task) -> None:
         """A task's end hook: its failure cancels the others; neither blocks nor raises."""
@@ -159,9 +160,10 @@ class Group:
             self._failed = task
             others = [each for each in self._tasks if each is not task]
         # Latest first: a pool launches its pending tasks in spawn order, so each
-        # is cancelled before a running one frees its slot
+        # is cancelled before a running one frees its slot. No deadline: the
+        # group's wait decides how long they have
         for each in reversed(others):
-            each.cancel()
+            each.cancel(math.inf)
 
     def _snapshot(self) -> tuple[list[Task], Task | None]:
         """The tasks spawned so far, in spawn order, and the first to fail."""
