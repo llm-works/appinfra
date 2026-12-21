@@ -63,6 +63,19 @@ class Reduced(TimeoutPolicy):
         return dataclasses.replace(self, timeout=self.timeout * self.share)
 
 
+def checked(
+    timeout: float | TimeoutPolicy | None,
+) -> float | TimeoutPolicy | None:
+    """*timeout* as given, a cancel() argument.
+
+    Raises:
+        ValueError: For seconds that are not a number, 0 or more.
+    """
+    if timeout is not None and not isinstance(timeout, TimeoutPolicy):
+        Reduced(timeout)  # validates
+    return timeout
+
+
 def policy_of(
     timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
 ) -> TimeoutPolicy:

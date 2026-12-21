@@ -38,7 +38,7 @@ from .core.task import (
 )
 from .errors import StoppedError
 from .gated import Gated
-from .timeout import TimeoutPolicy
+from .timeout import TimeoutPolicy, checked
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -48,15 +48,11 @@ class Scope(Branch, Generic[T]):
     join() waits for each to end; leaving its ``with`` block does both, the
     cancel's deadline bounding the wait.
 
-    What one of its tasks spawns through this_task() is in the scope too. A
-    task's failure stays with it: the others run on, and the scope keeps no
-    outcome. It keeps a task only while it runs, so it suits work that keeps
-    coming, such as a task per connection. On this_task(), or with an owner,
-    a cancel or kill of that task reaches every task of the scope, a level
-    down (Task.cancel()), also once that task has ended; its end alone stops
-    none. A nested scope's tasks stop with the outer one too. Each of its
-    tasks is of its task_type, a Task subclass whose fields are class
-    attributes, at their defaults until whoever spawned the task sets them.
+    What one of its tasks spawns through this_task() is in the scope too, and
+    a task's failure stays with it. On this_task(), or with an owner, a cancel
+    or kill of that task reaches every task of the scope, a level down, also
+    once that task has ended; its end alone stops none. See
+    docs/api/runtime.md, Scope.
 
     Example:
         with Scope(this_task()) as scope:
@@ -316,6 +312,8 @@ class Scope(Branch, Generic[T]):
             task.cancel(self._timeout)
         elif late is not None:
             task.cancel(late)
+        elif not running and self._owner_left():  # let go since the check
+            task.cancel()
         return task
 
     def _check_open(self) -> None:
@@ -357,6 +355,7 @@ class Scope(Branch, Generic[T]):
         Task.cancel(*timeout*) does: the scope is no level of its own. A task
         held later is cancelled with the first cancel's timeout. Returns at
         once: ``scope.cancel().join()``."""
+        checked(timeout)  # before any state: a refused one leaves none
         with self._spawn_lock:  # a spawn under way has added its task by now
             if not self._cancelled:
                 self._cancelled, self._timeout = True, timeout
@@ -445,7 +444,14 @@ class Scope(Branch, Generic[T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self.cancel().join()
+        self.cancel(self._exit_timeout()).join()
+
+    def _exit_timeout(self) -> float | TimeoutPolicy | None:
+        """What leaving the block cancels with: the cancel that reached the
+        scope already, its own or through its owner; else the default."""
+        if self._cancelled:
+            return self._timeout
+        return self._cancelled_with()
 
     async def __aenter__(self) -> Self:
         return self
@@ -459,7 +465,7 @@ class Scope(Branch, Generic[T]):
         """cancel(), then ajoin() through every cancel of the caller, which is
         raised once the tasks have ended; a runtime task's kill kills them and
         is raised at once."""
-        tasks = self.cancel()._joinable()
+        tasks = self.cancel(self._exit_timeout())._joinable()
         if was_killed():  # before the exit began: no wait at all
             self.kill()
             raise asyncio.CancelledError

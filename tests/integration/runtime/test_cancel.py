@@ -23,8 +23,12 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.chan.io import Timer
+from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.task import TaskContext, _Task
+from appinfra.runtime.timeout import TimeoutPolicy
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
+from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -152,6 +156,65 @@ def test_cancels_with_one_timeout_arm_one_timer(
     assert all(task.join(DUE) for task in tasks)
 
 
+def test_a_spawn_racing_its_owners_cancel_is_reached(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task held in a scope of the owner as the owner's cancel begins: the
+    cancel reaches it, or its spawn sees the cancel."""
+    contexts: Chan[TaskContext] = Chan(1)
+
+    def owner() -> bool:
+        contexts.send(this_task())
+        return this_task().stop.wait(DUE)
+
+    owning = rt.spawn(owner)
+    context = contexts.recv(DUE)
+    spawned: list[Task] = []
+    cancel_one = _Runtime._cancel_one
+
+    def spawn_first(self: _Runtime, t: _Task, policy: TimeoutPolicy) -> bool:
+        if not spawned:  # another thread's spawn, as the cancel begins
+            spawned.append(Scope(rt, owner=context).spawn(nest, Chan(None), 1))
+        return cancel_one(self, t, policy)
+
+    monkeypatch.setattr(_Runtime, "_cancel_one", spawn_first)  # Private
+    owning.cancel()
+    assert owning.wait(DUE) is True
+    assert spawned[0].wait(DUE) is True  # it saw its stop
+
+
+def test_an_interrupt_in_a_cancel_leaves_none_beneath_uncancelled(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The interrupt is raised once every task reached is cancelled."""
+    spawned: Chan[Task] = Chan(None)
+
+    def owner() -> bool:
+        scope = Scope(this_task())
+        for _ in range(2):
+            spawned.send(scope.spawn(nest, Chan(None), 1))
+        return this_task().stop.wait(DUE)
+
+    owning = rt.spawn(owner)
+    tasks = [spawned.recv(DUE) for _ in range(2)]
+    cancel = _Runtime._cancel
+
+    def interrupted(self: _Runtime, t: _Task) -> None:
+        if t is owning._t:  # Private
+            raise KeyboardInterrupt
+        cancel(self, t)
+
+    monkeypatch.setattr(_Runtime, "_cancel", interrupted)  # Private
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            owning.cancel(math.inf)
+        assert [task.wait(DUE) for task in tasks] == [True, True]
+    finally:
+        monkeypatch.undo()
+        owning.cancel(0)
+    assert owning.join(DUE)
+
+
 def test_a_kill_of_an_ended_owner_kills_its_tasks(rt: Runtime) -> None:
     entered, release = threading.Event(), threading.Event()
 
@@ -195,12 +258,94 @@ def test_a_task_held_after_a_scopes_cancel_gets_its_timeout(rt: Runtime) -> None
     assert late._t.cancelled == Flat(2.0)  # Private
 
 
-def test_a_scopes_kill_kills_every_task(rt: Runtime) -> None:
+def test_leaving_the_block_keeps_a_cancel_given_in_it(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A longer timeout than the config's stop_timeout holds past the exit."""
     entered, release = threading.Event(), threading.Event()
-    scope = Scope(rt)
-    tasks = [scope.spawn(stubborn, entered, release) for _ in range(2)]
+    monkeypatch.setattr(Scope, "join", lambda self, timeout=None: True)  # no wait
     try:
+        with Scope(rt) as scope:
+            task = scope.spawn(stubborn, entered, release)
+            assert entered.wait(DUE)
+            scope.cancel(Flat(100.0))
+            given = task._t.deadline  # Private
+        assert task._t.deadline == given
+    finally:
+        release.set()
+    assert task.join(DUE)
+
+
+def test_leaving_the_block_keeps_the_owners_cancel(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exit of a scope its owner's cancel reached gives no shorter one."""
+    entered, release = threading.Event(), threading.Event()
+    spawned: Chan[Task] = Chan(1)
+    monkeypatch.setattr(Scope, "join", lambda self, timeout=None: True)  # no wait
+
+    def owner() -> float:
+        with Scope(this_task()) as scope:
+            task = scope.spawn(stubborn, entered, release)
+            spawned.send(task)
+            this_task().stop.wait(DUE)
+        return task._t.deadline  # Private
+
+    owning = rt.spawn(owner)
+    try:
+        task = spawned.recv(DUE)
         assert entered.wait(DUE)
+        owning.cancel(Flat(100.0))
+        given = task._t.deadline  # Private
+        assert owning.wait(DUE) == given
+    finally:
+        release.set()
+    assert task.join(DUE)
+
+
+def test_a_spawn_racing_the_last_task_of_an_ended_owner_is_cancelled(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner is let go between the scope's check and the spawn: the task
+    is cancelled, as one racing a cancel."""
+    entered, release = threading.Event(), threading.Event()
+
+    def owner() -> Scope:
+        scope = Scope(this_task())
+        scope.spawn(stubborn, entered, release)
+        return scope
+
+    owning = rt.spawn(owner)
+    scope = owning.wait(DUE)
+    assert entered.wait(DUE)
+    check_open = Scope._check_open
+
+    def then_let_go(self: Scope) -> None:
+        check_open(self)  # passes: the ended owner still holds the scope
+        release.set()  # its last task ends
+        assert wait_until(lambda: owning._t.held_in is None, DUE)  # Private
+
+    monkeypatch.setattr(Scope, "_check_open", then_let_go)  # Private
+    late = scope.spawn(nest, Chan(None), 1)
+    assert late.wait(DUE) is True  # it saw its stop
+
+
+def test_a_scope_refusing_a_timeout_is_left_as_it_was(rt: Runtime) -> None:
+    scope = Scope(rt)
+    first = scope.spawn(nest, Chan(None), 1)
+    with pytest.raises(ValueError, match="0 or more"):
+        scope.cancel(-1.0)
+    second = scope.spawn(nest, Chan(None), 1)  # still takes tasks
+    assert scope.cancel().join(DUE)
+    assert [first.wait(0), second.wait(0)] == [True, True]
+
+
+def test_a_scopes_kill_kills_every_task(rt: Runtime) -> None:
+    entered, release = [threading.Event(), threading.Event()], threading.Event()
+    scope = Scope(rt)
+    tasks = [scope.spawn(stubborn, each, release) for each in entered]
+    try:
+        assert all(each.wait(DUE) for each in entered)  # each call has begun
         assert scope.kill() is scope
         assert all(task.lost for task in tasks)  # threads: lost at once
         assert not scope.alive()

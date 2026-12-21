@@ -770,7 +770,7 @@ runtime:
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
-| `stop_timeout` | `5s` | how long `shutdown()` and `flush()` wait when given no timeout |
+| `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)); and what `shutdown()` and `flush()` wait when given none |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
 | `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
@@ -1459,11 +1459,11 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   returns at once, or, in a worker or a process task's child, once the main process holds the
   task
 - leaving the `with` block is `cancel().join()`: the config's `stop_timeout` bounds it, then the
-  kill and `kill_timeout`. A `cancel(t)` in the block sets the deadline itself; `cancel(0)`
-  kills at once. Leaving `async with` waits through every cancel of the owner, however often it
-  comes, and raises it once the tasks have ended, as `asyncio.TaskGroup` does. An owner killed
-  there (`Task.kill()`) kills them and raises at once; a thread owner is declared lost, as any
-  thread is
+  kill and `kill_timeout`. A cancel that reached the scope first, a `cancel(t)` in the block or
+  its owner's, sets the deadline instead, longer or shorter; `cancel(0)` kills at once. Leaving
+  `async with` waits through every cancel of the owner, however often it comes, and raises it
+  once the tasks have ended, as `asyncio.TaskGroup` does. An owner killed there (`Task.kill()`)
+  kills them and raises at once; a thread owner is declared lost, as any thread is
 - a failure stays with its task: the others run on, and the scope keeps no outcome. Wait on the
   `Task`, or pass `done=` to receive it
 
