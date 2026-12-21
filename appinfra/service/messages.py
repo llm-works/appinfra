@@ -69,12 +69,19 @@ class Ready:
 
 @dataclass(frozen=True)
 class Stopped:
-    """The run of task *task_id* ended with its stop set: never restarted.
-    *reply*, if any, is answered once the services depending on it have
-    ended: it finalizes then."""
+    """The run of task *task_id* ended with its stop set: never restarted."""
 
     task_id: int
-    reply: ChanReply[None] | None = None
+
+
+@dataclass(frozen=True)
+class Finalizing:
+    """The run of task *task_id* left its run() with its stop set and is to
+    finalize: *reply* is answered once the services depending on it have
+    ended, as the Services stops, at once otherwise."""
+
+    task_id: int
+    reply: ChanReply[None]
 
 
 @dataclass(frozen=True)
@@ -106,4 +113,4 @@ class Forget:
 
 # What the manager is told: by a spawn, by a service's run, by a lookup and
 # by a removal
-Message = Spawned | Started | Ready | Stopped | Current | Forget | Remove
+Message = Spawned | Started | Ready | Stopped | Finalizing | Current | Forget | Remove

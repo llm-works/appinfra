@@ -12,6 +12,14 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
 
+def check_kill_timeout(seconds: float) -> None:
+    """ValueError unless *seconds* is a finite number of seconds, 0 or more."""
+    if isinstance(seconds, bool) or not 0 <= seconds < math.inf:
+        raise ValueError(
+            f"kill_timeout must be a finite number of seconds, 0 or more, not {seconds!r}"
+        )
+
+
 @dataclass(frozen=True)
 class TimeoutPolicy(ABC):
     """A cancel's timeout: seconds a task has to end before it is killed,
@@ -31,12 +39,8 @@ class TimeoutPolicy(ABC):
             raise ValueError(
                 f"a timeout must be a number of seconds, 0 or more, not {self.timeout!r}"
             )
-        kill = self.kill_timeout
-        if kill is not None and (isinstance(kill, bool) or not 0 <= kill < math.inf):
-            raise ValueError(
-                "kill_timeout must be a finite number of seconds, 0 or more, "
-                f"not {kill!r}"
-            )
+        if self.kill_timeout is not None:
+            check_kill_timeout(self.kill_timeout)
 
     @abstractmethod
     def next(self) -> TimeoutPolicy:
@@ -113,8 +117,9 @@ def policy_of(
     timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
 ) -> TimeoutPolicy:
     """The policy a cancel() argument gives: *default* for None, *default*
-    with the seconds as its timeout, a policy as it is; one with no
-    kill_timeout takes *default*'s. Refused as checked() refuses one."""
+    with the seconds as its timeout, its share too; a policy as it is, its
+    share its own, and with *default*'s kill_timeout if it has none.
+    Refused as checked() refuses one."""
     if timeout is None:
         return default
     if not isinstance(timeout, TimeoutPolicy):

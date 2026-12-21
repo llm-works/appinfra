@@ -61,12 +61,21 @@ class Services(Task):
     _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
-    def start(cls, spawner: Spawner, config: Config) -> Services:
+    def start(
+        cls,
+        spawner: Spawner,
+        config: Config,
+        *,
+        timeout: float | None = None,
+        stop: StopSignal | None = None,
+    ) -> Services:
         """Start the manager task on *spawner*, a Runtime as a rule; returns
-        once it runs.
+        once it runs, which a full Pool or an unsettled After holds back.
 
         Raises:
             RuntimeError: If the task ended before it ran.
+            TimeoutError: If it has not run within *timeout* seconds.
+            StoppedError: If *stop* is set meanwhile.
         """
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
@@ -85,10 +94,7 @@ class Services(Task):
             target=Target.LOCAL,
             done=done,
         )
-        # The services' scope is the manager's own: made by it as it starts
-        _, services = select(ChanRecv(up), ChanRecv(done))
-        if isinstance(services, TaskDone):
-            raise RuntimeError("the Services ended before it started")
+        services = _scope_of(manager, up, done, timeout, stop)
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
         manager._services, manager._target = services, config.target
         return manager
@@ -251,6 +257,29 @@ def _depends_on(service: Service) -> tuple[str, ...]:
 def _left(deadline: float | None) -> float | None:
     """Seconds left until *deadline*, 0 once passed; None for no deadline."""
     return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _scope_of(
+    manager: Task,
+    up: Chan[Scope[ServiceTask]],
+    done: Chan[TaskDone],
+    timeout: float | None,
+    stop: StopSignal | None,
+) -> Scope[ServiceTask]:
+    """The services' scope *manager* makes as it starts and sends on *up*;
+    the manager cancelled if given up on, as Services.start() raises."""
+    scope: Scope[ServiceTask] | TaskDone
+    try:
+        _, scope = select(ChanRecv(up), ChanRecv(done), timeout=timeout, stop=stop)
+    except (TimeoutError, StoppedError):
+        manager.cancel()  # given up on: not left to take a slot later
+        raise
+    if isinstance(scope, TaskDone):  # chosen of two ready: it may have run
+        try:
+            scope = up.recv(timeout=0)
+        except TimeoutError:
+            raise RuntimeError("the Services ended before it started") from None
+    return scope
 
 
 def _own_scope(spawner: Spawner, me: TaskContext) -> Scope[ServiceTask]:

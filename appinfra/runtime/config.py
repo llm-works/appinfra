@@ -13,6 +13,7 @@ from typing import Any
 
 from ..time.delta import delta_to_secs
 from .core.task import Target
+from .timeout import Reduced, check_kill_timeout
 
 # The start methods a process task's child may use. Not fork: a running
 # runtime always has threads, and a forked child can inherit a lock one of
@@ -76,7 +77,7 @@ class Config:
 
     process: ProcessConfig = field(default_factory=ProcessConfig)
     stop_timeout: float = 5.0
-    stop_share: float = 0.7
+    stop_share: float = Reduced.share
     kill_timeout: float = 1.0
     default_target: Target = Target.LOCAL
 
@@ -88,11 +89,7 @@ class Config:
         numeric = isinstance(share, int | float) and not isinstance(share, bool)
         if not numeric or not 0 < share <= 1:
             raise ValueError(f"stop_share must be in (0, 1], not {share!r}")
-        if isinstance(self.kill_timeout, bool) or not 0 <= self.kill_timeout < math.inf:
-            raise ValueError(
-                "kill_timeout must be a finite number of seconds, 0 or more, "
-                f"not {self.kill_timeout!r}"
-            )
+        check_kill_timeout(self.kill_timeout)
         if not isinstance(self.default_target, Target):
             kind = type(self.default_target).__name__
             raise TypeError(f"default_target must be a Target, not {kind}")

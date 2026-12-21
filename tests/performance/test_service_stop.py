@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 from appinfra.runtime import TaskDone
 from appinfra.service.book import Book
-from appinfra.service.messages import Started, Stopped
+from appinfra.service.messages import Finalizing, Started
 from tests.helpers.book import Run, told
 from tests.helpers.perf import times_under
 
@@ -62,7 +62,7 @@ def stop_time() -> tuple[float]:
     book.stop_restarts()
     replies = {task_id: Reply() for task_id in scope.alive}
     for task_id, reply in replies.items():
-        book.stopped(Stopped(task_id, reply))  # type: ignore[arg-type]
+        book.finalizing(Finalizing(task_id, reply))  # type: ignore[arg-type]
     assert not replies[1].answered  # the others depend on it
     for task_id in range(SERVICES, 0, -1):
         assert replies[task_id].answered

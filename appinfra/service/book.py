@@ -28,6 +28,7 @@ from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
 from .messages import (
     READY,
     Current,
+    Finalizing,
     Forget,
     Launch,
     Readiness,
@@ -149,16 +150,18 @@ class Book:
         for task_id in list(self._waiting.get(run.name, ())):
             self._release(task_id)
 
-    def stopped(self, msg: Stopped) -> None:
-        """The run of *msg* ended with its stop set, though it may have
-        returned; answered at once, or as the Services stops, once no run
-        depends on it."""
+    def stopped(self, msg: Stopped | Finalizing) -> None:
+        """The run of *msg* ended with its stop set, though it may have returned."""
         run = self._runs.get(msg.task_id)
         if run is not None:
             run.stopped = True
-        if msg.reply is None:
-            return
-        if run is not None and self._stopping and run.name in self._users:
+
+    def finalizing(self, msg: Finalizing) -> None:
+        """The run of *msg*, stopped, is to finalize: answered at once, or as
+        the Services stops, once no run depends on it."""
+        self.stopped(msg)
+        run = self._runs.get(msg.task_id)
+        if run is not None and self._holds(run):
             run.ending = msg.reply
         else:
             msg.reply.answer(None)
@@ -170,6 +173,8 @@ class Book:
         run = self._runs.pop(done.task_id, None)
         if run is None:
             return
+        if run.ending is not None:  # lost waiting: it finalizes, if it can
+            run.ending.answer(None)
         if run.go is not None:
             self._unhold(done.task_id, run)
         for name in run.depends_on:
@@ -247,6 +252,14 @@ class Book:
     def running(self) -> bool:
         """True while a run taken has not ended."""
         return bool(self._runs)
+
+    def _holds(self, run: _Run) -> bool:
+        """True if *run*, stopped, waits to finalize for the runs on it."""
+        # _stopping is set before a run stopped with the Services asks: the
+        # runtime marks every stop of a cancel before it cancels any task, so
+        # the manager sees its own stop set as it takes the first such ask.
+        # One removed was cut loose from those depending on it: it waits for none
+        return self._stopping and not run.removed and run.name in self._users
 
     def _unuse(self, name: str) -> None:
         """A run depending on *name* has ended: the run holding it, waiting

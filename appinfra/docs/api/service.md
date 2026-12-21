@@ -1,7 +1,7 @@
 # Service Module
 
 Long-running work, each service a task of [`appinfra.runtime`](runtime.md): started in dependency
-order, watched until ready, and stopped in reverse order within a time bound.
+order, watched until ready, and finalized in reverse order within a time bound.
 
 ## Overview
 
@@ -15,7 +15,7 @@ order, watched until ready, and stopped in reverse order within a time bound.
 - **Readiness**: a service is ready as `run()` begins, or once it calls `ready()` itself; one not
   ready within the start timeout is stopped
 - **Dependencies**: a service names the services it needs in `depends_on`; it starts once each
-  of them is ready and is stopped before them
+  of them is ready and finalizes before them
 - **An ordered, bounded stop**: `Services.cancel()`, or a stop of the runtime, stops every
   service; each finalizes after the services depending on it, and the runtime kills one that has
   not ended within the cancel's timeout
@@ -74,9 +74,12 @@ with Runtime(lg) as rt:
 
 ## Services
 
-`Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
-and returns it once it runs: a `Services`, which is a `Task`. It waits for the task to start, so
-it is not for an event loop's thread, and raises `RuntimeError` if the task ended before it ran.
+`Services.start(spawner, config, *, timeout=None, stop=None)` starts the manager task on
+`spawner`, a `Runtime` as a rule, and returns it once it runs: a `Services`, which is a `Task`.
+It waits for the task to start, so it is not for an event loop's thread. A `Pool` with no free
+slot, or an `After` whose promise is not settled yet, holds that start back: `timeout` and
+`stop` bound the wait, with `TimeoutError` or `StoppedError`, and the task is then cancelled.
+It raises `RuntimeError` if the task ended before it ran.
 The manager runs in the caller's process; its
 services run where `spawn()` or `config.target` says (see
 [Where services run](#where-services-run)). A `Pool` as the spawner gives the manager one of its
@@ -196,7 +199,8 @@ and so does a stop of the runtime the `Services` is on: the cancel reaches the `
 services as it reaches any task and the scope it owns (see the runtime's
 [Stopping](runtime.md#stopping)). Every service is told to stop at once. They end in reverse
 dependency order: a service whose `run()` has ended calls `finalize()` only once every service
-depending on it has ended.
+depending on it has ended. A dependency leaves its `run()` with its dependents, so it serves them
+no longer: what a dependent still sends a dependency, it sends before its own `run()` returns.
 
 ```
 web depends on api, api on db; all three are told to stop at once
@@ -208,12 +212,15 @@ db:  finalizes once api has ended
 
 The cancel's timeout bounds the stop, and the runtime does the kills: the services have what a
 task's scope gets of the timeout (its policy's `next()`), and the `Services` task the rest. A
-service killed counts as ended, and those it depended on go on.
+cancel given no timeout has the runtime's `stop_timeout`: at the defaults, the services get
+2.9 s to end and 0.6 s more before they are lost. `services.cancel(30.0)`, `rt.cancel(30.0)` or
+a longer `stop_timeout` in the runtime's config gives them more. A service killed counts as
+ended, and those it depended on go on.
 
 A kill is `Task.kill()`: a service on a thread that ignores its stop cannot be ended, and its
-task is lost the runtime's `kill_timeout` after the kill, with a warning. The cancel reaches what
-else is in the scope too: a spawn the manager had not taken yet, and tasks the services spawned
-through `this_task()`.
+task is lost its cancel's `kill_timeout` after the kill (the 0.6 s above), with a warning. The
+cancel reaches what else is in the scope too: a spawn the manager had not taken yet, and tasks
+the services spawned through `this_task()`.
 
 ## Tasks a service spawns
 

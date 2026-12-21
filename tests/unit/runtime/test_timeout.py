@@ -121,6 +121,11 @@ def test_a_cancel_argument_resolves_to_a_policy() -> None:
     assert policy_of(Flat(2.0), default) == Flat(2.0, kill_timeout=1.0)
 
 
+def test_an_explicit_reduced_keeps_its_own_share() -> None:
+    default = Reduced(5.0, share=0.5, kill_timeout=1.0)
+    assert policy_of(Reduced(10.0), default) == Reduced(10.0, 0.7, kill_timeout=1.0)
+
+
 def test_seconds_take_the_defaults_share() -> None:
     default = Reduced(5.0, share=0.5, kill_timeout=1.0)
     assert policy_of(1.2, default) == Reduced(1.2, share=0.5, kill_timeout=1.0)

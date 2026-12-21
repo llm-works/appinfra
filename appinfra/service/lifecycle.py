@@ -23,7 +23,7 @@ from ..runtime import (
 )
 from .base import Service
 from .errors import SetupError
-from .messages import Message, Readiness, Ready, Started, Stopped
+from .messages import Finalizing, Message, Readiness, Ready, Started, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -97,7 +97,7 @@ async def _finalize(
     async def end() -> None:
         if service.stopping.is_set():
             with contextlib.suppress(ChanClosedError):  # the Services has stopped
-                await inbox.acall(lambda reply: Stopped(me.id, reply))
+                await inbox.acall(lambda reply: Finalizing(me.id, reply))
         with _finalizing(service):
             await me.call(steps(service.finalize))
 

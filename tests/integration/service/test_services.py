@@ -7,7 +7,9 @@ manager owns, and its stop."""
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -20,6 +22,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     StoppedError,
+    StopSignal,
     Target,
     TaskKind,
     TaskState,
@@ -32,6 +35,7 @@ from appinfra.service import (
     Services,
     StartTimeoutError,
 )
+from appinfra.service import services as services_module
 from appinfra.service.messages import READY
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
@@ -302,6 +306,48 @@ def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -
         tasks[0].cancel()
         tasks[2].wait_ready(DUE)
         assert services.cancel().join(DUE)
+
+
+@pytest.mark.parametrize("given_up", ["timeout", "stop"])
+def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> None:
+    """Its manager is cancelled, not left pending for the slot."""
+    held = threading.Event()
+    with Runtime(lg) as rt:
+        pool = Pool(rt, 1)
+        holder = pool.spawn(held.wait, DUE)
+        try:
+            if given_up == "timeout":
+                # The timeout is the subject: a short one, the path expected to pass it
+                with pytest.raises(TimeoutError):
+                    Services.start(pool, Config(target=Target.LOCAL), timeout=0.05)
+            else:
+                stop = StopSignal()
+                stop.set()
+                with pytest.raises(StoppedError):
+                    Services.start(pool, Config(target=Target.LOCAL), stop=stop)
+        finally:
+            held.set()
+        assert holder.join(DUE)
+        assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
+
+
+def test_a_manager_that_ran_and_ended_at_once_still_starts(
+    lg: Logger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its scope and its end both there as start() looks: it ran, so the
+    Services is handed back, stopped."""
+    with Runtime(lg) as rt:
+
+        def raced(*cases: Any, **_: Any) -> tuple[int, Any]:
+            up, done = cases[0].chan, cases[1].chan
+            up.send(up.recv(timeout=DUE))  # it ran: its scope stays there
+            rt.cancel()
+            return 1, done.recv(timeout=DUE)  # the end chosen of the two
+
+        monkeypatch.setattr(services_module, "select", raced)
+        services = Services.start(rt, Config(target=Target.LOCAL))
+        with pytest.raises(RuntimeError, match="the Services has stopped"):
+            services.spawn(Tier(lg, "svc", Chan(None)))
 
 
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(

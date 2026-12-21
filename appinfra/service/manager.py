@@ -22,7 +22,16 @@ from ..runtime import (
 )
 from .book import Book, Respawn
 from .config import Config
-from .messages import Current, Forget, Message, Remove, Spawned, Started, Stopped
+from .messages import (
+    Current,
+    Finalizing,
+    Forget,
+    Message,
+    Remove,
+    Spawned,
+    Started,
+    Stopped,
+)
 
 
 def manage(
@@ -107,12 +116,15 @@ def _take_message(book: Book, msg: Message, now: float) -> None:
         book.remove(msg)
     elif isinstance(msg, Stopped):
         book.stopped(msg)
+    elif isinstance(msg, Finalizing):
+        book.finalizing(msg)
     else:
         book.ready(msg)
 
 
 def _drain(inbox: Chan[Message]) -> None:
-    """Answer the lookups and removals left in the closed *inbox*: no run follows."""
+    """Answer the lookups, removals and finalize asks left in the closed
+    *inbox*: no run follows, and each run asking finalizes at once."""
     # A spawn left there is not taken: the scope's cancel stops its task
     while True:
         try:
@@ -121,5 +133,5 @@ def _drain(inbox: Chan[Message]) -> None:
             return
         if isinstance(msg, Current | Remove):
             msg.reply.answer(None)
-        elif isinstance(msg, Stopped) and msg.reply is not None:
+        elif isinstance(msg, Finalizing):
             msg.reply.answer(None)  # it finalizes at once

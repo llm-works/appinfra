@@ -293,9 +293,10 @@ is killed, as `kill()` does. `None` is the config's `stop_timeout`, and `math.in
 The cancel reaches the tasks of the scopes the task owns (see [Scope](#scope)), a level down per
 owner, and each level gets what a `TimeoutPolicy` gives it:
 
-- `Reduced(timeout, share=0.7)`, what plain seconds and `None` give: each level down gets `share`
-  of the timeout above for its timeout and its `kill_timeout` together, so an owner keeps the
-  rest for itself once what it owns has ended
+- `Reduced(timeout, share=0.7)`, what plain seconds and `None` give, with the config's
+  `stop_share` as their share: each level down gets `share` of the timeout above for its timeout
+  and its `kill_timeout` together, so an owner keeps the rest for itself once what it owns has
+  ended. A `Reduced` given to a cancel keeps its own share, 0.7 unless given
 - `Flat(timeout)`: every level gets the same
 
 A policy carries the kill grace too: `Reduced(10.0, kill_timeout=2.0)`; one given none, plain

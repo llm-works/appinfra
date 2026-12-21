@@ -137,8 +137,9 @@ For API stability guarantees and deprecation policy, see
   `timeout` no longer bounds the wait for the manager's answer.
 - **Breaking:** a `Services` owns its services' scope, so a stop of the runtime stops them as
   `services.cancel(timeout)` does: all told at once, each finalizing after the services depending
-  on it. `service.Config.stop_timeout` is removed: the cancel's timeout bounds the stop, and the
-  runtime does the kills. `Services.start()` returns once its task runs.
+  on it. `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop,
+  the runtime's `stop_timeout` (5 s) if none is given, and the runtime does the kills.
+  `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
 - `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
   the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
   running then is logged.

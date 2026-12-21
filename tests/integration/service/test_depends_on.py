@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A service's depends_on: it starts once those it names are ready, is
-stopped before them, and a cycle is refused."""
+"""A service's depends_on: it starts once those it names are ready,
+finalizes before them, and a cycle is refused."""
 
 from __future__ import annotations
 

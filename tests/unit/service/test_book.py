@@ -7,6 +7,7 @@ on a fake clock; and the package's public API."""
 from __future__ import annotations
 
 import gc
+from typing import Any
 from unittest.mock import MagicMock
 
 import appinfra.service
@@ -19,10 +20,11 @@ from appinfra.service import (
 from appinfra.service.book import Book, _Run
 from appinfra.service.manager import _take
 from appinfra.service.messages import (
+    Finalizing,
     Message,
     Ready,
+    Remove,
     Started,
-    Stopped,
     TimedOut,
 )
 from tests.helpers.book import FakeScope, Run, ready, spawn, told
@@ -496,7 +498,7 @@ class TestCycle:
 def ending(book: Book, task_id: int) -> ChanReply[None]:
     """The run of *task_id* left its run() on its stop: the reply it waits on."""
     reply: ChanReply[None] = ChanReply()
-    book.stopped(Stopped(task_id, reply))
+    book.finalizing(Finalizing(task_id, reply))
     return reply
 
 
@@ -554,6 +556,29 @@ class TestEnding:
         assert not answered(db)
         book.ended(scope.end(2))  # its gate stopped it
         assert answered(db)
+
+    def test_one_ending_before_those_on_it_still_finalizes(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        """Lost with them, its end taken first: it does not wait for good."""
+        self.tiers(book, scope)
+        book.stop_restarts()
+        db, api = ending(book, 1), ending(book, 2)
+        book.ended(scope.end(1))
+        assert answered(db)
+        book.ended(scope.end(2))
+        assert answered(api)
+
+    def test_one_removed_before_the_stop_waits_for_none_on_it(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        """Cut loose from them by its removal: its own cancel's time is its own."""
+        self.tiers(book, scope)
+        removed: ChanReply[Any] = ChanReply()
+        book.remove(Remove("db", 2.0, removed))
+        book.stop_restarts()
+        assert answered(ending(book, 1))
+        assert not answered(ending(book, 2))  # api: web runs on
 
     def test_a_manager_closing_lets_those_waiting_finalize(
         self, book: Book, scope: FakeScope

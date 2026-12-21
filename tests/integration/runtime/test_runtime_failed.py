@@ -149,6 +149,7 @@ def test_a_failure_while_the_runtime_starts_still_ends_a_bare_join(
     for thread in threading.enumerate():
         if thread.name == FAIL_THREAD:
             thread.join(DUE)  # ran before start() went on, as in the race
+            assert not thread.is_alive()
     rt.start()
     try:
         with pytest.raises(RuntimeFailedError, match="appinfra-rt-io"):

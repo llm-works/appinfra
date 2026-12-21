@@ -23,7 +23,7 @@ class Service(ABC):
     """True for a service that calls ready() itself, within the start timeout."""
 
     depends_on: tuple[str, ...] = ()
-    """Names of the services it starts after, once ready, and stops before."""
+    """Names of the services it starts after, once ready, and finalizes before."""
 
     default_target: Target | None = None
     """Where its runs go when spawn() names none; None: Config.target."""
