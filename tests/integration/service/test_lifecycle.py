@@ -188,10 +188,10 @@ def test_a_run_the_runtime_closes_under_skips_its_finalize() -> None:
         services.spawn(deaf)
         assert deaf.running.wait(DUE)
         assert services.cancel().join(DUE)
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
     finally:
         release.set()
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
     assert not deaf.finalized
     logged = [c.args[0] for c in lg.warning.call_args_list]
     assert "finalize failed" not in logged

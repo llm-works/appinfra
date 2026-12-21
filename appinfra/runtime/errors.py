@@ -16,8 +16,8 @@ class NotRunningError(RuntimeError):
 
 class RuntimeFailedError(NotRunningError):
     """A thread of the runtime's own, rt-io or its log thread, ended with an
-    exception, its cause: the runtime stopped its tasks, and spawn() and
-    shutdown() raise this."""
+    exception, its cause: the runtime cancelled its tasks, and spawn() and
+    join() raise this."""
 
     def __init__(self, thread: str) -> None:
         super().__init__(thread)  # in args: pickling passes it back

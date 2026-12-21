@@ -27,7 +27,7 @@ def rt() -> Iterator[Runtime]:
     rt = Runtime(MagicMock(), local_config())
     rt.start()
     yield rt
-    rt.shutdown(timeout=DUE)
+    rt.cancel(DUE).join()
 
 
 def _timed_out(*_: object) -> None:

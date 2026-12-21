@@ -35,7 +35,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -450,7 +450,7 @@ class TestStop:
         t = rt.spawn(lambda: ch.recv(stop=this_task().stop))
         assert _wait_until(lambda: _waiting(ch, receivers=1))
         t.detach()
-        rt.shutdown()
+        rt.cancel().join()
         assert _waiting(ch)
         lg.warning.assert_not_called()
 

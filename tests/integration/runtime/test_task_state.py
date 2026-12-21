@@ -38,7 +38,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config(kill_timeout=DUE))
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 # -- what the tasks call: module level, so a child imports them ----------------

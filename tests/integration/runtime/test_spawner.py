@@ -515,27 +515,27 @@ class TestMade:
         rt = Runtime(quiet_lg(), ROUTED, spawner=make)
         with pytest.raises(ValueError, match="no spawner"):
             rt.start()
-        with pytest.raises(NotRunningError):  # shut down, not left half-started
+        with pytest.raises(NotRunningError):  # ended, not left half-started
             rt.spawn(where)
 
-    def test_sched_before_the_failed_starts_shutdown_is_refused(self) -> None:
+    def test_sched_before_the_failed_starts_end_is_refused(self) -> None:
         """Its spawner not made, the runtime runs no SCHED task here meanwhile."""
-        shutdown, seen = Runtime.shutdown, list[str]()
+        cancel, seen = Runtime.cancel, list[str]()
 
         def make(rt: Runtime) -> Scheduler:
             raise ValueError("no spawner")
 
-        def spawning(rt: Runtime, *args: Any, **kwargs: Any) -> None:
+        def spawning(rt: Runtime, *args: Any, **kwargs: Any) -> Runtime:
             if not seen:  # the rollback's, not those after it
                 try:
                     rt.spawn(where, target=Target.SCHED).wait(DUE)
                     seen.append("ran")
                 except RuntimeError as e:
                     seen.append(str(e))
-            shutdown(rt, *args, **kwargs)
+            return cancel(rt, *args, **kwargs)
 
         rt = Runtime(quiet_lg(), local_config(), spawner=make)
-        with mock.patch.object(Runtime, "shutdown", autospec=True) as patched:
+        with mock.patch.object(Runtime, "cancel", autospec=True) as patched:
             patched.side_effect = spawning
             with pytest.raises(ValueError, match="no spawner"):
                 rt.start()
@@ -559,7 +559,7 @@ class TestMade:
                 with pytest.raises(NotRunningError):
                     rt.spawn(where, target=Target.SCHED).wait(DUE)
         finally:
-            rt.shutdown()
+            rt.cancel().join()
         assert seen == []  # refused as it was placed: the start never came
 
     def test_one_that_raises_fails_the_start_on_a_loop(self) -> None:

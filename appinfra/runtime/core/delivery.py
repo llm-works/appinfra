@@ -80,7 +80,7 @@ class Delivery:
         me = threading.get_ident()
 
         def drained() -> bool:
-            # This thread's own report, if an end function called shutdown(),
+            # This thread's own report, if an end function called join(),
             # cannot finish meanwhile
             return not self._unsent and all(ident == me for ident in self._reporting)
 

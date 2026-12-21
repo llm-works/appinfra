@@ -81,10 +81,9 @@ For API stability guarantees and deprecation policy, see
   `Task.kill()` (the hard stop of a process or an async function that did not comply with its
   stop; one still running after it, as a thread is, is declared lost, `Task.lost`: it has
   ended for the runtime, with a `TaskLostError`, and is left running),
-  `Runtime.flush()` (waits for the tasks told to stop, hard-stops the rest, and loses those
-  still running), `Runtime.shutdown()` (tells every task, flushes,
-  closes the runtime; a `with Runtime(...)` block ends with it; `aflush()`, `ashutdown()` and
-  `async with` in a coroutine), `Chan`
+  `Runtime.cancel()`, `kill()` and `join()` (a runtime on the `Shutdown` protocol, as a task
+  and a scope are: `join()` waits for the tasks, then closes the runtime; a `with Runtime(...)`
+  block ends with `cancel().join()`; `ajoin()` and `async with` in a coroutine), `Chan`
   and `select()` (a `Chan` crosses into process tasks, also from one to another, its values
   copied only as they cross; `Chan(n, process=False)` stays local), `Latest` (the newest
   value, read and waited on by any number of readers), `Chan.call()` (sends a request and
@@ -132,9 +131,9 @@ For API stability guarantees and deprecation policy, see
   `timeout` seconds, `Config.stop_timeout` by default (0: at once). `timeout` no longer bounds
   the wait for the manager's answer. A service removed before a stop is no longer held for the
   services depending on it.
-- `Runtime.shutdown(timeout)` gives the tasks `timeout`; then their ends still on their way, the
-  event loop, the I/O thread and the log thread each get 250 ms, in order, and one still running
-  then is logged.
+- `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
+  the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
+  running then is logged.
 - A `Chan` made in one child process and used in another goes over a link of the two, which the
   main process sets up and records; it no longer carries their calls, so traffic between
   children grows with their number (16 pairs: ~24k round trips/s before, ~120k now).
@@ -255,8 +254,8 @@ For API stability guarantees and deprecation policy, see
   with `ValueError`; one was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
-- A runtime whose I/O thread or log thread dies fails: its tasks are stopped, and `spawn()` and
-  `shutdown()` raise the new `RuntimeFailedError`, the thread's exception its cause. Process
+- A runtime whose I/O thread or log thread dies fails: its tasks are cancelled, and `spawn()` and
+  `join()` raise the new `RuntimeFailedError`, the thread's exception its cause. Process
   tasks spawned after the log thread's end used to never end.
 - A `database` log handler from config writes to the database its `db:` names in `dbs`, with its
   `table:` and `critical_flush:` settings; it raised `LogConfigError` before.

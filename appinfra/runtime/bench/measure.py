@@ -187,13 +187,13 @@ def spawn_and_stop_rates(
     lg: Logger, count: int, spawn_parked: SpawnParked, timeout: float
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
-    parks on a runtime of its own, and tasks per second its one shutdown(),
-    given *timeout*, then ends."""
+    parks on a runtime of its own, and tasks per second its one
+    cancel(*timeout*).join() then ends."""
     # LOCAL whatever the default: the tasks measured run in this process
     with Runtime(lg, Config(default_target=Target.LOCAL)) as rt:
         _, spawn = spawn_parked(rt, count)
         began = time.perf_counter()
-        rt.shutdown(timeout=timeout)
+        rt.cancel(timeout).join()
         stop = count / (time.perf_counter() - began)
     return spawn, stop
 

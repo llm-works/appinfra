@@ -75,7 +75,7 @@ class Spawner(Protocol):
 
 
 class Shutdown(Protocol):
-    """What can be stopped and waited for: a Task or a Scope."""
+    """What can be stopped and waited for: a Task, a Scope or a Runtime."""
 
     def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
         """Tell it to stop, and kill what has not ended by *timeout*; returns at once."""
@@ -562,8 +562,8 @@ class Task:
 
     @property
     def lost(self) -> bool:
-        """True for a task still running after its hard stop, by kill(),
-        Runtime.flush() or shutdown(): it has ended for the runtime, with a
+        """True for a task still running after its hard stop, by a kill or a
+        cancel past its timeout: it has ended for the runtime, with a
         TaskLostError, and its call is left running."""
         return self._t.lost
 

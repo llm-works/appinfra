@@ -64,7 +64,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 def one_worker(rt: Runtime, kind: TaskKind) -> Scheduler:
@@ -289,7 +289,7 @@ class TestOnAThread:
         try:
             task = sched.spawn(held_deaf_to_its_stop, report, gate)
             drain(report, 1)
-            rt.shutdown(timeout=0)
+            rt.cancel(0).join()
             assert sched.lost
             with pytest.raises(StoppedError):
                 task.wait(DUE)
@@ -501,7 +501,7 @@ class TestInAProcess:
         try:
             task = sched.spawn(held_deaf_to_its_stop, report, gate)
             (worker_pid,) = drain(report, 1)
-            rt.shutdown(timeout=0)
+            rt.cancel(0).join()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
             until(lambda: not alive(worker_pid))

@@ -70,7 +70,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown(timeout=DUE)
+    runtime.cancel(DUE).join()
 
 
 def scheduler(rt: Runtime, **kwargs: Any) -> Scheduler:
@@ -1640,7 +1640,7 @@ class TestStop:
         report: Chan[Any] = Chan(None)
         sched.spawn(reports_its_stop, report, done=report)
         assert report.recv(timeout=DUE) == "running"
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         assert report.recv(timeout=DUE) == "stopping"
         assert isinstance(report.recv(timeout=DUE), TaskDone)
 
@@ -1695,7 +1695,7 @@ class TestStop:
             task = sched.spawn(spins, report)
             drain(report, 1)
             (worker,) = sched._dispatcher._fleet.workers.values()
-            quick.shutdown()
+            quick.cancel().join()
             with pytest.raises(StoppedError):
                 task.wait(DUE)
             assert not worker.task.alive()  # its function went with its worker
@@ -1775,7 +1775,7 @@ class TestStop:
         report: Chan[int] = Chan(None)
         task = sched.spawn(held_deaf_to_its_stop, report, gate)
         drain(report, 1)
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         with pytest.raises(ValueError, match="drain failed"):
             task.wait(DUE)
         assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
@@ -1945,7 +1945,7 @@ class TestStop:
             with pytest.raises(ValueError, match="spawns on its runtime"):
                 Scheduler(rt, SchedulerPolicy(min_workers=0), scope=Scope(other))
         finally:
-            other.shutdown(timeout=DUE)
+            other.cancel(DUE).join()
 
     def test_a_scope_on_a_scheduler_is_refused(self, rt: Runtime) -> None:
         """Its task is no job of another scheduler's worker."""

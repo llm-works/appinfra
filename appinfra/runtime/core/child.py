@@ -402,9 +402,10 @@ class _ChildRuntime:
             return self._runtime
 
     def stop(self) -> None:
-        """At the end of the child's call: shut its runtime down, if one was made."""
+        """At the end of the child's call: cancel its runtime and join it, if
+        one was made."""
         with self._lock:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
-            runtime.shutdown()
+            runtime.cancel().join()

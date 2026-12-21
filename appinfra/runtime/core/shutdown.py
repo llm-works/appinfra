@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The end of a shutdown or flush: which tasks outlived their wait."""
+"""The end of a runtime's join(): its wait for each task, and its stages."""
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
 
-from .task import _in_task, _Task
+from .task import _Task
 
 # Waits up to so many seconds for a task's end; False if it has not ended
 Ended = Callable[[_Task, float], bool]
@@ -16,11 +16,6 @@ Ended = Callable[[_Task, float], bool]
 # Seconds each of the runtime's own stages has to end after the tasks: the
 # ends still on their way, the loop, rt-io, then the relay
 STAGE_TIMEOUT = 0.25
-
-
-def _unjoined(tasks: list[_Task], deadline: float, ended: Ended) -> list[_Task]:
-    """The *tasks* not *ended* at *deadline*, each waited for until then."""
-    return [t for t in tasks if not _in_task(t) and not _joined(t, deadline, ended)]
 
 
 def _joined(t: _Task, deadline: float, ended: Ended) -> bool:

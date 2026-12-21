@@ -177,7 +177,7 @@ class Dispatcher:
     def ended(self, done: TaskDone) -> None:
         """The task has ended, on any thread: what is left of it goes. Not if
         it was lost: its drain may still run on the loop, and settles the jobs
-        as it ends; under shutdown() the jobs' Tasks are lost with it."""
+        as it ends; as the runtime ends the jobs' Tasks are lost with it."""
         if not isinstance(done.error, TaskLostError):
             self._gone()
 

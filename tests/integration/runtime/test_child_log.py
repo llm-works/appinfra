@@ -68,7 +68,7 @@ def rt(lg: Logger) -> Iterator[Runtime]:
     runtime = Runtime(lg, local_config(process=ProcessConfig(log_buffer=LOG_BUFFER)))
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 # The children run these by name: module level, as they find them by name

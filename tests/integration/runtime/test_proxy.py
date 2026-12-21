@@ -68,7 +68,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(MagicMock(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def _parked(chan: Chan[Any], receivers: int) -> bool:

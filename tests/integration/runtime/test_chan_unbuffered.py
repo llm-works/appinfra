@@ -63,7 +63,7 @@ def _started(runtime: Runtime) -> Runtime:
 def rt() -> Iterator[Runtime]:
     runtime = _started(Runtime(quiet_lg(), local_config()))
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 @pytest.fixture
@@ -75,7 +75,7 @@ def prt() -> Iterator[Runtime]:
     try:
         yield with_log_thread(runtime)
     finally:
-        runtime.shutdown()
+        runtime.cancel().join()
 
 
 class Ledger:
@@ -681,7 +681,7 @@ class TestTaskEnds:
         for i in range(count):
             rt.spawn((_ends_with, _aends_with)[i % 2], i, done=done)
         assert wait_until(lambda: len(rt._delivery._sending) == count)  # Private
-        stopper = threading.Thread(target=rt.shutdown, args=(0,), daemon=True)
+        stopper = threading.Thread(target=lambda: rt.cancel(0).join(), daemon=True)
         stopper.start()
         stopper.join(DUE)
         assert not stopper.is_alive(), "stop() did not return"

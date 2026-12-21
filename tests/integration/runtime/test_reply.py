@@ -39,7 +39,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 async def answer_on_the_loop(reply: ChanReply[Any], value: Any) -> None:

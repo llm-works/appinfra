@@ -42,7 +42,7 @@ def rt() -> Iterator[Runtime]:
     )
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 # The children run these by name: module level, as the spawn method needs

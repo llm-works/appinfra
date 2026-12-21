@@ -94,7 +94,7 @@ def _end_rt_io(rt: Runtime) -> None:
 def _shut(rt: Runtime) -> None:
     """Shut *rt* down after a test, failed or not; any assertion is the test's."""
     with contextlib.suppress(RuntimeFailedError):
-        rt.shutdown(DUE)
+        rt.cancel(DUE).join()
 
 
 def _assert_failed(rt: Runtime, thread: str, cause: type[BaseException]) -> None:
@@ -104,7 +104,7 @@ def _assert_failed(rt: Runtime, thread: str, cause: type[BaseException]) -> None
         rt.spawn(nothing)
     assert isinstance(spawned.value.__cause__, cause)
     with pytest.raises(RuntimeFailedError, match=thread) as shut:
-        rt.shutdown(DUE)
+        rt.cancel(DUE).join()
     assert isinstance(shut.value.__cause__, cause)
 
 
@@ -118,7 +118,7 @@ def test_a_log_thread_that_dies_fails_the_runtime(lg: Logger) -> None:
         assert running.wait(DUE)  # stopped by the failure
         _assert_failed(rt, "appinfra-rt-log", SystemExit)
         with pytest.raises(RuntimeFailedError):
-            rt.shutdown(DUE)  # each call raises it
+            rt.cancel(DUE).join()  # each call raises it
     finally:
         _shut(rt)
 

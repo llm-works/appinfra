@@ -144,7 +144,7 @@ def log_rate(lg: Logger, sink: Sink) -> float:
         tasks = [sched.spawn(chatty, RECORDS) for _ in range(WORKERS)]
         for t in tasks:
             t.wait(DUE)
-        rt.shutdown(timeout=DUE)
+        rt.cancel(DUE).join()
         handled = sink.lines - before
         assert handled >= WORKERS * RECORDS
         return handled / (time.monotonic() - start)

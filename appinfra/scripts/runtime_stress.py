@@ -184,13 +184,18 @@ def _ended(task: Task) -> str:
 
 @contextlib.contextmanager
 def _running(lg: Logger) -> Iterator[Runtime]:
-    """A runtime for a round, shut down after it."""
+    """A runtime for a round, cancelled and joined after it."""
     rt = Runtime(lg)
     rt.start()
     try:
         yield rt
     finally:
-        rt.shutdown(_DUE)
+        rt.cancel(_DUE).join()
+
+
+def _end(rt: Runtime, timeout: float) -> None:
+    """Cancel *rt*, giving its tasks *timeout*, and join it."""
+    rt.cancel(timeout).join()
 
 
 def _positive(text: str) -> int:
@@ -288,7 +293,7 @@ class ThreadStop(_Stress):
         time.sleep(rng.random() * 0.0005)
         task.cancel()
         end = _ended(task)
-        rt.shutdown(1.0)
+        rt.cancel(1.0).join()
         return _UNEXPECTED + " lost" if task.lost else end
 
 
@@ -686,12 +691,12 @@ class Shutdown(_Stress):
         return tasks
 
     def _shut_down(self, rt: Runtime, tasks: list[Task], twice: bool) -> str:
-        """Shut *rt* down, from another thread at the same time if *twice*."""
+        """Cancel and join *rt*, from another thread at the same time if *twice*."""
         begun = time.monotonic()
-        other = threading.Thread(target=rt.shutdown, args=(_DUE_PROCESSES,))
+        other = threading.Thread(target=_end, args=(rt, _DUE_PROCESSES))
         if twice:
             other.start()
-        rt.shutdown(_DUE_PROCESSES)
+        _end(rt, _DUE_PROCESSES)
         if twice:
             other.join()
         if time.monotonic() - begun >= _DUE_PROCESSES:
@@ -882,7 +887,7 @@ class Cross(_Stress):
                 wrong = _wrong_outcomes(told, spawned)
             return wrong or how
         finally:
-            rt.shutdown(_DUE_PROCESSES)
+            _end(rt, _DUE_PROCESSES)
 
     def _disturb(self, rng: random.Random, how: str, scope: Scope, child: Task) -> None:
         """Disturb the round as *how* says, a moment after its start."""
@@ -953,7 +958,7 @@ class Depends(_Stress):
             services.wait(0)  # a stop that raised fails the round
             return wrong or target.name.lower()
         finally:
-            rt.shutdown(_DUE_PROCESSES)
+            _end(rt, _DUE_PROCESSES)
 
 
 def _not_let_go(dependents: list[ServiceTask]) -> str:

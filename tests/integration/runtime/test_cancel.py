@@ -42,7 +42,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config(stop_timeout=3.0))
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 def nest(spawned: Chan[Task], depth: int) -> bool:

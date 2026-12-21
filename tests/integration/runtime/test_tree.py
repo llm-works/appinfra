@@ -27,7 +27,7 @@ def rt() -> Iterator[Runtime]:
     runtime = Runtime(quiet_lg(), local_config())
     runtime.start()
     yield runtime
-    runtime.shutdown()
+    runtime.cancel().join()
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def drifting() -> Iterator[Runtime]:
     runtime.start()
     yield runtime
     with contextlib.suppress(AssertionError, RuntimeFailedError):
-        runtime.shutdown(DUE)
+        runtime.cancel(DUE).join()
 
 
 def _walked(rt: Runtime) -> list[_Task]:
@@ -161,7 +161,9 @@ def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
     assert scope.cancel().join(DUE)
 
 
-def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
+def test_a_join_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
+    """Once the task, which the cancel did not reach, is cancelled all the
+    same, and the runtime closed: no wait without end for it."""
     release = threading.Event()
     task = rt.spawn(_hold_until, release)
     with rt._lock:  # Private: the tree loses the task, the table keeps it
@@ -170,16 +172,13 @@ def test_a_sweep_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
         mock.patch.object(rt, "_lg") as lg,  # Private
         pytest.raises(AssertionError, match="tree"),
     ):
-        rt.flush(0)
+        rt.cancel(0).join(DUE)
     lg.error.assert_called_once_with("the tree and the runtime's tasks disagreed")
-    with rt._lock:  # the tree as it was, so the fixture's shutdown passes
-        rt._node.tasks[task.id] = task._t
-        rt._disagreed = False
+    assert task.lost  # a thread past its cancel's timeout
     release.set()
-    task.wait(DUE)
 
 
-def test_a_sweep_refuses_a_tree_that_reaches_a_task_twice(rt: Runtime) -> None:
+def test_a_join_refuses_a_tree_that_reaches_a_task_twice(rt: Runtime) -> None:
     release = threading.Event()
     twice, missed = (rt.spawn(_hold_until, release) for _ in range(2))
     other = Scope(rt)
@@ -188,14 +187,9 @@ def test_a_sweep_refuses_a_tree_that_reaches_a_task_twice(rt: Runtime) -> None:
         rt._node.scopes[other] = None
         del rt._node.tasks[missed.id]
     with pytest.raises(AssertionError, match="tree"):
-        rt.flush(0)
-    with rt._lock:  # the tree as it was, so the fixture's shutdown passes
-        other._node.tasks.clear()
-        del rt._node.scopes[other]
-        rt._node.tasks[missed.id] = missed._t
-        rt._disagreed = False
+        rt.cancel(0).join(DUE)
+    assert twice.lost and missed.lost
     release.set()
-    assert twice.join(DUE) and missed.join(DUE)
 
 
 def _until_stopped(entered: threading.Event, told: list[bool]) -> None:
@@ -225,7 +219,7 @@ def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it(
     task = _spawn_entered(runtime, told)
     _lose_from_tree(runtime)
     with pytest.raises(AssertionError, match="tree"):
-        runtime.shutdown(DUE)
+        runtime.cancel(DUE).join()
     assert task.join(DUE) and told == [True]
 
 
@@ -237,7 +231,7 @@ def test_a_failure_stops_what_the_tree_misses(drifting: Runtime) -> None:
     runtime._fail("rt-io", RuntimeError("died"))  # Private: a runtime thread died
     assert task.join(DUE) and told == [True]
     with pytest.raises(AssertionError, match="tree"):
-        runtime.shutdown(DUE)
+        runtime.cancel(DUE).join()
 
 
 def test_shutdown_stops_every_task_the_tree_holds() -> None:

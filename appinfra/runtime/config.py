@@ -63,8 +63,8 @@ class Config:
     Attributes:
         process: How its process tasks start.
         stop_timeout: Seconds a task has to end after a cancel() given no
-            timeout, before it is killed; and what shutdown() and flush()
-            wait for the tasks when called without one.
+            timeout, before it is killed: a Task's, a Scope's or the
+            runtime's.
         kill_timeout: Seconds a task has to end after its hard stop, before
             it is lost; a task on a thread is lost at once.
         default_target: Where spawn() puts a task given no target, in every
