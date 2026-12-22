@@ -46,7 +46,7 @@ from ..timeout import TimeoutContext, TimeoutPolicy
 from . import calls
 from .kind import TaskKind
 from .node import Branch, Node
-from .reach import Cancels, left
+from .reach import Reach, left
 
 if TYPE_CHECKING:  # A cycle: a Scope holds tasks
     from ..scope import Scope
@@ -392,7 +392,9 @@ class _TaskOps(Protocol):
 
     def _detach(self, t: _Task) -> None: ...
 
-    def _cancel_below(self, t: _Task, timeout: Cancels) -> None: ...
+    def _new_cancel(self, timeout: float | TimeoutPolicy | None) -> Reach: ...
+
+    def _cancel_below(self, t: _Task, cancel: Reach | TimeoutContext) -> None: ...
 
     def _kill_below(self, t: _Task) -> None: ...
 
@@ -573,12 +575,12 @@ class Task:
         thread sees its stop and returns; one pending for a slot ends without
         its call. Returns the task: ``task.cancel().join()``.
         """
-        self._rt._cancel_below(self._t, timeout)
+        self._rt._cancel_below(self._t, self._rt._new_cancel(timeout))
         return self
 
-    def _cancel_as(self, cancel: Cancels) -> None:
-        """cancel(), for one that may be under way already: it reaches the
-        task as it reached the task's scope, or its process."""
+    def _cancel_as(self, cancel: Reach | TimeoutContext) -> None:
+        """cancel(), for one under way already: it reaches the task as it
+        reached the task's scope, or as its context, from another process."""
         self._rt._cancel_below(self._t, cancel)
 
     def kill(self) -> Self:
@@ -1027,6 +1029,11 @@ class _Task(ABC):
     @abstractmethod
     def hard_stop(self) -> None:
         """Task.kill(): set the task's stop and end its call; returns at once."""
+
+    def lost_at_kill(self) -> bool:
+        """Whether one still running after hard_stop() is lost at once: a
+        thread, which nothing ends; else once its kill_timeout has passed."""
+        return self.kind is TaskKind.THREAD
 
     @abstractmethod
     def join(self, timeout: float | None = None) -> bool:

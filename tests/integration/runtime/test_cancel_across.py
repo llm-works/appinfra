@@ -67,6 +67,18 @@ def parked() -> bool:
     return this_task().stop.wait(DUE)
 
 
+def refused_by_a_cancelled_scope() -> str:
+    """Cancel a scope before anything is spawned in this process, then have it
+    refuse a task: with what."""
+    with Scope(this_task()) as scope:
+        scope.cancel(Flat(GIVEN))
+        try:
+            scope.spawn(parked, target=Target.LOCAL)
+        except StoppedError as e:
+            return str(e)
+    return "spawned"
+
+
 def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutContext | None:
     """Run a task in a scope this one owns, report on *up*, and once this
     task's stop came and that task ended, return the cancel that task got."""
@@ -153,7 +165,7 @@ class Halved(TimeoutPolicy):
     label: str = ""
 
     def give(self, ctx: TimeoutContext) -> float:
-        return ctx.limit / 2 if ctx.owners else ctx.given
+        return ctx.limit / 2 if ctx.owners else ctx.requested
 
 
 def a_level_down(got: object, policy: TimeoutPolicy) -> bool:
@@ -201,6 +213,25 @@ def test_a_cancel_of_a_task_the_child_asked_for_carries_its_policy(
     assert a_level_down(task.wait(DUE), Flat(GIVEN))
 
 
+@pytest.mark.parametrize(
+    ("fn", "kind"),
+    [
+        (an_owned_tasks_cancel, TaskKind.THREAD),
+        (an_owned_tasks_cancel_on_the_loop, TaskKind.LOOP),
+    ],
+)
+def test_a_policy_is_told_what_a_workers_task_runs_as(
+    rt: Runtime, fn: Callable[..., Any], kind: TaskKind
+) -> None:
+    """Here and in the worker."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(fn, up, target=Target.SCHED)
+    up.recv(DUE)
+    beneath = task.cancel(GIVEN).wait(DUE)
+    assert task._t.cancelled.kind is kind  # Private
+    assert beneath.owners[0].kind is kind and task.kind is kind
+
+
 def test_a_policy_of_ones_own_crosses_with_its_fields(rt: Runtime) -> None:
     up: Chan[None] = Chan(None)
     task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
@@ -221,6 +252,21 @@ def test_what_has_elapsed_counts_from_the_cancel_across_processes(
     got = task.cancel(GIVEN).wait(DUE)
     assert before <= got.began <= time.monotonic()
     assert got.owners[0].kind is TaskKind.PROCESS
+
+
+def test_a_childs_scope_is_cancelled_before_its_first_spawn(rt: Runtime) -> None:
+    task = rt.spawn(refused_by_a_cancelled_scope, target=Target.ISOLATED)
+    assert "scope was cancelled" in task.wait(DUE)
+
+
+def test_what_a_cancel_overrides_crosses_with_it(rt: Runtime) -> None:
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
+    up.recv(DUE)
+    got = task.cancel(GIVEN).wait(DUE)
+    config = local_config()
+    assert got.policy.timeout == GIVEN and got.requested == GIVEN + KILL
+    assert got.default == Reduced(config.stop_timeout, kill_timeout=KILL)
 
 
 @pytest.mark.parametrize("early", [False, True], ids=["no-runtime-yet", "runtime"])

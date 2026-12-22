@@ -410,7 +410,6 @@ class _ChildControls:
         if kept is not None:
             at, ctx = kept
             if ctx is not None:
-                assert ctx.timeout is not None, "sent with the seconds left"
                 ctx = left(ctx, ctx.timeout - (time.monotonic() - at))
             fn(ctx)
 

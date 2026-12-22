@@ -106,7 +106,7 @@ class TestARunnerOnceTheLinkHasEnded:
             runner.link_ended()
         runner.follow(task)
         side.run_posted()  # the cancel, posted as the link's end came
-        task._cancel_as.assert_called_once_with(None)  # this side's default
+        task.cancel.assert_called_once_with()  # this side's default
 
     def test_one_not_owned_runs_on(self) -> None:
         side, task = Side(), MagicMock()

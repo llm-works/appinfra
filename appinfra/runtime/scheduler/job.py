@@ -127,12 +127,9 @@ class _Job:
 class _JobTask(_Task):
     """The handle of a job: no thread and no coroutine of its own."""
 
-    __slots__ = ("_events", "_job", "_done", "_sent", "_settled")
+    __slots__ = ("_events", "_job", "_done", "_sent", "_settled", "kind")
 
-    # Killed, it is lost once the runtime's kill_timeout has passed, as a
-    # coroutine is: its worker is told first. Killed before a worker has
-    # the job (begin()), it ends as stopped
-    kind = TaskKind.LOOP
+    # Killed before a worker has the job (begin()), it ends as stopped
     claims_start = True
 
     # Its worker reports a stop as either
@@ -152,6 +149,8 @@ class _JobTask(_Task):
     ) -> None:
         """The handle of *job*, not yet submitted on *events*; see _Task."""
         super().__init__(lg, on_end, task_id, job.name, _noop, (), stop)
+        # Its function's, in its worker, on one of its own (isolated) too
+        self.kind = TaskKind.LOOP if job.coroutine else TaskKind.THREAD
         self._events = events
         self._job = job
         job.handle, job.task_id = self, task_id
@@ -179,6 +178,10 @@ class _JobTask(_Task):
         """Set the stop, and have the serving task kill the job."""
         self.stop.set()
         self._tell(TOLD_KILL)
+
+    def lost_at_kill(self) -> bool:
+        """Never: its worker is told first, whatever it runs as there."""
+        return False
 
     def _tell(self, level: int) -> None:
         """Send the stop *level*, once, a cancel with the cancel that reached

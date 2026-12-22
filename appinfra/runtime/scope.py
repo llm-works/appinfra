@@ -23,7 +23,7 @@ from .core.base import _Runtime, run_each
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.loop import was_killed
 from .core.node import Branch, Node
-from .core.reach import Cancels, Reach
+from .core.reach import Reach
 from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     SpawnsFor,
@@ -36,7 +36,7 @@ from .core.task import (
     _Task,
 )
 from .errors import StoppedError
-from .timeout import TimeoutPolicy, checked
+from .timeout import TimeoutPolicy
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -98,10 +98,10 @@ class Scope(Branch[T], Generic[T]):
         # Held across a spawn, and taken as a cancel begins: no spawn straddles
         # it, so the cancel sees every task. The spawner must not wait
         self._spawn_lock = threading.Lock()
-        # Under the spawn lock: cancel() or kill() came, and the timeout of
-        # the first cancel, which a task held later is cancelled with
+        # Under the spawn lock: cancel() or kill() came, and the first cancel,
+        # which a task held later is cancelled with
         self._cancelled = self._killed = False
-        self._timeout: Cancels = None
+        self._first_cancel: Reach | None = None
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
@@ -246,8 +246,8 @@ class Scope(Branch[T], Generic[T]):
         late = self._cancelled_with()
         if self._killed:
             task.kill()
-        elif self._cancelled:
-            task._cancel_as(self._timeout)
+        elif self._first_cancel is not None:
+            task._cancel_as(self._first_cancel)
         elif late is not None:
             task._cancel_as(late)
         elif not running and self._owner_left():  # let go since the check
@@ -298,29 +298,31 @@ class Scope(Branch[T], Generic[T]):
             BaseException: An interrupt a task's end function raised, once
                 every task is cancelled.
         """
-        self._cancel_as(checked(timeout))  # a refused one leaves no state
+        # One for all its tasks. Made first: a refused one leaves no state
+        self._cancel_as(self._on._new_cancel(timeout))
         return self
 
-    def _cancel_as(self, timeout: Cancels) -> None:
+    def _cancel_as(self, cancel: Reach) -> None:
         """cancel(), for one that may be under way already: it reaches the
         tasks as it reached the scope."""
         with self._spawn_lock:  # a spawn under way has added its task by now
             if not self._cancelled:
-                self._cancelled, self._timeout = True, timeout
+                self._cancelled, self._first_cancel = True, cancel
         steps: list[Callable[[], object]] = []
         reached: set[int] = set()
+        interrupt = None
         rt = self._runtime()
         # Through the tree: each task once, at its level, latest first
         if rt is not None:
-            marked = rt._cancelled_below_node(self._node, timeout)
+            marked, interrupt = rt._cancelled_below_node(self._node, cancel)
             steps = [functools.partial(rt._cancel, t) for t in marked]
             reached = {t.id for t in marked}
         steps += [  # those the tree does not hold
-            functools.partial(task._cancel_as, timeout)
+            functools.partial(task._cancel_as, cancel)
             for task in reversed(self.tasks)
             if task.id not in reached
         ]
-        run_each(steps)
+        run_each(steps, interrupt)
 
     def kill(self) -> Self:
         """Take no more tasks, and kill every task still running as
@@ -334,13 +336,14 @@ class Scope(Branch[T], Generic[T]):
             self._cancelled = self._killed = True
         steps: list[Callable[[], object]] = []
         reached: set[int] = set()
+        interrupt = None
         rt = self._runtime()
         if rt is not None:  # through the tree, as cancel()
-            killed = rt._killed_below_node(self._node)
+            killed, interrupt = rt._killed_below_node(self._node)
             steps = [functools.partial(rt._kill, t) for t in killed]
             reached = {t.id for t in killed}
         steps += [task.kill for task in self.tasks if task.id not in reached]
-        run_each(steps)
+        run_each(steps, interrupt)
         return self
 
     def _runtime(self) -> _Runtime | None:
@@ -399,15 +402,14 @@ class Scope(Branch[T], Generic[T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self._cancel_as(self._exit_timeout())
+        self._cancel_as(self._exit_cancel())
         self.join()
 
-    def _exit_timeout(self) -> Cancels:
+    def _exit_cancel(self) -> Reach:
         """What leaving the block cancels with: the cancel that reached the
-        scope already, its own or through its owner; else the default."""
-        if self._cancelled:
-            return self._timeout
-        return self._cancelled_with()
+        scope already, its own or through its owner; else a default one."""
+        first = self._first_cancel if self._cancelled else self._cancelled_with()
+        return self._on._new_cancel(None) if first is None else first
 
     async def __aenter__(self) -> Self:
         return self
@@ -421,7 +423,7 @@ class Scope(Branch[T], Generic[T]):
         """cancel(), then ajoin() through every cancel of the caller, which is
         raised once the tasks have ended; a runtime task's kill kills them and
         is raised at once."""
-        self._cancel_as(self._exit_timeout())
+        self._cancel_as(self._exit_cancel())
         tasks = self._joinable()
         if was_killed():  # before the exit began: no wait at all
             self.kill()

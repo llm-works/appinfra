@@ -9,13 +9,14 @@ from __future__ import annotations
 import dataclasses
 import math
 import pickle
+from decimal import Decimal
 
 import pytest
 
 from appinfra.runtime import Flat, Reduced, TaskKind, TimeoutContext, TimeoutPolicy
-from appinfra.runtime.core.reach import Reach, give, left, set_heights
+from appinfra.runtime.core.reach import Reach, give_times, left, set_heights
 from appinfra.testing import FakeClock
-from tests.helpers.reach import Named, a_chain, context, seconds
+from tests.helpers.reach import Named, a_chain, cancel_with, context, seconds
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,12 +38,20 @@ class Fails(TimeoutPolicy):
     def give(self, ctx: TimeoutContext) -> float:
         if ctx.owners:
             raise RuntimeError(f"level {ctx.level}")
-        return ctx.given
+        return ctx.requested
+
+
+@dataclasses.dataclass(frozen=True)
+class FromItself(TimeoutPolicy):
+    """Answers from the time it is asked for."""
+
+    def give(self, ctx: TimeoutContext) -> float:
+        return ctx.total / 2
 
 
 def test_a_context_says_whose_it_is_and_where() -> None:
     policy = Flat(2.0)
-    top = Reach.of(policy).context(Named("top", TaskKind.PROCESS))
+    top = cancel_with(policy).context(Named("top", TaskKind.PROCESS))
     below = Reach.beneath(top).context(Named("below", TaskKind.LOOP))
     assert (top.name, top.kind, top.level, top.owners) == (
         "top",
@@ -56,7 +65,7 @@ def test_a_context_says_whose_it_is_and_where() -> None:
 
 
 def test_a_height_counts_the_levels_beneath() -> None:
-    top = Reach.of(Flat(1.0)).context(Named())
+    top = cancel_with(Flat(1.0)).context(Named())
     short, long = (Reach.beneath(top).context(Named()) for _ in range(2))
     lowest = Reach.beneath(long).context(Named())
     set_heights([top, short, long, lowest])
@@ -66,7 +75,7 @@ def test_a_height_counts_the_levels_beneath() -> None:
 def test_what_has_elapsed_is_counted_from_the_cancel() -> None:
     modules = ["appinfra.runtime.core.reach", "appinfra.runtime.timeout"]
     with FakeClock(modules=modules) as clock:
-        top = Reach.of(Flat(5.0)).context(Named())
+        top = cancel_with(Flat(5.0)).context(Named())
         clock.sleep(2.0)
         assert Reach.beneath(top).context(Named()).elapsed == pytest.approx(2.0)
 
@@ -93,32 +102,51 @@ def test_a_total_with_no_proportion_to_keep(
     assert seconds(context(policy)) == expected
 
 
-def test_an_owner_is_asked_first_and_only_once() -> None:
-    """One that joins late may come before its owner has its time."""
+def test_one_that_has_its_time_is_not_asked_for_again() -> None:
     policy = Gives(5.0, total=3.0)
-    top = Reach.of(policy).context(Named())
+    top = cancel_with(policy).context(Named())
     below = Reach.beneath(top).context(Named())
-    assert give([below]) is None and give([top]) is None
+    assert give_times([top]) is None and give_times([top, below]) is None
     assert [ctx is each for ctx, each in zip(policy.asked, (top, below))] == [True] * 2
 
 
 def test_a_failing_policy_still_gives_time_within_the_owners() -> None:
     policy = Fails(5.0, kill_timeout=1.0)
-    top = Reach.of(policy).context(Named())
+    top = cancel_with(policy).context(Named())
     below = Reach.beneath(top).context(Named())
     lowest = Reach.beneath(below).context(Named())
-    failed = give([top, below, lowest])
+    failed = give_times([top, below, lowest])
     assert str(failed) == "level 1"  # the first of the two
     assert [ctx.total for ctx in (top, below, lowest)] == pytest.approx(
         [6.0, 5.0, 25 / 6]
     )
 
 
-@pytest.mark.parametrize("answer", [-1.0, math.nan, True, None, "5"])
+@pytest.mark.parametrize(
+    "answer",
+    [-1.0, math.nan, True, None, "5", 10**400],
+    ids=["negative", "nan", "bool", "none", "text", "too-large"],
+)
 def test_an_answer_that_is_no_time_is_a_failure(answer: object) -> None:
-    ctx = Reach.of(Gives(5.0, total=answer)).context(Named())  # type: ignore[arg-type]
-    assert isinstance(give([ctx]), ValueError | TypeError)
+    ctx = cancel_with(Gives(5.0, total=answer)).context(Named())  # type: ignore[arg-type]
+    assert isinstance(give_times([ctx]), ValueError | TypeError | OverflowError)
     assert ctx.total == 5.0
+
+
+def test_a_time_not_given_yet_is_no_number() -> None:
+    ctx = cancel_with(Flat(5.0)).context(Named())
+    assert all(map(math.isnan, (ctx.total, ctx.timeout, ctx.kill_timeout)))
+
+
+def test_an_answer_from_a_time_not_given_yet_is_a_failure() -> None:
+    ctx = cancel_with(FromItself(5.0, kill_timeout=1.0)).context(Named())
+    assert give_times([ctx]) is not None
+    assert seconds(ctx) == (5.0, 1.0)
+
+
+def test_an_answer_of_another_number_type_is_its_seconds() -> None:
+    policy = Gives(5.0, kill_timeout=1.0, total=Decimal(3))  # type: ignore[arg-type]
+    assert seconds(context(policy)) == (2.5, 0.5)
 
 
 def test_what_is_left_keeps_the_kill_timeout() -> None:
@@ -128,17 +156,17 @@ def test_what_is_left_keeps_the_kill_timeout() -> None:
     assert ctx.total == 11.0 and left(ctx, 2.5).total == 4.5
 
 
-def test_what_is_left_of_one_not_given_its_time_has_the_policys() -> None:
-    """A kill marks its tasks so: only a deadline of now is known."""
-    ctx = Reach.of(Flat(0.0, kill_timeout=2.0)).context(Named())
-    assert seconds(left(ctx, 0.0)) == (0.0, 2.0)
+def test_what_the_cancel_was_given_stays_as_time_runs_down() -> None:
+    ctx = left(context(Flat(10.0, kill_timeout=1.0)), 2.0)
+    below = Reach.beneath(ctx).context(Named())
+    assert ctx.requested == below.requested == 11.0 and below.limit == 2.0
 
 
 def test_flat_gives_a_level_down_what_is_left_exactly() -> None:
     """Not split anew: its owner's kill_timeout has not run down."""
     ctx = left(context(Flat(9.0, kill_timeout=2.0)), 3.0)
     below = Reach.beneath(ctx).context(Named())
-    assert give([below]) is None
+    assert give_times([below]) is None
     assert seconds(below) == (3.0, 2.0)
 
 

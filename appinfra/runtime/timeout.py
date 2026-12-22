@@ -32,6 +32,8 @@ class TimeoutContext:
 
     Attributes:
         policy: The cancel's policy.
+        default: The policy of a cancel() given nothing: the runtime config's
+            values, which the cancel's own override.
         name: The task's name, if it has one.
         kind: What it runs as.
         level: How far beneath the task or scope cancelled; 0 for that itself.
@@ -40,22 +42,23 @@ class TimeoutContext:
         owners: What waits for it to end: the task that owns its scope.
         began: When the cancel came, in time.monotonic() seconds, which every
             process of a machine shares.
-        total: Seconds it has in all, once its policy has given them; None
-            until then, as the two next.
+        total: Seconds it has in all, once its policy has given them, as an
+            owner's has; math.nan until then, as the two next.
         timeout: Those of total before it is killed.
         kill_timeout: Those of total after, before it is lost.
     """
 
     policy: TimeoutPolicy
+    default: Reduced
     name: str | None
     kind: TaskKind
     level: int = 0
     height: int = 1
     owners: tuple[TimeoutContext, ...] = ()
     began: float = 0.0
-    total: float | None = None
-    timeout: float | None = None
-    kill_timeout: float | None = None
+    total: float = math.nan
+    timeout: float = math.nan
+    kill_timeout: float = math.nan
 
     @property
     def elapsed(self) -> float:
@@ -63,20 +66,15 @@ class TimeoutContext:
         return time.monotonic() - self.began
 
     @property
-    def given(self) -> float:
-        """The cancel's own total: its timeout and kill_timeout."""
+    def requested(self) -> float:
+        """The cancel's own total, its timeout and kill_timeout: as it was
+        asked for, however much of it has passed."""
         return self.policy.timeout + (self.policy.kill_timeout or 0.0)
 
     @property
     def limit(self) -> float:
         """Seconds until the first of its owners is killed; math.inf with none."""
-        return min((_known(o.timeout) for o in self.owners), default=math.inf)
-
-
-def _known(seconds: float | None) -> float:
-    """*seconds* of an owner: its policy is asked before what it owns."""
-    assert seconds is not None, "an owner is given its time first"
-    return seconds
+        return min((o.timeout for o in self.owners), default=math.inf)
 
 
 @dataclass(frozen=True)
@@ -104,9 +102,10 @@ class TimeoutPolicy(ABC):
     @abstractmethod
     def give(self, ctx: TimeoutContext) -> float:
         """Seconds the task of *ctx* has in all, to end and, once killed, to
-        be lost: split between the two as this policy's own are. Asked once
-        per task a cancel reaches, an owner before what it owns, on the
-        cancelling thread: it must be quick."""
+        be lost: split between the two as this policy's own are, or for the
+        same total as its owner's, as the owner's is. Asked for an owner
+        before what it owns, on the cancelling thread: it must be quick. A
+        task may be asked for again: the answer is to depend on *ctx* alone."""
 
 
 @dataclass(frozen=True)
@@ -115,7 +114,7 @@ class Flat(TimeoutPolicy):
 
     def give(self, ctx: TimeoutContext) -> float:
         """What its owner has, down from the cancel's own."""
-        return _known(ctx.owners[0].total) if ctx.owners else ctx.given
+        return ctx.owners[0].total if ctx.owners else ctx.requested
 
 
 @dataclass(frozen=True)
@@ -138,7 +137,7 @@ class Reduced(TimeoutPolicy):
 
     def give(self, ctx: TimeoutContext) -> float:
         """*share* of its owner's timeout; the cancel's own total with none."""
-        return self.share * ctx.limit if ctx.owners else ctx.given
+        return self.share * ctx.limit if ctx.owners else ctx.requested
 
 
 def checked(

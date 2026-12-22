@@ -13,13 +13,15 @@ from appinfra.runtime.core.node import (
     Branch,
     Node,
     add,
+    find,
+    find_joined,
     hold,
     owned,
-    reached,
     release,
     remove,
 )
 from appinfra.runtime.core.reach import Reach
+from tests.helpers.reach import cancel_with
 
 
 class _T:
@@ -230,12 +232,12 @@ def test_a_level_is_a_task_a_scope_none() -> None:
     deep = _S(owner=b)
     d = _T(4)
     add(root, d, deep, _always)
-    top = Reach.of(Flat(1.0)).context(a)
-    found = reached(owned(a), Reach.beneath(top))
+    top = cancel_with(Flat(1.0)).context(a)
+    found = find(owned(a), Reach.beneath(top))
     contexts = {t.id: ctx for t, ctx in found.tasks}
     assert {i: ctx.level for i, ctx in contexts.items()} == {2: 1, 3: 1, 4: 2}
     assert contexts[2].owners == (top,) and contexts[4].owners == (contexts[2],)
-    assert {node.branch: at.level for node, at in found.scopes} == {
+    assert {node.branch: at.level for node, at in found.nodes} == {
         scope: 1,
         nested: 1,
         deep: 2,
@@ -246,11 +248,32 @@ def test_a_cancel_reaches_the_latest_task_first() -> None:
     root = _root()
     for i in (1, 2, 3):
         add(root, _T(i), None, _always)
-    found = reached([root], Reach.of(Flat(1.0)))
+    found = find([root], cancel_with(Flat(1.0)))
     assert [t.id for t, _ in found.tasks] == [3, 2, 1]
 
 
-def test_an_ended_owner_is_a_level_still_but_not_reached() -> None:
+def test_what_joins_a_found_tree_is_found_by_a_second_look() -> None:
+    """A task in a scope found, a scope of a task found, and what is beneath
+    either, each at its level; nothing found before."""
+    root, a, b = _root(), _T(1), _T(2)
+    add(root, a, None, _always)
+    scope = _S(owner=a)
+    add(root, b, scope, _always)
+    found = find([root], cancel_with(Flat(1.0)))
+    assert find_joined(found) == ([], [])
+    add(root, _T(3), scope, _always)
+    add(root, _T(4), _S(outer=scope), _always)
+    owns = _T(5)
+    add(root, owns, _S(owner=b), _always)
+    add(root, _T(6), _S(owner=owns), _always)
+    new = find_joined(found)
+    assert {t.id: ctx.level for t, ctx in new.tasks} == {3: 1, 4: 1, 5: 2, 6: 3}
+    owners = {t.id: ctx.owners[0].name for t, ctx in new.tasks}
+    assert owners == {3: "1", 4: "1", 5: "2", 6: "5"}
+    assert find_joined(new) == ([], [])
+
+
+def test_an_ended_owner_is_a_level_still() -> None:
     root, a, b, c = _root(), _T(1), _T(2), _T(3)
     add(root, a, None, _always)
     scope = _S(owner=a)
@@ -258,7 +281,6 @@ def test_an_ended_owner_is_a_level_still_but_not_reached() -> None:
     deep = _S(owner=b)
     add(root, c, deep, _always)
     remove(root, b, scope)  # b ends; c, in the scope it owns, runs on
-    found = reached([root], Reach.of(Flat(1.0)))
-    assert {t.id: ctx.level for t, ctx in found.tasks} == {1: 0, 3: 2}
-    assert [ctx.name for ctx in found.contexts] == ["1", "2", "3"]
+    found = find([root], cancel_with(Flat(1.0)))
+    assert [(t.id, ctx.level) for t, ctx in found.tasks] == [(1, 0), (2, 1), (3, 2)]
     assert found.contexts[2].owners == (found.contexts[1],)

@@ -169,7 +169,10 @@ class _Running:
             if task is None:
                 self._cancelled.add(jid)
                 return
-        task._cancel_as(ctx)
+        if ctx is None:
+            task.cancel()
+        else:
+            task._cancel_as(ctx)
 
     def kill(self, jid: int) -> None:
         """Hard-stop job *jid* if it runs; one not taken yet never runs."""

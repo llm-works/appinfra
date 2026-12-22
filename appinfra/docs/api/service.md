@@ -217,11 +217,12 @@ api: finalizes once web has ended
 db:  finalizes once api has ended
 ```
 
-The cancel's timeout bounds the stop, and the runtime does the kills: the services have what a
-task's scope gets of the timeout (its policy's `next()`), and the `Services` task the rest. A
-cancel given no timeout has the runtime's `stop_timeout`: at the defaults, the services get
-2.9 s to end. Past that they are killed: a `Service` on a thread is lost at once, since nothing
-can interrupt it; an `AsyncService` or an `ISOLATED` service gets 0.6 s more to end.
+The cancel's timeout bounds the stop, and the runtime does the kills: the services have what the
+cancel's policy gives a level down (see [A cancel's timeout](runtime.md#a-cancels-timeout)), and
+the `Services` task the rest. A cancel given no timeout has the runtime's `stop_timeout`: at the
+defaults, the services get 2.9 s to end. Past that they are killed: a `Service` on a thread is
+lost at once, since nothing can interrupt it; an `AsyncService` or an `ISOLATED` service gets
+0.6 s more to end.
 `services.cancel(30.0)`, `rt.cancel(30.0)` or a longer `stop_timeout` in the runtime's config
 gives them more. A service killed counts as ended, and those it depended on go on.
 

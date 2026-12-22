@@ -8,6 +8,7 @@ down each, also once the task has ended."""
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Iterable
 from typing import Any, Generic, NamedTuple, Protocol
 
@@ -183,38 +184,69 @@ def _let_go_ended(t: Member) -> Branch | None:
     return node.branch
 
 
-class Reached(NamedTuple, Generic[M]):
-    """What a cancel reaches: each task still running, with its context; every
-    context, those of owners that have ended included, each owner's before
-    those of what it owns; and every scope's node, with the cancel there."""
+class Found(NamedTuple, Generic[M]):
+    """What a cancel reaches, as found: every task with its context, one that has ended
+    but still holds a scope included, each owner before what it owns; and
+    every node, with the cancel there."""
 
     tasks: list[tuple[M, TimeoutContext]]
-    contexts: list[TimeoutContext]
-    scopes: list[tuple[Node[M], Reach]]
+    nodes: list[tuple[Node[M], Reach]]
+
+    @property
+    def contexts(self) -> list[TimeoutContext]:
+        """The tasks' contexts, in their order."""
+        return [ctx for _, ctx in self.tasks]
 
 
-def reached(nodes: Iterable[Node[M]], cancel: Reach) -> Reached[M]:
+def find(nodes: Iterable[Node[M]], cancel: Reach) -> Found[M]:
     """What *cancel* reaches beneath *nodes*, whose own tasks it is at: a level
     down under each task that owns the scope they are in, as a scope is no
     level of its own. A node's tasks latest first."""
-    found: Reached[M] = Reached([], [], [])
-    pending = [(node, cancel) for node in nodes]
+    return _walk([(node, cancel) for node in nodes])
+
+
+def find_from(t: M, ctx: TimeoutContext) -> Found[M]:
+    """What the cancel that reaches *t* as *ctx* does: *t* itself, first, and
+    what is beneath the scopes it owns."""
+    found: Found[M] = find(owned(t), Reach.beneath(ctx))
+    found.tasks.insert(0, (t, ctx))
+    return found
+
+
+def find_joined(found: Found[M]) -> Found[M]:
+    """What has joined since *found* was: the tasks and scopes now held by its
+    nodes and tasks, and what is beneath them."""
+    tasks = {t.id for t, _ in found.tasks}
+    nodes = {node for node, _ in found.nodes}
+    pending: list[tuple[Node[M], Reach]] = []
+    for node, at in found.nodes:
+        new: Node[M] = Node(None)
+        new.tasks = {i: t for i, t in node.tasks.items() if i not in tasks}
+        new.ended = {i: t for i, t in node.ended.items() if i not in tasks}
+        new.scopes = {s: None for s in node.scopes if s._node not in nodes}
+        if not new.empty():
+            pending.append((new, at))
+    for t, ctx in found.tasks:
+        if t.scopes:
+            beneath = Reach.beneath(ctx)
+            pending.extend((n, beneath) for n in owned(t) if n not in nodes)
+    return _walk(pending)
+
+
+def _walk(pending: list[tuple[Node[M], Reach]]) -> Found[M]:
+    """What is beneath the nodes *pending*, the cancel at each one's own
+    tasks with it."""
+    found: Found[M] = Found([], [])
     while pending:
         node, at = pending.pop()
-        if node.branch is not None:
-            found.scopes.append((node, at))
+        found.nodes.append((node, at))
         # Latest first: a Pool launches its pending tasks in spawn order, and
         # each is cancelled before a running one frees its slot
-        for t in reversed(node.tasks.values()):
+        for t in itertools.chain(reversed(node.tasks.values()), node.ended.values()):
             ctx = at.context(t)
             found.tasks.append((t, ctx))
-            found.contexts.append(ctx)
             if t.scopes:
                 pending.extend((n, Reach.beneath(ctx)) for n in owned(t))
-        for t in node.ended.values():
-            ctx = at.context(t)
-            found.contexts.append(ctx)
-            pending.extend((n, Reach.beneath(ctx)) for n in owned(t))
         pending.extend((s._node, at) for s in node.scopes)
     return found
 

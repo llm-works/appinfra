@@ -276,7 +276,7 @@ if __name__ == "__main__":
 | `t.alive()` | `True` until the task has ended |
 | `t.state` | where the task is, as this handle reads it: a `TaskState` (see below) |
 | `t.detach()` | give up waiting: a failure is logged instead, unless it has a `done=` channel: its end goes there, and nowhere once that channel is closed |
-| `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS` |
+| `t.kind` | what the task runs as: `TaskKind.LOOP`, `THREAD` or `PROCESS`; one a `Scheduler` places, what its function runs as in the worker: `LOOP` or `THREAD`, also with `target=Target.ISOLATED` |
 | `t.process` | the child of a process task (see [Processes](#processes)), else `None` |
 
 The outcome stays on the handle: `wait()` and `await` can be repeated, and each raises the
@@ -328,8 +328,9 @@ A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined 
 that it pickles to the processes a cancel reaches; a cancel given one that does not pickle raises
 `TypeError`, before it reaches any task. Its `give(ctx)` returns the seconds one task has in all,
 its timeout and its `kill_timeout` together, which the runtime splits in the proportion of the
-policy's own. It is asked once per task the cancel reaches, an owner before what it owns, on the
-thread that cancels: it must be quick. One that raises, or answers no number of seconds, stops no
+policy's own. It is asked for each task the cancel reaches, an owner before what it owns, on the
+thread that cancels: it must be quick. It may be asked more than once for the same task, so its
+answer is to depend on `ctx` alone. One that raises, or answers no number of seconds, stops no
 cancel: the task gets the cancel's own time, within its owner's timeout, and a warning is logged.
 Fields beyond `timeout` are kept as a cancel crosses processes.
 
@@ -338,14 +339,15 @@ Fields beyond `timeout` are kept as a cancel crosses processes.
 | Field | Meaning |
 |-------|---------|
 | `policy` | the cancel's policy |
+| `default` | the policy of a cancel given nothing, a `Reduced` of the config's `stop_timeout`, `stop_share` and `kill_timeout`: what the cancel's own overrides |
 | `name`, `kind` | the task's name, and the `TaskKind` it runs as |
 | `level` | how far beneath the task or scope cancelled: 0 for that itself |
 | `height` | the levels from the task down, its own included: 1 with nothing beneath it. What runs in another process is not counted |
 | `owners` | the contexts of what waits for it to end, their time given: the task that owns its scope; empty at level 0 |
 | `began`, `elapsed` | when the cancel came, in `time.monotonic()` seconds, and the seconds since |
-| `given` | the cancel's own time: its timeout and `kill_timeout` together |
+| `requested` | the cancel's own time, its timeout and `kill_timeout` together, as asked for: the same in every process, however much of it has passed. Below level 0, `limit` tells what is left |
 | `limit` | the seconds until its owner is killed; `math.inf` with none |
-| `total`, `timeout`, `kill_timeout` | the seconds it has in all, and the two parts of them, once given: `None` before, set on each of `owners` |
+| `total`, `timeout`, `kill_timeout` | the seconds it has in all, and the two parts of them, once given: set on each of `owners`, `math.nan` on the task asked for |
 
 ```python
 from dataclasses import dataclass
@@ -358,7 +360,7 @@ class Halved(TimeoutPolicy):
     """Each level down has half the timeout of its owner."""
 
     def give(self, ctx: TimeoutContext) -> float:
-        return ctx.limit / 2 if ctx.owners else ctx.given
+        return ctx.limit / 2 if ctx.owners else ctx.requested
 
 
 # The server 8 s, its connections 4 s in all, theirs 2 s
@@ -371,12 +373,19 @@ runtime keeps each deadline, about 100 bytes, until it has passed, even once the
 long timeout over many short-lived tasks holds that much per cancel for as long.
 
 A cancel keeps its policy across processes: a process task's child, a `Scheduler` worker's job,
-and a task a child asked the main process for each get the policy the task was cancelled with,
-holding the seconds its deadline had left as the cancel was sent. In a process task's child, its
-call is the process task and gets that policy, whatever it runs as; every other task there is a
-level down, in a scope the call owns or not, as none outlives the process task. Only a task's
-first cancel crosses: a later one with an earlier deadline bounds it through the kill at that
-deadline, and the tasks of the other process end with it.
+and a task a child asked the main process for each get the task's context, its policy unchanged
+and its `timeout` the seconds its deadline had left as the cancel was sent. In a process task's
+child, its call is the process task and has that context, whatever it runs as; every other task
+there is a level down, in a scope the call owns or not, as none outlives the process task. A
+policy that answers `requested` there gives a task more than its process has left.
+
+Only the timeout runs down on the way, not the `kill_timeout`, so the two are no longer in the
+policy's own proportion. A task given the same total as its owner has the owner's own two parts, as
+under `Flat`; any other total is split in the policy's proportion, and its timeout can then be
+longer than the owner's: `limit` tells how long that is.
+
+Only a task's first cancel crosses: a later one with an earlier deadline bounds it through the kill
+at that deadline, and the tasks of the other process end with it.
 
 How a wait ends:
 
@@ -2046,7 +2055,7 @@ turns on the scheduler's decisions alone.
 | `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
 | `TimeoutPolicy` | what a cancel gives each task it reaches, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own with its `give()` |
-| `TimeoutContext` | a task a cancel reaches, as its policy's `give()` sees it: `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `given`, `limit` |
+| `TimeoutContext` | a task a cancel reaches, as its policy's `give()` sees it: `policy`, `default`, `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `requested`, `limit` |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |

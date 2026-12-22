@@ -144,8 +144,11 @@ class Runner:
 
 @on_io
 def stop(task: Task, level: int, ctx: TimeoutContext | None) -> None:
-    """rt-io: stop *task* as its handle asked: a cancel as *ctx*, or a kill."""
+    """rt-io: stop *task* as its handle asked: a cancel as *ctx*, this side's
+    default if None, or a kill."""
     if level >= KILL:
         task.kill()
+    elif ctx is None:
+        task.cancel()
     else:
         task._cancel_as(ctx)

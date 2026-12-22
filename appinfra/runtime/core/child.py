@@ -20,15 +20,15 @@ from ..chan.proxy import homed_elsewhere
 from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
-from ..timeout import TimeoutContext
+from ..timeout import Reduced, TimeoutContext, TimeoutPolicy
 from ..waits import _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
-from .base import _Runtime, _timeout
+from .base import Marked, _Runtime, run_each, stop_policy
 from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
 from .kind import TaskKind
-from .node import Reached, without
+from .node import Found, find, find_from, without
 from .reach import Reach, left
 from .sent import InScope
 from .task import Binding, H, Target, Task, TaskDone, _spawned_as, _Task
@@ -307,10 +307,10 @@ class _InChildRuntime(_Runtime):
             self._told = (time.monotonic(), ctx)  # before the walk: none missed
         if ctx is None:
             with self._lock:
-                running = self._walk()
+                marked = Marked(self._walk(), None)
         else:
-            running = self._marked(functools.partial(self._beneath_call, ctx))
-        self._stop_each(running)
+            marked = self._marked(functools.partial(self._beneath_call, ctx))
+        self._stop_each(marked)
 
     def _cancel_late(self, t: _Task) -> None:
         """*t* was spawned once the process task was told to stop: cancel it
@@ -319,24 +319,24 @@ class _InChildRuntime(_Runtime):
         if (told := self._told) is None:  # the link's end: it starts stopped
             return
         at, ctx = told
+        interrupt = None
         if t.id != self._call:
             ctx = Reach.beneath(ctx).context(t)
-            self._give((ctx,))
-        self._cancel_below(t, left(ctx, at + _timeout(ctx) - time.monotonic()))
+            interrupt = self._give_times((ctx,))
+        cancel = left(ctx, at + ctx.timeout - time.monotonic())
+        run_each((functools.partial(self._cancel_below, t, cancel),), interrupt)
 
-    def _beneath_call(self, ctx: TimeoutContext) -> Reached[_Task]:
-        """Under the lock: mark and return each task here as the process task's
-        cancel reaches it: the call, if held here, as *ctx*, whatever it runs
-        as; every other task beneath it, a level down: those of its scopes and
-        the rest of the tree alike."""
+    def _beneath_call(self, ctx: TimeoutContext) -> Found[_Task]:
+        """Under the lock: each task here as the process task's cancel reaches
+        it: the call, if held here, as *ctx*, whatever it runs as; every other
+        task beneath it, a level down: those of its scopes and the rest of the
+        tree alike."""
         call = self._tasks.get(self._call)
-        found: Reached[_Task] = Reached([], [ctx], [])
-        if call is not None:
-            found = self._reach_from(call, ctx)
-        rest = self._reach([without(self._node, call)], Reach.beneath(ctx))
-        found.tasks.extend(rest.tasks)
-        found.contexts.extend(rest.contexts)
-        return found
+        rest = find([without(self._node, call)], Reach.beneath(ctx))
+        if call is None:
+            return rest
+        found = find_from(call, ctx)
+        return Found(found.tasks + rest.tasks, found.nodes + rest.nodes)
 
 
 class _ChildRuntime:
@@ -355,6 +355,15 @@ class _ChildRuntime:
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
         self._told: Told | None = None  # a Stop's, before the runtime was made
+
+    @functools.cached_property
+    def _stop_policy(self) -> Reduced:
+        """_Runtime._stop_policy, without making the runtime."""
+        return stop_policy(self._config)
+
+    def _new_cancel(self, timeout: float | TimeoutPolicy | None) -> Reach:
+        """_Runtime._new_cancel(), without making the runtime."""
+        return Reach.asked(timeout, self._stop_policy)
 
     def __reduce__(self) -> tuple[type[_ChildRuntime], tuple[Config, int, bool]]:
         """Pickled as what it was made with alone."""
