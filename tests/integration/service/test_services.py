@@ -35,6 +35,7 @@ from appinfra.service import (
 from appinfra.service.messages import READY
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
+from tests.helpers.wait import wait_until
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -91,7 +92,7 @@ def test_a_spawn_failing_on_its_service_leaves_no_task_behind(
     probe.depends_on = depends_on  # type: ignore[assignment]
     with pytest.raises(TypeError):
         services.spawn(probe)
-    assert services._up.wait(0).tasks == ()
+    assert services._services.tasks == ()
 
 
 def test_a_second_service_of_a_name_is_refused_before_its_setup(
@@ -280,9 +281,20 @@ def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -
         assert services.cancel().join(DUE)
 
 
-def test_a_start_its_spawner_holds_back_returns_at_once(lg: Logger) -> None:
-    """Nothing waits for the manager: it runs once a slot is free, and a
-    spawn meanwhile waits for it."""
+def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
+    """start() waits for its manager to run, which would block the loop:
+    refused every time, not only when the manager is slow."""
+
+    async def start() -> None:
+        Services.start(rt, Config(target=Target.LOCAL))
+
+    with pytest.raises(RuntimeError, match="event loop"):
+        asyncio.run(start())
+
+
+def test_a_start_its_spawner_holds_back_returns_once_the_manager_runs(
+    lg: Logger,
+) -> None:
     held = threading.Event()
     steps: Chan[str] = Chan(None)
     with Runtime(lg) as rt:
@@ -296,33 +308,45 @@ def test_a_start_its_spawner_holds_back_returns_at_once(lg: Logger) -> None:
         )
         starter.start()
         try:
-            services = started.recv(timeout=DUE)  # the slot still held
+            assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued
+            with pytest.raises(TimeoutError):
+                started.recv(timeout=0)  # start() waits for its manager
         finally:
             held.set()
-            starter.join(DUE)
+        services = started.recv(timeout=DUE)
+        starter.join(DUE)
         assert all(holder.join(DUE) for holder in holders)
         services.spawn(Tier(lg, "svc", steps)).wait_ready(DUE)
         assert services.cancel().join(DUE)
 
 
-def test_a_spawn_into_a_services_that_never_ran_is_refused(lg: Logger) -> None:
+def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
     held = threading.Event()
+    raised: Chan[BaseException | None] = Chan(1)
+
+    def start(pool: Pool) -> None:
+        try:
+            Services.start(pool, Config(target=Target.LOCAL))
+        except BaseException as e:
+            raised.send(e)
+        else:
+            raised.send(None)
+
     with Runtime(lg) as rt:
         pool = Pool(rt, 1)
         holder = pool.spawn(held.wait)
+        starter = threading.Thread(target=start, args=(pool,))
+        starter.start()
         try:
-            services = Services.start(pool, Config(target=Target.LOCAL))
-            assert services.cancel().join(DUE)  # pending: ended without its call
+            assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued
+            rt.cancel()  # the manager, pending, ends without its call
+            error = raised.recv(timeout=DUE)
         finally:
             held.set()
+            starter.join(DUE)
         assert holder.join(DUE)
-        with pytest.raises(RuntimeError, match="the Services ended before it started"):
-            services.spawn(Tier(lg, "svc", Chan(None)))
-        # As of one stopped: none will be spawned
-        assert services.current("svc", timeout=DUE) is None
-        with pytest.raises(NotReadyError):
-            services.wait_ready("svc", DUE)
-        assert services.remove("svc") is None
+    assert isinstance(error, RuntimeError)
+    assert "the Services ended before it started" in str(error)
 
 
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(

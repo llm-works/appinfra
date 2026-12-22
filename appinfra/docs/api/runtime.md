@@ -806,7 +806,9 @@ A child that gets it ends at once, without `finalize()`. Under systemd, whose de
 `KillMode=mixed`: SIGTERM to the main process, SIGKILL to what is left after `TimeoutStopSec`.
 
 `process.own_process_group: false` (see [Configuration](#configuration)) keeps the children in
-the caller's process group, for a program that handles the terminal's signals in them.
+the caller's process group, for a program that handles the terminal's signals in them. It is
+also the setting for debugging a child: in a group of its own, a child that reads the terminal
+(`pdb`, `breakpoint()`, `input()`) is stopped by SIGTTIN.
 
 ### Configuration
 

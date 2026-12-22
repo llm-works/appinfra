@@ -285,7 +285,9 @@ class TestServerSubprocessMode:
             (NotReadyError("uvicorn-test"), StartError),
             (TimeoutError("not up"), StartTimeoutError),
             # The run's own start_timeout, past before the wait's
-            (_not_ready_by(TimeoutError("not serving")), StartTimeoutError),
+            (_not_ready_by(StartTimeoutError("not serving")), StartTimeoutError),
+            # A timeout of the app's own, a lifespan hook's say: a failure
+            (_not_ready_by(TimeoutError("db connect")), StartError),
             (KeyboardInterrupt(), KeyboardInterrupt),
         ],
     )
@@ -297,8 +299,10 @@ class TestServerSubprocessMode:
         runtime_deps["run"].wait_ready.side_effect = error
         server = _subprocess_server()
 
-        with pytest.raises(raised):
+        with pytest.raises(raised) as info:
             server.start_subprocess()
+
+        assert type(info.value) is raised
 
         runtime_deps["services"].remove.assert_called_once_with(
             "uvicorn-test", timeout=ANY

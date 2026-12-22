@@ -347,7 +347,7 @@ class Server:
     def _raise_start_error(self, e: Exception, name: str) -> NoReturn:
         """Raise what *e*, from the first run's start, means for the server."""
         # wait_ready()'s, or the run's own: both past start_timeout
-        if isinstance(e, TimeoutError) or isinstance(e.__cause__, TimeoutError):
+        if isinstance(e, TimeoutError) or isinstance(e.__cause__, StartTimeoutError):
             why = f"{name}: not serving after {self._config.start_timeout}s"
             raise StartTimeoutError(why) from None
         if self._stop_asked:

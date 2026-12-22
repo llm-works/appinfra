@@ -692,7 +692,7 @@ class _Runtime:
         except BaseException as e:  # Ctrl-C in the wait: closed all the same
             try:
                 if kill and isinstance(e, KeyboardInterrupt):
-                    self._kill_running()
+                    self._kill_on_interrupt_and_wait()
             finally:
                 self._close_once()
             raise
@@ -700,13 +700,13 @@ class _Runtime:
         self._raise_failure()
         return True
 
-    def _kill_running(self) -> None:
+    def _kill_on_interrupt_and_wait(self) -> None:
         """Kill the tasks still running, and wait for each to end or be lost:
         its kill_timeout at most, a thread at once."""
-        self._kill_interrupted()
+        self._kill_on_interrupt()
         self._tasks_ended(math.inf)
 
-    def _kill_interrupted(self) -> None:
+    def _kill_on_interrupt(self) -> None:
         """An interrupt cut the end's wait short: kill the tasks still running."""
         with self._lock:
             running = [t for t in self._walk() if not t.ended and not _in_task(t)]
@@ -740,7 +740,7 @@ class _Runtime:
         except BaseException as e:
             self.cancel(timeout)  # if cut short before it asked for the end
             if isinstance(e, KeyboardInterrupt):
-                self._kill_interrupted()
+                self._kill_on_interrupt()
             with contextlib.suppress(RuntimeFailedError):
                 self._join_runtime(None, kill=True)
             raise
@@ -753,7 +753,7 @@ class _Runtime:
         except BaseException as e:
             self.cancel()  # if cut short before it asked for the end
             if isinstance(e, KeyboardInterrupt):
-                self._kill_interrupted()
+                self._kill_on_interrupt()
             with contextlib.suppress(RuntimeFailedError):
                 await self._ajoin_or_kill()
             raise
@@ -766,7 +766,7 @@ class _Runtime:
         try:
             await self.ajoin()
         except (asyncio.CancelledError, KeyboardInterrupt):
-            self._kill_interrupted()
+            self._kill_on_interrupt()
             raise
 
     def _begin_end(self, policy: TimeoutPolicy, replace: bool = False) -> bool:

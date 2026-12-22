@@ -75,11 +75,10 @@ with Runtime(lg) as rt:
 ## Services
 
 `Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
-and returns it at once: a `Services`, which is a `Task`. A `Pool` with no free slot, or an
-`After` whose promise is not settled yet, holds the task back. Meanwhile `spawn()` waits for it
-to run, without a bound, and `current()`, `wait_ready()` and `remove()` wait within their own
-`timeout` and `stop`. If the task ends without running, `spawn()` raises `RuntimeError`, and the
-others answer as for a `Services` that has stopped.
+and returns it once it runs: a `Services`, which is a `Task`. With a `Runtime` that is at once;
+a `Pool` with no free slot, or an `After` whose promise is not settled yet, holds the task back,
+and `start()` with it, without a bound. It waits, so it is not for an event loop's thread: there
+it raises `RuntimeError`, as it does if the task ended before it ran.
 The manager runs in the caller's process; its
 services run where `spawn()` or `config.target` says (see
 [Where services run](#where-services-run)). A `Pool` as the spawner gives the manager one of its

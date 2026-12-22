@@ -15,7 +15,6 @@ import pytest
 from appinfra.runtime import (
     Chan,
     ChanReply,
-    Promise,
     StoppedError,
     StopSignal,
     TaskDone,
@@ -254,10 +253,7 @@ class TestLookup:
 
     def test_a_lookup_given_up_on_tells_the_manager(self) -> None:
         inbox: Chan[Message] = Chan(None)
-        up: Promise[object] = Promise()
-        up.settle(object())  # its manager runs, and does not answer
-        handle = SimpleNamespace(_inbox=inbox, _thread=[], _up=up, _done=Chan(None))
-        services = cast(Services, handle)
+        services = cast(Services, SimpleNamespace(_inbox=inbox, _thread=[]))
         with pytest.raises(TimeoutError):
             Services._ask(services, "svc", lambda r: Current("svc", 1, r), 0, None)
         asked = inbox.recv(timeout=0)

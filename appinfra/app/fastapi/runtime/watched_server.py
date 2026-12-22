@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -14,13 +15,14 @@ import uvicorn
 
 from ....net.address import ip_of
 from ....runtime import StopSignal
+from ..errors import StartTimeoutError
 from .ipc import Bound
 
 
 class WatchedServer(uvicorn.Server):
     """A uvicorn Server that shuts down once *stopping* is set, checked each tick;
     *serving* is awaited with the addresses it bound once it has started, which
-    is to be within *start_timeout* seconds, else TimeoutError."""
+    is to be by *deadline* (time.monotonic()), else StartTimeoutError."""
 
     should_exit: bool  # inherited from uvicorn.Server, declared for mypy
     started: bool  # inherited from uvicorn.Server, declared for mypy
@@ -31,23 +33,22 @@ class WatchedServer(uvicorn.Server):
         config: uvicorn.Config,
         stopping: StopSignal,
         serving: Callable[[Bound], Awaitable[None]],
-        start_timeout: float,
+        deadline: float,
     ) -> None:
         super().__init__(config)
         self._stopping = stopping
         self._serving = serving
-        self._start_timeout = start_timeout
+        self._deadline = deadline
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         """Start uvicorn, then report the address and port of each socket."""
         # Before the main loop: a stop's tick cannot end a startup stuck here
+        left = max(0.0, self._deadline - time.monotonic())
         try:
-            await asyncio.wait_for(
-                super().startup(sockets=sockets), self._start_timeout
-            )
+            await asyncio.wait_for(super().startup(sockets=sockets), left)
         except TimeoutError:
-            raise TimeoutError(
-                f"uvicorn not serving within {self._start_timeout}s"
+            raise StartTimeoutError(
+                "uvicorn not serving by its start deadline"
             ) from None
         if self.started:
             names = (s.getsockname() for srv in self.servers for s in srv.sockets)

@@ -35,7 +35,8 @@ For API stability guarantees and deprecation policy, see
   in a `Scheduler` worker by default, ready as its `run()` begins or once it calls `ready()`.
   `Services`, itself a task, keeps names unique, starts a service once those in its `depends_on`
   are ready (pending until then, on no worker; `DependencyError` if one ends first) and stops it
-  before them. A start takes as long as it takes; a wait on it has a timeout of its own.
+  before them. A start takes as long as it takes; a wait on it has a timeout of its own, and
+  neither a restart policy nor a warning covers one that never finishes.
 - `services.spawn(service, target=..., restart=RestartPolicy(...))`: a `Services` restarts a
   service as its policy says, each run under its name, which `services.wait_ready(name)` follows;
   `spawn()` also takes a factory, for a new service per run, `services.remove(name)` ends one for
@@ -143,7 +144,7 @@ For API stability guarantees and deprecation policy, see
   `services.cancel(timeout)` does: all told at once, each finalizing after the services depending
   on it. `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop,
   the runtime's `stop_timeout` (5 s) if none is given, and the runtime does the kills.
-  `Services.start()` returns at once; a `spawn()` waits for its task to run.
+  `Services.start()` returns once its task runs, without a bound; not for an event loop's thread.
 - `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
   the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
   running then is logged.

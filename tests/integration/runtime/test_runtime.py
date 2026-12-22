@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import gc
 import math
+import signal
 import sys
 import threading
 import time
@@ -1809,9 +1810,37 @@ async def _aignores_its_stop(entered: threading.Event) -> None:
     await asyncio.Event().wait()
 
 
+@contextlib.contextmanager
+def sigint_handled_by(handler: Any) -> Iterator[None]:
+    """SIGINT handled by *handler* meanwhile: a test's background job starts
+    with it ignored, a terminal's with Python's default."""
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+PROMPT = "interrupted: stopping in order; interrupt again to kill"
+
+
 class TestInterrupted:
     """Ctrl-C as a stop is set, on the main thread: the rest of the stop is
     carried out all the same, and the interrupt raised after it."""
+
+    def test_no_prompt_to_interrupt_again_where_the_program_handles_sigint(
+        self,
+    ) -> None:
+        """As under the App framework, whose handler ignores a second signal:
+        a second Ctrl-C would not reach the runtime."""
+        lg = MagicMock()
+        with (
+            sigint_handled_by(lambda *_: None),
+            pytest.raises(KeyboardInterrupt),
+            Runtime(lg, local_config()),
+        ):
+            raise KeyboardInterrupt
+        assert call(PROMPT) not in lg.info.call_args_list
 
     @pytest.fixture
     def interrupt(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
@@ -1900,7 +1929,11 @@ class TestInterrupted:
         interrupt goes on."""
         lg, fn = MagicMock(), IgnoresItsStop()
         try:
-            with pytest.raises(KeyboardInterrupt), Runtime(lg, local_config()) as rt:
+            with (
+                sigint_handled_by(signal.default_int_handler),
+                pytest.raises(KeyboardInterrupt),
+                Runtime(lg, local_config()) as rt,
+            ):
                 t = rt.spawn(fn, name="deaf")
                 assert fn.entered.wait(5.0)
                 ends_within = rt._ends_within  # Private
@@ -1914,9 +1947,7 @@ class TestInterrupted:
             with pytest.raises(TaskLostError):  # killed, not left running
                 t.wait(0)
             assert rt._closed.is_set()  # Private
-            lg.info.assert_any_call(
-                "interrupted: stopping in order; interrupt again to kill"
-            )
+            lg.info.assert_any_call(PROMPT)
             lg.warning.assert_any_call(
                 "interrupted while stopping: killing the tasks still running",
                 extra={"tasks": ["deaf"]},
@@ -1938,7 +1969,11 @@ class TestInterrupted:
 
         lg.info.side_effect = info
         try:
-            with pytest.raises(KeyboardInterrupt), Runtime(lg, local_config()) as rt:
+            with (
+                sigint_handled_by(signal.default_int_handler),
+                pytest.raises(KeyboardInterrupt),
+                Runtime(lg, local_config()) as rt,
+            ):
                 t = rt.spawn(fn, name="deaf")
                 assert fn.entered.wait(5.0)
                 raise KeyboardInterrupt  # the first
