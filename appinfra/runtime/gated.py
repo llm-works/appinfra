@@ -12,8 +12,8 @@ from typing import Any
 
 from .chan import Chan
 from .core.gate import gated_spawn
-from .core.node import Branch
 from .core.task import H, Spawner, Target, Task, TaskDone, _checked_spawner
+from .scope import Scope
 
 
 class Gated(ABC):
@@ -38,7 +38,7 @@ class Gated(ABC):
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-        scope: Branch[H] | None = None,
+        scope: Scope[H] | None = None,
     ) -> H:
         """Spawn *fn*(*args*) on the spawner, as its spawn() does; the task
         runs once it passes the gate.

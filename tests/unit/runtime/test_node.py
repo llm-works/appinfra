@@ -132,9 +132,9 @@ def test_an_empty_scope_is_let_go_by_the_task_that_owns_it() -> None:
 
 def test_a_task_added_through_no_scope_is_the_roots() -> None:
     root, t = _root(), _T(1)
-    add(root, t, object(), _always)
+    add(root, t, None, _always)
     assert root.tasks == {1: t}
-    remove(root, t, object())
+    remove(root, t, None)
     assert root.empty()
 
 
@@ -151,10 +151,10 @@ def test_a_task_added_through_a_scope_holds_it_until_removed() -> None:
 
 def test_an_ended_owner_is_kept_while_its_scopes_hold_tasks() -> None:
     root, owner, held = _root(), _T(1), _T(2)
-    add(root, owner, object(), _always)
+    add(root, owner, None, _always)
     scope = _S(owner=owner)
     add(root, held, scope, _always)
-    remove(root, owner, object())
+    remove(root, owner, None)
     assert not root.tasks and root.ended == {1: owner}
     assert owner.held_in is root and scope._node.held_by is owner
     assert root.walk() == [held]  # the holder itself runs no more
@@ -176,17 +176,17 @@ def test_an_ended_owner_is_let_go_with_the_last_task_of_its_scopes() -> None:
 def test_a_scope_of_a_kept_owner_is_held_by_it_again() -> None:
     root, owner = _root(), _T(1)
     first, later = _S(owner=owner), _S(owner=owner)
-    add(root, owner, object(), _always)
+    add(root, owner, None, _always)
     add(root, _T(2), first, _always)
-    remove(root, owner, object())
+    remove(root, owner, None)
     add(root, _T(3), later, _never)
     assert owner.scopes == {first: None, later: None}
 
 
 def test_an_owner_that_ended_holding_nothing_is_dropped() -> None:
     root, owner = _root(), _T(1)
-    add(root, owner, object(), _always)
-    remove(root, owner, object())
+    add(root, owner, None, _always)
+    remove(root, owner, None)
     assert root.empty() and owner.held_in is None
     scope = _S(owner=owner)
     add(root, _T(2), scope, _never)
@@ -217,7 +217,7 @@ def test_a_walk_of_nothing_is_empty() -> None:
 
 def test_a_level_is_a_task_a_scope_none() -> None:
     root, a = _root(), _T(1)
-    add(root, a, object(), _always)
+    add(root, a, None, _always)
     scope = _S(owner=a)
     nested = _S(outer=scope)
     b, c = _T(2), _T(3)
@@ -237,7 +237,7 @@ def test_a_level_is_a_task_a_scope_none() -> None:
 
 def test_levels_reach_through_an_ended_owner() -> None:
     root, a, b, c = _root(), _T(1), _T(2), _T(3)
-    add(root, a, object(), _always)
+    add(root, a, None, _always)
     scope = _S(owner=a)
     add(root, b, scope, _always)
     deep = _S(owner=b)

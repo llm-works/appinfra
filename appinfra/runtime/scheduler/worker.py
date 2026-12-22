@@ -110,7 +110,7 @@ class _Running:
         it was cancelled before."""
         own, suffix = job.lg_suffix, self._lg_suffix
         suffix = suffix if own is None else f"{suffix}/{own}"
-        on = this_task()._spawner  # the worker's runtime
+        on = this_task()._binding  # the worker's runtime
         assert isinstance(on, _InChildRuntime)
         call = (on, fn, args, job.name, None, Target.LOCAL, suffix)
         # The spawn under the lock: a cancel landing between the check and the

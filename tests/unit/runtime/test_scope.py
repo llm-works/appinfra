@@ -10,8 +10,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Runtime, Scheduler, Scope, Task
+from appinfra.runtime import Config, Runtime, Scheduler, Scope, Task
 from appinfra.runtime.core.child import _ChildRuntime
+from appinfra.runtime.core.sent import PLAIN, InScope
 
 
 def a_runtime() -> MagicMock:
@@ -172,8 +173,15 @@ class TestInAnotherProcess:
 
 
 def test_the_outer_scope_of_one_on_a_child_runtime_asks_that_runtime_nothing() -> None:
-    child = MagicMock(spec=_ChildRuntime)  # a stop of the runtime raises here
-    child._main_scope.side_effect = AssertionError("the main scope was asked for")
+    child = MagicMock(spec=_ChildRuntime)
     scope = Scope(child)
+    child._main_scope.side_effect = AssertionError("the main scope was asked for")
     assert scope._outer() is None
     assert Scope(scope)._outer() is scope
+
+
+def test_a_scope_made_in_a_child_has_its_name_without_making_a_runtime() -> None:
+    child = _ChildRuntime(Config(), 1, False)
+    child._parts = (MagicMock(), MagicMock(), MagicMock(), InScope("outer", PLAIN), 1)
+    assert Scope(Scope(child))._default_name() == "outer"
+    assert child._runtime is None

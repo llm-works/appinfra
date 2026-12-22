@@ -18,6 +18,7 @@ The lifecycle of tasks.
 | deadline | a timer task cancels the work when time runs out |
 | for-select loop | a worker selects over its jobs and a quit channel |
 | heartbeat | the supervisor selects over heartbeats, the result and a timeout |
+| own spawner | a class with a typed `spawn()` goes wherever a `Spawner` does |
 
 ```bash
 python tasks.py

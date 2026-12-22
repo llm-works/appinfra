@@ -21,6 +21,7 @@ from collections.abc import Callable, Coroutine, Generator, Iterator
 from dataclasses import dataclass, field
 from types import CodeType, FunctionType, TracebackType
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Literal,
@@ -44,6 +45,9 @@ from ..errors import StoppedError
 from ..timeout import TimeoutPolicy
 from . import calls
 from .node import Branch, Node
+
+if TYPE_CHECKING:  # A cycle: a Scope holds tasks
+    from ..scope import Scope
 
 # TaskContext.call()'s result, and its function's arguments
 T = TypeVar("T")
@@ -73,14 +77,14 @@ class Spawner(Protocol):
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-        scope: Branch[H] | None = None,
+        scope: Scope[H] | None = None,
     ) -> H:
         """Call *fn*(*args*) as a task; as Runtime.spawn()."""
         ...
 
 
 # What a task is bound to: the Scope it is in, or in none, what spawned it
-Holder = Spawner | Branch[Any]
+Binding = Spawner | Branch[Any]
 
 
 class Shutdown(Protocol):
@@ -106,7 +110,7 @@ class SpawnsFor(Spawner, Protocol):
 
     def _spawn_for(
         self,
-        spawner: Holder,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -115,12 +119,12 @@ class SpawnsFor(Spawner, Protocol):
         derive_lg: str | None,
         task_id: int | None = None,
     ) -> Task:
-        """spawn(), for a task bound to *spawner*, with the id *task_id*."""
+        """spawn(), for a task bound to *binding*, with the id *task_id*."""
         ...
 
 
 def _spawn_in(scope: Branch[H] | None, on: SpawnsFor, call: tuple[Any, ...]) -> H:
-    """Have *on* spawn *call*, _spawn_for()'s arguments past its spawner, in
+    """Have *on* spawn *call*, _spawn_for()'s arguments past its binding, in
     *scope*, or in none; TypeError for a *scope* that is no Scope."""
     if scope is None:
         return cast(H, on._spawn_for(on, *call))
@@ -167,7 +171,9 @@ class TaskContext:
     # not fields, set once by _Task.bind() before the launch, in a process
     # task's child too; None in a context made by hand. id too is set late,
     # for a Scheduler's job only, by _Task.known_as(), also before the launch
-    _spawner: Holder | None = field(default=None, init=False, repr=False, compare=False)
+    _binding: Binding | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _post: Post | None = field(default=None, init=False, repr=False, compare=False)
     # The task itself, weakly: for a Scope it owns; None in one made by hand
     _task: weakref.ReferenceType[_Task] | None = field(
@@ -182,7 +188,7 @@ class TaskContext:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-        scope: Branch[H] | None = None,
+        scope: Scope[H] | None = None,
     ) -> H:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
@@ -199,12 +205,12 @@ class TaskContext:
             ValueError: For SCHED with no Scheduler to place it: the runtime
                 has no spawner, and this is not a Scheduler's worker.
         """
-        on = self._spawner
+        on = self._binding
         if on is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
         if isinstance(on, Branch):  # its scope: that one's runtime spawns
             if scope is None:
-                scope = cast("Branch[H]", on)
+                scope = cast("Scope[H]", on)
             on = cast(Spawner, on._on)
         return on.spawn(
             fn,
@@ -794,6 +800,7 @@ class _Task(ABC):
         "on_accepted",
         "done_chan",
         "done_by",
+        "held_by",
         "scopes",
         "held_in",
         "deadline",
@@ -831,8 +838,10 @@ class _Task(ABC):
 
     done_chan: Chan[TaskDone] | None  # spawn()'s done Chan
 
-    # The tree's (node.py): the scopes it owns, and the node that keeps it
-    # once it has ended while they hold something
+    # The tree's (node.py): the scope that holds it, None for the runtime; the
+    # scopes it owns; and the node that keeps it once it has ended while they
+    # hold something
+    held_by: Branch[Any] | None
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
     # What the first cancel to reach it came with, and when it is killed if
@@ -887,7 +896,7 @@ class _Task(ABC):
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
         self.done_chan = self.scopes = self.held_in = self.cancelled = None
-        self.deadline, self.deadline_by = math.inf, None
+        self.deadline, self.deadline_by, self.held_by = math.inf, None, None
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""
@@ -951,13 +960,13 @@ class _Task(ABC):
         self.stopped = True
         self._end()
 
-    def bind(self, spawner: Holder, post: Post) -> None:
-        """Make *spawner*, its scope if it is in one, what this_task().spawn()
+    def bind(self, binding: Binding, post: Post) -> None:
+        """Make *binding*, its scope if it is in one, what this_task().spawn()
         spawns through, and *post* the call_soon of the runtime's rt-io;
         before the launch."""
         running = self._context.run(_running)
         assert running is not None, "set in __init__"
-        object.__setattr__(running.context, "_spawner", spawner)
+        object.__setattr__(running.context, "_binding", binding)
         object.__setattr__(running.context, "_post", post)
         object.__setattr__(running.context, "_task", weakref.ref(self))
 
@@ -968,13 +977,13 @@ class _Task(ABC):
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "id", task_id)
 
-    def spawner(self) -> Holder | None:
+    def binding(self) -> Binding | None:
         """What this_task().spawn() spawns through in the task: what bind() set;
         from any thread, the task's call running in its context or not."""
         # Read, not entered: a thread may be running in the context
         running = self._context.get(_current)
         assert running is not None, "set in __init__"
-        return running.context._spawner
+        return running.context._binding
 
     def post(self, fn: Callable[[], None]) -> None:
         """Have rt-io call *fn*, without waiting; after bind()."""

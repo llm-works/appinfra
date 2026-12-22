@@ -1476,8 +1476,49 @@ The tasks of a scope are not tied to each other: one that is cancelled, fails or
 it spawned running.
 
 A scope belongs to one root runtime, a `Runtime` with the runtimes its process tasks' children
-make: a spawn on another runtime with it as `scope=` raises `RuntimeError`. A `Spawner` of the
-caller's own takes `scope=` as every spawner does, and hands it on.
+make: a spawn on another runtime with it as `scope=` raises `RuntimeError`.
+
+A `Spawner` of the caller's own takes `scope=` as every spawner does, and hands it on. Typed as
+below, it returns a task of the scope's class, and a plain `Task` without a scope:
+
+```python
+from collections.abc import Callable
+from typing import Any
+
+from typing_extensions import TypeVar
+
+from appinfra.runtime import Chan, Scope, Spawner, Target, Task, TaskDone
+
+T = TypeVar("T", bound=Task, default=Task)
+
+
+class Counted:
+    def __init__(self, on: Spawner) -> None:
+        self._on, self.count = on, 0
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Chan[TaskDone] | None = None,
+        target: Target | None = None,
+        derive_lg: str | None = None,
+        scope: Scope[T] | None = None,
+    ) -> T:
+        self.count += 1
+        return self._on.spawn(
+            fn,
+            *args,
+            name=name,
+            done=done,
+            target=target,
+            derive_lg=derive_lg,
+            scope=scope,
+        )
+```
+
+`examples/13_runtime/tasks.py` runs it behind a `Pool`.
 
 ### Tasks of a class of their own
 

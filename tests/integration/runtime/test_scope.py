@@ -1246,6 +1246,19 @@ def holds_one_in_a_local_scope(pooled: bool, ids: Chan[tuple[int, str | None]]) 
     return this_task().stop.wait(DUE)
 
 
+def named_past_a_sibling() -> str | None:
+    """In a task of a scope: the name of a LOCAL task in an unnamed scope made
+    here, spawned by a task of a named one beside it."""
+    me = this_task()
+    x, y = Scope(me, name="x"), Scope(me)
+
+    def in_x() -> str | None:
+        return me.spawn(int, target=Target.LOCAL, scope=y).name
+
+    name: str | None = x.spawn(in_x, target=Target.LOCAL).wait(DUE)
+    return name
+
+
 def made_in_a_grandchild(target: Target) -> str:
     """In a task of a scope: run one in another process, in an untyped scope
     made here; the class of what that one spawns there."""
@@ -1451,6 +1464,15 @@ class TestTaskType:
             assert held is not None
             assert type(held) is Task
             assert name == held.name == "outer"
+
+    @pytest.mark.parametrize("target", list(Target))
+    def test_an_unnamed_scope_names_its_tasks_as_the_one_it_is_in(
+        self, spawning_rt: Runtime, target: Target
+    ) -> None:
+        """Not as the scope of the task that spawns them, in any process."""
+        with Scope(spawning_rt, name="outer") as scope:
+            task = scope.spawn(named_past_a_sibling, target=target)
+            assert task.wait(DUE) == "outer"
 
     @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_a_scope_made_in_a_child_is_the_scope_of_its_other_processes(

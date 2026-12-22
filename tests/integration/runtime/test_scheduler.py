@@ -55,6 +55,8 @@ from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
+# What a Scheduler's own task may run as
+OWN_KINDS = (TaskKind.LOOP, TaskKind.THREAD, TaskKind.PROCESS)
 # Checks a policy answering 0 spins the serving loop for at most: the failure
 # path. Each check waits 1 ms at least, so the passing path is far below it
 SPIN_LIMIT = 10_000
@@ -1936,21 +1938,30 @@ class TestStop:
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
-    def test_a_scope_of_another_runtime_is_refused(self, rt: Runtime) -> None:
+    @pytest.mark.parametrize("kind", OWN_KINDS)
+    def test_a_scope_of_another_runtime_is_refused(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
         """Its task runs where its workers do: in a scope of another runtime
         it would outlive the shutdown of its own."""
         other = Runtime(rt.lg, local_config())
         other.start()
+        policy = SchedulerPolicy(min_workers=0)
         try:
             with pytest.raises(RuntimeError, match="belongs to another runtime"):
-                Scheduler(rt, SchedulerPolicy(min_workers=0), scope=Scope(other))
+                Scheduler(rt, policy, scope=Scope(other), kind=kind)
+            assert not rt._tasks and not other._tasks  # nothing was started
         finally:
             other.cancel(DUE).join()
 
-    def test_no_other_thing_is_taken_for_its_scope(self, rt: Runtime) -> None:
+    @pytest.mark.parametrize("kind", OWN_KINDS)
+    def test_no_other_thing_is_taken_for_its_scope(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
         no_scope: Any = rt
         with pytest.raises(TypeError, match="scope must be a Scope"):
-            Scheduler(rt, SchedulerPolicy(min_workers=0), scope=no_scope)
+            Scheduler(rt, SchedulerPolicy(min_workers=0), scope=no_scope, kind=kind)
+        assert not rt._tasks
 
     def test_a_scope_nested_in_one_of_its_runtime_takes_it(self, rt: Runtime) -> None:
         with Scope(rt) as outer:

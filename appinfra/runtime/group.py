@@ -14,9 +14,9 @@ from typing import Any
 
 from .chan.deadline import deadline_in, time_left
 from .core.gate import gated_spawn
-from .core.node import Branch
 from .core.task import H, Spawner, Target, Task, _checked_spawner
 from .pool import Pool
+from .scope import Scope
 
 
 class Group:
@@ -57,7 +57,7 @@ class Group:
         name: str | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-        scope: Branch[H] | None = None,
+        scope: Scope[H] | None = None,
     ) -> H:
         """Spawn *fn*(*args*) in the group; with a limit, it runs once it has
         a slot.

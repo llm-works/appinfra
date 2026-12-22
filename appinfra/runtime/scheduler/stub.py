@@ -21,11 +21,10 @@ from typing import Any
 from ..chan import Chan, ClosedError, Latest
 from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
-from ..core.node import Branch
 from ..core.runtime import Runtime
 from ..core.task import (
+    Binding,
     H,
-    Holder,
     Spawner,
     SpawnsFor,
     Target,
@@ -98,7 +97,7 @@ def serve(
     # The child's runtime stand-in, not its runtime: a worker spawned through
     # it is owned, so it is cancelled as this process's runtime stops. The
     # main runtime spawns it, bound to the Scheduler (Workers)
-    rt = task._spawner
+    rt = task._binding
     assert isinstance(rt, SpawnsFor)
     # Unbounded, as Scheduler._events: posted to, so it must stay so
     events: Chan[Any] = Chan(None)
@@ -141,7 +140,7 @@ class Workers:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-        scope: Branch[H] | None = None,
+        scope: Scope[H] | None = None,
     ) -> H:
         """As _spawn_for(). Called by nothing: with it Workers is a SpawnsFor,
         which Runtime._places() checks before it spawns through one."""
@@ -150,7 +149,7 @@ class Workers:
     @on_io
     def _spawn_for(
         self,
-        spawner: Holder,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -160,7 +159,7 @@ class Workers:
         task_id: int | None = None,
     ) -> Task:
         """rt-io: spawn what the scheduler's process asked for, its worker."""
-        # *spawner* is not used: a worker spawns through the scheduler
+        # *binding* is not used: a worker spawns through the scheduler
         call = (fn, args, name, done, target, derive_lg, task_id)
         task = self._rt._spawn_for(self._sched, *call)
         with self._lock:
@@ -207,11 +206,13 @@ class Stub:
         # True once its process has said it shut down, or has ended
         self.down = False
         args = (dispatches, policy, name, worker, self._up, loads, events)
-        call = (serve, args, name, None, Target.ISOLATED, name)
-        if scope is None:
-            self.task = rt._spawn_for(self._workers, *call)
-        else:  # held by the scope; what it spawns goes through the workers
-            self.task = scope._spawn_on(rt, call, self._workers)
+
+        def spawn(name: str | None) -> Task:
+            # Held by the scope; what it spawns goes through the workers
+            call = (self._workers, serve, args, name, None, Target.ISOLATED, name)
+            return rt._spawn_as(*call, held_by=scope)
+
+        self.task = spawn(name) if scope is None else scope._hold(spawn, name)
         try:
             pump = rt.spawn(self._pump, name=f"{name}-stub", target=Target.LOCAL)
             pump.detach()

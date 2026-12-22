@@ -42,11 +42,9 @@ class Branch(Generic[H]):
     # The runtime of its owner, which its tasks' own spawns go through
     _on: Any
 
-    def _spawn_on(
-        self, on: Any, call: tuple[Any, ...], holder: object | None = None
-    ) -> H:
-        """Have *on* spawn *call*, _spawn_for()'s arguments past its spawner,
-        and hold the task. What it spawns through is the scope, or *holder*."""
+    def _spawn_on(self, on: Any, call: tuple[Any, ...]) -> H:
+        """Have *on* spawn *call*, _spawn_for()'s arguments past its binding,
+        and hold the task, which spawns through the scope."""
         raise NotImplementedError
 
     def _owner_task(self) -> Member | None:
@@ -68,7 +66,8 @@ class Node(Generic[M]):
     def __init__(self, branch: Branch | None) -> None:
         """The node of the scope *branch*; the runtime's if None."""
         self.branch = branch
-        # The runtime whose tree it is in, set by its first spawn: one only
+        # The runtime whose tree it is in, one only: set as the scope is made,
+        # or for one made in a child, by its first spawn
         self.rt: object | None = None
         self.tasks: dict[int, M] = {}
         # Its tasks that have ended while scopes they own hold something:
@@ -92,27 +91,27 @@ class Node(Generic[M]):
         return [t for t, _ in levels([self], 0, latest_first=False)[0]]
 
 
-def add(root: Node[M], t: M, spawner: object, running: Running) -> None:
-    """Put *t* in the tree under *root*: in the Scope *spawner*, which the
-    tree then holds, else in *root* itself."""
-    if isinstance(spawner, Branch):
-        spawner._node.tasks[t.id] = t
-        hold(root, spawner, running)
+def add(root: Node[M], t: M, scope: Branch | None, running: Running) -> None:
+    """Put *t* in the tree under *root*: in *scope*, which the tree then
+    holds, or if None in *root* itself."""
+    if scope is not None:
+        scope._node.tasks[t.id] = t
+        hold(root, scope, running)
     else:
         root.tasks[t.id] = t
 
 
-def remove(root: Node[M], t: M, spawner: object) -> None:
-    """Take *t*, added through *spawner* and ended, out of the tree under
-    *root*; a scope it leaves empty is let go. One that owns scopes still
-    holding something is kept as their holder (Node.ended) until they empty."""
-    node = spawner._node if isinstance(spawner, Branch) else root
+def remove(root: Node[M], t: M, scope: Branch | None) -> None:
+    """Take *t*, added in *scope* and ended, out of the tree under *root*; a
+    scope it leaves empty is let go. One that owns scopes still holding
+    something is kept as their holder (Node.ended) until they empty."""
+    node = root if scope is None else scope._node
     node.tasks.pop(t.id, None)
     if t.scopes:
         node.ended[t.id] = t
         t.held_in = node
-    elif isinstance(spawner, Branch):
-        release(spawner)
+    elif scope is not None:
+        release(scope)
 
 
 def hold(root: Node[Any], scope: Branch, running: Running) -> None:

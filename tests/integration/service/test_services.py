@@ -314,6 +314,14 @@ def test_a_start_on_a_scope_is_refused(rt: Runtime, given: bool) -> None:
         )
 
 
+@pytest.mark.parametrize("make", [lambda rt: rt, lambda rt: "x"], ids=["rt", "str"])
+def test_a_start_takes_no_other_thing_for_a_scope(rt: Runtime, make: Any) -> None:
+    pool = Pool(rt, 1)
+    with pytest.raises(TypeError, match="scope must be a Scope"):
+        Services.start(pool, Config(target=Target.LOCAL), scope=make(rt))
+    assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
+
+
 def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
     """start() waits for its manager to run, which would block the loop:
     refused every time, not only when the manager is slow."""

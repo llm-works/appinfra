@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -31,6 +31,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskKind,
+    this_task,
 )
 from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
@@ -69,6 +70,13 @@ def rt() -> Iterator[Runtime]:
 
 def one_worker(rt: Runtime, kind: TaskKind) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
+
+
+def owns_a_scheduler(rt: Runtime, kind: TaskKind, made: Chan[Scheduler]) -> None:
+    """Make one in a scope of this task, left open, and wait for the stop."""
+    policy = SchedulerPolicy(max_workers=1)
+    made.send(Scheduler(rt, policy, scope=Scope(this_task()), kind=kind))
+    this_task().stop.wait(DUE)
 
 
 class UnrebuiltError(Exception):
@@ -209,6 +217,20 @@ class TestEachKind:
         assert sched.spawn(pid).wait(DUE) != os.getpid()
         assert scope.cancel().join(DUE)
         assert not sched.alive()
+
+    @pytest.mark.parametrize("stop", [Task.cancel, Task.kill])
+    def test_in_a_scope_of_a_task_it_stops_with_that_task(
+        self, rt: Runtime, kind: TaskKind, stop: Callable[[Task], Task]
+    ) -> None:
+        """The scope left open, so that only the owner's stop reaches it."""
+        made: Chan[Scheduler] = Chan(1)
+        owner = rt.spawn(owns_a_scheduler, rt, kind, made)
+        sched = made.recv(DUE)
+        assert sched.spawn(pid).wait(DUE) != os.getpid()
+        assert stop(owner).join(DUE)
+        assert sched.join(DUE)
+        with pytest.raises(NotRunningError, match="stopped"):
+            sched.spawn(pid)
 
     def test_its_kill_kills_the_worker_of_a_job_that_ignores_its_stop(
         self, rt: Runtime, kind: TaskKind

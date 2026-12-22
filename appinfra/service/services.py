@@ -82,8 +82,8 @@ class Services(Task):
         Raises:
             RuntimeError: On an event loop's thread, or if the task ended
                 before it ran.
-            TypeError: For a Scope as *spawner*, or, with no *scope*, for one
-                that can own none.
+            TypeError: For a Scope as *spawner*, for a *scope* that is none,
+                or, with no *scope*, for a *spawner* that can own none.
             TimeoutError: If it has not run within *timeout* seconds.
             StoppedError: If *stop* is set meanwhile.
         """
@@ -228,6 +228,8 @@ def _owner(
             "Services.start() takes the spawner to go through, and a Scope as scope="
         )
     if scope is not None:
+        if not isinstance(scope, Scope):  # as a spawn refuses it
+            raise TypeError(f"scope must be a Scope, not {scope!r}")
         return scope
     if isinstance(spawner, Runtime | TaskContext):
         return spawner

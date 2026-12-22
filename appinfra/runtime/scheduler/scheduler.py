@@ -21,12 +21,11 @@ from ..chan.codec import MAX_CALL
 from ..chan.link import describe
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.callables import _async_callable, _check_has_result
-from ..core.node import Branch
 from ..core.runtime import Runtime
 from ..core.sent import InScope
 from ..core.task import (
+    Binding,
     H,
-    Holder,
     Target,
     Task,
     TaskDone,
@@ -100,9 +99,8 @@ class Scheduler(Task):
             TypeError: If *scope* is no Scope.
             ValueError: For a *kind* that is not a TaskKind.
         """
-        # As its spawn would refuse it, but before anything is made
-        if scope is not None and _checked_scope(scope)._on is not rt:
-            raise RuntimeError("the scope belongs to another runtime")
+        if scope is not None:  # one of another runtime, its spawn refuses
+            _checked_scope(scope)
         self._runtime = rt
         self._policy = policy
         self._job_ids = itertools.count(1)
@@ -169,7 +167,7 @@ class Scheduler(Task):
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-        scope: Branch[H] | None = None,
+        scope: Scope[H] | None = None,
     ) -> H:
         """Call *fn*(*args*) as a task in a worker, and return its Task.
 
@@ -191,7 +189,7 @@ class Scheduler(Task):
 
     def _spawn_for(
         self,
-        spawner: Holder,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -205,7 +203,7 @@ class Scheduler(Task):
         """spawn(); *nested*, for one of its own jobs."""
         self._check_running()
         _check_has_result(fn)
-        scope = _scoped(spawner)  # may refuse: before the call is packed
+        scope = _scoped(binding)  # may refuse: before the call is packed
         call = _packed(fn, args)
         lane, suffix = self._policy.lane(fn), _lg_suffix(derive_lg)
         isolated = _job_target(target) is Target.ISOLATED
@@ -224,7 +222,7 @@ class Scheduler(Task):
         # No call of its own here: a handle, which submits the job as an event.
         # Bound to the Scope it is in, for Runtime._scope_of() to find
         make = functools.partial(_JobTask, rt.lg, self._events, job)
-        task = rt._admit(make, task_id, done, spawner if scope is not None else rt)
+        task = rt._admit(make, task_id, done, binding if scope is not None else rt)
         task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
 
@@ -276,10 +274,10 @@ def _its_call(
     )
 
 
-def _scoped(spawner: Holder) -> InScope | None:
-    """The Scope a job bound to *spawner* is in, as its worker needs it, if
+def _scoped(binding: Binding) -> InScope | None:
+    """The Scope a job bound to *binding* is in, as its worker needs it, if
     any; TypeError if its task_type cannot be sent there."""
-    return spawner._in_scope() if isinstance(spawner, Scope) else None
+    return binding._in_scope() if isinstance(binding, Scope) else None
 
 
 def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:

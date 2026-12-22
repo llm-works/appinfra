@@ -332,7 +332,7 @@ class _ProcessTask(_Task):
         if self._config.method == "forkserver":
             _preload(ctx)
         carried = (crossing.carried(), self._derive_lg)
-        scope = self.spawner()
+        scope = self.binding()
         # Checked as the task was spawned, and made once
         in_scope = scope._in_scope() if isinstance(scope, Scope) else None
         call = (self.id, self.name, in_scope, fn, args)
